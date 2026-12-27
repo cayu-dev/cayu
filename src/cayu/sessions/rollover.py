@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
+from cayu.sessions.records import SessionStatus
 
 SESSION_ROLLOVER_CHECKPOINT_REASON = "session_rollover"
 #: Successor metadata naming the source position and seed it was started from.
 SESSION_ROLLOVER_METADATA_KEY = "cayu:session_rollover"
+#: How a source may have ended. Every check of a rollover's source reads this list.
+ROLLOVER_SOURCE_STATUSES = (SessionStatus.COMPLETED,)
 
 
 class SuccessorContextTooLarge(ValueError):
@@ -18,7 +22,7 @@ class SuccessorContextTooLarge(ValueError):
 
 
 class SessionRollover(BaseModel):
-    """A successor started from a completed session's context summary.
+    """A successor started from a completed session's summary or the application's seed.
 
     ``successor_session_id`` is a fork of ``source_session_id`` (its
     ``parent_session_id``, with a ``session.forked`` event naming the source) that
@@ -35,6 +39,11 @@ class SessionRollover(BaseModel):
     reading, below the bound. All three are ``None`` under turn-based selection,
     which sets no bound. ``compacted_source`` is true when the source had to be
     compacted first for the seed to fit.
+
+    ``seed_source`` says who wrote what the successor starts from. For
+    ``application`` it is the text given to ``roll_over_session``: ``summary_chars``
+    is its length with Cayu's opening lines, ``carried_message_count`` is 0, and
+    ``summarized_through`` is ``None``, since only the application knows what it covers.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -42,10 +51,11 @@ class SessionRollover(BaseModel):
     source_session_id: str
     successor_session_id: str
     transcript_cursor: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
-    summarized_through: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
+    summarized_through: StrictInt | None = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
     carried_message_count: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
     summary_chars: StrictInt = Field(ge=1, le=MAX_DURABLE_JSON_INTEGER)
     compacted_source: StrictBool = False
+    seed_source: Literal["summary", "application"] = "summary"
     context_tokens: StrictInt | None = Field(default=None, ge=0, le=MAX_DURABLE_JSON_INTEGER)
     context_bound_tokens: StrictInt | None = Field(default=None, ge=1, le=MAX_DURABLE_JSON_INTEGER)
     context_bound_source: str | None = None

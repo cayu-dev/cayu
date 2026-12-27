@@ -377,6 +377,7 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "event_ids",
     "exhausted",
     "failure_recorded",
+    "handover_start",
     "instruction_digest",
     "instruction_present",
     "injected_bytes",

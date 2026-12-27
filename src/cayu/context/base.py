@@ -149,6 +149,10 @@ _COMPACTION_PROGRESS_KEY = "key"
 # flag instead of a summary. It keeps the exhaustion marker without placing a
 # summary that represents nothing into model-facing context.
 _COMPACTION_NO_PROGRESS_KEY = "no_progress"
+# Only on a summary that also stands for text this session doesn't have: the one a
+# rolled-over session starts from, and every later one made from it. Its value is the first
+# of the session's own messages the summary covers; those before it are sent verbatim.
+_COMPACTION_HANDOVER_KEY = "handover_start"
 _CONTEXT_CHECKPOINT_EVENT_STRUCTURE_KEYS = frozenset(
     {
         "checkpoint",
@@ -6416,6 +6420,12 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
         system_prefix, _ = _split_system_prefix(request.messages, True)
         if self.compact_after_estimated_context_tokens is not None:
             system_prefix = _preserve_original_user_task(request.messages, system_prefix)
+        handover = _handover_range(previous, request.messages)
+        if handover is not None:
+            # Nothing else holds what this summary does, so no selection drops it, and
+            # what it left out is sent verbatim whichever policy reads it.
+            first_covered, previous_cursor = handover
+            system_prefix = request.messages[:first_covered]
         first_compactable_cursor = len(system_prefix)
         size_selection_triggered = False
         size_selection_target_satisfied = True
@@ -6445,7 +6455,7 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
             size_selection_target_satisfied = continuation_target_satisfied
         elif self.compact_after_estimated_context_tokens is None:
             (
-                system_prefix,
+                _,
                 compactable_messages,
                 recent_messages,
                 compactable_cursor,
@@ -6453,7 +6463,11 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                 request.messages,
                 max_user_turns=self.max_user_turns,
             )
-            if previous_cursor > compactable_cursor:
+            if handover is not None:
+                compactable_cursor = max(compactable_cursor, previous_cursor)
+                compactable_messages = request.messages[first_compactable_cursor:compactable_cursor]
+                recent_messages = request.messages[compactable_cursor:]
+            elif previous_cursor > compactable_cursor:
                 previous_cursor = first_compactable_cursor
                 previous_summary = None
                 previous_progress = {}
@@ -6698,6 +6712,8 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                     }
                     if represents_no_source:
                         compaction_checkpoint[_COMPACTION_NO_PROGRESS_KEY] = True
+                    if handover is not None:
+                        compaction_checkpoint[_COMPACTION_HANDOVER_KEY] = first_compactable_cursor
                     if result.progress_exhausted:
                         compaction_checkpoint[_COMPACTION_PROGRESS_STATE_KEY] = {
                             _COMPACTION_PROGRESS_EXHAUSTED_KEY: True,
@@ -7854,6 +7870,30 @@ def _compaction_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any] | None:
     if value.get("version") != _COMPACTION_CHECKPOINT_VERSION:
         return None
     return copy_json_value(value, _COMPACTION_CHECKPOINT_KEY)
+
+
+def _handover_range(
+    compaction: dict[str, Any] | None, messages: list[Message]
+) -> tuple[int, int] | None:
+    """The messages a handed-over summary covers, or None for an ordinary summary.
+
+    An ordinary summary's messages are all in the transcript, so a policy may drop it and
+    read them. A handed-over one also stands for text the transcript doesn't have: it is
+    always kept, and what comes before its first message is sent verbatim.
+    """
+
+    if compaction is None or type(compaction.get("summary")) is not str:
+        return None
+    start = compaction.get(_COMPACTION_HANDOVER_KEY)
+    if type(start) is not int:
+        return None
+    end = compaction.get("compacted_transcript_cursor")
+    if type(end) is not int or not 0 <= start <= end or not _is_compaction_boundary(messages, end):
+        # It no longer says what it covers here, so every message is sent beside it.
+        start = end = 0
+    # A system message sent with the session's first input lands behind the handover.
+    start = max(start, len(_split_system_prefix(messages, True)[0]))
+    return start, max(start, end)
 
 
 def project_compaction_invocation_checkpoint(

@@ -255,6 +255,7 @@ from cayu.server._session_overview import (
     register_session_overview_counts,
 )
 from cayu.server._session_overview_query import SessionOverviewSelection
+from cayu.server._session_rollover_body import RollOverSessionBody
 from cayu.server._session_trace import register_session_trace
 from cayu.server._shared_allocation_routes import register_shared_allocation_routes
 from cayu.server._suite_authoring_routes import register_suite_authoring_routes
@@ -2265,18 +2266,6 @@ class CloseSessionBody(BaseModel):
     waiting_on: NonBlankString | None = Field(
         default=None,
         description="An approval or input ID the session must still wait on to be closed.",
-    )
-
-
-class RollOverSessionBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    successor_session_id: NonBlankString | None = Field(
-        default=None,
-        description=(
-            "The successor's session id. Without it one is derived from the source's "
-            "position, so a retry from the same position returns the same successor."
-        ),
     )
 
 
@@ -9258,10 +9247,12 @@ def create_router(
     async def roll_over_session(session_id: NonBlankString, body: RollOverSessionBody):
         """Start a successor of a completed session from its context summary, as
         ``CayuApp.roll_over_session`` does: a fork that starts from the session's
-        compaction summary and the messages after it, linked to the source. Sending
-        it again from the same source position returns the same successor. A session
-        that isn't completed, waits on anything, holds no summary, or whose successor
-        can't fit its first request is refused with 409.
+        compaction summary and the messages after it, or from the ``seed`` the caller
+        wrote instead, linked to the source. Sending it again from the same source
+        position returns the same successor; another seed or other metadata under the
+        same ``successor_session_id`` is refused with 409. So is a session that isn't
+        completed, waits on anything, or has neither a summary nor a seed, and a
+        successor that can't fit its first request.
         """
 
         try:
@@ -9274,7 +9265,10 @@ def create_router(
             raise HTTPException(status_code=404, detail="Session not found")
         try:
             return await cayu_app.roll_over_session(
-                session_id, successor_session_id=body.successor_session_id
+                session_id,
+                successor_session_id=body.successor_session_id,
+                seed=body.seed,
+                metadata=body.metadata,
             )
         except (KeyError, RuntimeError, ValueError) as exc:
             detail = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)

@@ -25,10 +25,10 @@ from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.checkpoints import CHECKPOINT_SCHEMA_VERSION_KEY
 from cayu.sessions.records import (
     Session,
-    SessionStatus,
     _fork_source_session_instance_fingerprint,
 )
 from cayu.sessions.rollover import (
+    ROLLOVER_SOURCE_STATUSES,
     SESSION_ROLLOVER_CHECKPOINT_REASON,
     SESSION_ROLLOVER_METADATA_KEY,
 )
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from cayu.sessions.forks import SessionForkProfileRelationship
 
 _SEED_CHECKPOINT_KEY = "context_compaction"
+_SEED_SOURCE_KEY = "seed_source"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,16 +51,23 @@ class SuccessorSeed:
     source_instance_fingerprint: str
     source_run_epoch: int
     source_transcript_cursor: int
+    from_application: bool = False
 
     @classmethod
     def build(
-        cls, source: Session, checkpoint: dict[str, Any], *, transcript_cursor: int
+        cls,
+        source: Session,
+        checkpoint: dict[str, Any],
+        *,
+        transcript_cursor: int,
+        from_application: bool = False,
     ) -> SuccessorSeed:
         return cls(
             checkpoint_json=canonical_durable_json_bytes(checkpoint, "seed").decode("utf-8"),
             source_instance_fingerprint=_fork_source_session_instance_fingerprint(source),
             source_run_epoch=source.run_epoch,
             source_transcript_cursor=transcript_cursor,
+            from_application=from_application,
         )
 
     def checkpoint(self) -> dict[str, Any]:
@@ -73,13 +81,19 @@ class SuccessorSeed:
             "source_run_epoch": self.source_run_epoch,
             "source_transcript_cursor": self.source_transcript_cursor,
             "seed_sha256": _seed_sha256(self.checkpoint()),
+            **self._source_mark(),
         }
+
+    def _source_mark(self) -> dict[str, str]:
+        """Who wrote the seed, when it isn't the source's own summary."""
+
+        return {_SEED_SOURCE_KEY: "application"} if self.from_application else {}
 
     def require_source(self, source: Session) -> None:
         """Refuse a source that is no longer the one the seed was built from."""
 
         if (
-            source.status is not SessionStatus.COMPLETED
+            source.status not in ROLLOVER_SOURCE_STATUSES
             or source.run_epoch != self.source_run_epoch
             or _fork_source_session_instance_fingerprint(source) != self.source_instance_fingerprint
         ):
@@ -103,7 +117,7 @@ class SuccessorSeed:
             agent_name=successor.agent_name,
             environment_name=successor.environment_name,
             payload=_seed_event_payload(
-                self.compacted_transcript_cursor, self.source_transcript_cursor
+                self.compacted_transcript_cursor, self.source_transcript_cursor, self._source_mark()
             ),
         )
         return event_with_runtime_envelope_authority(
@@ -112,13 +126,16 @@ class SuccessorSeed:
 
 
 def _seed_event_payload(
-    compacted_transcript_cursor: int | None, source_transcript_cursor: int | None
+    compacted_transcript_cursor: int | None,
+    source_transcript_cursor: int | None,
+    source_mark: Mapping[str, Any],
 ) -> dict[str, Any]:
     return {
         "checkpoint": _SEED_CHECKPOINT_KEY,
         "reason": SESSION_ROLLOVER_CHECKPOINT_REASON,
         "compacted_transcript_cursor": compacted_transcript_cursor,
         "source_transcript_cursor": source_transcript_cursor,
+        **source_mark,
     }
 
 
@@ -147,7 +164,9 @@ def split_successor_seed_evidence(
         or relationship.source_run_epoch != position.get("source_run_epoch")
         or seed_event.payload
         != _seed_event_payload(
-            relationship.transcript_cursor, position.get("source_transcript_cursor")
+            relationship.transcript_cursor,
+            position.get("source_transcript_cursor"),
+            {_SEED_SOURCE_KEY: position[_SEED_SOURCE_KEY]} if _SEED_SOURCE_KEY in position else {},
         )
     ):
         raise ValueError("Successor seed evidence conflicts with its fork.")

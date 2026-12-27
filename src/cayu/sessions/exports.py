@@ -109,6 +109,7 @@ def validate_export_boundary(
         "context_compaction": (
             "compacted_transcript_cursor",
             "previous_compacted_transcript_cursor",
+            "handover_start",
         ),
         "usage_triggered_context": ("last_transcript_cursor",),
         "pending_tool_round": ("source_transcript_cursor",),

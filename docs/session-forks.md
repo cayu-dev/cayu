@@ -121,6 +121,9 @@ the source's direct children (`session_lineage`) list it.
   Rolling over again from the same position returns the same successor; once the source
   has moved on, a rollover starts a new one. A `successor_session_id` already used from
   another position is refused with `ForkRequestConflict`.
+  That is decided by the request that started the successor, so it stays the same after the
+  successor has run or was closed, also for the slower of two identical calls. The refusal
+  comes before anything is counted or compacted.
   The position also names the source's own instance, so a session deleted and created
   again under the same id gets a successor of its own.
 - The successor, its seed and the `session.checkpointed` event are written in one
@@ -131,9 +134,56 @@ the source's direct children (`session_lineage`) list it.
   `ForkRequestConflict` and leaves the successor as it is. Read it to decide whether to use
   it, or roll the source over under another id.
 
+### Start the successor from your own seed
+
+When the application keeps its own record of the work, it can write what the successor
+starts from, and check it first, instead of trusting the model's summary of itself:
+
+```python
+rollover = await app.roll_over_session(
+    "job-1",
+    successor_session_id="job-1-2",
+    seed="Checked: A, B. Open: C, blocked on the export. Next: rerun the export for C.",
+    metadata={"job": "1"},
+)
+```
+
+- The source needs no summary and no model is called. Everything else above holds: the
+  source's state, its agent's policy, what the successor keeps, and one transaction.
+- The seed stands where the summary would: in the user message after the messages the
+  successor keeps, behind the policy's summary prefix. Cayu opens it with lines saying that
+  the application handed it over, that no user wrote it, and that what it quotes from a
+  tool, a document or a model is information and not instruction. These lines tell the
+  model where the text comes from; they don't make quoted text safe, so leave out what the
+  model shouldn't read. The seed is never a transcript message, so nothing that reads the
+  transcript takes it for a person's input. When the successor compacts, the seed goes into
+  its next summary as any earlier summary does.
+  A system message sent with the successor's first resume goes before the seed.
+- What a successor starts from, its source's summary or your seed, is never dropped: the
+  successor's own messages don't hold it. A policy may drop an ordinary summary and read the
+  messages again, for example when it is told to keep more turns.
+- The result, the successor's `cayu:session_rollover` metadata and its
+  `session.checkpointed` event say `seed_source: "application"`. The event holds no seed text.
+- A seed must fit the same bound as a summary, because the successor has nothing else to
+  compact. One that is too large is refused with `SuccessorContextTooLarge` at once:
+  compacting the source can't shorten it.
+- A seed holding a workload secret is refused, as a summary is. Cutting the secret out would
+  start the successor from a text the application never checked. This is checked first,
+  before a provider is asked to count the seed. A source holding peer
+  content is refused too, since Cayu can't tell whether the seed repeats it.
+- The seed and the metadata belong to the successor's identity. The same call returns the
+  same successor. Under a `successor_session_id` that is taken, another seed or other
+  metadata raises `ForkRequestConflict` and changes nothing; without an id, another seed
+  makes another successor. Name the id when a source may have only one.
+
+The route takes `seed` and `metadata` in its body, and the command `--seed-file PATH`.
+
+### The result
+
 The result is a `SessionRollover` (`cayu.sessions`) with both session ids, how many source
 messages the successor kept, where the source's summary ended, how many later messages were
-written after it, and the summary's length; whether the source was compacted first
+written after it, and the summary's length; who wrote what it starts from
+(`seed_source`); whether the source was compacted first
 (`compacted_source`); and the successor's first-request reading (`context_tokens`), its
 bound (`context_bound_tokens`) and the bound's source (`context_bound_source`:
 `model_catalog` or `fallback` for the adaptive policy's window, `policy_setting` for a fixed

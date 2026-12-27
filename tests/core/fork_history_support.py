@@ -93,6 +93,7 @@ class Source:
         *,
         context_policy=None,
         context_overflow_policy=None,
+        system_prompt="Source instructions.",
         **app_options,
     ):
         self.sessions, self.collaboration = sessions, collaboration
@@ -104,6 +105,7 @@ class Source:
         )
         self.context_policy = context_policy
         self.context_overflow_policy = context_overflow_policy
+        self.system_prompt = system_prompt
         self.app_options = app_options
         self.application = self.new_application()
         self.participant = None
@@ -118,7 +120,7 @@ class Source:
         )
         value.register_provider(self.provider, default=True)
         value.register_agent(
-            AgentSpec(name="reviewer", model="model", system_prompt="Source instructions."),
+            AgentSpec(name="reviewer", model="model", system_prompt=self.system_prompt),
             tools=[Lookup()],
             context_overflow_policy=self.context_overflow_policy,
             **({} if self.context_policy is None else {"context_policy": self.context_policy}),

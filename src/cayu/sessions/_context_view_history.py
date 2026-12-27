@@ -71,13 +71,15 @@ def _summary_prefix(policies: tuple[object, ...]) -> str:
 
 def _usable_summary(
     source: ContextViewPublicationSource, transcript: DurableTranscript
-) -> tuple[str, int] | None:
+) -> tuple[str, int, int | None] | None:
     """The source's summary and the durable index of the first row after it.
 
-    A summary that covers rows after the cut is not used.
+    The third value is set for a summary handed over from an earlier session: the durable
+    index of the first row it covers. A summary that covers rows after the cut is not used.
     """
     from cayu.context.base import (
         _compaction_checkpoint,
+        _handover_range,
         _is_compaction_boundary,
         _split_system_prefix,
     )
@@ -91,6 +93,13 @@ def _usable_summary(
     # or failover shortens, so its boundary is not an index of the stored rows.
     view = model_transcript_view(transcript, min(source.projection_cursor, transcript.cursor))
     messages = list(view.messages)
+
+    def durable(position: int) -> int:
+        return view.durable_cursor if position == len(messages) else view.durable_index(position)
+
+    if type(summary) is str and (handover := _handover_range(compaction, messages)) is not None:
+        first, position = handover
+        return summary, durable(position), durable(first)
     if (
         type(summary) is not str
         or type(position) is not int
@@ -98,8 +107,7 @@ def _usable_summary(
         or not _is_compaction_boundary(messages, position)
     ):
         return None
-    end = position == len(messages)
-    return summary, view.durable_cursor if end else view.durable_index(position)
+    return summary, durable(position), None
 
 
 def _original_task(messages: Sequence[Message]) -> int | None:
@@ -136,14 +144,18 @@ def project_whole_history(
     start = 0
     retained = list(view.messages)
     if summary is not None:
-        text, start = summary
+        text, start, handover = summary
         covered = bisect_left(view.durable_indexes, start)
-        task = _original_task(view.messages)
-        retained = [
+        if handover is not None:
+            beside = view.messages[: bisect_left(view.durable_indexes, handover)]
+        else:
             # The checkpoint doesn't say whether the policy that wrote the summary
             # kept the original task out of it. Repeating the task is harmless;
             # losing it is not.
-            *([view.messages[task]] if task is not None and task < covered else ()),
+            task = _original_task(view.messages)
+            beside = view.messages[task : task + 1] if task is not None and task < covered else ()
+        retained = [
+            *beside,
             Message.text(MessageRole.USER, f"{_summary_prefix(policies)}\n{text}"),
             *(
                 Message(role=MessageRole.ASSISTANT, content=parts)

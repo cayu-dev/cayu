@@ -160,7 +160,8 @@ def test_two_callers_at_once_get_one_seeded_successor(store_factory) -> None:
 async def _fork_without_seed(app: CayuApp, source_id: str, successor_id: str | None) -> str:
     """The first of the two writes a rollover used to make."""
 
-    source, transcript, seed, _fit = await app._rollover_seed(source_id)
+    planned = await _plan(app, source_id)
+    source, transcript, seed = planned.source, planned.transcript, planned.context
     digest = sha256(canonical_durable_json_bytes(seed.checkpoint, "seed")).hexdigest()
     events = await _drain(
         app.fork_session(
@@ -182,10 +183,22 @@ async def _fork_without_seed(app: CayuApp, source_id: str, successor_id: str | N
     return events[0].session_id
 
 
+async def _plan(app: CayuApp, source_id: str):
+    return await app._plan_rollover(
+        source_id,
+        public_source_id=source_id,
+        store_resolved_id=None,
+        successor_session_id=None,
+        seed=None,
+        metadata={},
+    )
+
+
 async def _write_seed_as_before(app: CayuApp, source_id: str, successor_id: str) -> None:
     """The second of the two writes, whose event had an id of its own."""
 
-    _source, transcript, seed, _fit = await app._rollover_seed(source_id)
+    planned = await _plan(app, source_id)
+    transcript, seed = planned.transcript, planned.context
     compaction = seed.checkpoint["context_compaction"]
     event = Event(
         type=EventType.SESSION_CHECKPOINTED,
@@ -224,8 +237,9 @@ def test_an_earlier_releases_successor_is_refused_to_a_repeat_and_works_on(
                 return await store.load("next"), checkpoint, [r.event.id for r in events]
 
             before = await stored()
-            with pytest.raises(ForkRequestConflict, match="by a rollover of an earlier release"):
-                await app.roll_over_session(source_id, successor_session_id="next")
+            for seed in (None, "Checked: A. Next: B."):
+                with pytest.raises(ForkRequestConflict, match="rollover of an earlier release"):
+                    await app.roll_over_session(source_id, successor_session_id="next", seed=seed)
             assert await stored() == before
 
         await refused()
@@ -266,9 +280,10 @@ def test_forks_are_replayed_whatever_was_pruned_of_them(tmp_path, scoped: bool) 
         async def replay(name: str):
             if name == "fork":
                 return [event.id for event in await _drain(app.fork_session(fork))]
-            return await app.roll_over_session(source_id, successor_session_id=name)
+            seed = "Checked: A. Next: B." if name == "own" else None
+            return await app.roll_over_session(source_id, successor_session_id=name, seed=seed)
 
-        answers = {name: await replay(name) for name in ("fork", "next")}
+        answers = {name: await replay(name) for name in ("fork", "next", "own")}
         for name, answer in answers.items():
             # Its turn fails, for want of an answer: a completed one would leave a receipt,
             # which keeps every event of its session.

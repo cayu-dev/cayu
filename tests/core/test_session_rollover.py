@@ -487,24 +487,14 @@ class _ThinkingCapProvider(ScriptedModelProvider):
         return ModelRequestControls(max_output_tokens=500 + (thinking.get("max_tokens") or 0))
 
 
-async def _adaptive_source(
-    *summaries: str,
-    compactor: _ShortCompactor | None = None,
+def _adaptive_app(
+    provider: ScriptedModelProvider,
+    compactor: _ShortCompactor,
+    *,
     thinking: ThinkingConfig | None = None,
+    **options,
 ) -> CayuApp:
-    """A completed session whose last answer took it past its adaptive trigger.
-
-    The test model has a 32,000-token window and a 4,000-token output limit, so with
-    a 1,000-token summary reserve the trigger is 27,000 tokens.
-    """
-
-    answers = [_answer("first answer"), _answer(words(28_000)), _answer("thursday ok")]
-    provider = (
-        ScriptedModelProvider(answers, name="fake")
-        if thinking is None
-        else _ThinkingCapProvider(answers, name="fake")
-    )
-    app = CayuApp(enable_logging=False)
+    app = CayuApp(enable_logging=False, **options)
     app.register_provider(provider, default=True)
     app.register_agent(
         AgentSpec(
@@ -514,10 +504,35 @@ async def _adaptive_source(
             thinking=thinking,
         ),
         context_policy=AdaptiveCompactionContextPolicy(
-            compactor=compactor or _ShortCompactor(*summaries),
+            compactor=compactor,
             reserved_summary_tokens=1_000,
             model_catalog=CATALOG,
         ),
+    )
+    return app
+
+
+async def _adaptive_source(
+    *summaries: str,
+    compactor: _ShortCompactor | None = None,
+    thinking: ThinkingConfig | None = None,
+    **options,
+) -> CayuApp:
+    """A completed session whose last answer took it past its adaptive trigger.
+
+    The test model has a 32,000-token window and a 4,000-token output limit, so with
+    a 1,000-token summary reserve the trigger is 27,000 tokens.
+    """
+
+    answers = [_answer("first answer"), _answer(words(28_000)), _answer("thursday ok")]
+    answers.append(_answer("friday ok"))
+    provider = (
+        ScriptedModelProvider(answers, name="fake")
+        if thinking is None
+        else _ThinkingCapProvider(answers, name="fake")
+    )
+    app = _adaptive_app(
+        provider, compactor or _ShortCompactor(*summaries), thinking=thinking, **options
     )
     await _drain(
         app.run(

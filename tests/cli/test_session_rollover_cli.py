@@ -63,6 +63,20 @@ def test_rollover_in_the_project_application(tmp_path: Path, monkeypatch, capsys
     assert "over into daily-check-2" in table
     assert "Its policy sets no size bound." in table
 
+    seed = tmp_path / "handover.txt"
+    seed.write_text("Monday is checked. Next: Tuesday.", encoding="utf-8")
+    own = [*argv, "--successor-id", "daily-check-3", "--seed-file", str(seed)]
+    assert main([*own, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["seed_source"] == "application"
+    assert main([*own, "--table"]) == 0
+    assert "its seed is " in capsys.readouterr().out
+    seed.write_text("Another text.", encoding="utf-8")
+    assert main([*own, "--json"]) == 1
+    assert "daily-check-3 already exists" in json.loads(capsys.readouterr().out)["error"]["message"]
+    seed.write_bytes(b"\xff\xfe\xfa")
+    assert main([*own, "--json"]) == 1
+    assert "UTF-8" in json.loads(capsys.readouterr().out)["error"]["message"]
+
     missing = ["session", "rollover", "no-such-session", "--target", f"{__name__}:build_app"]
     assert main([*missing, "--json"]) == 1
     refused = json.loads(capsys.readouterr().out)["error"]
@@ -89,6 +103,12 @@ def test_rollover_on_a_cloud_agent(tmp_path: Path, monkeypatch, capsys) -> None:
         # Running it again returns the same successor.
         assert main([*argv, "--successor-id", "daily-check-2", "--table"]) == 0
         assert "over into daily-check-2" in capsys.readouterr().out
+
+        seed = tmp_path / "handover.txt"
+        seed.write_text("Monday is checked.", encoding="utf-8")
+        own = [*argv, "--successor-id", "daily-check-3", "--seed-file", str(seed), "--json"]
+        assert main(own) == 0
+        assert json.loads(capsys.readouterr().out)["seed_source"] == "application"
 
         missing = ["session", "rollover", "no-such-session", "--application", "bug-hunter-agent"]
         assert main([*missing, "--json"]) == 1

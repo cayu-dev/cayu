@@ -45,6 +45,7 @@ from cayu.sessions.context_views import (
     ContextViewLimits,
     ContextViewOwnershipRequest,
     ContextViewTooLarge,
+    require_independent_context_view_material,
 )
 from cayu.tools import ToolResult
 from cayu.vaults import SecretRedactor
@@ -139,6 +140,40 @@ async def test_compacted_source_gives_its_summary_and_everything_after_it(opened
         assert "Previous session context summary:" in texts(imported)
         assert "first answer" not in texts(imported)
         assert "found late" in texts(imported) and "second answer" in texts(imported)
+
+
+@pytest.mark.parametrize("system_prompt", ["Check things.", None])
+@pytest.mark.parametrize("left_out", [0, 1])
+async def test_a_handed_over_summary_leads_the_view(opened, left_out, system_prompt):
+    # `left_out` is what a size-based policy keeps beside the summary: the original task.
+    script = [says("first answer"), says("forked")]
+    async with opened(script, system_prompt=system_prompt) as value:
+        await value.start()
+        transcript = await value.sessions.load_transcript(value.session.id)
+        start = left_out + sum(message.role == "system" for message in transcript)
+        await value.sessions.publish_checkpoint_and_events(
+            value.session.id,
+            checkpoint_transform=lambda _session, current: {
+                **(current or {}),
+                "context_compaction": {
+                    "version": 2,
+                    "summary": "Handed over: Monday is done.",
+                    "compacted_transcript_cursor": start,
+                    "handover_start": start,
+                },
+            },
+            events=[],
+        )
+        manifest = await value.publish(HISTORY)
+        compaction = json.loads(manifest.compaction_json)
+        assert (compaction["state"], compaction["retained_suffix_frontier"]) == ("compacted", start)
+        require_independent_context_view_material(manifest)
+        _, child, _ = await value.fork(manifest)
+        imported = await value.sessions.load_transcript(child.id)
+        seen = texts(imported)
+        assert seen.count("Handed over: Monday is done.") == 1
+        assert seen.count("first question") == 1 and seen.count("first answer") == 1
+        assert ("first question" in texts(imported[:1])) is bool(left_out)
 
 
 @pytest.mark.parametrize("last", ["answer", "tool round"])

@@ -22113,6 +22113,20 @@ export type RoleForbiddenResponse = {
  */
 export type RollOverSessionBody = {
     /**
+     * Metadata
+     *
+     * The successor's own session metadata.
+     */
+    metadata?: {
+        [key: string]: unknown;
+    };
+    /**
+     * Seed
+     *
+     * Text the successor starts from in place of the source's summary. The model is told that the application wrote it.
+     */
+    seed?: string | null;
+    /**
      * Successor Session Id
      *
      * The successor's session id. Without it one is derived from the source's position, so a retry from the same position returns the same successor.
@@ -24312,7 +24326,7 @@ export type SessionQueuedMessage = {
 /**
  * SessionRollover
  *
- * A successor started from a completed session's context summary.
+ * A successor started from a completed session's summary or the application's seed.
  *
  * ``successor_session_id`` is a fork of ``source_session_id`` (its
  * ``parent_session_id``, with a ``session.forked`` event naming the source) that
@@ -24329,6 +24343,11 @@ export type SessionQueuedMessage = {
  * reading, below the bound. All three are ``None`` under turn-based selection,
  * which sets no bound. ``compacted_source`` is true when the source had to be
  * compacted first for the seed to fit.
+ *
+ * ``seed_source`` says who wrote what the successor starts from. For
+ * ``application`` it is the text given to ``roll_over_session``: ``summary_chars``
+ * is its length with Cayu's opening lines, ``carried_message_count`` is 0, and
+ * ``summarized_through`` is ``None``, since only the application knows what it covers.
  */
 export type SessionRollover = {
     /**
@@ -24352,6 +24371,10 @@ export type SessionRollover = {
      */
     context_tokens?: number | null;
     /**
+     * Seed Source
+     */
+    seed_source?: 'summary' | 'application';
+    /**
      * Source Session Id
      */
     source_session_id: string;
@@ -24362,7 +24385,7 @@ export type SessionRollover = {
     /**
      * Summarized Through
      */
-    summarized_through: number;
+    summarized_through: number | null;
     /**
      * Summary Chars
      */

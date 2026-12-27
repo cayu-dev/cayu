@@ -629,6 +629,16 @@ def add_session_parser(subparsers: Any) -> None:
             "returns the same successor."
         ),
     )
+    rollover_parser.add_argument(
+        "--seed-file",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "Start the successor from this file's text (UTF-8) instead of the session's "
+            "summary, which it then doesn't need. The model is told that the application "
+            "wrote it. Another text under the same --successor-id is refused."
+        ),
+    )
     from cayu.cli._read_targets import _positive_seconds
 
     rollover_target = rollover_parser.add_mutually_exclusive_group()
@@ -891,6 +901,12 @@ def _close_session(args: argparse.Namespace) -> int:
 
 
 def _roll_over_session(args: argparse.Namespace) -> int:
+    args.seed = None
+    if args.seed_file is not None:
+        try:
+            args.seed = args.seed_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("--seed-file must hold UTF-8 text.") from None
     if args.application is not None:
         rollover = _roll_over_cloud_session(args)
     else:
@@ -907,7 +923,8 @@ def _roll_over_session(args: argparse.Namespace) -> int:
     else:
         print(
             f"Rolled session {terminal_safe(rollover.source_session_id)} over into "
-            f"{terminal_safe(rollover.successor_session_id)}; its summary is "
+            f"{terminal_safe(rollover.successor_session_id)}; its "
+            f"{'summary' if rollover.seed_source == 'summary' else 'seed'} is "
             f"{rollover.summary_chars} characters."
             + (" The session was compacted first." if rollover.compacted_source else "")
             + (
@@ -937,7 +954,11 @@ def _roll_over_cloud_session(args: argparse.Namespace) -> SessionRollover:
     try:
         answer = api.mutate(
             f"/sessions/{quote(args.session_id, safe='')}/rollover",
-            {"successor_session_id": args.successor_id},
+            {
+                "successor_session_id": args.successor_id,
+                # An Agent on an earlier release refuses a key it doesn't know.
+                **({} if args.seed is None else {"seed": args.seed}),
+            },
             resource="session rollover",
         )
     except CayuApiNotFound:
@@ -981,6 +1002,7 @@ async def _roll_over_local_session(args: argparse.Namespace) -> SessionRollover:
             return await app.roll_over_session(
                 args.session_id,
                 successor_session_id=args.successor_id,
+                seed=args.seed,
             )
         except KeyError:
             raise ValueError(f"Session not found: {args.session_id}") from None

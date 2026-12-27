@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, NewType
 
 from cayu._validation import copy_durable_record
-from cayu.context.base import _COMPACTION_CHECKPOINT_KEY
+from cayu.context.base import _COMPACTION_CHECKPOINT_KEY, _COMPACTION_HANDOVER_KEY
 from cayu.messages import Message, detach_message
 from cayu.runtime import _model_target as model_target
 from cayu.sessions._execution_profile_rules import session_model_projection_cursor
@@ -231,12 +231,13 @@ def remap_model_positions_in_checkpoint(
                     remap(placement)
     compaction = updated.get(_COMPACTION_CHECKPOINT_KEY)
     if type(compaction) is dict:
-        cursor = compaction.get("compacted_transcript_cursor")
-        if type(cursor) is int and 0 <= cursor <= end:
-            compaction["compacted_transcript_cursor"] = 1 + max(
-                (mapped for position, mapped in position_map.items() if position < cursor),
-                default=-1,
-            )
-        elif type(cursor) is int:
-            compaction["compacted_transcript_cursor"] = -1
+        for name in ("compacted_transcript_cursor", _COMPACTION_HANDOVER_KEY):
+            cursor = compaction.get(name)
+            if type(cursor) is int and 0 <= cursor <= end:
+                compaction[name] = 1 + max(
+                    (mapped for position, mapped in position_map.items() if position < cursor),
+                    default=-1,
+                )
+            elif type(cursor) is int:
+                compaction[name] = -1
     return updated

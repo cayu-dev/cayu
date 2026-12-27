@@ -1391,7 +1391,10 @@ def _describes_whole_turn(
 def _describes_whole_history(
     manifest: ContextViewManifest, compaction: Any, messages: int | None
 ) -> bool:
-    """A history starts at row 0; a summary may stand for the rows before its suffix."""
+    """A history starts at row 0; a summary may stand for the rows before its suffix.
+
+    Handed over from an earlier session, it can also lead a suffix that starts at row 0.
+    """
     return (
         manifest.projection_schema == CONTEXT_VIEW_WHOLE_HISTORY
         and _counts(compaction, (*_FRONTIERS, *_HISTORY_COUNTS))
@@ -1399,7 +1402,7 @@ def _describes_whole_history(
         and compaction["input_frontier"] == 0
         and compaction["retained_output_frontier"] == manifest.transcript_cursor
         and compaction["retained_suffix_frontier"] <= manifest.transcript_cursor
-        and (compaction["retained_suffix_frontier"] == 0) == (compaction["state"] == "uncompacted")
+        and (compaction["retained_suffix_frontier"] == 0 or compaction["state"] == "compacted")
         and messages in {None, compaction["message_count"]}
     )
 

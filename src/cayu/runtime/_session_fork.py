@@ -383,6 +383,22 @@ def _validate_fork_source_checkpoint_state(
     return source_checkpoint
 
 
+def generated_fork_session_id(request: ForkSessionRequest) -> str:
+    """The id a prepared fork request without ``session_id`` gives its child."""
+
+    logical_fork_id = hashlib.sha256(
+        canonical_durable_json_bytes(
+            request.model_dump(mode="json", warnings=False),
+            "generated_session_fork_identity",
+        )
+    ).hexdigest()
+    return generate_child_session_id(
+        kind=ChildSessionKind.SESSION_FORK,
+        parent_session_id=request.source_session_id,
+        logical_spawn_id=logical_fork_id,
+    )
+
+
 def _prompt_fork_matches_prepared(existing: Session, prepared: Session) -> bool:
     return (
         existing.id,
@@ -1185,17 +1201,7 @@ class SessionFork:
         runtime_generated_session_id: str | None = None
         destination_session_id = request.session_id
         if destination_session_id is None:
-            logical_fork_id = hashlib.sha256(
-                canonical_durable_json_bytes(
-                    request.model_dump(mode="json", warnings=False),
-                    "generated_session_fork_identity",
-                )
-            ).hexdigest()
-            runtime_generated_session_id = generate_child_session_id(
-                kind=ChildSessionKind.SESSION_FORK,
-                parent_session_id=request.source_session_id,
-                logical_spawn_id=logical_fork_id,
-            )
+            runtime_generated_session_id = generated_fork_session_id(request)
             destination_session_id = runtime_generated_session_id
         if destination_session_id is not None:
             existing_descendant = await self.session_store.load(destination_session_id)

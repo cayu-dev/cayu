@@ -124,3 +124,30 @@ def test_rollover_route_refuses_a_running_session(tmp_path: Path) -> None:
         return [session.id for session in (await store.list_sessions()).sessions]
 
     assert _store_call(database, read) == ["daily-check"]
+
+
+def test_rollover_route_starts_from_the_callers_seed_and_refuses_another(tmp_path: Path) -> None:
+    database = tmp_path / "cayu.db"
+    seed_compacted_source(database)
+    path = "/api/sessions/daily-check/rollover"
+    body = {
+        "successor_session_id": "daily-check-2",
+        "seed": "Monday is checked. Next: Tuesday.",
+        "metadata": {"job": "checks"},
+    }
+    with TestClient(rollover_server(database)) as client:
+        first = client.post(path, json=body, auth=_AUTH)
+        assert first.status_code == 200, first.text
+        assert first.json()["seed_source"] == "application"
+        assert first.json()["summarized_through"] is None
+        assert client.post(path, json=body, auth=_AUTH).json() == first.json()
+
+        other = client.post(path, json={**body, "seed": "Another text."}, auth=_AUTH)
+        assert other.status_code == 409, other.text
+        assert "daily-check-2 already exists" in other.json()["detail"]
+        assert "Another text." not in other.text
+        blank = client.post(path, json={"seed": " "}, auth=_AUTH)
+        assert blank.status_code == 409, blank.text
+
+    successor = _store_call(database, lambda store: store.load("daily-check-2"))
+    assert successor.metadata["job"] == "checks"

@@ -391,7 +391,10 @@ the session's compaction summary and the messages after it, and you continue the
 successor. The seed must fit below the policy's compaction trigger (for the
 adaptive policy, the one it works out from the model's context window); when it
 doesn't, the session is compacted first, and when it still doesn't, the rollover
-is refused with `SuccessorContextTooLarge` naming the bound. Deep guide: [session forks](https://github.com/cayu-dev/cayu/blob/main/docs/session-forks.md).
+is refused with `SuccessorContextTooLarge` naming the bound.
+To start the successor from text your application wrote and checked instead of the
+summary, pass `seed=` (`--seed-file PATH` in the CLI).
+Deep guide: [session forks](https://github.com/cayu-dev/cayu/blob/main/docs/session-forks.md).
 
 ## Recurring work on a schedule
 
