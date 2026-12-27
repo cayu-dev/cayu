@@ -28,7 +28,7 @@ from cayu.runtime._session_control import TerminalFinalizationClaimHandoff
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
 from cayu.sessions._invocation_terminal_decision import InvocationTerminalDecision
 from cayu.sessions._terminal_evidence import interruption_request_id_from_payload
-from cayu.sessions.records import Session
+from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
 
 if TYPE_CHECKING:
@@ -605,6 +605,24 @@ class InterruptedRunFinalization:
                     )
                 checkpoint = await self._session_store.load_checkpoint(session.id)
                 shared_claim = _incomplete_recovery_claim_from_checkpoint(checkpoint)
+                if shared_claim is None and loaded_interrupted.status is SessionStatus.INTERRUPTING:
+                    # The stop's caller gave up its claim. Repair takes only a stop
+                    # that has ended, so this run ends it under a claim of its own.
+                    acquired = await self._finalization.claim_pending(
+                        session=loaded_interrupted, expected_payload=authenticated_payload
+                    )
+                    if isinstance(acquired, Event):
+                        return acquired
+                    if acquired is not None:
+                        for control in (
+                            acquired.process_control,
+                            acquired.transfer_failure,
+                            acquired.cancellation,
+                        ):
+                            if control is not None:
+                                await self._recovery.release_claim(session.id, acquired.claim_id)
+                                raise control
+                        shared_claim = (acquired.claim_id, acquired.claim_expires_at)
                 joined_claim = None
                 if shared_claim is not None:
                     joined_claim = await self._finalization.renew_claim(

@@ -2191,6 +2191,22 @@ class SessionFinalization:
         _mark_session_invocation_terminal_event(durable_event)
         return current, durable_event
 
+    async def _stop_ended_the_run(self, session: Session) -> bool:
+        """Whether the settled outcome is the one an interruption request elected.
+
+        The next admission retires it, so it is never an earlier run's.
+        """
+
+        settled = settled_invocation_terminal_decision_from_checkpoint(
+            await self.session_store.load_checkpoint(session.id)
+        )
+        return (
+            settled is not None
+            and settled.outcome is InvocationTerminalOutcome.INTERRUPTED
+            and settled.interruption_request_id is not None
+            and settled.session_instance_id == session.instance_id
+        )
+
     async def publish_interaction_transition(
         self,
         *,
@@ -2442,15 +2458,30 @@ class SessionFinalization:
                     to_status=to_status,
                     claim_id=expected_recovery_claim_id,
                 )
+            elif only_if_no_queued_messages:
+                transitioned = await self.session_store.transition_status_if_no_queued_messages(
+                    session.id,
+                    from_statuses={SessionStatus.RUNNING},
+                    to_status=to_status,
+                )
             else:
-                transitioned = (
-                    await self.session_store.transition_status_if_no_queued_messages(
-                        session.id,
-                        from_statuses={SessionStatus.RUNNING},
-                        to_status=to_status,
-                    )
-                    if only_if_no_queued_messages
-                    else await self.session_store.update_status(session.id, to_status)
+                # The interaction is closed, so only the status is left to write. It
+                # replaces neither a stop, where the run leaves that one to its own
+                # publication, nor the interruption that such a stop has become.
+                replaceable = from_statuses
+                if replaceable is None:
+                    replaceable = {*live_statuses, SessionStatus.PENDING, to_status}
+                    if to_status is SessionStatus.FAILED:
+                        replaceable.add(SessionStatus.COMPLETED)
+                        current = await self.session_store.load(session.id)
+                        if (
+                            current is not None
+                            and current.status is SessionStatus.INTERRUPTED
+                            and not await self._stop_ended_the_run(current)
+                        ):
+                            replaceable.add(SessionStatus.INTERRUPTED)
+                transitioned = await self.session_store.transition_status(
+                    session.id, from_statuses=replaceable, to_status=to_status
                 )
             return transitioned, None, True
 
@@ -2538,6 +2569,7 @@ class SessionFinalization:
                 from_statuses is None
                 and to_status is SessionStatus.FAILED
                 and loaded.status in {SessionStatus.COMPLETED, SessionStatus.INTERRUPTED}
+                and not await self._stop_ended_the_run(loaded)
             ):
                 # Environment finalization or a terminal hook can fail after the
                 # response interaction and its original session outcome are
@@ -4529,6 +4561,7 @@ class SessionFinalization:
                 "schema_version": 1,
                 "approval_id": pending_approval_to_clear.approval_id,
                 "tool_call_id": pending_approval_to_clear.tool_call_id,
+                "task_id": pending_approval_to_clear.task_id,
                 **tool_round_identity.payload(),
                 "decision": "limit_reached",
                 "requested_decision": requested_approval_decision.value,
@@ -5904,6 +5937,38 @@ class SessionFinalization:
         async with _close_delegated_event_stream(stream) as owned_stream:
             async for event in owned_stream:
                 yield event
+
+    async def transition_unless_stopped(
+        self,
+        session: Session,
+        *,
+        to_status: SessionStatus,
+        from_statuses: set[SessionStatus],
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        execution_profile: ExecutionProfileIdentity,
+        invocation_context: InvocationContext | None,
+    ) -> tuple[Session | None, list[Event]]:
+        """End a continuation's status, or finish the stop that moved the session.
+
+        A stop commits ``interrupting`` with its request and cascade markers, which
+        ``from_statuses`` leaves out. Its events come back in place of the session.
+        """
+        try:
+            transitioned = await self.session_store.transition_status(
+                session.id, from_statuses=from_statuses, to_status=to_status
+            )
+        except SessionStatusConflict as conflict:
+            stop = self.finalize_interruption_on_conflict(
+                conflict,
+                session_id=session.id,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+            )
+            return None, [event async for event in stop]
+        return transitioned, []
 
     async def finalize_interruption_on_conflict(
         self,

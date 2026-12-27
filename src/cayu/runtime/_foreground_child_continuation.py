@@ -191,7 +191,9 @@ async def deliver_foreground_child_terminal(
                 limit=1,
             )
         )
-        if terminal_interaction:
+        if terminal_interaction or parent.status is SessionStatus.FAILED:
+            # A parent that failed after it took the result does not continue. Its own
+            # failure, which recovery finishes, leaves the interaction open.
             return True
         if has_active_tasks(parent.id) or has_active_tasks(child.id):
             return False

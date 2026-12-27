@@ -166,10 +166,11 @@ from cayu.runtime._continuation_task_failure import (
     ApprovalTaskFailureIdentity,
     approval_failure_event_id,
     approval_task_failure_payload,
-    approval_task_failure_receipt_matches,
-    approval_task_terminalization_idempotency_key,
-    approval_task_terminalization_request,
-    load_direct_task_failure_replay,
+    closed_approval_failure_identity,
+    closed_approval_failure_is_unfinished,
+    closed_approval_task_failure,
+    closed_approval_task_id,
+    load_durable_approval_failure_event,
 )
 from cayu.runtime._deadline_manual_settlement import ManualUserInputDeadlineSettlement
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
@@ -192,6 +193,7 @@ from cayu.runtime._event_writer import (
 )
 from cayu.runtime._execution_profile_classification import ExecutionProfileClassifier
 from cayu.runtime._execution_profile_continuation import ExecutionProfileContinuation
+from cayu.runtime._failure_ownership import live_failure_owner
 from cayu.runtime._foreground_child_wait import (
     ForegroundChildActionRequired,
     event_with_foreground_child_wait_authority,
@@ -235,7 +237,6 @@ from cayu.runtime._manual_recovery_publication import (
 )
 from cayu.runtime._paused_tool_round import ApprovalRoundPause, PausedToolRound, UserInputRoundPause
 from cayu.runtime._pending_profile_adoption import (
-    CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES,
     PendingProfileAdoption,
     adopted_pause_profile_fingerprints,
     approval_deferred_component_classes,
@@ -432,7 +433,6 @@ from cayu.sessions.recovery import (
     _incomplete_recovery_claim_from_checkpoint,
 )
 from cayu.sessions.store import SessionStore
-from cayu.tasks._terminalization import _terminalize_claimed_task
 from cayu.tasks.records import Task, TaskClaimLost
 from cayu.tasks.store import TaskStore
 from cayu.tools import _argument_publication as tool_argument_publication
@@ -488,15 +488,6 @@ def _environment_factory_resolution_error_payload(
 
 
 logger = logging.getLogger(__name__)
-
-
-def _approval_failure_identity(request: ToolApprovalRequest) -> ApprovalTaskFailureIdentity:
-    return ApprovalTaskFailureIdentity(
-        approval_id=request.approval_id,
-        tool_round_id=request.tool_round_id,
-        tool_call_id=request.tool_call_id,
-        resolution_request_digest=approval_support.approval_resolution_request_digest(request),
-    )
 
 
 def _task_cancellation_count() -> int:
@@ -578,7 +569,9 @@ class RecoveryCoordinator:
         self._provider_disposition = provider_disposition
         self._incomplete_recovery = incomplete_recovery
         # Recovery settles a closed approval the profile refuses through the same path.
-        incomplete_recovery.bind_closed_approval_failure(self._finish_closed_approval_failure)
+        incomplete_recovery.bind_closed_approval_failure(
+            self._finish_closed_approval_failure, terminal_events=terminal_event_publication
+        )
         self._session_store = session_store
         self._require_participant_execution = require_participant_execution
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
@@ -2283,87 +2276,31 @@ class RecoveryCoordinator:
             if before_mutation is not None:
                 await before_mutation()
             closure_event = closure_records[0].event
-            identity = _approval_failure_identity(request)
+            identity = closed_approval_failure_identity(close_receipt.intent)
             current_session = await self._recovery_ownership.require_session(loaded_session.id)
-            task_failure_durable = bool(
-                task_id is not None
-                and (
-                    (
-                        request.task_worker_id is not None
-                        and await self._approval_task_failure_receipt_is_durable(
-                            task_id=task_id,
-                            task_worker_id=request.task_worker_id,
-                            task_handoff_id=request.task_handoff_id,
-                            session=current_session,
-                            identity=identity,
-                        )
-                    )
-                    or (
-                        request.task_worker_id is None
-                        and await self._direct_approval_task_failure_is_durable(
-                            task_id=task_id,
-                            session=current_session,
-                            identity=identity,
-                        )
-                    )
+            # This only reads how the approval ended. Finishing a failure takes the
+            # session, which another turn may hold by now, so recovery alone does it.
+            if await closed_approval_failure_is_unfinished(
+                self._session_store,
+                session=current_session,
+                identity=identity,
+                closure_event=closure_event,
+            ):
+                raise SessionStatusConflict(
+                    "The tool approval closed and the session then failed, but that failure "
+                    "is not published yet. If the process that was publishing it is gone, "
+                    "recover_incomplete_session(...) finishes it."
                 )
+            published_failure = await load_durable_approval_failure_event(
+                self._session_store, session=current_session, identity=identity
             )
-            if task_failure_durable:
-                await self._ensure_session_environment(current_session)
-                yield closure_event
-                registered_agent = self._resolve_registered_agent(current_session.agent_name)
-                registered_environment = self._resolve_registered_environment(
-                    current_session.environment_name
-                )
-                registered_provider = self._resolve_registered_provider(
-                    current_session.provider_name
-                )
-                checkpoint = await self._session_store.load_checkpoint(current_session.id)
-                budget_policy_snapshot = copy_budget_policy(self._resolve_budget_policy())
-                execution_profile_snapshot = await self._execution_profile_continuation.validate(
-                    session=current_session,
-                    checkpoint=checkpoint,
-                    registered_agent=registered_agent,
-                    registered_provider=registered_provider,
-                    budget_policy=budget_policy_snapshot,
-                    require_open_interaction=False,
-                    record_rejection=False,
-                    # An approval may have closed under deferred classes that no
-                    # longer match; finishing its failure reads none of them.
-                    deferred_component_classes=CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES,
-                )
-                invocation_context = reconstruct_invocation_context(
-                    runtime_hooks=self._runtime_hooks,
-                    loop_policies=self._loop_policies,
-                    session=current_session,
-                    execution_profile_snapshot=execution_profile_snapshot,
-                    registered_agent=registered_agent,
-                    registered_provider=registered_provider,
-                    registered_environment=registered_environment,
-                    budget_policy=budget_policy_snapshot,
-                )
-                async for event in self._finish_closed_approval_failure(
-                    identity=identity,
-                    fail_task=self._closed_approval_task_failure(
-                        request=request,
-                        identity=identity,
-                        task_id=task_id,
-                        session=current_session,
-                    ),
-                    session=current_session,
-                    closure_event=closure_event,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    execution_profile=invocation_context.profile,
-                    invocation_context=invocation_context,
-                ):
-                    yield event
-                return
             await self._restore_closed_foreground_gate_policies(
                 current_session, request, close_receipt
             )
             await self._deferred_input.materialize_for_receipt(close_receipt)
             yield closure_event
+            if published_failure is not None:
+                yield published_failure
             return
 
         checkpoint = await self._session_store.load_checkpoint(loaded_session.id)
@@ -3619,6 +3556,16 @@ class RecoveryCoordinator:
                     "Pre-interaction prerelease recovery state is unsupported."
                 )
             await before_mutation()
+        if await live_failure_owner(
+            self._session_store,
+            loaded_session,
+            environment_lifecycle=self._environment_lifecycle,
+            exclude_current_control_task=True,
+        ):
+            # Its missing terminal evidence is not lost, so nothing here repairs it.
+            raise SessionRunFenced(
+                "The previous invocation still owns terminal hooks or trailing cleanup."
+            )
         if (
             loaded_session.status in _RECOVERY_RESUMABLE_SESSION_STATUSES
             and not pending_operator_interruption
@@ -4925,9 +4872,22 @@ class RecoveryCoordinator:
                         payload["tool_name"] = exc.tool_name
                     if isinstance(exc, resume_ledger.ToolCallEvidenceConflict):
                         payload[tool_call_evidence.TOOL_EVIDENCE_CONFLICT_PAYLOAD_KEY] = True
-                session = await self._session_store.update_status(
-                    session.id, SessionStatus.INTERRUPTED
+                # A stop keeps ``interrupting`` until its own finalization ends it, also
+                # one that superseded this answer.
+                paused, stop_events = await self._session_finalization.transition_unless_stopped(
+                    session,
+                    to_status=SessionStatus.INTERRUPTED,
+                    from_statuses=set(SessionStatus) - {SessionStatus.INTERRUPTING},
+                    registered_agent=registered_agent,
+                    registered_environment=environment.registered_environment,
+                    execution_profile=execution_profile_snapshot.profile,
+                    invocation_context=environment.invocation_context,
                 )
+                if paused is None:
+                    for event in stop_events:
+                        yield event
+                    return
+                session = paused
                 interrupted_event = Event(
                     type=EventType.SESSION_INTERRUPTED,
                     session_id=session.id,
@@ -5019,6 +4979,7 @@ class RecoveryCoordinator:
         )
         pending_approval_cleared = False
         clear_event: Event | None = None
+        close_intent: dict[str, Any] | None = None
         tool_outcomes: list[runtime_records.ToolCallOutcome] = []
         round_owner: DurableToolRound | None = None
         expired = False
@@ -5903,6 +5864,7 @@ class RecoveryCoordinator:
                     "schema_version": 1,
                     "approval_id": pending_approval.approval_id,
                     "tool_call_id": pending_approval.tool_call_id,
+                    "task_id": pending_approval.task_id,
                     **tool_round_identity.payload(),
                     "decision": request.decision.value,
                     "requested_decision": original_resolution_decision.value,
@@ -5956,6 +5918,7 @@ class RecoveryCoordinator:
             if len(prepared_events) != 1:
                 raise AssertionError("Approval closure must publish one checkpoint event.")
             clear_event = prepared_events[0]
+            close_intent = prepared_close.request.intent
             close_cancellation = await round_owner.commit_continuation_close(
                 approval_publication.publish_approval_with_exact_replay(
                     prepared_close,
@@ -6026,13 +5989,15 @@ class RecoveryCoordinator:
             )
             if manual_recovery is None and not pending_approval_cleared:
                 try:
-                    clear_event = await self._load_exact_approval_close_event(
+                    exact_close = await self._load_exact_approval_close(
                         session_id=session.id,
                         approval=pending_approval,
                         requested_decision=original_resolution_decision,
                         resolution_request_digest=resolution_request_digest,
                     )
-                    pending_approval_cleared = clear_event is not None
+                    if exact_close is not None:
+                        clear_event, close_intent = exact_close
+                        pending_approval_cleared = True
                 except Exception as receipt_error:
                     exc.add_note(
                         "Exact approval-close receipt reconciliation failed; the approval "
@@ -6041,27 +6006,24 @@ class RecoveryCoordinator:
                     )
 
             if manual_recovery is not None or not pending_approval_cleared:
-                try:
-                    # A requested interruption commits ``interrupting`` with its
-                    # request and cascade markers, so that status is not replaced.
-                    # Every other status is, as the continuation's own stops may
-                    # have moved it before they failed.
-                    session = await self._session_store.transition_status(
-                        session.id,
-                        from_statuses=set(SessionStatus) - {SessionStatus.INTERRUPTING},
-                        to_status=SessionStatus.INTERRUPTED,
-                    )
-                except SessionStatusConflict as conflict:
-                    async for event in self._session_finalization.finalize_interruption_on_conflict(
-                        conflict,
-                        session_id=session.id,
-                        registered_agent=registered_agent,
-                        registered_environment=environment.registered_environment,
-                        execution_profile=execution_profile_snapshot.profile,
-                        invocation_context=environment.invocation_context,
-                    ):
+                # A requested interruption commits ``interrupting`` with its
+                # request and cascade markers, so that status is not replaced.
+                # Every other status is, as the continuation's own stops may
+                # have moved it before they failed.
+                paused, stop_events = await self._session_finalization.transition_unless_stopped(
+                    session,
+                    to_status=SessionStatus.INTERRUPTED,
+                    from_statuses=set(SessionStatus) - {SessionStatus.INTERRUPTING},
+                    registered_agent=registered_agent,
+                    registered_environment=environment.registered_environment,
+                    execution_profile=execution_profile_snapshot.profile,
+                    invocation_context=environment.invocation_context,
+                )
+                if paused is None:
+                    for event in stop_events:
                         yield event
                     return
+                session = paused
                 payload = {
                     **_continuation_failure_payload(
                         exc,
@@ -6104,17 +6066,20 @@ class RecoveryCoordinator:
                     yield event
                 return
 
-            if clear_event is None:
+            if clear_event is None or close_intent is None:
                 raise RuntimeError(
                     "Closed approval failure lost its deterministic closure event."
                 ) from exc
-            identity = _approval_failure_identity(request)
+            # The request can be an expiry denial, a projection kept for a child, or a manual
+            # recovery of another call of the round. Only the close names the failure.
+            identity = closed_approval_failure_identity(close_intent)
             async for event in self._finish_closed_approval_failure(
                 identity=identity,
-                fail_task=self._closed_approval_task_failure(
+                fail_task=closed_approval_task_failure(
+                    self._task_store,
                     request=request,
                     identity=identity,
-                    task_id=pending_approval.task_id,
+                    task_id=closed_approval_task_id(close_intent),
                     session=session,
                 ),
                 session=session,
@@ -6130,15 +6095,15 @@ class RecoveryCoordinator:
                 round_owner.finish_dispatch()
                 round_owner.finish_continuation_timing()
 
-    async def _load_exact_approval_close_event(
+    async def _load_exact_approval_close(
         self,
         *,
         session_id: str,
         approval: PendingToolApproval,
         requested_decision: ToolApprovalDecision,
         resolution_request_digest: str,
-    ) -> Event | None:
-        """Load the exact closure event after proving its atomic receipt."""
+    ) -> tuple[Event, dict[str, Any]] | None:
+        """Load the exact closure event and intent after proving their atomic receipt."""
 
         receipt = await self._session_store.load_runtime_publication_receipt(
             session_id,
@@ -6191,167 +6156,7 @@ class RecoveryCoordinator:
             raise SessionRuntimePublicationConflict(
                 "Approval-close event conflicts with its durable receipt."
             )
-        return copy_event(event)
-
-    async def _approval_task_failure_receipt_is_durable(
-        self,
-        *,
-        task_id: str,
-        task_worker_id: str,
-        task_handoff_id: str | None,
-        session: Session,
-        identity: ApprovalTaskFailureIdentity,
-    ) -> bool:
-        if self._task_store is None or not self._task_store.supports_idempotent_terminalization:
-            return False
-        receipt = await self._task_store.load_task_terminalization_receipt(
-            task_id,
-            approval_task_terminalization_idempotency_key(
-                task_id=task_id,
-                session_id=session.id,
-                identity=identity,
-            ),
-        )
-        task = await self._task_store.load_task(task_id)
-        return approval_task_failure_receipt_matches(
-            receipt=receipt,
-            task=task,
-            task_id=task_id,
-            task_worker_id=task_worker_id,
-            task_handoff_id=task_handoff_id,
-            session_id=session.id,
-            session_instance_id=session.instance_id,
-            identity=identity,
-        )
-
-    async def _direct_approval_task_failure_is_durable(
-        self,
-        *,
-        task_id: str,
-        session: Session,
-        identity: ApprovalTaskFailureIdentity,
-    ) -> bool:
-        if self._task_store is None:
-            return False
-        task = await load_direct_task_failure_replay(
-            self._task_store,
-            task_id=task_id,
-            session_id=session.id,
-            session_instance_id=session.instance_id,
-            expected_error=approval_task_failure_payload(
-                session_id=session.id,
-                identity=identity,
-            ),
-            claimed_terminalization_idempotency_key=(
-                approval_task_terminalization_idempotency_key(
-                    task_id=task_id,
-                    session_id=session.id,
-                    identity=identity,
-                )
-            ),
-        )
-        return task is not None
-
-    async def _approval_failure_effect_is_durable(
-        self,
-        *,
-        session: Session,
-        identity: ApprovalTaskFailureIdentity,
-    ) -> Event | None:
-        records = await self._session_store.query_events(
-            EventQuery(
-                session_id=session.id,
-                event_id=approval_failure_event_id(identity, "session_failed"),
-                limit=2,
-            )
-        )
-        if not records:
-            return None
-        if len(records) != 1:
-            raise SessionRuntimePublicationConflict(
-                "Approval failure has duplicate terminal session evidence."
-            )
-        event = records[0].event
-        expected_payload = approval_task_failure_payload(
-            session_id=session.id,
-            identity=identity,
-        )
-        if (
-            event.type is not EventType.SESSION_FAILED
-            or event.session_id != session.id
-            or event.interaction_id is not None
-            or event.payload.get("error") != expected_payload["message"]
-            or event.payload.get("error_type") != expected_payload["type"]
-            or any(
-                event.payload.get(field_name) != expected_payload[field_name]
-                for field_name in (
-                    "approval_id",
-                    "tool_round_id",
-                    "tool_call_id",
-                    "resolution_request_digest",
-                )
-            )
-        ):
-            raise SessionRuntimePublicationConflict(
-                "Approval failure terminal evidence conflicts with its resolution identity."
-            )
-        current = await self._session_store.load(session.id)
-        if current is None or current.status is not SessionStatus.FAILED:
-            raise SessionRuntimePublicationConflict(
-                "Approval failure event exists without terminal session state."
-            )
-        return copy_event(event)
-
-    def _closed_approval_task_failure(
-        self,
-        *,
-        request: ToolApprovalRequest,
-        identity: ApprovalTaskFailureIdentity,
-        task_id: str | None,
-        session: Session,
-    ) -> Callable[[], Awaitable[Task]] | None:
-        """Fail the approval's task as the resolving owner, or replay that failure."""
-
-        if task_id is None:
-            return None
-
-        async def fail_task() -> Task:
-            task_store = self._task_store
-            if task_store is None:
-                raise RuntimeError("Attached approval failure requires a task store.")
-            if request.task_worker_id is not None:
-                return await _terminalize_claimed_task(
-                    task_store,
-                    approval_task_terminalization_request(
-                        task_id=task_id,
-                        task_worker_id=request.task_worker_id,
-                        task_handoff_id=request.task_handoff_id,
-                        session_id=session.id,
-                        identity=identity,
-                    ),
-                )
-            failure_payload = approval_task_failure_payload(
-                session_id=session.id, identity=identity
-            )
-            task = await load_direct_task_failure_replay(
-                task_store,
-                task_id=task_id,
-                session_id=session.id,
-                session_instance_id=session.instance_id,
-                expected_error=failure_payload,
-                claimed_terminalization_idempotency_key=(
-                    approval_task_terminalization_idempotency_key(
-                        task_id=task_id,
-                        session_id=session.id,
-                        identity=identity,
-                    )
-                ),
-            )
-            if task is not None:
-                return task
-            return await task_store.fail_task(task_id, failure_payload, worker_id=None)
-
-        return fail_task
+        return copy_event(event), receipt.intent
 
     async def _finish_closed_approval_failure(
         self,
@@ -6371,11 +6176,17 @@ class RecoveryCoordinator:
         before the session fails; ``None`` when the approval has no task.
         """
 
-        durable_terminal_event = await self._approval_failure_effect_is_durable(
+        durable_terminal_event = await load_durable_approval_failure_event(
+            self._session_store,
             session=session,
             identity=identity,
         )
         if durable_terminal_event is not None:
+            current = await self._recovery_ownership.require_session(session.id)
+            if current.status is not SessionStatus.FAILED:
+                raise SessionRuntimePublicationConflict(
+                    "Approval failure event exists without terminal session state."
+                )
             async for event in self._terminal_event_publication.publish_recovered(
                 RecoveryTerminalEventRequest(
                     event=durable_terminal_event,
@@ -6395,6 +6206,24 @@ class RecoveryCoordinator:
             session_id=session.id,
             identity=identity,
         )
+        # The session decides between this failure and a stop, so it moves before the
+        # task fails. ``failed`` is this failure's own status, left by an owner that
+        # was lost here, which recovery finishes.
+        failed, stop_events = await self._session_finalization.transition_unless_stopped(
+            session,
+            to_status=SessionStatus.FAILED,
+            from_statuses={SessionStatus.RUNNING, SessionStatus.FAILED},
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+            execution_profile=execution_profile,
+            invocation_context=invocation_context,
+        )
+        if failed is None:
+            for event in stop_events:
+                yield event
+            return
+        session = failed
+        task_events: list[Event] = []
         if fail_task is not None:
             task = await fail_task()
             task_failed_template = _recovery_task_event(
@@ -6433,9 +6262,7 @@ class RecoveryCoordinator:
                 )
             )
             persisted_task_failed = await self._event_writer.persist_exact_replay(task_failed)
-            yield (await self._event_writer.fan_out_persisted([persisted_task_failed]))[0]
-
-        session = await self._session_store.update_status(session.id, SessionStatus.FAILED)
+            task_events = await self._event_writer.fan_out_persisted([persisted_task_failed])
         session_failed = event_with_runtime_generated_id(
             event_with_runtime_payload_authority(
                 Event(
@@ -6459,6 +6286,7 @@ class RecoveryCoordinator:
                 "tool_call_id",
             )
         )
+        held: list[Event] | None = task_events
         async for event in self._terminal_event_publication.publish_recovered(
             RecoveryTerminalEventRequest(
                 event=session_failed,
@@ -6470,7 +6298,16 @@ class RecoveryCoordinator:
                 invocation_context=invocation_context,
             )
         ):
-            yield event
+            # Nothing is yielded before the session's own event is durable, or a
+            # consumer that closes the stream there would cut that event off.
+            if held is None:
+                yield event
+                continue
+            held.append(event)
+            if event.type is EventType.SESSION_FAILED:
+                ready, held = held, None
+                for held_event in ready:
+                    yield held_event
 
     async def _publish_tool_approval_granted_once(
         self,
@@ -6760,10 +6597,20 @@ class RecoveryCoordinator:
                 async for event in preparation:
                     yield event
             if environment.error is not None:
-                session = await self._session_store.update_status(
-                    session.id,
-                    SessionStatus.INTERRUPTED,
+                paused, stop_events = await self._session_finalization.transition_unless_stopped(
+                    session,
+                    to_status=SessionStatus.INTERRUPTED,
+                    from_statuses={session.status},
+                    registered_agent=registered_agent,
+                    registered_environment=environment.registered_environment,
+                    execution_profile=execution_profile_snapshot.profile,
+                    invocation_context=environment.invocation_context,
                 )
+                if paused is None:
+                    for event in stop_events:
+                        yield event
+                    return
+                session = paused
                 async for event in self._terminal_event_publication.publish_recovered(
                     RecoveryTerminalEventRequest(
                         event=event_with_execution_profile_authority(
@@ -6966,11 +6813,6 @@ class RecoveryCoordinator:
                 SessionStatus.INTERRUPTING,
                 SessionStatus.INTERRUPTED,
             }:
-                if current_session.status is SessionStatus.INTERRUPTING:
-                    current_session = await self._session_store.update_status(
-                        session.id,
-                        SessionStatus.INTERRUPTED,
-                    )
                 async for event in self._session_finalization.interrupt_recovery(
                     RecoveryInterruptionRequest(
                         session=current_session,
@@ -6984,7 +6826,9 @@ class RecoveryCoordinator:
                     yield event
                 authoritative_failure = None
                 return
-            await self._session_store.update_status(session.id, loaded_session.status)
+            await self._restore_status_after_failed_manual_recovery(
+                session, restored_status=loaded_session.status
+            )
             raise
         except BaseExceptionGroup as exc:
             authoritative_failure = exc
@@ -7161,25 +7005,20 @@ class RecoveryCoordinator:
                 async for event in preparation:
                     yield event
             if environment.error is not None:
-                try:
-                    session = await self._session_store.transition_status(
-                        session.id,
-                        from_statuses={session.status},
-                        to_status=SessionStatus.INTERRUPTED,
-                    )
-                except SessionStatusConflict as conflict:
-                    # An operator interruption accepted while the environment was
-                    # reconnecting keeps its status, request and cascade markers.
-                    async for event in self._session_finalization.finalize_interruption_on_conflict(
-                        conflict,
-                        session_id=session.id,
-                        registered_agent=registered_agent,
-                        registered_environment=environment.registered_environment,
-                        execution_profile=execution_profile_snapshot.profile,
-                        invocation_context=environment.invocation_context,
-                    ):
+                paused, stop_events = await self._session_finalization.transition_unless_stopped(
+                    session,
+                    to_status=SessionStatus.INTERRUPTED,
+                    from_statuses={session.status},
+                    registered_agent=registered_agent,
+                    registered_environment=environment.registered_environment,
+                    execution_profile=execution_profile_snapshot.profile,
+                    invocation_context=environment.invocation_context,
+                )
+                if paused is None:
+                    for event in stop_events:
                         yield event
                     return
+                session = paused
                 async for event in self._terminal_event_publication.publish_recovered(
                     RecoveryTerminalEventRequest(
                         event=Event(

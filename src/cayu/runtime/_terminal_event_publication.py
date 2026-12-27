@@ -1097,6 +1097,49 @@ class TerminalEventPublication:
             for hook_event in hook_events:
                 yield hook_event
 
+    async def hooks_left_to_run(
+        self,
+        *,
+        phase: RuntimeHookPhase,
+        session: Session,
+        terminal_event: Event,
+        registered_agent: runtime_records.RegisteredAgentState,
+    ) -> bool:
+        """Whether a replay of the stored event would run a hook that nobody started.
+
+        A hook that started and left no outcome is never repeated, and holds the later ones.
+        """
+
+        for registered_hook, scope, hook_index in self._ordered_terminal_runtime_hooks(
+            registered_agent=registered_agent, invocation_context=None
+        ):
+            if not _runtime_hook_supports_phase(hook=registered_hook.hook, phase=phase):
+                continue
+            stored = [
+                bool(
+                    await self.session_store.query_events(
+                        EventQuery(
+                            session_id=session.id,
+                            event_id=_terminal_runtime_hook_event_id(
+                                session=session,
+                                terminal_event=terminal_event,
+                                phase=phase,
+                                scope=scope,
+                                hook_index=hook_index,
+                                outcome=outcome,
+                            ),
+                            limit=1,
+                        )
+                    )
+                )
+                for outcome in ("started", "completed", "failed")
+            ]
+            if not stored[0]:
+                return True
+            if not any(stored[1:]):
+                return False
+        return False
+
     async def hooks_are_settled(
         self,
         *,

@@ -158,10 +158,17 @@ class StreamInterruptPoll:
 _PROCESS_SESSION_CONTROLS: weakref.WeakSet[SessionControl[Any]] = weakref.WeakSet()
 
 
-def process_has_active_session(session_id: str) -> bool:
+def process_has_active_session(
+    session_id: str, *, exclude_current_control_task: bool = False
+) -> bool:
     """Whether any application in this process is still running ``session_id``."""
 
-    return any(control.has_active_tasks(session_id) for control in tuple(_PROCESS_SESSION_CONTROLS))
+    return any(
+        control.has_active_tasks(
+            session_id, exclude_current_control_task=exclude_current_control_task
+        )
+        for control in tuple(_PROCESS_SESSION_CONTROLS)
+    )
 
 
 class SessionControl(Generic[UsageTrackerT]):

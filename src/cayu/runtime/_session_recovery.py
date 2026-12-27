@@ -1230,6 +1230,7 @@ class SessionRecovery:
             for action in (
                 IncompleteSessionRecoveryAction.TERMINALIZED_ZERO_WORK,
                 IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,
+                IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,
                 IncompleteSessionRecoveryAction.SKIPPED_UNREGISTERED_AGENT,
             )
         ):

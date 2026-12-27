@@ -604,10 +604,6 @@ def test_a_stop_inside_an_approval_pause_write_ends_as_a_stop_at_any_other_await
             unread = {"run"}
         assert pausing == {name: seen for name, seen in ordinary.items() if name in pausing}
         assert ordinary.keys() - pausing.keys() - unread == (set() if resume_from else {"resumed"})
-        if (start, fault) == ("second_approval", "publication_fails"):
-            # No stop ends well here: resolving an approval fails the session itself.
-            assert ordinary["status"] is SessionStatus.FAILED
-            return
         published = [
             EventType.TOOL_CALL_FAILED,
             EventType.INTERACTION_INTERRUPTED,

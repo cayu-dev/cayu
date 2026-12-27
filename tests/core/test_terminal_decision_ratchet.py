@@ -80,6 +80,7 @@ _RAW_STATUS_WRITES = frozenset(
         "transition_status",
         "transition_status_and_checkpoint",
         "transition_status_if_no_queued_messages",
+        "transition_unless_stopped",
     }
 )
 
@@ -92,6 +93,8 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
         "SessionFinalization._transition_status_under_terminal_finalization_claim": 1,
         "SessionFinalization.publish_closed_interaction_terminal_decision": 1,
         "SessionFinalization.publish_interaction_transition": 5,
+        # The conditional write itself; each of its callers is counted below.
+        "SessionFinalization.transition_unless_stopped": 1,
         # Abandonment under its own claim; the abandoned-session sweep repeats it.
         "SessionFinalization.finalize_abandoned_session_run": 1,
         "SessionFinalization.finalize_abandoned_without_registered_runtime": 1,
@@ -135,7 +138,7 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
         "RecoveryCoordinator.continue_tool_approval_resolution": 1,
         "RecoveryCoordinator.continue_user_input_resolution": 1,
         "RecoveryCoordinator.recover_tool_approval": 1,
-        "RecoveryCoordinator.recover_user_input": 3,
+        "RecoveryCoordinator.recover_user_input": 1,
         # The restore of a status read before the failure, moved out of
         # recover_tool_approval (compare and set against the recovery's own status).
         "RecoveryCoordinator._restore_status_after_failed_manual_recovery": 1,

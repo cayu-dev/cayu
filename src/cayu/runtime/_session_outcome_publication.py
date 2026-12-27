@@ -201,9 +201,7 @@ _ResultT = TypeVar("_ResultT")
 # Incomplete-session recovery interrupts the session for an approval that the round's
 # recovery wrote, and a stop or a close then retires it. Nothing moves a failed session
 # on from an external-event wait, a question or a sleep, so their failure is claimed.
-_OPEN_AFTER_A_LATE_FAILURE = frozenset(
-    {"tool_recovery", "waiting_on_child_action", "tool_approval"}
-)
+_OPEN_AFTER_A_FAILURE = frozenset({"tool_recovery", "waiting_on_child_action", "tool_approval"})
 
 
 @dataclass(slots=True)
@@ -1233,7 +1231,6 @@ class SessionOutcomePublication:
         # has only the decision, which does not say that input is still held back.
         await materialize_deferred_messages_after_failure()
         task_start_error: Exception | None = None
-        starts_task_late = False
         if (
             not state.task_started
             and not state.task_start_attempted
@@ -1243,7 +1240,6 @@ class SessionOutcomePublication:
             # Start the task before the claim below, which only a started task's
             # failure takes. Failing it unclaimed would let a stop commit between
             # the two stores' writes.
-            starts_task_late = True
             try:
                 task_start_event = await self.start_linked_task_if_needed(
                     context, only_if_exists=True
@@ -1270,13 +1266,12 @@ class SessionOutcomePublication:
             failure_checkpoint = await _despite_a_store_error(
                 lambda: self.session_store.load_checkpoint(state.session.id)
             )
-            if starts_task_late:
-                # A claimed failure closes the interaction. One that something can still
-                # take up is paused by the transition below instead.
-                pending_kind = _pending_interaction_action_kind(
-                    failure_checkpoint, run_epoch=state.session.run_epoch
-                )
-                claims_failure = pending_kind not in _OPEN_AFTER_A_LATE_FAILURE
+            # A claimed failure closes the interaction. One that something can still
+            # take up is paused by the transition below instead.
+            pending_kind = _pending_interaction_action_kind(
+                failure_checkpoint, run_epoch=state.session.run_epoch
+            )
+            claims_failure = pending_kind not in _OPEN_AFTER_A_FAILURE
         if claims_failure:
             if (
                 runtime_failure_identity is None
@@ -1393,6 +1388,72 @@ class SessionOutcomePublication:
                     return
                 raise
         task_failure_error = task_start_error if failure_terminal_decision is None else None
+        # A claim has already refused every stop. Without one the session's own transition
+        # decides between this failure and a stop, so it comes before the task's failure.
+        if payload is None:
+            payload = build_session_failure_payload()
+        if task_failure_error is not None:
+            payload.update(
+                task_update_error_payload(
+                    task_failure_error,
+                    redactor=self._secret_redactor,
+                )
+            )
+        if isinstance(exc, ExecutionDeadlineExceeded):
+            payload["execution_deadline"] = exc.diagnostics
+        session_failed_event = Event(
+            type=EventType.SESSION_FAILED,
+            session_id=state.session.id,
+            agent_name=registered_agent.spec.name,
+            environment_name=environment_name,
+            payload=payload,
+        )
+        failure_decision: InvocationTerminalDecision | None = None
+        if failure_terminal_decision is None:
+            try:
+                (
+                    state.session,
+                    interaction_failed_event,
+                    _,
+                ) = await self._session_finalization.publish_sibling_interaction_transition(
+                    session=state.session,
+                    invocation_context=invocation_context,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    environment_name=environment_name,
+                    to_status=SessionStatus.FAILED,
+                    run_publishes_stop=True,
+                    observed_at=failure_interaction_observed_at,
+                    event_id=(
+                        None
+                        if runtime_failure_identity is None
+                        else runtime_task_failure_event_id(
+                            runtime_failure_identity,
+                            "interaction_failed",
+                        )
+                    ),
+                    execution_profile=execution_profile,
+                    model_completion_failure=exc,
+                    # A linked task's failure keeps the event identities its task carries.
+                    owed_outcome=(
+                        await prepared_outcome(
+                            context, session_failed_event, self._session_finalization
+                        )
+                        if runtime_failure_identity is None
+                        else None
+                    ),
+                )
+            except ModelCompletionBudgetSettlementPending as accounting_pending:
+                _raise_primary_with_secondary_failure(
+                    exc,
+                    accounting_pending,
+                    group_message=("Session failure and model-completion budget recovery fence."),
+                )
+            failure_decision = _decided_by(state, interaction_failed_event)
+            if context.on_outcome_decided is not None:
+                context.on_outcome_decided()
+            if interaction_failed_event is not None:
+                yield interaction_failed_event
         if (
             state.task_started
             and not state.task_finished
@@ -1496,70 +1557,14 @@ class SessionOutcomePublication:
                 task_failure_error,
                 group_message=("Session failure and linked task terminalization failure."),
             )
-        if payload is None:
-            payload = build_session_failure_payload()
-        if task_failure_error is not None:
+        if task_failure_error is not None and task_failure_error is not task_start_error:
             payload.update(
                 task_update_error_payload(
                     task_failure_error,
                     redactor=self._secret_redactor,
                 )
             )
-        if isinstance(exc, ExecutionDeadlineExceeded):
-            payload["execution_deadline"] = exc.diagnostics
-        session_failed_event = Event(
-            type=EventType.SESSION_FAILED,
-            session_id=state.session.id,
-            agent_name=registered_agent.spec.name,
-            environment_name=environment_name,
-            payload=payload,
-        )
-        failure_decision: InvocationTerminalDecision | None = None
-        if failure_terminal_decision is None:
-            try:
-                (
-                    state.session,
-                    interaction_failed_event,
-                    _,
-                ) = await self._session_finalization.publish_sibling_interaction_transition(
-                    session=state.session,
-                    invocation_context=invocation_context,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    environment_name=environment_name,
-                    to_status=SessionStatus.FAILED,
-                    run_publishes_stop=True,
-                    observed_at=failure_interaction_observed_at,
-                    event_id=(
-                        None
-                        if runtime_failure_identity is None
-                        else runtime_task_failure_event_id(
-                            runtime_failure_identity,
-                            "interaction_failed",
-                        )
-                    ),
-                    execution_profile=execution_profile,
-                    model_completion_failure=exc,
-                    # A linked task's failure keeps the event identities its task carries.
-                    owed_outcome=(
-                        await prepared_outcome(
-                            context, session_failed_event, self._session_finalization
-                        )
-                        if runtime_failure_identity is None
-                        else None
-                    ),
-                )
-            except ModelCompletionBudgetSettlementPending as accounting_pending:
-                _raise_primary_with_secondary_failure(
-                    exc,
-                    accounting_pending,
-                    group_message=("Session failure and model-completion budget recovery fence."),
-                )
-            failure_decision = _decided_by(state, interaction_failed_event)
-            if context.on_outcome_decided is not None:
-                context.on_outcome_decided()
-            if interaction_failed_event is not None:
-                yield interaction_failed_event
+            session_failed_event = session_failed_event.model_copy(update={"payload": payload})
         failure_turn_events = await self._session_finalization.emit_turn_completed_once(
             session=state.session,
             registered_agent=registered_agent,

@@ -67,7 +67,12 @@ from cayu.sessions.messaging import (
     SessionMessageQueueStatus,
 )
 from cayu.sessions.pending_action_contracts import PendingActionListResult, PendingActionQuery
-from cayu.sessions.records import EventRecord, SessionIdentity, SessionStatus
+from cayu.sessions.records import (
+    EventRecord,
+    SessionIdentity,
+    SessionStatus,
+    SessionStatusConflict,
+)
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
@@ -6743,9 +6748,7 @@ def test_elected_worker_replays_approval_failure_after_terminalization_interrupt
         assert failed_before_replay.status is TaskStatus.FAILED
         session_before_replay = await app.session_store.load("approval-failure-session")
         assert session_before_replay is not None
-        assert session_before_replay.status is (
-            SessionStatus.RUNNING if loss_point == "after_task_failure" else SessionStatus.FAILED
-        )
+        assert session_before_replay.status is SessionStatus.FAILED
 
         monkeypatch.setattr(
             app._deferred_input,
@@ -6767,9 +6770,14 @@ def test_elected_worker_replays_approval_failure_after_terminalization_interrupt
         )
         drifted_app.register_provider(provider, default=True)
         _register_approval_agent(drifted_app)
-        with pytest.raises(ExecutionProfileMismatchError):
-            async for _event in drifted_app.resolve_tool_approval(request):
-                pass
+        finish = IncompleteSessionRecoveryRequest(session_id="approval-failure-session")
+        if loss_point == "after_task_failure":
+            with pytest.raises(ExecutionProfileMismatchError):
+                await drifted_app.recover_incomplete_session(finish)
+        else:
+            # The failure is stored and its run released, so nothing is refused.
+            skipped = await drifted_app.recover_incomplete_session(finish)
+            assert skipped.actions == (IncompleteSessionRecoveryAction.SKIPPED_TERMINAL,)
         assert drifted_hook.failed_sessions == []
         drift_events = await drifted_app.session_store.load_events("approval-failure-session")
         assert not any(
@@ -6785,7 +6793,11 @@ def test_elected_worker_replays_approval_failure_after_terminalization_interrupt
         )
         recovered_app.register_provider(provider, default=True)
         _register_approval_agent(recovered_app)
-        events = [event async for event in recovered_app.resolve_tool_approval(request)]
+        if loss_point == "after_task_failure":
+            with pytest.raises(SessionStatusConflict, match="recover_incomplete_session"):
+                async for _event in recovered_app.resolve_tool_approval(request):
+                    pass
+        events = (await recovered_app.recover_incomplete_session(finish)).events
 
         failed_session = await recovered_app.session_store.load("approval-failure-session")
         failed_task = await task_store.load_task("approval-failure-task")
@@ -6803,7 +6815,10 @@ def test_elected_worker_replays_approval_failure_after_terminalization_interrupt
         assert recovered_failure_hook.failed_sessions == ["approval-failure-session"]
 
         replay = [event async for event in recovered_app.resolve_tool_approval(request)]
-        assert [event.type for event in replay] == [EventType.SESSION_CHECKPOINTED]
+        assert [event.type for event in replay] == [
+            EventType.SESSION_CHECKPOINTED,
+            EventType.SESSION_FAILED,
+        ]
         with pytest.raises(TaskClaimLost):
             async for _event in recovered_app.resolve_tool_approval(
                 request.model_copy(update={"task_worker_id": "stale-worker"})
@@ -6927,7 +6942,7 @@ def test_workerless_approval_failure_replays_after_task_terminalization_loss(
         assert failed_before_replay is not None
         assert failed_before_replay.status is TaskStatus.FAILED
         assert interrupted_before_replay is not None
-        assert interrupted_before_replay.status is SessionStatus.RUNNING
+        assert interrupted_before_replay.status is SessionStatus.FAILED
 
         monkeypatch.setattr(
             app._deferred_input,
@@ -6935,18 +6950,26 @@ def test_workerless_approval_failure_replays_after_task_terminalization_loss(
             original_materialize,
         )
         monkeypatch.setattr(app._event_writer, "fan_out_persisted", original_fan_out)
-        replay_events = [event async for event in app.resolve_tool_approval(request)]
+        with pytest.raises(SessionStatusConflict, match="recover_incomplete_session"):
+            async for _event in app.resolve_tool_approval(request):
+                pass
+        recovered = await app.recover_incomplete_session(
+            IncompleteSessionRecoveryRequest(session_id="workerless-approval-failure-session")
+        )
 
         failed_session = await app.session_store.load("workerless-approval-failure-session")
         failed_task = await task_store.load_task("workerless-approval-failure-task")
         assert failed_session is not None
         assert failed_session.status is SessionStatus.FAILED
         assert failed_task == failed_before_replay
-        assert EventType.TASK_FAILED in {event.type for event in replay_events}
-        assert replay_events[-1].type is EventType.SESSION_FAILED
+        assert EventType.TASK_FAILED in {event.type for event in recovered.events}
+        assert EventType.SESSION_FAILED in {event.type for event in recovered.events}
 
         completed_replay = [event async for event in app.resolve_tool_approval(request)]
-        assert [event.type for event in completed_replay] == [EventType.SESSION_CHECKPOINTED]
+        assert [event.type for event in completed_replay] == [
+            EventType.SESSION_CHECKPOINTED,
+            EventType.SESSION_FAILED,
+        ]
         with pytest.raises(TaskClaimLost):
             async for _event in app.resolve_tool_approval(
                 request.model_copy(update={"task_worker_id": "unrelated-worker"})
@@ -8197,7 +8220,9 @@ def test_task_linked_run_rejects_unsupported_terminal_publication_before_mutatio
     asyncio.run(scenario())
 
 
-def test_elected_worker_cannot_override_task_failure_through_manual_tool_recovery() -> None:
+def test_elected_worker_finishes_the_open_round_of_a_failure_its_task_never_stored() -> None:
+    """The open round outlives the session's failure, and the task is still running."""
+
     class RecoverableTool(Tool):
         spec = ToolSpec(
             name="recoverable_tool",
@@ -8282,25 +8307,27 @@ def test_elected_worker_cannot_override_task_failure_through_manual_tool_recover
         claimed = await task_store.claim_task("prior-worker", TaskQuery(type="job"))
         assert claimed is not None
         initial_events: list[Event] = []
-        with pytest.raises(RuntimeError, match="simulated crash"):
-            async for event in app.run(
-                RunRequest(
-                    agent_name="worker-agent",
-                    session_id="elected-tool-recovery-session",
-                    task_id=claimed.id,
-                    task_worker_id="prior-worker",
-                    task_lease_expires_at=claimed.lease_expires_at,
-                    messages=[Message.text("user", "Publish the recovered release.")],
-                )
-            ):
-                initial_events.append(event)
+        async for event in app.run(
+            RunRequest(
+                agent_name="worker-agent",
+                session_id="elected-tool-recovery-session",
+                task_id=claimed.id,
+                task_worker_id="prior-worker",
+                task_lease_expires_at=claimed.lease_expires_at,
+                messages=[Message.text("user", "Publish the recovered release.")],
+            )
+        ):
+            initial_events.append(event)
 
         crashed_session = await session_store.load("elected-tool-recovery-session")
         attached = await task_store.load_task("elected-tool-recovery-task")
         checkpoint = await session_store.load_checkpoint("elected-tool-recovery-session")
-        assert initial_events[-1].type is EventType.TOOL_CALL_STARTED
-        assert crashed_session is not None and crashed_session.status is SessionStatus.RUNNING
+        assert initial_events[-1].type is EventType.SESSION_FAILED
+        assert EventType.INTERACTION_PAUSED in {event.type for event in initial_events}
+        assert "simulated worker loss" in str(initial_events[-1].payload)
+        assert crashed_session is not None and crashed_session.status is SessionStatus.FAILED
         assert attached is not None and attached.worker_id == "prior-worker"
+        assert attached.status is TaskStatus.RUNNING
         assert checkpoint is not None
         pending_round = checkpoint["pending_tool_round"]
         assert pending_round["task_id"] == attached.id
@@ -8342,12 +8369,10 @@ def test_elected_worker_cannot_override_task_failure_through_manual_tool_recover
         )
 
     task, session_status = asyncio.run(scenario())
-    assert task is not None and task.status is TaskStatus.FAILED
+    assert task is not None and task.status is TaskStatus.COMPLETED
     assert task.worker_id is None
-    assert task.error is not None
-    assert task.error["runtime_task_failure"]["schema"] == "cayu.runtime-task-failure.v2"
-    assert session_status is SessionStatus.FAILED
-    assert len(provider.requests) == 1
+    assert session_status is SessionStatus.COMPLETED
+    assert len(provider.requests) == 2
 
 
 def test_tool_approval_rechecks_worker_authority_after_session_admission() -> None:

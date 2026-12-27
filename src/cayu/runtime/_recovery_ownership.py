@@ -73,6 +73,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     checkpoint_with_active_invocation_execution_profile,
 )
+from cayu.sessions._interaction_receipts import InteractionEndedAfterRelease
 from cayu.sessions._invocation_lifecycle import (
     InvocationLifecycleCommandConflict,
     InvocationMutationResult,
@@ -1100,11 +1101,16 @@ class RecoveryOwnership:
                                 )
                             retain_invocation_context(invocation_context.without_recovery_claim())
                         return
-                settlement = await self._session_store.load_invocation_settlement_transition(
-                    session_id,
-                    expected_session_instance_id=session.instance_id,
-                    expected_active_invocation_profile=active_profile,
-                )
+                try:
+                    settlement = await self._session_store.load_invocation_settlement_transition(
+                        session_id,
+                        expected_session_instance_id=session.instance_id,
+                        expected_active_invocation_profile=active_profile,
+                    )
+                except InteractionEndedAfterRelease:
+                    # This claim took a run that was released already. Its own evidence
+                    # below releases it again.
+                    settlement = None
                 if settlement is not None and not (
                     settlement.to_status is session.status
                     or (

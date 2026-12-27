@@ -2444,8 +2444,12 @@ def test_approval_close_failure_stays_closed_and_exact_retry_survives_recovery_f
     assert session_after_recovery_fence.run_epoch > session_after_close.run_epoch
     records = asyncio.run(store.query_events(EventQuery(session_id=staged.session.id, limit=100)))
     sequence_by_id = {record.event.id: record.sequence for record in records}
+    # The retry returns the closure and then the failure stored after it, once.
+    [stored_failure] = [r.event.id for r in records if r.event.type is EventType.SESSION_FAILED]
+    assert stored_failure.startswith("approval-failure:v1:")
     assert tuple(event.id for event in replayed) == tuple(
-        public_event_id(sequence_by_id[event_id]) for event_id in receipt.appended_event_ids
+        public_event_id(sequence_by_id[event_id])
+        for event_id in (*receipt.appended_event_ids, stored_failure)
     )
     transcript = asyncio.run(store.load_transcript(staged.session.id))
     assert transcript[-1] == deferred_message
@@ -2781,8 +2785,12 @@ def test_limit_approval_close_materialization_failure_stays_closed(
     assert deferred_after_close.source_messages == [deferred_message]
     records = asyncio.run(store.query_events(EventQuery(session_id=staged.session.id, limit=100)))
     sequence_by_id = {record.event.id: record.sequence for record in records}
+    # The retry returns the closure and then the failure stored after it, once.
+    [stored_failure] = [r.event.id for r in records if r.event.type is EventType.SESSION_FAILED]
+    assert stored_failure.startswith("approval-failure:v1:")
     assert tuple(event.id for event in replayed) == tuple(
-        public_event_id(sequence_by_id[event_id]) for event_id in receipt.appended_event_ids
+        public_event_id(sequence_by_id[event_id])
+        for event_id in (*receipt.appended_event_ids, stored_failure)
     )
     transcript = asyncio.run(store.load_transcript(staged.session.id))
     assert transcript[-1] == deferred_message

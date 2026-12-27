@@ -23,6 +23,8 @@ from tests.core.test_sleep_until import _collect, _StableScriptedProvider
 from tests.runtime.runtime_tool_support import SideEffectTool
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
+from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.environments.factory import EnvironmentFactory, EnvironmentFactoryResult
 from cayu.events import Event
 from cayu.messages import TextPart
 from cayu.observability.hooks import RuntimeHook, RuntimeHookContext
@@ -592,19 +594,33 @@ def test_a_consumer_that_closes_inside_a_linked_failure_leaves_it_whole(
     assert closed == {**whole, "run": yielded}
 
 
+class _ReadyEnvironment(EnvironmentFactory):
+    """A run that has a factory starts its task before it recovers a round."""
+
+    async def create(self, request):
+        return EnvironmentFactoryResult(
+            environment=Environment(EnvironmentSpec(name=request.environment_name))
+        )
+
+
 def _interaction_ends(events: list[EventType]) -> list[EventType]:
     ends = {EventType.INTERACTION_PAUSED, EventType.INTERACTION_INTERRUPTED}
     return [event for event in events if event in ends]
 
 
 async def _fail_while_a_round_is_open(
-    stores, monkeypatch, *, where: str | None = None, timing: str = "cancels"
+    stores,
+    monkeypatch,
+    *,
+    task: str = "late",
+    where: str | None = None,
+    timing: str = "cancels",
 ) -> dict:
     """Break a dispatched run whose session still has a tool round to recover.
 
-    The run's one failed store read is the first of that recovery, before the run has
-    started its task and while the message it brings waits behind the round. A second
-    dispatch, with a task of its own, then goes on.
+    The run's one failed store read is the first of that recovery, while the message it
+    brings waits behind the round. The run has not started a ``late`` task by then. A
+    second dispatch, with a task of its own, then goes on.
     """
 
     sessions, tasks = stores
@@ -621,6 +637,9 @@ async def _fail_while_a_round_is_open(
     app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False)
     app.register_provider(_StableScriptedProvider(response_factory=respond), default=True)
     app.register_agent(AgentSpec(name="worker", model="scripted-model"), tools=[tool])
+    if task == "started":
+        environment = EnvironmentSpec(name="made")
+        app.register_environment_factory(environment, _ReadyEnvironment(), default=True)
     append_events = sessions.append_events
     load_round = _pending_tool_round_reader.load_pending_tool_round
     recover = PendingToolRoundRecovery.recover_pending_tool_round
@@ -686,7 +705,11 @@ async def _fail_while_a_round_is_open(
                 [event.type for event in end] if isinstance(end, list) else repr(end)
                 for end in stopped
             ],
-            "events": [event.type for event in (await stored())[earlier:]],
+            "events": [
+                event.type
+                for event in (await stored())[earlier:]
+                if not event.type.startswith("environment.")
+            ],
             "round_is_open": "pending_tool_round" in checkpoint,
             "decided": invocation_terminal_decision_from_checkpoint(checkpoint) is not None
             or settled_invocation_terminal_decision_from_checkpoint(checkpoint) is not None,
@@ -711,27 +734,25 @@ _THE_ROUND_IS_RECOVERED = {
 _THE_STOP_CLOSES_THE_ROUND = {**_THE_ROUND_IS_RECOVERED, "round_is_open": False, "decided": True}
 
 
+@pytest.mark.parametrize("task", ["late", "started"])
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
-def test_a_late_failure_leaves_an_open_tool_round_and_its_message_recoverable(
-    stores, backend, monkeypatch
+def test_a_linked_failure_leaves_an_open_tool_round_and_its_message_recoverable(
+    stores, backend, task, monkeypatch
 ) -> None:
-    failed = asyncio.run(_fail_while_a_round_is_open(stores, monkeypatch))
+    failed = asyncio.run(_fail_while_a_round_is_open(stores, monkeypatch, task=task))
     ending = [
-        EventType.TASK_FAILED,
         EventType.INTERACTION_PAUSED,
+        EventType.TASK_FAILED,
         EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
+    started = [EventType.INTERACTION_RESUMED, EventType.SESSION_RESUMED]
+    started.insert(0 if task == "started" else 2, EventType.TASK_STARTED)
     assert failed == {
         "status": SessionStatus.FAILED,
-        "run": ending,
+        "run": ending[1:],
         "stop": [],
-        "events": [
-            EventType.INTERACTION_RESUMED,
-            EventType.SESSION_RESUMED,
-            EventType.TASK_STARTED,
-            *ending,
-        ],
+        "events": [*started, *ending],
         "task": TaskStatus.FAILED,
         **_THE_ROUND_IS_RECOVERED,
     }
@@ -739,15 +760,23 @@ def test_a_late_failure_leaves_an_open_tool_round_and_its_message_recoverable(
 
 @pytest.mark.parametrize("timing", ["cancels", "commits"])
 @pytest.mark.parametrize(
-    "where", ["before_task_start", "after_task_failed", "before_transition", "after_transition"]
+    ("task", "where"),
+    [
+        ("late", "before_task_start"),
+        *(
+            (task, where)
+            for task in ("late", "started")
+            for where in ("before_transition", "after_transition", "after_task_failed")
+        ),
+    ],
 )
-def test_a_stop_of_a_late_failure_beside_an_open_tool_round_leaves_one_outcome(
-    where, timing, monkeypatch
+def test_a_stop_of_a_linked_failure_beside_an_open_tool_round_leaves_one_outcome(
+    task, where, timing, monkeypatch
 ) -> None:
     raced = asyncio.run(
-        _fail_while_a_round_is_open(_memory(), monkeypatch, where=where, timing=timing)
+        _fail_while_a_round_is_open(_memory(), monkeypatch, task=task, where=where, timing=timing)
     )
-    failed_first = where == "after_transition"
+    failed_first = where in {"after_transition", "after_task_failed"}
     ended = EventType.SESSION_FAILED if failed_first else EventType.SESSION_INTERRUPTED
     terminal = {EventType.SESSION_FAILED, EventType.SESSION_INTERRUPTED}
     assert [event for event in raced["events"] if event in terminal] == [ended]
@@ -756,13 +785,12 @@ def test_a_stop_of_a_late_failure_beside_an_open_tool_round_leaves_one_outcome(
     assert raced["status"] is (SessionStatus.FAILED if failed_first else SessionStatus.INTERRUPTED)
     refused = ["ValueError('Session cannot be interrupted from status: failed')"]
     assert raced["stop"] == (refused if failed_first else [[ended]])
-    # Nothing claims this failure, so its task can have failed before the stop wins.
+    # The session's own transition decides, and only a run whose failure won fails its task.
     unstarted = (where, timing) == ("before_task_start", "cancels")
-    assert raced["task"] is (TaskStatus.PENDING if unstarted else TaskStatus.FAILED)
-    # A stop that cancels the run as the task's failure commits leaves it no event.
-    unannounced = (where, timing) == ("after_task_failed", "cancels")
+    lost = TaskStatus.PENDING if unstarted else TaskStatus.RUNNING
+    assert raced["task"] is (TaskStatus.FAILED if failed_first else lost)
     started = [] if unstarted else [EventType.TASK_STARTED]
-    told = [] if unstarted or unannounced else [EventType.TASK_FAILED]
+    told = [EventType.TASK_FAILED] if failed_first else []
     assert [event for event in raced["events"] if event.startswith("task.")] == started + told
     left = _THE_ROUND_IS_RECOVERED if failed_first else _THE_STOP_CLOSES_THE_ROUND
     assert left.items() <= raced.items()
@@ -889,8 +917,8 @@ def test_a_late_failure_leaves_a_recovered_approval_that_can_be_retired(
             EventType.SESSION_CHECKPOINTED,
             EventType.TOOL_CALL_APPROVAL_REQUESTED,
             EventType.TASK_STARTED,
-            EventType.TASK_FAILED,
             EventType.INTERACTION_PAUSED,
+            EventType.TASK_FAILED,
             EventType.TURN_COMPLETED,
             EventType.SESSION_FAILED,
             EventType.HOOK_STARTED,
@@ -914,7 +942,7 @@ def test_a_stop_of_a_late_failure_beside_a_recovered_approval_leaves_one_outcome
     raced = asyncio.run(
         _fail_beside_a_recovered_approval(_memory(), monkeypatch, where=where, timing=timing)
     )
-    failed_first = where == "after_transition"
+    failed_first = where in {"after_transition", "after_task_failed"}
     ended = EventType.SESSION_FAILED if failed_first else EventType.SESSION_INTERRUPTED
     terminal = {EventType.SESSION_FAILED, EventType.SESSION_INTERRUPTED}
     assert [event for event in raced["events"] if event in terminal] == [ended]
@@ -923,7 +951,8 @@ def test_a_stop_of_a_late_failure_beside_a_recovered_approval_leaves_one_outcome
     refused = ["ValueError('Session cannot be interrupted from status: failed')"]
     assert raced["stop"] == (refused if failed_first else [[ended]])
     unstarted = (where, timing) == ("before_task_start", "cancels")
-    assert raced["task"] is (TaskStatus.PENDING if unstarted else TaskStatus.FAILED)
+    lost = TaskStatus.PENDING if unstarted else TaskStatus.RUNNING
+    assert raced["task"] is (TaskStatus.FAILED if failed_first else lost)
     if failed_first:
         assert raced["left"] == {"status": SessionStatus.FAILED, **_THE_APPROVAL_IS_HELD}
         # The approval is still there to restore and to retire.
@@ -1014,8 +1043,8 @@ def test_a_late_failure_leaves_a_wait_for_a_foreground_child_recoverable(
                 EventType.INTERACTION_RESUMED,
                 EventType.SESSION_RESUMED,
                 EventType.TASK_STARTED,
-                EventType.TASK_FAILED,
                 EventType.INTERACTION_PAUSED,
+                EventType.TASK_FAILED,
                 EventType.TURN_COMPLETED,
                 EventType.SESSION_FAILED,
             ]
@@ -1621,7 +1650,7 @@ def test_a_stop_of_a_failing_run_closes_the_tool_round_that_run_had_open(
             monkeypatch,
             task=task,
             breaks_on="use a tool",
-            where="before_transition" if task is None else "before_claim",
+            where="before_transition",
             timing=timing,
             fault=_break_the_pause,
         )

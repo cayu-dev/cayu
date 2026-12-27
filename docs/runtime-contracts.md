@@ -9435,10 +9435,10 @@ order. The order is the same when a run fails before it has started its linked
 task, also in the setup of a `run` or `resume`: the failure then starts the task,
 elects its terminal decision, and only after that fails the task.
 
-A failure before the linked task has started elects no decision while the session
-holds work that something can still take up if its interaction stays open: that
-failure publishes `task.failed`, `interaction.paused`, `turn.completed`, and
-`session.failed`. There are three such cases:
+A linked task's failure elects no decision while the session holds work that
+something can still take up if its interaction stays open, whether or not the run
+had started the task: that failure publishes `interaction.paused`, `task.failed`,
+`turn.completed`, and `session.failed`. There are three such cases:
 
 - A tool round to recover. A later dispatch with another task recovers it and delivers
   the input kept behind it.
@@ -9456,10 +9456,13 @@ failure publishes `task.failed`, `interaction.paused`, `turn.completed`, and
 Nothing moves a failed session on from an external-event wait, a question or a sleep,
 so a failure beside one of those elects its decision as usual.
 
-A stop that commits before the session transition of a failure without a decision wins,
-and the task can already be `failed`. If that stop cancels the run right after the
-task's failure commits, no `task.failed` event is published, so read the task's own
-status.
+The session transition of a failure without a decision comes before the task's
+failure. A stop that commits before that transition wins, and the task stays
+`running`. A process lost right after it leaves the session `failed` with no
+`session.failed` event and the task `running`; a later dispatch with another task
+still recovers the round. A failure that the task's store refuses leaves the task
+`running` as well, and `session.failed` says so. A worker that takes the task over can
+then recover the round and complete the task.
 
 The write that records the decision is attempted up to three times. If all of them
 fail, the run raises and leaves the session and task `running` without a decision, as
@@ -9492,13 +9495,45 @@ fail closed.
 
 When an external interruption races that linked task failure, the invocation
 elects one durable terminal decision before either outcome can become visible. The
-exception is the late failure above that elects none: its task can fail before the
-interruption that wins is published.
+failure above that elects none is decided by its session transition instead, before
+its task fails.
 A run without a linked task elects its failure in the session's own transition,
 which commits only while the session is running. Of a stop and such a failure,
 the one that commits first is the only one published: a run whose failure comes
 second publishes the stop, and an interruption that comes second is refused. The
-same holds for a failure in the setup of a `run` or `resume`.
+same holds for a failure in the setup of a `run` or `resume`, and for one that comes
+after a tool approval closed and before its continuation runs. That one moves the
+session to `failed` before it fails the approval's task, and
+`recover_incomplete_session(...)` finishes both when the process is lost in between.
+It claims the session, publishes what is missing, runs the failure hooks that did not
+run, and releases the invocation that the lost owner left; saved environment cleanup
+and a model call that was prepared but never started come after that. The failure of a
+foreground child's approval is finished the same way, and its waiting parent then
+continues with it. The approval-close receipt names the failure and the turn's task,
+also when a recovered or reconciled outcome of another call of the round closed it. A
+parent that failed after it took a child's result is not continued by that child again. While the owner is still publishing its failure, recovery reports
+`skipped_execution_owner` (`skipped_active` from the same application), and `resume`
+and `recover_tool_round(...)` raise `SessionRunFenced`.
+An exact retry of a closed approval publishes no failure. It returns the event
+that closed the approval, followed by the approval's `session.failed` when that is
+stored, also after later turns. While the failure is not published yet, the retry
+raises `SessionStatusConflict`, which names `recover_incomplete_session(...)`.
+Only an application that could continue the session finishes a failure that is not
+published yet. Any other leaves the session and its task as they are. Without the
+agent, recovery reports `skipped_unregistered_agent`; without the provider or the
+environment, or with a changed execution profile, it raises the error that names what
+is missing or changed, `runtime_hooks` among them. Finish the session from an
+application that registers what the session ran with, at the same declared versions;
+stopping or closing it instead is refused, since it already failed. Once `session.failed`
+is stored, an application with other hooks may release the lost run, and leaves the
+hooks that did not run to a recovery by an application that has them.
+Such a recovery claims the session, also when the run is released already, runs them, and
+releases it. While it holds the session, a new turn is refused. A session that is not idle
+for `inactive_for_seconds` is left exactly as it is, and recovery reports `skipped_active`.
+When a new turn starts before such a recovery claims the session, the earlier failure's
+hooks no longer run.
+An answer to a question, or its manual recovery, that a stop has superseded ends as
+that stop too.
 The decision binds the session incarnation, source run epoch, the profile's
 admission interaction, the interaction being terminalized, the execution-profile
 fingerprint, the exact session event and either the new interaction-terminal event

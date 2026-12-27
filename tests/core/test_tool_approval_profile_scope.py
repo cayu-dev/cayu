@@ -35,7 +35,7 @@ from cayu.events import EventType
 from cayu.messages import Message
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions.memory import InMemorySessionStore
-from cayu.sessions.records import SessionStatus
+from cayu.sessions.records import SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
@@ -230,9 +230,9 @@ class _Crash(BaseException):
     """The process stops here: nothing after it runs."""
 
 
-@pytest.mark.parametrize("crash_before_session_failure", [False, True])
+@pytest.mark.parametrize("crash_before_session_event", [False, True])
 def test_a_task_owned_approval_replays_its_settled_failure(
-    monkeypatch, crash_before_session_failure: bool
+    monkeypatch, crash_before_session_event: bool
 ) -> None:
     before, after = _CONTEXT_CHANGES["context_selection"]
     store, tasks, tool = InMemorySessionStore(), InMemoryTaskStore(), _FileBug()
@@ -255,27 +255,32 @@ def test_a_task_owned_approval_replays_its_settled_failure(
         requested = next(
             e for e in paused if e.type == EventType.TOOL_CALL_APPROVAL_REQUESTED
         ).payload
-        if crash_before_session_failure:
-            update_status = store.update_status
+        if crash_before_session_event:
+            fail_task = tasks.fail_task
 
-            async def crash_on_failure(session_id, status, *args, **kwargs):
-                if status is SessionStatus.FAILED:
-                    raise _Crash()
-                return await update_status(session_id, status, *args, **kwargs)
+            async def crash_after_task_failure(*args, **kwargs):
+                await fail_task(*args, **kwargs)
+                raise _Crash()
 
             with monkeypatch.context() as patch:
-                patch.setattr(store, "update_status", crash_on_failure)
+                patch.setattr(tasks, "fail_task", crash_after_task_failure)
                 with pytest.raises(_Crash):
                     await _collect(app().resolve_tool_approval(_approve(requested)))
             assert (await tasks.load_task("file-bug")).status is TaskStatus.FAILED
-            assert (await store.load("bug-report")).status is SessionStatus.RUNNING
+            assert (await store.load("bug-report")).status is SessionStatus.FAILED
         else:
             first = await _collect(app().resolve_tool_approval(_approve(requested)))
             assert [e.type for e in first][-2:] == [
                 EventType.TASK_FAILED,
                 EventType.SESSION_FAILED,
             ]
-        # An exact retry in a new process replays or finishes the settled failure.
+        if crash_before_session_event:
+            with pytest.raises(SessionStatusConflict, match="recover_incomplete_session"):
+                await _collect(app().resolve_tool_approval(_approve(requested)))
+            await app().recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id="bug-report")
+            )
+        # An exact retry in a new process replays the settled failure.
         return await _collect(app().resolve_tool_approval(_approve(requested)))
 
     retried = asyncio.run(scenario())
@@ -293,7 +298,10 @@ def test_a_task_owned_approval_replays_its_settled_failure(
         )
     }
     assert set(counts.values()) == {1}
-    assert (EventType.SESSION_FAILED in [e.type for e in retried]) is crash_before_session_failure
+    assert [e.type for e in retried] == [
+        EventType.SESSION_CHECKPOINTED,
+        EventType.SESSION_FAILED,
+    ]
 
 
 def _validate_crashing_at_model_continuation(original, *, after_rejection: bool):
@@ -359,18 +367,20 @@ def _crash_after_close(
 
                 patch.setattr(tasks, "fail_task", crash_after_task_failure)
             else:
-                update_status = store.update_status
+                transition_status = store.transition_status
                 committed = crash_point == "after_session_status"
 
-                async def crash_on_failure(session_id, status, *args, **kwargs):
-                    if status is SessionStatus.FAILED and not committed:
+                async def crash_on_failure(session_id, *, from_statuses, to_status):
+                    if to_status is SessionStatus.FAILED and not committed:
                         raise _Crash()
-                    result = await update_status(session_id, status, *args, **kwargs)
-                    if status is SessionStatus.FAILED:
+                    result = await transition_status(
+                        session_id, from_statuses=from_statuses, to_status=to_status
+                    )
+                    if to_status is SessionStatus.FAILED:
                         raise _Crash()
                     return result
 
-                patch.setattr(store, "update_status", crash_on_failure)
+                patch.setattr(store, "transition_status", crash_on_failure)
             with pytest.raises(_Crash):
                 await _collect(
                     _app(
@@ -416,7 +426,7 @@ def test_recovery_fails_a_closed_approval_whose_model_continuation_is_refused(
     store, tasks = InMemorySessionStore(), InMemoryTaskStore()
     tool = _crash_after_close(monkeypatch, store, tasks, crash_point, task=task)
     assert tool.calls == [{"title": "Crash on save"}]
-    if crash_point != "after_session_status":
+    if crash_point not in {"after_session_status", "after_task_failure"}:
         assert asyncio.run(store.load("bug-report")).status is SessionStatus.RUNNING
 
     recovering = _app(
@@ -439,6 +449,36 @@ def test_recovery_fails_a_closed_approval_whose_model_continuation_is_refused(
     }
     if task:
         assert asyncio.run(tasks.load_task("file-bug")).status is TaskStatus.FAILED
+
+
+def test_recovery_records_the_refusal_only_once_it_holds_the_claim(monkeypatch) -> None:
+    """The record refreshes activity, so before the claim it would refuse that claim."""
+
+    store, tasks = InMemorySessionStore(), InMemoryTaskStore()
+    tool = _crash_after_close(monkeypatch, store, tasks, "before_rejection", task=True)
+    recovering = _app(
+        store, context_policy=_CONTEXT_CHANGES["context_selection"][1], tool=tool, task_store=tasks
+    )
+    request = IncompleteSessionRecoveryRequest(session_id="bug-report", inactive_for_seconds=3600)
+
+    async def stored():
+        return (
+            await store.load("bug-report"),
+            await store.load_checkpoint("bug-report"),
+            await store.load_events("bug-report"),
+        )
+
+    before = asyncio.run(stored())
+    store._ownership_clock = lambda: datetime.now(UTC) + timedelta(seconds=1800)
+    recent = asyncio.run(recovering.recover_incomplete_session(request))
+    assert recent.actions == (IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,)
+    assert asyncio.run(stored()) == before
+
+    store._ownership_clock = lambda: datetime.now(UTC) + timedelta(seconds=7200)
+    recovered = asyncio.run(recovering.recover_incomplete_session(request))
+    assert recovered.actions == (IncompleteSessionRecoveryAction.FAILED,)
+    assert _counts(store)[EventType.SESSION_EXECUTION_PROFILE_REJECTED] == 1
+    assert _counts(store)[EventType.SESSION_FAILED] == 1
 
 
 def test_a_recovery_that_crashes_does_not_record_the_refusal_twice(monkeypatch) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -19,10 +20,18 @@ from cayu._validation import (
     copy_durable_json_object,
     require_durable_clean_nonblank,
 )
+from cayu.approvals.tools import ToolApprovalRequest
+from cayu.events import Event, EventType, copy_event
+from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
 from cayu.sessions._terminal_evidence import (
     SESSION_RUN_OPERATION_ID_PAYLOAD_KEY,
     queued_dispatch_terminal_event_id,
 )
+from cayu.sessions.event_queries import EventOrder, EventQuery
+from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES
+from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.store import SessionStore
+from cayu.tasks._terminalization import _terminalize_claimed_task
 from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.store import TaskStore
 from cayu.tasks.terminalization import (
@@ -624,7 +633,11 @@ def provider_operation_task_failure_payload(*, session_id: str) -> dict[str, str
 
 @dataclass(frozen=True)
 class ApprovalTaskFailureIdentity:
-    """Immutable approval identity retained by task-failure receipts."""
+    """Immutable approval identity retained by task-failure receipts.
+
+    A stored failure takes it from the approval's close. A retry presents the one its
+    request names, which finds a failure only when the two are equal.
+    """
 
     approval_id: str
     tool_round_id: str
@@ -639,6 +652,39 @@ class ApprovalTaskFailureIdentity:
             "resolution_request_digest",
         ):
             require_durable_clean_nonblank(getattr(self, field_name), field_name)
+
+
+def closed_approval_failure_identity(
+    close_intent: Mapping[str, Any],
+) -> ApprovalTaskFailureIdentity:
+    """Name a closed approval's failure from the intent that its close stored.
+
+    A request can name another call of the round, and its digest can differ from the
+    one that claimed the approval. The close is stored once, for whoever fails it later.
+    """
+
+    return ApprovalTaskFailureIdentity(
+        approval_id=close_intent["approval_id"],
+        tool_round_id=close_intent["tool_round_id"],
+        tool_call_id=close_intent["tool_call_id"],
+        resolution_request_digest=close_intent["resolution_request_digest"],
+    )
+
+
+def closed_approval_task_id(close_intent: Mapping[str, Any]) -> str | None:
+    """The task of the closed turn, or ``None`` when it had no task.
+
+    That task can have attached after the session's creation, so a close that does not
+    say is refused: the session's first task could be another turn's.
+    """
+
+    task_id = close_intent.get("task_id")
+    if "task_id" not in close_intent or (task_id is not None and type(task_id) is not str):
+        raise RuntimeError(
+            "The tool approval closed without recording the task of its turn, so its failure "
+            "cannot be finished."
+        )
+    return task_id
 
 
 def approval_task_failure_payload(
@@ -801,3 +847,141 @@ def approval_failure_event_id(
         "approval_continuation_failure_event",
     )
     return f"approval-failure:v1:{sha256(material).hexdigest()}:{outcome}"
+
+
+async def _direct_approval_task_failure(
+    task_store: TaskStore, *, task_id: str, session: Session, identity: ApprovalTaskFailureIdentity
+) -> Task | None:
+    return await load_direct_task_failure_replay(
+        task_store,
+        task_id=task_id,
+        session_id=session.id,
+        session_instance_id=session.instance_id,
+        expected_error=approval_task_failure_payload(session_id=session.id, identity=identity),
+        claimed_terminalization_idempotency_key=approval_task_terminalization_idempotency_key(
+            task_id=task_id, session_id=session.id, identity=identity
+        ),
+    )
+
+
+def closed_approval_task_failure(
+    task_store: TaskStore | None,
+    *,
+    request: ToolApprovalRequest,
+    identity: ApprovalTaskFailureIdentity,
+    task_id: str | None,
+    session: Session,
+) -> Callable[[], Awaitable[Task]] | None:
+    """Fail the approval's task as the resolving owner, or replay that failure."""
+
+    if task_id is None:
+        return None
+
+    async def fail_task() -> Task:
+        if task_store is None:
+            raise RuntimeError("Attached approval failure requires a task store.")
+        if request.task_worker_id is not None:
+            return await _terminalize_claimed_task(
+                task_store,
+                approval_task_terminalization_request(
+                    task_id=task_id,
+                    task_worker_id=request.task_worker_id,
+                    task_handoff_id=request.task_handoff_id,
+                    session_id=session.id,
+                    identity=identity,
+                ),
+            )
+        task = await _direct_approval_task_failure(
+            task_store, task_id=task_id, session=session, identity=identity
+        )
+        if task is not None:
+            return task
+        failure = approval_task_failure_payload(session_id=session.id, identity=identity)
+        return await task_store.fail_task(task_id, failure, worker_id=None)
+
+    return fail_task
+
+
+async def closed_approval_failure_is_unfinished(
+    session_store: SessionStore,
+    *,
+    session: Session,
+    identity: ApprovalTaskFailureIdentity,
+    closure_event: Event,
+) -> bool:
+    """Whether a closed approval's failure moved the session without its event so far.
+
+    That failure moves the session to ``failed`` before it fails the task, so its owner
+    may still be publishing it: ``live_failure_owner`` tells. Every other failure after
+    the close first starts a model step or ends the interaction.
+    """
+
+    if session.status is not SessionStatus.FAILED:
+        return False
+    if (
+        await load_durable_approval_failure_event(session_store, session=session, identity=identity)
+        is not None
+    ):
+        return False
+    latest = await session_store.query_events(
+        EventQuery(
+            session_id=session.id,
+            event_types=(
+                EventType.SESSION_CHECKPOINTED,
+                EventType.MODEL_STARTED,
+                EventType.SESSION_FAILED,
+                *INTERACTION_LIFECYCLE_EVENT_TYPES,
+            ),
+            order_by=EventOrder.SEQUENCE_DESC,
+            limit=1,
+        )
+    )
+    return bool(latest) and latest[0].event.id == closure_event.id
+
+
+async def load_durable_approval_failure_event(
+    session_store: SessionStore,
+    *,
+    session: Session,
+    identity: ApprovalTaskFailureIdentity,
+) -> Event | None:
+    """Return the session event a closed approval's failure already published."""
+
+    records = await session_store.query_events(
+        EventQuery(
+            session_id=session.id,
+            event_id=approval_failure_event_id(identity, "session_failed"),
+            limit=2,
+        )
+    )
+    if not records:
+        return None
+    if len(records) != 1:
+        raise SessionRuntimePublicationConflict(
+            "Approval failure has duplicate terminal session evidence."
+        )
+    event = records[0].event
+    expected_payload = approval_task_failure_payload(
+        session_id=session.id,
+        identity=identity,
+    )
+    if (
+        event.type is not EventType.SESSION_FAILED
+        or event.session_id != session.id
+        or event.interaction_id is not None
+        or event.payload.get("error") != expected_payload["message"]
+        or event.payload.get("error_type") != expected_payload["type"]
+        or any(
+            event.payload.get(field_name) != expected_payload[field_name]
+            for field_name in (
+                "approval_id",
+                "tool_round_id",
+                "tool_call_id",
+                "resolution_request_digest",
+            )
+        )
+    ):
+        raise SessionRuntimePublicationConflict(
+            "Approval failure terminal evidence conflicts with its resolution identity."
+        )
+    return copy_event(event)

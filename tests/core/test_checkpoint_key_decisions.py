@@ -70,6 +70,7 @@ NOT_CHECKPOINT_KEYS = frozenset(
         "cayu:taint_labels",
         "cayu:tool_policy_reauthorization",
         "cayu_scrub",
+        "runtime_task_failure",
     }
 )
 

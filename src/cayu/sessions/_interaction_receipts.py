@@ -455,6 +455,14 @@ def _interaction_transition_receipt_record(
     return receipt.model_dump(mode="json")
 
 
+class InteractionEndedAfterRelease(SessionRunFenced):
+    """The interaction of this invocation ended without one, after its run was released.
+
+    Such a receipt releases no later owner. A recovery that claimed the released run
+    releases it by its own claim instead.
+    """
+
+
 def _load_interaction_transition_receipt(record: object) -> _InteractionTransitionReceipt:
     try:
         receipt = _InteractionTransitionReceipt.model_validate(record)
@@ -743,6 +751,20 @@ def _validate_invocation_release_settlement_receipt_authority(
     """Bind settlement to one interaction across typed recovery rebind epochs."""
 
     receipt_active = receipt.invocation_active_profile
+    if (
+        receipt.invocation_authority_state == "released"
+        and receipt.invocation_session_instance_id == expected_session_instance_id
+        and current_session.instance_id == expected_session_instance_id
+        and receipt_active is not None
+        and receipt_active.session_id == expected_active_invocation_profile.session_id
+        and receipt_active.interaction_id == expected_active_invocation_profile.interaction_id
+        and receipt_active.profile == expected_active_invocation_profile.profile
+        and receipt_active.run_epoch < expected_active_invocation_profile.run_epoch
+        and current_session.run_epoch == expected_active_invocation_profile.run_epoch
+    ):
+        raise InteractionEndedAfterRelease(
+            "The interaction ended after its run was released; its receipt settles no later claim."
+        )
     if (
         receipt.invocation_session_instance_id != expected_session_instance_id
         or current_session.id != receipt.session.id

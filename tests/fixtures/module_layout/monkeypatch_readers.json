@@ -2616,8 +2616,7 @@
     "RecoveryCoordinator._claim_manual_tool_round_recovery.<locals>.reconstruct_claim_invocation_context",
     "RecoveryCoordinator._continue_closed_tool_round",
     "RecoveryCoordinator._prepare_gate_invocation",
-    "RecoveryCoordinator._recover_tool_round_claimed",
-    "RecoveryCoordinator._resolve_tool_approval_owned"
+    "RecoveryCoordinator._recover_tool_round_claimed"
   ],
   "cayu.runtime._recovery_coordinator:time": [
     "RecoveryCoordinator._claim_manual_tool_round_recovery",

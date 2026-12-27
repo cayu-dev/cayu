@@ -197,6 +197,9 @@ class RecoveryAdmission:
             session_id=binding.session_id,
             run_epoch=binding.run_epoch,
             invocation_context=invocation_context,
+            # A stop that cancels this owner, also inside its failure's publication,
+            # has no other publisher.
+            failure_yields_to_stop=True,
         )
 
     async def cleanup_recovery_handoff(

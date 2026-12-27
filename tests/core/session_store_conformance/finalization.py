@@ -244,7 +244,7 @@ def test_session_store_conformance_unclaimed_interruption_cancellation_is_finali
                 ),
                 identity=_identity(),
             )
-            original_transition = store.update_status
+            original_transition = store.transition_status
             original_finalize = (
                 app._session_engine._session_finalization.finalize_abandoned_session_run
             )
@@ -264,7 +264,7 @@ def test_session_store_conformance_unclaimed_interruption_cancellation_is_finali
                 finalization_calls += 1
                 return await original_finalize(request)
 
-            store.update_status = block_first_transition  # type: ignore[method-assign]
+            store.transition_status = block_first_transition  # type: ignore[method-assign]
             app._session_engine._session_finalization.finalize_abandoned_session_run = (  # type: ignore[method-assign]
                 observe_finalization
             )
