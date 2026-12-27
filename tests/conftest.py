@@ -49,6 +49,27 @@ def _isolated_interpreter_exit_cleanup() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_sandbox_left_bound(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail the test that leaves a fake broker's sandbox bound, not the ones after it.
+
+    Every fake broker starts at the same sandbox id, so a claim left on it refuses the
+    first bind of every later test in this process.
+    """
+    yield
+    bindings = sys.modules.get("cayu.environments.bindings")
+    if bindings is None or not (owners := bindings._SYNC_RESOURCE_OWNERS):
+        return
+    # ("runner", (kind of sandbox, broker, application, sandbox id), directory)
+    left = [key for key in tuple(owners) if "cayu-cloud-sandbox" in str(key[1:2])]
+    for key in left:
+        owners.pop(key, None)
+    if left:
+        pytest.fail(
+            f"{request.node.nodeid} left a sandbox bound: finalize or abandon its binding. {left}"
+        )
+
+
+@pytest.fixture(autouse=True)
 def _no_release_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep `cayu new` and the after-command notice away from PyPI and the user's cache, and
     connector tools' catalogs out of the user's cache."""
