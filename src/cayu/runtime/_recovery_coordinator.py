@@ -1619,7 +1619,11 @@ class RecoveryCoordinator:
                 )
             # A due timer, not a person, answers a sleep; its authority was
             # proven above and no human decision exists to review.
-            if not delivers_wake:
+            # A finished child continues the answer that was accepted before the child
+            # started, so a reviewed one isn't reviewed again.
+            if not delivers_wake and not (
+                foreground_gate is not None and foreground_gate.input_reviewed
+            ):
                 self._require_human_review_decision(
                     getattr(response, "review_reference", None),
                     current_session,
@@ -1697,6 +1701,7 @@ class RecoveryCoordinator:
             session=session,
             pending=pending,
             resolution_intent=claimed_intent,
+            reviewed=getattr(response, "review_reference", None) is not None,
             resolution_stage=resolution_stage,
             closure_request_digest=resolution_request_digest,
             registered_agent=registered_agent,
@@ -2498,7 +2503,9 @@ class RecoveryCoordinator:
                 raise HumanReviewConflict()
             if stored is not None:
                 stored.require_claimable(loaded_session, checkpoint, self)
-            else:
+            elif foreground_gate is None or not accepted_request:
+                # A finished child continues the decision that was accepted before the
+                # child started. Under a review policy that is a reviewed one only.
                 self._require_human_review_decision(
                     request.review_reference,
                     _current_session,
@@ -3968,6 +3975,7 @@ class RecoveryCoordinator:
         effect_reconciliation: ToolEffectReconciliationRequest | None = None,
         foreground_gate: GateReplay | None = None,
         participant_context: CollaborationAccessContext | None = None,
+        reviewed: bool = False,
     ) -> AsyncGenerator[Event | ContinuationDeadlineStart, None]:
         await self._require_participant_execution(session, participant_context)
         if invocation_context is not None and (
@@ -4060,6 +4068,7 @@ class RecoveryCoordinator:
                     request=response,
                     redactor=self._secret_redactor,
                     policy_owner=self._foreground_gate_policy_owner,
+                    input_reviewed=reviewed,
                 )
             transcript_snapshot = await self._session_store.load_transcript_snapshot(session.id)
             try:
@@ -6849,6 +6858,7 @@ class RecoveryCoordinator:
                 session=session,
                 pending=pending,
                 resolution_intent=resolution_intent,
+                reviewed=request.review_reference is not None,
                 resolution_stage="manual-recovery",
                 closure_request_digest=closure_request_digest,
                 registered_agent=registered_agent,

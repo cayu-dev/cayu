@@ -80,6 +80,14 @@ approved content, so changed tool arguments still fail closed. Accepted recovery
 retries similarly retain their exact request identity. Keep the original requests
 for these retries.
 
+A decision can start a subagent that itself waits for a person. When that subagent
+finishes, the parent goes on under the decision that was accepted for it. A reviewed
+decision isn't reviewed again and the policy isn't asked, also when the policy was
+changed in between: every call of the round belonged to the review. A question or
+approval that comes later gets a review of its own. A decision that was accepted
+without a review, before the application had a policy, doesn't go on: the parent stays
+interrupted, and `close_session` ends it.
+
 Use a private random `binding_key` of at least 32 bytes, shared by authorized
 workers. Keep it in application configuration, never session metadata. A policy
 can derive one with `derive_human_review_binding_key(keyring, purpose=...)` from

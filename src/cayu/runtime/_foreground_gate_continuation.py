@@ -257,8 +257,12 @@ async def retain_gate_request(
     redactor,
     policy_owner: ForegroundGatePolicyOwner,
     finishing: bool = False,
+    input_reviewed: bool = False,
 ) -> None:
     """Retain accepted semantics before a child can be dispatched or paused.
+
+    ``input_reviewed`` says that the claim of this answer, or of its recovery, checked a
+    review. An answer's intent doesn't keep that, as an approval's does.
 
     ``finishing`` continues a stored decision, under its own worker: what the first
     resolution retained stays.
@@ -286,6 +290,8 @@ async def retain_gate_request(
         "loop_policy_count": len(request.loop_policies),
         "request": projection,
     }
+    if input_reviewed:
+        record["input_reviewed"] = True
 
     def publish(current, source, existing):
         current_intent, current_answer = _intent(source, kind)
@@ -334,6 +340,11 @@ class GateReplay:
         if stage not in {"answer", "manual-recovery"}:
             raise SessionRunFenced("Delegated input lacks its authenticated resolution stage.")
         return stage
+
+    @property
+    def input_reviewed(self) -> bool:
+        """Whether the claim checked a review; without the mark, that isn't known."""
+        return self.record.get("input_reviewed") is True
 
     @property
     def resolution_digest(self) -> str:
