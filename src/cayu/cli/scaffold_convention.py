@@ -807,6 +807,24 @@ def _request_footprint_config() -> RequestFootprintConfig:
     )
 '''
 
+# The `primary` slot's declaration, the same in every preset (`coding_composition.py` uses it).
+PRIMARY_MODEL_SLOT_PY = '''def _primary_model_slot(app: CayuApp, model: str) -> str | None:
+    """Declare the "primary" model slot, with the agent's own model as its default.
+
+    In Cayu Cloud the Organization binds the slot to one of its approved models, and new
+    sessions use it. A model id a slot can't hold (such as one with "@") runs without it.
+    """
+
+    if not ModelSlot.is_model_id(model):
+        warnings.warn(
+            f"The model {model!r} can't be a model slot's default, so the agent runs "
+            "without the 'primary' slot and Cayu Cloud can't bind its model.",
+            stacklevel=2,
+        )
+        return None
+    app.require_model("primary", default=model, label="Primary model")
+    return "primary"'''
+
 _AGENT_REGISTRATION_PY = '''"""Explicit agent, tool, policy, and runtime registration seam."""
 
 from cayu import AgentSpec, CayuApp
@@ -842,22 +860,7 @@ def _agent_for_provider_override(
     return agent.model_copy(update={"provider_name": provider.name})
 
 
-def _primary_model_slot(app: CayuApp, model: str) -> str | None:
-    """Declare the "primary" model slot, with the agent's own model as its default.
-
-    In Cayu Cloud the Organization binds the slot to one of its approved models, and new
-    sessions use it. A model id a slot can't hold (such as one with "@") runs without it.
-    """
-
-    if not ModelSlot.is_model_id(model):
-        warnings.warn(
-            f"The model {model!r} can't be a model slot's default, so the agent runs "
-            "without the 'primary' slot and Cayu Cloud can't bind its model.",
-            stacklevel=2,
-        )
-        return None
-    app.require_model("primary", default=model, label="Primary model")
-    return "primary"
+__PRIMARY_MODEL_SLOT__
 
 
 def build_context_overflow_policy(
@@ -940,7 +943,7 @@ def register_agents(
     )
     # <cayu:generated-registrations>
     # </cayu:generated-registrations>
-'''
+'''.replace("__PRIMARY_MODEL_SLOT__", PRIMARY_MODEL_SLOT_PY)
 
 _POLICIES_CONTEXT_PY = '''"""Context selection, compaction, and large tool-result policy seam."""
 

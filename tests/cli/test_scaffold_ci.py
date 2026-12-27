@@ -75,6 +75,16 @@ def test_every_preset_gets_a_pinned_workflow_that_needs_no_secrets(
         "uv run --no-sync pytest -q",
         *image,
         plan.ci_check_command(),
+        # `--deploy` filters the findings, so the coding preset runs both checks. `cayu new`
+        # writes no manifest, so that step waits for the project to have one.
+        *(
+            [
+                "uv run --no-sync cayu check --deploy --fail-on warning",
+                "if [ -f cayu-cloud.toml ]; then uv run --no-sync cayu cloud init --check; fi",
+            ]
+            if preset == "coding"
+            else []
+        ),
     ]
     assert commands[: len(checks)] == checks
     assert not any("cayu eval run" in command for command in commands)

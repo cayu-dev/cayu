@@ -639,6 +639,24 @@ class ApplicationPlan:
             ("CAYU_OPERATOR_BEARER_TOKEN", "local-operator-token"),
         )
 
+    def ci_deploy_commands(self) -> tuple[tuple[str, str], ...]:
+        """The deploy checks a coding project's CI runs after `cayu check`, by step name.
+
+        `--deploy` keeps only the findings that gate a deployment, so it doesn't replace the
+        plain check. `cayu new` writes no Cayu Cloud manifest, so that check starts once the
+        project has one.
+        """
+
+        if self.preset != "coding":
+            return ()
+        return (
+            ("cayu check --deploy", "uv run --no-sync cayu check --deploy --fail-on warning"),
+            (
+                "Cayu Cloud manifest",
+                "if [ -f cayu-cloud.toml ]; then uv run --no-sync cayu cloud init --check; fi",
+            ),
+        )
+
     def verification_commands(self) -> tuple[str, ...]:
         check = self.check_command() + " --json"
         focused_test = {

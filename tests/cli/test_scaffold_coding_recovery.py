@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import subprocess
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from tests.coding_scaffold_fixtures import generated_docker_toolchain_profile
@@ -22,13 +23,30 @@ from cayu.coding_products import (
     CodingProductState,
     CodingSettlementPolicy,
 )
+from cayu.connections.models import ModelSlots
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.storage.sqlite import SQLiteSessionStore, SQLiteTaskStore
 from cayu.workspaces.local import LocalWorkspace
 
 
-def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch):
+class _BoundModel:
+    """Cayu Cloud's listing with the `primary` slot bound to one model."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    async def listing(self, *, release: str | None = None) -> dict[str, Any]:
+        return {
+            "models": [
+                {"slot": "primary", "model": self.model, "source": "bound", "approved": True}
+            ]
+        }
+
+
+# With a slot, the Organization binds another model between the run and its recovery.
+@pytest.mark.parametrize("bound", [None, ("model-a", "model-b")])
+def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch, bound):
     assert (
         main(
             [
@@ -85,10 +103,20 @@ def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch):
             instruction="inspect the fixture",
         )
 
-        def build_application(store, task_store):
-            app = CayuApp(session_store=store, task_store=task_store, enable_logging=False)
+        def build_application(store, task_store, model=None):
+            app = CayuApp(
+                session_store=store,
+                task_store=task_store,
+                enable_logging=False,
+                model_slots=None if model is None else ModelSlots(_BoundModel(model)),
+            )
             app.register_provider(provider)
-            app.register_agent(AgentSpec(name="coder", model="fake-model"))
+            if model is not None:
+                app.require_model("primary", default="fake-model")
+            app.register_agent(
+                AgentSpec(name="coder", model="fake-model"),
+                model_slot=None if model is None else "primary",
+            )
             app.register_environment(
                 Environment(
                     EnvironmentSpec(
@@ -114,7 +142,27 @@ def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch):
             store = SQLiteSessionStore(tmp_path / "sessions.sqlite")
             task_store = SQLiteTaskStore(tmp_path / "tasks.sqlite")
             try:
-                application = build_application(store, task_store)
+                application = build_application(store, task_store, bound and bound[0])
+                if bound:
+                    # Bound to another model after admission: stopped before a model call.
+                    slots = application.app._model_slots_reader
+                    observe = CodingProductArtifactRepository.publish_source_observation
+
+                    async def rebind(self, **arguments):
+                        slots._source.model = bound[1]
+                        await slots.poll_once()
+                        return await observe(self, **arguments)
+
+                    moved = replace(task, product_run_id="moved", session_id="moved")
+                    with monkeypatch.context() as faults:
+                        faults.setattr(
+                            CodingProductArtifactRepository, "publish_source_observation", rebind
+                        )
+                        with pytest.raises(CodingProductAdmissionError, match="changed after"):
+                            await application.run(moved)
+                    assert not provider.requests
+                    slots._source.model = bound[0]
+                    await slots.poll_once()
                 with pytest.raises(FileNotFoundError):
                     await application.recover_settled(task)
                 assert not provider.requests
@@ -136,7 +184,10 @@ def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch):
                     )
                     with pytest.raises(RuntimeError, match="publication process lost"):
                         await application.run(task)
-                assert len(provider.requests) == 1
+                await application.app.stop_model_slots()
+                assert [request.model for request in provider.requests] == [
+                    bound[0] if bound else "fake-model"
+                ]
                 # A task without a settlement is gated by checks alone, although
                 # CodingSettlementPolicy() requires a reviewer by default.
                 admitted = await CodingProductArtifactRepository(artifacts).load_request(
@@ -155,13 +206,14 @@ def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch):
             store = SQLiteSessionStore(tmp_path / "sessions.sqlite")
             task_store = SQLiteTaskStore(tmp_path / "tasks.sqlite")
             try:
-                replacement = build_application(store, task_store)
+                replacement = build_application(store, task_store, bound and bound[1])
                 with pytest.raises(CodingProductAdmissionError):
                     await replacement.recover_settled(replace(task, instruction="another task"))
                 result = await replacement.recover_settled(task)
                 assert result.candidate.state is CodingProductState.RECONSTRUCTION_REQUIRED
                 assert selected == [result.candidate.digest]
                 assert await replacement.recover_settled(task) == result
+                await replacement.app.stop_model_slots()
                 assert len(provider.requests) == 1
             finally:
                 await store.close()

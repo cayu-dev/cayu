@@ -411,7 +411,7 @@ def test_cayu_new_coding_emits_explicit_composition_and_clean_git_baseline(
     project = tmp_path / "coder"
     _assert_generated_configuration_boundary(project)
     readme = (project / "README.md").read_text(encoding="utf-8")
-    assert "declares no model slots" in readme
+    assert "unless `REVIEWER_MODEL` in\n`agents/reviewer.py`" in readme
     assert "cayu cloud connections bind primary" not in readme
 
     for filename in (

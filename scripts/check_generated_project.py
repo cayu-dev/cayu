@@ -4,8 +4,8 @@ Each case is a `cayu new` choice: every preset as it comes, every preset that ha
 without it (`--without web-app`; b2b refuses that), and the agent preset with organizations.
 For a case, this makes the project, then runs the commands its generated
 `.github/workflows/ci.yml` runs, in that order: `uv sync`, Ruff's format and lint checks for
-a project that has Ruff, its tests, `cayu check`, the web
-app's smoke test in a browser, and the web app's install, lint, typecheck and
+a project that has Ruff, its tests, `cayu check`, the deploy checks for a coding project, the
+web app's smoke test in a browser, and the web app's install, lint, typecheck and
 `npm run check:build`, which builds `web/src` and fails unless `web/static` is that build. A
 case with application tables gets a throwaway PostgreSQL server in Docker, as its CI does.
 
@@ -113,6 +113,7 @@ def project_steps(plan: ApplicationPlan, paths: Collection[str], *, database: st
             else {},
         ),
         Step("cayu check", plan.ci_check_command(), env=dict(plan.ci_check_environment())),
+        *(Step(name, command) for name, command in plan.ci_deploy_commands()),
     ]
     if "web/e2e/package.json" in paths:
         smoke_env = {}

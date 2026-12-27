@@ -3302,14 +3302,17 @@ def _rendered_preset_files(
             # other preset protects `cayu serve` with environment operator credentials.
             "__SERVE_AUTH__": "" if plan.preset == "service" else _SERVE_AUTH,
             "__MODEL_SELECTION_README__": (
-                "The coding agents use the configured model directly. Set `CAYU_MODEL` to\n"
-                "override their shared default. This preset declares no model slots."
-                if plan.preset == "coding"
-                else "The `primary` slot in `agents/registration.py` uses the configured model by default.\n"
+                "The `primary` slot in `agents/registration.py` uses the configured model by default.\n"
                 "Set `CAYU_MODEL` to override that default. To choose an approved model for new\n"
                 "sessions in Cayu Cloud, run\n"
                 "`cayu cloud gateway models use MODEL --application AGENT`.\n"
                 "The chosen model takes precedence over the default."
+                + (
+                    "\nThe reviewer uses the slot too, unless `REVIEWER_MODEL` in\n"
+                    "`agents/reviewer.py` names a model of its own."
+                    if plan.preset == "coding" and "delegation" in plan.capabilities
+                    else ""
+                )
             ),
             "__SERVE_DEPLOYMENT_README__": (
                 "" if plan.preset == "service" else _SERVE_DEPLOYMENT_README

@@ -242,6 +242,12 @@ def ci_guidance(plan: ApplicationPlan, files: Mapping[str, str]) -> str:
         if plan.ci_check_environment()
         else ""
     )
+    deploy_checks = (
+        " After the check it runs `cayu check --deploy`, and `cayu cloud init --check` once the "
+        "project has a `cayu-cloud.toml`."
+        if plan.ci_deploy_commands()
+        else ""
+    )
     evals = (
         " `cayu eval run` is a commented step: it needs a stable memory evidence key, "
         "which a fresh checkout doesn't have."
@@ -254,7 +260,8 @@ def ci_guidance(plan: ApplicationPlan, files: Mapping[str, str]) -> str:
         _GUIDANCE_MARKER + f"`{CI_WORKFLOW_PATH}` runs `uv sync`, `uv run --no-sync pytest -q` and "
         f"`{plan.ci_check_command()}` on GitHub Actions for every pull request and every "
         f"push to `main`, on the runners the `CI_RUNNER` variable names (GitHub's "
-        f"`ubuntu-latest` without it). It needs no secrets.{style}{deploy}{image}{web}{evals} "
+        f"`ubuntu-latest` without it). It needs no secrets.{style}{deploy}{image}"
+        f"{deploy_checks}{web}{evals} "
         "Keep it passing, and add a command there when the project gains another check.\n"
     )
 
@@ -309,6 +316,15 @@ def _github_workflow(plan: ApplicationPlan, files: Mapping[str, str]) -> str:
             + "".join(f"          {name}: {_yaml_string(value)}\n" for name, value in environment)
         )
     steps.append(check)
+    if plan.ci_deploy_commands():
+        steps.append(
+            "      # What `cayu cloud deploy` checks before it uploads. The manifest step waits for\n"
+            "      # the cayu-cloud.toml that `cayu cloud init` writes. Neither needs a sign-in.\n"
+        )
+        steps += [
+            f"      - name: {name}\n        run: {command}\n"
+            for name, command in plan.ci_deploy_commands()
+        ]
     if _has_smoke_test(files):
         smoke = _SMOKE_STEP.replace("__SETUP_NODE__", _SETUP_NODE)
         if ORGANIZATIONS in plan.capabilities:

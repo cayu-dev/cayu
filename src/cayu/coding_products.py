@@ -60,7 +60,9 @@ from cayu.runtime.completion_verifiers import (
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec
 from cayu.sessions._execution_profile_checkpoint import (
+    EXECUTION_PROFILE_METADATA_KEY,
     active_invocation_execution_profile_from_checkpoint,
+    execution_profile_from_session_metadata,
 )
 from cayu.sessions._invocation_lifecycle import (
     released_invocation_evidence,
@@ -4007,6 +4009,24 @@ class CodingProductRunner:
                     reason_code="source_git_authority_mismatch",
                 )
 
+    async def _require_admitted_execution_profile(self, request: CodingProductRequest) -> None:
+        """Stop a session that started with another profile, before its first model call.
+
+        The agent's model slot can be bound to another model after admission. Such a run
+        could never be patch-ready.
+        """
+
+        session = await self.app.session_store.load(request.session_id)
+        if session is None or EXECUTION_PROFILE_METADATA_KEY not in session.metadata:
+            return
+        current = execution_profile_from_session_metadata(session.metadata)
+        admitted = request.runtime.execution_profile_fingerprint
+        if current.fingerprint != admitted.removeprefix("sha256:"):
+            raise CodingProductAdmissionError(
+                "The session's execution profile, which includes its model, changed after "
+                "admission. No model was called; start the run again with new IDs."
+            )
+
     async def _append_failure_state(
         self,
         request: CodingProductRequest,
@@ -4308,6 +4328,7 @@ class CodingProductRunner:
                             await self.app.session_invocation_for_dispatch(request.session_id),
                             copied,
                         )
+                        await self._require_admitted_execution_profile(request)
         except asyncio.CancelledError as failure:
             await self._append_failure_state(
                 request,

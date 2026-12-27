@@ -352,9 +352,11 @@ class ModelSlots:
         """Read in the background now, then every ``poll_interval`` seconds until ``close``;
         wait at most ``startup_wait_seconds`` for the first read."""
 
-        if self._task is not None:
+        # An event loop that ended (one `asyncio.run` of several on an app) cancelled its
+        # reader, so the next loop starts another.
+        if self._task is not None and not self._task.done():
             return
-        self._first_read.clear()
+        self._first_read = asyncio.Event()
         task = self._task = asyncio.create_task(self._run(), name="cayu-model-slots")
         first_read = asyncio.ensure_future(self._first_read.wait())
         try:

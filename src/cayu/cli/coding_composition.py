@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from hashlib import sha256
 
+from cayu.cli.scaffold_convention import PRIMARY_MODEL_SLOT_PY
 from cayu.cli.scaffold_knowledge_upkeep import REGISTRATION_CALL, REGISTRATION_IMPORT
 from cayu.cli.scaffold_plan import ApplicationPlan
 
@@ -275,6 +276,7 @@ from cayu.budgets import RunLimits
 from cayu.sessions import SessionStore
 from cayu.tasks import TaskStore
 from agents.registration import register_coding_agents
+from configuration.application import configure_application
 from configuration.coding_storage import build_coding_stores
 from configuration.runtime import build_runtime_options
 from configuration.settings import (
@@ -1511,6 +1513,7 @@ __CODING_KNOWLEDGE_UPKEEP_CALL__        selected_provider = provider if provider
             tool_policy=require_coding_tool_policy(_primary_tool_policy()),
             provider_override=provider,
         )
+        configure_application(app)
         return app
 '''
 
@@ -1572,9 +1575,13 @@ from cayu import AgentSpec
 from cayu.runtime import ExecutionProfileBehaviorIdentity
 from prompts.coding import REVIEWER_SYSTEM_PROMPT
 
+# None: the reviewer uses the `primary` model slot, as the primary agent does. A model id
+# here keeps the reviewer on that model, whatever Cayu Cloud binds to the slot.
+REVIEWER_MODEL: str | None = None
+
 REVIEWER = AgentSpec(
     name="__REVIEWER_NAME__",
-    model=configured_model(),
+    model=REVIEWER_MODEL or configured_model(),
     provider_name=configured_provider_name(),
     system_prompt=REVIEWER_SYSTEM_PROMPT,
 )
@@ -1596,6 +1603,7 @@ from collections.abc import Sequence
 import warnings
 
 from cayu import AgentSpec, CayuApp, Tool
+from cayu.connections import ModelSlot
 from cayu.context import (
     AdaptiveCompactionContextPolicy,
     ContextPolicy,
@@ -1606,6 +1614,7 @@ from cayu.tools import AllRegisteredToolsExposurePolicy, ToolPolicy, current_tim
 from cayu.environments import ExecutionRequirements
 from cayu.providers import ModelProvider
 
+from agents.reviewer import REVIEWER_MODEL
 from configuration import resolve_configured_agent
 from policies.context import build_compaction_policy
 
@@ -1623,6 +1632,9 @@ def _agent_for_provider_override(
     if provider is None:
         return agent
     return agent.model_copy(update={"provider_name": provider.name})
+
+
+__PRIMARY_MODEL_SLOT__
 
 
 def build_context_overflow_policy(
@@ -1679,8 +1691,13 @@ def register_coding_agents(
 ) -> None:
     """Register the tool-free reviewer and explicitly governed primary agent."""
 
+    model_slot = _primary_model_slot(app, primary_agent.model)
     if __CODING_DELEGATION_ENABLED__:
-        app.register_agent(reviewer_agent, tools=())
+        app.register_agent(
+            reviewer_agent,
+            model_slot=model_slot if REVIEWER_MODEL is None else None,
+            tools=(),
+        )
     starter_tools = list(tools)
     # Tells the model the time; the app.timezone managed setting names its people's
     # timezone. Delete this line, and its import, to leave the tool out.
@@ -1690,6 +1707,7 @@ def register_coding_agents(
     if execution_requirements is None:
         app.register_agent(
             primary_agent,
+            model_slot=model_slot,
             tools=starter_tools,
             context_policy=build_compaction_policy(app, primary_agent),
             context_overflow_policy=build_context_overflow_policy(app, primary_agent),
@@ -1699,6 +1717,7 @@ def register_coding_agents(
     else:
         app.register_agent(
             primary_agent,
+            model_slot=model_slot,
             tools=starter_tools,
             context_policy=build_compaction_policy(app, primary_agent),
             context_overflow_policy=build_context_overflow_policy(app, primary_agent),
@@ -1708,7 +1727,7 @@ def register_coding_agents(
         )
     # <cayu:generated-registrations>
     # </cayu:generated-registrations>
-'''
+'''.replace("__PRIMARY_MODEL_SLOT__", PRIMARY_MODEL_SLOT_PY)
 
 
 _CODING_TOOLS_PY = '''"""Maintained coding tool inventory and placement contract."""
@@ -1805,6 +1824,40 @@ def configured_coding_command_environment() -> dict[str, str]:
         for key in _CODING_COMMAND_ENVIRONMENT_KEYS
         if key in os.environ
     }
+'''
+
+
+_APPLICATION_PY = '''"""What this application adds to its CayuApp. This file is yours to edit.
+
+`build_app()` calls it, and so does `build_coding_product_application()` in a Docker
+project, so what it declares is on the app however the app was built.
+"""
+
+from cayu import CayuApp
+
+
+def configure_application(app: CayuApp) -> None:
+    """Declare the application's own settings, and anything else it adds to the app.
+
+    The stores, provider, environments and agents are already registered. For example,
+    a setting whose value Cayu Cloud can change without a deploy:
+
+        from cayu.managed_settings import ManagedSetting
+
+        app.declare_settings(
+            [
+                ManagedSetting(
+                    key="dry_run", type="bool", label="Dry run", default=True, applies="live"
+                )
+            ]
+        )
+
+    Read it where it is used, with `app.managed_setting_value("app.dry_run")`.
+    Connection slots (`app.require_connection`) and task types go here too. Routes,
+    workers and schedules aren't declared on the app: name routers in
+    `[tool.cayu.serve]` and workers in `[tool.cayu.workers]`, both in
+    `pyproject.toml`, and schedules in `cayu-cloud.toml`.
+    """
 '''
 
 
@@ -2006,6 +2059,10 @@ tool policy, approval policy, and runtime gates independently authorize calls.
 ripgrep compatibility checks; it does not depend on a private Cayu API or grant
 tool authority.
 
+`configuration/application.py` is where the application declares its own settings.
+Its `configure_application(app)` runs on every app this project builds, so
+`app.py` and `operations/coding.py` don't change for them.
+
 The workspace defaults to this Git repository root. Override it with a path
 relative to this project (or an absolute path) using `CAYU_WORKSPACE_ROOT`. The
 selected path must already exist, must be a Git repository root, and cannot be a
@@ -2096,6 +2153,10 @@ workspace and search boundaries. Do not replace artifact or knowledge tools
 with generic file access to their backing stores.__CODING_KNOWLEDGE_AGENT_GUIDANCE__
 Keep `environments/command_probe.py` project-owned and bounded; do not replace it with an
 import from Cayu's private modules or an unbounded subprocess helper.
+
+Declare the application's own settings, connection slots and task types in
+`configure_application()` in `configuration/application.py`, not in `app.py` or
+`operations/coding.py`: every app this project builds gets them there.
 
 Treat the generated execution-profile identities as part of each editable
 behavior's contract. Advance `_PRIMARY_TOOL_POLICY_IDENTITY` with deny-pattern or
@@ -2196,6 +2257,7 @@ from cayu.environments import (
     CodingToolchainProfile,
     DockerCodingToolchainProfile,
 )
+from cayu.sessions import ModelTarget
 from cayu.workspaces import Workspace
 
 from domain.coding_product import CodingProductTask
@@ -2422,7 +2484,28 @@ class CodingProductApplication:
     async def inspect_execution_profile(self, task: CodingProductTask) -> str:
         """Inspect exact runtime controls without product admission or dispatch."""
         return await self.app.inspect_run_execution_profile(
-            self._build_run_request(task)
+            await self._with_session_model(self._build_run_request(task))
+        )
+
+    async def _with_session_model(self, run_request: RunRequest) -> RunRequest:
+        """Keep the model of a session that already exists.
+
+        A new session takes its model from the agent's model slot, which Cayu Cloud can
+        bind to another model at any time. The execution profile covers the model, so a
+        product run that already has a session is recovered with that session's model.
+        """
+
+        # Reads the slot's binding on Cayu Cloud, once per app; does nothing elsewhere.
+        await self.app.start_model_slots()
+        session = await self.app.session_store.load(run_request.session_id)
+        if session is None:
+            return run_request
+        return run_request.model_copy(
+            update={
+                "target": ModelTarget(
+                    provider_name=session.provider_name, model=session.model
+                )
+            }
         )
 
     async def _prepare(
@@ -2431,7 +2514,7 @@ class CodingProductApplication:
         *,
         require_existing: bool,
     ) -> tuple[CodingProductRunner, CodingProductRequest, RunRequest]:
-        run_request = self._build_run_request(task)
+        run_request = await self._with_session_model(self._build_run_request(task))
         settlement = self._settlement(task)
         messages = run_request.messages
         execution_profile = await self.app.inspect_run_execution_profile(run_request)
@@ -4629,6 +4712,7 @@ __CODING_KNOWLEDGE_UPKEEP_CALL__        selected_provider = provider if provider
             ),
             provider_override=provider,
         )
+        configure_application(app)
         return CodingComposition(
             app=app,
             source_workspace=source_workspace,
@@ -8139,6 +8223,7 @@ def coding_project_files(
     coding_files = {
         "app.py": _coding_app_source(files["app.py"]),
         "configuration/settings.py": (files["configuration/settings.py"] + _CODING_SETTINGS_APPEND),
+        "configuration/application.py": _APPLICATION_PY,
         "configuration/coding_storage.py": coding_render(coding_storage),
         "environments/command_probe.py": coding_render(_COMMAND_PROBE_PY),
         "environments/coding.py": _CODING_ENVIRONMENT_PY,

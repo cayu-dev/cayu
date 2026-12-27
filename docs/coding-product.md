@@ -83,7 +83,9 @@ fingerprint when binding an application-owned accepted request.
 Use stable, caller-owned `product_run_id`, `session_id`, and `task_id` values.
 Reconstructing the application with the same IDs and the same admitted source
 and runtime authority recovers an already published result instead of blindly
-replaying work. Use new IDs for a new attempt.
+replaying work. Use new IDs for a new attempt. A run that already has a session is
+recovered with that session's model, so binding the agent's
+[model slot](cayu-cloud.md#model-slots) to another model changes new runs only.
 
 ## Authority fixed before execution
 

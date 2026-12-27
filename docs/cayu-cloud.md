@@ -5418,8 +5418,9 @@ code: `connection_unbound`, `connector_mismatch`, `tool_unavailable`, `scope_not
 ### Model slots
 
 Gateway model IDs use `author/model`. New Gateway projects default to
-`openai/gpt-6-luna`. The coding preset uses the configured model directly and declares
-no model slots. The other presets use it as the default for their `primary` slot.
+`openai/gpt-6-luna`, the default of the `primary` slot every preset declares. The coding
+preset's reviewer uses that slot too, unless `REVIEWER_MODEL` in `agents/reviewer.py` names a
+model of its own.
 
 Upgrading the CLI leaves existing project files unchanged. Check any model IDs in
 your code and `CAYU_MODEL` against the models your Organization approves.

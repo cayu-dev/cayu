@@ -157,7 +157,8 @@ owners and sources are visible through `cayu inspect --json`.
 `cayu new NAME --preset coding` is the maintained opt-in starter for a
 repository-coding application. It populates `tools/coding.py`,
 `policies/coding.py`, `environments/coding.py`, `operations/coding.py`,
-`knowledge/coding.py`, `prompts/coding.py`, and `agents/registration.py`; the
+`knowledge/coding.py`, `prompts/coding.py`, `agents/registration.py`, and
+`configuration/application.py`, where the application declares its own settings; the
 Docker product variant also populates `domain/coding_product.py` and
 `workflows/coding_product.py`. Those modules register existing
 public APIs for bounded file inspection and mutation, `rg` search, Git change

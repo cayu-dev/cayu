@@ -284,13 +284,15 @@ providers guide, "Optional catalog-priced local budgets").
 ### Scaffolded projects
 
 `cayu new` declares a `primary` model slot in `agents/registration.py` and
-registers the starter agent on it, so a deployed Agent's model is bound in Cayu
-Cloud and defaults to the model in `agents/agent.py`. The run limits and retries
-come with every application. `configuration/settings.py` still reads
-`CAYU_MODEL` as a fallback default until the model slots replace it; a model
-bound in Cloud overrides it. Add a
-project's own settings in `build_app` with `app.declare_settings([...])`, and
-pass `settings=` when registering further agents.
+registers the starter agent on it (and the coding preset's reviewer), so a
+deployed Agent's model is bound in Cayu Cloud and defaults to the model in
+`agents/agent.py`. The run limits and retries come with every application.
+`configuration/settings.py` still reads `CAYU_MODEL` as a fallback default until
+the model slots replace it; a model bound in Cloud overrides it. Add a project's
+own settings in `build_app` with `app.declare_settings([...])`, and pass
+`settings=` when registering further agents. A coding project declares them in
+`configure_application(app)` in `configuration/application.py`, which `build_app()`
+and `build_coding_product_application()` both run.
 
 `inbox.ask_tools` says whether an agent asked about an inbox item may look things up
 ([Inbox](inbox.md#let-an-answer-look-things-up)). It is `live`: a change applies to the next

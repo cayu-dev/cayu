@@ -932,3 +932,23 @@ def test_cloud_bound_reader_names_the_apps_release(monkeypatch):
     assert app._model_slots_reader is not None
     assert app._model_slots_reader.release_id == "rel_1"
     assert CayuApp(enable_logging=False)._model_slots_reader.release_id is None
+
+
+def test_a_later_event_loop_reads_the_bindings_again():
+    class Source:
+        model = "model-a"
+
+        async def listing(self, *, release=None):
+            return {"models": [{"slot": "primary", "model": self.model, "source": "bound"}]}
+
+    source = Source()
+    reader = ModelSlots(source)
+
+    async def bound() -> str | None:
+        await reader.start()
+        assert reader.snapshot is not None
+        return reader.snapshot.bindings["primary"].model
+
+    assert asyncio.run(bound()) == "model-a"
+    source.model = "model-b"
+    assert asyncio.run(bound()) == "model-b"
