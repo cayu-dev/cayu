@@ -29,7 +29,7 @@ import logging
 import math
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -134,6 +134,7 @@ from cayu.tasks._cancellation import (
     _root_drain_holds,
     _task_cancellation_terminalization_request,
 )
+from cayu.tasks._claim_fence import TaskClaimFence, ensure_claim_fence
 from cayu.tasks._deferral import (
     HANDLER_TIME_LIMIT_FENCE_CODE,
     DeferralAttemptFenced,
@@ -247,6 +248,7 @@ from cayu.tasks.worker_stops import (
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.storage.tasks_sqlite import _HeartbeatAttempt
     from cayu.tasks.retry_budgets import TaskRetryKeyState
     from cayu.tasks.scheduling import TaskScheduleWakeup
 
@@ -709,10 +711,11 @@ async def run_task_worker(
 
     - ``query`` scopes which tasks this worker claims (e.g. by type / assigned agent).
     - ``lease_seconds`` is the claim lease; the lease is re-extended at ~1/3 of it.
-      A renewal that fails because the task store could not be reached (the
-      same rule as below) is logged and tried again, on a fresh store call,
-      until the deadline the last acknowledged renewal set. Once a renewal
-      fails otherwise or that deadline passes, the worker logs it, fences the
+      A renewal that cannot reach the task store or encounters writer contention
+      entering the built-in SQLite task store's transaction is logged and tried again
+      until the deadline the last acknowledged renewal set. After contention,
+      the worker stops if the remaining time cannot cover the SQLite writer
+      wait. Once a renewal fails otherwise or time runs out, it logs it, fences the
       task with a cancellation request (code ``task_worker_lease_authority_lost``)
       and cancels the handler at once, without the grace period (with
       ``interrupt_on_cancel=False`` it only signals it), then settles the task
@@ -6310,6 +6313,16 @@ async def _settle_pending_runtime_task_failure_owner(
         ) from None
 
 
+def _sqlite_heartbeat_budget(task_store: TaskStore) -> ContextVar[_HeartbeatAttempt | None] | None:
+    from cayu.storage.tasks_sqlite import SQLiteTaskStore
+
+    # Only the built-in heartbeat has a single transaction. A subclass could
+    # have committed other work before reaching the same failed BEGIN.
+    if type(task_store) is not SQLiteTaskStore:
+        return None
+    return task_store._sqlite_heartbeat_budget
+
+
 async def _heartbeat_until(
     task_store: TaskStore,
     task_id: str,
@@ -6329,8 +6342,9 @@ async def _heartbeat_until(
         )
 
     logged_task_id = task_id if lease_authority.redact is None else lease_authority.redact(task_id)
-    # Renewals that failed because the store could not be reached, since the
-    # last one that succeeded, and the last such error.
+    budget = _sqlite_heartbeat_budget(task_store)
+    attempt: Context | None = None
+    busy_retry = False
     store_failures = 0
     last_store_failure: Exception | None = None
 
@@ -6350,6 +6364,11 @@ async def _heartbeat_until(
 
     async def heartbeat() -> Task | None:
         nonlocal claim_deadline_monotonic, store_failures, last_store_failure
+        nonlocal busy_retry, attempt
+        if budget is not None:
+            # Read the child's exact failed entry after it finishes. Another tick
+            # or a descendant task must never publish proof into this context.
+            attempt = copy_context()
         updated, claim_deadline_monotonic = await _renew_task_lease_before_deadline(
             task_store,
             task_id,
@@ -6357,7 +6376,11 @@ async def _heartbeat_until(
             lease_seconds,
             lease_authority=lease_authority,
             claim_deadline_monotonic=current_deadline(),
+            busy_retry=busy_retry,
+            context=attempt,
         )
+        attempt = None
+        busy_retry = False
         if store_failures:
             logger.warning(
                 "Task %s lease renewed again after %d failed attempts.",
@@ -6367,6 +6390,16 @@ async def _heartbeat_until(
             store_failures = 0
             last_store_failure = None
         return updated
+
+    def cancellation_outcome(task: Task | None) -> _TaskHeartbeatOutcome | None:
+        if (
+            task is not None
+            and not lease_authority.keep_renewing_on_cancellation
+            and (_task_retry_cancellation_requested(task) or _task_cancellation_requested(task))
+        ):
+            lease_authority.cancelled_by_worker_loss = fenced_by_worker_loss(task)
+            return _TaskHeartbeatOutcome.CANCELLATION_REQUESTED
+        return None
 
     async def inspect_heartbeat(updated: Task | None) -> _TaskHeartbeatOutcome | None:
         if updated is not None and not lease_authority.keep_renewing_on_cancellation:
@@ -6382,15 +6415,8 @@ async def _heartbeat_until(
                 _retain_abandoned_task_lease_operation(inspection)
                 raise expired_lease()
             updated = inspection.result()
-        if (
-            updated is not None
-            and not lease_authority.keep_renewing_on_cancellation
-            and (
-                _task_retry_cancellation_requested(updated) or _task_cancellation_requested(updated)
-            )
-        ):
-            lease_authority.cancelled_by_worker_loss = fenced_by_worker_loss(updated)
-            return _TaskHeartbeatOutcome.CANCELLATION_REQUESTED
+        if (outcome := cancellation_outcome(updated)) is not None:
+            return outcome
         if enforce_retry_deadline:
             retry_deadline_inspection = asyncio.create_task(
                 task_store.task_retry_deadline_elapsed(
@@ -6416,6 +6442,8 @@ async def _heartbeat_until(
 
     async def reconcile_heartbeat_failure(
         heartbeat_error: Exception,
+        *,
+        entry_busy: bool,
     ) -> _TaskHeartbeatOutcome | None:
         load_task = getattr(task_store, "load_task", None)
         if not callable(load_task):
@@ -6431,22 +6459,26 @@ async def _heartbeat_until(
             raise
         if reconciliation_task not in completed:
             _retain_abandoned_task_lease_operation(reconciliation_task)
+            if entry_busy:
+                raise expired_lease() from heartbeat_error
             raise heartbeat_error
         try:
             task = reconciliation_task.result()
         except Exception as reconciliation_error:
             raise heartbeat_error from reconciliation_error
+        if entry_busy and (task is None or task.id != task_id):
+            raise heartbeat_error
         if task is not None and task.status in {
             TaskStatus.COMPLETED,
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
         }:
-            elapsed_receipt = await _load_elapsed_task_retry_receipt(task_store, task)
-            if elapsed_receipt is not None:
-                return _TaskHeartbeatOutcome.ELAPSED
             if task.claim_generation != lease_authority.claim_generation:
                 # Someone else claimed the task since, and settled it.
                 raise heartbeat_error
+            elapsed_receipt = await _load_elapsed_task_retry_receipt(task_store, task)
+            if elapsed_receipt is not None:
+                return _TaskHeartbeatOutcome.ELAPSED
             return _TaskHeartbeatOutcome.TERMINAL
         if (
             task is not None
@@ -6457,38 +6489,67 @@ async def _heartbeat_until(
             # a later claim, after a resume, advances it. Nobody else owns the
             # task, so the handler finishes like one that settled it.
             return _TaskHeartbeatOutcome.TERMINAL
+        if entry_busy and task is not None:
+            # A blocked writer can still read a committed cancellation. The
+            # snapshot proves ownership for retry only and grants no lease time.
+            ensure_claim_fence(
+                task,
+                TaskClaimFence(worker_id, lease_authority.claim_generation),
+                now=await task_store.lease_clock(),
+            )
+            if monotonic() >= current_deadline():
+                raise expired_lease() from heartbeat_error
+            return cancellation_outcome(task)
         raise heartbeat_error
 
     async def on_heartbeat_failure(
         heartbeat_error: Exception,
     ) -> _TaskHeartbeatOutcome | None:
-        nonlocal store_failures, last_store_failure
-        # Only the error's type is logged: a store's message can carry a host
-        # or request data.
-        if _task_store_unavailable(heartbeat_error):
-            # A lost connection says nothing about the claim, and a pool hands
-            # the next call another connection: retry until the deadline the
-            # last acknowledged renewal set, then give the claim up.
-            store_failures += 1
-            last_store_failure = heartbeat_error
-            logger.warning(
-                "Task %s lease renewal failed (%s, attempt %d); retrying for the %.1f "
-                "seconds left on its lease.",
-                logged_task_id,
-                type(heartbeat_error).__name__,
-                store_failures,
-                max(0.0, current_deadline() - monotonic()),
-            )
-            return None
-        try:
-            return await reconcile_heartbeat_failure(heartbeat_error)
-        except Exception as lost:
-            logger.warning(
-                "Task %s lease renewal failed (%s); its worker stops renewing it.",
-                logged_task_id,
-                type(lost).__name__,
-            )
-            raise
+        nonlocal store_failures, last_store_failure, busy_retry, attempt
+        phase = "renewal" if attempt is not None else "inspection"
+        proof = attempt.get(budget) if attempt is not None and budget is not None else None
+        attempt = None
+        detail = type(heartbeat_error).__name__
+        entry_busy = False
+        if budget is not None and type(heartbeat_error) is sqlite3.OperationalError:
+            code = getattr(heartbeat_error, "sqlite_errorcode", None)
+            if type(code) is int:
+                # Neither the message nor the driver's error name is safe to log.
+                detail = f"SQLite {phase} code={code}"
+                entry_busy = (
+                    code == sqlite3.SQLITE_BUSY
+                    and proof is not None
+                    and proof.error is heartbeat_error
+                    and not has_task_execution_settlement_pending(heartbeat_error)
+                )
+        if entry_busy and stop.is_set():
+            return _TaskHeartbeatOutcome.STOPPED
+        if entry_busy or not _task_store_unavailable(heartbeat_error):
+            try:
+                outcome = await reconcile_heartbeat_failure(heartbeat_error, entry_busy=entry_busy)
+            except Exception as lost:
+                logger.warning(
+                    "Task %s lease renewal failed (%s); its worker stops renewing it.",
+                    logged_task_id,
+                    detail if lost is heartbeat_error else type(lost).__name__,
+                )
+                raise
+            if outcome is not None:
+                return outcome
+        # A failed BEGIN earns no lease time. Keep the last acknowledged
+        # deadline across intervening outages until a renewal succeeds.
+        busy_retry = busy_retry or entry_busy
+        store_failures += 1
+        last_store_failure = heartbeat_error
+        logger.warning(
+            "Task %s lease renewal failed (%s, attempt %d); retrying for the %.1f "
+            "seconds left on its lease.",
+            logged_task_id,
+            detail,
+            store_failures,
+            max(0.0, current_deadline() - monotonic()),
+        )
+        return None
 
     return await run_durable_lease_heartbeat(
         heartbeat,
@@ -6513,6 +6574,8 @@ async def _renew_task_lease_before_deadline(
     *,
     lease_authority: _TaskLeaseAuthority,
     claim_deadline_monotonic: float,
+    busy_retry: bool = False,
+    context: Context | None = None,
 ) -> tuple[Task | None, float]:
     """Renew the claim by its generation; the lock serializes only local deadline bookkeeping.
 
@@ -6523,13 +6586,37 @@ async def _renew_task_lease_before_deadline(
 
     async with lease_authority.lock:
         renewal_started = monotonic()
+        if context is not None or busy_retry:
+            from cayu.storage.tasks_sqlite import _HeartbeatAttempt
+
+            if busy_retry and renewal_started >= claim_deadline_monotonic:
+                raise TaskClaimLost("Task lease deadline passed before the SQLite renewal retry.")
+            budget = _sqlite_heartbeat_budget(task_store)
+            if budget is None:
+                raise TaskClaimLost("Cannot bound the SQLite renewal retry.")
+            # Only the retry child inherits this claim's original budget. A
+            # queued store call may still acquire its lock after we time out.
+            if context is None:
+                context = copy_context()
+            context.run(
+                budget.set,
+                _HeartbeatAttempt(
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    claim_generation=lease_authority.claim_generation,
+                    remaining=(lambda: claim_deadline_monotonic - monotonic())
+                    if busy_retry
+                    else None,
+                ),
+            )
         renewal_task = asyncio.create_task(
             task_store.heartbeat(
                 task_id,
                 worker_id,
                 claim_generation=lease_authority.claim_generation,
                 extend_seconds=lease_seconds,
-            )
+            ),
+            context=context,
         )
         try:
             completed, _pending = await asyncio.wait(
@@ -6546,6 +6633,8 @@ async def _renew_task_lease_before_deadline(
                 "known lease deadline."
             )
         updated = renewal_task.result()
+        if busy_retry and monotonic() >= claim_deadline_monotonic:
+            raise TaskClaimLost("SQLite renewal retry acknowledged after the task lease deadline.")
         if updated is not None:
             lease_authority.lease_expires_at = _require_task_lease_expires_at(updated)
         renewed_deadline = _conservative_task_lease_deadline(

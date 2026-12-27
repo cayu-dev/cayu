@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeVar
 from uuid import uuid4
 
 from cayu._resource_store_surface import model_store_surface
@@ -504,6 +504,14 @@ def _load_active_task(connection: sqlite3.Connection, key: str) -> Task | None:
     )
 
 
+class _HeartbeatAttempt(NamedTuple):
+    task_id: str
+    worker_id: str
+    claim_generation: int
+    remaining: Callable[[], float] | None = None
+    error: sqlite3.OperationalError | None = None
+
+
 @model_store_surface("tasks")
 class SQLiteTaskStore(TaskStore):
     """SQLite-backed task store for durable local work items."""
@@ -704,6 +712,9 @@ class SQLiteTaskStore(TaskStore):
         self._enable_task_admission_wakeups()
         self._ownership_clock = utc_clock(ownership_clock)
         self._lock = TimedStoreLock()
+        self._sqlite_heartbeat_budget: ContextVar[_HeartbeatAttempt | None] = ContextVar(
+            "sqlite_heartbeat_budget", default=None
+        )
         effective_db_path = Path(":memory:") if diagnostic_source_missing else db_path
         self._connection = (
             self._connect_read_only(effective_db_path)
@@ -7643,6 +7654,33 @@ class SQLiteTaskStore(TaskStore):
             if eligibility in {TaskScheduleEligibility.EXPIRED, TaskScheduleEligibility.SKIPPED}:
                 self._settle_schedule_nonexecution_unlocked(task, eligibility, now=now)
 
+    @contextmanager
+    def _heartbeat_transaction_unlocked(self, attempt: _HeartbeatAttempt) -> Iterator[None]:
+        # Only failed entry proves that no renewal ran. A failed commit can
+        # leave the connection clean even when the write took effect.
+        clean = not self._connection.in_transaction
+        entered = False
+        try:
+            with self._verified_transaction_unlocked():
+                entered = True
+                yield
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", None)
+            if (
+                clean
+                and not entered
+                and type(error) is sqlite3.OperationalError
+                and type(code) is int
+                and code == sqlite3.SQLITE_BUSY
+            ):
+                # An unreadable connection cannot establish a safe retry.
+                with suppress(sqlite3.Error):
+                    if not self._connection.in_transaction:
+                        # A callback may raise this same object in a later transaction.
+                        # Publish only in the context of the call whose BEGIN failed.
+                        self._sqlite_heartbeat_budget.set(attempt._replace(error=error))
+            raise
+
     async def heartbeat(
         self,
         task_id: str,
@@ -7653,12 +7691,34 @@ class SQLiteTaskStore(TaskStore):
         handoff_id: str | None = None,
         extend_seconds: int = 300,
     ) -> Task:
+        attempt = self._sqlite_heartbeat_budget.get()
+        if attempt is not None and attempt.error is not None:
+            attempt = attempt._replace(error=None)
+            self._sqlite_heartbeat_budget.set(attempt)
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
         claim_generation = validate_claim_generation(claim_generation)
         extend_seconds = _validate_task_positive_int(extend_seconds, "extend_seconds")
         async with self._lock:
-            with self._verified_transaction_unlocked():
+            if attempt is not None and (
+                attempt.task_id != task_id
+                or attempt.worker_id != worker_id
+                or attempt.claim_generation != claim_generation
+            ):
+                attempt = None
+            if attempt is not None and (remaining := attempt.remaining) is not None:
+                # BEGIN blocks the event loop. After waiting for the store lock,
+                # reserve the writer's full configured wait before trying again.
+                row = self._connection.execute("PRAGMA busy_timeout").fetchone()
+                wait_ms = row[0] if row is not None else None
+                if type(wait_ms) is not int or wait_ms < 0 or remaining() <= wait_ms / 1000:
+                    raise TaskClaimLost("SQLite writer wait exceeds the renewal retry budget.")
+            transaction = (
+                self._verified_transaction_unlocked()
+                if attempt is None
+                else self._heartbeat_transaction_unlocked(attempt)
+            )
+            with transaction:
                 now = self._ownership_clock()
                 renewed_lease = now + timedelta(seconds=extend_seconds)
                 task = self._require_task_unlocked(task_id)
