@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -18,10 +19,13 @@ from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks import (
     InMemoryTaskStore,
     TaskCreate,
+    TaskScheduleWakeup,
     TaskStatus,
     complete_managed_task,
     run_task_worker,
+    run_task_worker_until_idle,
 )
+from cayu.tasks._execution_settlement import TaskExecutionSettlement, TaskExecutionSettlementPending
 from cayu.tasks._terminalization import _task_terminalization_error_is_acknowledgement_ambiguous
 
 _AWAY = "The task store is unavailable"
@@ -92,6 +96,319 @@ async def _until(condition, *, timeout: float = 10.0) -> None:
 
 def _store_lines(caplog: pytest.LogCaptureFixture, text: str) -> int:
     return sum(text in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("method", ["claim_task", "reclaim_expired"])
+@pytest.mark.parametrize("mode", ["first", "answered", "until_idle", "stop"])
+def test_sqlite_poll_entry_busy(method, mode, sqlite_resources, monkeypatch, caplog):
+    async def scenario():
+        async with sqlite_resources as resources:
+            store = resources.own(SQLiteTaskStore(resources.path()))
+            store._connection.execute("PRAGMA busy_timeout = 1")
+            app = CayuApp(task_store=store, enable_logging=False)
+            stop = asyncio.Event()
+            handled = []
+            answered = 0
+            failures = []
+            interval = 0.02
+
+            async def handle(_app, task, worker_id):
+                handled.append(task.id)
+                await complete_managed_task(store, task, worker_id, {"done": True})
+
+            def wrap(name):
+                native = getattr(store, name)
+
+                async def observe(self, *args, **kwargs):
+                    nonlocal answered
+                    if name == method and not failures and (mode == "first" or answered):
+                        with closing(sqlite3.connect(store.path)) as writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            try:
+                                return await native(*args, **kwargs)
+                            except sqlite3.OperationalError as error:
+                                failures.append((answered, error.sqlite_errorcode))
+                                assert not store._connection.in_transaction
+                                raise
+                    result = await native(*args, **kwargs)
+                    if name == "claim_task":
+                        answered += 1
+                        if answered == 1:
+                            assert result is None
+                            # Make reclamation due on the next step, including until idle.
+                            await asyncio.sleep(interval)
+                    return result
+
+                monkeypatch.setattr(type(store), name, observe)
+
+            wrap("claim_task")
+            wrap("reclaim_expired")
+            run = run_task_worker
+            if mode == "until_idle":
+                # Require one more observation after the first empty claim.
+                async def observe(query=None):
+                    return TaskScheduleWakeup(as_of=datetime.now(UTC), maintenance_required=True)
+
+                monkeypatch.setattr(store, "next_task_schedule_wakeup", observe)
+                run = run_task_worker_until_idle
+            worker = run(
+                app,
+                store,
+                handle,
+                worker_id="poller",
+                stop=stop,
+                poll_interval_s=interval,
+                reclaim_every_s=interval,
+                recover_interrupted_handoffs=False,
+                max_tasks=1,
+            )
+            try:
+                if mode in {"first", "until_idle"}:
+                    with pytest.raises(RuntimeError):
+                        await worker
+                    assert _store_lines(caplog, _AWAY) == 0
+                    assert not handled
+                else:
+                    async with asyncio.TaskGroup() as group:
+                        running = group.create_task(worker)
+                        await _until(lambda: _store_lines(caplog, _AWAY) == 1)
+                        if mode == "stop":
+                            stop.set()
+                        else:
+                            created = await store.create_task(TaskCreate(type="job"))
+                    if mode == "stop":
+                        assert running.result() == 0 and not handled
+                    else:
+                        assert running.result() == 1 and handled == [created.id]
+                        assert (await store.load_task(created.id)).status is TaskStatus.COMPLETED
+                        assert _store_lines(caplog, _BACK) == 1
+                assert failures == [(0 if mode == "first" else 1, sqlite3.SQLITE_BUSY)]
+                assert not store._connection.in_transaction
+            finally:
+                await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
+def test_sqlite_override_busy_after_committed_reclaim_batch_is_fatal(sqlite_resources, caplog):
+    async def scenario():
+        async with sqlite_resources as resources:
+            now = datetime.now(UTC)
+            answered = False
+            batches = []
+            failures = []
+
+            class BatchedStore(SQLiteTaskStore):
+                verified_work_mutations_are_cancellation_quiescent = True
+
+                async def claim_task(self, *args, **kwargs):
+                    nonlocal answered, now
+                    result = await super().claim_task(*args, **kwargs)
+                    if not answered:
+                        assert result is None
+                        answered = True
+                        now += timedelta(minutes=2)
+                    return result
+
+                async def reclaim_expired(self, *, query=None, max_reclaims=100):
+                    if not answered or max_reclaims < 2:
+                        return await super().reclaim_expired(query=query, max_reclaims=max_reclaims)
+                    first = await super().reclaim_expired(query=query, max_reclaims=1)
+                    batches.append(len(first))
+                    with closing(sqlite3.connect(self.path)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        try:
+                            return await super().reclaim_expired(
+                                query=query, max_reclaims=max_reclaims - 1
+                            )
+                        except sqlite3.OperationalError as error:
+                            failures.append(error.sqlite_errorcode)
+                            raise
+
+            store = resources.own(BatchedStore(resources.path(), ownership_clock=lambda: now))
+            store._connection.execute("PRAGMA busy_timeout = 1")
+            app = CayuApp(task_store=store, enable_logging=False)
+            tasks = []
+            for _ in range(2):
+                tasks.append(await store.create_task(TaskCreate(type="job")))
+                await SQLiteTaskStore.claim_task(store, "old", lease_seconds=60)
+
+            async def handle(*args):
+                pytest.fail("a partial reclamation must stop before dispatch")
+
+            try:
+                with pytest.raises(RuntimeError):
+                    await run_task_worker(
+                        app,
+                        store,
+                        handle,
+                        worker_id="poller",
+                        poll_interval_s=0.02,
+                        reclaim_every_s=0.01,
+                        recover_interrupted_handoffs=False,
+                    )
+                assert answered and batches == [1] and failures == [sqlite3.SQLITE_BUSY]
+                assert _store_lines(caplog, _AWAY) == 0
+                assert {(await store.load_task(task.id)).status for task in tasks} == {
+                    TaskStatus.PENDING,
+                    TaskStatus.CLAIMED,
+                }
+            finally:
+                await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "stale",
+        "commit",
+        "dirty",
+        "entered",
+        "rollback",
+        "extended",
+        "locked",
+        "text",
+        "float",
+        "subclass",
+        "replaced",
+        "pending",
+        "cancel",
+        "other_store",
+        "other_method",
+    ],
+)
+def test_sqlite_poll_rejects_unproven_or_cancelled_busy(
+    fault, sqlite_resources, monkeypatch, caplog
+):
+    async def scenario():
+        async with sqlite_resources as resources:
+            store = resources.own(SQLiteTaskStore(resources.path()))
+            connection = store._connection
+            connection.execute("PRAGMA busy_timeout = 1")
+            app = CayuApp(task_store=store, enable_logging=False)
+            claim = store.claim_task
+            calls = 0
+
+            # Reuse the exact object from a genuine earlier failure in a later
+            # transaction. Its code and the store's identity are insufficient.
+            with closing(sqlite3.connect(store.path)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                with pytest.raises(sqlite3.OperationalError) as caught:
+                    await claim("direct")
+            stale = caught.value
+            assert stale.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+            class DriverError(sqlite3.OperationalError):
+                pass
+
+            class Connection:
+                def __getattr__(self, name):
+                    return getattr(connection, name)
+
+                def execute(self, sql, *args):
+                    if sql == "BEGIN IMMEDIATE" and fault != "commit":
+                        error = (
+                            DriverError()
+                            if fault == "subclass"
+                            else sqlite3.OperationalError("database is locked")
+                        )
+                        if fault == "entered":
+                            connection.execute(sql, *args)
+                        if fault == "float":
+                            monkeypatch.setattr(error, "sqlite_errorcode", 5.0, raising=False)
+                        elif fault != "text":
+                            error.sqlite_errorcode = {
+                                "extended": sqlite3.SQLITE_BUSY_SNAPSHOT,
+                                "locked": sqlite3.SQLITE_LOCKED,
+                            }.get(fault, sqlite3.SQLITE_BUSY)
+                        raise error
+                    return connection.execute(sql, *args)
+
+                def commit(self):
+                    connection.commit()
+                    raise stale
+
+                def rollback(self):
+                    connection.rollback()
+                    if fault == "rollback":
+                        raise stale
+
+            def clock():
+                assert connection.in_transaction
+                raise stale
+
+            async def poll(self, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return await claim(*args, **kwargs)
+                assert calls == 2, "unexpected retry"
+                with monkeypatch.context() as patch:
+                    if fault == "stale":
+                        patch.setattr(store, "_clock", clock)
+                    elif fault in {"pending", "cancel", "replaced", "other_store", "other_method"}:
+                        target = store
+                        if fault == "other_store":
+                            target = resources.own(SQLiteTaskStore(resources.path("other.sqlite")))
+                            target._connection.execute("PRAGMA busy_timeout = 1")
+                        with closing(sqlite3.connect(target.path)) as writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            try:
+                                if fault == "other_store":
+                                    return await native(target, *args, **kwargs)
+                                if fault == "other_method":
+                                    return await target.reclaim_expired()
+                                return await claim(*args, **kwargs)
+                            except sqlite3.OperationalError as error:
+                                if fault == "pending":
+                                    raise error from TaskExecutionSettlementPending(
+                                        TaskExecutionSettlement(store)
+                                    )
+                                if fault == "cancel":
+                                    owner.cancel()
+                                if fault == "replaced":
+                                    raise stale from None
+                                raise
+                    else:
+                        if fault == "dirty":
+                            connection.execute("BEGIN IMMEDIATE")
+                        patch.setattr(store, "_connection", Connection())
+                    return await claim(*args, **kwargs)
+
+            async def handle(*args):
+                pytest.fail("unexpected dispatch")
+
+            native = type(store).claim_task
+            monkeypatch.setattr(type(store), "claim_task", poll)
+            owner = asyncio.create_task(
+                run_task_worker(
+                    app,
+                    store,
+                    handle,
+                    worker_id="poller",
+                    poll_interval_s=0.02,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                )
+            )
+            try:
+                if fault == "cancel":
+                    with pytest.raises(BaseExceptionGroup) as grouped:
+                        await owner
+                    assert grouped.value.subgroup(asyncio.CancelledError)
+                    assert grouped.value.subgroup(RuntimeError)
+                else:
+                    with pytest.raises(RuntimeError):
+                        await owner
+                assert calls == 2
+                assert _store_lines(caplog, _AWAY) == 0
+                assert not connection.in_transaction
+            finally:
+                await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])

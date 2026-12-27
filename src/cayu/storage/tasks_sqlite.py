@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Sequence
+from contextlib import suppress
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -691,6 +693,9 @@ class SQLiteTaskStore(TaskStore):
             self.service_durability = RuntimeStoreDurability.READ_ONLY
 
         self.path = db_path
+        self._sqlite_poll_entry: ContextVar[str | sqlite3.OperationalError | None] = ContextVar(
+            "sqlite_poll_entry", default=None
+        )
         diagnostic_source_missing = sqlite_connection.diagnostic_sqlite_source_missing(db_path)
         self._diagnostic_source_missing = diagnostic_source_missing
         self._schema_mode = schema.SchemaMode.CREATE if diagnostic_source_missing else schema_mode
@@ -7312,6 +7317,22 @@ class SQLiteTaskStore(TaskStore):
             is None
         )
 
+    def _rollback_poll_unlocked(self, error: BaseException, entering: bool) -> None:
+        # Only a failed BEGIN on a clean connection proves no mutation ran.
+        # Publish that exact failure to this poll only after successful cleanup.
+        busy = None
+        if entering and type(error) is sqlite3.OperationalError:
+            code = getattr(error, "sqlite_errorcode", None)
+            if type(code) is int and code == sqlite3.SQLITE_BUSY:
+                with suppress(sqlite3.Error):
+                    if not self._connection.in_transaction:
+                        busy = error
+        self._connection.rollback()
+        if busy is not None:
+            with suppress(sqlite3.Error):
+                if not self._connection.in_transaction:
+                    self._sqlite_poll_entry.set(busy)
+
     async def claim_task(
         self,
         worker_id: str,
@@ -7361,8 +7382,13 @@ class SQLiteTaskStore(TaskStore):
             else sqlite_records.task_order_sql(TaskOrder.CREATED_AT_ASC)
         )
         async with self._lock:
+            entering = (
+                self._sqlite_poll_entry.get() == "claim_task"
+                and not self._connection.in_transaction
+            )
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
+                entering = False
                 availability_now = self._clock()
                 now = self._ownership_clock()
                 lease_expires_at = now + timedelta(seconds=lease_seconds)
@@ -7525,8 +7551,8 @@ class SQLiteTaskStore(TaskStore):
                 self._record_task_transition_unlocked(prior, updated)
                 self._connection.commit()
                 return updated.model_copy(deep=True)
-            except BaseException:
-                self._connection.rollback()
+            except BaseException as error:
+                self._rollback_poll_unlocked(error, entering)
                 raise
 
     def _settle_schedule_nonexecution_unlocked(
@@ -7945,8 +7971,13 @@ class SQLiteTaskStore(TaskStore):
             ]
         )
         async with self._lock:
+            entering = (
+                self._sqlite_poll_entry.get() == "reclaim_expired"
+                and not self._connection.in_transaction
+            )
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
+                entering = False
                 now = self._ownership_clock()
                 rows = self._connection.execute(
                     f"""
@@ -7992,8 +8023,8 @@ class SQLiteTaskStore(TaskStore):
                     (task.model_copy(deep=True) for task in reclaimed),
                     processed_count=len(task_ids),
                 )
-            except Exception:
-                self._connection.rollback()
+            except Exception as error:
+                self._rollback_poll_unlocked(error, entering)
                 raise
 
     async def close(self) -> None:

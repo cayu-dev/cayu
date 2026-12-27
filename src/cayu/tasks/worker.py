@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import logging
 import math
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -102,6 +103,7 @@ from cayu.runtime._task_lease_authority import (
     bind_task_lease_authority,
 )
 from cayu.runtime._task_store_operation_boundary import (
+    TaskStoreOperationOutcome,
     capture_task_store_operation,
     raise_task_store_operation_failure,
     task_store_cancellation_reconciliation_capability_is_complete,
@@ -812,7 +814,8 @@ async def run_task_worker(
       preparation, the claim, expired-claim reclamation, the interrupted-
       handoff recovery page's task reads): a lost connection or a timeout
       (``ConnectionError``, ``TimeoutError``, a PostgreSQL connection failure
-      or server shutdown, a SQLite I/O error) is logged once, the slot waits
+      or server shutdown, a SQLite I/O error, or SQLite writer contention
+      entering a claim or reclamation transaction) is logged once, the slot waits
       ``poll_interval_s`` and tries again, and the worker logs once more when
       a claim returns. Anything else, another store's failure, a task store
       never reached, failures in handler work, and an until-idle run still
@@ -1038,6 +1041,52 @@ async def run_task_worker(
     slot_stop = infrastructure_stop if concurrency > 1 else stop
     store_outage = _TaskStoreOutage(poll_interval_s)
 
+    async def capture_poll(
+        operation: Callable[[], Awaitable[_StoreResultT]],
+        *,
+        operation_name: str,
+        mutation_method_name: Literal["claim_task", "reclaim_expired"],
+    ) -> TaskStoreOperationOutcome[_StoreResultT]:
+        entry_busy = False
+
+        async def poll() -> _StoreResultT:
+            from cayu.storage.tasks_sqlite import SQLiteTaskStore
+
+            nonlocal entry_busy
+            # An override can commit one batch before another BEGIN fails.
+            if (
+                type(task_store) is not SQLiteTaskStore
+                or until_idle is not None
+                or not store_outage.answered_once
+            ):
+                return await _keep_store_loss_recognizable(operation)
+            entry = task_store._sqlite_poll_entry
+            token = entry.set(mutation_method_name)
+            try:
+                return await _keep_store_loss_recognizable(operation)
+            except sqlite3.OperationalError as error:
+                entry_busy = (
+                    entry.get() is error
+                    and not has_task_execution_settlement_pending(error)
+                    and error.__cause__ is None
+                    and error.__context__ is None
+                )
+                raise
+            finally:
+                entry.reset(token)
+
+        outcome = await capture_task_store_operation(
+            poll,
+            operation_name=operation_name,
+            redactor=app._secret_redactor,
+            mutation_store=task_store,
+            mutation_method_name=mutation_method_name,
+        )
+        # A cancellation racing the poll groups the detached RuntimeError. Preserve that group.
+        if entry_busy and type(outcome.failure) is RuntimeError:
+            return TaskStoreOperationOutcome(failure=TimeoutError("SQLite poll writer busy."))
+        return outcome
+
     def slot_should_stop() -> bool:
         return infrastructure_stop.is_set() or _worker_should_stop(app, stop)
 
@@ -1126,13 +1175,9 @@ async def run_task_worker(
                 handoffs_released = True
             await _sweep_external_waits(app, task_store, query)
             if materialized_work_contract_queue_supported:
-                reclaim_outcome = await capture_task_store_operation(
-                    lambda: _keep_store_loss_recognizable(
-                        lambda: task_store.reclaim_expired(query=query, **reclaim_bound)
-                    ),
+                reclaim_outcome = await capture_poll(
+                    lambda: task_store.reclaim_expired(query=query, **reclaim_bound),
                     operation_name="Expired task-claim reclamation",
-                    redactor=app._secret_redactor,
-                    mutation_store=task_store,
                     mutation_method_name="reclaim_expired",
                 )
                 if reclaim_outcome.failure is not None:
@@ -1441,17 +1486,11 @@ async def run_task_worker(
 
             async def claim_next_task() -> Task | None:
                 if materialized_work_contract_queue_supported:
-                    claim_outcome = await capture_task_store_operation(
-                        lambda: _keep_store_loss_recognizable(
-                            lambda: task_store.claim_task(
-                                worker_id,
-                                query,
-                                lease_seconds=lease_seconds,
-                            )
+                    claim_outcome = await capture_poll(
+                        lambda: task_store.claim_task(
+                            worker_id, query, lease_seconds=lease_seconds
                         ),
                         operation_name="Task claim",
-                        redactor=app._secret_redactor,
-                        mutation_store=task_store,
                         mutation_method_name="claim_task",
                     )
                     if claim_outcome.failure is not None:
