@@ -46,6 +46,7 @@ from cayu._exception_groups import (
     iter_exception_tree,
     set_exception_cause,
 )
+from cayu._owner_cancellation import cancel_owned_task
 from cayu._task_wait import (
     await_shielded_task_outcome,
     capture_awaitable_outcome,
@@ -3160,7 +3161,7 @@ async def _await_task_handler(
         ) and cancellation.may_interrupt():
             if cancellation.time_limit is not None:
                 cancellation.time_limit._disarm_cancellation()
-            handler_task.cancel()
+            cancel_owned_task(handler_task)
             forwarded_handler_cancellation = True
         owner_task = asyncio.current_task()
         if owner_task is None:  # pragma: no cover - coroutine execution invariant
@@ -3594,7 +3595,7 @@ async def _restart_task_handler_after_shutdown(
         # still needs its deadline, and a finished callback may be acknowledging.
         stopped = _deferrable_root(task) and cancellation.stopped_before_interrupt()
         if not terminal_heartbeat and not handler_task.done() and cancellation.may_interrupt():
-            interrupted = handler_task.cancel()
+            interrupted = cancel_owned_task(handler_task)
             if interrupted and cancellation.time_limit is not None:
                 cancellation.time_limit._disarm_cancellation()
         handler_failure: BaseException | None = None
@@ -4642,7 +4643,7 @@ def _ask_task_handler_to_stop(
             # must not cancel the same handler again during cleanup.
             if cancellation.time_limit is not None:
                 cancellation.time_limit._disarm_cancellation()
-            handler_task.cancel()
+            cancel_owned_task(handler_task)
 
     if immediately and cancellation.interrupt_after_s is not None:
         # Cancel before setting the signal, in the same turn: a waiter woken by

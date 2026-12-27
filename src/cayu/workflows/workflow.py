@@ -30,10 +30,11 @@ from pydantic import (
 )
 
 from cayu._clock import normalize_utc_datetime
+from cayu._owner_cancellation import keeps_owner_cancellation
 from cayu._task_wait import (
     await_shielded_task_outcome,
     capture_awaitable_outcome,
-    restore_task_cancellation_requests,
+    redeliver_task_cancellation,
 )
 from cayu._validation import (
     canonical_durable_json_bytes,
@@ -738,6 +739,7 @@ class WorkflowBase(Workflow):
                 self.spec.name, journal_factory
             )
 
+    @keeps_owner_cancellation
     async def execute(
         self, session_id: str, *, execution_deadline: ExecutionDeadline | None = None
     ):
@@ -1513,7 +1515,7 @@ async def _run_step(
                 }
             ),
         )
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             settlement.cancellation_requests_consumed,
             cancellation=authoritative_cancellation,
         )

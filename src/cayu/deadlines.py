@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 
 from cayu._clock import normalize_utc_datetime
 from cayu._exception_groups import iter_exception_tree
+from cayu._owner_cancellation import OwnerRequest, note_owner_cancellation
 
 EXECUTION_DEADLINE_METADATA_KEY = "cayu:execution_deadline"
 EXECUTION_DEADLINE_ORIGIN_METADATA_KEY = "cayu:execution_deadline_origin"
@@ -491,6 +492,7 @@ class HandlerTimeLimit:
         self._hard_limit_handle: asyncio.TimerHandle | None = None
         self._token: Any = None
         self._cancelled = asyncio.Event()
+        self._request: OwnerRequest | None = None
         self._expired_at_exit: bool | None = None
         self._initial_cancellations = 0
         self._parent: HandlerTimeLimit | None = None
@@ -577,10 +579,19 @@ class HandlerTimeLimit:
             "sessions_started": self._sessions_started,
         }
 
+    def _mark_cancelled(self, task: asyncio.Task[Any]) -> None:
+        self._cancelled.set()
+        self._request = note_owner_cancellation(task)
+
+    def _take_back_request(self) -> None:
+        if self._request is not None:
+            self._request.taken_back = True
+
     def _disarm_cancellation(self) -> None:
         """Let an external interrupt own cleanup without changing the soft deadline."""
         if self._timer is not None and not self._timer.expired():
             self._timer.reschedule(None)
+            self._take_back_request()
             assert self._hard_limit_handle is not None
             self._hard_limit_handle.cancel()
 
@@ -607,7 +618,7 @@ class HandlerTimeLimit:
         # before the block resumes with it.
         when = self._timer.when()
         assert when is not None
-        self._hard_limit_handle = loop.call_at(when, self._cancelled.set)
+        self._hard_limit_handle = loop.call_at(when, self._mark_cancelled, task)
         self._parent = _HANDLER_LIMIT.get()
         self._token = _HANDLER_LIMIT.set(self)
         return self
@@ -617,6 +628,7 @@ class HandlerTimeLimit:
         _HANDLER_LIMIT.reset(self._token)
         assert self._timer is not None and self._hard_limit_handle is not None
         self._hard_limit_handle.cancel()
+        self._take_back_request()
         timer = self._timer
         try:
             suppressed = await timer.__aexit__(exc_type, exc, tb)

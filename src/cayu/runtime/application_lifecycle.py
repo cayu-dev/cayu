@@ -25,6 +25,7 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
 
 from cayu._operation_context import current_operation_owner, operation_stack
+from cayu._owner_cancellation import OwnerCancellation
 from cayu._task_wait import capture_awaitable_outcome
 
 DEFAULT_APPLICATION_SHUTDOWN_TIMEOUT_SECONDS = 30.0
@@ -438,13 +439,16 @@ def _counted_entrance(
                 # The owning entrance sanitizes rejected inputs. Do not retain a
                 # second raw copy in this wrapper's traceback.
                 del args, kwargs
+            cancellation = OwnerCancellation()
+            failure: BaseException | None = None
             try:
                 advance = anext(iterator)
                 while True:
                     tokens = mark(lease)
                     try:
                         try:
-                            event = await advance
+                            with cancellation.step():
+                                event = await advance
                         except StopAsyncIteration:
                             return
                     finally:
@@ -457,11 +461,22 @@ def _counted_entrance(
                         advance = iterator.athrow(error)
                     else:
                         advance = anext(iterator)
+            except BaseException as error:
+                failure = error
+                raise
             finally:
                 try:
-                    await iterator.aclose()
+                    with cancellation.step():
+                        await iterator.aclose()
+                except BaseException as error:
+                    failure = error
+                    raise
                 finally:
                     lease.admission.release(lease)
+                    try:
+                        await cancellation.settle(failure)
+                    finally:
+                        failure = None
 
         setattr(stream, _ENTRANCE_KIND, kind)
         return stream
