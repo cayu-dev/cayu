@@ -137,7 +137,6 @@ from cayu.tasks._cancellation import (
 )
 from cayu.tasks._claim_fence import TaskClaimFence, ensure_claim_fence
 from cayu.tasks._deferral import (
-    HANDLER_TIME_LIMIT_FENCE_CODE,
     DeferralAttemptFenced,
     DeferralEventClosed,
     DeferralRecoveryPending,
@@ -289,7 +288,7 @@ if TYPE_CHECKING:
 # - The handler time limit measures the callback only. ``callback_done`` is set
 #   when the handler returns or raises, before the execution acknowledgement is
 #   written, so slow acknowledgement storage neither counts toward the limit nor
-#   makes the timeout fence treat a stopped handler as still running.
+#   gets a stopped handler reported as one that is still running.
 
 
 class TaskHandlerOutcome(StrEnum):
@@ -338,7 +337,7 @@ RecoveredInterruptedTaskHandler = Callable[
 _MAX_TASK_FAILURE_MESSAGE_BYTES = 4 * 1024
 _TASK_FAILURE_TRUNCATION_MARKER = "\u2026[truncated]"
 # A cancelled handler that is still running this long after the grace period
-# (never less than this floor) gets a durable cancellation request.
+# (never less than this floor) is logged as one that ignores its cancellation.
 _HANDLER_STOP_WAIT_FLOOR_SECONDS = 1.0
 _INTERRUPTED_HANDOFF_MAX_ATTEMPTS = 3
 _INTERRUPTED_HANDOFF_INITIAL_BACKOFF_SECONDS = 0.05
@@ -850,9 +849,9 @@ async def run_task_worker(
       retry policy records a retryable failed attempt instead, and a pending
       cancellation still wins. The worker logs a warning when the soft limit
       passes and another when it fails the task. A restartable task is not
-      requeued. A handler that keeps running after it is cancelled keeps its lease, and its task
-      gets a durable cancellation request (code ``task_handler_timeout``) that
-      settles when it returns. The limit is
+      requeued. A handler that keeps running after it is cancelled keeps its
+      lease, which the worker logs, and its task fails the same way when it
+      returns. The limit is
       :class:`cayu.deadlines.HandlerTimeLimit`, which a hand-written worker can
       use on its own. A handler can also wrap its own work in a shorter one, for
       example one per task type or input; when that limit ends the handler, the
@@ -2726,6 +2725,11 @@ async def _await_task_handler(
         time_limit=time_limit,
     )
 
+    if time_limit is not None:
+        # Set with the cancellation itself: a handler reads the reason as it is cancelled,
+        # and work that it shields and joins hears of the limit here only.
+        time_limit._when_cancelled = cancellation.signal._request_for_time_limit
+
     async def invoke_handler() -> _TaskHandlerResult:
         from cayu.deadlines import task_event_deadline_scope
         from cayu.knowledge.access import session_knowledge_labels
@@ -2789,7 +2793,7 @@ async def _await_task_handler(
                     deadline = lease_authority.deadline_monotonic
                     if deadline is None or monotonic() >= deadline:
                         raise TaskClaimLost("Event inspection consumed the lease before dispatch.")
-                    if cancellation.signal.requested:
+                    if cancellation.signal.reason not in {None, TaskStopRequest.TIME_LIMIT}:
                         raise _TaskRetryCancellationRequested()
                     if time_limit is not None and time_limit.expired:
                         raise ExecutionDeadlineExceeded(time_limit.deadline, "handler")
@@ -2828,10 +2832,10 @@ async def _await_task_handler(
         assert owner_task is not None
         # Only a fresh root attempt can be requeued. A continuation of an
         # interrupted session keeps its handoff and settles like any other.
-        if (
-            task.restartable
-            and task.interrupted_handoff_id is None
-            and owner_task.cancelling() > cancellation_baseline
+        # A limit that already fired owns the handler: joining it then fails the task.
+        if owner_task.cancelling() > cancellation_baseline and (
+            (task.restartable and task.interrupted_handoff_id is None)
+            or (time_limit is not None and time_limit.cancelled)
         ):
             await _restart_task_handler_after_shutdown(
                 task_store,
@@ -2870,22 +2874,8 @@ async def _await_task_handler(
         handler_task.add_done_callback(
             lambda _: callback_done.done() or callback_done.set_result(None)
         )
-        # Retry disposition can finish while the fence is still writing. Count
-        # the watcher separately so shutdown retains its store until it settles.
         _retain_handler_time_limit_watcher(
-            asyncio.create_task(
-                app._run_worker_step(
-                    lambda: _fence_handler_that_outlives_its_time_limit(
-                        app,
-                        task_store,
-                        task,
-                        worker_id,
-                        callback_done,
-                        time_limit,
-                        lease_authority=lease_authority,
-                    )
-                )
-            )
+            asyncio.create_task(_watch_handler_time_limit(app, task, callback_done, time_limit))
         )
     process_handback = False
     try:
@@ -3303,21 +3293,17 @@ async def _fail_task_for_handler_time_limit(
     )
 
 
-async def _fence_handler_that_outlives_its_time_limit(
+async def _watch_handler_time_limit(
     app: CayuApp,
-    task_store: TaskStore,
     task: Task,
-    worker_id: str,
     callback_done: asyncio.Future[None],
     time_limit: HandlerTimeLimit,
-    *,
-    lease_authority: _TaskLeaseAuthority,
 ) -> None:
-    """Make a handler that ignores its time-limit cancellation durably visible.
+    """Log when the limit passes, and when the handler outlives its cancellation.
 
-    The worker keeps renewing the lease while the handler runs, so no other
-    worker can take the task. The cancellation request shows why it is still
-    claimed and settles the task as cancelled once the handler returns.
+    Nothing is written to the task: a cancellation request there would say that someone
+    asked for it. The worker renews the lease until the handler returns and then fails
+    the task for its time limit, however long the handler took to stop.
     """
 
     if not await _wait_for_handler_time_limit_expiry(callback_done, time_limit):
@@ -3344,31 +3330,11 @@ async def _fence_handler_that_outlives_its_time_limit(
     if callback_done.done():
         return
     logger.warning(
-        "Task handler kept running after its time limit cancelled it; requesting "
-        "cancellation and keeping the lease until it returns: task_id=%s",
+        "Task handler kept running after its time limit cancelled it; the worker keeps "
+        "the lease until it returns and then fails the task: task_id=%s session_ids=%s",
         app.redact_json(task.id),
+        app.redact_json(list(time_limit.session_ids)),
     )
-    try:
-        await _request_task_cancellation_fence(
-            task_store,
-            task,
-            worker_id,
-            app.redact_json(
-                {
-                    "code": HANDLER_TIME_LIMIT_FENCE_CODE,
-                    "error": "ExecutionDeadlineExceeded",
-                    "message": "The task handler kept running after its time limit cancelled it.",
-                    "session_ids": list(time_limit.session_ids),
-                }
-            ),
-            lease_authority=lease_authority,
-        )
-    except Exception:
-        logger.exception(
-            "Could not record the time-limit cancellation request; the worker keeps the "
-            "lease while the handler runs: task_id=%s",
-            app.redact_json(task.id),
-        )
 
 
 def _heartbeat_during_quiescence(
@@ -3528,8 +3494,9 @@ async def _restart_task_handler_after_shutdown(
 ) -> None:
     """Join a restartable root on shutdown, then settle its timeout, delay or restart.
 
-    Only fresh root attempts come here; a restartable continuation of an
-    interrupted session drains like any other continuation. ``restartable=True``
+    Only fresh root attempts come here, and any ordinary task whose time limit had
+    already cancelled its handler, which fails. A restartable continuation of an
+    interrupted session otherwise drains like any other continuation. ``restartable=True``
     is the caller's promise that the handler joins its delegated work when
     cancelled, which is why this path cancels instead of waiting (see
     "Restartable queue jobs" in ``docs/triggering-runs.md``). The lease is
@@ -3843,6 +3810,17 @@ async def _raise_task_retry_owner_cancellation(
                 worker_id,
                 report,
                 lease_authority=lease_authority,
+            )
+        elif cancellation.time_limit is not None and cancellation.time_limit.cancelled:
+            # The limit ended this attempt, so it is used up and not handed back.
+            await _fail_task_for_handler_time_limit(
+                cancellation.app,
+                task_store,
+                task,
+                worker_id,
+                cancellation.time_limit,
+                handler_failure if isinstance(handler_failure, Exception) else None,
+                lease_authority,
             )
         else:
             try:
@@ -4680,7 +4658,7 @@ def _ask_task_handler_to_stop(
         # swallows the cancellation (Python 3.11).
         interrupt_handler()
     if worker_loss:
-        cancellation.signal._request_for_worker_loss()
+        cancellation.signal._request_without_cancellation(TaskStopRequest.WORKER_LOST)
     else:
         cancellation.signal.request()
     if immediately or cancellation.interrupt_after_s is None:

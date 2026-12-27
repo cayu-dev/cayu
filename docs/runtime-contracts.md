@@ -9920,7 +9920,9 @@ new top-level `app.run` calls in the handler are refused with
 `TaskCancellationRequested`, and after the worker's grace period
 (`execution_grace_s`) it cancels the handler once, so a run still in flight ends
 `session.interrupted`. `run_task_worker(interrupt_on_cancel=False)` keeps the
-signal but never cancels the handler. Either way the worker continues renewing
+signal but never cancels the handler. The signal's `reason` says why the handler
+should stop: `cancelled`, `worker_lost`, or `time_limit` when the worker's time
+limit cancelled it, which records no request on the task. Either way the worker continues renewing
 the lease until the handler has actually stopped (a handler that resists
 cancellation keeps the claim), and then commits a claim-fenced `cancelled`
 terminalization and its immutable receipt. Cancelling an opaque wrapper does not

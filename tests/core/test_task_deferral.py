@@ -579,6 +579,15 @@ def test_timeout_deferral_disposition(backend, sqlite_resources, monkeypatch, ca
                 return result
 
             monkeypatch.setattr(store, "_reconcile_task_cancellation", lose_reconciliation)
+            ask_to_stop = task_worker._ask_task_handler_to_stop
+            claim_lost = asyncio.Event()
+
+            def tell_claim_lost(*args, worker_loss=False, **kwargs):
+                if worker_loss:
+                    claim_lost.set()
+                return ask_to_stop(*args, worker_loss=worker_loss, **kwargs)
+
+            monkeypatch.setattr(task_worker, "_ask_task_handler_to_stop", tell_claim_lost)
 
             async def handler(app, task, worker_id):
                 nonlocal observed
@@ -629,7 +638,8 @@ def test_timeout_deferral_disposition(backend, sqlite_resources, monkeypatch, ca
                         await store.reclaim_expired()
                         observed = await store.load_task(job.id)
                         if case == "heartbeat":
-                            await current_task_cancellation().wait()
+                            # The time limit has set the stop signal already.
+                            await claim_lost.wait()
                 return TaskDeferred(delay_seconds=60)
 
             async with CayuApp(task_store=store, enable_logging=False) as app:

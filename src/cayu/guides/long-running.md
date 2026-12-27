@@ -758,7 +758,8 @@ bounds a hung call. Which limit ends what:
   runs are refused with `TaskCancellationRequested`; after the grace period the
   handler is cancelled and a running session ends `session.interrupted`. The
   task settles `cancelled` with the operator's reason once the handler stops.
-  Watch the signal (`await current_task_cancellation().wait()`) to stop a
+  Watch the signal (`await current_task_cancellation().wait()`), which a time limit
+  sets too (`.reason` tells them apart), to stop a
   subprocess or thread; `run_task_worker(interrupt_on_cancel=False)` only signals.
 - A worker that can't renew a task's lease retries while the lease lasts and
   logs each failure (`lease renewal failed`). If the lease runs out, or
@@ -768,8 +769,8 @@ bounds a hung call. Which limit ends what:
 
 A delivery still running at the limit is cancelled and may or may not have
 happened, so make it idempotent. Don't catch `asyncio.CancelledError`: a
-handler that keeps running keeps its task claimed, with a `task_handler_timeout`
-cancellation request, until it returns. A run that pauses for a person returns;
+handler that keeps running keeps its task claimed until it returns, and only then
+does the task fail or its next attempt get scheduled. A run that pauses for a person returns;
 settling gives a run without its own `execution_deadline` back the time it had
 left, within its original event deadline. An explicit session deadline can be
 replaced, but replacement cannot extend the enclosing event deadline. Without

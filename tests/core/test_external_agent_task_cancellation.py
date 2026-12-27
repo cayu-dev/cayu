@@ -307,6 +307,42 @@ def test_a_call_the_gateway_admitted_finishes_after_the_heartbeat(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("looks_every_turn", [False, True])
+def test_the_time_limit_interrupts_an_external_agent_once(monkeypatch, looks_every_turn):
+    async def scenario():
+        if looks_every_turn:
+            # Also between the limit and the turn in which its cancellation reaches the run.
+            sleep = asyncio.sleep
+            monkeypatch.setattr(asyncio, "sleep", lambda delay: sleep(0 if delay == 0.1 else delay))
+        job = Job(InMemoryTaskStore())
+        interrupts = []
+
+        async def stream(call):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                interrupts.append(True)
+                try:
+                    # Cleanup that outlasts several looks of the observer.
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    interrupts.append(True)
+                raise
+
+        _, done, session_id = await _run_a_guest(
+            job, stream, execution_timeout_s=0.5, execution_grace_s=0
+        )
+        assert interrupts == [True]
+        assert done.status is TaskStatus.FAILED
+        assert done.error["error"] == "ExecutionDeadlineExceeded"
+        session = await job.app.session_store.load(session_id)
+        assert session.status is SessionStatus.INTERRUPTED
+        (ended,) = await job.events(EventType.SESSION_INTERRUPTED, session_id=session_id)
+        assert ended.payload.get("reason") != "task_cancellation_requested"
+
+    asyncio.run(scenario())
+
+
 def test_a_result_after_a_refusal_is_not_a_success(monkeypatch):
     async def scenario():
         # The observer never looks in time, so only the commit can tell.

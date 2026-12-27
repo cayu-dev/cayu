@@ -157,8 +157,7 @@ class Job:
                 worker_id="w",
                 max_tasks=1,
                 poll_interval_s=0.02,
-                execution_grace_s=GIVE_UP_S,
-                **{"lease_seconds": 60, **(worker or {})},
+                **{"execution_grace_s": GIVE_UP_S, "lease_seconds": 60, **(worker or {})},
             )
         return await self.store.load_task("job")
 

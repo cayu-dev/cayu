@@ -14,12 +14,15 @@ class TaskCancellationRequested(RuntimeError):
 
 
 class TaskStopRequest(StrEnum):
-    """Why a task's stored state tells its handler to stop."""
+    """Why a task's handler is told to stop."""
 
     #: Someone asked to cancel the task, or it is already cancelled.
     CANCELLED = "cancelled"
     #: The task was only fenced because its worker lost it. Nobody cancelled it.
     WORKER_LOST = "worker_lost"
+    #: The worker's time limit cancelled the handler. Nobody cancelled the task, and
+    #: no store answers this: the worker that holds the claim says it.
+    TIME_LIMIT = "time_limit"
 
 
 class TaskCancellationSignal:
@@ -33,6 +36,12 @@ class TaskCancellationSignal:
     thread, an external call) can stop cooperatively. While a requested signal
     is bound, a new top-level ``app.run`` is refused with
     :class:`TaskCancellationRequested`.
+
+    The worker also sets it when it loses the task and when its time limit cancels
+    the handler, so work that the handler shields from its own cancellation and
+    joins stops too. ``reason`` tells these apart from a cancellation. No model call
+    starts after either; a new top-level ``app.run`` after the time limit raises
+    ``ExecutionDeadlineExceeded``, as it does from the start of the grace period.
 
     ``ask`` answers whether the task was asked to stop, from its store. Every
     model call that starts inside the handler awaits it once, unless the
@@ -49,23 +58,41 @@ class TaskCancellationSignal:
 
     def __init__(self, *, ask: Callable[[], Awaitable[TaskStopRequest | None]] | None = None):
         self._requested = asyncio.Event()
-        self._by_worker_loss = False
+        self._reason: TaskStopRequest | None = None
         self._ask = ask
 
     @property
     def requested(self) -> bool:
-        return self._requested.is_set()
+        return self._reason is not None
+
+    @property
+    def reason(self) -> TaskStopRequest | None:
+        """Why the handler was told to stop, or ``None`` while it wasn't."""
+        return self._reason
 
     def request(self) -> None:
-        """Mark the task as asked to stop. Calling it again does nothing."""
+        """Mark the task as cancelled, which also replaces any other reason to stop."""
+        self._reason = TaskStopRequest.CANCELLED
         self._requested.set()
 
-    def _request_for_worker_loss(self) -> None:
-        """Stop the handler because its worker lost the task, which nobody cancelled."""
+    def _request_without_cancellation(self, reason: TaskStopRequest) -> None:
+        """Stop the handler for a ``reason`` that is nobody's cancellation."""
 
         if not self.requested:
-            self._by_worker_loss = True
+            self._reason = reason
             self._requested.set()
+
+    def _request_for_time_limit(self) -> None:
+        """Stop the handler as its time limit cancels it, in the same event-loop turn.
+
+        The reason can be read at once. Waiters wake a turn later, after the cancellation:
+        one woken first can finish an enclosing ``wait_for`` that then swallows the
+        cancellation (Python 3.11).
+        """
+
+        if not self.requested:
+            self._reason = TaskStopRequest.TIME_LIMIT
+            asyncio.get_running_loop().call_soon(self._requested.set)
 
     async def _asked_to_stop(self) -> bool:
         """Whether the task was asked to stop by the time this was called."""
@@ -74,10 +101,10 @@ class TaskCancellationSignal:
             # One read per caller: joining a read that is already under way could
             # return an answer from before a request that this caller must see.
             answer = await self._ask()
-            if answer is TaskStopRequest.WORKER_LOST:
-                self._request_for_worker_loss()
-            elif answer is not None:
+            if answer is TaskStopRequest.CANCELLED:
                 self.request()
+            elif answer is not None:
+                self._request_without_cancellation(answer)
         return self.requested
 
     async def wait(self) -> None:
@@ -115,12 +142,12 @@ def _enclosing_task_cancellation_requested() -> bool:
 
 
 def _enclosing_task_cancelled() -> bool:
-    """Whether any enclosing handler's task was cancelled, and not just lost by its worker."""
+    """Whether any enclosing handler's task was cancelled, not lost or out of time."""
 
     binding = _CURRENT.get()
     while binding is not None:
         signal, binding = binding
-        if signal.requested and not signal._by_worker_loss:
+        if signal.reason is TaskStopRequest.CANCELLED:
             return True
     return False
 
@@ -146,11 +173,17 @@ def _captured_task_cancellation() -> Callable[[], AbstractContextManager[None]]:
 
 
 def refuse_run_after_task_cancellation() -> None:
-    """Refuse a new top-level run once any enclosing task was asked to stop."""
-    if _enclosing_task_cancellation_requested():
-        raise TaskCancellationRequested(
-            "The task running this handler was asked to stop; new runs are refused."
-        )
+    """Refuse a new top-level run once any enclosing task was asked to stop.
+
+    A time limit refuses it by itself, with its own error (``admit_handler_run``).
+    """
+    binding = _CURRENT.get()
+    while binding is not None:
+        signal, binding = binding
+        if signal.reason not in {None, TaskStopRequest.TIME_LIMIT}:
+            raise TaskCancellationRequested(
+                "The task running this handler was asked to stop; new runs are refused."
+            )
 
 
 async def refuse_model_call_after_task_cancellation() -> None:
@@ -169,5 +202,6 @@ async def refuse_model_call_after_task_cancellation() -> None:
         stopped = await signal._asked_to_stop()
     if stopped:
         raise TaskCancellationRequested(
-            "The task running this handler was asked to stop; no further model call is made."
+            "The task running this handler was asked to stop or passed its time limit; "
+            "no further model call is made."
         )

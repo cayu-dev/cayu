@@ -267,7 +267,7 @@ def test_a_handler_its_time_limit_cancelled_is_not_cancelled_again():
                 await asyncio.sleep(60)
             except asyncio.CancelledError:
                 seen["cancellations"] += 1
-                # Cleanup that outlasts the time-limit fence and the next heartbeat.
+                # Cleanup that outlasts the worker's wait for it and the next heartbeat.
                 try:
                     await asyncio.sleep(3.5)
                 except asyncio.CancelledError:
@@ -279,8 +279,8 @@ def test_a_handler_its_time_limit_cancelled_is_not_cancelled_again():
         worker = _worker(app, store, handler, execution_timeout_s=0.5, execution_grace_s=0.0)
         assert await _finish(*worker) == 1
         final = await store.load_task(task.id)
-        assert final.status is TaskStatus.CANCELLED
-        assert final.error["code"] == "task_handler_timeout"
+        assert final.status is TaskStatus.FAILED
+        assert final.error["error"] == "ExecutionDeadlineExceeded"
         assert seen == {"cancellations": 1, "cleaned": True}
 
     asyncio.run(scenario())

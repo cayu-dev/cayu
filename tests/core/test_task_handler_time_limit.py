@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import suppress
 
 import pytest
 
@@ -30,6 +31,8 @@ from cayu.tasks import (
     TaskCreate,
     TaskRetryPolicy,
     TaskStatus,
+    TaskStopRequest,
+    current_task_cancellation,
     run_task_worker,
 )
 from cayu.tasks.worker import complete_managed_task
@@ -64,6 +67,7 @@ def _app(store, provider=None) -> CayuApp:
 
 
 _EXPIRY_LOG = "Task handler passed its time limit"
+_IGNORED_LOG = "Task handler kept running after its time limit"
 _FAILURE_LOG = "Task failed because its handler exceeded its time limit"
 
 
@@ -458,55 +462,102 @@ def test_cancelling_the_worker_drains_within_the_time_limit():
     asyncio.run(scenario())
 
 
-def test_handler_that_ignores_cancellation_keeps_its_lease_under_a_fence():
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("retried", [False, True])
+def test_a_handler_that_ignores_its_time_limit_fails_the_task_when_it_returns(
+    backend, retried, caplog, tmp_path
+):
     async def scenario():
-        store = InMemoryTaskStore()
+        store = (
+            InMemoryTaskStore() if backend == "memory" else SQLiteTaskStore(tmp_path / "tasks.db")
+        )
         app = _app(store)
-        task = await store.create_task(TaskCreate(type="job"))
+        policy = TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=60.0)
+        task = await store.create_task(
+            TaskCreate(
+                type="job",
+                retry_policy=policy if retried else None,
+            )
+        )
         release = asyncio.Event()
-        ignored = []
 
         async def handler(app, task, worker_id):
             while not release.is_set():
-                try:
-                    await asyncio.sleep(0.05)
-                except asyncio.CancelledError:
-                    ignored.append(True)
+                with suppress(asyncio.CancelledError):
+                    await release.wait()
 
-        worker = asyncio.create_task(
-            run_task_worker(
-                app,
-                store,
-                handler,
-                worker_id="w",
-                max_tasks=1,
-                lease_seconds=3,
-                poll_interval_s=0.02,
-                execution_timeout_s=TIMEOUT_S,
-                execution_grace_s=GRACE_S,
-            )
-        )
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + GIVE_UP_S
-        while loop.time() < deadline:
-            current = await store.load_task(task.id)
-            if current.status_reason == "cancellation_requested":
-                break
-            await asyncio.sleep(0.05)
+        worker = _limited_worker(app, store, handler)
         try:
-            assert ignored
-            assert current.status is TaskStatus.CLAIMED
-            assert current.worker_id == "w"
-            assert current.status_payload["error"]["code"] == "task_handler_timeout"
-            await asyncio.sleep(3.2)  # Longer than one lease: still renewed.
+            async with asyncio.timeout(GIVE_UP_S):
+                while not _worker_warnings(caplog, _IGNORED_LOG):
+                    await asyncio.sleep(0.05)
+            ignored = await store.load_task(task.id)
+            assert ignored.status is TaskStatus.CLAIMED and ignored.status_reason is None
+            # Longer than one lease: still renewed, and no worker can take it.
+            await asyncio.sleep(3.2)
             held = await store.load_task(task.id)
             assert held.status is TaskStatus.CLAIMED and held.worker_id == "w"
+            assert held.lease_expires_at > ignored.lease_expires_at
+            assert await store.claim_task("other") is None
         finally:
             release.set()
-        assert await asyncio.wait_for(worker, 5) == 1
+        assert await asyncio.wait_for(worker, GIVE_UP_S) == 1
         final = await store.load_task(task.id)
-        assert final.status is TaskStatus.CANCELLED
-        assert final.error["code"] == "task_handler_timeout"
+        assert final.status is TaskStatus.FAILED
+        assert final.error["error"] == "ExecutionDeadlineExceeded"
+        assert final.error["scope"] == "task_handler" and final.error["handler_cancelled"]
+        if retried:
+            assert final.retry_series.disposition.value == "retry_scheduled"
+        await app.aclose()
+        if backend == "sqlite":
+            await store.close()
+
+    caplog.set_level(logging.WARNING, logger="cayu.tasks.worker")
+    asyncio.run(scenario())
+
+
+def _limited_worker(app, store, handler):
+    return asyncio.create_task(
+        run_task_worker(
+            app,
+            store,
+            handler,
+            worker_id="w",
+            max_tasks=1,
+            lease_seconds=3,
+            poll_interval_s=0.02,
+            execution_timeout_s=TIMEOUT_S,
+            execution_grace_s=GRACE_S,
+        )
+    )
+
+
+@pytest.mark.parametrize("attempts", [None, 2])
+def test_work_a_handler_shields_and_joins_hears_of_the_time_limit(attempts):
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        policy = attempts and TaskRetryPolicy(max_attempts=attempts, initial_backoff_seconds=60.0)
+        task = await store.create_task(TaskCreate(type="job", retry_policy=policy or None))
+        told = []
+
+        async def handler(app, task, worker_id):
+            async def supervise():
+                async with asyncio.timeout(GIVE_UP_S):
+                    await current_task_cancellation().wait()
+                told.append(current_task_cancellation().reason)
+
+            supervisor = asyncio.create_task(supervise())
+            try:
+                await asyncio.shield(supervisor)
+            finally:
+                await supervisor
+
+        assert await asyncio.wait_for(_limited_worker(app, store, handler), 2 * GIVE_UP_S) == 1
+        assert told == [TaskStopRequest.TIME_LIMIT]
+        final = await store.load_task(task.id)
+        assert final.status is TaskStatus.FAILED
+        assert final.error["error"] == "ExecutionDeadlineExceeded"
 
     asyncio.run(scenario())
 

@@ -493,6 +493,8 @@ class HandlerTimeLimit:
         self._token: Any = None
         self._cancelled = asyncio.Event()
         self._request: OwnerRequest | None = None
+        # Called with the mark, before any code of the block sees its cancellation.
+        self._when_cancelled: Callable[[], None] | None = None
         self._expired_at_exit: bool | None = None
         self._initial_cancellations = 0
         self._parent: HandlerTimeLimit | None = None
@@ -582,6 +584,8 @@ class HandlerTimeLimit:
     def _mark_cancelled(self, task: asyncio.Task[Any]) -> None:
         self._cancelled.set()
         self._request = note_owner_cancellation(task)
+        if self._when_cancelled is not None:
+            self._when_cancelled()
 
     def _take_back_request(self) -> None:
         if self._request is not None:

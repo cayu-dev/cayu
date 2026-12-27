@@ -177,9 +177,14 @@ retryable failed attempt instead, a pending cancellation still settles as
 cancelled, and a restartable task is not requeued. The `cayu.tasks.worker`
 logger warns when the soft limit passes and again when it fails the task, with
 the task ID, both settings and the session IDs. A handler that keeps
-running after it is cancelled keeps its lease, and its task gets a durable
-cancellation request with code `task_handler_timeout` that settles when the
-handler returns. The limit also bounds the drain when the worker itself is
+running after it is cancelled keeps its lease, which the worker logs too. Its
+`current_task_cancellation()` signal is set when the limit cancels it, with the
+`reason` `time_limit`, so work that it shields and joins can stop; no model call
+starts from then on. Its task fails the same way when it returns, however long that
+takes, also when the worker is stopped meanwhile. Someone can still cancel the task
+until then. If
+the worker is lost first, the task is settled like any other lost worker's. The
+limit also bounds the drain when the worker itself is
 cancelled. Without `run_task_worker`, wrap a handler in `async with
 HandlerTimeLimit(600, grace_s=30):` from `cayu.deadlines`; it raises
 `ExecutionDeadlineExceeded` when it cancels the block.
@@ -700,7 +705,7 @@ next loss cancels the task as before, with evidence id
 `restart-limit-reached:<cap>:lease-expired-at:...`, so a handler that crashes
 its worker every time doesn't loop forever. Requeues after a quiescent shutdown
 (below) don't count toward the cap. A task whose cancellation someone asked
-for (`cancel_task`, a handler time limit) before its worker was lost is
+for (`cancel_task`) before its worker was lost is
 cancelled, not restarted, and so is one without a managed schedule that is cancelled with
 `cancel_task` after the loss, before it was restarted. Tasks that aren't restartable, and session-attached
 and retry-series tasks, are settled as they are without the option;
