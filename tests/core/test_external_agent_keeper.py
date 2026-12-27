@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -183,7 +184,8 @@ def run(tmp_path: Path) -> Iterator[_Run]:
         kept.ask("stop", 2**31)
     for name in ("cli", "tool"):
         if kept.alive(name):  # Its lock is held, so the id is still its own.
-            os.kill(json.loads((kept.work / "pids").read_text())[name], signal.SIGKILL)
+            with suppress(ProcessLookupError):  # Unless it ended just now.
+                os.kill(json.loads((kept.work / "pids").read_text())[name], signal.SIGKILL)
             kept.gone(name)
 
 
@@ -219,7 +221,9 @@ def test_whatever_is_killed_the_cli_ends_unless_only_its_controller_went(
     # Stopped first, so that none of them can react to another's death.
     for sent in (signal.SIGSTOP, signal.SIGKILL):
         for part in killed:
-            os.kill(pids[part], sent)
+            # A stopped CLI still ends with its guard, on Linux.
+            with suppress(ProcessLookupError):
+                os.kill(pids[part], sent)
 
     if killed == ("controller",):
         controller.wait()
