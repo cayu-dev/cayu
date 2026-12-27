@@ -78,7 +78,8 @@ async def _crash_during_finalization(root, reason, dsn):
         worker_id="terminal-cleanup-crash",
         lease_seconds=5,
         callback_timeout_seconds=1,
-        max_elapsed_seconds=3 if reason == "elapsed_limit" else 3600,
+        # Long enough for the run to reach its provider before the limit stops it.
+        max_elapsed_seconds=10 if reason == "elapsed_limit" else 3600,
     ) as worker:
         await worker.run(max_tasks=1)
 

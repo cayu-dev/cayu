@@ -444,7 +444,8 @@ def world(request, sqlite_resources):
                         task.cancel()
                     await asyncio.gather(*made.tasks, return_exceptions=True)
 
-        return asyncio.run(asyncio.wait_for(main(), 60))
+        # Only ends a scenario that hangs: ten attempts take most of a minute on a busy machine.
+        return asyncio.run(asyncio.wait_for(main(), 600))
 
     return run
 

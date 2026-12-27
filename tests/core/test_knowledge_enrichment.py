@@ -6,12 +6,14 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 from tests.core.postgres_contention_support import drop_cayu_tables
+from tests.lost_worker_lease import outlive_its_lease
 
 from cayu.knowledge.curator import (
     KnowledgeCurator,
@@ -1912,15 +1914,19 @@ def test_settlement_keeps_lease_live_during_store_delays(
     tmp_path, backend, retryable, delay_kind, request
 ) -> None:
     async def run() -> None:
+        # The memory and SQLite stores decide leases by this time, so a slow machine can't
+        # use one up. PostgreSQL has a clock of its own: there a renewal has to be seen.
+        now = SimpleNamespace(value=datetime.now(UTC))
+        clocks = {"clock": lambda: now.value, "ownership_clock": lambda: now.value}
         if backend == "postgres":
             dsn = request.getfixturevalue("postgres_dsn")
             await drop_cayu_tables(dsn)
             store = PostgresTaskStore(dsn, min_size=1, max_size=2, schema_mode=SchemaMode.CREATE)
         else:
             store = (
-                InMemoryTaskStore()
+                InMemoryTaskStore(**clocks)
                 if backend == "memory"
-                else SQLiteTaskStore(tmp_path / "settlement-delay.sqlite3")
+                else SQLiteTaskStore(tmp_path / "settlement-delay.sqlite3", **clocks)
             )
         curator, generator, evaluator = _curator()
         original_commit = curator._commit_prepared_curation
@@ -1949,6 +1955,15 @@ def test_settlement_keeps_lease_live_during_store_delays(
         requests = []
         renewed_leases = []
         reconciled_receipts = []
+        delays = []
+
+        async def outlive_the_lease(task_id):
+            if backend != "postgres":
+                return await outlive_its_lease(store, now, task_id)
+            seen = len(renewed_leases)
+            async with asyncio.timeout(30):
+                while len(renewed_leases) == seen:
+                    await asyncio.sleep(0.02)
 
         async def heartbeat(*args, **kwargs):
             renewed = await original_heartbeat(*args, **kwargs)
@@ -1959,13 +1974,20 @@ def test_settlement_keeps_lease_live_during_store_delays(
             requests.append(settlement_request)
             if len(requests) == 1:
                 if delay_kind == "backoff":
+                    # The lease runs out while the worker waits to try again.
+                    delays.append(
+                        asyncio.create_task(outlive_the_lease(settlement_request.task_id))
+                    )
                     raise ConnectionError("temporary pre-commit settlement outage")
                 if delay_kind == "slow_write":
-                    await asyncio.sleep(1.2)
+                    await outlive_the_lease(settlement_request.task_id)
                 if delay_kind == "lost_ack":
                     await original_settle(settlement_request)
                     await asyncio.sleep(1.2)
                     raise ConnectionError("committed settlement acknowledgement lost")
+            elif delay_kind == "slow_write":
+                pytest.fail("The slow settlement was given up before its lease was outlived.")
+            await asyncio.gather(*delays)
             return await original_settle(settlement_request)
 
         async def lookup(*args, **kwargs):
@@ -1980,9 +2002,9 @@ def test_settlement_keeps_lease_live_during_store_delays(
         try:
             job = await asyncio.wait_for(
                 KnowledgeEnrichmentWorker(queue, curator).process_next(
-                    worker_id="delayed-settlement-worker", lease_seconds=1
+                    worker_id="delayed-settlement-worker", lease_seconds=60
                 ),
-                timeout=10,
+                timeout=60,
             )
             assert job is not None
             assert job.status is (

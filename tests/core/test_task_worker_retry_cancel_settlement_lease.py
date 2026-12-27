@@ -1,9 +1,12 @@
 """A cancelled retry attempt keeps its lease through slow final settlement."""
 
 import asyncio
+from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
+from tests.lost_worker_lease import outlive_its_lease
 
 from cayu.applications import CayuApp
 from cayu.storage.sqlite import SQLiteTaskStore
@@ -20,9 +23,12 @@ from cayu.tasks import (
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-@pytest.mark.parametrize("settlement_delay", [0, 1.25])
-def test_retry_operator_cancellation_renews_until_settlement(backend, settlement_delay, tmp_path):
+@pytest.mark.parametrize("slow_settlement", [False, True])
+def test_retry_operator_cancellation_renews_until_settlement(backend, slow_settlement, tmp_path):
     async def scenario():
+        # The store's own time, so that a slow machine can't use the lease up.
+        now = SimpleNamespace(value=datetime.now(UTC))
+        clocks = {"clock": lambda: now.value, "ownership_clock": lambda: now.value}
         base = InMemoryTaskStore if backend == "memory" else SQLiteTaskStore
 
         class SlowSettlementStore(base):
@@ -31,13 +37,14 @@ def test_retry_operator_cancellation_renews_until_settlement(backend, settlement
             async def settle_task_retry_attempt(self, request):
                 # Storage admission is slow, not unavailable. Other operations,
                 # including lease renewals, are still able to commit.
-                await asyncio.sleep(settlement_delay)
+                if slow_settlement:
+                    await outlive_its_lease(self, now, request.task_id)
                 return await super().settle_task_retry_attempt(request)
 
         store = (
-            SlowSettlementStore()
+            SlowSettlementStore(**clocks)
             if backend == "memory"
-            else SlowSettlementStore(tmp_path / "tasks.db")
+            else SlowSettlementStore(tmp_path / "tasks.db", **clocks)
         )
         app = CayuApp(task_store=store, enable_logging=False)
         created = await store.create_task(
@@ -63,16 +70,16 @@ def test_retry_operator_cancellation_renews_until_settlement(backend, settlement
                 store,
                 handler,
                 worker_id="owner",
-                lease_seconds=1,
+                lease_seconds=60,
                 max_tasks=1,
                 poll_interval_s=0.01,
-                execution_grace_s=5,
+                execution_grace_s=60,
                 reclaim=False,
                 recover_interrupted_handoffs=False,
             )
         )
         try:
-            await asyncio.wait_for(ready.wait(), 5)
+            await asyncio.wait_for(ready.wait(), 30)
             await store.cancel_task(created.id, {"code": "operator"})
             outcome = (await asyncio.gather(worker, return_exceptions=True))[0]
             current = await store.load_task(created.id)

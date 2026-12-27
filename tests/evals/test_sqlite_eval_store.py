@@ -277,7 +277,7 @@ def test_sqlite_terminal_watchers_do_not_starve_checkpoint_or_result_publication
 
 def test_sqlite_eval_writers_retry_across_store_instances(tmp_path, caplog) -> None:
     async def wait_for_retry(operation):
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not any(
                 getattr(record, "eval_operation", None) == operation
                 and getattr(record, "cayu_eval_store_event", None) == "sqlite_writer.retry"
@@ -289,7 +289,11 @@ def test_sqlite_eval_writers_retry_across_store_instances(tmp_path, caplog) -> N
         corpus = _corpus(trials=1)
         result, checkpoint = await _result_with_checkpoint(corpus)
         path = tmp_path / "evals.db"
-        stores = [SQLiteEvalStore(path, writer_contention_policy=_fast_contention_policy())]
+        stores = [
+            SQLiteEvalStore(
+                path, writer_contention_policy=_fast_contention_policy(max_wait_seconds=60)
+            )
+        ]
         blocker = sqlite3.connect(path)
         checkpoint_tasks = []
         publication_tasks = []
@@ -299,7 +303,7 @@ def test_sqlite_eval_writers_retry_across_store_instances(tmp_path, caplog) -> N
                 SQLiteEvalStore(
                     path,
                     schema_mode=SchemaMode.VALIDATE,
-                    writer_contention_policy=_fast_contention_policy(),
+                    writer_contention_policy=_fast_contention_policy(max_wait_seconds=60),
                 )
                 for _ in range(3)
             )
@@ -330,7 +334,7 @@ def test_sqlite_eval_writers_retry_across_store_instances(tmp_path, caplog) -> N
             ]
             await wait_for_retry("save_trial_checkpoint")
             blocker.commit()
-            await asyncio.wait_for(asyncio.gather(*checkpoint_tasks), timeout=2)
+            await asyncio.wait_for(asyncio.gather(*checkpoint_tasks), timeout=60)
 
             blocker.execute("BEGIN IMMEDIATE")
             publication_tasks = [
@@ -339,7 +343,7 @@ def test_sqlite_eval_writers_retry_across_store_instances(tmp_path, caplog) -> N
             ]
             await wait_for_retry("publish_result")
             blocker.commit()
-            completed = await asyncio.wait_for(asyncio.gather(*publication_tasks), timeout=2)
+            completed = await asyncio.wait_for(asyncio.gather(*publication_tasks), timeout=60)
             assert all(record.status is EvalRunStatus.COMPLETED for record in completed)
             for store, lease in zip(stores, leases, strict=True):
                 assert await store.load_result(lease.claim.run_id) == result

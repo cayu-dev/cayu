@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from tests.core.task_invocation_fixtures import task_backed_session_invocation
 from tests.core.test_task_concurrency_keys import backend as backend
 from tests.core.test_task_concurrency_keys import stores
+from tests.lost_worker_lease import outlive_its_lease
 
 from cayu import CayuApp
 from cayu._resource_access_errors import ResourceAccessDenied
@@ -231,14 +234,33 @@ def test_postgres_renewal_waits_for_transient_key_contention(postgres_dsn, tmp_p
     asyncio.run(scenario())
 
 
+def _time(backend, now):
+    return datetime.now(UTC) if backend[0] == "postgres" else now.value
+
+
+async def _outlive_the_lease(backend, store, now, task_id):
+    """Hold the task past the lease its worker has now, however slow the machine.
+
+    PostgreSQL decides leases by its own clock, so there two renewals have to be seen.
+    """
+
+    if backend[0] != "postgres":
+        return await outlive_its_lease(store, now, task_id)
+    async with asyncio.timeout(60):
+        for _ in range(2):
+            held = (await store.load_task(task_id)).lease_expires_at
+            while (await store.load_task(task_id)).lease_expires_at <= held:
+                await asyncio.sleep(0.02)
+
+
 @pytest.mark.store_semantics
 def test_operator_cancellation_retains_key_until_ordinary_handler_finishes(backend, tmp_path):
-    from datetime import UTC, datetime
-
     from cayu.tasks import TaskStatus, run_task_worker
 
     async def scenario():
-        async with stores(backend, tmp_path) as (store, other):
+        now = SimpleNamespace(value=datetime.now(UTC))
+        clocks = {"clock": lambda: now.value, "ownership_clock": lambda: now.value}
+        async with stores(backend, tmp_path, **clocks) as (store, other):
             key = str(uuid4())
             first = await store.create_task(TaskCreate(type=key, concurrency_key=key))
             await store.create_task(TaskCreate(type=key, concurrency_key=key))
@@ -257,23 +279,23 @@ def test_operator_cancellation_retains_key_until_ordinary_handler_finishes(backe
                     worker_id="ordinary-drain",
                     query=TaskQuery(type=key),
                     max_tasks=1,
-                    lease_seconds=3,
+                    lease_seconds=60,
                     poll_interval_s=0.01,
                 )
             )
             try:
-                await asyncio.wait_for(entered.wait(), 10)
+                await asyncio.wait_for(entered.wait(), 60)
                 owned = await store.load_task(first.id)
                 await store.request_claimed_task_cancellation(
                     first.id, owned.worker_id, owned.lease_expires_at
                 )
-                await asyncio.sleep(3.1)
+                await _outlive_the_lease(backend, store, now, first.id)
                 assert not worker.done()
-                assert (await store.load_task(first.id)).lease_expires_at > datetime.now(UTC)
+                assert (await store.load_task(first.id)).lease_expires_at > _time(backend, now)
                 assert await other.claim_task("peer", TaskQuery(type=key)) is None
             finally:
                 release.set()
-                await asyncio.wait_for(worker, 10)
+                await asyncio.wait_for(worker, 60)
             assert (await store.load_task(first.id)).status is TaskStatus.CANCELLED
 
     asyncio.run(scenario())
@@ -281,13 +303,14 @@ def test_operator_cancellation_retains_key_until_ordinary_handler_finishes(backe
 
 def test_shutdown_then_operator_cancel_keeps_retry_key_until_handler_quiesces(backend, tmp_path):
     from contextlib import suppress
-    from datetime import UTC, datetime
 
     from cayu.tasks import TaskRetryPolicy, TaskStatus, run_task_worker
     from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetryAttemptReport
 
     async def scenario():
-        async with stores(backend, tmp_path) as (store, other):
+        now = SimpleNamespace(value=datetime.now(UTC))
+        clocks = {"clock": lambda: now.value, "ownership_clock": lambda: now.value}
+        async with stores(backend, tmp_path, **clocks) as (store, other):
             key = str(uuid4())
             first = await store.create_task(
                 TaskCreate(
@@ -315,23 +338,23 @@ def test_shutdown_then_operator_cancel_keeps_retry_key_until_handler_quiesces(ba
                     worker_id="retry-drain",
                     query=TaskQuery(type=key),
                     max_tasks=1,
-                    lease_seconds=3,
+                    lease_seconds=60,
                     poll_interval_s=0.01,
                 )
             )
             try:
-                await asyncio.wait_for(entered.wait(), 10)
+                await asyncio.wait_for(entered.wait(), 60)
                 worker.cancel()
                 await asyncio.sleep(0)
                 await store.cancel_task(first.id)
-                await asyncio.sleep(4.2)
+                await _outlive_the_lease(backend, store, now, first.id)
                 assert not worker.done()
-                assert (await store.load_task(first.id)).lease_expires_at > datetime.now(UTC)
+                assert (await store.load_task(first.id)).lease_expires_at > _time(backend, now)
                 assert await other.claim_task("peer", TaskQuery(type=key)) is None
             finally:
                 release.set()
                 with suppress(asyncio.CancelledError):
-                    await asyncio.wait_for(worker, 10)
+                    await asyncio.wait_for(worker, 60)
             assert (await store.load_task(first.id)).status is TaskStatus.CANCELLED
             assert (await other.claim_task("peer", TaskQuery(type=key))).id == peer.id
             await app.aclose()

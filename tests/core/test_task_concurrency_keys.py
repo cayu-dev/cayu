@@ -23,15 +23,17 @@ def backend(request):
 
 
 @asynccontextmanager
-async def stores(backend, tmp_path):
+async def stores(backend, tmp_path, **clocks):
+    """Two stores on one database. PostgreSQL has a clock of its own."""
+
     name, dsn = backend
     if name == "memory":
-        first = InMemoryTaskStore()
+        first = InMemoryTaskStore(**clocks)
         yield first, first
         return
     if name == "sqlite":
-        first = SQLiteTaskStore(tmp_path / "tasks.db")
-        second = SQLiteTaskStore(tmp_path / "tasks.db")
+        first = SQLiteTaskStore(tmp_path / "tasks.db", **clocks)
+        second = SQLiteTaskStore(tmp_path / "tasks.db", **clocks)
     else:
         first = PostgresTaskStore(dsn, schema_mode=SchemaMode.CREATE)
         await first.list_tasks(TaskQuery(limit=1))

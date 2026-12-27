@@ -9,6 +9,7 @@ import warnings
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -1011,14 +1012,18 @@ def test_delayed_publication_heartbeat_acknowledgement_prevents_application(
 def test_foreground_renewal_keeps_existing_publication_heartbeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The time the store decides leases by, and when a heartbeat has to be seen.
+    now = SimpleNamespace(value=datetime.now(UTC), renewed_from=None)
+
     class BlockingForegroundRenewalStore(InMemorySessionStore):
         supports_completion_result_event_publication_reservations = True
 
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__(ownership_clock=lambda: now.value)
             self.publication_calls = 0
             self.foreground_renewal_started = asyncio.Event()
             self.foreground_renewal_allowed = asyncio.Event()
+            self.heartbeat_published = asyncio.Event()
 
         async def _publish_completion_result_event_publication(
             self,
@@ -1031,11 +1036,15 @@ def test_foreground_renewal_keeps_existing_publication_heartbeat(
             if self.publication_calls == 2:
                 self.foreground_renewal_started.set()
                 await self.foreground_renewal_allowed.wait()
-            return await super()._publish_completion_result_event_publication(
+            started = now.value
+            published = await super()._publish_completion_result_event_publication(
                 session_id,
                 checkpoint_transform=checkpoint_transform,
                 events=events,
             )
+            if started == now.renewed_from:
+                self.heartbeat_published.set()
+            return published
 
     async def scenario() -> None:
         session_store = BlockingForegroundRenewalStore()
@@ -1048,9 +1057,12 @@ def test_foreground_renewal_keeps_existing_publication_heartbeat(
             app.resolve_completion_result(_resolution_request(decision_id))
         )
         await session_store.foreground_renewal_started.wait()
-        await asyncio.sleep(0.12)
-
-        assert session_store.publication_calls >= 3
+        # The heartbeat goes on while the foreground renewal is stuck: one that starts 40
+        # seconds into the lease still keeps the session when the first 60 are over.
+        now.value += timedelta(seconds=40)
+        now.renewed_from = now.value
+        await asyncio.wait_for(session_store.heartbeat_published.wait(), 60)
+        now.value += timedelta(seconds=40)
         with pytest.raises(
             ValueError,
             match="completion-result event publication is incomplete",
@@ -1064,7 +1076,7 @@ def test_foreground_renewal_keeps_existing_publication_heartbeat(
     monkeypatch.setattr(
         resolver_coordinator_module,
         "_PUBLICATION_OWNER_LEASE_SECONDS",
-        0.05,
+        60,
     )
     monkeypatch.setattr(
         resolver_coordinator_module,

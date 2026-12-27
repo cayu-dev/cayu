@@ -507,7 +507,8 @@ async def _answered(pair: Any, *, fast: bool, trigger: str, waiters: int = 1) ->
     app = _recheck_app(store, _wrong_with("Quoted from the other note."))
     _listing_waits(app, release)
     # The run answers at once; only working out who its evidence is for waits.
-    check = _check(app, at_use="budget", at_use_wait_seconds=20, timeout_seconds=5)
+    # When that work can't finish, the check runs until its time is up.
+    check = _check(app, at_use="budget", at_use_wait_seconds=60, timeout_seconds=50 if fast else 10)
     checks = KnowledgeChecks(
         [check], while_rechecking="proceed" if trigger == "proceed" else "wait"
     )
@@ -533,7 +534,7 @@ async def _answered(pair: Any, *, fast: bool, trigger: str, waiters: int = 1) ->
             from cayu.knowledge.checks import _SETTLING
 
             # Corrections are settled in tasks of their own, which outlive the use.
-            for _ in range(200):
+            for _ in range(1200):
                 health = checks.health()
                 if health.running == 0 and health.rechecking == 0 and not _SETTLING:
                     break

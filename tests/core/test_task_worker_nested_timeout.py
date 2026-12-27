@@ -64,13 +64,14 @@ async def test_wake_handler_timeout_interrupts_its_resumed_provider(backend, tas
             max_tasks=1,
             reclaim=False,
             recover_interrupted_handoffs=False,
-            execution_timeout_s=3.0,
+            # The resumed run must reach its provider before this.
+            execution_timeout_s=8.0,
             execution_grace_s=0.0,
         )
     )
     try:
-        await asyncio.wait_for(entered.wait(), 5)
-        done, _ = await asyncio.wait({worker}, timeout=5)
+        await asyncio.wait_for(entered.wait(), 60)
+        done, _ = await asyncio.wait({worker}, timeout=60)
         assert (interrupted.is_set(), worker in done) == (True, True), (
             "A built-in wake handler exceeded its hard timeout without interrupting "
             "the cancellation-cooperative provider it resumed or releasing its slot"
@@ -146,10 +147,13 @@ async def test_enclosing_timeout_preserves_restartable_handler_cleanup(interrupt
     store = InMemoryTaskStore()
     app = CayuApp(task_store=store, enable_logging=False)
     task = await store.create_task(TaskCreate(type="job", restartable=True))
+    limit = HandlerTimeLimit(3600, grace_s=0)
+    handler_started = asyncio.Event()
     cleanup_started, release_cleanup = asyncio.Event(), asyncio.Event()
     cleanup_completed, cleanup_interrupted = asyncio.Event(), asyncio.Event()
 
     async def handler(*args):
+        handler_started.set()
         try:
             await asyncio.Event().wait()
         finally:
@@ -162,7 +166,7 @@ async def test_enclosing_timeout_preserves_restartable_handler_cleanup(interrupt
                 raise
 
     async def run():
-        async with HandlerTimeLimit(0.1, grace_s=0):
+        async with limit:
             await run_task_worker(
                 app,
                 store,
@@ -176,17 +180,24 @@ async def test_enclosing_timeout_preserves_restartable_handler_cleanup(interrupt
 
     worker = asyncio.create_task(run())
     try:
-        await asyncio.wait_for(cleanup_started.wait(), 5)
+        await asyncio.wait_for(handler_started.wait(), 60)
+        # The time is up now, and not before the handler has started, however slow the
+        # machine: both of the limit's timers fire, as at its real end.
+        loop = asyncio.get_running_loop()
+        limit._timer.reschedule(loop.time())
+        limit._hard_limit_handle.cancel()
+        limit._hard_limit_handle = loop.call_at(loop.time(), limit._mark_cancelled, worker)
+        await asyncio.wait_for(cleanup_started.wait(), 60)
         done, _ = await asyncio.wait({worker}, timeout=0.1)
         assert not done and not cleanup_interrupted.is_set()
         release_cleanup.set()
         with pytest.raises(ExecutionDeadlineExceeded):
-            await asyncio.wait_for(worker, 5)
+            await asyncio.wait_for(worker, 60)
         assert cleanup_completed.is_set() and not cleanup_interrupted.is_set()
         assert (await store.load_task(task.id)).status is TaskStatus.PENDING
     finally:
         release_cleanup.set()
-        await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 5)
+        await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 60)
         await app.aclose()
 
 

@@ -158,13 +158,19 @@ def test_retry_shutdown_supervises_handler_after_renewal_failure(
         rescue = asyncio.Event()
         handler_tasks = []
         signals = []
+        interrupts = []
         maintenance_failure = RuntimeError("drain renewal failed")
         original_drain = worker_module._raise_task_retry_owner_cancellation
         original_heartbeat = store.heartbeat
+        original_request = worker_module._ask_task_handler_to_stop
 
         async def observe_drain(*args, **kwargs):
             draining.set()
             return await original_drain(*args, **kwargs)
+
+        def request(*args, **kwargs):
+            interrupts.append(original_request(*args, **kwargs))
+            return interrupts[-1]
 
         async def heartbeat(*args, **kwargs):
             if signals and signals[0].requested and not stopped.is_set():
@@ -179,6 +185,7 @@ def test_retry_shutdown_supervises_handler_after_renewal_failure(
             return await original_heartbeat(*args, **kwargs)
 
         monkeypatch.setattr(worker_module, "_raise_task_retry_owner_cancellation", observe_drain)
+        monkeypatch.setattr(worker_module, "_ask_task_handler_to_stop", request)
         monkeypatch.setattr(store, "heartbeat", heartbeat)
 
         async def handler(_app, _task, _worker_id):
@@ -199,27 +206,31 @@ def test_retry_shutdown_supervises_handler_after_renewal_failure(
                 handler,
                 worker_id="shutdown-owner",
                 max_tasks=1,
-                lease_seconds=3,
+                lease_seconds=60,
                 reclaim=False,
                 recover_interrupted_handoffs=False,
-                # Let a renewal fail before the grace-period interrupt is due.
-                execution_grace_s=1.3,
+                # The test ends the grace period itself, once a renewal has failed.
+                execution_grace_s=3600,
                 interrupt_on_cancel=interrupt,
             )
         )
         try:
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), 60)
             worker.cancel("worker shutdown")
-            await asyncio.wait_for(draining.wait(), 5)
+            await asyncio.wait_for(draining.wait(), 60)
             operator_error = {"code": "operator_cancelled"}
             await store.cancel_task(created.id, operator_error)
-            await asyncio.wait_for(renewed.wait(), 5)
+            await asyncio.wait_for(renewed.wait(), 60)
             await asyncio.sleep(0.05)
             assert not worker.done(), "Renewal failure abandoned a running handler"
             assert not stopped.is_set()
-            if not interrupt:
+            if interrupt:
+                # The worker's own interrupt, as when the grace period is over.
+                (due,) = [handle for handle in interrupts if handle is not None]
+                asyncio.get_running_loop().call_soon(due._callback)
+            else:
                 rescue.set()
-            done, _ = await asyncio.wait({worker}, timeout=5)
+            done, _ = await asyncio.wait({worker}, timeout=60)
             assert done, "Shutdown lost its grace-period interrupt or settlement owner"
             with pytest.raises(asyncio.CancelledError, match="worker shutdown") as caught:
                 await worker

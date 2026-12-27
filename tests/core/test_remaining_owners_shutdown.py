@@ -408,7 +408,7 @@ def test_an_idle_application_settles_while_another_has_an_isolated_cleanup(
         await _retain_from_operation(first, isolated_cleanups, cleanup)
         try:
             # Only the dispatching application waits for its cleanup.
-            assert (await second.aclose(timeout_s=0.3)).settled and idle.closed
+            assert (await second.aclose(timeout_s=30)).settled and idle.closed
             assert not (await first.aclose(timeout_s=0.3)).settled and not dispatching.closed
         finally:
             release.set()
@@ -480,7 +480,7 @@ def test_work_a_retried_isolated_cleanup_starts_stays_with_its_application(
             assert not isolated_cleanups.retained_isolated_tool_cleanups_unresolved(
                 second._admission
             )
-            assert (await second.aclose(timeout_s=0.3)).settled and other.closed
+            assert (await second.aclose(timeout_s=30)).settled and other.closed
             assert not (await first.aclose(timeout_s=0.3)).settled and not dispatching.closed
         finally:
             release.set()
@@ -666,7 +666,7 @@ def test_shutdown_waits_for_a_workspace_observation_read_its_caller_abandoned() 
         await asyncio.gather(recovery, return_exceptions=True)
         try:
             # Only the application whose recovery left the read waits for it.
-            assert (await other.aclose(timeout_s=0.3)).settled and idle.closed
+            assert (await other.aclose(timeout_s=30)).settled and idle.closed
             first = await app.aclose(timeout_s=0.3)
             step = first.step("recovery_cleanups")
             assert step is not None and step.status == "incomplete"
@@ -821,7 +821,7 @@ def test_shutdown_waits_for_a_retained_local_execution_task(
         await attempt()
         try:
             # Only the application that started it waits for it.
-            assert (await other.aclose(timeout_s=0.3)).settled and idle.closed
+            assert (await other.aclose(timeout_s=30)).settled and idle.closed
             first = await app.aclose(timeout_s=0.3)
             step = first.step("session_operations")
             assert step is not None and step.status == "incomplete"

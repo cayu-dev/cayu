@@ -1216,9 +1216,10 @@ def test_stdio_completed_write_cannot_win_after_its_deadline(
 
 def test_stdio_total_deadline_does_not_wait_for_cancellation_resistant_writer() -> None:
     async def run() -> tuple[bool, bool, bool]:
-        session = await StdioMcpClient(request_timeout_s=1).connect(_server_spec())
+        session = await StdioMcpClient(request_timeout_s=60).connect(_server_spec())
         assert isinstance(session, StdioMcpSession)
-        session.request_timeout_s = 0.02
+        # The call must have reached the writer before its deadline.
+        session.request_timeout_s = 1
         write_started = asyncio.Event()
         writer_cancelled = asyncio.Event()
         release_writer = asyncio.Event()
@@ -1236,9 +1237,10 @@ def test_stdio_total_deadline_does_not_wait_for_cancellation_resistant_writer() 
         try:
             session._write = cancellation_resistant_write
             call_task = asyncio.create_task(session.call_tool("echo", {}))
-            await write_started.wait()
-            done, _ = await asyncio.wait({call_task}, timeout=0.1)
+            await asyncio.wait_for(write_started.wait(), timeout=60)
+            done, _ = await asyncio.wait({call_task}, timeout=60)
             returned_before_writer = call_task in done and not release_writer.is_set()
+            assert returned_before_writer, "The call waited for its writer."
             with pytest.raises(McpCallDeadlineExceededError):
                 await call_task
             cleanup_task = _mcp_session_close_task(call_task.exception())
@@ -1247,7 +1249,7 @@ def test_stdio_total_deadline_does_not_wait_for_cancellation_resistant_writer() 
             with pytest.raises(McpProtocolError, match="closed"):
                 await session.call_tool("echo", {"text": "competing"})
             release_writer.set()
-            await asyncio.wait_for(cleanup_task, timeout=0.2)
+            await asyncio.wait_for(cleanup_task, timeout=60)
             return returned_before_writer, writer_cancelled.is_set(), cleanup_retained_writer
         finally:
             release_writer.set()
@@ -1265,7 +1267,7 @@ def test_stdio_total_deadline_does_not_wait_for_cancellation_resistant_writer() 
 
 def test_stdio_caller_cancellation_does_not_wait_for_resistant_writer() -> None:
     async def run() -> tuple[int, bool, bool, bool]:
-        session = await StdioMcpClient(request_timeout_s=1).connect(_server_spec())
+        session = await StdioMcpClient(request_timeout_s=60).connect(_server_spec())
         assert isinstance(session, StdioMcpSession)
         write_started = asyncio.Event()
         writer_cancelled = asyncio.Event()
@@ -1284,11 +1286,12 @@ def test_stdio_caller_cancellation_does_not_wait_for_resistant_writer() -> None:
         try:
             session._write = cancellation_resistant_write
             call_task = asyncio.create_task(session.call_tool("echo", {}))
-            await write_started.wait()
+            await asyncio.wait_for(write_started.wait(), timeout=60)
             call_task.cancel("cancel blocked stdio write")
             cancelling = call_task.cancelling()
-            done, _ = await asyncio.wait({call_task}, timeout=0.05)
+            done, _ = await asyncio.wait({call_task}, timeout=60)
             returned_before_writer = call_task in done and not release_writer.is_set()
+            assert returned_before_writer, "The call waited for its writer."
             with pytest.raises(
                 asyncio.CancelledError, match="cancel blocked stdio write"
             ) as exc_info:
@@ -1299,7 +1302,7 @@ def test_stdio_caller_cancellation_does_not_wait_for_resistant_writer() -> None:
             with pytest.raises(McpProtocolError, match="closed"):
                 await session.call_tool("echo", {"text": "competing"})
             release_writer.set()
-            await asyncio.wait_for(cleanup_task, timeout=0.2)
+            await asyncio.wait_for(cleanup_task, timeout=60)
             return (
                 cancelling,
                 call_task.cancelled(),

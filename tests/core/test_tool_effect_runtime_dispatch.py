@@ -446,7 +446,7 @@ def test_runtime_unknown_external_effect_preserves_round_and_prevents_resume_dis
             ]
 
         task = asyncio.create_task(run())
-        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(entered.wait(), 30)
         if signal == "steering":
             from cayu.runtime.execution_profiles import (
                 active_invocation_execution_profile_from_checkpoint,

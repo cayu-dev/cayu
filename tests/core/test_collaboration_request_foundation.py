@@ -53,6 +53,7 @@ from cayu.collaboration.requests import (
     RequestSnapshot,
 )
 from cayu.storage._collaboration_schema import validate_sqlite_collaboration_schema
+from cayu.storage.collaboration_postgres import PostgresCollaborationStore
 from cayu.vaults.redaction import SecretRedactor
 
 pytestmark = pytest.mark.anyio
@@ -67,6 +68,10 @@ async def setup(store, *, reg=None, session_store=None, application_options=None
         **({} if session_store is None else {"session_store": session_store}),
         **(application_options or {}),
     )
+    if isinstance(store, PostgresCollaborationStore):
+        # Create the schema first. A store waits 10 seconds for an operation, and on a busy
+        # machine creating it inside the first one can take longer.
+        await store._ensure_ready()
     initialized = await application.initialize_collaboration()
     _, first = await create(application, initialized, "sender")
     _, second = await create(application, initialized, "recipient", alias="reviewer")

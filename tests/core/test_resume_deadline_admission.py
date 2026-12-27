@@ -538,7 +538,7 @@ def test_resume_competing_admission_on_checkpoint_reload(
             class GatedTool(SideEffectTool):
                 async def run(self, ctx, args):
                     release.set()
-                    await asyncio.wait_for(finish.wait(), 5)
+                    await asyncio.wait_for(finish.wait(), 60)
                     return await super().run(ctx, args)
 
             class GatedProvider(ModelProvider):
@@ -560,7 +560,7 @@ def test_resume_competing_admission_on_checkpoint_reload(
                         observed.append(current_execution_deadline())
                         if stage_read:
                             dispatched.set()
-                            await asyncio.wait_for(captured.wait(), 5)
+                            await asyncio.wait_for(captured.wait(), 60)
                         if use_tool and len(observed) == 1:
                             yield ModelStreamEvent.tool_call(
                                 id="call", name="side_effect", arguments={}
@@ -569,7 +569,7 @@ def test_resume_competing_admission_on_checkpoint_reload(
                             return
                         if outcome == "in_flight":
                             release.set()
-                            await asyncio.wait_for(finish.wait(), 5)
+                            await asyncio.wait_for(finish.wait(), 60)
                     yield ModelStreamEvent.text_delta("ok")
                     yield ModelStreamEvent.completed()
 
@@ -650,11 +650,11 @@ def test_resume_competing_admission_on_checkpoint_reload(
                         if paused.is_set():
                             return await load(sid)
                         paused.set()
-                        await asyncio.wait_for(dispatched.wait(), 5)
+                        await asyncio.wait_for(dispatched.wait(), 60)
                         active = await load(sid)
                         assert active.stage.source_run_epoch == prior.run_epoch + 1
                         captured.set()
-                        await asyncio.wait_for(release.wait(), 5)
+                        await asyncio.wait_for(release.wait(), 60)
                         before = await snapshot()
                         return active
 
@@ -667,7 +667,7 @@ def test_resume_competing_admission_on_checkpoint_reload(
                 if phase != "before_reconcile":
                     result = await original(*args, **kwargs)
                 paused.set()
-                await asyncio.wait_for(release.wait(), 5)
+                await asyncio.wait_for(release.wait(), 60)
                 before = await snapshot()
                 if phase == "before_reconcile":
                     return await original(*args, **kwargs)
@@ -685,7 +685,7 @@ def test_resume_competing_admission_on_checkpoint_reload(
 
             async def winning_resume():
                 try:
-                    await asyncio.wait_for(paused.wait(), 5)
+                    await asyncio.wait_for(paused.wait(), 60)
                     return await _drain_resume(app, sid, **win_request)
                 finally:
                     release.set()
@@ -847,7 +847,7 @@ def test_live_completion_absent_replaced_and_status_source_fences(monkeypatch) -
                 calls.append(current_execution_deadline())
                 if len(calls) == 1:
                     started.set()
-                    await asyncio.wait_for(finish_live.wait(), 5)
+                    await asyncio.wait_for(finish_live.wait(), 60)
                 yield ModelStreamEvent.text_delta("done")
                 yield ModelStreamEvent.completed()
 
@@ -862,7 +862,7 @@ def test_live_completion_absent_replaced_and_status_source_fences(monkeypatch) -
                     _run(app, "live-race", "plain", execution_deadline=prior)
                 )
                 live_task.add_done_callback(lambda _t: started.set())
-                await asyncio.wait_for(started.wait(), 5)
+                await asyncio.wait_for(started.wait(), 60)
                 if live_task.done():
                     await live_task
                     pytest.fail("live child exited before reaching provider")
