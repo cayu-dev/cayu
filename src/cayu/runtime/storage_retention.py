@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 _PolicyT = TypeVar("_PolicyT", bound=RetentionPolicy)
 
 WORKSPACE_STORE_KIND = "workspaces"
+_KEPT_FOR_EVENT_WATCHERS = frozenset(
+    {StorageRetentionTarget.SESSIONS, StorageRetentionTarget.WORKSPACES}
+)
 _LIVE_TASK_STATUSES = (
     "pending",
     "waiting_dependencies",
@@ -497,6 +500,13 @@ async def apply_storage_retention(
     skipped: dict[str, str] = {}
     errors: dict[str, str] = {}
     audit = session_store if _supports(session_store) else None
+    unregistered: Exception | None = None
+    if app is not None and (policy.sessions is not None or policy.workspaces is not None):
+        # Also in a dry run, which lists what an apply would do.
+        try:
+            await app._register_event_watchers()
+        except Exception as error:
+            unregistered = error  # What waits for a session isn't known, so none is deleted.
     held = await _held_identifiers(snapshot_stores)
     live_tasks = await live_task_session_ids(task_store) if task_store is not None else frozenset()
 
@@ -507,6 +517,8 @@ async def apply_storage_retention(
 
     async def run(target: StorageRetentionTarget, operation: Callable[[], Any]) -> None:
         try:
+            if unregistered is not None and target in _KEPT_FOR_EVENT_WATCHERS:
+                raise unregistered
             reports.append(await operation())
         except Exception as error:
             logger.warning("Storage retention for %s failed: %s", target.value, error)

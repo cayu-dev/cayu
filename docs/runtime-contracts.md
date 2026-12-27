@@ -10692,6 +10692,15 @@ locally registered until cleanup finishes. Lease loss or process death can still
 leave external effects running after takeover; store fencing protects durable
 publication, not arbitrary external side effects.
 
+A pass loads the state of all its watchers before it reads the first event. When a
+state's `queries` don't cover the watcher's own query, it calls the store's
+`register_watcher(name, query)`; otherwise it writes nothing. The built-in SQL stores
+keep the queries beside the position, so that
+[storage retention](storage-retention.md#event-watchers) in any process keeps the
+sessions whose events the watcher still waits for. In a custom store it is optional: the
+default keeps nothing. One that implements it returns the queries from `load_state`, or
+is called on every pass. A query that contains a workload secret is refused, as a name is.
+
 Custom stores must implement atomic max-attempt admission, `renew_claim`, fenced
 settlement, and exact replay receipts with the same semantics. Missing renewal
 support fails before Runtime invokes the handler.

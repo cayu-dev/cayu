@@ -34,6 +34,10 @@ from cayu.storage._event_chain_schema import (
     SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
     SQLITE_EVENT_CHAIN_DDL,
 )
+from cayu.storage._event_watcher_schema import (
+    EVENT_WATCHER_QUERY_REVISION,
+    SQLITE_EVENT_WATCHER_QUERY_ADDED_COLUMNS,
+)
 from cayu.storage._external_content_schema import (
     EXTERNAL_CONTENT_REVISION,
     SQLITE_EXTERNAL_CONTENT_DDL,
@@ -934,6 +938,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     NOTICE_DETAILS_REVISION: SQLITE_NOTICE_DETAILS_DDL,
     # Evidence that contradicts a knowledge revision, apart from the other roles.
     CONTRADICTING_EVIDENCE_REVISION: SQLITE_CONTRADICTING_EVIDENCE_DDL,
+    # What an event watcher waits for; its column is added by _MIGRATION_ADD_COLUMNS.
+    EVENT_WATCHER_QUERY_REVISION: "",
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL
@@ -4620,6 +4626,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_side_effect_outstanding
 # columns are created only after the columns exist.
 _MIGRATION_ADD_COLUMNS: dict[int, tuple[tuple[str, str, str], ...]] = {
     EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
+    EVENT_WATCHER_QUERY_REVISION: SQLITE_EVENT_WATCHER_QUERY_ADDED_COLUMNS,
     KNOWLEDGE_CONFIRMER_REVISION: SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS,
     TASK_PROGRESS_NOTE_REVISION: SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS,
     TASK_FIRST_START_REVISION: SQLITE_TASK_FIRST_START_ADDED_COLUMNS,

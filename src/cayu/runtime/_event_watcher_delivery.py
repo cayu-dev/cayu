@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from cayu._task_wait import LateFailures, await_shielded_task_outcome, wait_until_idle
@@ -24,6 +25,7 @@ from cayu.observability.watchers import (
     event_query_after_cursor,
     event_watcher_error_payload,
     run_event_watcher_handler,
+    with_event_watcher_query,
 )
 from cayu.runtime._durable_worker_loop import run_durable_lease_heartbeat
 from cayu.runtime._event_projection import public_event_id
@@ -374,6 +376,18 @@ async def dispatch_event_watchers(
     try:
         remaining = limit
         results: list[EventWatcherRunResult] = []
+        # All of them before the first event, also those that ``limit`` leaves out, so that
+        # retention keeps their events. A watcher that failed here reads no events.
+        known: dict[str, EventWatcherState | Exception] = {}
+        for watcher in watcher_list:
+            if supervisor.active(watcher.name):
+                continue
+            try:
+                known[watcher.name] = await _registered_state(
+                    watcher, store=get_watcher_store(), supervisor=supervisor
+                )
+            except Exception as error:
+                known[watcher.name] = error
         for watcher in watcher_list:
             deliveries: list[EventWatcherDelivery] = []
             blocked_by_active_lease = False
@@ -388,11 +402,20 @@ async def dispatch_event_watchers(
                         watcher.batch_size - len(deliveries),
                         EVENT_WATCHER_QUERY_PAGE_LIMIT,
                     )
-                    state, records = await _read_waiting_events(
+                    first = known.pop(watcher.name, None)
+                    if isinstance(first, Exception):
+                        raise first
+                    if first is not None and not undelivered:
+                        state = first
+                    else:  # A handler may have run for long since the first read.
+                        state = await _registered_state(
+                            watcher, store=get_watcher_store(), supervisor=supervisor
+                        )
+                    records = await _read_waiting_events(
                         watcher,
+                        state,
                         limit=page_limit,
                         get_session_store=get_session_store,
-                        get_watcher_store=get_watcher_store,
                         supervisor=supervisor,
                     )
                     if not records:
@@ -492,21 +515,47 @@ async def dispatch_event_watchers(
         raise
 
 
+async def _registered_state(
+    watcher: EventWatcher, *, store: EventWatcherStore, supervisor: EventWatcherSupervisor
+) -> EventWatcherState:
+    """The watcher's state, once storage retention in any process knows what it waits for.
+
+    Reading events comes after this. The state says whether the store knows the query, so
+    it is written only when it isn't there: at the first pass, or after a person dropped it.
+    """
+    state = await supervisor.store_call(store.load_state(watcher.name))
+    now = datetime.now(UTC)
+    if with_event_watcher_query(state.queries, watcher.query, now=now) is not None:
+        await supervisor.store_call(store.register_watcher(watcher.name, watcher.query))
+    return state
+
+
 async def _read_waiting_events(
     watcher: EventWatcher,
+    state: EventWatcherState,
     *,
     limit: int,
     get_session_store: Callable[[], SessionStore],
-    get_watcher_store: Callable[[], EventWatcherStore],
     supervisor: EventWatcherSupervisor,
-) -> tuple[EventWatcherState, list[EventRecord]]:
-    """The watcher's state and its first matching events after the cursor."""
-    state = await supervisor.store_call(get_watcher_store().load_state(watcher.name))
+) -> list[EventRecord]:
+    """The watcher's first matching events after the cursor."""
     before = watcher.query.before_sequence
     if before is not None and state.cursor_sequence >= before:
-        return state, []
+        return []
     query = event_query_after_cursor(watcher.query, state.cursor_sequence, limit=limit)
-    return state, await supervisor.store_call(get_session_store().query_events(query))
+    return await supervisor.store_call(get_session_store().query_events(query))
+
+
+async def register_event_watchers(
+    watchers: Iterable[EventWatcher],
+    *,
+    store: EventWatcherStore,
+    supervisor: EventWatcherSupervisor,
+    redactor: SecretRedactor,
+) -> None:
+    """Register the watchers whose query the store doesn't know, without running them."""
+    for watcher in validate_event_watchers(watchers, redactor=redactor):
+        await _registered_state(watcher, store=store, supervisor=supervisor)
 
 
 async def next_event_watcher_sequence(
@@ -520,12 +569,9 @@ async def next_event_watcher_sequence(
 
     It can be one that a live claim holds: only a delivery pass tells.
     """
-    _, records = await _read_waiting_events(
-        watcher,
-        limit=1,
-        get_session_store=get_session_store,
-        get_watcher_store=get_watcher_store,
-        supervisor=supervisor,
+    state = await _registered_state(watcher, store=get_watcher_store(), supervisor=supervisor)
+    records = await _read_waiting_events(
+        watcher, state, limit=1, get_session_store=get_session_store, supervisor=supervisor
     )
     return records[0].sequence if records else None
 
@@ -559,5 +605,10 @@ def validate_event_watchers(
         if redactor.redact_text(watcher.name) != watcher.name:
             raise ValueError(
                 "Event watcher name contains a workload secret and cannot be used as durable watcher authority."
+            )
+        query = watcher.query.model_dump(mode="json")
+        if redactor.redact_json(query) != query:
+            raise ValueError(
+                "Event watcher query contains a workload secret and cannot be stored with the watcher."
             )
     return tuple(watcher_list)

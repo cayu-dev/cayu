@@ -107,6 +107,7 @@ from cayu.storage._event_chain_heads import (
     EventChainHeadPage,
 )
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
+from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_postgres import PostgresExternalWaitMixin
 from cayu.storage._receipt_ledger_rows import join_receipt_ledger
@@ -500,6 +501,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     SESSION_SUMMARY_REVISION,
     HOSTED_SEARCH_BILLING_REVISION,
     EXTERNAL_CONTENT_REVISION,
+    EVENT_WATCHER_QUERY_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY

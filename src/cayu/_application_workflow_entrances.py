@@ -18,6 +18,7 @@ from cayu.runtime._event_watcher_delivery import (
     dispatch_event_watchers,
     newest_event_sequence,
     next_event_watcher_sequence,
+    register_event_watchers,
 )
 from cayu.runtime.application_lifecycle import _admitted_entrance, _tracked_entrance
 
@@ -91,6 +92,15 @@ class WorkflowEntrances:
             supervisor=self._event_watcher_supervisor,
             redactor=self._secret_redactor,
             project_record=self._project_persisted_event_record_for_exposure,
+        )
+
+    async def _register_event_watchers(self: CayuApp) -> None:
+        """Let storage retention, in any process, know the watchers this application declares."""
+        await register_event_watchers(
+            self._event_watchers,
+            store=self.event_watcher_store,
+            supervisor=self._event_watcher_supervisor,
+            redactor=self._secret_redactor,
         )
 
     # The two reads run_event_watchers_until_idle adds to run_event_watchers. Admitted, so

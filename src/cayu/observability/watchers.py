@@ -2,17 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
+import json
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    TypeAdapter,
+    field_validator,
+)
 
 from cayu._task_wait import await_shielded_task_outcome
 from cayu._validation import (
@@ -50,6 +60,28 @@ SETTLED_DELIVERY_STATUSES = frozenset(
 )
 
 
+class EventWatcherQuery(BaseModel):
+    """One query that a watcher is known by, and since when.
+
+    Two versions of an application that run side by side can give one watcher name
+    different queries, and storage retention goes by each.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    # As ``event_watcher_query_document`` writes it. A newer version may have written a
+    # filter that this one doesn't know, so it isn't an ``EventQuery`` here.
+    query: dict[str, Any]
+    registered_at: AwareDatetime
+
+    @property
+    def query_id(self) -> str:
+        """A short name for the query, the same in every process."""
+
+        text = json.dumps(self.query, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
 class EventWatcherState(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -65,6 +97,8 @@ class EventWatcherState(BaseModel):
     lease_expires_at: datetime | None = None
     last_error: str | None = None
     dead_lettered_count: StrictInt = Field(default=0, ge=0, le=MAX_DURABLE_JSON_INTEGER)
+    # What storage retention goes by. ``None`` when no query was registered.
+    queries: tuple[EventWatcherQuery, ...] | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @field_validator("watcher_name", "pending_event_id", "pending_claim_id", "last_error")
@@ -284,6 +318,17 @@ class EventWatcherStore(ABC):
     @abstractmethod
     async def load_state(self, watcher_name: str) -> EventWatcherState:
         """Load watcher cursor and pending attempt state."""
+
+    async def register_watcher(self, watcher_name: str, query: EventQuery) -> None:
+        """Add what the watcher waits for, so storage retention keeps its events' sessions.
+
+        Runtime calls this before it reads events for a watcher whose ``load_state`` has no
+        entry in ``queries`` that covers this query. ``with_event_watcher_query`` returns
+        the entries to store. A new watcher starts at cursor 0; an existing one keeps its
+        cursor and pending event. A store that Cayu's retention doesn't read has nothing
+        to keep.
+        """
+        return None
 
     @abstractmethod
     async def claim_event(
@@ -753,6 +798,75 @@ def event_query_after_cursor(
             "order_by": EventOrder.SEQUENCE_ASC,
         },
     )
+
+
+def event_watcher_query_document(query: EventQuery) -> dict[str, Any]:
+    """What the watcher waits for, in one spelling. How it reads a page isn't part of it."""
+
+    return copy_event_query(query).model_dump(
+        mode="json", exclude_defaults=True, exclude={"limit", "order_by"}
+    )
+
+
+def with_event_watcher_query(
+    queries: tuple[EventWatcherQuery, ...] | None, query: EventQuery, *, now: datetime
+) -> tuple[EventWatcherQuery, ...] | None:
+    """The queries with this one added, or ``None`` when one of them covers it already.
+
+    Queries that differ only in how far back or ahead they look become one that looks as
+    far as both. Otherwise a watcher whose ``since`` is the time its process started would
+    add one with every start.
+    """
+    document = event_watcher_query_document(query)
+    filters, window = _split_window(document)
+    others: list[EventWatcherQuery] = []
+    for known in queries or ():
+        known_filters, known_window = _split_window(known.query)
+        if known_filters != filters:
+            others.append(known)
+            continue
+        both = _widest_window(known_window, window)
+        if both == known_window:
+            return None
+        window = both
+    return (*others, EventWatcherQuery(query={**filters, **window}, registered_at=now))
+
+
+_WINDOW_STARTS = frozenset({"since"})
+_WINDOW_ENDS = frozenset({"until", "before_sequence"})
+
+
+def _split_window(document: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    window = _WINDOW_STARTS | _WINDOW_ENDS
+    return (
+        {name: value for name, value in document.items() if name not in window},
+        {name: value for name, value in document.items() if name in window},
+    )
+
+
+def _widest_window(one: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    # A bound that one of them doesn't have is open.
+    def at(name: str) -> Callable[[dict[str, Any]], Any]:
+        if name == "before_sequence":
+            return lambda window: window[name]
+        return lambda window: datetime.fromisoformat(window[name])
+
+    return {
+        name: (min if name in _WINDOW_STARTS else max)((one, other), key=at(name))[name]
+        for name in one
+        if name in other
+    }
+
+
+def dump_event_watcher_queries(queries: tuple[EventWatcherQuery, ...]) -> str:
+    return _EVENT_WATCHER_QUERIES.dump_json(queries).decode()
+
+
+def load_event_watcher_queries(stored: str | None) -> tuple[EventWatcherQuery, ...] | None:
+    return None if stored is None else _EVENT_WATCHER_QUERIES.validate_json(stored)
+
+
+_EVENT_WATCHER_QUERIES = TypeAdapter(tuple[EventWatcherQuery, ...])
 
 
 def copy_event_watcher_record(record: EventRecord) -> EventRecord:

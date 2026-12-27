@@ -24,9 +24,12 @@ from cayu.observability.watchers import (
     claim_event_watcher_transition,
     copy_event_watcher_claim,
     copy_event_watcher_record,
+    dump_event_watcher_queries,
+    load_event_watcher_queries,
     renew_event_watcher_transition,
     replay_event_watcher_settlement,
     settle_event_watcher_transition,
+    with_event_watcher_query,
 )
 from cayu.observability.watchers import (
     _clean_error as clean_watcher_error,
@@ -34,8 +37,10 @@ from cayu.observability.watchers import (
 from cayu.observability.watchers import (
     _validate_max_attempts as validate_watcher_max_attempts,
 )
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import EventRecord
 from cayu.storage import migrations as schema
+from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -43,7 +48,7 @@ from . import _sqlite_connection as sqlite_connection
 from . import _sqlite_records as sqlite_records
 from . import _sqlite_support as sqlite_support
 
-_SQLITE_MIN_REQUIRED_REVISION = 81
+_SQLITE_MIN_REQUIRED_REVISION = EVENT_WATCHER_QUERY_REVISION
 
 
 class SQLiteEventWatcherStore(EventWatcherStore):
@@ -105,6 +110,36 @@ class SQLiteEventWatcherStore(EventWatcherStore):
             if row is None:
                 return EventWatcherState(watcher_name=watcher_name)
             return _state_from_row(row)
+
+    async def register_watcher(self, watcher_name: str, query: EventQuery) -> None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        async with self._lock:
+            try:
+                await self._begin_immediate()
+                now = self._clock()
+                self._connection.execute(
+                    "INSERT INTO cayu_event_watcher_state "
+                    "(watcher_name, cursor_sequence, pending_attempt, dead_lettered_count, "
+                    "updated_at) VALUES (?, 0, 0, 0, ?) ON CONFLICT(watcher_name) DO NOTHING",
+                    (watcher_name, sqlite_records.format_datetime(now)),
+                )
+                [stored] = self._connection.execute(
+                    "SELECT queries_json FROM cayu_event_watcher_state WHERE watcher_name = ?",
+                    (watcher_name,),
+                ).fetchone()
+                queries = with_event_watcher_query(
+                    load_event_watcher_queries(stored), query, now=now
+                )
+                if queries is not None:
+                    self._connection.execute(
+                        "UPDATE cayu_event_watcher_state SET queries_json = ? "
+                        "WHERE watcher_name = ?",
+                        (dump_event_watcher_queries(queries), watcher_name),
+                    )
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     async def claim_event(
         self,
@@ -419,6 +454,7 @@ def _state_from_row(row: sqlite3.Row) -> EventWatcherState:
         lease_expires_at=_parse_optional_datetime(row["lease_expires_at"]),
         last_error=row["last_error"],
         dead_lettered_count=row["dead_lettered_count"],
+        queries=load_event_watcher_queries(row["queries_json"]),
         updated_at=sqlite_records.parse_datetime(row["updated_at"]),
     )
 

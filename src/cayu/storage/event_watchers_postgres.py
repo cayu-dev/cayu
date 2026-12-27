@@ -17,15 +17,20 @@ from cayu.observability.watchers import (
     claim_event_watcher_transition,
     copy_event_watcher_claim,
     copy_event_watcher_record,
+    dump_event_watcher_queries,
+    load_event_watcher_queries,
     renew_event_watcher_transition,
     replay_event_watcher_settlement,
     settle_event_watcher_transition,
+    with_event_watcher_query,
 )
 from cayu.observability.watchers import _clean_error as clean_watcher_error
 from cayu.observability.watchers import _validate_max_attempts as validate_watcher_max_attempts
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import EventRecord
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
+from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._phase_timing import PostgresTimingScope
 
 
@@ -49,7 +54,8 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
                     lease_expires_at,
                     last_error,
                     dead_lettered_count,
-                    updated_at
+                    updated_at,
+                    queries_json
                 FROM cayu_event_watcher_state
                 WHERE watcher_name = %s
                 """,
@@ -60,7 +66,21 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
                 return EventWatcherState(watcher_name=watcher_name)
             return _event_watcher_state_from_row(row)
 
-    _min_required_revision = 81
+    async def register_watcher(self, watcher_name: str, query: EventQuery) -> None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            now = await self._watcher_database_now(cur)
+            state = await self._load_watcher_state_for_update(cur, watcher_name, now=now)
+            queries = with_event_watcher_query(state.queries, query, now=now)
+            if queries is not None:
+                await cur.execute(
+                    "UPDATE cayu_event_watcher_state SET queries_json = %s WHERE watcher_name = %s",
+                    (dump_event_watcher_queries(queries), watcher_name),
+                )
+            await conn.commit()
+
+    _min_required_revision = EVENT_WATCHER_QUERY_REVISION
 
     @staticmethod
     async def _watcher_database_now(cur: Any) -> datetime:
@@ -332,7 +352,8 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
                 lease_expires_at,
                 last_error,
                 dead_lettered_count,
-                updated_at
+                updated_at,
+                queries_json
             FROM cayu_event_watcher_state
             WHERE watcher_name = %s
             FOR UPDATE
@@ -402,6 +423,7 @@ def _event_watcher_state_from_row(row: tuple[Any, ...]) -> EventWatcherState:
         last_error=row[8],
         dead_lettered_count=row[9],
         updated_at=pg_support.to_utc(row[10]),
+        queries=load_event_watcher_queries(row[11]),
     )
 
 

@@ -77,7 +77,9 @@ from cayu.storage.retention import (
 )
 
 if TYPE_CHECKING:
+    from cayu.sessions.event_queries import EventQuery
     from cayu.sessions.records import Session
+    from cayu.storage._session_store_sql import SessionStoreSqlDialect
 
 STORE_KIND = "sessions"
 #: Lineages evaluated per planning batch before the store is released again.
@@ -156,6 +158,10 @@ class SessionRetentionBackend(ABC):
     @abstractmethod
     async def load_session(self, sql: RetentionSql, session_id: str) -> Session | None: ...
 
+    @property
+    @abstractmethod
+    def event_sql_dialect(self) -> SessionStoreSqlDialect: ...
+
     @abstractmethod
     async def has_closure_owner(self, sql: RetentionSql, session_id: str) -> bool: ...
 
@@ -194,6 +200,12 @@ class SessionRetentionBackend(ABC):
 
 
 class SQLiteSessionRetentionBackend(SessionRetentionBackend):
+    @property
+    def event_sql_dialect(self) -> SessionStoreSqlDialect:
+        from cayu.storage._sqlite_session_queries import SQL_DIALECT
+
+        return SQL_DIALECT
+
     async def now(self, sql: RetentionSql) -> datetime:
         return self.store._ownership_clock()
 
@@ -288,6 +300,12 @@ class PostgresSessionRetentionBackend(SessionRetentionBackend):
         ("cayu_eval_result_records", "captured_result"),
         ("cayu_eval_run_trial_checkpoints", "checkpoint_json"),
     )
+
+    @property
+    def event_sql_dialect(self) -> SessionStoreSqlDialect:
+        from cayu.storage._postgres_session_queries import SQL_DIALECT
+
+        return SQL_DIALECT
 
     async def now(self, sql: RetentionSql) -> datetime:
         assert isinstance(sql, PostgresRetentionSql)
@@ -1171,8 +1189,9 @@ async def _session_protections(
         (session_id,),
     ):
         reasons.add(RetentionProtection.PRODUCT_OPERATION)
-    if await _has_event_delivery_backlog(sql, session_id):
+    if (backlog := await _event_delivery_backlog(backend, sql, session_id)) is not None:
         reasons.add(RetentionProtection.EVENT_DELIVERY_BACKLOG)
+        detail = backlog or None
     if mode is RetentionMode.COMPACT and await sql.exists(
         "SELECT 1 FROM cayu_session_operations WHERE session_id = ? "
         "AND substr(idempotency_key, 1, ?) = ? LIMIT 1",
@@ -1236,32 +1255,105 @@ async def _has_pending_clarification(sql: RetentionSql, session_id: str) -> bool
     )
 
 
-async def _has_event_delivery_backlog(sql: RetentionSql, session_id: str) -> bool:
-    cursor = await sql.one(
-        "SELECT MIN(CASE WHEN pending_event_sequence IS NOT NULL "
-        "AND pending_event_sequence < cursor_sequence THEN pending_event_sequence "
-        "ELSE cursor_sequence END) FROM cayu_event_watcher_state"
-    )
-    if (
-        cursor is not None
-        and cursor[0] is not None
-        and await sql.exists(
-            "SELECT 1 FROM cayu_events WHERE session_id = ? AND sequence > ? LIMIT 1",
-            (session_id, cursor[0]),
-        )
+async def _event_delivery_backlog(
+    backend: SessionRetentionBackend, sql: RetentionSql, session_id: str
+) -> str | None:
+    """Who still has to get events of the session, in words. ``None`` when nobody does."""
+
+    waiting: list[str] = []
+    for name, cursor, pending, queries_json, updated_at in await sql.all(
+        "SELECT watcher_name, cursor_sequence, pending_event_sequence, queries_json, updated_at "
+        "FROM cayu_event_watcher_state ORDER BY watcher_name"
     ):
-        return True
-    if await sql.exists(
-        "SELECT 1 FROM cayu_event_watcher_dead_letters d "
+        because = []
+        if pending is not None and await sql.exists(
+            "SELECT 1 FROM cayu_events WHERE session_id = ? AND sequence = ? LIMIT 1",
+            (session_id, pending),
+        ):
+            because.append(f"event {pending} is pending")
+        # A watcher goes no further than its pending event, whatever its queries say now.
+        after = cursor if pending is None else min(cursor, pending)
+        for described, query in _watcher_queries(queries_json):
+            if await _has_event_for_watcher(backend, sql, session_id, query=query, cursor=after):
+                because.append(described)
+        if because:
+            changed = sql.read_timestamp(updated_at).isoformat(timespec="seconds")
+            waiting.append(
+                f"{name} (at event {cursor}, state updated {changed}, {', '.join(because)})"
+            )
+    dead_letters = await sql.all(
+        "SELECT DISTINCT d.watcher_name FROM cayu_event_watcher_dead_letters d "
         "JOIN cayu_events e ON e.sequence = d.event_sequence "
-        "WHERE d.resolved_at IS NULL AND e.session_id = ? LIMIT 1",
+        "WHERE d.resolved_at IS NULL AND e.session_id = ? ORDER BY d.watcher_name",
         (session_id,),
-    ):
-        return True
-    return await sql.exists(
+    )
+    said = []
+    if waiting:
+        said.append(f"waits for event watchers: {', '.join(waiting)}")
+    if dead_letters:
+        names = ", ".join(row[0] for row in dead_letters)
+        said.append(f"unresolved dead letters of event watchers: {names}")
+    if said or await sql.exists(
         "SELECT 1 FROM cayu_persisted_event_side_effects "
         "WHERE session_id = ? AND status <> 'delivered' LIMIT 1",
         (session_id,),
+    ):
+        return "; ".join(said)
+    return None
+
+
+def _watcher_queries(queries_json: str | None) -> list[tuple[str, EventQuery]]:
+    """What a watcher waits for, each with its name. Every event counts when it isn't known."""
+
+    from cayu.observability.watchers import load_event_watcher_queries
+    from cayu.sessions.event_queries import EventQuery
+
+    known = load_event_watcher_queries(queries_json)
+    if known is None:
+        return [("query not known", EventQuery())]
+    queries = []
+    for item in known:
+        since = item.registered_at.isoformat(timespec="seconds")
+        described = f"query {item.query_id} registered {since}"
+        try:
+            queries.append((described, EventQuery.model_validate_json(json.dumps(item.query))))
+        except ValueError:
+            # A newer version may have written a filter this one doesn't know.
+            queries.append((described, EventQuery()))
+    return queries
+
+
+async def _has_event_for_watcher(
+    backend: SessionRetentionBackend,
+    sql: RetentionSql,
+    session_id: str,
+    *,
+    query: EventQuery,
+    cursor: int,
+) -> bool:
+    from cayu.sessions._access_rules import _query_bounds
+    from cayu.sessions.event_queries import copy_event_query
+    from cayu.storage._session_store_sql import SqlClause, build_event_query_sql
+
+    if query.before_sequence is not None and cursor >= query.before_sequence:
+        return False
+    dialect = backend.event_sql_dialect
+    # Watchers see every session, whatever the caller of retention may read.
+    bounds = _query_bounds.set(None)
+    try:
+        plan = build_event_query_sql(
+            copy_event_query(query, update={"after_sequence": cursor}),
+            dialect=dialect,
+            extra_after_sequence_clauses=(
+                SqlClause(f"cayu_events.session_id = {dialect.placeholder}", (session_id,)),
+            ),
+        )
+    finally:
+        _query_bounds.reset(bounds)
+    return await sql.exists(
+        "SELECT 1 FROM cayu_events JOIN cayu_sessions ON cayu_sessions.id = cayu_events.session_id "
+        f"{plan.where_sql} LIMIT 1",
+        plan.params,
     )
 
 

@@ -39,6 +39,10 @@ from cayu.storage._eval_view_summary_schema import (
     POSTGRES_EVAL_VIEW_SUMMARIES_DDL,
 )
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION, POSTGRES_EVENT_CHAIN_DDL
+from cayu.storage._event_watcher_schema import (
+    EVENT_WATCHER_QUERY_REVISION,
+    POSTGRES_EVENT_WATCHER_QUERY_DDL,
+)
 from cayu.storage._external_content_schema import (
     EXTERNAL_CONTENT_REVISION,
     POSTGRES_EXTERNAL_CONTENT_DDL,
@@ -1151,6 +1155,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     NOTICE_DETAILS_REVISION: POSTGRES_NOTICE_DETAILS_DDL,
     # Evidence that contradicts a knowledge revision, apart from the other roles.
     CONTRADICTING_EVIDENCE_REVISION: POSTGRES_CONTRADICTING_EVIDENCE_DDL,
+    # What an event watcher waits for.
+    EVENT_WATCHER_QUERY_REVISION: POSTGRES_EVENT_WATCHER_QUERY_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

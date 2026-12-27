@@ -182,13 +182,45 @@ The session store keeps a session, and reports why, when any of these hold:
 | `eval_reference` | A stored eval run, result, captured result or trial checkpoint names the session. |
 | `knowledge_evidence` | Knowledge evidence that is not detached points at the session or one of its events. |
 | `product_operation` | A pending product operation is bound to the session. |
-| `event_delivery_backlog` | An event watcher has not consumed the session's events, a watcher dead letter is unresolved, or a persisted event side effect is not delivered. |
+| `event_delivery_backlog` | An event watcher still [waits for an event](#event-watchers) of the session, a watcher dead letter is unresolved, or a persisted event side effect is not delivered. The item's `detail` names the watchers. |
 | `session_export` | Compaction only: the session has session-export records whose commitments cover its stored events. |
 | `closure_in_progress` | A session or task closure owns the session. |
 | `erasure_guard` | The store's own deletion guard refuses the session, for example an incomplete terminal publication, an active model-completion stage, an active recovery claim or a pending budget settlement. Compaction applies the same guard. |
 | `lineage` | Another session in the same parent/fork lineage must be kept. |
 | `caller_protected` | The caller named the session in `protected_session_ids`. |
 | `changed` | The session changed between planning and its write transaction. |
+
+### Event watchers
+
+A watcher keeps a session while the session has an event that its query matches and that it isn't
+done with, and while one of its events is pending. A session whose later events no watcher waits
+for isn't kept.
+
+A database knows a watcher from the first pass of a process that runs it, before the pass reads an
+event, or from `app.apply_storage_retention(...)` in an application that registers it, also a dry
+run. So any process may run retention, `cayu storage prune` too.
+
+- **Not kept yet:** `app.register_event_watcher` itself writes nothing. When you add a watcher,
+  start the application, or the worker that runs it, before the next `cayu storage prune`.
+- **From now on:** a watcher whose query has `since` doesn't keep sessions for older events.
+- **A changed query:** two versions of an application can run side by side and give one watcher
+  different queries. The database keeps both, and a session that either one waits for is kept. A
+  wider query also keeps sessions for what it newly matches after the watcher's position. What it
+  matches before that isn't delivered, so nothing is kept for it. Queries that differ only in
+  `since`, `until` or `before_sequence` become one that looks as far as both.
+- **An application from before this storage revision** doesn't write its query. While it runs beside
+  a newer one, only the newer one's query is known.
+- **A watcher or a query that no process uses any more** still keeps every session with an event it
+  waits for. Nothing ends that by itself, because a stopped worker looks the same. The report's
+  `detail` names the watcher, with its position and when its state was last updated, which a running
+  delivery does too, and each query that keeps the session, with when it was registered.
+- **A watcher that can't be registered**, for example because its store doesn't answer: the
+  application's own retention then reports that error for sessions and workspaces and deletes none.
+  Its other targets run.
+- **Deleted on request:** `app.delete_session`, `cayu session delete` and the dashboard delete at
+  once and wait for no watcher.
+- The watchers must be stored in the session store's database, as `open_application_stores`
+  does. Retention doesn't see a watcher store in memory or in another database.
 
 ### Batches and concurrency
 

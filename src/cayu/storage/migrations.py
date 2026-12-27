@@ -35,6 +35,7 @@ from enum import StrEnum
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
+from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
@@ -923,6 +924,16 @@ REVISIONS: tuple[Revision, ...] = (
     # only it names. The floor stays at revision 161's. Knowledge stores require it.
     Revision(
         revision=CONTRADICTING_EVIDENCE_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_event_watcher_state.queries_json keeps what a watcher waits for, and the row is there
+    # before the watcher's first delivery. Nullable: older binaries name their columns or read
+    # them by name, never this one, and keep working. Their retention keeps every session with
+    # an event after the lowest cursor, so it deletes less, not more. The floor stays at
+    # revision 161's. Session stores and event watcher stores require it.
+    Revision(
+        revision=EVENT_WATCHER_QUERY_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

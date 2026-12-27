@@ -167,6 +167,10 @@ Otherwise pass `CayuApp(event_watcher_store=SQLiteEventWatcherStore(path))` or
 memory, so a restart delivers every old matching event again; the example keeps
 it only because its test app is too.
 
+Storage retention keeps a session until a watcher in the same database has its events.
+It knows a watcher once a process has run it, so start the application with a new watcher
+before the next `cayu storage prune`.
+
 A worker that exits when it has nothing to do calls
 `await run_event_watchers_until_idle(app)` instead, before its tasks, so what the
 handlers queue runs in the same visit. It delivers until nothing is waiting and

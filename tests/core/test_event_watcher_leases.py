@@ -25,6 +25,7 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import EventRecord, SessionIdentity
 from cayu.sessions.requests import RunRequest
 from cayu.storage import SQLiteEventWatcherStore
+from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage.migrations import SchemaMode
 
 
@@ -599,7 +600,7 @@ def test_sqlite_migration_preserves_pending_attempt_and_reopened_receipt(tmp_pat
         with sqlite3.connect(path) as connection:
             connection.execute("DROP TABLE cayu_event_watcher_settlements")
             connection.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 81")
-        with pytest.raises(Exception, match="requires >= 81"):
+        with pytest.raises(Exception, match=f"requires >= {EVENT_WATCHER_QUERY_REVISION}"):
             SQLiteEventWatcherStore(path, schema_mode=SchemaMode.VALIDATE)
         store = SQLiteEventWatcherStore(path, schema_mode=SchemaMode.MIGRATE)
         assert (await store.load_state("upgrade")).pending_attempt == 1
