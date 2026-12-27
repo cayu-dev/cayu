@@ -110,6 +110,8 @@ def test_error_does_not_expose_credentials_or_body():
     ("failure", "reason"),
     [
         (httpx.ConnectError, "connection"),
+        (httpx.ConnectTimeout, "connection"),
+        (httpx.PoolTimeout, "connection"),
         (httpx.ReadTimeout, "timeout"),
         (httpx.RemoteProtocolError, "connection"),
         (401, None),

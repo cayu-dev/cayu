@@ -714,6 +714,7 @@ async def test_connection_lost_before_any_event_is_retryable() -> None:
 
     assert failure.value.error_type == "RemoteProtocolError"
     assert failure.value.retryable is True
+    assert failure.value._transport_failure_kind == "connection"
     assert api_error_diagnostic_fields(failure.value) == {"provider_api_request_mode": "streaming"}
 
 

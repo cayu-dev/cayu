@@ -239,9 +239,13 @@ request. A client you pass in (`BedrockProvider(client=...)`) keeps its own sett
 the SDK's default is several requests per call. Cayu reserves budget for one, and its events
 show one, so a spend cap can be passed if AWS bills the others. Build such a client with
 `Config(retries={"total_max_attempts": 1})` when a cap has to hold.
-For Bedrock, `retry_on_timeout` decides about a request that was sent and got no answer in
-time, and `retry_on_connection_error` about a connection that was never made or was lost.
-Bedrock may have processed a request before the connection was lost.
+
+`retry_on_timeout` decides about a request that was sent and got no answer in time, and
+`retry_on_connection_error` about a connection that was never made, not in time included, or
+was lost. The provider may have processed, and billed, a request that timed out or whose
+connection was lost. An HTTP 504 is an answer, not a timeout: it is retried when
+`retry_on_status_codes` has it, or when the provider's error is marked retryable and
+`retry_on_connection_error` is on. `max_attempts=1` is what never sends a request twice.
 
 Rate limits and overloads (HTTP 429, 503 and 529, or a rate-limit message) have
 a time budget, `max_retry_elapsed_s` (300 seconds by default), counted from the

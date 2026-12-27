@@ -373,9 +373,12 @@ def _is_missing_previous_response(event: Mapping[str, Any]) -> bool:
     )
 
 
-def _websocket_error(message: str, *, error_type: str, retryable: bool) -> OpenAIAPIError:
+def _websocket_error(
+    message: str, *, error_type: str, retryable: bool, connection: bool = False
+) -> OpenAIAPIError:
     error = OpenAIAPIError(message, error_type=error_type, retryable=retryable)
     error._api_request_mode = "streaming"
+    error._transport_failure_kind = "connection" if connection else None
     return error
 
 
@@ -630,6 +633,7 @@ class WebSocketOpenAITransport:
                 f"OpenAI API WebSocket connection closed for {url}.",
                 error_type="RemoteProtocolError",
                 retryable=not received,
+                connection=True,
             ) from None
         except InvalidStatus as exc:
             raise _handshake_status_error(exc, url=url, headers=websocket_headers) from None
@@ -646,6 +650,7 @@ class WebSocketOpenAITransport:
                 f"OpenAI API WebSocket connection timed out for {url}.",
                 error_type="ConnectTimeout",
                 retryable=True,
+                connection=True,
             ) from None
         except OSError:
             _record_transport_error("ConnectError", headers=headers)
@@ -653,6 +658,7 @@ class WebSocketOpenAITransport:
                 f"OpenAI API WebSocket connection failed for {url}.",
                 error_type="ConnectError",
                 retryable=True,
+                connection=True,
             ) from None
         finally:
             if connection is not None:

@@ -218,13 +218,18 @@ class TypeSafeProvider(ModelProvider):
                     )
                 else:
                     result = validate_response(response.json(), questions)
+        except (
+            httpx.ConnectTimeout,  # Never connected, so nothing was sent.
+            httpx.PoolTimeout,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ):
+            error = ModelProviderError(
+                "TypeSafe connection error.", provider=self.name, retryable=True
+            )
         except httpx.TimeoutException:
             error = ModelProviderError(
                 "TypeSafe request timed out.", provider=self.name, retryable=True
-            )
-        except (httpx.NetworkError, httpx.RemoteProtocolError):
-            error = ModelProviderError(
-                "TypeSafe connection error.", provider=self.name, retryable=True
             )
         except (httpx.HTTPError, ValueError, TypeError):
             error = ModelProviderError(

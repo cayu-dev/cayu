@@ -210,7 +210,7 @@ def ok_stream():
     )
 
 
-async def run_failing_then_ok(tmp_path, first):
+async def run_failing_then_ok(tmp_path, first, **policy):
     calls = []
 
     def handle(request):
@@ -231,7 +231,7 @@ async def run_failing_then_ok(tmp_path, first):
                 RunRequest(
                     agent_name="assistant",
                     messages=[Message.text("user", "Hello")],
-                    retry_policy=RetryPolicy(max_attempts=3, initial_delay_s=0.0),
+                    retry_policy=RetryPolicy(max_attempts=3, initial_delay_s=0.0, **policy),
                 )
             )
         ]
@@ -255,6 +255,20 @@ def gateway_error(code, status, *, retryable=None, should_retry=None):
         error["retryable"] = retryable
     headers = {} if should_retry is None else {"x-should-retry": should_retry}
     return lambda request: response(json.dumps({"error": error}).encode(), status=status, **headers)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("first", "switch"),
+    [
+        (connection_reset, "retry_on_connection_error"),
+        (read_timeout, "retry_on_timeout"),
+    ],
+)
+async def test_a_switch_that_is_off_keeps_the_gateway_at_one_request(tmp_path, first, switch):
+    calls, events = await run_failing_then_ok(tmp_path, first, **{switch: False})
+    assert events[-1].type is EventType.SESSION_FAILED
+    assert len(calls) == 1
 
 
 ADMISSION_STALE = gateway_error("admission_stale", 409, retryable=True, should_retry="true")

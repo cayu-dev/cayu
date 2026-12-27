@@ -14045,6 +14045,10 @@ produce more than one billed model request even though Cayu never replays a
 tool side effect at this boundary. Workloads that require one provider dispatch
 must set `max_attempts=1`; workloads that only need to exclude ambiguous timeout
 retries can set `retry_on_timeout=False`.
+A request that never got a connection in time was not sent. That is a connection failure, so
+`retry_on_connection_error` decides about it, and about a connection that was lost before
+the answer, which may have been billed too. An explicit `retryable: true` from a provider
+doesn't bring back a retry whose kind is known and switched off.
 `max_unknown_attempts` is a stricter nested ceiling for typed provider failures
 that remain unclassified after safe parsing. It defaults to two total attempts
 and never raises the caller's overall `max_attempts` ceiling. Setting it to one
@@ -14072,6 +14076,8 @@ and any recovery dispatch receives a new attempt identity.
 Built-in HTTP transports preserve concrete request exceptions in
 `provider_error_type` and mark transient transport failures as retryable, so
 classification survives provider error events without relying on message text.
+The event's `error` names the kind in fixed words, "request timed out" or "connection
+error", which the retry decision reads.
 Provider-authored error messages are not retained in non-2xx response bodies,
 stream error envelopes, or buffered response error envelopes because these
 adapters do not own the workload-secret registry. OpenAI, Chat Completions,

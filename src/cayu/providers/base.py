@@ -417,6 +417,9 @@ class ModelProviderError(RuntimeError):
     # model request before running it. Without it, a retry policy cannot override
     # ``retryable``.
     _request_refused: bool | None = None
+    # How a request got no answer, set only by the transport that sent it. A provider
+    # can write any error type, so the type alone doesn't say this.
+    _transport_failure_kind: Literal["connection", "timeout"] | None = None
 
     def __init__(
         self,

@@ -1,4 +1,7 @@
-"""A request the provider refused over HTTP costs nothing, its fee per request included."""
+"""A request the provider refused over HTTP costs nothing, its fee per request included.
+
+One that got no answer in time may have been processed, so it keeps its reserved amount.
+"""
 
 from __future__ import annotations
 
@@ -84,7 +87,7 @@ class _Run:
     def __init__(
         self,
         tmp_path,
-        *responses: httpx.Response,
+        *responses: httpx.Response | Exception,
         attempts: int = 2,
         cap: str = "0.0025",
         reserve: bool = True,
@@ -94,9 +97,14 @@ class _Run:
         self.ledger = SQLiteBudgetLedger(tmp_path / "budgets.sqlite")
         self.responses = list(responses)
         transport = HttpxAnthropicTransport()
-        transport._client._client = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: self.responses.pop(0))
-        )
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        transport._client._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
         self.pricing = PriceBook(
             prices=(
                 ModelPrice.fixed(
@@ -168,6 +176,20 @@ def _with(tmp_path, *responses, attempts: int = 2, **options):
         asyncio.run(main())
 
     return decorate
+
+
+@pytest.mark.parametrize("repeated", [True, False])
+def test_a_request_without_an_answer_in_time_keeps_its_reservation(tmp_path, repeated) -> None:
+    @_with(tmp_path, httpx.ReadTimeout("no answer"), _answer(), cap="1")
+    async def scenario(run: _Run) -> None:
+        run.retry_policy = run.retry_policy.model_copy(update={"retry_on_timeout": repeated})
+        ended = SessionStatus.COMPLETED if repeated else SessionStatus.FAILED
+        assert (await run.run()).status is ended
+        timed_out, *later = await run.reservations()
+        assert (timed_out.status, timed_out.actual_amount) == ("reconciled", Decimal("0.002"))
+        assert timed_out.reason == UNKNOWN_POST_DISPATCH_BUDGET_REASON
+        assert len(later) == repeated
+        assert len(run.responses) == (not repeated)
 
 
 def test_a_rate_limited_request_leaves_its_reservation_to_the_next_calls(tmp_path) -> None:

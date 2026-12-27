@@ -288,7 +288,9 @@ def test_recognized_category_retains_policy_exclusion(flag, message, reason, ena
     "fields,expected,retry",
     [
         ({"retryable": False}, "explicit_nonretryable", False),
-        ({"retryable": True}, "retry_scheduled", True),
+        # A provider's yes does not undo the switch of a kind that is known.
+        ({"retryable": True}, "policy_disallowed", False),
+        ({"error": "failed", "retryable": True}, "retry_scheduled", True),
         ({"status_code": 500}, "retry_scheduled", True),
         ({"error": "timeout connection reset"}, "retry_scheduled", True),
         ({"error": "timeout insufficient_quota"}, "permanent_provider_error", False),

@@ -234,7 +234,8 @@ def classify_retryable_error(
     preferred over the regex scan of `error`. A typed `retryable` flag is the
     provider's own tri-state verdict: `False` short-circuits to a terminal
     decision, `True` is honored as a transient failure when neither the status
-    code nor the message text already matched a configured pattern.
+    code nor the message text already matched a configured pattern, unless the
+    text names a kind the policy switches off.
 
     An `error_code` the policy names in `retry_on_error_codes` is retried when
     nothing else made the failure retryable, `retryable=False` included. It does
@@ -311,10 +312,10 @@ def _classify_without_error_code(
         return RetryReason.CONNECTION, effective_status
 
     # The provider explicitly flagged the failure retryable, but neither its
-    # status code nor the message text matched a configured pattern. Honor the
-    # typed signal as a transient (connection-class) failure rather than drop a
-    # retry the provider asked for.
-    if retryable is True and policy.retry_on_connection_error:
+    # status code nor the message text names a kind. Honor the typed signal as a
+    # transient (connection-class) failure rather than drop a retry the provider
+    # asked for. A failure whose kind is known and switched off stays terminal.
+    if retryable is True and policy.retry_on_connection_error and not recognized_reasons:
         return RetryReason.CONNECTION, effective_status
 
     return None, effective_status
@@ -324,7 +325,7 @@ def _recognized_message_retry_reasons(normalized_error: str) -> tuple[RetryReaso
     """Recognize message categories independently of policy eligibility.
 
     Keep every match: disabling one category must not mask another enabled
-    category or the existing typed-provider fallback.
+    category.
     """
     return tuple(
         reason
