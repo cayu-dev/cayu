@@ -4,7 +4,7 @@ import posixpath
 import re
 from abc import ABC, abstractmethod
 from bisect import insort
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -700,6 +700,25 @@ class Workspace(ABC):
         del path
         raise WorkspacePreconditionUnsupportedError(
             f"{type(self).__name__} does not support authoritative absence preconditions."
+        )
+
+    async def find_write_obstacle(
+        self, paths: tuple[str, ...], *, removed: Collection[str] = ()
+    ) -> tuple[str | None, tuple[str, ...]]:
+        """What would keep files from being written at ``paths``, once ``removed`` are gone.
+
+        Returns the first obstacle, or ``None``, and the ``paths`` that are now directories.
+        A file above a path, any file below it, a link, a special file and an excluded path
+        are obstacles; a regular file at the path and empty directories aren't. So is
+        whatever else this workspace's own writes and deletes refuse: permissions, and where
+        it writes in place, a file with several hard links. Both kinds of path are read as
+        those methods read them, and one that is in both is deleted first. Nothing is followed or changed.
+        An optional capability, as :meth:`require_absent` is.
+        """
+
+        del paths, removed
+        raise WorkspacePreconditionUnsupportedError(
+            f"{type(self).__name__} does not support looking for write obstacles."
         )
 
     async def move_if_revision(

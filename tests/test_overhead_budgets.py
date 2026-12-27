@@ -107,7 +107,7 @@ BUDGETS: dict[str, dict[str, int]] = {
     "sandbox setup": {
         "sandbox_commands": 3,
         "broker_requests": 8,
-        "command_kib": 112,
+        "command_kib": 111,
         "archive_uploads": 1,
         "upload_kib": 460,
         "target_cleans": 1,

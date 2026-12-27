@@ -32,6 +32,17 @@ from cayu.workspaces.base import (
 
 _ESCAPE_ERRNOS = (errno.ELOOP, errno.EMLINK)
 _MISSING_ERRNOS = (errno.ENOENT, errno.ENOTDIR)
+# What an open says about the path itself: no permission, a flag like "immutable", a file
+# system mounted read-only, a pipe nobody reads, a name too long to hold. Links and folders
+# have their own answer. Others (no descriptor left, an I/O error) say nothing about it.
+_OBSTACLE_ERRNOS = (
+    errno.EACCES,
+    errno.EPERM,
+    errno.EROFS,
+    errno.ETXTBSY,
+    errno.ENXIO,
+    errno.ENAMETOOLONG,
+)
 _OPEN_BASE_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
 _NONBLOCK_FLAG = getattr(os, "O_NONBLOCK", 0)
 _TEMP_OPEN_FLAGS = (
@@ -176,7 +187,6 @@ def _open_parent(
     create: bool = False,
 ) -> Iterator[tuple[int, str]]:
     _require_descriptor_guard_support()
-    parts = relative_path.split("/")
     try:
         root_fd = os.open(
             root,
@@ -188,7 +198,19 @@ def _open_parent(
         if exc.errno in _MISSING_ERRNOS:
             raise _LocalGuardPathError("missing") from exc
         raise
-    current_fd = root_fd
+    try:
+        with _open_parent_at(root_fd, relative_path, create=create) as opened:
+            yield opened
+    finally:
+        os.close(root_fd)
+
+
+@contextmanager
+def _open_parent_at(
+    root_fd: int, relative_path: str, *, create: bool = False
+) -> Iterator[tuple[int, str]]:
+    parts = relative_path.split("/")
+    current_fd = os.dup(root_fd)
     try:
         for name in parts[:-1]:
             next_fd = _open_directory(name, current_fd, create=create)
@@ -740,6 +762,121 @@ def prune_empty_tree(
     visit(parent_fd, name, path)
     remaining = max_directories
     visit(parent_fd, name, path, True)
+
+
+def _acts_as_owner(*infos: os.stat_result) -> bool:
+    """For what only a file's owner may do. Root without that capability may not either."""
+
+    if os.geteuid() in [info.st_uid for info in infos]:
+        return True
+    with suppress(OSError), open("/proc/self/status", encoding="ascii", errors="replace") as status:
+        for line in status:
+            if line.startswith("CapEff:"):
+                return bool(int(line.split()[1], 16) & 1 << 3)  # CAP_FOWNER
+    return os.geteuid() == 0
+
+
+def _entry_is_fixed(parent: int, info: os.stat_result | None = None) -> bool:
+    """Whether the directory lets no entry be added, or this one be removed."""
+
+    if not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
+        return True
+    if info is None:
+        return False
+    here = os.fstat(parent)
+    return bool(here.st_mode & stat.S_ISVTX) and not _acts_as_owner(here, info)
+
+
+def find_write_obstacle(
+    root_fd: int,
+    paths: tuple[str, ...],
+    removed: frozenset[str],
+    require_allowed: Callable[[str], None],
+) -> tuple[str | None, list[str]]:
+    """What keeps files from being written at ``paths`` once ``removed`` are gone.
+
+    It asks what the writes and the deletes above ask first."""
+    directories: list[str] = []
+
+    def visit(parent: int, name: str, relative: str, rest: list[str] | None) -> str | None:
+        try:
+            return look(parent, name, relative, rest)
+        except _LocalGuardPathError as exc:
+            return None if exc.status == "missing" else relative
+        except OSError as exc:
+            if exc.errno in _OBSTACLE_ERRNOS:
+                return relative
+            raise
+
+    def look_at_nothing(
+        parent: int, relative: str, rest: list[str] | None, info: os.stat_result | None = None
+    ) -> str | None:
+        # Nothing is here, or nothing will be once the entry in ``info`` is deleted.
+        for new in rest or ():
+            with suppress(FileNotFoundError):
+                # Raises when the name can't be held.
+                os.stat(new, dir_fd=parent, follow_symlinks=False)
+        gone = rest is None and info is None
+        return relative if not gone and _entry_is_fixed(parent, info) else None
+
+    def look(parent: int, name: str, relative: str, rest: list[str] | None) -> str | None:
+        # ``rest`` leads on to the destination: empty at it, None below it.
+        if rest is None:
+            try:
+                require_allowed(relative)
+            except ValueError:
+                return relative
+        try:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return look_at_nothing(parent, relative, rest)
+        if stat.S_ISREG(info.st_mode):
+            if relative in removed:
+                os.close(_open_regular(parent, name)[0])
+            elif rest != []:
+                return relative
+            # A write here replaces the entry, as a delete does.
+            return look_at_nothing(parent, relative, rest, info)
+        if not stat.S_ISDIR(info.st_mode):
+            return relative
+        if rest:
+            descriptor = _open_directory(name, parent, create=False)
+        else:
+            if rest == []:
+                directories.append(relative)
+            if _entry_is_fixed(parent, info):
+                return relative
+            descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            if rest:
+                return visit(descriptor, rest[0], relative + "/" + rest[0], rest[1:])
+            for child in sorted(os.listdir(descriptor)):
+                found = visit(descriptor, child, relative + "/" + child, None)
+                if found is not None:
+                    return found
+        finally:
+            os.close(descriptor)
+        return None
+
+    for path in paths:
+        first, *rest = path.split("/")
+        found = visit(root_fd, first, first, rest)
+        if found is not None:
+            return found, directories
+    for path in sorted(removed):
+        try:
+            with _open_parent_at(root_fd, path) as (parent, name):
+                leaf, info = _open_regular(parent, name)
+                os.close(leaf)
+                if _entry_is_fixed(parent, info):
+                    return path, directories
+        except _LocalGuardPathError:
+            continue  # It's gone, or isn't that file any more.
+        except OSError as exc:
+            if exc.errno in _OBSTACLE_ERRNOS:
+                return path, directories
+            raise
+    return None, directories
 
 
 def delete_empty_directory(root: Path, relative_path: str) -> None:

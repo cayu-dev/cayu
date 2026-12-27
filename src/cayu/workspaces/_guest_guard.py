@@ -223,12 +223,7 @@ def open_guarded_parent(root_fd, parts, create, readable=False):
     current_fd = os.dup(root_fd)
     try:
         for name in parts[:-1]:
-            next_fd = open_guarded_directory(
-                name,
-                current_fd,
-                create,
-                readable,
-            )
+            next_fd = open_guarded_directory(name, current_fd, create, readable)
             os.close(current_fd)
             current_fd = next_fd
         return current_fd, parts[-1]
@@ -246,11 +241,8 @@ def guarded_lstat(name, dir_fd):
         raise
 
 
-def open_guarded_regular(name, dir_fd):
-    try:
-        before = guarded_lstat(name, dir_fd)
-    except GuardPathError:
-        raise
+def open_guarded_regular(name, dir_fd, single_link=False):
+    before = guarded_lstat(name, dir_fd)
     if stat.S_ISLNK(before.st_mode):
         raise GuardPathError("escape")
     if not stat.S_ISREG(before.st_mode):
@@ -271,6 +263,9 @@ def open_guarded_regular(name, dir_fd):
     if not stat.S_ISREG(info.st_mode):
         os.close(fd)
         raise GuardPathError("notfile")
+    if single_link and info.st_nlink != 1:
+        os.close(fd)
+        raise GuardPathError("hardlink")
     return fd, info
 
 
@@ -309,12 +304,7 @@ def inspect_guarded_write_target(name, dir_fd):
 
 def open_guarded_regular_for_write(name, dir_fd):
     # CAYU_TEST_BARRIER_BEFORE_WRITE_TARGET_OPEN
-    flags = (
-        os.O_WRONLY
-        | NONBLOCK_FLAG
-        | os.O_NOFOLLOW
-        | getattr(os, "O_CLOEXEC", 0)
-    )
+    flags = os.O_WRONLY | NONBLOCK_FLAG | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     for _ in range(128):
         try:
             before = guarded_lstat(name, dir_fd)
@@ -370,12 +360,13 @@ def open_guarded_regular_for_write(name, dir_fd):
 def write_guarded_regular(name, dir_fd, chunks, mode=None):
     fd = open_guarded_regular_for_write(name, dir_fd)
     try:
+        # Only an owner may, so before anything is lost.
+        if mode not in (None, stat.S_IMODE(os.fstat(fd).st_mode)):
+            os.fchmod(fd, mode)
         os.ftruncate(fd, 0)
         # CAYU_TEST_AFTER_WRITE_TRUNCATE
         for payload in chunks:
             write_all(fd, payload)
-        if mode is not None:
-            os.fchmod(fd, mode)
     finally:
         os.close(fd)
 
@@ -537,10 +528,8 @@ def create_guarded_regular_atomic(name, dir_fd, content):
 
 
 def _conditional_snapshot(name, dir_fd, require_single_link=True):
-    fd, info = open_guarded_regular(name, dir_fd)
+    fd, info = open_guarded_regular(name, dir_fd, require_single_link)
     try:
-        if require_single_link and info.st_nlink != 1:
-            raise GuardPathError("hardlink")
         digest = hashlib.sha256()
         size = 0
         while True:

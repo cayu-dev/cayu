@@ -6,7 +6,7 @@ import io
 import json
 import posixpath
 import secrets
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import replace
 from hashlib import sha256
 from typing import Any, BinaryIO, cast
@@ -329,9 +329,7 @@ def list_operation(root_fd):
     limit = int(sys.argv[3])
     payload_limit = int(sys.argv[4])
     excluded_directory_names = frozenset(json.loads(sys.argv[5]))
-    excluded_path_regexes = tuple(
-        re.compile(pattern) for pattern in json.loads(sys.argv[6])
-    )
+    excluded_path_regexes = tuple(map(re.compile, json.loads(sys.argv[6])))
     matches = []
     collect_files(
         root_fd,
@@ -456,9 +454,7 @@ def git_entries_operation(root_fd):
     limit = int(sys.argv[2])
     payload_limit = int(sys.argv[3])
     excluded_directory_names = frozenset(json.loads(sys.argv[4]))
-    excluded_path_regexes = tuple(
-        re.compile(pattern) for pattern in json.loads(sys.argv[5])
-    )
+    excluded_path_regexes = tuple(map(re.compile, json.loads(sys.argv[5])))
     entries = []
     truncated = collect_git_entries(
         root_fd,
@@ -826,13 +822,10 @@ def write_tar_file(
                 )
             parent_fd = None
             try:
-                parent_fd, leaf_name = open_path(root_fd, member.name, create=True)
-                write_guarded_regular(
-                    leaf_name,
-                    parent_fd,
-                    member_chunks(extracted),
-                    mode=tar_member_git_mode(member),
-                )
+                with workspace_path_lock(root_fd, member.name):
+                    parent_fd, leaf_name = open_path(root_fd, member.name, create=True)
+                    mode = tar_member_git_mode(member)
+                    write_guarded_regular(leaf_name, parent_fd, member_chunks(extracted), mode=mode)
             except GuardPathError as exc:
                 fail_guard(exc, member.name)
             finally:
@@ -847,9 +840,7 @@ def write_tar_operation(root_fd):
     payload = json.loads(sys.stdin.read())
     data = base64.b64decode(payload["tar_base64"], validate=True)
     excluded_directory_names = frozenset(json.loads(sys.argv[2]))
-    excluded_path_regexes = tuple(
-        re.compile(pattern) for pattern in json.loads(sys.argv[3])
-    )
+    excluded_path_regexes = tuple(map(re.compile, json.loads(sys.argv[3])))
     write_tar_file(
         root_fd,
         io.BytesIO(data),
@@ -928,9 +919,7 @@ def tar_stream_staging_file(expected_bytes):
 
 def write_tar_stream_operation(root_fd):
     excluded_directory_names = frozenset(json.loads(sys.argv[2]))
-    excluded_path_regexes = tuple(
-        re.compile(pattern) for pattern in json.loads(sys.argv[3])
-    )
+    excluded_path_regexes = tuple(map(re.compile, json.loads(sys.argv[3])))
     expected_bytes = int(sys.argv[4])
     if expected_bytes < 0:
         fail("workspace_error", "Workspace tar byte count must be non-negative.")
@@ -992,13 +981,9 @@ def prune_empty_tree(parent_fd, name, path, max_directories, require_allowed):
     visit(parent_fd, name, path, True)
 
 
-def prune_empty_directories_operation(root_fd):
-    path = sys.argv[2]
-    limit = int(sys.argv[3])
-    if limit < 1:
-        raise ValueError("max_directories must be positive.")
-    excluded_names = frozenset(json.loads(sys.argv[4]))
-    excluded_patterns = tuple(re.compile(pattern) for pattern in json.loads(sys.argv[5]))
+def exclusion_check(names, patterns):
+    excluded_names = frozenset(names)
+    excluded_patterns = tuple(map(re.compile, patterns))
 
     def require_allowed(relative):
         if any(directory_name_key(part) in excluded_names for part in relative.split("/")):
@@ -1006,6 +991,15 @@ def prune_empty_directories_operation(root_fd):
         if path_matches_excluded_pattern(relative, excluded_patterns):
             raise ValueError("Workspace restore refuses excluded paths.")
 
+    return require_allowed
+
+
+def prune_empty_directories_operation(root_fd):
+    path = sys.argv[2]
+    limit = int(sys.argv[3])
+    if limit < 1:
+        raise ValueError("max_directories must be positive.")
+    require_allowed = exclusion_check(json.loads(sys.argv[4]), json.loads(sys.argv[5]))
     parent_fd = None
     try:
         parent_fd, name = open_path(root_fd, path)
@@ -1242,6 +1236,163 @@ def split_write_main():
 
 
 split_write_main()
+"""
+
+
+# What keeps a copy-back's writes from their place, sent only with the command that asks.
+_WRITE_OBSTACLE_OPERATION = "find_write_obstacle"
+_WRITE_OBSTACLE_SOURCE = r"""
+# What an open says about the path itself: no permission, a flag like "immutable", a file
+# system mounted read-only, a program that runs, a pipe nobody reads, a name too long to
+# hold. Links and folders have their own answer. Others (no descriptor left, an I/O
+# error) say nothing about the path, so they are raised.
+OBSTACLE_ERRNOS = (
+    errno.EACCES,
+    errno.EPERM,
+    errno.EROFS,
+    errno.ETXTBSY,
+    errno.ENXIO,
+    errno.ENAMETOOLONG,
+)
+
+
+def acts_as_owner(*infos):
+    # For what only a file's owner may do. Root without that capability may not either.
+    if os.geteuid() in [info.st_uid for info in infos]:
+        return True
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as status:
+            for line in status:
+                if line.startswith("CapEff:"):
+                    return bool(int(line.split()[1], 16) & 1 << 3)  # CAP_FOWNER
+    except OSError:
+        pass
+    return os.geteuid() == 0
+
+
+def entry_is_fixed(parent, info=None):
+    # Whether the directory lets no entry be added, or this one be removed.
+    if not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
+        return True
+    if info is None:
+        return False
+    here = os.fstat(parent)
+    return bool(here.st_mode & stat.S_ISVTX) and not acts_as_owner(here, info)
+
+
+def find_write_obstacle(root_fd, paths, removed, require_allowed):
+    # What keeps files from being written at the paths once the removed ones are gone.
+    # It asks the functions that the writes and the deletes themselves ask first.
+    directories = []
+
+    def visit(parent, name, relative, rest):
+        try:
+            return look(parent, name, relative, rest)
+        except GuardPathError as exc:
+            return None if exc.status == "enoent" else relative
+        except OSError as exc:
+            if exc.errno in OBSTACLE_ERRNOS:
+                return relative
+            raise
+
+    def look_at_nothing(parent, relative, rest, info=None):
+        # Nothing is here, or nothing will be once the entry in ``info`` is deleted.
+        for new in rest or ():
+            with contextlib.suppress(GuardPathError):
+                guarded_lstat(new, parent)  # Raises when the name can't be held.
+        gone = rest is None and info is None
+        return relative if not gone and entry_is_fixed(parent, info) else None
+
+    def look(parent, name, relative, rest):
+        # ``rest`` leads on to the destination: empty at it, None below it.
+        if rest is None:
+            try:
+                require_allowed(relative)
+            except ValueError:
+                return relative
+        try:
+            info = guarded_lstat(name, parent)
+        except GuardPathError:
+            return look_at_nothing(parent, relative, rest)
+        if stat.S_ISREG(info.st_mode):
+            if relative not in removed:
+                if rest != []:
+                    return relative
+                inspect_guarded_write_target(name, parent)  # Written in place.
+                return None
+            os.close(open_guarded_regular(name, parent, True)[0])
+            return look_at_nothing(parent, relative, rest, info)
+        if not stat.S_ISDIR(info.st_mode):
+            return relative
+        if rest:
+            descriptor = open_guarded_directory(name, parent, False)
+        else:
+            if rest == []:
+                directories.append(relative)
+            if entry_is_fixed(parent, info):
+                return relative
+            descriptor = open_guarded_directory(name, parent, False, True)
+        try:
+            if rest:
+                return visit(descriptor, rest[0], relative + "/" + rest[0], rest[1:])
+            for child in sorted(os.listdir(descriptor)):
+                found = visit(descriptor, child, relative + "/" + child, None)
+                if found is not None:
+                    return found
+        finally:
+            os.close(descriptor)
+        return None
+
+    for path in paths:
+        first, *rest = path.split("/")
+        found = visit(root_fd, first, first, rest)
+        if found is not None:
+            return found, directories
+    for path in sorted(removed):
+        parent = None
+        try:
+            parent, name = open_guarded_parent(root_fd, path.split("/"), False)
+            leaf, info = open_guarded_regular(name, parent)
+            os.close(leaf)
+            if entry_is_fixed(parent, info):
+                return path, directories
+        except GuardPathError:
+            continue  # It's gone, or isn't that file any more.
+        except OSError as exc:
+            if exc.errno in OBSTACLE_ERRNOS:
+                return path, directories
+            raise
+        finally:
+            close_fd(parent)
+    return None, directories
+
+
+def find_write_obstacle_operation(root_fd):
+    request = json.loads(sys.stdin.read())
+    obstacle, directories = find_write_obstacle(
+        root_fd,
+        request["paths"],
+        frozenset(request["removed"]),
+        exclusion_check(json.loads(sys.argv[2]), json.loads(sys.argv[3])),
+    )
+    print(json.dumps({"ok": True, "obstacle": obstacle, "directories": directories}))
+
+
+def write_obstacle_main():
+    root_fd = None
+    try:
+        root_fd = open_guard_root(".")
+        with workspace_source_lock(root_fd, False):
+            find_write_obstacle_operation(root_fd)
+    except GuardPathError as exc:
+        fail_guard(exc)
+    except Exception as exc:
+        fail("workspace_error", str(exc))
+    finally:
+        close_fd(root_fd)
+
+
+write_obstacle_main()
 """
 
 
@@ -1832,6 +1983,49 @@ class RunnerWorkspace(
             python_executable=self.python_executable,
         )
 
+    async def find_write_obstacle(
+        self, paths: tuple[str, ...], *, removed: Collection[str] = ()
+    ) -> tuple[str | None, tuple[str, ...]]:
+        written = sorted({_validate_relative_path(path) for path in paths})
+        gone = {_validate_relative_path(path) for path in removed}
+        for path in sorted({*written, *gone}):
+            try:
+                self._require_path_allowed(path)
+            except WorkspacePathExcludedError:
+                return path, ()
+        # Each path goes with the removed files above it and below it, which its answer needs.
+        related: dict[str, list[str]] = {
+            path: [name for name in (*_paths_above(path), path) if name in gone] for path in written
+        }
+        apart: list[str] = []
+        for path in sorted(gone):
+            holders = [above for above in _paths_above(path) if above in related]
+            for above in holders:
+                related[above].append(path)
+            if not holders and path not in related:
+                apart.append(path)
+        requests = [
+            (batch, sorted({name for path in batch for name in related[path]}))
+            for batch in _path_batches((path, (path, *related[path])) for path in related)
+        ]
+        requests += [([], batch) for batch in _path_batches((path, (path,)) for path in apart)]
+        found: list[str] = []
+        for batch, going in requests:
+            result = await self._run_json_operation(
+                _WRITE_OBSTACLE_OPERATION,
+                json.dumps(tuple(sorted(self._excluded_directory_keys))),
+                json.dumps(self._excluded_path_regexes),
+                stdin=json.dumps({"paths": batch, "removed": going}),
+                output_limit_bytes=self._json_list_output_limit(),
+            )
+            obstacle, directories = result.get("obstacle"), result.get("directories")
+            if not isinstance(obstacle, str | None) or type(directories) is not list:
+                raise RuntimeError("Runner workspace returned an invalid write obstacle.")
+            found.extend(directories)
+            if obstacle is not None:
+                return obstacle, tuple(found)
+        return None, tuple(found)
+
     async def move_if_revision(
         self,
         source_path: str,
@@ -2325,6 +2519,8 @@ def _runner_workspace_command(python_executable: str, *args: str) -> tuple[ExecC
     program = _RUNNER_WORKSPACE_PROGRAM
     if args[0] in _SPLIT_WRITE_OPERATIONS:
         program = _split_write_program(program)
+    elif args[0] == _WRITE_OBSTACLE_OPERATION:
+        program = _program_with(program, _WRITE_OBSTACLE_SOURCE)
     command = ExecCommand.process(python_executable, "-c", guest_program_bootstrap(program), *args)
     return command, program
 
@@ -2332,10 +2528,36 @@ def _runner_workspace_command(python_executable: str, *args: str) -> tuple[ExecC
 def _split_write_program(program: str) -> str:
     """The workspace program with the split-write operations in place of ``main()``."""
 
+    return _program_with(program, _SPLIT_WRITE_SOURCE)
+
+
+def _paths_above(path: str) -> list[str]:
+    return [path[:at] for at, character in enumerate(path) if character == "/"]
+
+
+def _path_batches(paths: Iterable[tuple[str, tuple[str, ...]]]) -> Iterator[list[str]]:
+    """The first of each pair, in requests whose second ones a runner's command input holds."""
+
+    batch: list[str] = []
+    size = 0
+    for path, sent in paths:
+        added = sum(len(json.dumps(name)) + 2 for name in sent)
+        if batch and size + added > _RUNNER_WORKSPACE_MEASURE_BATCH_BYTES:
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += added
+    if batch:
+        yield batch
+
+
+def _program_with(program: str, operations: str) -> str:
+    """The workspace program with ``operations`` in place of ``main()``."""
+
     functions = program.removesuffix("\nmain()\n")
     if functions == program:
         raise RuntimeError("The runner workspace program must end by calling main().")
-    return functions + _SPLIT_WRITE_SOURCE
+    return functions + operations
 
 
 def _stdin_request_bytes(program: str, payload: dict[str, Any]) -> int:
