@@ -32,6 +32,7 @@ from cayu.budgets import RunLimits
 from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded, task_event_deadline_scope
 from cayu.events import EventType
 from cayu.runtime import ExecutionProfileBehaviorIdentity, _tool_call_proposal_reader
+from cayu.runtime._continuation_environment import ContinuationEnvironment
 from cayu.sessions import InterruptSessionRequest, SessionStatus
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.storage.sqlite import SQLiteSessionStore
@@ -367,6 +368,117 @@ def test_decision_made_during_the_read_is_read(monkeypatch, tmp_path, decision, 
 
     outcome = asyncio.run(scenario())
     assert outcome.status is status and outcome.decided_by == ADA
+
+
+class SlowPay(Pay):
+    """Pays only once the test has looked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.running, self.looked = asyncio.Event(), asyncio.Event()
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        self.running.set()
+        await self.looked.wait()
+        return await super().run(ctx, args)
+
+
+def test_an_approval_made_during_the_read_is_read_while_its_tool_runs(
+    session_store_case, monkeypatch
+) -> None:
+    async def scenario():
+        store = await _open_store(session_store_case)
+        # A memory store lives in one process, so there both applications share it.
+        shared = session_store_case[0] == "memory"
+        other = store if shared else await _open_store(session_store_case)
+        tool = SlowPay()
+        app, reader = _app(store, tool), _app(other)
+        asked = await _ask(app)
+        refusal, approving = _tool_call_proposal_reader.approval_refusal, []
+
+        async def approved_meanwhile(*args):
+            monkeypatch.undo()
+            approving.append(asyncio.create_task(_decide(app, asked, "approve")))
+            await tool.running.wait()
+            return await refusal(*args)
+
+        # The reader has the events by now, and hasn't read the checkpoint yet.
+        monkeypatch.setattr(_tool_call_proposal_reader, "approval_refusal", approved_meanwhile)
+        during = await _read(reader)
+        runs = tool.runs
+        tool.looked.set()
+        await approving[0]
+        after = await _read(reader)
+        for each in (app, reader):
+            await each.aclose()
+        for each in (store,) if shared else (store, other):
+            await _close_store(each)
+        return during, runs, after
+
+    during, runs, after = asyncio.run(scenario())
+    assert runs == 0 and during.status is UNSETTLED
+    assert during.decided_by == ADA and during.approval_refusal is None
+    assert after.status is ToolCallProposalStatus.COMPLETED
+    assert during.decided_at == after.decided_at is not None
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+@pytest.mark.parametrize("expired", [False, True], ids=["in_time", "expired"])
+def test_a_stored_decision_is_read_before_any_event_says_so(decision, expired) -> None:
+    async def scenario():
+        app = _app(InMemorySessionStore(), expires_in_seconds=0.05 if expired else 3600)
+        asked = await _ask(app)
+        if expired:
+            await asyncio.sleep(0.1)
+        before = datetime.now(UTC)
+        meanwhile = _read_between_writes(app, app)
+        await _decide(app, asked, decision)
+        events = await app.session_store.load_events("invoice-7")
+        await app.aclose()
+        return before, meanwhile[0], events
+
+    before, claimed, events = asyncio.run(scenario())
+    [resumed] = [event for event in events if event.type is EventType.SESSION_RESUMED]
+    assert claimed.status is UNSETTLED and not claimed.abandoned
+    # Who decided isn't in the checkpoint. An expiry is nobody's decision.
+    assert claimed.decided_by is None and claimed.approval_refusal is None
+    if expired:
+        assert claimed.decided_at is None
+    else:
+        assert before <= claimed.decided_at <= resumed.timestamp
+
+
+def test_a_stored_decision_keeps_its_time_after_a_stop_that_no_event_explains(
+    monkeypatch,
+) -> None:
+    async def scenario():
+        store = InMemorySessionStore()
+        app, operator = _app(store), _app(store)
+        asked = await _ask(app)
+        stops = []
+
+        async def stopped_and_failed(self):
+            stops.append(asyncio.create_task(_stop(operator)))
+            while (await store.load("invoice-7")).status is not SessionStatus.INTERRUPTING:
+                await asyncio.sleep(0.01)
+            raise RuntimeError("The environment is gone.")
+            yield
+
+        monkeypatch.setattr(ContinuationEnvironment, "reconnect", stopped_and_failed)
+        before = datetime.now(UTC)
+        await _decide(app, asked, "approve")
+        await asyncio.gather(*stops, return_exceptions=True)
+        outcome = await _read(operator)
+        events = await store.load_events("invoice-7")
+        for each in (app, operator):
+            await each.aclose()
+        return before, outcome, events
+
+    before, outcome, events = asyncio.run(scenario())
+    assert not any(event.type is EventType.SESSION_RESUMED for event in events)
+    assert events[-1].payload["interruption_type"] == "operator_requested"
+    assert outcome.status is UNSETTLED and outcome.decided_by is None
+    assert outcome.decided_at is not None and before <= outcome.decided_at <= events[-1].timestamp
 
 
 async def _changed_build(store) -> CayuApp:

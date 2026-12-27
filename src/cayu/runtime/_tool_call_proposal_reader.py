@@ -8,18 +8,25 @@ checkpoint says how the session ended.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
 from cayu.resource_access import _runtime_owned_store_access
 from cayu.runtime._approval_refusal import approval_refusal
+from cayu.runtime._approval_support import pending_approval_expired
 from cayu.runtime._session_abandonment import (
     abandoned_session_from_checkpoint,
     with_recorded_ending,
 )
 from cayu.runtime._session_queries import query_all_event_records
 from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
-from cayu.sessions._pending_approval_reader import PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
+from cayu.sessions._pending_approval_reader import (
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    ApprovalResolutionIntent,
+    approval_resolution_intent_from_checkpoint,
+    pending_approval_from_checkpoint,
+)
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import Session, SessionStatus
 
@@ -73,8 +80,13 @@ async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
         async with _runtime_owned_store_access():
             refusal = await approval_refusal(app, session)
     checkpoint = await app.session_store.load_checkpoint(session_id) or {}
-    if pending and PENDING_TOOL_APPROVAL_CHECKPOINT_KEY in checkpoint:
-        return outcome.model_copy(update={"approval_refusal": refusal})
+    decision = None
+    if PENDING_TOOL_APPROVAL_CHECKPOINT_KEY in checkpoint:
+        # The approval stays there while its decision is carried out, the tool's run included,
+        # and after a stop that leaves the decision to be carried out again.
+        decision = approval_resolution_intent_from_checkpoint(checkpoint)
+        if pending and decision is None:
+            return outcome.model_copy(update={"approval_refusal": refusal})
     record = abandoned_session_from_checkpoint(checkpoint)
     if record is not None:
         session = await app.session_store.load(session_id) or session
@@ -90,8 +102,25 @@ async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
     if record is not None:
         outcome = outcome.model_copy(update={"abandoned": True})
     if outcome.status is ToolCallProposalStatus.PENDING_APPROVAL:
-        return outcome.model_copy(update={"status": ToolCallProposalStatus.UNSETTLED})
+        outcome = outcome.model_copy(update={"status": ToolCallProposalStatus.UNSETTLED})
+    if (
+        outcome.status is ToolCallProposalStatus.UNSETTLED
+        and outcome.decided_at is None
+        and decision is not None
+    ):
+        # The checkpoint keeps when it was decided. Who did comes with the event.
+        return outcome.model_copy(update={"decided_at": _decided_at(checkpoint, decision)})
     return outcome
+
+
+def _decided_at(checkpoint: dict[str, Any], decision: ApprovalResolutionIntent) -> datetime | None:
+    """When a person decided, or ``None`` when the approval had expired by then."""
+
+    approval = pending_approval_from_checkpoint(checkpoint)
+    decided_at = decision.pause_resolved_at
+    if approval is None or decided_at is None or pending_approval_expired(approval, decided_at):
+        return None
+    return decided_at
 
 
 __all__ = ["read_tool_call_proposal"]
