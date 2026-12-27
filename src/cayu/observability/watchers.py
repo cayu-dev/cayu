@@ -73,6 +73,10 @@ class EventWatcherQuery(BaseModel):
     # filter that this one doesn't know, so it isn't an ``EventQuery`` here.
     query: dict[str, Any]
     registered_at: AwareDatetime
+    # Set when a person asked to forget it. It protects as before until they confirm with
+    # the mark, and a process that still uses the query registers it anew in the meantime.
+    forget_mark: str | None = None
+    forget_asked_at: AwareDatetime | None = None
 
     @property
     def query_id(self) -> str:
@@ -330,6 +334,37 @@ class EventWatcherStore(ABC):
         """
         return None
 
+    async def list_watchers(self) -> list[EventWatcherState]:
+        """Return the state of every watcher the store knows, by name."""
+        raise NotImplementedError("This event watcher store doesn't list its watchers.")
+
+    async def forget_watcher(self, watcher_name: str) -> bool:
+        """Remove a watcher that no longer runs, with its cursor and dead letters.
+
+        Storage retention then stops keeping sessions for it. Returns False when the store
+        doesn't know it. Raises :class:`ValueError` while the watcher delivers an event. One
+        that runs afterwards, or still does, starts again from the first event.
+        """
+        raise NotImplementedError("This event watcher store doesn't forget watchers.")
+
+    async def forget_watcher_query(
+        self, watcher_name: str, query_id: str, *, confirm: str | None = None
+    ) -> EventWatcherQuery | None:
+        """Remove one of a watcher's queries (``EventWatcherQuery.query_id``), in two calls.
+
+        Several versions of an application can share one query. So the first call only marks
+        it and returns it with its ``forget_mark``: it still protects its events, and the next
+        pass of each process that uses it registers it again. Asking once more changes
+        nothing and returns the same mark. Once every version in use has had a pass that
+        began after the mark, wasn't stopped and reported no error, a call with that mark as
+        ``confirm`` removes what was marked and keeps what was registered since.
+
+        Returns ``None`` when the store doesn't know the query or the mark. Confirming raises
+        :class:`ValueError` while the watcher delivers an event, unless the query was
+        registered again: the pass that delivers may have begun before the mark.
+        """
+        raise NotImplementedError("This event watcher store doesn't forget a watcher's query.")
+
     @abstractmethod
     async def claim_event(
         self,
@@ -338,12 +373,17 @@ class EventWatcherStore(ABC):
         record: EventRecord,
         lease_seconds: float,
         max_attempts: int = 3,
+        read_after: int = 0,
     ) -> EventWatcherClaim | EventWatcherDelivery | None:
         """Claim one event for at-least-once processing.
 
         Returns ``None`` when another live claim owns the watcher or the cursor
         already passed the event. Returns a dead-letter delivery when reclaim
         exhausts the maximum; no handler may run for that result.
+
+        ``read_after`` is the cursor after which the caller read the event. A cursor that is
+        behind it belongs to a watcher that was forgotten since: it starts from the first
+        event, so the store returns ``None`` instead of skipping what comes before this one.
         """
 
     async def renew_claim(
@@ -449,6 +489,7 @@ def claim_event_watcher_transition(
     now: datetime,
     lease_seconds: float,
     max_attempts: int,
+    read_after: int = 0,
 ) -> EventWatcherTransition:
     """Apply admission/exhaustion under the adapter's transaction and clock."""
 
@@ -456,7 +497,7 @@ def claim_event_watcher_transition(
     lease_seconds = require_positive_timedelta_seconds(
         lease_seconds, "lease_seconds", relative_to=now
     )
-    if state.cursor_sequence >= record.sequence:
+    if state.cursor_sequence < read_after or state.cursor_sequence >= record.sequence:
         return EventWatcherTransition(state, None)
     if (
         state.delivery_status is EventWatcherDeliveryStatus.LEASED
@@ -619,6 +660,48 @@ class InMemoryEventWatcherStore(EventWatcherStore):
                 return EventWatcherState(watcher_name=watcher_name)
             return state.model_copy(deep=True)
 
+    async def register_watcher(self, watcher_name: str, query: EventQuery) -> None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        async with self._lock:
+            now = self._clock()
+            state = self._states.get(watcher_name) or EventWatcherState(
+                watcher_name=watcher_name, updated_at=now
+            )
+            queries = with_event_watcher_query(state.queries, query, now=now)
+            if queries is not None:
+                self._states[watcher_name] = state.model_copy(update={"queries": queries})
+
+    async def list_watchers(self) -> list[EventWatcherState]:
+        async with self._lock:
+            return [state.model_copy(deep=True) for _, state in sorted(self._states.items())]
+
+    async def forget_watcher(self, watcher_name: str) -> bool:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        async with self._lock:
+            state = self._states.get(watcher_name)
+            if state is None:
+                return False
+            refuse_to_forget_a_delivery(state, now=self._clock())
+            del self._states[watcher_name]
+            self._dead_letters.pop(watcher_name, None)
+            for key in [key for key in self._settlements if key[0] == watcher_name]:
+                del self._settlements[key]
+            return True
+
+    async def forget_watcher_query(
+        self, watcher_name: str, query_id: str, *, confirm: str | None = None
+    ) -> EventWatcherQuery | None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        async with self._lock:
+            state = self._states.get(watcher_name)
+            if state is None:
+                return None
+            found = forget_event_watcher_query(state, query_id, confirm=confirm, now=self._clock())
+            if found is None:
+                return None
+            self._states[watcher_name] = state.model_copy(update={"queries": found[0]})
+            return found[1]
+
     async def claim_event(
         self,
         *,
@@ -626,6 +709,7 @@ class InMemoryEventWatcherStore(EventWatcherStore):
         record: EventRecord,
         lease_seconds: float,
         max_attempts: int = 3,
+        read_after: int = 0,
     ) -> EventWatcherClaim | EventWatcherDelivery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
@@ -642,6 +726,7 @@ class InMemoryEventWatcherStore(EventWatcherStore):
                 now=now,
                 lease_seconds=lease_seconds,
                 max_attempts=max_attempts,
+                read_after=read_after,
             )
             self._states[watcher_name] = transition.state
             if transition.dead_letter is not None:
@@ -822,7 +907,8 @@ def with_event_watcher_query(
     others: list[EventWatcherQuery] = []
     for known in queries or ():
         known_filters, known_window = _split_window(known.query)
-        if known_filters != filters:
+        # One that a person asked to forget will go, so it covers nothing.
+        if known_filters != filters or known.forget_mark is not None:
             others.append(known)
             continue
         both = _widest_window(known_window, window)
@@ -830,6 +916,46 @@ def with_event_watcher_query(
             return None
         window = both
     return (*others, EventWatcherQuery(query={**filters, **window}, registered_at=now))
+
+
+def forget_event_watcher_query(
+    state: EventWatcherState, query_id: str, *, confirm: str | None, now: datetime
+) -> tuple[tuple[EventWatcherQuery, ...], EventWatcherQuery] | None:
+    """The queries with this one marked to go, or without it when ``confirm`` is its mark,
+    and the query itself. ``None`` when it, or that mark, isn't there.
+
+    Versions of an application can share one entry, and which of them still run isn't
+    known. Once it is marked, the next pass of each that does registers its query again,
+    so removing the marked one takes nothing from them.
+    """
+    known = state.queries or ()
+    marked = next((q for q in known if q.query_id == query_id and q.forget_mark), None)
+    if confirm is None:
+        if marked is not None:  # Asked before: the same mark, however often it is asked.
+            return known, marked
+        named = next((q for q in known if q.query_id == query_id), None)
+        if named is None:
+            return None
+        asked = named.model_copy(update={"forget_mark": uuid4().hex[:12], "forget_asked_at": now})
+        return tuple(asked if q is named else q for q in known), asked
+    if marked is None or marked.forget_mark != confirm:
+        return None
+    if not any(q.forget_mark is None and _covers(q.query, marked.query) for q in known):
+        # The pass that delivers may have begun before the mark, and registers after it.
+        refuse_to_forget_a_delivery(state, now=now)
+    return tuple(q for q in known if q is not marked), marked
+
+
+def refuse_to_forget_a_delivery(state: EventWatcherState, *, now: datetime) -> None:
+    if (
+        state.delivery_status is EventWatcherDeliveryStatus.LEASED
+        and state.lease_expires_at is not None
+        and state.lease_expires_at > now
+    ):
+        raise ValueError(
+            f"Event watcher {state.watcher_name!r} is delivering an event. Stop the process "
+            "that runs it first."
+        )
 
 
 _WINDOW_STARTS = frozenset({"since"})
@@ -842,6 +968,12 @@ def _split_window(document: dict[str, Any]) -> tuple[dict[str, Any], dict[str, A
         {name: value for name, value in document.items() if name not in window},
         {name: value for name, value in document.items() if name in window},
     )
+
+
+def _covers(known: dict[str, Any], query: dict[str, Any]) -> bool:
+    known_filters, known_window = _split_window(known)
+    filters, window = _split_window(query)
+    return known_filters == filters and _widest_window(known_window, window) == known_window
 
 
 def _widest_window(one: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
@@ -859,7 +991,7 @@ def _widest_window(one: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]
 
 
 def dump_event_watcher_queries(queries: tuple[EventWatcherQuery, ...]) -> str:
-    return _EVENT_WATCHER_QUERIES.dump_json(queries).decode()
+    return _EVENT_WATCHER_QUERIES.dump_json(queries, exclude_none=True).decode()
 
 
 def load_event_watcher_queries(stored: str | None) -> tuple[EventWatcherQuery, ...] | None:

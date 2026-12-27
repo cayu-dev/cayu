@@ -206,7 +206,9 @@ def test_events_another_process_settled_meanwhile_are_not_taken_for_the_end() ->
         class OvertakenStore(InMemoryEventWatcherStore):
             overtaken = False
 
-            async def claim_event(self, *, watcher_name, record, lease_seconds, max_attempts=3):
+            async def claim_event(
+                self, *, watcher_name, record, lease_seconds, max_attempts=3, read_after=0
+            ):
                 if not self.overtaken:
                     # Another process delivers this event first, and one more arrives.
                     self.overtaken = True
@@ -220,6 +222,7 @@ def test_events_another_process_settled_meanwhile_are_not_taken_for_the_end() ->
                     record=record,
                     lease_seconds=lease_seconds,
                     max_attempts=max_attempts,
+                    read_after=read_after,
                 )
 
         app = await _memory_app(event_watcher_store=OvertakenStore())

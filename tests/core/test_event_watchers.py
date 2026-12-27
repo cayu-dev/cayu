@@ -158,6 +158,7 @@ class LegacyEventWatcherStore(EventWatcherStore):
         watcher_name: str,
         record: EventRecord,
         lease_seconds: float,
+        read_after: int = 0,
     ) -> EventWatcherClaim | None:
         raise NotImplementedError
 

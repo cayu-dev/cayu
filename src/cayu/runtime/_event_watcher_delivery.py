@@ -379,9 +379,8 @@ async def dispatch_event_watchers(
         # All of them before the first event, also those that ``limit`` leaves out, so that
         # retention keeps their events. A watcher that failed here reads no events.
         known: dict[str, EventWatcherState | Exception] = {}
+        # Also one that another call here is delivering for: every pass registers its query.
         for watcher in watcher_list:
-            if supervisor.active(watcher.name):
-                continue
             try:
                 known[watcher.name] = await _registered_state(
                     watcher, store=get_watcher_store(), supervisor=supervisor
@@ -420,7 +419,7 @@ async def dispatch_event_watchers(
                     )
                     if not records:
                         break
-                    stop_watcher = False
+                    stop_watcher = forgotten = False
                     for record in records:
                         outcome = await supervisor.store_call(
                             get_watcher_store().claim_event(
@@ -428,6 +427,7 @@ async def dispatch_event_watchers(
                                 record=record,
                                 lease_seconds=watcher.lease_seconds,
                                 max_attempts=watcher.max_attempts,
+                                read_after=state.cursor_sequence,
                             ),
                         )
                         if outcome is None:
@@ -437,6 +437,10 @@ async def dispatch_event_watchers(
                             if refreshed.cursor_sequence >= record.sequence:
                                 state = refreshed
                                 continue
+                            if refreshed.cursor_sequence < state.cursor_sequence:
+                                # Forgotten since the events were read: from the first again.
+                                forgotten = True
+                                break
                             blocked_by_active_lease = True
                             stop_watcher = True
                             break
@@ -491,6 +495,8 @@ async def dispatch_event_watchers(
                         if remaining <= 0 or len(deliveries) >= watcher.batch_size:
                             stop_watcher = True
                             break
+                    if forgotten:
+                        continue
                     if stop_watcher or len(records) < page_limit:
                         break
             except Exception as error:

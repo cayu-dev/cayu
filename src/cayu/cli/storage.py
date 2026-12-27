@@ -76,6 +76,7 @@ def add_storage_parser(subparsers: Any) -> None:
     """Register the ``storage`` command group on an argparse subparsers object."""
 
     from cayu.cli._storage_projection_checks import add_check_trace_parser
+    from cayu.cli._storage_watchers import add_watchers_parser
 
     storage = subparsers.add_parser(
         "storage",
@@ -242,6 +243,7 @@ def add_storage_parser(subparsers: Any) -> None:
             add_output_options(sub)
     _add_reset_aliases_parser(inner)
     add_check_trace_parser(inner)
+    add_watchers_parser(inner)
 
 
 def _add_reset_aliases_parser(inner: Any) -> None:
@@ -270,6 +272,7 @@ def run_storage(args: argparse.Namespace) -> int:
     """Dispatch a parsed ``storage`` invocation; return a process exit code."""
 
     from cayu.cli._storage_projection_checks import run_check_trace
+    from cayu.cli._storage_watchers import run_watchers
     from cayu.storage import migrations as schema
 
     if args.storage_command == "reset-aliases":
@@ -278,6 +281,9 @@ def run_storage(args: argparse.Namespace) -> int:
         if args.storage_command == "check-trace":
             _resolve_storage_target(args)
             return run_check_trace(args, _session_store)
+        if args.storage_command == "watchers":
+            _resolve_storage_target(args)
+            return run_watchers(args)
         if args.storage_command == "prune" and _prune_needs_app(args):
             if args.sqlite is not None or args.postgres is not None:
                 raise ValueError(

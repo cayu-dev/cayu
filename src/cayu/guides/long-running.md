@@ -169,7 +169,8 @@ it only because its test app is too.
 
 Storage retention keeps a session until a watcher in the same database has its events.
 It knows a watcher once a process has run it, so start the application with a new watcher
-before the next `cayu storage prune`.
+before the next `cayu storage prune`. After you remove a watcher, run
+`cayu storage watchers --forget NAME`, or it keeps those sessions for good.
 
 A worker that exits when it has nothing to do calls
 `await run_event_watchers_until_idle(app)` instead, before its tasks, so what the

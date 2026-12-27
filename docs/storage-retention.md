@@ -214,6 +214,19 @@ run. So any process may run retention, `cayu storage prune` too.
   waits for. Nothing ends that by itself, because a stopped worker looks the same. The report's
   `detail` names the watcher, with its position and when its state was last updated, which a running
   delivery does too, and each query that keeps the session, with when it was registered.
+  `cayu storage watchers` lists the same for all of them. For a whole watcher, take it out of
+  the application, restart that, then run `cayu storage watchers --forget NAME`: its position and
+  its dead letters go too.
+- **One query of a watcher** goes with `cayu storage watchers --forget NAME --query ID`, in two runs.
+  Versions that differ only in `since`, `until` or `before_sequence` share one query, so an ID can
+  belong to a version that you still use. The first run only marks the query and prints the mark:
+  it still protects its events, and each process that uses it registers it again at its next pass.
+  Repeating that run changes nothing. Once every version you still use, also one that runs on a
+  schedule, has had a pass that began after the mark, wasn't stopped and reported no error, add
+  `--confirm MARK`. That removes what was marked and keeps what was registered since. It is refused
+  while the watcher delivers an event, unless the query was registered again.
+- **A whole watcher forgotten while it still runs** starts again and delivers every stored event that
+  matches once more, from the first. `--forget NAME` is refused while it delivers an event.
 - **A watcher that can't be registered**, for example because its store doesn't answer: the
   application's own retention then reports that error for sessions and workspaces and deletes none.
   Its other targets run.

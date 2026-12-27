@@ -10701,9 +10701,18 @@ state's `queries` don't cover the watcher's own query, it calls the store's
 `register_watcher(name, query)`; otherwise it writes nothing. The built-in SQL stores
 keep the queries beside the position, so that
 [storage retention](storage-retention.md#event-watchers) in any process keeps the
-sessions whose events the watcher still waits for. In a custom store it is optional: the
-default keeps nothing. One that implements it returns the queries from `load_state`, or
-is called on every pass. A query that contains a workload secret is refused, as a name is.
+sessions whose events the watcher still waits for. `list_watchers()` returns every known
+watcher's state, and `forget_watcher(name)` removes one, as `cayu storage watchers` does.
+`forget_watcher_query(name, query_id)` marks one of the watcher's queries and returns it with
+its `forget_mark`, the same one however often it is asked; with `confirm=` that mark it
+removes the query. A marked query still protects, but no longer counts as known, so a
+process that uses it registers it anew at its next pass, beside the marked one. In a custom
+store these four are optional: the default `register_watcher` keeps nothing, and the other
+three raise `NotImplementedError`. `claim_event` gets the cursor after which the event was
+read as `read_after`, and returns `None` when the stored one is behind it: the watcher was
+forgotten in between and starts from the first event.
+A store that implements `register_watcher` returns the queries from `load_state`, or it is
+called on every pass. A query that contains a workload secret is refused, as a name is.
 
 Custom stores must implement atomic max-attempt admission, `renew_claim`, fenced
 settlement, and exact replay receipts with the same semantics. Missing renewal

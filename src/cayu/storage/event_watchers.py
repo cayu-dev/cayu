@@ -18,6 +18,7 @@ from cayu.observability.watchers import (
     EventWatcherDeadLetter,
     EventWatcherDelivery,
     EventWatcherDeliveryStatus,
+    EventWatcherQuery,
     EventWatcherSettlement,
     EventWatcherState,
     EventWatcherStore,
@@ -25,7 +26,9 @@ from cayu.observability.watchers import (
     copy_event_watcher_claim,
     copy_event_watcher_record,
     dump_event_watcher_queries,
+    forget_event_watcher_query,
     load_event_watcher_queries,
+    refuse_to_forget_a_delivery,
     renew_event_watcher_transition,
     replay_event_watcher_settlement,
     settle_event_watcher_transition,
@@ -141,6 +144,59 @@ class SQLiteEventWatcherStore(EventWatcherStore):
                 self._connection.rollback()
                 raise
 
+    async def list_watchers(self) -> list[EventWatcherState]:
+        async with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM cayu_event_watcher_state ORDER BY watcher_name"
+            ).fetchall()
+            return [_state_from_row(row) for row in rows]
+
+    async def forget_watcher(self, watcher_name: str) -> bool:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        async with self._lock:
+            try:
+                await self._begin_immediate()
+                state = self._load_state_unlocked(watcher_name)
+                refuse_to_forget_a_delivery(state, now=self._clock())
+                for table in (
+                    "cayu_event_watcher_settlements",
+                    "cayu_event_watcher_dead_letters",
+                    "cayu_event_watcher_state",
+                ):
+                    removed = self._connection.execute(
+                        f"DELETE FROM {table} WHERE watcher_name = ?", (watcher_name,)
+                    ).rowcount
+                self._connection.commit()
+                return removed > 0
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    async def forget_watcher_query(
+        self, watcher_name: str, query_id: str, *, confirm: str | None = None
+    ) -> EventWatcherQuery | None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        async with self._lock:
+            try:
+                await self._begin_immediate()
+                found = forget_event_watcher_query(
+                    self._load_state_unlocked(watcher_name),
+                    query_id,
+                    confirm=confirm,
+                    now=self._clock(),
+                )
+                if found is not None:
+                    self._connection.execute(
+                        "UPDATE cayu_event_watcher_state SET queries_json = ? "
+                        "WHERE watcher_name = ?",
+                        (dump_event_watcher_queries(found[0]), watcher_name),
+                    )
+                self._connection.commit()
+                return None if found is None else found[1]
+            except BaseException:
+                self._connection.rollback()
+                raise
+
     async def claim_event(
         self,
         *,
@@ -148,6 +204,7 @@ class SQLiteEventWatcherStore(EventWatcherStore):
         record: EventRecord,
         lease_seconds: float,
         max_attempts: int = 3,
+        read_after: int = 0,
     ) -> EventWatcherClaim | EventWatcherDelivery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
@@ -163,6 +220,7 @@ class SQLiteEventWatcherStore(EventWatcherStore):
                     now=now,
                     lease_seconds=lease_seconds,
                     max_attempts=max_attempts,
+                    read_after=read_after,
                 )
                 self._upsert_state_unlocked(transition.state)
                 if transition.dead_letter is not None:

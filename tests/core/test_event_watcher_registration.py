@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -11,9 +12,11 @@ from typing import Any
 import pytest
 
 from cayu import CayuApp
+from cayu.cli import main
 from cayu.events import Event, EventType
 from cayu.observability import (
     EventWatcher,
+    InMemoryEventWatcherStore,
     run_event_watchers_until_idle,
 )
 from cayu.observability.watchers import (
@@ -54,6 +57,10 @@ class Database:
     def open(self) -> tuple[Any, CayuApp]:
         stores = open_application_stores(self.dsn, sqlite_path=self.path)
         return stores, CayuApp(session_store=stores.session_store, enable_logging=False)
+
+    @property
+    def target(self) -> list[str]:
+        return ["--sqlite", str(self.path)] if self.dsn is None else ["--postgres", self.dsn]
 
     async def execute(self, sql: str) -> list[Any]:
         if self.dsn is None:
@@ -527,6 +534,10 @@ def test_a_dead_letter_keeps_its_session_and_is_named(database: Database) -> Non
                 await app.run_event_watchers([_watcher("orders", "paid", handler=refuse)])
             _deleted, kept = await _prune(app)
             assert kept == {"paid": "unresolved dead letters of event watchers: orders"}
+            [state] = await stores.event_watcher_store.list_watchers()
+            assert state.dead_lettered_count == 1
+            assert await stores.event_watcher_store.forget_watcher("orders")
+            assert await _prune(app) == (["paid"], {})
 
     asyncio.run(scenario())
 
@@ -589,6 +600,328 @@ def test_prune_beside_a_first_pass_that_is_writing_its_row(
     asyncio.run(scenario())
 
 
+def test_a_forgotten_watcher_that_still_runs_starts_again_from_the_first_event(
+    database: Database,
+) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        memory = CayuApp(
+            session_store=InMemorySessionStore(),
+            event_watcher_store=InMemoryEventWatcherStore(),
+            enable_logging=False,
+        )
+        async with stores:
+            for each in (app, memory):
+                store = each.event_watcher_store
+                seen: list[str] = []
+                watcher = _watcher(
+                    "orders", "paid", handler=lambda c, seen=seen: seen.append(c.record.event.id)
+                )
+                other = _watcher("other", "paid")
+                await each.session_store.create(
+                    RunRequest(session_id="one", agent_name="assistant", messages=[]),
+                    identity=SessionIdentity(provider_name="fake", model="fake-model"),
+                )
+                await each.session_store.append_event(
+                    "one", Event(type="custom.paid", session_id="one")
+                )
+                await each.run_event_watchers([watcher, other])
+                assert len(seen) == 1
+                assert await store.forget_watcher("orders")
+                assert not await store.forget_watcher("orders")
+                assert [state.watcher_name for state in await store.list_watchers()] == ["other"]
+
+                await each.run_event_watchers([watcher])
+                assert len(seen) == 2 and len(set(seen)) == 1
+                states = {state.watcher_name: state for state in await store.list_watchers()}
+                assert [q.query for q in states["orders"].queries or ()] == [
+                    {"event_types": ["custom.paid"]}
+                ]
+                assert states["orders"].cursor_sequence == states["other"].cursor_sequence
+
+    asyncio.run(scenario())
+
+
+def test_a_watcher_is_not_forgotten_while_it_delivers(database: Database) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        async with stores:
+            refused: list[str] = []
+
+            async def handler(_context: Any) -> None:
+                with pytest.raises(ValueError, match="is delivering an event") as error:
+                    await app.event_watcher_store.forget_watcher("orders")
+                refused.append(str(error.value))
+
+            await _session(app, "paid", "paid")
+            [result] = await app.run_event_watchers([_watcher("orders", "paid", handler=handler)])
+            assert result.deliveries[0].status == "succeeded"
+            assert len(refused) == 1
+
+    asyncio.run(scenario())
+
+
+def test_one_query_is_forgotten_and_the_other_still_protects(database: Database) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        memory = InMemoryEventWatcherStore()
+        async with stores:
+            old, new = _watcher("orders", "refunded"), _watcher("orders", "paid")
+            for store in (stores.event_watcher_store, memory):
+                await store.register_watcher("orders", old.query)
+                await store.register_watcher("orders", new.query)
+                [state] = await store.list_watchers()
+                gone, kept = state.queries or ()
+                assert not await store.forget_watcher_query("orders", "unknown")
+                assert not await store.forget_watcher_query("unknown", gone.query_id)
+                marked = await store.forget_watcher_query("orders", gone.query_id)
+                assert marked.query == gone.query and marked.forget_mark is not None
+                # Asked again, for example after an answer that got lost: nothing more happens.
+                assert await store.forget_watcher_query("orders", gone.query_id) == marked
+                assert (await store.load_state("orders")).queries == (marked, kept)
+                for mark in ("wrong", kept.query_id):
+                    confirmed = await store.forget_watcher_query(
+                        "orders", gone.query_id, confirm=mark
+                    )
+                    assert confirmed is None
+                await _confirm(store, marked)
+                assert (await store.load_state("orders")).queries == (kept,)
+
+            await _session(app, "refunded", "refunded")
+            await _session(app, "paid", "paid")
+            deleted, still = await _prune(app)
+            assert (deleted, list(still)) == (["refunded"], ["paid"])
+            # Its last query gone, a watcher waits for nothing until a process runs it.
+            store = stores.event_watcher_store
+            await _confirm(store, await store.forget_watcher_query("orders", kept.query_id))
+            assert await _queries(stores, "orders") == ()
+            await app.run_event_watchers([_watcher("orders", "refunded")])
+            assert list((await _prune(app))[0]) == ["paid"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("runs_between", [True, False])
+def test_forgetting_a_shared_query_keeps_what_a_running_version_needs(
+    database: Database, runs_between: bool
+) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        async with stores:
+            store = stores.event_watcher_store
+            seen: list[str] = []
+            old = _watcher("orders", "paid")
+            new = _watcher(
+                "orders",
+                "paid",
+                since=datetime.now(UTC) - timedelta(days=1),
+                handler=lambda c: seen.append(c.record.event.session_id),
+            )
+            for watcher in (old, new):
+                await app.run_event_watchers([watcher])
+            [shared] = (await store.load_state("orders")).queries or ()
+            marked = await store.forget_watcher_query("orders", shared.query_id)
+            if runs_between:
+                await app.run_event_watchers([new])
+            await _session(app, "unread", "paid")
+            assert list((await _prune(app))[1]) == ["unread"]
+
+            await _confirm(store, marked)
+            deleted, kept = await _prune(app)
+            if not runs_between:
+                # Nobody registered it again, so nobody was taken to need it.
+                assert (deleted, kept) == (["unread"], {})
+                return
+            assert (deleted, list(kept)) == ([], ["unread"])
+            [left] = (await store.load_state("orders")).queries or ()
+            assert "since" in left.query and left.forget_mark is None
+            await app.run_event_watchers([new])
+            assert seen == ["unread"]
+
+    asyncio.run(scenario())
+
+
+def test_the_same_query_registered_again_outlives_the_one_asked_to_go(database: Database) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        memory = CayuApp(
+            session_store=InMemorySessionStore(),
+            event_watcher_store=InMemoryEventWatcherStore(),
+            enable_logging=False,
+        )
+        async with stores:
+            for each in (app, memory):
+                store, watcher = each.event_watcher_store, _watcher("orders", "paid")
+                await each.run_event_watchers([watcher])
+                [first] = (await store.load_state("orders")).queries or ()
+                marked = await store.forget_watcher_query("orders", first.query_id)
+                for _ in range(3):  # Registered again once, not at every pass.
+                    await each.run_event_watchers([watcher])
+                asked, again = (await store.load_state("orders")).queries or ()
+                assert (asked.query_id, again.query_id) == (first.query_id, first.query_id)
+                assert await store.forget_watcher_query("orders", first.query_id) == marked
+                await _confirm(store, marked)
+                assert (await store.load_state("orders")).queries == (again,)
+                # What was registered since is marked anew, so the old mark can't remove it.
+                fresh = await store.forget_watcher_query("orders", first.query_id)
+                assert fresh.forget_mark not in (None, marked.forget_mark)
+                stale = marked.forget_mark
+                assert (
+                    await store.forget_watcher_query("orders", first.query_id, confirm=stale)
+                    is None
+                )
+
+    asyncio.run(scenario())
+
+
+async def _confirm(store: Any, marked: Any) -> None:
+    """Remove a marked query with its mark."""
+
+    removed = await store.forget_watcher_query(
+        "orders", marked.query_id, confirm=marked.forget_mark
+    )
+    assert removed == marked
+
+
+@pytest.mark.parametrize(
+    "how", ["nothing waits", "held here", "held elsewhere", "fails", "left out", "until idle"]
+)
+def test_however_a_pass_ends_it_registers_a_marked_query(database: Database, how: str) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        others, other_app = database.open()
+        async with stores, others:
+            store = stores.event_watcher_store
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def wait(_context: Any) -> None:
+                started.set()
+                await release.wait()
+
+            def fail(_context: Any) -> None:
+                raise RuntimeError("the mail server is down")
+
+            watcher = _watcher("orders", "paid", handler=wait)
+            holding = None
+            if how != "nothing waits":
+                await _session(app, "first", "paid")
+            if how in ("held here", "held elsewhere"):
+                runs = app if how == "held here" else other_app
+                holding = asyncio.create_task(runs.run_event_watchers([watcher]))
+                await asyncio.wait_for(started.wait(), 30)
+            else:
+                watcher = _watcher("orders", "paid", handler=fail if how == "fails" else None)
+                await store.register_watcher("orders", watcher.query)
+            [query] = (await store.load_state("orders")).queries or ()
+            marked = await store.forget_watcher_query("orders", query.query_id)
+            try:
+                if holding is not None:
+                    # The pass that delivers began before the mark: its query isn't back yet.
+                    with pytest.raises(ValueError, match="is delivering an event"):
+                        await _confirm(store, marked)
+                if how == "until idle":
+                    await run_event_watchers_until_idle(app, watchers=[watcher])
+                elif how == "left out":
+                    first = _watcher("first", "paid")
+                    [_, result] = await app.run_event_watchers([first, watcher], limit=1)
+                    assert result.deliveries == []
+                else:
+                    [result] = await app.run_event_watchers([watcher])
+                    assert result.blocked_by_active_lease is (holding is not None)
+                await _confirm(store, marked)
+                assert [q.query for q in (await store.load_state("orders")).queries or ()] == [
+                    query.query
+                ]
+                await _session(app, "unread", "paid")
+                assert "unread" in (await _prune(app))[1]
+            finally:
+                release.set()
+                if holding is not None:
+                    await holding
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("store_kind", ["database", "memory"])
+def test_events_read_before_a_watcher_was_forgotten_do_not_skip_earlier_ones(
+    database: Database, monkeypatch: pytest.MonkeyPatch, store_kind: str
+) -> None:
+    async def scenario() -> None:
+        stores, app = database.open()
+        async with stores:
+            if store_kind == "memory":
+                app = CayuApp(
+                    session_store=stores.session_store,
+                    event_watcher_store=InMemoryEventWatcherStore(),
+                    enable_logging=False,
+                )
+            store = app.event_watcher_store
+            seen: list[str] = []
+            watcher = _watcher(
+                "orders", "paid", handler=lambda c: seen.append(c.record.event.session_id)
+            )
+            await _session(app, "one", "paid")
+            await app.run_event_watchers([watcher])
+            await _session(app, "two", "paid")
+            await _session(app, "three", "paid")
+            claim, forget_before = store.claim_event, ["two", "three"]
+
+            async def forgotten_first(**request: Any) -> Any:
+                if forget_before and request["record"].event.session_id == forget_before[0]:
+                    forget_before.pop(0)
+                    assert await store.forget_watcher("orders")
+                return await claim(**request)
+
+            monkeypatch.setattr(store, "claim_event", forgotten_first)
+            [result] = await app.run_event_watchers([watcher])
+            assert (result.error, result.blocked_by_active_lease) == (None, False)
+            # Forgotten before "two" was claimed, and again before "three" was.
+            assert seen == ["one", "one", "two", "one", "two", "three"]
+            state = await store.load_state("orders")
+            assert state.queries and state.pending_event_id is None
+
+    asyncio.run(scenario())
+
+
+def test_a_command_that_cannot_write_its_report_changes_nothing(
+    database: Database, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def prepare() -> str:
+        stores, app = database.open()
+        async with stores:
+            await app.run_event_watchers([_watcher("orders", "paid")])
+            [query] = (await stores.event_watcher_store.load_state("orders")).queries or ()
+            return query.query_id
+
+    query_id = asyncio.run(prepare())
+    command = ["storage", "watchers", *database.target]
+    forget = [*command, "--forget", "orders"]
+    missing = str(tmp_path / "missing" / "report.json")
+    for request in ([*forget, "--query", query_id], forget):
+        assert main([*request, "--output", missing]) == 1
+        capsys.readouterr()
+    assert main(command) == 0
+    [watcher] = json.loads(capsys.readouterr().out)["watchers"]
+    assert [item["forget_mark"] for item in watcher["queries"]] == [None]
+    if database.dsn is None:
+        alias = tmp_path / "alias.db"
+        alias.symlink_to(database.path)
+        for path in (str(database.path), f"{database.path}-wal", str(alias)):
+            assert main([*forget, "--output", path]) == 1
+            assert "must not be the database" in "".join(capsys.readouterr())
+        assert main(command) == 0
+        assert len(json.loads(capsys.readouterr().out)["watchers"]) == 1
+
+
+def test_a_database_error_is_reported_like_every_other(
+    tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    broken = tmp_path / "broken.db"
+    broken.write_text("not a database, and long enough to be read as one" * 4)
+    assert main(["storage", "watchers", "--sqlite", str(broken)]) == 1
+    assert "STORAGE_COMMAND_FAILED" in "".join(capsys.readouterr())
+
+
 def test_a_query_with_a_workload_secret_is_refused(tmp_path: Any) -> None:
     async def scenario() -> None:
         app = CayuApp(
@@ -601,3 +934,55 @@ def test_a_query_with_a_workload_secret_is_refused(tmp_path: Any) -> None:
             await app.run_event_watchers([watcher])
 
     asyncio.run(scenario())
+
+
+def test_the_command_lists_watchers_and_forgets_one(
+    database: Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def prepare() -> None:
+        stores, app = database.open()
+        async with stores:
+            await _session(app, "paid", "paid")
+            await app.run_event_watchers([_watcher("orders", "paid"), _watcher("gone", "refunded")])
+            await app.run_event_watchers([_watcher("orders", "paid", "viewed")])
+
+    asyncio.run(prepare())
+    command = ["storage", "watchers", *database.target]
+    assert main(command) == 0
+    gone, orders = json.loads(capsys.readouterr().out)["watchers"]
+    assert (gone["name"], gone["cursor"]) == ("gone", 0)
+    assert [item["query"] for item in gone["queries"]] == [{"event_types": ["custom.refunded"]}]
+    old, new = orders["queries"]
+    forget_old = [*command, "--forget", "orders", "--query", old["id"]]
+    assert main(forget_old) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert (document["forget_asked"], document["forget_asked_query"]) == ("orders", old["id"])
+    assert "forgotten" not in document
+    mark = document["confirm"]
+    assert main(forget_old) == 0
+    assert json.loads(capsys.readouterr().out)["confirm"] == mark
+    assert main([*forget_old, "--format", "table"]) == 0
+    assert f"--confirm {mark}\n" in capsys.readouterr().out
+    assert main([*forget_old, "--confirm", "wrong"]) == 1
+    assert "marked 'wrong'" in "".join(capsys.readouterr())
+    assert main([*command, "--forget", "orders", "--confirm", mark]) == 1
+    assert "--confirm needs --query" in "".join(capsys.readouterr())
+    assert main([*command, "--format", "table"]) == 0
+    assert f"query {old['id']} registered {old['registered_at']}  marked {mark}" in (
+        capsys.readouterr().out
+    )
+    assert main([*forget_old, "--confirm", mark, "--format", "table"]) == 0
+    said = capsys.readouterr().out
+    assert f"Forgot query {old['id']} of orders." in said
+    assert f"  query {new['id']} registered {new['registered_at']}" in said
+    assert main([*command, "--forget", "orders", "--query", old["id"]]) == 1
+    assert f"with a query '{old['id']}'" in "".join(capsys.readouterr())
+    assert main([*command, "--query", new["id"]]) == 1
+    assert "--query needs --forget" in "".join(capsys.readouterr())
+    assert (orders["name"], orders["status"]) == ("orders", "succeeded")
+    assert orders["cursor"] > 0
+    assert main([*command, "--forget", "gone", "--format", "table"]) == 0
+    said = capsys.readouterr().out
+    assert "Forgot gone." in said and "orders  at event" in said
+    assert main([*command, "--forget", "gone"]) == 1
+    assert "No event watcher named 'gone'" in "".join(capsys.readouterr())
