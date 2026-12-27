@@ -6621,9 +6621,17 @@ session-materialized workspace instructions before that atomic copy.
 Before the descendant effect, Cayu records an exact request/transition intent
 in the source checkpoint. A process restart can therefore retry the same
 request without losing whether the transition was prepared; a conflicting use
-of the destination or request identity fails closed. While an intent remains
-prepared, source resume and compaction fail closed until the caller retries the
-exact fork, preventing later source history from changing that pinned effect.
+of the destination or request identity fails closed. An intent stays prepared
+when the process ends before the descendant exists. The caller can retry the
+exact fork, or resume the source: that gives the unfinished fork up, in the
+transaction that admits the resume. Creating the descendant needs both the intent
+and the run epoch it was prepared at, so a fork still on its way is then refused,
+and one whose descendant already exists keeps it. The same request sent after the
+resume starts over from where the source is by then, within the `transcript_cursor` it
+names. Such a fork can't pin `expected_source`, which needs the whole transcript and
+checkpoint, so send the request again before resuming when the old position matters.
+Explicit compaction adds no run of its own, so it still fails
+closed while an intent is prepared.
 After descendant creation,
 the intent is marked complete and exact acknowledgement-loss retries converge
 on the already-created child.

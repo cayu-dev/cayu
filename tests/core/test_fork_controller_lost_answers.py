@@ -337,6 +337,13 @@ def test_a_fork_replaced_after_the_lookup_is_not_resumed(
 _INTENTS = "prompt_anatomy_transition_intents"
 
 
+async def _statuses(store, session_id: str = "trunk") -> list[str]:
+    checkpoint = await store.load_checkpoint(session_id) or {}
+    return [
+        record["status"] for record in checkpoint.get(_INTENTS, {"records": {}})["records"].values()
+    ]
+
+
 def _new_prompt_fork(name: str):
     return _fork_request(name, system_prompt_policy="current_agent", copy_checkpoint=False)
 
@@ -435,8 +442,7 @@ def test_an_unknown_failure_keeps_the_intent_until_the_request_is_sent_again() -
         store.error = ConnectionError("The answer was lost.")
         with pytest.raises(ConnectionError):
             await _drain(access.fork(_new_prompt_fork("one")))
-        with pytest.raises(RuntimeError, match="prepared prompt-anatomy succession intent"):
-            await _host_goes_on(app)
+        assert await _statuses(store) == ["prepared"]
         assert await _drain(access.fork(_new_prompt_fork("one")))
         await _host_goes_on(app)
 
@@ -467,8 +473,7 @@ def test_a_crash_before_the_withdrawal_is_cleaned_up_by_the_same_request(monkeyp
             patched.setattr(_session_fork._UnusedForkIntent, "take_back", died)
             with pytest.raises(SystemExit):
                 await _drain(access.fork(_new_prompt_fork("two")))
-        with pytest.raises(RuntimeError, match="prepared prompt-anatomy succession intent"):
-            await _host_goes_on(app)
+        assert await _statuses(store) == ["prepared"]
         with pytest.raises(ForkRefused):
             await _drain(access.fork(_new_prompt_fork("two")))
         await _host_goes_on(app)

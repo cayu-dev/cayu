@@ -293,6 +293,27 @@ class _PromptTransitionIntentLedger(BaseModel):
         )
 
 
+def _give_up_prepared_prompt_transition_intents(checkpoint: dict[str, Any] | None) -> None:
+    """Drop, from the checkpoint a resume is admitted with, the intents of unfinished forks.
+
+    Only for the transaction that also advances the session's run epoch. Creating a
+    descendant reads the intent and the epoch in its own transaction, so either the resume
+    commits first and that fork is refused, or the descendant exists and the resume only
+    drops a record that ``complete_effect`` writes again from it.
+    """
+
+    if checkpoint is None:
+        return
+    ledger = _PromptTransitionIntentLedger.from_checkpoint(checkpoint, required=False)
+    if ledger.has_prepared_intent():
+        ledger.records = {
+            key: record
+            for key, record in ledger.records.items()
+            if record.status is not _PromptTransitionIntentStatus.PREPARED
+        }
+        ledger.store_in(checkpoint)
+
+
 def _reject_prepared_prompt_transition_intent(
     checkpoint: dict[str, Any] | None,
 ) -> None:
@@ -302,8 +323,9 @@ def _reject_prepared_prompt_transition_intent(
     )
     if ledger.has_prepared_intent():
         raise RuntimeError(
-            "Session has a prepared prompt-anatomy succession intent. Retry the exact "
-            "fork request before continuing or compacting the source session."
+            "Session has a prepared prompt-anatomy succession intent: a fork of it was "
+            "started and did not finish. Resume the session to give that fork up, or send "
+            "the exact fork request again to finish it."
         )
 
 

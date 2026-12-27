@@ -4219,7 +4219,7 @@ class SessionEngine(BeforeStopPolicies):
                 raise RuntimeError(
                     f"Session has an active durable operation: {active_operation_id}"
                 )
-            _prompt_transition._reject_prepared_prompt_transition_intent(updated_checkpoint)
+            _prompt_transition._give_up_prepared_prompt_transition_intents(updated_checkpoint)
             if (
                 pending_approval_reader.pending_approval_from_checkpoint(
                     updated_checkpoint,
@@ -5174,6 +5174,9 @@ class SessionEngine(BeforeStopPolicies):
             newer = _session_checkpoint_admission._newer_resume_profile(loaded_session, checkpoint)
             if newer is not None:
                 raise SessionRunFenced("A newer run claimed the session during resume.")
+            # Admission compares and patches what the store holds. An intent whose child
+            # appeared since the reconciliation above is completed only in this copy.
+            stored_checkpoint = checkpoint
             checkpoint = await reconcile_prompts(checkpoint, persist=False)
             predecessor = active_invocation_execution_profile_from_checkpoint(checkpoint)
             require_foreground_checkpoint(loaded_session, checkpoint)
@@ -5278,7 +5281,7 @@ class SessionEngine(BeforeStopPolicies):
                 expected_session_instance_id=loaded_session.instance_id,
                 expected_statuses=preparation.admission_statuses(),
                 expected_run_epoch=loaded_session.run_epoch,
-                expected_checkpoint_sha256=invocation_checkpoint_state_sha256(checkpoint),
+                expected_checkpoint_sha256=invocation_checkpoint_state_sha256(stored_checkpoint),
                 target_active_profile=target_active_profile,
                 configuration=invocation_configuration(
                     request,
@@ -5288,7 +5291,9 @@ class SessionEngine(BeforeStopPolicies):
                     retry_policy=self._effective_retry_policy(request.retry_policy),
                 ),
                 checkpoint_patch=InvocationCheckpointPatch(
-                    mutation=runtime_publication_checkpoint_mutation(checkpoint, claimed_checkpoint)
+                    mutation=runtime_publication_checkpoint_mutation(
+                        stored_checkpoint, claimed_checkpoint
+                    )
                 ),
                 tool_capability_ceiling=effective_tool_capability_ceiling,
                 interaction_started_event=interaction_started_event,

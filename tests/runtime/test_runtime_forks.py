@@ -639,17 +639,6 @@ def test_prompt_anatomy_fork_recovers_durable_intent_after_process_death(
         restarted_app.register_agent(
             AgentSpec(name="assistant", model="fake-model", system_prompt="child prompt")
         )
-        with pytest.raises(RuntimeError, match="prepared prompt-anatomy succession intent"):
-            await collect_resume_events(
-                restarted_app,
-                ResumeRequest(
-                    session_id=source.id,
-                    messages=[Message.text("user", "advance before retry")],
-                ),
-            )
-        fenced_source = await reopened.load(source.id)
-        assert fenced_source is not None
-        assert fenced_source.status is SessionStatus.COMPLETED
         assert [
             message.content[0].text for message in await reopened.load_transcript(source.id)
         ] == ["parent prompt", "memory"]
