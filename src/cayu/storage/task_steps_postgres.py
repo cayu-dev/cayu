@@ -13,11 +13,13 @@ from cayu.storage._task_step_schema import (
     TASK_STEPS_TABLE,
 )
 from cayu.tasks.steps import (
+    TASK_STEP_KEY_MAX_BYTES,
     TaskStepRecord,
+    TaskStepResultTooLarge,
     TaskStepSize,
     TaskStepStore,
-    encode_task_step_result,
     optional_task_step_key,
+    prepare_task_step_result,
     task_step_ids,
     task_step_key,
     task_step_list_limit,
@@ -25,6 +27,12 @@ from cayu.tasks.steps import (
     task_step_saved_at_ms,
     task_step_size,
 )
+
+# PostgreSQL allocates at most 1 GiB less one byte at once (its MaxAllocSize), which bounds a
+# field and the message that carries it. The two keys travel in that message, and its framing
+# takes less than another key. Past it the server doesn't answer: it closes the connection,
+# which looks like an outage, so the size is checked before sending.
+_RESULT_MAX_BYTES = 0x3FFFFFFF - 3 * TASK_STEP_KEY_MAX_BYTES
 
 _SELECT = f"SELECT task_id, step, result_json, saved_at_ms FROM {TASK_STEPS_TABLE}"
 
@@ -49,7 +57,15 @@ class PostgresTaskStepStore(_PostgresStoreBase, TaskStepStore):
 
     async def save_step(self, task_id: str, step: str, result: Any) -> TaskStepRecord:
         key = task_step_ids(task_id, step)
-        encoded = encode_task_step_result(result)
+        encoded, size = await prepare_task_step_result(result)
+        if size > _RESULT_MAX_BYTES:
+            raise TaskStepResultTooLarge(
+                task_id=key[0],
+                step=key[1],
+                result_bytes=size,
+                limit_owner="PostgreSQL",
+                limit_bytes=_RESULT_MAX_BYTES,
+            )
         saved_at_ms = task_step_saved_at_ms()
         insert = (
             f"INSERT INTO {TASK_STEPS_TABLE} AS existing "

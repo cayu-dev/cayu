@@ -3,13 +3,14 @@
  * when that step is. A claim is what the handler saved before an outside effect; one
  * without a result says nobody knows whether the effect happened.
  */
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronRight } from "lucide-react"
 import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { ApiClientError } from "@/lib/api"
+import { downloadBlob } from "@/lib/download-blob"
 import type { TaskStepSummary } from "@/lib/generated/server-api"
-import { fetchTaskStep, fetchTaskSteps } from "../api/tasks"
+import { fetchTaskStep, fetchTaskStepFile, fetchTaskSteps } from "../api/tasks"
 import { TASK_POLL_MS } from "../app/task-polling"
 import { ErrorState } from "./common"
 import { ValueView } from "./session/value-view"
@@ -20,6 +21,13 @@ const CHEVRON = "size-4 shrink-0 text-muted-foreground transition-transform"
 
 const size = (bytes: number) =>
   bytes < 1024 ? `${bytes} bytes` : `${Math.round(bytes / 1024).toLocaleString("en-US")} KB`
+
+/**
+ * The view draws every value as elements of its own, so a larger result, which can be
+ * hundreds of megabytes, is downloaded instead. This is the size of Cayu's other JSON
+ * records that the view shows whole.
+ */
+const SHOWN_BYTES = 256 * 1024
 
 const stepsKey = (taskId: string) => ["tasks", taskId, "steps"]
 
@@ -72,12 +80,32 @@ function Step({
         <div className="border-t border-border px-3 py-3">
           {claim ? (
             <ValueView label={null} value={{ token: claim.token, data: claim.data }} />
+          ) : (item.result_bytes ?? 0) > SHOWN_BYTES ? (
+            <LargeResult taskId={taskId} step={item.step} bytes={item.result_bytes ?? 0} />
           ) : (
             <StepResult taskId={taskId} step={item.step} savedAt={item.saved_at} />
           )}
         </div>
       )}
     </details>
+  )
+}
+
+function LargeResult({ taskId, step, bytes }: { taskId: string; step: string; bytes: number }) {
+  const download = useMutation({
+    mutationFn: async () => {
+      const file = await fetchTaskStepFile(taskId, step)
+      downloadBlob(file, `${step.replaceAll(/[^\w.-]+/g, "-")}.json`)
+    },
+  })
+  return (
+    <div className="space-y-2 text-sm">
+      <p>This result is {size(bytes)}, too large to show here.</p>
+      <Button variant="outline" disabled={download.isPending} onClick={() => download.mutate()}>
+        {download.isPending ? "Downloading…" : "Download JSON"}
+      </Button>
+      {download.error && <ErrorState error={download.error} />}
+    </div>
   )
 }
 

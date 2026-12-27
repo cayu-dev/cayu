@@ -61,8 +61,8 @@ def sqlite_task_step_sizes_query(library: tuple[int, ...] = sqlite3.sqlite_versi
     it, and still doesn't return it.
 
     ``saved_at_ms`` stands after the result in the row, so SQLite walks a large result's
-    pages to reach it. At most that is a page of results at their size limit, read from
-    the file but not copied, parsed or returned.
+    pages to reach it: a list reads a page's results from the file, and doesn't copy,
+    parse or return them.
     """
 
     measured = (

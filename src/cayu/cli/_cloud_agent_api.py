@@ -194,15 +194,18 @@ class CayuApi:
         *,
         query: Mapping[str, str | Sequence[str]] | None = None,
         resource: str,
+        any_size: bool = False,
     ) -> Any:
         """GET ``path`` under the API and return its JSON body.
 
         ``resource`` names what is read in messages, for example ``"tasks"``. A route the
         server doesn't serve raises ``CayuApiError("unsupported")``; a route's own 404
-        raises ``CayuApiNotFound``.
+        raises ``CayuApiNotFound``. ``any_size`` reads an answer over ``MAX_RESPONSE_BYTES``
+        too: one record that can be as large as its store holds, which no narrower request
+        returns in parts.
         """
 
-        return self._request("GET", path, query, None, resource)
+        return self._request("GET", path, query, None, resource, any_size)
 
     def post(
         self,
@@ -280,14 +283,15 @@ class CayuApi:
         query: Mapping[str, str | Sequence[str]] | None,
         body: Mapping[str, Any] | None,
         resource: str,
+        any_size: bool = False,
     ) -> Any:
         if self._base is not None:
-            return self._read(method, self._base, path, query, body, resource)
+            return self._read(method, self._base, path, query, body, resource, any_size)
         missing: list[str] = []
         method_refused = False
         for base in self._candidates:
             try:
-                answer = self._read(method, base, path, query, body, resource)
+                answer = self._read(method, base, path, query, body, resource, any_size)
             except _RouteMissing as exc:
                 missing.append(f"{base}/")
                 method_refused = method_refused or exc.status_code == 405
@@ -325,6 +329,7 @@ class CayuApi:
         query: Mapping[str, str | Sequence[str]] | None,
         body: Mapping[str, Any] | None,
         resource: str,
+        any_size: bool = False,
     ) -> Any:
         deadline = self._monotonic() + self._wake_timeout_seconds
         replaced = False
@@ -333,12 +338,13 @@ class CayuApi:
                 self._refresh_authorization()
             try:
                 response = self._bounded_request(
-                    method, self._origin + base + path, query, body, resource
+                    method, self._origin + base + path, query, body, resource, any_size=any_size
                 )
             except httpx.TimeoutException as exc:
-                raise CayuApiError(
-                    "timeout", f"{self.description} did not answer in time."
-                ) from exc
+                message = f"{self.description} did not answer in time."
+                if any_size:
+                    message += " A large record takes longer; wait for it with --timeout-seconds."
+                raise CayuApiError("timeout", message) from exc
             except httpx.HTTPError as exc:
                 raise CayuApiError(
                     "unreachable", f"Could not connect to {self.description.lower()}."
@@ -429,8 +435,10 @@ class CayuApi:
         resource: str,
         *,
         headers: Mapping[str, str] | None = None,
+        any_size: bool = False,
     ) -> httpx.Response:
-        """Send one request, reading at most ``MAX_RESPONSE_BYTES`` of its (decoded) answer."""
+        """Send one request, reading at most ``MAX_RESPONSE_BYTES`` of its (decoded) answer,
+        or with ``any_size`` all of it."""
 
         with self._client().stream(
             method,
@@ -439,10 +447,13 @@ class CayuApi:
             json=None if body is None else dict(body),
             headers=self._headers if headers is None else headers,
         ) as response:
-            return self._read_whole(response, resource, limit=MAX_RESPONSE_BYTES)
+            limit = None if any_size else MAX_RESPONSE_BYTES
+            return self._read_whole(response, resource, limit=limit)
 
-    def _read_whole(self, response: httpx.Response, resource: str, *, limit: int) -> httpx.Response:
-        """The streamed ``response`` read into memory, at most ``limit`` bytes.
+    def _read_whole(
+        self, response: httpx.Response, resource: str, *, limit: int | None
+    ) -> httpx.Response:
+        """The streamed ``response`` read into memory, at most ``limit`` bytes (``None``: all).
 
         Callers pass ``MAX_RESPONSE_BYTES`` as they run, so a patch of it reaches them.
         """
@@ -450,7 +461,7 @@ class CayuApi:
         received = bytearray()
         for chunk in response.iter_bytes():
             received.extend(chunk)
-            if len(received) > limit:
+            if limit is not None and len(received) > limit:
                 raise CayuApiError(
                     "too_large",
                     f"{self.description}'s answer for {resource} is larger than the CLI "
@@ -677,8 +688,9 @@ class DeferredCayuApi(CayuApi):
         *,
         query: Mapping[str, str | Sequence[str]] | None = None,
         resource: str,
+        any_size: bool = False,
     ) -> Any:
-        return self._api().get(path, query=query, resource=resource)
+        return self._api().get(path, query=query, resource=resource, any_size=any_size)
 
     def post(
         self,

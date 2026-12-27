@@ -40,7 +40,7 @@ import {
   Section,
   useEvalAccess,
 } from "./shared"
-import { downloadBlob } from "./technical-details"
+import { downloadBlob } from "@/lib/download-blob"
 
 export function EvalSuiteViewPage() {
   const { suiteId } = useParams({ strict: false }) as { suiteId: string }

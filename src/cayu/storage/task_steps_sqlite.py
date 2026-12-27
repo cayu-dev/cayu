@@ -20,10 +20,11 @@ from cayu.storage._task_step_schema import (
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks.steps import (
     TaskStepRecord,
+    TaskStepResultTooLarge,
     TaskStepSize,
     TaskStepStore,
-    encode_task_step_result,
     optional_task_step_key,
+    prepare_task_step_result,
     task_step_ids,
     task_step_key,
     task_step_list_limit,
@@ -106,7 +107,7 @@ class SQLiteTaskStepStore(TaskStepStore):
 
     async def save_step(self, task_id: str, step: str, result: Any) -> TaskStepRecord:
         key = task_step_ids(task_id, step)
-        encoded = encode_task_step_result(result)
+        encoded, size = await prepare_task_step_result(result)
 
         def save(connection: sqlite3.Connection) -> TaskStepRecord:
             with sqlite_connection._transaction(connection):
@@ -120,7 +121,18 @@ class SQLiteTaskStepStore(TaskStepStore):
                 ).fetchone()
             return task_step_record(*row)
 
-        return await self._run(save)
+        try:
+            return await self._run(save)
+        except sqlite3.DataError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_TOOBIG:
+                raise
+            raise TaskStepResultTooLarge(
+                task_id=key[0],
+                step=key[1],
+                result_bytes=size,
+                limit_owner="this SQLite database",
+                limit_bytes=self._connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH),
+            ) from exc
 
     async def list_steps(
         self, task_id: str, *, after: str | None = None, limit: int = 100

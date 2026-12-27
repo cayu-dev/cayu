@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-from fastapi import HTTPException, Query
+from fastapi import HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from cayu._resource_access_errors import ResourceAccessDenied
@@ -386,7 +387,13 @@ def register_task_controls_routes(
         if record is None:
             raise HTTPException(404, TASK_STEP_MISSING)
         require_shown(task_id, step)
-        return record.model_copy(update={"result": cayu_app.redact_json(record.result)})
+
+        def answer() -> str:
+            shown = record.model_copy(update={"result": cayu_app.redact_json(record.result)})
+            return shown.model_dump_json()
+
+        # Redacted and encoded in a thread, since a result can be as large as the store holds.
+        return Response(await asyncio.to_thread(answer), media_type="application/json")
 
     @router.get(
         "/tasks/counts/check",

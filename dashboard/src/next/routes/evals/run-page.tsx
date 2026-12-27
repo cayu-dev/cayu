@@ -1,3 +1,4 @@
+import { downloadBlob } from "@/lib/download-blob"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams, useSearch } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
@@ -61,7 +62,6 @@ import {
   Verdict,
 } from "./shared"
 import {
-  downloadBlob,
   OutcomeDimensionsGrid,
   PresentedAssertions,
   ResultInspector,

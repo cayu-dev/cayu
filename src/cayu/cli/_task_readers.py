@@ -660,7 +660,9 @@ class ApiTaskReader:
 
         query = {"task_id": task_id, "step": step}
         try:
-            body = self._api.get("/task-steps/result", query=query, resource="task steps")
+            body = self._api.get(
+                "/task-steps/result", query=query, resource="task steps", any_size=True
+            )
         except CayuApiNotFound as exc:
             if exc.detail == TASK_STEP_MISSING:
                 return None

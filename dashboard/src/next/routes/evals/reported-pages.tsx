@@ -35,7 +35,7 @@ import {
   Section,
   useEvalAccess,
 } from "./shared"
-import { downloadBlob } from "./technical-details"
+import { downloadBlob } from "@/lib/download-blob"
 
 type PageState = {
   cursor?: string

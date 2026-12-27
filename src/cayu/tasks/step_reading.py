@@ -2,8 +2,7 @@
 `cayu task steps`.
 
 A page names each step with when it was saved and how large its result is, never the
-result itself, since a page of full results can be a thousand times
-:data:`~cayu.tasks.steps.TASK_STEP_RESULT_MAX_BYTES`. The claims
+result itself, since one result can be as large as the store holds. The claims
 :meth:`~cayu.tasks.steps.TaskSteps.begin` saves are listed under the step they claim, with
 whether a result followed.
 """

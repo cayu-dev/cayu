@@ -826,9 +826,18 @@ async def handle_task(app, task, worker_id):
 `steps.run(name, fn)` returns the saved result when the step has one and
 otherwise calls `fn` (sync or async), saves what it returns and returns that.
 The first saved result for a step wins, so two runs racing on one step agree.
-Results are JSON values of at most 256 KiB; save a reference such as an
-artifact id or a commit sha for anything larger. An exception saves nothing,
-and `steps.forget(name)` deletes one step so the next run repeats it.
+An exception saves nothing, and `steps.forget(name)` deletes one step so the next run
+repeats it.
+
+A result is any JSON value, kept whole with its step and read back whole. Cayu sets no
+limit on its size; the database does. SQLite holds 1,000,000,000 bytes in one value unless
+its build or the application lowers that, and PostgreSQL just under 1 GiB. A larger result
+raises `TaskStepResultTooLarge`, which names the step, the size and whose limit it is, and
+saves nothing. Save such a result as a file or an artifact and return its reference. That
+also suits a large result that later steps rarely need, because each run reads the whole
+result again. Don't change the value before `run` or `save` returns: it is encoded in a
+thread. The `data` of a claim is metadata, not a result, and stays within 256 KiB, because
+every list of a task's steps shows its claims whole.
 
 An application on the stores of `open_application_stores` has
 `app.task_step_store` with no wiring: it is in the task store's database and, on
@@ -853,7 +862,7 @@ same sources as `cayu task show`. `GET /api/task-steps?task_id=ID` returns the l
 pages, without results, and `GET /api/task-steps/result?task_id=ID&step=NAME` one step with
 its result; both answer 404 when the app keeps no step store. A list with a step whose name
 holds one of the app's secrets is refused with 409. The dashboard's task page has
-them under Steps.
+them under Steps, where a result over 256 KB is offered as a download instead of shown.
 
 ### Report progress
 

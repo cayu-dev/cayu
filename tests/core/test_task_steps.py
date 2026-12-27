@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import threading
 from datetime import datetime
 from uuid import uuid4
 
 import pytest
 
+from cayu._validation import DURABLE_METADATA_LIMITS, DurableValueError
 from cayu.storage import SQLiteTaskStepStore, SQLiteTaskStore
 from cayu.storage import migrations as schema
 from cayu.storage._task_step_schema import (
@@ -19,7 +21,6 @@ from cayu.storage._task_step_schema import (
 )
 from cayu.tasks import (
     TASK_STEP_NOT_DONE,
-    TASK_STEP_RESULT_MAX_BYTES,
     InMemoryTaskStepStore,
     TaskCreate,
     TaskStepClaim,
@@ -31,7 +32,7 @@ from cayu.tasks import (
     requeue_restartable_task,
     task_steps,
 )
-from cayu.tasks.steps import task_step_result_bytes
+from cayu.tasks.steps import TaskStepResultTooLarge, task_step_result_bytes
 
 pytestmark = pytest.mark.anyio
 
@@ -144,7 +145,7 @@ async def test_sizes_are_those_of_the_results_a_list_would_return(open_store) ->
     claim = {"token": "t", "data": {"note": "\u00fc\u20ac"}}
     saved = {
         "result": {"rows": [1, 2.5, None, True], "text": 'quote " \u20ac \U0001f600'},
-        "large": "x" * (TASK_STEP_RESULT_MAX_BYTES - 2),
+        "large": "x" * 1_000_000,
         "null": None,
         "claimed and done \u20ac": "done",
         "cayu:claim:claimed and done \u20ac": claim,
@@ -264,14 +265,64 @@ async def test_delete_one_step_or_every_step_of_a_task(open_store) -> None:
     assert (await store.save_step("task-d", "a", "again")).result == "again"
 
 
-async def test_results_are_bounded_and_must_be_json(open_store) -> None:
-    store = open_store()
-    with pytest.raises(ValueError):
-        await store.save_step("task-big", "step", "x" * TASK_STEP_RESULT_MAX_BYTES)
-    assert await store.load_step("task-big", "step") is None
-    fits = "x" * (TASK_STEP_RESULT_MAX_BYTES - 2)  # two bytes for the JSON quotes
-    assert (await store.save_step("task-big", "step", fits)).result == fits
+async def test_a_large_result_is_saved_and_read_back_whole(open_store, monkeypatch) -> None:
+    from cayu.tasks import steps as steps_module
 
+    # Over 16 MiB, and more JSON values than any document Cayu bounds holds.
+    rows = [{"id": number, "text": "\u20ac" * 24} for number in range(180_000)]
+    encoded_in = []
+    encode = steps_module.task_step_result_bytes
+
+    def recorded(result):
+        encoded_in.append(threading.get_ident())
+        return encode(result)
+
+    monkeypatch.setattr(steps_module, "task_step_result_bytes", recorded)
+    steps = task_steps(open_store(), "task-large")
+    assert await steps.run("rows", lambda: rows) == rows
+    assert encoded_in and threading.get_ident() not in encoded_in
+    reopened = task_steps(open_store(), "task-large")
+    assert await reopened.run("rows", lambda: pytest.fail("ran again")) == rows
+    [listed] = await open_store().list_step_sizes("task-large")
+    assert listed.result_bytes == len(encode(rows)) > 16 * 1024 * 1024
+    assert await reopened.clear() == 1
+
+
+async def test_the_databases_own_limit_refuses_a_result_and_saves_nothing(
+    open_store, monkeypatch
+) -> None:
+    from cayu.storage import task_steps_postgres
+
+    store = open_store()
+    if isinstance(store, InMemoryTaskStepStore):
+        pytest.skip("Memory has no limit of its own.")
+    if isinstance(store, SQLiteTaskStepStore):
+        store._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 100_000)
+        owner = "this SQLite database"
+    else:
+        monkeypatch.setattr(task_steps_postgres, "_RESULT_MAX_BYTES", 100_000)
+        owner = "PostgreSQL"
+    steps = task_steps(store, "task-over")
+    with pytest.raises(TaskStepResultTooLarge, match=f"{owner} holds at most 100,000 bytes") as no:
+        await steps.run("export", lambda: "\u20ac" * 40_000)
+    refused = no.value
+    assert (refused.task_id, refused.step) == ("task-over", "export")
+    assert (refused.result_bytes, refused.limit_bytes) == (120_002, 100_000)
+    assert await store.list_steps("task-over") == []
+    # The store still works, and the step runs again.
+    assert await steps.run("export", lambda: {"path": "export.json"}) == {"path": "export.json"}
+
+
+async def test_a_claims_data_is_bounded_as_metadata(open_store) -> None:
+    steps = task_steps(open_store(), "task-claim-data")
+    with pytest.raises(DurableValueError):
+        await steps.begin("pay", "x" * DURABLE_METADATA_LIMITS.max_bytes)
+    assert await steps.claim("pay") is None
+    assert (await steps.begin("pay", "x" * 1000)).acquired
+
+
+async def test_results_must_be_json(open_store) -> None:
+    store = open_store()
     for value in (float("nan"), {1, 2}, ("tu", "ple"), object(), {1: "non-string key"}):
         with pytest.raises((TypeError, ValueError)):
             await store.save_step("task-bad", "step", value)

@@ -8,7 +8,7 @@ import { evalErrorMessage, preflightEvalCorpusFile, shortEvalIdentity } from "@/
 import { formatBytes, formatDateTime } from "@/lib/format"
 import { NavLink } from "../common"
 import { LoadState, Pages, Section } from "./shared"
-import { downloadBlob } from "./technical-details"
+import { downloadBlob } from "@/lib/download-blob"
 
 export function CorpusSettings({
   targetKey,

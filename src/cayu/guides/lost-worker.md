@@ -315,8 +315,10 @@ async def handle_task(app, task, worker_id):
 
 `steps.run(name, fn)` returns the saved result when the step has one, and
 otherwise calls `fn` (sync or async), saves what it returns and returns it. The
-first saved result for a step wins. Results are JSON values of at most 256 KiB;
-save a reference such as an artifact id or a commit sha for anything bigger.
+first saved result for a step wins. A result is any JSON value the database can hold
+in one piece (about 1 GB on SQLite and PostgreSQL), read back whole; a larger one raises
+`TaskStepResultTooLarge` and saves nothing. Return a reference such as an artifact id
+for one that large, or for a big one that later steps rarely need.
 A generated project has `app.task_step_store` with no wiring:
 `open_application_stores(...)` builds it in the task store's database (on
 PostgreSQL's shared pool, so it adds no connections), and a `CayuApp` built on

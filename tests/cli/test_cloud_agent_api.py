@@ -36,6 +36,8 @@ def test_client_bounds_answers(monkeypatch) -> None:
     with pytest.raises(CayuApiError, match="larger than the CLI reads") as raised:
         _api(handler).get("/sessions/s/events", resource="session events")
     assert raised.value.category == "too_large"
+    # One record that can be as large as its store holds is read whole.
+    assert _api(handler).get("/task-steps/result", resource="task steps", any_size=True)
 
 
 def test_client_reads_compressed_answers() -> None:

@@ -11,6 +11,7 @@ import type {
   TaskStepPage,
   TaskStepRecord,
 } from "@/lib/generated/server-api"
+import { requestResponse } from "@/lib/api"
 import { json as read } from "./http"
 
 export type TaskIndexQuery = {
@@ -46,6 +47,9 @@ export const fetchTaskSteps = (id: string, after?: string, signal?: AbortSignal)
   read<TaskStepPage>(`/task-steps${taskQueryString({ task_id: id, after })}`, { signal })
 export const fetchTaskStep = (id: string, step: string, signal?: AbortSignal) =>
   read<TaskStepRecord>(`/task-steps/result${taskQueryString({ task_id: id, step })}`, { signal })
+/** The step's record as the server sends it: parsing would round integers past 2^53. */
+export const fetchTaskStepFile = async (id: string, step: string) =>
+  (await requestResponse(`/task-steps/result${taskQueryString({ task_id: id, step })}`)).blob()
 /** The most ids one `GET /tasks?ids=` request reads. */
 export const TASK_BATCH_MAX = 100
 export const fetchTasksByIds = (ids: string[], signal?: AbortSignal) =>

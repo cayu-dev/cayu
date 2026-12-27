@@ -20,7 +20,7 @@ import { formatDateTime } from "@/lib/format"
 import { nativeRunSelector, runViewRoute } from "../../app/eval-view-model"
 import { NavLink } from "../common"
 import { LoadState, Pages, Section } from "./shared"
-import { downloadBlob } from "./technical-details"
+import { downloadBlob } from "@/lib/download-blob"
 
 export function ScenarioSettings({
   targetKey,

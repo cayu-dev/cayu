@@ -354,7 +354,7 @@ export function queryString(query: Record<string, unknown> = {}): string {
   return encoded ? `?${encoded}` : ""
 }
 
-async function requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
+export async function requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers)
   if (!headers.has("Accept")) {
     headers.set("Accept", "application/json")
