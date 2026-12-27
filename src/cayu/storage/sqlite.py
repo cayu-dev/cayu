@@ -416,6 +416,7 @@ from cayu.sessions.recovery import (
     _require_live_incomplete_recovery_claim_for_run_epoch_transfer,
 )
 from cayu.sessions.requests import (
+    KEYED_EVENT_ID_PREFIX,
     KEYED_RESUME_EVENT_ID_PREFIX,
     RunRequest,
     _copy_optional_tool_capability_ceiling,
@@ -1137,6 +1138,12 @@ _FORK_EVIDENCE_RETENTION_SQL = f"""
               {", ".join(f"{_FORK_EVENT_ID_SQL} || '{x}'" for x in FORK_EVIDENCE_EVENT_SUFFIXES)}
           )
     )
+"""
+
+
+# A second call with the same key returns the event itself, so its key alone wouldn't do.
+_KEYED_EVENT_RETENTION_SQL = f"""
+    AND cayu_events.event_id NOT GLOB '{KEYED_EVENT_ID_PREFIX}*'
 """
 
 
@@ -7500,6 +7507,7 @@ class SQLiteSessionStore(
         to validate exact retry and negative inheritance authority.
         A resume's idempotency key outlives its pruned start event as a session
         operation, which goes on refusing that key a second run.
+        A custom event that was emitted with an idempotency key is retained.
         Queue lifecycle events and their sequence/side-effect records are retained
         while the event-owned session and queue identity still name a queue row,
         including terminal rows. Queue JSON is not parsed to establish this pin.
@@ -7524,6 +7532,7 @@ class SQLiteSessionStore(
                           AND event_type NOT IN (?, ?, ?, ?)
                           {_SESSION_MESSAGE_EVENT_RETENTION_SQL}
                           {_FORK_EVIDENCE_RETENTION_SQL}
+                          {_KEYED_EVENT_RETENTION_SQL}
                           AND NOT EXISTS (
                               SELECT 1
                               FROM cayu_persisted_event_side_effects AS delivery
@@ -7620,6 +7629,7 @@ class SQLiteSessionStore(
                           AND event_type NOT IN (?, ?, ?, ?)
                           {_SESSION_MESSAGE_EVENT_RETENTION_SQL}
                           {_FORK_EVIDENCE_RETENTION_SQL}
+                          {_KEYED_EVENT_RETENTION_SQL}
                           AND NOT EXISTS (
                               SELECT 1
                               FROM cayu_persisted_event_side_effects AS delivery

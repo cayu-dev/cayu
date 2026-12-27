@@ -85,8 +85,9 @@ class _TrackingHookRuntime:
         session_id: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Event:
-        del session_id, event_type, payload
+        del session_id, event_type, payload, idempotency_key
         self.emit_called = True
         raise AssertionError("Reserved event reached the hook runtime.")
 

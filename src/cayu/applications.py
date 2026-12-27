@@ -75,7 +75,6 @@ from cayu._task_wait import collect_failures, combine_drain_results, wait_until_
 from cayu._validation import (
     canonical_bounded_durable_json_bytes,
     canonical_durable_json_bytes,
-    copy_json_value,
     copy_label_map,
     require_clean_nonblank,
     require_durable_clean_nonblank,
@@ -316,7 +315,6 @@ from cayu.events import (
     EventType,
     event_durable_sequence,
     event_with_durable_sequence,
-    validate_public_custom_event_type,
 )
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
@@ -373,6 +371,7 @@ from cayu.resource_access import (
     ResourceSessionStream,
     runtime_stream_entrance,
 )
+from cayu.runtime import _hook_actions
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime import _stored_approval as stored_approvals
@@ -8671,14 +8670,11 @@ class CayuApp(
         session_id: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Event:
-        event_type = validate_public_custom_event_type(event_type)
-        event = Event(
-            type=event_type,
-            session_id=session_id,
-            payload=copy_json_value(payload or {}, "payload"),
+        emitted = await _hook_actions.emit_hook_event(
+            self._event_writer, self.session_store, session_id, event_type, payload, idempotency_key
         )
-        emitted = await self._event_writer.emit(event)
         return await self._project_emitted_event_for_public_api(emitted)
 
     @_admitted_entrance

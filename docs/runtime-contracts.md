@@ -7590,8 +7590,10 @@ contributor.
 
 - `context.fork_session(...)` of another session: use the key as the `session_id`. The second call returns the first fork.
 - `context.dispatch(...)`: use it as the `dispatch_id`. A `TaskStoreDispatcher` queues the work once. The default `InlineDispatcher`, and `context.dispatch_inline(...)`, don't look at it and run the work again.
-- `context.create_task(...)`: use it as the `task_id`. The second call raises `ValueError` because the task exists. Catch it: an error that leaves the hook ends in `hook.failed`, and the hook's change to the result is lost.
-- `context.emit_custom_event(...)` has no key, so the event can be there twice. Put the key in its payload, so that a reader can tell.
+- `context.create_task_once(...)`: use it as the request's `retry_key`. The second call returns the first task. `context.create_task(...)` with a fixed `task_id` creates one task too, but its second call raises `ValueError`.
+- `context.emit_custom_event(...)`: pass it as `idempotency_key`. The second call returns the first event, whatever payload it has. Pruning events leaves such an event in place.
+
+Catch the errors you expect: one that leaves the hook ends in `hook.failed`, and the hook's change to the result is lost.
 
 Hook helper side effects are persisted and sent to event sinks; the parent run stream yields the hook telemetry events. Hook-emitted custom events must use the `custom.` namespace. The `custom.cayu.*` namespace is reserved for Cayu-owned protocols and is rejected consistently at hook, workflow, and public runtime batch-emission seams before persistence. A hook that attempts the reserved namespace follows ordinary hook-failure behavior: Cayu records `hook.failed`, persists no forged event, and leaves the underlying terminal or tool outcome unchanged. `CayuApp(runtime_hooks=[...])` registers app-level hooks for global middleware, while `register_agent(..., runtime_hooks=[...])` registers hooks that run only for that agent. App-level hooks run before agent-level hooks. Hooks that fork and dispatch follow-up sessions should still guard on session metadata, task type, or another app-owned marker when they can process their own follow-up sessions. This lets apps implement follow-up work such as “fork this completed builder session and dispatch a knowledge-extraction task” without making fork, task, or dispatch mean the same thing.
 
@@ -10721,7 +10723,9 @@ SQLite's `prune_events(...)` and `compact_transcript(...)` are deliberately
 conservative around runtime publications. The latest active or paused
 interaction-lifecycle record remains pinned until a terminal lifecycle event
 replaces it. The start event of a resume admitted under an idempotency key stays
-as long as its session, because it is what refuses that key a second run. An active model-completion stage, checkpoint-backed pending tool
+as long as its session, because it is what refuses that key a second run.
+A custom event emitted under an idempotency key stays too, because a second call returns it.
+An active model-completion stage, checkpoint-backed pending tool
 round, or immutable publication receipt pins the affected recovery material and
 makes the relevant maintenance operation return zero for that session. An active
 model-target projection run likewise pins the transcript. Its marker uses the

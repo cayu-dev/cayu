@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -25,7 +25,9 @@ from cayu.sessions.records import Session
 from cayu.sessions.requests import ForkSessionRequest, copy_fork_session_request
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.dispatch import DispatchHandle, DispatchRequest, copy_dispatch_handle
+from cayu.tasks.once import TaskOnce, create_task_once
 from cayu.tasks.records import Task, copy_task
+from cayu.tasks.store import TaskStore
 from cayu.tools.base import ToolResult
 
 if TYPE_CHECKING:
@@ -43,6 +45,10 @@ class RuntimeHookPhase(StrEnum):
 
 
 class RuntimeHookRuntime(Protocol):
+    @property
+    def task_store(self) -> TaskStore | None:
+        """The store ``create_task`` writes to."""
+
     def fork_session(self, request: ForkSessionRequest) -> AsyncIterator[Event]:
         """Create a session fork and stream fork events."""
 
@@ -69,8 +75,18 @@ class RuntimeHookRuntime(Protocol):
         session_id: str,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Event:
         """Emit a caller-owned custom event outside ``custom.cayu.*``."""
+
+
+class _HookTasks:
+    """What ``create_task_once`` needs, with creation through the runtime's own checks."""
+
+    def __init__(self, runtime: RuntimeHookRuntime, store: TaskStore) -> None:
+        self.create_task = runtime.create_task
+        self.load_task = store.load_task
+        self.load_task_retry_key = store.load_task_retry_key
 
 
 class _HookActionContext:
@@ -186,19 +202,52 @@ class _HookActionContext:
         )
         return copy_task(task)
 
+    async def create_task_once(self, request: TaskCreate, *, attempts: int = 1) -> TaskOnce:
+        """Queue ``request`` unless its ``retry_key`` already has a task; return the task.
+
+        ``cayu.tasks.create_task_once`` for a hook: a second call of the hook with the same
+        key gets the first task back instead of an error.
+        """
+
+        self._require_publication_actions_allowed()
+        store = self._runtime.task_store
+        if store is None:
+            raise RuntimeError("task_store is required to create tasks.")
+        once = await create_task_once(
+            cast("TaskStore", _HookTasks(self._runtime, store)), request, attempts=attempts
+        )
+        task = once.task
+        self._record_action(
+            "create_task_once",
+            {
+                "task_id": None if task is None else task.id,
+                "type": request.type if task is None else task.type,
+                "created": once.created,
+            },
+        )
+        return once
+
     async def emit_custom_event(
         self,
         event_type: str,
         *,
         session_id: str | None = None,
         payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Event:
+        """Store a custom event.
+
+        With an ``idempotency_key``, a second call with the same key, type and session
+        stores nothing and returns the first event, whatever its payload.
+        """
+
         self._require_publication_actions_allowed()
         event_type = validate_public_custom_event_type(event_type)
         emitted = await self._runtime.emit_hook_event(
             session_id=session_id or self._session.id,
             event_type=event_type,
             payload=payload,
+            idempotency_key=idempotency_key,
         )
         self._record_action(
             "emit_custom_event",

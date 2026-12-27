@@ -676,6 +676,8 @@ def session_input_contract_evidence(
 # The start event of a resume admitted under an idempotency key; its id proves that the key
 # was used. Pruning the event leaves a session operation under the same id.
 KEYED_RESUME_EVENT_ID_PREFIX = "resume_"
+# A custom event that was emitted with an idempotency key.
+KEYED_EVENT_ID_PREFIX = "keyed_"
 
 
 class ResumeRequest(BaseModel):
