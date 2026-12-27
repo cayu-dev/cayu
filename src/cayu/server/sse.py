@@ -145,7 +145,10 @@ def event_to_sse_message(
             max_bytes=max_data_bytes,
             actual_bytes=actual_bytes,
         )
-    return {"id": sse_event_id(event), "data": data}
+    # A session an application named itself may hold a line break, which an ``id:`` can't carry:
+    # sse-starlette 5 ends the stream over it, earlier versions drop it.
+    marker = sse_event_id(event).replace("\r", "").replace("\n", "")
+    return {"id": marker, "data": data}
 
 
 def sse_message_data_bytes(message: dict[str, str]) -> int:

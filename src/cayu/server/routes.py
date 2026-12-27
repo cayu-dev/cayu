@@ -36,7 +36,6 @@ from pydantic import (
     model_validator,
 )
 from sse_starlette.event import ServerSentEvent
-from sse_starlette.sse import EventSourceResponse
 
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH, validate_title
 
@@ -199,6 +198,7 @@ from cayu.server._evaluation_promotion_routes import register_evaluation_promoti
 from cayu.server._evaluation_result_routes import register_evaluation_result_routes
 from cayu.server._evaluation_run_routes import register_evaluation_run_routes
 from cayu.server._event_side_effect_health import EventSideEffectHealthResponse
+from cayu.server._event_stream import EventSourceResponse
 from cayu.server._fork_workspace_routes import register_fork_workspace_routes
 from cayu.server._heavy_reads import HeavyReadLimiter
 from cayu.server._http_json import (
