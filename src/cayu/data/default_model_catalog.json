@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-12-26",
-  "generated_at": "2026-12-26",
+  "catalog_version": "2026-12-27",
+  "generated_at": "2026-12-27",
   "models": [
     {
       "aliases": [],
@@ -1157,7 +1157,7 @@
       "model": "gpt-6.2-sol",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-12-12",
+        "as_of": "2026-12-27",
         "source": "official",
         "url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol.md"
       },
@@ -1189,7 +1189,7 @@
       "model": "gpt-6.3-astra",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-12-11",
+        "as_of": "2026-12-27",
         "source": "official",
         "url": "https://developers.openai.com/api/docs/models/gpt-6.3-astra.md"
       },
