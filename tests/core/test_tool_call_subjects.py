@@ -883,6 +883,25 @@ def test_processes_at_once_raise_one_proposal(session_store_case, stranded) -> N
     assert sessions == ({FIRST, SECOND} if stranded else {FIRST})
 
 
+def test_a_proposal_replaced_while_it_is_read_is_not_the_answer(tmp_path: Path) -> None:
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        await _ask(_app(Pay(), SQLiteSessionStore(path)))
+        slow, other = (_app(PayV2(), SQLiteSessionStore(path)) for _ in range(2))
+        compare = slow._compare_session_execution_profile
+
+        async def replaced_first(*args, **kwargs):
+            slow._compare_session_execution_profile = compare
+            assert (await _ask(other)).session_id == SECOND
+            return await compare(*args, **kwargs)
+
+        slow._compare_session_execution_profile = replaced_first
+        assert (await _ask(slow)).session_id == SECOND
+        assert await _open(slow) == [SECOND]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("decision", ["approve", "deny"])
 def test_a_decision_made_before_the_close_wins(decision, tmp_path: Path) -> None:
     async def scenario():

@@ -52,9 +52,11 @@ async def read_tool_call_proposal(app: CayuApp, session_id: str) -> ToolCallProp
     ):
         # The events tell all of it: what a settled call ordinarily reads as.
         return outcome
+    # Before the checkpoint: when the wait ends during this, that says so, not the refusal.
+    refusal = await approval_refusal(app, session) if pending else None
     checkpoint = await app.session_store.load_checkpoint(session_id) or {}
     if pending and PENDING_TOOL_APPROVAL_CHECKPOINT_KEY in checkpoint:
-        return outcome.model_copy(update={"approval_refusal": await approval_refusal(app, session)})
+        return outcome.model_copy(update={"approval_refusal": refusal})
     record = abandoned_session_from_checkpoint(checkpoint)
     if record is not None:
         session = await app.session_store.load(session_id) or session
