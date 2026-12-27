@@ -8778,6 +8778,7 @@ def _cli_session_client(
         timeout_seconds=arguments.timeout_seconds,
         wake_read_timeout_seconds=_wake_read_timeout(arguments),
         ended_credential=ended,
+        portal_session=True,
     )
 
 

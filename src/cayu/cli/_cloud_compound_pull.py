@@ -435,7 +435,7 @@ def _review(client: CloudApiClient, mission_id: str, change_id: str) -> Mapping[
         if state != "approved" or diff.get("error") == "unverified_controls_consent_required":
             raise ChangePullError(
                 "unverified_controls_consent_required",
-                "Review the complete diff and approve this change in the portal before pulling it. "
+                "Before pulling, use changes approve --acknowledge-unverified at a terminal or approve this change in the portal. "
                 "The Agent's mandatory review rules could not be verified." + note,
             )
     if diff.get("files") is None:

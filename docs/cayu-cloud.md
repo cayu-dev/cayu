@@ -6339,10 +6339,28 @@ only. `changes show` compares the tool registrations observed during inspection,
 including the steps before and after and the reason for each change. Warnings
 appear on standard error. The JSON result retains the evidence Cloud returned.
 
-If Cloud could not verify who must review an action, open the change in the
-portal to inspect the full diff and explicitly approve or reject it. Until
-approval, Cloud withholds the patch from `changes pull`. For repository-built
+If Cloud could not verify who must review an action, sign in as a person with
+`cayu cloud login`. Run `changes show` to see the full review diff and warning
+on standard error. Showing the change records no consent. Inspect which actions
+need approval and who can approve them. To accept the risk that the change
+could bypass mandatory review, use the portal or run this in a terminal.
+
+```console
+cayu cloud compound changes approve MISSION_ID CHANGE_ID --acknowledge-unverified
+```
+
+The command reads the review again, displays the diff and warning, then asks
+you to type `approve`. It sends the fingerprint from that reading. Cloud checks
+it again before accepting. This creates a candidate Release. It approves no
+action. Until approval, Cloud withholds the patch from `changes pull`.
+
+Approval exits with 0 on success and 2 on refusal or cancellation. An API key
+cannot consent. Use a person's login with both input and standard error on a
+terminal, or use the portal. If validation is running, wait and review again.
+If the fingerprint changed, read the new review before deciding. If the Agent
+serves a different Release, start a new mission against it. For repository-built
 Agents, reject an unverified change and request one with verifiable rules.
+
 For an affected target, `deployment promote`, `rollback` and a `deployment retry`
 that would select it repeat the warning. Sign in as a person and check the target
 change. To accept that risk, repeat the command with `--acknowledge-unverified`.
@@ -6354,7 +6372,7 @@ without the flag. If the selected Release has no matching decision, inspect it
 and use `rollback --acknowledge-unverified` on that same Release to record your
 decision before retrying. A change to the selection or fingerprint invalidates it.
 
-If you agree to the control changes too, add `--approve-controls FINGERPRINT`
+For verified control changes, add `--approve-controls FINGERPRINT`
 to `changes approve`. Use the exact `result.control_review.fingerprint` from
 the review. Cloud checks it against the current proposal. Review again when
 the proposal changes. Never use this flag to approve a particular action.

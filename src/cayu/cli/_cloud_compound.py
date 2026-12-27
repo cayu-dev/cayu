@@ -27,6 +27,7 @@ from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here, _query
 from cayu.cli._cloud_compass_findings import DIMENSIONS
 from cayu.cli._cloud_compound_pull import pull_change, review_rule_note
+from cayu.cli._cloud_compound_review import acknowledge_review, show_review
 from cayu.cli._cloud_eval_isolated import _duration
 from cayu.cli._cloud_features import _reworded
 from cayu.cli._cloud_gateway import _page_query, _route_missing
@@ -402,7 +403,11 @@ def add_compound_parser(
     change_actions.add_parser("list", description="The mission's kept changes.").add_argument(
         "mission_id"
     )
-    change_show = change_actions.add_parser("show", description="One kept change.")
+    change_show = change_actions.add_parser(
+        "show",
+        description="Show a kept change. For unverified rules, sign in as a person "
+        "to see the full diff on standard error. Showing it records no decision.",
+    )
     change_show.add_argument("mission_id")
     change_show.add_argument("change_id")
     change_approve = change_actions.add_parser(
@@ -415,7 +420,14 @@ def add_compound_parser(
         type=_positive,
         help="How long the candidate Release can be promoted (default 7 days).",
     )
-    change_approve.add_argument(
+    consent = change_approve.add_mutually_exclusive_group()
+    consent.add_argument(
+        "--acknowledge-unverified",
+        action="store_true",
+        help="Review the full diff and confirm the risk of bypassing mandatory review. "
+        "Requires a signed-in person at a terminal.",
+    )
+    consent.add_argument(
         "--approve-controls",
         type=_control_fingerprint,
         metavar="FINGERPRINT",
@@ -628,7 +640,11 @@ def compound_command(
     change = f"{mission}/changes/{quote(arguments.change_id, safe='')}"
     if arguments.changes_command == "show":
         review = client.request("GET", change)
-        _warn_control_changes(review)
+        evidence = _object(review.get("control_review"))
+        if client.signed_in_person and evidence.get("status") == "unverified":
+            show_review(client, change, arguments.mission_id, arguments.change_id, evidence)
+        else:
+            _warn_control_changes(review)
         return _answer(operation, review)
     if arguments.changes_command == "pull":
         return _answer(
@@ -643,7 +659,12 @@ def compound_command(
         )
     if arguments.changes_command == "approve":
         approval: dict[str, object] = {}
-        if arguments.approve_controls is not None:
+        if arguments.acknowledge_unverified:
+            approval["control_approval"] = acknowledge_review(
+                client, change, arguments.mission_id, arguments.change_id
+            )
+            approval["acknowledge_unverified"] = True
+        elif arguments.approve_controls is not None:
             approval["control_approval"] = arguments.approve_controls
         if arguments.expires_in_seconds is not None:
             approval["expires_in_seconds"] = arguments.expires_in_seconds
@@ -866,7 +887,7 @@ def _warn_control_changes(review: dict[str, Any]) -> None:
         elif review.get("state") == "rejected":
             message = "Mandatory review rules could not be verified. This change was rejected."
         else:
-            message = "Mandatory review rules could not be verified. Review the full diff and approve or reject this change in the portal."
+            message = "Mandatory review rules could not be verified. Sign in as a person to see the full diff, or approve or reject this change in the portal."
         print(f"Warning: {message}{review_rule_note(evidence)}", file=sys.stderr)
         return
     changes = evidence.get("changes")

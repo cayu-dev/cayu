@@ -33,7 +33,40 @@ _SAFE_OBJECT_STORE_ERROR_CODES = frozenset(
         "SignatureDoesNotMatch",
     }
 )
+# The same refusal can appear on the review or arrive while recording the decision.
+CHANGE_REVIEW_REFUSALS = {
+    "change_diff_binary": "The change contains binary data. Submit a text change or reject it.",
+    "change_diff_encoding": "Convert the file to UTF-8 before resubmitting or reject the change.",
+    "change_diff_python_encoding": (
+        "Save the Python file as UTF-8 and fix its coding line before resubmitting."
+    ),
+    "change_diff_rendered_file_limit": (
+        "The displayed file is too large. Split it into smaller changes or reject it."
+    ),
+    "change_diff_rendered_change_limit": (
+        "The displayed change is too large. Split the files across smaller changes or reject it."
+    ),
+    "change_diff_too_large": "The diff exceeds the review limit. Split the change or reject it.",
+    "control_approval_required": (
+        "The current review fingerprint is required. Run changes show again and review "
+        "the current rules before approving."
+    ),
+    "control_approval_stale": (
+        "The rules changed after approval. Reject this change and review a fresh candidate."
+    ),
+    "unverified_controls_consent_required": (
+        "Review the current change with changes show. If the rules are unverified, a person "
+        "must review the diff with changes approve --acknowledge-unverified or in the portal."
+    ),
+    "full_validation_pending": "Validation is still running. Wait for it and review the change again.",
+    "full_validation_refused": "Validation refused this change. Reject it and request a new one.",
+    "unverified_repository_change": (
+        "A repository-built Agent needs verifiable review rules. Reject this change and request "
+        "one with verifiable rules."
+    ),
+}
 _SAFE_API_ERROR_DETAILS = {
+    **{(409, code): message for code, message in CHANGE_REVIEW_REFUSALS.items()},
     (403, "unverified_release_consent_required"): (
         "An API key cannot accept the risk of bypassing mandatory review. Sign in with "
         "`cayu cloud login`, inspect the target and use --acknowledge-unverified if you agree."
@@ -922,6 +955,14 @@ class CloudApiClient:
     ended_credential: Callable[[CloudApiError], Exception] | None = field(
         default=None, repr=False, compare=False
     )
+
+    # A sign-in through the portal has no saved CloudLogin. Cloud checks the actual
+    # identity again before recording a person's decision.
+    portal_session: bool = False
+
+    @property
+    def signed_in_person(self) -> bool:
+        return self.login is not None or self.portal_session
 
     def __post_init__(self) -> None:
         _check_api_url(self.api_url)
