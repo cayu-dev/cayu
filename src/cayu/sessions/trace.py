@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from cayu._event_outcomes import EVENT_OUTCOMES, event_outcome
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.events import Event, EventType
 from cayu.runtime._event_projection import public_event_id, public_event_sequence
@@ -72,6 +73,28 @@ _STARTS: dict[str, tuple[EventType, ...]] = {
     "knowledge": (EventType.KNOWLEDGE_LOOKUP,),
     "wait": (EventType.SESSION_AWAITING_USER_INPUT, EventType.TOOL_CALL_APPROVAL_REQUESTED),
 }
+_ENDS: dict[str, tuple[EventType, ...]] = {
+    "session": (
+        EventType.SESSION_COMPLETED,
+        EventType.SESSION_FAILED,
+        EventType.SESSION_INTERRUPTED,
+    ),
+    "interaction": (
+        EventType.INTERACTION_COMPLETED,
+        EventType.INTERACTION_FAILED,
+        EventType.INTERACTION_INTERRUPTED,
+    ),
+    "model": (EventType.MODEL_COMPLETED, EventType.MODEL_ERROR),
+    "tool": tuple(_TOOL_CALL_TERMINAL_DISPOSITIONS),
+    "exec": (EventType.RUNNER_EXEC_COMPLETED,),
+    "knowledge": (EventType.KNOWLEDGE_LOOKUP,),
+    "wait": (
+        EventType.SESSION_RESUMED,
+        EventType.TOOL_CALL_APPROVED,
+        EventType.TOOL_CALL_APPROVAL_DENIED,
+        EventType.TOOL_CALL_APPROVAL_EXPIRED,
+    ),
+}
 
 
 class TraceReadConflict(ValueError):
@@ -120,56 +143,14 @@ def _path(event: Event) -> list[Key]:
 
 
 def _terminal(kind: str, event: Event) -> str | None:
-    try:
-        event_type = EventType(event.type)
-    except ValueError:
+    if event.type not in _ENDS.get(kind, ()):
         return None
-    if kind == "knowledge" and event_type == EventType.KNOWLEDGE_LOOKUP:
-        return "completed"
     if kind == "wait":
-        return {
-            EventType.SESSION_RESUMED: "completed",
-            EventType.TOOL_CALL_APPROVED: "completed",
-            EventType.TOOL_CALL_APPROVAL_DENIED: "blocked",
-            EventType.TOOL_CALL_APPROVAL_EXPIRED: "blocked",
-        }.get(event_type)
-    if kind == "session":
-        return {
-            EventType.SESSION_COMPLETED: "completed",
-            EventType.SESSION_FAILED: "failed",
-            EventType.SESSION_INTERRUPTED: "interrupted",
-        }.get(event_type)
-    if kind == "interaction":
-        return {
-            EventType.INTERACTION_COMPLETED: "completed",
-            EventType.INTERACTION_FAILED: "failed",
-            EventType.INTERACTION_INTERRUPTED: "interrupted",
-        }.get(event_type)
-    if kind == "model":
-        if event_type == EventType.MODEL_COMPLETED:
-            return "completed"
-        if event_type == EventType.MODEL_ERROR:
-            return "failed"
-    if kind == "tool":
-        if (
-            event_type in _TOOL_CALL_TERMINAL_DISPOSITIONS
-            and event.payload.get("interrupted") is True
-        ):
-            return "interrupted"
-        return _TOOL_CALL_TERMINAL_DISPOSITIONS.get(event_type)
-    if kind == "exec" and event_type == EventType.RUNNER_EXEC_COMPLETED:
-        payload = event.payload
-        if payload.get("cancelled") is True:
-            return "interrupted"
-        if (
-            payload.get("timed_out") is True
-            or (type(payload.get("error_type")) is str and bool(payload["error_type"].strip()))
-            or (type(payload.get("exit_code")) is int and payload["exit_code"] != 0)
-        ):
-            return "failed"
-        if type(payload.get("exit_code")) is int:
-            return "completed"
-    return None
+        # A resume starts a run, and that ends the wait before it.
+        resumed = event.type == EventType.SESSION_RESUMED
+        return "completed" if resumed else EVENT_OUTCOMES[event.type]
+    outcome = event_outcome(event)
+    return None if outcome == "unknown" else outcome
 
 
 @dataclass

@@ -534,7 +534,8 @@ cayu session tools SESSION_ID --interaction-id INTERACTION_ID
 # Each sandbox the session had, whether it is known to be gone, and what came back from it.
 cayu session environments SESSION_ID
 
-# Stable sequence pagination. Payloads appear only when explicitly bounded.
+# Stable sequence pagination: what each event says happened, with a command's exit code and
+# who has to act on a failed tool call. Payloads appear only when explicitly bounded.
 cayu session events SESSION_ID --type tool.call.completed --output jsonl
 cayu session events SESSION_ID --after-sequence 120 --include-payload 2048
 cayu session events SESSION_ID --interaction-id INTERACTION_ID

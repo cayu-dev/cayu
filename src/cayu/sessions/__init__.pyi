@@ -37,6 +37,9 @@ from cayu.sessions._environment_evidence import (
     SessionEnvironmentEvidence as SessionEnvironmentEvidence,
 )
 from cayu.sessions._environment_evidence import environment_evidence as environment_evidence
+from cayu.sessions._event_activity import EventActivity as EventActivity
+from cayu.sessions._event_activity import event_activity as event_activity
+from cayu.sessions._event_activity import session_activity as session_activity
 from cayu.sessions._execution_profile_checkpoint import (
     EXECUTION_PROFILE_METADATA_KEY as EXECUTION_PROFILE_METADATA_KEY,
 )
@@ -732,6 +735,7 @@ __all__ = [
     "EnqueueSessionMessageResult",
     "EnvironmentAllocationEvidence",
     "EnvironmentBindingEvidence",
+    "EventActivity",
     "EventOrder",
     "EventQuery",
     "EventQueryResultTooLarge",
@@ -1000,6 +1004,7 @@ __all__ = [
     "deliver_outside_content",
     "encode_supervision_event_cursor",
     "environment_evidence",
+    "event_activity",
     "exception_detail",
     "is_runtime_owned_session_metadata_key",
     "price_supervision_events",
@@ -1013,6 +1018,7 @@ __all__ = [
     "runtime_publication_event_reference",
     "runtime_publication_operation_record_value_digest",
     "send_turn",
+    "session_activity",
     "session_execution_profiles",
     "session_fork_profile_relationship",
     "session_invocation_for_run_request",

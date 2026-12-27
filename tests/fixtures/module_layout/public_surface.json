@@ -3963,6 +3963,11 @@
           "SessionEnvironmentEvidence",
           "environment_evidence"
         ],
+        "cayu.sessions._event_activity": [
+          "EventActivity",
+          "event_activity",
+          "session_activity"
+        ],
         "cayu.sessions._execution_profile_checkpoint": [
           "ActiveInvocationExecutionProfile",
           "SessionExecutionProfiles",

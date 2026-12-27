@@ -444,7 +444,7 @@ def add_session_parser(subparsers: Any) -> None:
         "events",
         help="Page durable session events.",
         description=(
-            "Page durable session events with optional filters. "
+            "Page durable session events with optional filters, and how each step went. "
             "Give a session, or --task or --label for the events of every session they "
             "select (on a local store). "
             "Use `--include-payload` only for bounded payload previews."
@@ -2896,6 +2896,7 @@ async def _session_events(args: argparse.Namespace, reader: SessionReader) -> in
         *(("session_id",) if args.session_id is None else ()),
         "timestamp",
         "type",
+        "outcome",
         "interaction_id",
         "tool",
         "agent",
@@ -2916,13 +2917,17 @@ async def _session_events(args: argparse.Namespace, reader: SessionReader) -> in
 def _event_row(record: EventRecord, *, payload_limit: int | None) -> dict[str, Any]:
     from cayu.events import EventType
     from cayu.sessions._call_inspection import truncate_utf8 as _truncate_utf8
+    from cayu.sessions._event_activity import event_activity
 
-    event = record.event
+    event, activity = record.event, event_activity(record)
     payload_bytes = compact_json_utf8_size(event.payload)
     row: dict[str, Any] = {
         "sequence": record.sequence,
         "timestamp": event.timestamp.isoformat(),
         "type": str(event.type),
+        "outcome": activity.outcome,
+        "exit_code": activity.exit_code,
+        "failure_owner": activity.failure_owner,
         "tool": event.tool_name,
         "agent": event.agent_name,
         "environment": event.environment_name,

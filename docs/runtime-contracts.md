@@ -4816,6 +4816,35 @@ Every `Workspace` implements `bounded_read_limit(max_bytes)`, returning a positi
 
 `BoundWorkspace.snapshot` and a `WorkspaceBinding.finalize(...)` return value can carry `WorkspaceSnapshot` records. A snapshot is non-secret durable identity for a concrete workspace version: for example a git commit, S3 object generation, EFS snapshot id, sandbox filesystem generation, or app-owned sync token. `environment.binding.completed` includes `bound_snapshot` when the binding knows the version made visible to the runner. `environment.binding.finalize_completed` includes `final_snapshot` when finalization syncs or persists a new version after the session. Snapshots do not implement storage, copying, mounting, or cleanup by themselves; those behaviors remain in the binding/workspace/runner implementation. Apps should treat snapshot metadata as observability and replay/debug context, not as a place for secrets.
 
+#### A session's activity without its content
+
+`session_activity` returns one line per stored event: its ids, type, time, an `outcome`, the exit
+code of the command a runner or a workflow's command step ran, and for a failed or blocked tool
+call who has to act on it. A line never has an argument, a result, a path or an error's text, so
+it can go where the session's content can't. An application's own event gives its name and ids,
+nothing from its payload. A tool call's line doesn't repeat an exit code that the tool returned:
+`runner.exec.completed` has it, with the same `tool_call_id`. `event_activity(record)` gives the line for an event you already read.
+
+```python
+from cayu.sessions import session_activity
+
+latest = await session_activity(session_store, session_id, newest_first=True, limit=200)
+```
+
+| `outcome` | What the event says |
+| --- | --- |
+| `started`, `progress` | A step began, or is still going (a retry, a delta) |
+| `completed`, `failed` | It ended. A tool call can be `completed` although its command failed |
+| `blocked` | A rule, a person or a limit refused it. A budget that only notifies is `recorded` |
+| `waiting` | It needs a person or a decision |
+| `interrupted` | It was stopped |
+| `unknown` | Nobody can say how it went |
+| `recorded` | A fact beside the steps, or an application's own event |
+
+The session trace and the rollups read the same classes. The lines are what was recorded, not a
+check of what runs now. `cayu session events SESSION_ID` shows `outcome`, and its JSON output
+`exit_code` and `failure_owner` too.
+
 ## Tool terminal publication capacity
 
 `ToolSpec.max_terminal_payload_bytes` is an optional immutable declaration of

@@ -37,6 +37,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
+from cayu._event_outcomes import EVENT_OUTCOMES
 from cayu.budgets.aggregates import (
     aggregate_hosted_tool_usage_metrics_from_event_payload,
     aggregate_usage_metrics_from_event_payload,
@@ -103,14 +104,6 @@ _TEARDOWN_ENDS: dict[EventType | str, tuple[str, str]] = {
     EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED: ("finalize", "binding_generation_id"),
     EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED: ("finalize", "binding_generation_id"),
 }
-_FAILED_ENVIRONMENT_ENDS = frozenset(
-    {
-        EventType.ENVIRONMENT_FACTORY_FAILED,
-        EventType.ENVIRONMENT_BINDING_FAILED,
-        EventType.ENVIRONMENT_MATERIALIZATION_FAILED,
-        EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED,
-    }
-)
 _TURN_STARTS = (EventType.INTERACTION_STARTED, EventType.INTERACTION_RESUMED)
 _TURN_ENDS = (
     EventType.INTERACTION_COMPLETED,
@@ -482,7 +475,7 @@ async def _scan_session(
             )
             operations.append(operation)
         operation.ended_at = event.timestamp
-        operation.outcome = "failed" if event.type in _FAILED_ENVIRONMENT_ENDS else "completed"
+        operation.outcome = "failed" if EVENT_OUTCOMES[event.type] == "failed" else "completed"
         operation.phase_timings = event.payload.get("phase_timings")
 
     async for record in _events(store, session_id):
