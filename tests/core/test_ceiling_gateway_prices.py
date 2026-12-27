@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -37,6 +39,7 @@ from cayu.external_agents.recording import run_external_agent
 from cayu.providers import GatewayPrices, ModelStreamEvent
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.releases import ReleaseIdentity
+from cayu.runtime import _elapsed_limit
 from cayu.sessions import CompactSessionRequest, InterruptSessionRequest, ModelTarget
 from cayu.storage import SQLiteSessionStore
 from cayu.storage.migrations import SchemaMode
@@ -60,6 +63,8 @@ class Gateway:
         # Sent with every failure, such as a Retry-After.
         self.failure_headers: dict[str, str] = {}
         self.stalled: asyncio.Event | None = None
+        # Called as a read stalls.
+        self.on_stall: Callable[[], None] | None = None
         self.reading = asyncio.Event()
         self.reads = 0
         # The event loop's time at each catalog read.
@@ -75,6 +80,8 @@ class Gateway:
         self.read_at.append(asyncio.get_running_loop().time())
         self.reading.set()
         if self.stalled is not None:
+            if self.on_stall is not None:
+                self.on_stall()
             await self.stalled.wait()
         status = self.statuses.pop(0) if self.statuses else self.status
         if status == 200:
@@ -376,16 +383,40 @@ def test_totals_read_while_another_run_learns_the_prices_are_priced_again() -> N
     asyncio.run(asyncio.wait_for(scenario(), 30))
 
 
-def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit() -> None:
+ELAPSED_LIMIT = 3600
+
+
+def _elapsed_limit_passes_in_a_stalled_read(upstream: Gateway, monkeypatch) -> None:
+    """The run's ``ELAPSED_LIMIT`` ends the step in flight once a catalog read stalls, so no
+    machine is slow enough to end it earlier."""
+
+    timers: list[asyncio.Timeout] = []
+
+    def timeout(delay: float) -> asyncio.Timeout:
+        assert 0 < delay <= ELAPSED_LIMIT
+        timers.append(asyncio.timeout(None))
+        return timers[-1]
+
+    def pass_now() -> None:
+        timers[-1].reschedule(asyncio.get_running_loop().time())
+
+    upstream.on_stall = pass_now
+    monkeypatch.setattr(
+        _elapsed_limit, "asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": timeout})
+    )
+
+
+def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit(monkeypatch) -> None:
     async def scenario() -> None:
         upstream = Gateway()
         upstream.stalled = asyncio.Event()
+        _elapsed_limit_passes_in_a_stalled_read(upstream, monkeypatch)
         app = _app(upstream)
         request = RunRequest(
             session_id="s",
             agent_name="assistant",
             messages=[Message.text("user", "Hi")],
-            limits=RunLimits(max_elapsed_seconds=1),
+            limits=RunLimits(max_elapsed_seconds=ELAPSED_LIMIT),
         )
         events = [event async for event in app.run(request)]
         assert events[-1].type is EventType.SESSION_INTERRUPTED
@@ -396,11 +427,14 @@ def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit() -> None:
     asyncio.run(asyncio.wait_for(scenario(), 30))
 
 
-def test_a_stalled_catalog_after_the_model_call_ends_at_the_runs_elapsed_limit(clock) -> None:
+def test_a_stalled_catalog_after_the_model_call_ends_at_the_runs_elapsed_limit(
+    clock, monkeypatch
+) -> None:
     """The check after the step is bounded by max_elapsed_seconds too."""
 
     async def scenario() -> None:
         upstream = Gateway()
+        _elapsed_limit_passes_in_a_stalled_read(upstream, monkeypatch)
         app = _app(upstream)
         original = upstream.provider.stream
 
@@ -411,12 +445,11 @@ def test_a_stalled_catalog_after_the_model_call_ends_at_the_runs_elapsed_limit(c
             return original(request)
 
         upstream.provider.stream = stream
-        # Long enough for the model call to finish first on a loaded machine.
         request = RunRequest(
             session_id="s",
             agent_name="assistant",
             messages=[Message.text("user", "Hi")],
-            limits=RunLimits(max_elapsed_seconds=8),
+            limits=RunLimits(max_elapsed_seconds=ELAPSED_LIMIT),
         )
         events = [event async for event in app.run(request)]
         assert events[-1].type is EventType.SESSION_INTERRUPTED

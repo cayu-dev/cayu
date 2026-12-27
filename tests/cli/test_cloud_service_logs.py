@@ -969,7 +969,10 @@ def test_structured_follow_over_real_http_preserves_sigint_checkpoint(
             stdout, stderr = process.communicate(timeout=5)
             pytest.fail(f"CLI did not reach the {phase} request: {stdout!r} {stderr!r}")
         process.send_signal(signal.SIGINT)
-        stdout, stderr = process.communicate(timeout=10)
+        # Python loses a signal that arrives just before the read starts to block, until that
+        # read ends. The pending signal is still raised before the closed connection is seen.
+        release.set()
+        stdout, stderr = process.communicate(timeout=60)
         assert process.returncode == 0
         assert stderr == ""
         envelopes = [json.loads(line) for line in stdout.splitlines()]

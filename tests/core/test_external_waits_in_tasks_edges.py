@@ -958,19 +958,30 @@ def test_a_continuation_longer_than_the_observation_bound_completes_its_task(
     async def scenario():
         async with clocked(backend, tmp_path, request) as (clock, app, _, hosting, scope, provider):
             job, correlation, _, handler = await _park(app, hosting, scope)
-            # The public observation bound, shortened from 10 s; the resumed model call
-            # outlasts it.
-            init = _ownership._MutationOwners.__init__
+            # The public observation bound passes during the resumed model call, and only then: a
+            # shorter bound would also end ordinary operations that a busy machine runs slowly.
+            in_model_call = asyncio.Event()
 
-            def short_bound(self):
-                init(self)
-                self.observation_timeout = 0.3
+            async def bounded_wait(tasks, *, timeout=None):
+                if timeout is None:
+                    return await asyncio.wait(tasks)
+                bound = asyncio.create_task(in_model_call.wait())
+                try:
+                    await asyncio.wait((*tasks, bound), return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    bound.cancel()
+                done = {task for task in tasks if task.done()}
+                return done, set(tasks) - done
 
-            monkeypatch.setattr(_ownership._MutationOwners, "__init__", short_bound)
+            monkeypatch.setattr(
+                _ownership, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait": bounded_wait})
+            )
             answer = provider.stream
 
             async def slow(model_request):
-                await asyncio.sleep(1.0)
+                in_model_call.set()
+                await asyncio.sleep(0.2)
+                in_model_call.clear()
                 async for event in answer(model_request):
                     yield event
 
