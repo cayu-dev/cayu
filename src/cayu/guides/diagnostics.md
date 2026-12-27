@@ -691,6 +691,12 @@ remembered approval. Require approval for every call, for example with
 `AlwaysRequireApprovalToolPolicy(tools=[...])`, or remove the entry if the tool
 doesn't need a person.
 
+For an entry with `approval_gate`, it means that no call of the agent asks a person at
+that gate, or that a remembered approval can answer one that does. Run
+`cayu inspect --tool-routes` to see the gates each tool asks at, and correct the name, or
+give the policy that remembers approvals a mandatory control on that gate. A tool whose
+every call waits for a person isn't reported, whatever gate its policy names.
+
 ## mandatory-control-tool-missing
 
 `MANDATORY_CONTROL_TOOL_MISSING` means no agent registers a tool with the name a
@@ -700,10 +706,11 @@ entry if the tool is gone.
 ## mandatory-control-unverified
 
 `MANDATORY_CONTROL_UNVERIFIED` is information. Cayu can't tell whether the control
-holds, for one of two reasons. A custom policy decides the tool in its own code; for
-an external-effect tool `external-tool-coverage-unknown` or
-`external-tool-application-owned` says so instead. Or the control names one
-`approval_gate`, and the application's manifest doesn't list gates. Test it in the
+holds, for one of two reasons. A custom policy, guard, parameter rule or subclass of a Cayu
+policy decides the tool in its own code, in one of its agents; for an external-effect tool
+under a custom policy `external-tool-coverage-unknown` or `external-tool-application-owned`
+says so instead. Or Cayu's own policies may let a call through, or ask at the gate, and
+Cayu found no call that shows it and no proof that none does. Test the control in the
 project, or require approval for every call of the tool.
 
 ## mandatory-control-undeclared

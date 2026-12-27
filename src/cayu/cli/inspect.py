@@ -51,6 +51,14 @@ def add_inspect_parser(subparsers: Any) -> None:
             "stopped renewing its lease, and how to settle each."
         ),
     )
+    subjects.add_argument(
+        "--tool-routes",
+        action="store_true",
+        help=(
+            "List, for each agent, which tools the model may call, which calls ask a person "
+            "and at which approval gate, and the tools a turn must end with."
+        ),
+    )
 
 
 def run_inspect(args: argparse.Namespace) -> int:
@@ -81,6 +89,8 @@ def _run_inspect(args: argparse.Namespace) -> int:
                 return _inspect_retry_key(app, args.retry_key, args.output_format, notices)
             if args.fenced_tasks:
                 return _inspect_fenced_tasks(app, args.output_format, notices)
+            if args.tool_routes:
+                return _inspect_tool_routes(app, args.output_format, notices)
             manifest = app.describe(project_root=project.root)
     except Exception as exc:
         if args.output_format == "json":
@@ -178,6 +188,43 @@ def _print_json(
             ],
         }
     print(json.dumps(document, **options))
+
+
+def _inspect_tool_routes(
+    app: Any, output_format: str, notices: tuple[ProjectDiagnostic, ...]
+) -> int:
+    from dataclasses import asdict
+
+    from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
+    from cayu.runtime.tool_routes import describe_tool_routes
+
+    routes = app.redact_json(json.loads(json.dumps([asdict(a) for a in describe_tool_routes(app)])))
+    if output_format == "json":
+        _print_json(
+            {"schema_version": APP_MANIFEST_SCHEMA_VERSION, "tool_routes": routes},
+            notices,
+            indent=2,
+        )
+        return 0
+
+    def gates(route: dict[str, Any]) -> str:
+        if route["approval_gates"] is None:
+            return "can't be read"
+        return ", ".join(gate or "(no gate)" for gate in route["approval_gates"]) or "never"
+
+    lines: list[str] = []
+    for agent in routes:
+        lines.append(f"Agent {agent['agent']}")
+        lines += [
+            f"  {route['tool_name']}: {route['exposure'].replace('_', ' ')}, "
+            f"{route['policy_coverage'].replace('_', ' ')}, asks at: {gates(route)}"
+            for route in agent["tools"]
+        ]
+        lines += [f"  must end with: {' or '.join(group)}" for group in agent["final_tool_groups"]]
+        if agent["other_loop_policies"]:
+            lines.append(f"  other loop policies: {', '.join(agent['other_loop_policies'])}")
+    print("\n".join(lines) or "No agents.")
+    return 0
 
 
 def _inspect_retry_key(

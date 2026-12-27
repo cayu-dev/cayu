@@ -217,8 +217,11 @@ class RequiredArguments:
         }
 
     async def check(self, request: ToolPolicyRequest) -> ToolPolicyResult | None:
-        for path in self._rules.get(request.tool_name, ()):
-            value = _get_argument_path(request.arguments, path)
+        return self._check(request.tool_name, request.arguments)
+
+    def _check(self, tool_name: str, arguments: dict[str, Any]) -> ToolPolicyResult | None:
+        for path in self._rules.get(tool_name, ()):
+            value = _get_argument_path(arguments, path)
             if value is _MISSING or _is_empty_parameter_value(value):
                 return ToolPolicyResult(
                     decision=ToolPolicyDecision.DENY,
@@ -805,27 +808,33 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
         return result
 
     async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
-        rules = self.rules.get(request.tool_name)
-        if rules is None:
-            return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+        return self._decide(
+            request.tool_name, request.arguments, self.rules.get(request.tool_name, ())
+        )
+
+    def _decide(
+        self, tool_name: str, arguments: dict[str, Any], rules: Iterable[ParameterRule]
+    ) -> ToolPolicyResult:
+        """What ``rules`` make of the arguments, with this policy's decision for a violation."""
+
         authority_result: ToolPolicyResult | None = None
         for index, rule in enumerate(rules):
-            violation = rule.check(request.arguments)
+            violation = rule.check(arguments)
             if violation is not None:
                 metadata = {
                     POLICY_NAME_METADATA_KEY: "parameter_constrained",
-                    "tool_name": request.tool_name,
+                    "tool_name": tool_name,
                     "parameter": rule.parameter,
                     "rule": type(rule).__name__,
                     "rule_index": index,
                 }
                 metadata.update(
                     copy_durable_json_value(
-                        rule.violation_metadata(request.arguments),
+                        rule.violation_metadata(arguments),
                         "violation_metadata",
                     )
                 )
-                invalid = rule.is_validity_violation(request.arguments)
+                invalid = rule.is_validity_violation(arguments)
                 if (
                     not invalid
                     and self.decision == ToolPolicyDecision.REQUIRE_APPROVAL

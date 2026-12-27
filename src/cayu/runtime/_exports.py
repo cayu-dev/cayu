@@ -4,6 +4,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "APP_MANIFEST_SCHEMA_VERSION": ("cayu.runtime.manifest", "APP_MANIFEST_SCHEMA_VERSION"),
     "AVAILABLE_CHECK_TAGS": ("cayu.runtime.checks", "AVAILABLE_CHECK_TAGS"),
     "AgentManifest": ("cayu.runtime.manifest", "AgentManifest"),
+    "AgentToolRoutes": ("cayu.runtime.tool_routes", "AgentToolRoutes"),
     "AppManifest": ("cayu.runtime.manifest", "AppManifest"),
     "ApplicationAdmission": ("cayu.runtime.application_lifecycle", "ApplicationAdmission"),
     "ApplicationAdmissionsSealed": (
@@ -408,6 +409,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "ToolEffectReconciliationTarget",
     ),
     "ToolManifest": ("cayu.runtime.manifest", "ToolManifest"),
+    "ToolRoute": ("cayu.runtime.tool_routes", "ToolRoute"),
     "ToolResultProjectionPolicyManifest": (
         "cayu.runtime.manifest",
         "ToolResultProjectionPolicyManifest",
@@ -428,6 +430,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "check_manifest": ("cayu.runtime.checks", "check_manifest"),
     "classify_retryable_error": ("cayu.runtime.retry_policy", "classify_retryable_error"),
     "close_on_failure": ("cayu.runtime.application_lifecycle", "close_on_failure"),
+    "describe_tool_routes": ("cayu.runtime.tool_routes", "describe_tool_routes"),
     "copy_mcp_manifest_policy": ("cayu.runtime.mcp_manifest_policy", "copy_mcp_manifest_policy"),
     "first_reached_limit": ("cayu.runtime.stop_policy", "first_reached_limit"),
     "inspect_provider_operation": (
@@ -488,6 +491,7 @@ PUBLIC_NAMES = [
     "APP_MANIFEST_SCHEMA_VERSION",
     "AVAILABLE_CHECK_TAGS",
     "AgentManifest",
+    "AgentToolRoutes",
     "AppManifest",
     "ApplicationDefaultsManifest",
     "ArtifactSessionClosureStore",
@@ -664,6 +668,7 @@ PUBLIC_NAMES = [
     "ToolEffectReconciliationResult",
     "ToolEffectReconciliationTarget",
     "ToolManifest",
+    "ToolRoute",
     "ToolResultProjectionPolicyManifest",
     "UsageAccountingSnapshot",
     "UsageIdentitySummary",
@@ -673,6 +678,7 @@ PUBLIC_NAMES = [
     "build_execution_profile_identity",
     "build_local_execution_attempt_authority",
     "check_manifest",
+    "describe_tool_routes",
     "classify_retryable_error",
     "copy_mcp_manifest_policy",
     "first_reached_limit",

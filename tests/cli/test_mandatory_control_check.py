@@ -37,8 +37,12 @@ from cayu.approvals import (
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.tools import (
     AllowAllToolPolicy,
+    AllowlistRule,
     AlwaysRequireApprovalToolPolicy,
     ApprovalFloorToolPolicy,
+    DenyPatternRule,
+    EveryCallRule,
+    GuardedToolPolicy,
     ParameterConstrainedToolPolicy,
     RequiredFieldRule,
     StaticToolPolicy,
@@ -56,6 +60,11 @@ from cayu.tools import (
 class Custom(ToolPolicy):
     async def authorize(self, request):
         return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+
+
+class Guard:
+    async def check(self, request):
+        return None
 
 
 class Send(Tool):
@@ -96,6 +105,25 @@ _GRANTS = (
     "store=InMemoryToolAuthorizationGrantStore(), grantable={'send_update': 'tool_call'}, "
     f"then={_ASKS})"
 )
+_LIMITED = (
+    "ParameterConstrainedToolPolicy({'send_update': (AllowlistRule('text', values=['hi']),)}, "
+    "decision=ToolPolicyDecision.REQUIRE_APPROVAL, approval_gate='over-limit')"
+)
+_NO_TEXT_LEFT = _LIMITED.replace(
+    "AllowlistRule('text', values=['hi'])",
+    "RequiredFieldRule('text'), DenyPatternRule('text', patterns=['.*'])",
+)
+_NO_TEXT_FOUND = _NO_TEXT_LEFT.replace(".*", "^(?!Status:)")
+# Text that breaks the pattern is denied by the other rule first, so no call reaches the gate.
+_NO_TEXT_ASKS = _NO_TEXT_LEFT.replace("'.*'", "r'^\\s*$'")
+_OWN_GUARD = f"GuardedToolPolicy(guards=[Guard()], then={_ASKS})"
+_REMEMBERED = _GRANTS.replace(_ASKS, _LIMITED)
+_REMEMBERED_CONTROL = _REMEMBERED.replace(
+    "then=",
+    "mandatory_controls=[{'tool_name': 'send_update', 'approval_gate': 'over-limit'}], then=",
+)
+# Remembered approvals as ``cayu new`` generates them, with a control on the generated gate.
+_EVERY_CALL = _REMEMBERED_CONTROL.replace("AllowlistRule('text', values=['hi'])", "EveryCallRule()")
 _FLOORED_CUSTOM = "ApprovalFloorToolPolicy({'send_update': 'Sends mail.'}, Custom())"
 _CONTROL = '[[mandatory_controls]]\ntool_name = "send_update"\n'
 _GATED = _CONTROL + 'approval_gate = "over-limit"\n'
@@ -133,17 +161,46 @@ def _findings(
         (_ASKS, _CONTROL, []),
         ("StaticToolPolicy(deny=['send_update'])", _CONTROL, []),
         (_FLOORED_CUSTOM, _CONTROL, []),
+        (_EVERY_CALL, _CONTROL, []),
         (_ASKS, _GATED, []),
         # One that can run without a person.
         (_ALLOWS, _CONTROL, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
         (_CONDITIONAL, _CONTROL, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
         (_GRANTS, _CONTROL, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
-        # What the manifest can't show.
+        # What a policy of the project's own decides.
         ("Custom()", _CONTROL, [("MANDATORY_CONTROL_UNVERIFIED", "info")]),
-        (_CONDITIONAL, _GATED, [("MANDATORY_CONTROL_UNVERIFIED", "info")]),
+        ("Custom()", _GATED, [("MANDATORY_CONTROL_UNVERIFIED", "info")]),
+        # Rules that together leave no call, or none that can be found, without a person.
+        (_NO_TEXT_LEFT, _CONTROL, []),
+        (_NO_TEXT_FOUND, _CONTROL, [("MANDATORY_CONTROL_UNVERIFIED", "info")]),
+        (_NO_TEXT_FOUND, _GATED, []),
+        (_NO_TEXT_FOUND, _WHOLE, []),
+        # A gate that no call was found to reach.
+        (_NO_TEXT_ASKS, _GATED, [("MANDATORY_CONTROL_UNVERIFIED", "info")]),
+        # The project's own guard may deny any call, and what it lets through still waits.
+        (_OWN_GUARD, _CONTROL, []),
+        (
+            _OWN_GUARD.replace(_ASKS, _ALLOWS),
+            _CONTROL,
+            [("MANDATORY_CONTROL_NOT_GATED", "warning")],
+        ),
+        (_OWN_GUARD.replace(_ASKS, _LIMITED), _GATED, [("MANDATORY_CONTROL_UNVERIFIED", "info")]),
+        # A gate where calls ask, and ones where none does or a remembered approval can answer.
+        (_LIMITED, _GATED, []),
+        (
+            _LIMITED.replace("over-limit", "big"),
+            _GATED,
+            [("MANDATORY_CONTROL_NOT_GATED", "warning")],
+        ),
+        (_CONDITIONAL, _GATED, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
+        (_ALLOWS, _GATED, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
+        (_REMEMBERED, _GATED, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
+        (_REMEMBERED_CONTROL, _GATED, []),
+        (_REMEMBERED_CONTROL, _CONTROL, [("MANDATORY_CONTROL_NOT_GATED", "warning")]),
         # A pausing tool that whole-Agent editing could change.
         (_ASKS, _WHOLE, [("MANDATORY_CONTROL_UNDECLARED", "warning")]),
         (_FLOORED_CUSTOM, _WHOLE, [("MANDATORY_CONTROL_UNDECLARED", "warning")]),
+        (_EVERY_CALL, _WHOLE, [("MANDATORY_CONTROL_UNDECLARED", "warning")]),
         (_ASKS, _CONTROL + _WHOLE, []),
         (_ASKS, _RESTRICTED, []),
         (_ASKS, "", []),
@@ -241,6 +298,9 @@ def test_an_unverified_control_names_the_deciding_policy_and_each_gate(
     [finding] = _findings(tmp_path, capsys, monkeypatch, routed, _CONTROL)
     assert "Custom decides it" in str(finding["message"])
 
+    [finding] = _findings(tmp_path, capsys, monkeypatch, _NO_TEXT_FOUND, _CONTROL)
+    assert "no call was found that they do" in str(finding["message"])
+
     other = _GATED.replace("over-limit", "outside-hours")
     findings = _findings(tmp_path, capsys, monkeypatch, routed, _GATED + other)
     assert [item["code"] for item in findings] == ["MANDATORY_CONTROL_UNVERIFIED"] * 2
@@ -248,6 +308,35 @@ def test_an_unverified_control_names_the_deciding_policy_and_each_gate(
         "over-limit",
         "outside-hours",
     }
+
+
+def test_the_message_says_whether_no_call_asks_or_a_remembered_approval_can_answer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    [absent] = _findings(tmp_path, capsys, monkeypatch, _ALLOWS, _GATED)
+    assert "No call of agent 'updates' asks a person at gate 'over-limit'" in str(absent["message"])
+    assert "Correct approval_gate" in str(absent["hint"])
+    [remembered] = _findings(tmp_path, capsys, monkeypatch, _REMEMBERED, _GATED)
+    assert "a remembered approval can answer them" in str(remembered["message"])
+    assert "a mandatory control on 'send_update'" in str(remembered["hint"])
+
+
+def test_a_misnamed_gate_is_reported_only_when_every_agent_can_be_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = _GATED.replace("over-limit", "outside-hours")
+    [finding] = _findings(tmp_path, capsys, monkeypatch, _LIMITED, other)
+    assert finding["code"] == "MANDATORY_CONTROL_NOT_GATED"
+    assert "asks at 'over-limit'" in str(finding["message"])
+
+    second = (
+        f"{_LIMITED}\n    )\n    app.register_agent(\n"
+        "        AgentSpec(name='other', model='scripted'), tools=[Send()], tool_policy=Custom()"
+    )
+    findings = _findings(tmp_path, capsys, monkeypatch, second, other)
+    assert [(item["code"], item["severity"]) for item in findings] == [
+        ("MANDATORY_CONTROL_UNVERIFIED", "info")
+    ] * 2
 
 
 @pytest.mark.parametrize("declared", ("", _CONTROL))

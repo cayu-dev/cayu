@@ -4766,6 +4766,76 @@ inspection methods perform no store operation. For phase boundaries, store
 measurement limits, export and an interpretation example, see
 `cayu guide durable-service-tools`.
 
+## Tool route report
+
+`cayu.runtime.describe_tool_routes(app)` says, for every agent and registered tool, whether
+the model may call it, which calls ask a person and at which approval gate, and which tools
+a turn must end with. `cayu inspect --tool-routes` prints it (`--json` for the full
+report), and `cayu check` compares `[[mandatory_controls]]` with it.
+
+```python
+from cayu.runtime import describe_tool_routes
+
+for agent in describe_tool_routes(app):
+    for route in agent.tools:
+        print(agent.agent, route.tool_name, route.exposure, route.approval_gates)
+```
+
+The report reads registrations and runs no application code. It reads only Cayu's own policy
+types, at any depth of their wrappers. A policy, guard, parameter rule or loop policy of
+another type, a subclass included, is only named, and what it decides is unknown. Unknown is
+a value of its own, so don't read it as either answer:
+
+| Field | Values |
+| --- | --- |
+| `exposure` | `offered`: the model may call the tool; a session's tool capability ceiling can still narrow that. `not_offered`: it can't. `unknown`: a custom exposure policy chooses, or the policy leaves the tool out but a targeted grant or tool discovery can still reach it. |
+| `approval_gates` | The gates at which calls ask a person, with `None` for a request that names no gate; empty when no call asks; `None` instead of a tuple when a gate may be reached and no call that reaches it was found. |
+| `remembered_approval_gates` | The gates among them where an authorization grant or a preauthorized call can stand in for the person; `None` when one may and no call that it answers was found. |
+| `always_waits` | Whether every call that isn't denied waits for a person; `None` when a call may get through and none that does was found. It can be true where `policy_coverage` is `conditional`: a mandatory control on the gate a grantable tool asks at leaves nothing for a grant to answer. |
+| `guarded` | Whether a guard can deny calls that `policy_coverage` allows. |
+
+What the report says of calls rests on two things. That calls ask at a gate, run, or are
+answered by a remembered approval needs a witness: the arguments of one call that Cayu put
+through the runtime's own argument check, policies and grant matcher. The report tries a few
+likely calls, so a possibility that only an unusual call reaches stays unknown. A guard of the
+application's own can deny any call, so behind one there is no witness.
+
+That something never happens needs a proof that covers every call, and there is one for these
+shapes only:
+
+- no policy on the tool's path names the gate, or can allow the call, whatever its arguments:
+  this is read from each policy's own settings, such as a static policy's lists, a taint
+  policy's labels or a grant policy's mandatory controls;
+- the tool has no parameter rule, or an `EveryCallRule`;
+- the only rules on an argument are `RequiredFieldRule`s, which deny and never ask;
+- the rules on one argument meet a fixed list of values: an `enum` in a schema the runtime
+  checks calls against, or the values of an `AllowlistRule` or `RequiredAllowlistRule`;
+- a `DenyPatternRule` with the pattern `.*` or `(?s).*` on a required argument, which leaves no
+  text;
+- the commands of a toolchain profile, each followed apart, so a rule that holds `selector` to
+  one command leaves the others out.
+
+The schema counts only where the policy sees the arguments the schema was checked against. A
+tool that shows the policy other arguments (`read_file` and `search_text` show each entry of a
+batch, and a tool of your own can too) gets no proof from its schema. A `before_tool_call` hook
+runs after the policy, and what it changes goes through the argument check and the policy
+again, where a request for approval is refused.
+
+Where there is neither a witness nor a proof, the field is `None`. `cayu check` stays silent
+about a control on a gate only with a witness, warns only with a proof or a call that shows the
+fault, and reports the rest as `MANDATORY_CONTROL_UNVERIFIED`.
+
+`offered` means "may call", not "can see": with `tool_exposure_mode="stable_catalogue"` some
+providers show the model tools it may not call, and the runtime refuses the call.
+
+`final_tool_groups` holds the tool names of each `RequireFinalTool` registered on the
+application or the agent, and `other_loop_policies` the type names of the rest. A run can
+add loop policies in its `RunRequest` or `ResumeRequest`; no registration shows those.
+
+The report isn't stored and is no part of the application's manifest or its fingerprint. It
+describes registrations. It can't vouch for Cayu's own classes against code in the same
+process that changes them.
+
 ## Tool exposure selection contracts
 
 Registration, cataloguing, exposure, and authorization are distinct. A

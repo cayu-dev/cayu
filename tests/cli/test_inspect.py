@@ -228,3 +228,55 @@ def build_app():
     assert "1 fenced task(s)" in human
     assert "- scan-1 (scan): worker worker-old" in human
     assert f"[{code or 'fence not recorded yet'}]" in human
+
+
+def test_inspect_tool_routes(tmp_path: Path, monkeypatch, capsys) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.cayu]\nfactory = "routes_project:build_app"\n', encoding="utf-8"
+    )
+    (tmp_path / "routes_project.py").write_text(
+        """from cayu import AgentSpec, CayuApp, Tool, ToolEffect, ToolResult, ToolSpec
+from cayu.runtime import RequireFinalTool
+from cayu.tools import AlwaysRequireApprovalToolPolicy, StaticToolExposurePolicy
+
+
+class Named(Tool):
+    def __init__(self, name):
+        self.spec = ToolSpec(name=name, effect=ToolEffect.NONE, input_schema={"type": "object"})
+
+    async def run(self, ctx, args):
+        return ToolResult(content="ok")
+
+
+def build_app():
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="writer", model="m"),
+        tools=[Named("send"), Named("read")],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["send"], approval_gate="outgoing"),
+        tool_exposure_policy=StaticToolExposurePolicy(profile_id="p", tools=["send"]),
+        loop_policies=[RequireFinalTool(["send", "read"])],
+    )
+    return app
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("routes_project", None)
+
+    assert main(["inspect", "--tool-routes", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["schema_version"] == "20"
+    [agent] = output["tool_routes"]
+    assert agent["final_tool_groups"] == [["send", "read"]]
+    assert [
+        (route["tool_name"], route["exposure"], route["approval_gates"]) for route in agent["tools"]
+    ] == [("read", "not_offered", []), ("send", "offered", ["outgoing"])]
+
+    assert main(["inspect", "--tool-routes", "--table"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Agent writer",
+        "  read: not offered, allowed, asks at: never",
+        "  send: offered, approval required, asks at: outgoing",
+        "  must end with: send or read",
+    ]

@@ -470,7 +470,7 @@ def check_project(
             )
             key_findings += knowledge_check_trigger_findings(project.root, app)
             key_findings += editing_scope_findings(project.root)
-            key_findings += mandatory_control_findings(project.root, manifest)
+            key_findings += mandatory_control_findings(project.root, app, manifest)
             check_evidence = ProjectControlPlaneCheckEvidence(
                 project_identity_configured=(control_plane_context.project_identity_configured),
                 eval_store_configured=control_plane_context.eval_store_configured,

@@ -1028,7 +1028,6 @@ def _describe_tool(
     execution_contract = ToolExecutionContract.model_validate(tool.execution_contract)
     decisive, floored = _decisive_policy(tool_policy, tool_name)
     setting_policy = decisive if type(decisive) is SettingToolPolicy else None
-    routed_policy = _routed_policy(tool_policy, tool_name)
     coverage = _tool_policy_coverage(tool_policy, tool_name, tool.schema)
     manifest = ToolManifest(
         name=tool_name,
@@ -1050,24 +1049,7 @@ def _describe_tool(
         policy_coverage=coverage,
         policy_environment_names=_policy_environment_names(tool_policy, tool_name),
         parameter_policy_decision=_parameter_policy_decision(tool_policy, tool_name),
-        approval_validity_rules=(
-            tuple(
-                f"{type(rule).__name__}({rule.parameter})"
-                for rule in routed_policy.rules.get(tool_name, ())
-                if type(rule) in {RequiredFieldRule, RequiredAllowlistRule}
-                and not (
-                    type(rule) is RequiredFieldRule
-                    and rule.parameter in tool.schema.get("required", ())
-                    and tool.schema.get("properties", {}).get(rule.parameter, {}).get("type")
-                    == "string"
-                    and tool.schema.get("properties", {}).get(rule.parameter, {}).get("pattern")
-                    == r"\S"
-                )
-            )
-            if type(routed_policy) is ParameterConstrainedToolPolicy
-            and routed_policy.decision == ToolPolicyDecision.REQUIRE_APPROVAL
-            else ()
-        ),
+        approval_validity_rules=_approval_validity_rules(tool_policy, tool_name, tool.schema),
         command_policy=_command_policy_name(tool.tool),
         named_checks=_named_check_manifests(tool.tool),
         offered_to_model=not proposal_only,
@@ -1102,6 +1084,44 @@ def _describe_tool(
         tool.tool
     )
     return manifest
+
+
+# Cayu's parameter rules, whose violations are known without calling them. A subclass isn't one.
+PARAMETER_RULE_TYPES = (
+    RequiredFieldRule,
+    AllowlistRule,
+    RequiredAllowlistRule,
+    DenyPatternRule,
+    EveryCallRule,
+)
+
+
+def _approval_validity_rules(
+    policy: ToolPolicy, tool_name: str, schema: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """The rules that deny an invalid call which a person would otherwise decide."""
+
+    routed = _routed_policy(policy, tool_name)
+    if (
+        type(routed) is not ParameterConstrainedToolPolicy
+        or routed.decision != ToolPolicyDecision.REQUIRE_APPROVAL
+    ):
+        return ()
+
+    def schema_requires_text(parameter: str) -> bool:
+        declared = schema.get("properties", {}).get(parameter, {})
+        return (
+            parameter in schema.get("required", ())
+            and declared.get("type") == "string"
+            and declared.get("pattern") == r"\S"
+        )
+
+    return tuple(
+        f"{type(rule).__name__}({rule.parameter})"
+        for rule in routed.rules.get(tool_name, ())
+        if type(rule) in {RequiredFieldRule, RequiredAllowlistRule}
+        and not (type(rule) is RequiredFieldRule and schema_requires_text(rule.parameter))
+    )
 
 
 def _mandatory_control_behind(policy: ToolPolicy | None, tool_name: str) -> bool:
@@ -1511,14 +1531,9 @@ def _tool_policy_coverage(
         # Every concrete built-in violation returns the same policy decision;
         # preceding validation cannot turn a later catch-all into an allow.
         # Custom rules may override check(), so do not infer their semantics.
-        known_rule_types = (
-            RequiredFieldRule,
-            AllowlistRule,
-            RequiredAllowlistRule,
-            DenyPatternRule,
-            EveryCallRule,
-        )
-        if type(rules) is not tuple or any(type(rule) not in known_rule_types for rule in rules):
+        if type(rules) is not tuple or any(
+            type(rule) not in PARAMETER_RULE_TYPES for rule in rules
+        ):
             return "conditional" if tool_name in policy.rules else "allowed"
         for rule in rules:
             if type(rule) is EveryCallRule:

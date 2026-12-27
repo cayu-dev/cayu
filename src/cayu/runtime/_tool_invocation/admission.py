@@ -259,13 +259,14 @@ def _taint_policy(policy: ToolPolicy) -> TaintAwareToolPolicy | None:
     return found[0] if len(found) == 1 else None
 
 
+# These built-ins own content-free command validation before effects.
+# Their schemas are provider hints; replacing the preflight would lose
+# selector/process denial codes and their repair instructions.
+_SELF_VALIDATING_TOOLS = (ExecCommandTool, RunCommandTool, ApplyPatchTool)
+
+
 def _registered_tool_argument_error(registered_tool, arguments):
-    if registered_tool is None:
-        return None
-    if isinstance(registered_tool.tool, (ExecCommandTool, RunCommandTool, ApplyPatchTool)):
-        # These built-ins own content-free command validation before effects.
-        # Their schemas are provider hints; replacing the preflight would lose
-        # selector/process denial codes and their repair instructions.
+    if registered_tool is None or isinstance(registered_tool.tool, _SELF_VALIDATING_TOOLS):
         return None
     error = tool_argument_validation_error(arguments, registered_tool.schema)
     return registered_tool.tool._argument_error(arguments) if error is None else error

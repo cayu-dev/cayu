@@ -384,6 +384,9 @@ from cayu.runtime.tool_effects import (
     ToolEffectReconciliationTarget as ToolEffectReconciliationTarget,
 )
 from cayu.runtime.tool_effects import operator_attested_reconciler as operator_attested_reconciler
+from cayu.runtime.tool_routes import AgentToolRoutes as AgentToolRoutes
+from cayu.runtime.tool_routes import ToolRoute as ToolRoute
+from cayu.runtime.tool_routes import describe_tool_routes as describe_tool_routes
 
 __all__ = [
     "APP_MANIFEST_SCHEMA_VERSION",
@@ -399,6 +402,7 @@ __all__ = [
     "REPEATED_TOOL_CALL_REASON",
     "RUNTIME_EVIDENCE_SCHEMA_VERSION",
     "AgentManifest",
+    "AgentToolRoutes",
     "AppManifest",
     "ApplicationAdmission",
     "ApplicationAdmissionsSealed",
@@ -581,6 +585,7 @@ __all__ = [
     "ToolEffectReconciliationTarget",
     "ToolManifest",
     "ToolResultProjectionPolicyManifest",
+    "ToolRoute",
     "UsageAccountingSnapshot",
     "UsageIdentitySummary",
     "apply_storage_retention",
@@ -593,6 +598,7 @@ __all__ = [
     "close_on_failure",
     "copy_mcp_manifest_policy",
     "current_plan",
+    "describe_tool_routes",
     "first_reached_limit",
     "inspect_provider_operation",
     "local_execution_attempt_capability_evidence",
