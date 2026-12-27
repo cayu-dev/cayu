@@ -726,12 +726,56 @@ helpers that read it.
 
 Evidence with the `contradicting` role says that a source disagrees with the revision. It
 changes nothing by itself: the entry keeps its status and confidence, and a later revision
-carries the evidence on as it does the other roles. An activation request, and the receipt
-that keeps it, leave it out. A policy decides before the revision is stored, so one that
-weighs contradictions must be given them by the application; a reviewer reads them from the
-stored pending revision. A publication routed to review is refused when its evidence, what
+carries the evidence on as it does the other roles. An activation request's `evidence`, and
+the receipt that keeps it, leave it out. The policy that is asked finds it in
+`request.candidate_contradicting`, which is `None` on a request read back from a receipt; a
+reviewer reads it from the stored pending revision. A publication routed to review is refused when its evidence, what
 contradicts it included, is more than a reviewed decision reads (`ValueError`). A learning
 source (`LearningSourceReference`) can't have this role.
+
+`remember_knowledge` takes `supporting` and `contradicting`, lists of what the model saw for
+and against a new note. An item is a knowledge entry (`entry_id` and the `revision` read) or
+another source (`kind`, `reference` and `fingerprint`). One source can't be on both sides. A
+cited entry that the session can't read is refused with the same words as one that doesn't
+exist, and nothing is stored. Cayu's own records (sessions, tool calls, artifacts) can't be
+cited. Text that is already known as a live entry keeps its evidence as it is, and the answer
+says `evidence_recorded: false`. When a contradicting source is among what wasn't recorded, the
+answer warns that the entry stands as if nobody had contradicted it, names the source's place
+in the call (`contradiction_not_recorded` lists them), and says what the model can do:
+`flag_knowledge` for a kept entry, if the agent has it, or telling the user. With evidence or a confidence of its own, a pending entry
+isn't given a new basis by repeating it either, since that revision would drop them.
+
+With `evidence_confidence` in its `RememberKnowledgePolicy` the tool also takes a `confidence`
+from 0 to 1, limited by the evidence. The application chooses the numbers; Cayu ships none, and
+without them a model can't give a note a confidence:
+
+```python
+from cayu.knowledge.evidence_confidence import EvidenceConfidence
+
+policy = RememberKnowledgePolicy(
+    # At most 0.3 with no support, 0.6 with one source, 0.9 with two or more,
+    # and at most 0.6 once anything contradicts the note.
+    evidence_confidence=EvidenceConfidence(levels=(0.3, 0.6, 0.9), contradicted=0.6)
+)
+tool = RememberKnowledgeTool(policy=policy, counts_as_evidence=is_confirmed)
+```
+
+A supporting source counts when it is a kept entry, still at the revision cited (read just
+before the note is built: one revised between that and the write still counts), and the
+application's own `counts_as_evidence(entry)` says yes. Without that test every such entry
+counts, one that the same model wrote and nobody reviewed included. A `kind` and `reference`
+are recorded but never raise the confidence, since nothing checks them; anything cited as
+contradicting lowers it. The confidence is the one at the time of writing and isn't
+recalculated: when a cited entry is changed, archived or deleted later, or the application
+changes its numbers, the note keeps the confidence it has. A revision that keeps the text
+keeps it too (another title, kind or status, or another session that says the same). One
+that rebuilds the text has neither the evidence nor this confidence, which
+`confidence_for_new_text(entry)` leaves out; a confidence that the application set itself
+carries over. The entry's `confidence` is the lower number. Its
+metadata keeps what was asked for under `cayu:confidence` (`requested`, `highest`, and how
+many sources counted), `requested_confidence(entry)` reads it, and the model is told. A
+reviewer sees both: `cayu knowledge show` prints `confidence` and `confidence_asked_for`, and
+the server's detail route returns the metadata.
 
 `read_knowledge` returns the revision's evidence as `evidence`, what contradicts it first,
 and lists it under "Evidence against it", "Evidence for it" and "Comes from".

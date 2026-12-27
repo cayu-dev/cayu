@@ -152,8 +152,8 @@ def _evidence_an_activation_binds(evidence: Iterable[KnowledgeEvidence]) -> list
 class KnowledgeActivationRequest(BaseModel):
     """Copied bounded material presented to one application activation policy.
 
-    ``evidence`` leaves out what contradicts the revision (``contradicting``). The revision
-    isn't stored yet when a policy decides, so the application gives it to one that weighs it.
+    ``evidence`` leaves out what contradicts the revision (``contradicting``); a policy that
+    is asked finds that in ``candidate_contradicting``.
     """
 
     model_config = ConfigDict(
@@ -183,6 +183,11 @@ class KnowledgeActivationRequest(BaseModel):
     #: so it is ``None`` on a request read back from a receipt; the revision's publication
     #: digest binds it instead.
     candidate_validity: KnowledgeValidity | None = Field(default=None, exclude=True)
+    #: The evidence that contradicts the candidate, for the policy that is asked. Kept
+    #: nowhere with the request either, for the same reason, and ``None`` when read back.
+    candidate_contradicting: tuple[KnowledgeEvidence, ...] | None = Field(
+        default=None, exclude=True
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -213,6 +218,17 @@ class KnowledgeActivationRequest(BaseModel):
     @classmethod
     def copy_validity(cls, value: KnowledgeValidity | None) -> KnowledgeValidity | None:
         return None if value is None else value.model_copy(deep=True)
+
+    @field_validator("candidate_contradicting")
+    @classmethod
+    def copy_contradicting(
+        cls, value: tuple[KnowledgeEvidence, ...] | None
+    ) -> tuple[KnowledgeEvidence, ...] | None:
+        if value is None:
+            return None
+        if _evidence_an_activation_binds(value):
+            raise ValueError("`candidate_contradicting` holds only contradicting evidence.")
+        return tuple(copy_knowledge_evidence(item) for item in value)
 
     @field_validator("chunks", mode="before")
     @classmethod
@@ -467,13 +483,15 @@ class KnowledgeActivationAuthority(BaseModel):
 
     @field_validator("request")
     @classmethod
-    def omit_candidate_validity(
+    def omit_what_receipts_leave_out(
         cls, value: KnowledgeActivationRequest
     ) -> KnowledgeActivationRequest:
         # Receipts don't keep it, so an authority equals the one its receipt holds.
-        if value.candidate_validity is None:
+        if value.candidate_validity is None and value.candidate_contradicting is None:
             return value
-        return value.model_copy(update={"candidate_validity": None})
+        return value.model_copy(
+            update={"candidate_validity": None, "candidate_contradicting": None}
+        )
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -630,7 +648,11 @@ def copy_knowledge_activation_request(
     if type(request) is not KnowledgeActivationRequest:
         raise TypeError("KnowledgeActivationRequest instances must not be subclasses.")
     return KnowledgeActivationRequest.model_validate(
-        {**request.model_dump(mode="python"), "candidate_validity": request.candidate_validity}
+        {
+            **request.model_dump(mode="python"),
+            "candidate_validity": request.candidate_validity,
+            "candidate_contradicting": request.candidate_contradicting,
+        }
     )
 
 
@@ -736,6 +758,9 @@ def prepare_knowledge_activation_request(
         evaluator_decision_sha256=evaluator_decision_sha256,
         forbidden_authority_identities=forbidden_authority_identities,
         candidate_validity=current_knowledge_validity(candidate),
+        candidate_contradicting=tuple(
+            item for item in copied_evidence if item.role is KnowledgeEvidenceRole.CONTRADICTING
+        ),
     )
 
 

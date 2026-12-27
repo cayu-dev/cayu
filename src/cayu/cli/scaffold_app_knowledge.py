@@ -58,6 +58,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from cayu import CayuApp
+from cayu.knowledge.evidence_confidence import confidence_for_new_text
 from cayu.knowledge.records import validity_for_new_text
 from cayu.resource_access import ResourceAccessDenied
 from cayu.server.etag import tagged_json
@@ -552,6 +553,8 @@ def _corrected(
     confirmation."""
 
     now = datetime.now(UTC)
+    # A confidence that the old text's evidence limited doesn't hold for the new text.
+    carried = confidence_for_new_text(entry)
     built = KnowledgeIndexer().build(
         KnowledgeIndexRequest(
             text=text,
@@ -570,11 +573,11 @@ def _corrected(
             impact_targets=entry.impact_targets,
             importance=entry.importance,
             importance_source=entry.importance_source,
-            confidence=entry.confidence,
+            confidence=carried["confidence"],
             expires_at=entry.expires_at,
             title=entry.title,
             metadata={
-                **entry.metadata,
+                **carried["metadata"],
                 CORRECTION: {"by": person.subject, "at": now.isoformat()},
             },
             # The corrected text rests on the same sources until the same date, but no
@@ -735,6 +738,15 @@ def _remember(client: TestClient, app: CayuApp) -> None:
                 }
             ],
             valid_until="2027-01-01T00:00:00+00:00",
+            confidence=0.9,
+            metadata={
+                "cayu:confidence": {
+                    "requested": 1.0,
+                    "highest": 0.9,
+                    "supporting": 2,
+                    "contradicting": 0,
+                }
+            },
         ),
         KnowledgeEntry(
             id="tone",
@@ -843,6 +855,9 @@ def test_only_admins_and_developers_correct_and_forget() -> None:
             ("handbook/billing.md", None)
         ]
         assert stored.valid_until.year == 2027
+        # Nor does the evidence that supported the old text's confidence.
+        assert stored.confidence is None
+        assert "cayu:confidence" not in stored.metadata
         assert set(_statements(client, q="20th")) == {"paid"}
         assert _statements(client, q="15th") == {}
         # A change to what someone saw before it changed is refused: a correction or a

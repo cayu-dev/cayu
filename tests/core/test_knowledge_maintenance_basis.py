@@ -328,6 +328,7 @@ def test_a_merge_rests_on_its_sources_and_is_rechecked_like_them(
     first = _source(
         "shipping-free",
         basis=[rates_early, zones],
+        confidence=0.9,
         valid_until=_NOW + timedelta(days=90),
         last_confirmed_at=_EARLY,
     )
@@ -388,6 +389,8 @@ def test_a_merge_rests_on_its_sources_and_is_rechecked_like_them(
         assert entry.basis == expected
         assert entry.valid_until == _NOW + timedelta(days=30)
         assert entry.last_confirmed_at is None
+        # Nor is it as sure as a source, whose evidence was for the source's text.
+        assert entry.confidence is None
     assert merged.status is KnowledgeStatus.ACTIVE and merged.revision == 2
     assert unconfirmed is None
     # The superseded sources are archived with what they rested on.

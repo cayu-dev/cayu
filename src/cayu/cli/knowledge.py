@@ -718,6 +718,7 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
         for item in entry.get("basis") or ()
         if isinstance(item, dict)
     )
+    rows.extend(_confidence_rows(entry))
     rows.extend(_evidence_rows(entry))
     rows.extend(_review_rows(entry.get("metadata")))
     dropped = entry.get("dropped_before")
@@ -846,6 +847,36 @@ def _source_fields(metadata: object) -> dict[str, Any]:
         "source_count": 1 + len(sources),
         "corroborations": [source.metadata_value() for source in sources],
     }
+
+
+def _confidence_rows(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The entry's confidence, and the one its writer asked for when the evidence limited it."""
+
+    from cayu.knowledge.evidence_confidence import KNOWLEDGE_CONFIDENCE_METADATA_KEY
+
+    confidence = entry.get("confidence")
+    if confidence is None:
+        return []
+    rows = [{"field": "confidence", "value": _display(confidence)}]
+    metadata = entry.get("metadata")
+    recorded = (
+        cast("dict[str, Any]", metadata).get(KNOWLEDGE_CONFIDENCE_METADATA_KEY)
+        if isinstance(metadata, dict)
+        else None
+    )
+    if isinstance(recorded, dict):
+        rows.append(
+            {
+                "field": "confidence_asked_for",
+                "value": (
+                    f"{_display(recorded.get('requested'))} (at most "
+                    f"{_display(recorded.get('highest'))} when it was written; cited sources "
+                    f"that counted: {_display(recorded.get('supporting'))} for, "
+                    f"{_display(recorded.get('contradicting'))} against)"
+                ),
+            }
+        )
+    return rows
 
 
 # Where an archived revision records the reviewed drop or archive that wrote it.

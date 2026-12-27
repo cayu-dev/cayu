@@ -45,8 +45,9 @@ class KnowledgeActivationPolicy(Protocol):
     leaves no receipt; its ``code`` is told to the model and published with the tool's
     result, so choose it from a fixed set and never build it from the note's text. The
     request holds the note's text, its session (``candidate_entry.source_id``) and, in
-    ``candidate_validity``, its ``basis`` and ``valid_until``. To refuse a note in words of
-    your own, give ``RememberKnowledgeTool`` a ``note_refusal``.
+    ``candidate_validity``, its ``basis`` and ``valid_until``. What the note cites as
+    supporting it is in ``evidence`` and as contradicting it in ``candidate_contradicting``.
+    To refuse a note in words of your own, give ``RememberKnowledgeTool`` a ``note_refusal``.
     """
 
     async def decide_activation(

@@ -34,6 +34,7 @@ from cayu.knowledge._revision_rules import (
     _copy_chunks_for_revision,
     _copy_evidence_for_revision,
 )
+from cayu.knowledge.evidence_confidence import confidence_for_new_text
 from cayu.knowledge.flags import StoreFlags
 from cayu.knowledge.records import (
     KnowledgeActorType,
@@ -827,7 +828,8 @@ def _successor(
     """The next revision of ``entry`` with the edit's text, title, kind and metadata keys;
     every other field, labels and the other metadata included, carries over. When the text
     changes, the revision keeps the sources it rests on, without fingerprints or a
-    confirmation; a given ``basis`` takes the place of those sources, unconfirmed too."""
+    confirmation; a given ``basis`` takes the place of those sources, unconfirmed too.
+    Rebuilt text has none of the evidence, nor a confidence that the evidence limited."""
 
     now = max(datetime.now(UTC), entry.updated_at)
     edit: dict[str, Any] = {
@@ -840,7 +842,10 @@ def _successor(
         edit["given"] = given
     if correction is not None:
         edit["correction"] = correction
-    metadata = {**entry.metadata}
+    kept: dict[str, Any] = {"confidence": entry.confidence, "metadata": entry.metadata}
+    if revised.chunks is not None:
+        kept = confidence_for_new_text(entry)
+    metadata = {**kept["metadata"]}
     for key, value in (patch or {}).items():
         if value is None:
             metadata.pop(key, None)
@@ -863,6 +868,7 @@ def _successor(
             "status": KnowledgeStatus.ACTIVE,
             "updated_at": now,
             "metadata": metadata,
+            "confidence": kept["confidence"],
             **validity,
             "valid_until": revised.valid_until,
         }
