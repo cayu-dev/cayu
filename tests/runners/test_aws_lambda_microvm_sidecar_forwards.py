@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import importlib
 import socket
 import sys
@@ -22,14 +23,21 @@ from examples.aws.lambda_microvm_sidecar.supervisor import (
 )
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def _free_ports(count: int) -> tuple[int, ...]:
+    """That many different ports. A port is given out again once its probe is closed, so all
+    the probes are open at once."""
+
+    with contextlib.ExitStack() as probes:
+        ports = []
+        for _ in range(count):
+            probe = probes.enter_context(socket.socket())
+            probe.bind(("127.0.0.1", 0))
+            ports.append(probe.getsockname()[1])
+        return tuple(ports)
 
 
 def _registry(**options) -> PortForwardRegistry:
-    port = _free_port()
+    [port] = _free_ports(1)
     return PortForwardRegistry(listen_host="127.0.0.1", ports=range(port, port + 1), **options)
 
 
@@ -428,8 +436,7 @@ def test_rejected_client_failure_still_tears_down_forward(monkeypatch, timeout_s
 
 @pytest.mark.parametrize("target", ["listener", "connection"])
 def test_close_all_attempts_every_forward_and_connection_after_failure(monkeypatch, target):
-    ports = (_free_port(), _free_port())
-    assert ports[0] != ports[1]
+    ports = _free_ports(2)
     registry = PortForwardRegistry(listen_host="127.0.0.1", ports=ports)
     first = registry.open("first", owner_generation=1)
     second = registry.open("second", owner_generation=1)
