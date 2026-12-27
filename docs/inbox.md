@@ -489,6 +489,18 @@ good, with its earlier occurrences. After that the store keeps one number, the h
 occurrence it ever erased, and a key it doesn't hold starts above it: a late answer to an
 erased question can't settle a new one.
 
+`notice_store.delete_notices_with_prefix("customer-7:")` does the same for every notice whose
+key starts so, settled or open, and returns how many there were. Use it when your application
+erases a customer or a project. End the prefix where the name ends: `"customer-7"` also starts
+the keys of customer 70. An empty prefix is refused. Stop raising notices under the prefix
+first, and make the call again if it was cut short.
+
+Copies of the text can outlive the deletion outside the table. On SQLite the store overwrites
+what it deletes, but the write-ahead log holds old pages until it is checkpointed and written
+over, text that an older Cayu version changed can stay in the file until `VACUUM` rewrites
+it, and backups keep theirs. On PostgreSQL the bytes stay in the table's files until
+`VACUUM FULL` rewrites them, and in the write-ahead log, its archives and replicas.
+
 A notice is never refused for being long. A stored notice is one durable record, bounded
 by Runtime's durable record limit (`DURABLE_EVENT_LIMITS`, as `NOTICE_RECORD_MAX_BYTES`):
 when its text, title or an acknowledgement's reason would take it past that, the largest of

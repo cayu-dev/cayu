@@ -105,6 +105,9 @@ class SQLiteNoticeStore(NoticeStore):
                 # So that a deleted notice leaves no text in the file, neither its own nor
                 # what earlier writes replaced: SQLite otherwise only marks the space free.
                 self._connection.execute("PRAGMA secure_delete = 1")
+            # Fixed once a database has a table. Keys sort by their bytes in this encoding.
+            (encoding,) = self._connection.execute("PRAGMA encoding").fetchone()
+            self._sorts_utf8 = encoding == "UTF-8"
         except BaseException:
             self._connection.close()
             raise
@@ -177,8 +180,16 @@ class SQLiteNoticeStore(NoticeStore):
         limit: int,
     ) -> list[Notice]:
         marks = ", ".join("?" for _ in statuses)
-        within = " OR ".join("(notice_key > ? AND notice_key < ?)" for _ in ranges)
-        bounds = tuple(bound for pair in ranges for bound in pair)
+        # A range ends where the prefix ends only in UTF-8's order. In UTF-16 other keys sort
+        # into it and some of its own can sort behind it, so there the key itself is compared.
+        if self._sorts_utf8:
+            within = " OR ".join("(notice_key > ? AND notice_key < ?)" for _ in ranges)
+            bounds: tuple[str | int, ...] = tuple(bound for pair in ranges for bound in pair)
+        else:
+            within = " OR ".join(
+                "(notice_key > ? AND substr(notice_key, 1, ?) = ?)" for _ in ranges
+            )
+            bounds = tuple(bound for start, _ in ranges for bound in (start, len(start), start))
 
         def load(connection: sqlite3.Connection) -> list[Notice]:
             with sqlite_connection._transaction(connection, begin_immediate=False):

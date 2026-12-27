@@ -131,6 +131,8 @@ _CUT_MARK = (
 _CUTTABLE = ("text", "title")
 #: Notices one read of :meth:`NoticeStore._open_with_deadline`'s default takes.
 _DEADLINE_PAGE = 200
+#: How many notices one read brings while erasing those under a prefix.
+_ERASURE_PAGE = 200
 _LOG = logging.getLogger(__name__)
 
 
@@ -462,6 +464,37 @@ class NoticeStore(ABC):
         one raised later under the same key.
         """
 
+    async def delete_notices_with_prefix(self, prefix: str) -> int:
+        """Erase every notice whose key starts with ``prefix``, as ``delete_notice`` does,
+        and say how many there were.
+
+        For an application that erases one of its customers or projects for good. Open
+        questions go too; an answer that comes later finds nothing. End the prefix where
+        the name in your keys ends (``"customer-7:"``), since ``"customer-7"`` also starts
+        the keys of customer 70. An empty prefix is refused.
+
+        Each notice goes in a transaction of its own, so a call that was cut short is
+        finished by making it again. Stop raising notices under the prefix first: one
+        raised during the call can stay.
+        """
+
+        if type(prefix) is not str:
+            raise TypeError("prefix must be a string.")
+        if not prefix.strip():
+            raise ValueError("prefix must not be empty: it would erase every notice.")
+        # The pages hold only longer keys. A key never starts or ends with a space.
+        erased = int(prefix == prefix.strip() and await self.delete_notice(prefix))
+        after: str | None = None
+        while page := await self.list_notices_with_prefixes(
+            (prefix,), limit=_ERASURE_PAGE, statuses=NOTICE_STATUSES, after=after
+        ):
+            for notice in page:
+                # Nothing is erased on the word of a store's own order of keys alone.
+                if notice.key.startswith(prefix):
+                    erased += await self.delete_notice(notice.key)
+            after = page[-1].key
+        return erased
+
     async def list_notices(
         self,
         *,
@@ -512,7 +545,8 @@ class NoticeStore(ABC):
         limit: int,
     ) -> list[Notice]:
         """Notices in ``statuses`` with a key after ``after`` and above the start and below
-        the end of one of ``ranges``, by key.
+        the end of one of ``ranges``, by key. A start is the prefix itself, and the end
+        bounds it in the order of UTF-8; a store that sorts otherwise compares the prefix.
 
         This default reads one ``_list`` page per range; the stores Cayu ships override it
         with one query. Keys come back in order, so a range's first ``limit`` keys after
