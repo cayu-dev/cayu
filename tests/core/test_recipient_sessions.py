@@ -48,24 +48,33 @@ class _BlockingRecipientStore(InMemorySessionStore):
         return await super().create_participant_owned_session(*args, **kwargs)
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
-@pytest.mark.parametrize("character", ["x", "é"])
-async def test_recipient_creation_key_byte_boundaries(backend, character, tmp_path, request):
-    collaboration = InMemoryCollaborationStore()
+@pytest.fixture
+async def sessions(backend, request, tmp_path):
     if backend == "memory":
-        sessions = InMemorySessionStore()
-    elif backend == "sqlite":
+        yield InMemorySessionStore()
+        return
+    if backend == "sqlite":
         from cayu.storage.sqlite import SQLiteSessionStore
 
-        sessions = SQLiteSessionStore(tmp_path / "key-boundaries.sqlite")
+        opened = SQLiteSessionStore(tmp_path / "recipient-sessions.sqlite")
     else:
         from cayu.storage.migrations import SchemaMode
         from cayu.storage.postgres import PostgresSessionStore
 
-        sessions = PostgresSessionStore(
+        opened = PostgresSessionStore(
             request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
         )
+    try:
+        yield opened
+    finally:
+        await opened.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+@pytest.mark.parametrize("character", ["x", "é"])
+async def test_recipient_creation_key_byte_boundaries(sessions, character):
+    collaboration = InMemoryCollaborationStore()
     try:
         application = app(collaboration, registration(), session_store=sessions)
         provider = ScriptedModelProvider([])
@@ -106,16 +115,12 @@ async def test_recipient_creation_key_byte_boundaries(backend, character, tmp_pa
             assert await sessions.load_transcript(created[0].id) == run_request.messages
         assert provider.requests == []
     finally:
-        if backend != "memory":
-            await sessions.close()
         await collaboration.close()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
-async def test_registered_resource_preparation_is_bound_to_exact_recipient(
-    backend, tmp_path, request
-):
+async def test_registered_resource_preparation_is_bound_to_exact_recipient(sessions, tmp_path):
     store, artifact = await asyncio.to_thread(make_store, tmp_path)
     source_ref = resource_owner("participant-bound-source")
     source = LocalArtifactResourceOwner(tmp_path / "source", owner=source_ref, artifact_store=store)
@@ -129,19 +134,6 @@ async def test_registered_resource_preparation_is_bound_to_exact_recipient(
         initialized,
         participant,
     ) = await registered_transfer(tmp_path, store, artifact, source, owned)
-    if backend == "memory":
-        sessions = InMemorySessionStore()
-    elif backend == "sqlite":
-        from cayu.storage.sqlite import SQLiteSessionStore
-
-        sessions = SQLiteSessionStore(tmp_path / "recipient-bound.sqlite")
-    else:
-        from cayu.storage.migrations import SchemaMode
-        from cayu.storage.postgres import PostgresSessionStore
-
-        sessions = PostgresSessionStore(
-            request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
-        )
     application = app(
         collaboration, registration(scope=source_ref.application_scope), session_store=sessions
     )
@@ -179,30 +171,15 @@ async def test_registered_resource_preparation_is_bound_to_exact_recipient(
         )
         assert provider.requests == []
     finally:
-        if backend != "memory":
-            await sessions.close()
         await collaboration.close()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
 async def test_recipient_creation_and_lookup_detach_input_before_waiting(
-    backend, tmp_path, request, monkeypatch
+    sessions, monkeypatch
 ) -> None:
-    if backend == "memory":
-        session_store = InMemorySessionStore()
-    elif backend == "sqlite":
-        from cayu.storage.sqlite import SQLiteSessionStore
-
-        session_store = SQLiteSessionStore(tmp_path / "mutation.sqlite")
-    else:
-        from cayu.storage.migrations import SchemaMode
-        from cayu.storage.postgres import PostgresSessionStore
-
-        session_store = PostgresSessionStore(
-            request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
-        )
-    application = app(InMemoryCollaborationStore(), registration(), session_store=session_store)
+    application = app(InMemoryCollaborationStore(), registration(), session_store=sessions)
     provider = ScriptedModelProvider([])
     application.register_provider(provider, default=True)
     application.register_agent(AgentSpec(name="reviewer", model="model", system_prompt="system"))
@@ -238,7 +215,7 @@ async def test_recipient_creation_and_lookup_detach_input_before_waiting(
         finally:
             lock.release()
         session, receipt = await asyncio.wait_for(task, 10)
-    assert await session_store.load_transcript(session.id) == original.request.messages
+    assert await sessions.load_transcript(session.id) == original.request.messages
     assert receipt.participant_receipt.recipient_metadata_json == original.metadata_json
     assert receipt.request_commitment == original.participant_request.request_commitment
     assert await application.create_recipient_session(original, context=CONTEXT) == (
@@ -256,7 +233,7 @@ async def test_recipient_creation_and_lookup_detach_input_before_waiting(
     caller_lookup = replace(original)
     lookup_started = asyncio.Event()
     lookup_release = asyncio.Event()
-    lookup = session_store.lookup_participant_session_creation
+    lookup = sessions.lookup_participant_session_creation
 
     async def blocked_lookup(creation):
         found = await lookup(creation)
@@ -265,7 +242,7 @@ async def test_recipient_creation_and_lookup_detach_input_before_waiting(
         return found
 
     with monkeypatch.context() as patch:
-        patch.setattr(session_store, "lookup_participant_session_creation", blocked_lookup)
+        patch.setattr(sessions, "lookup_participant_session_creation", blocked_lookup)
         task = asyncio.create_task(
             application.lookup_recipient_session(caller_lookup, context=CONTEXT)
         )
@@ -332,24 +309,9 @@ class _FailSecondHandoffOwner(LocalArtifactResourceOwner):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
-async def test_fresh_recipient_creation_is_inert_and_replays_exactly(
-    backend: str, tmp_path, request
-) -> None:
+async def test_fresh_recipient_creation_is_inert_and_replays_exactly(sessions) -> None:
     collaboration_store = InMemoryCollaborationStore()
-    if backend == "memory":
-        session_store = InMemorySessionStore()
-    elif backend == "sqlite":
-        from cayu.storage.sqlite import SQLiteSessionStore
-
-        session_store = SQLiteSessionStore(tmp_path / "recipient.sqlite")
-    else:
-        from cayu.storage.migrations import SchemaMode
-        from cayu.storage.postgres import PostgresSessionStore
-
-        session_store = PostgresSessionStore(
-            request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
-        )
-    application = app(collaboration_store, registration(), session_store=session_store)
+    application = app(collaboration_store, registration(), session_store=sessions)
     provider = ScriptedModelProvider([])
     application.register_provider(provider, default=True)
     application.register_agent(AgentSpec(name="reviewer", model="model", system_prompt="system"))
@@ -372,8 +334,8 @@ async def test_fresh_recipient_creation_is_inert_and_replays_exactly(
     assert replay_receipt == receipt
     assert receipt.mode == "fresh"
     assert receipt.recipient == participant
-    assert await session_store.load_transcript(session.id) == creation.request.messages
-    assert await session_store.load_transcript_cursor(session.id) == len(creation.request.messages)
+    assert await sessions.load_transcript(session.id) == creation.request.messages
+    assert await sessions.load_transcript_cursor(session.id) == len(creation.request.messages)
     assert provider.requests == []
     # Recipient provenance cannot be smuggled through the ordinary root
     # creation entrance, even when the caller has the exact derived request.
@@ -536,7 +498,7 @@ async def test_recipient_creation_reconciles_commit_then_lost_acknowledgement() 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
 async def test_recipient_creation_authenticates_accepted_resource_transfer(
-    backend: str, tmp_path, request
+    sessions, tmp_path
 ) -> None:
     collaboration_store = InMemoryCollaborationStore()
     store, artifact = await asyncio.to_thread(make_store, tmp_path)
@@ -551,23 +513,10 @@ async def test_recipient_creation_authenticates_accepted_resource_transfer(
         scope=ArtifactScope.ENVIRONMENT,
         environment_name="resource",
     )
-    if backend == "memory":
-        session_store = InMemorySessionStore()
-    elif backend == "sqlite":
-        from cayu.storage.sqlite import SQLiteSessionStore
-
-        session_store = SQLiteSessionStore(tmp_path / "transfer-recipient.sqlite")
-    else:
-        from cayu.storage.migrations import SchemaMode
-        from cayu.storage.postgres import PostgresSessionStore
-
-        session_store = PostgresSessionStore(
-            request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
-        )
     application = app(
         collaboration_store,
         registration(scope="app"),
-        session_store=session_store,
+        session_store=sessions,
     )
     application.register_provider(ScriptedModelProvider([]), default=True)
     application.register_environment(

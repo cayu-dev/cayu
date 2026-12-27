@@ -1,6 +1,7 @@
 """Registered deterministic planning through the real application entrance."""
 
 import asyncio
+import gc
 import warnings
 from contextlib import asynccontextmanager
 
@@ -776,6 +777,9 @@ async def test_public_planning_rejects_mutated_values_before_diagnostics_or_muta
             }
         ),
     )
+    # This records every warning, so collect earlier tests' garbage first: anything
+    # they left open warns when it is collected, and that says nothing about planning.
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         for value in invalid:
