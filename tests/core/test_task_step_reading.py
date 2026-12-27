@@ -224,7 +224,7 @@ def test_reading_steps_writes_nothing(database: Path, tmp_path: Path) -> None:
     # A database from before steps were kept has none.
     empty = tmp_path / "empty.db"
     sqlite3.connect(empty).close()
-    assert asyncio.run(SQLiteStepReader(empty).list_steps("review-1")) == []
+    assert asyncio.run(SQLiteStepReader(empty).list_step_sizes("review-1")) == []
     assert asyncio.run(SQLiteStepReader(empty).load_step("review-1", "login")) is None
 
 

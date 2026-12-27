@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from cayu.tasks.progress import TaskProgress, TaskProgressStore
     from cayu.tasks.records import Task
     from cayu.tasks.step_reading import TaskStepSource
-    from cayu.tasks.steps import TaskStepRecord
+    from cayu.tasks.steps import TaskStepRecord, TaskStepSize
     from cayu.tasks.store import TaskStore
 
 # The server's task list takes at most this many rows per page (`TaskQuery.limit`).
@@ -201,28 +201,39 @@ class SQLiteStepReader:
         self._path = path
 
     async def load_step(self, task_id: str, step: str) -> TaskStepRecord | None:
-        from cayu.tasks.steps import task_step_ids
+        from cayu.storage._task_step_schema import TASK_STEPS_TABLE
+        from cayu.tasks.steps import task_step_ids, task_step_record
 
-        rows = await self._read("task_id = ? AND step = ?", task_step_ids(task_id, step))
-        return rows[0] if rows else None
+        rows = await self._read(
+            f"SELECT task_id, step, result_json, saved_at_ms FROM {TASK_STEPS_TABLE} "
+            "WHERE task_id = ? AND step = ?",
+            task_step_ids(task_id, step),
+        )
+        return task_step_record(*rows[0]) if rows else None
 
-    async def list_steps(
+    async def list_step_sizes(
         self, task_id: str, *, after: str | None = None, limit: int = 100
-    ) -> list[TaskStepRecord]:
-        from cayu.tasks.steps import optional_task_step_key, task_step_key, task_step_list_limit
-
-        after = optional_task_step_key(after, "after")
-        return await self._read(
-            "task_id = ? AND (? IS NULL OR step > ?) ORDER BY step LIMIT ?",
-            (task_step_key(task_id, "task_id"), after, after, task_step_list_limit(limit)),
+    ) -> list[TaskStepSize]:
+        from cayu.storage._task_step_schema import sqlite_task_step_sizes_query
+        from cayu.tasks.steps import (
+            optional_task_step_key,
+            task_step_key,
+            task_step_list_limit,
+            task_step_size,
         )
 
-    async def _read(self, where: str, values: tuple[Any, ...]) -> list[TaskStepRecord]:
+        after = optional_task_step_key(after, "after")
+        rows = await self._read(
+            sqlite_task_step_sizes_query(),
+            (task_step_key(task_id, "task_id"), after, after, task_step_list_limit(limit)),
+        )
+        return [task_step_size(*row) for row in rows]
+
+    async def _read(self, query: str, values: tuple[Any, ...]) -> list[tuple[Any, ...]]:
         import asyncio
         import sqlite3
 
         from cayu.storage._task_step_schema import TASK_STEPS_TABLE
-        from cayu.tasks.steps import task_step_record
 
         def read() -> list[tuple[Any, ...]]:
             connection = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=ro", uri=True)
@@ -231,17 +242,11 @@ class SQLiteStepReader:
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                     (TASK_STEPS_TABLE,),
                 ).fetchone()
-                if known is None:
-                    return []
-                return connection.execute(
-                    "SELECT task_id, step, result_json, saved_at_ms "
-                    f"FROM {TASK_STEPS_TABLE} WHERE {where}",
-                    values,
-                ).fetchall()
+                return [] if known is None else connection.execute(query, values).fetchall()
             finally:
                 connection.close()
 
-        return [task_step_record(*row) for row in await asyncio.to_thread(read)]
+        return await asyncio.to_thread(read)
 
 
 class StoreTaskReader:

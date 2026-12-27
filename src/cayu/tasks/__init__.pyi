@@ -317,6 +317,7 @@ from cayu.tasks.steps import InMemoryTaskStepStore as InMemoryTaskStepStore
 from cayu.tasks.steps import TaskStepClaim as TaskStepClaim
 from cayu.tasks.steps import TaskStepRecord as TaskStepRecord
 from cayu.tasks.steps import TaskSteps as TaskSteps
+from cayu.tasks.steps import TaskStepSize as TaskStepSize
 from cayu.tasks.steps import TaskStepStore as TaskStepStore
 from cayu.tasks.steps import TaskStepUnresolved as TaskStepUnresolved
 from cayu.tasks.steps import task_steps as task_steps

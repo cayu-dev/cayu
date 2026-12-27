@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict
 from cayu.tasks.steps import (
     TASK_STEP_CLAIM_PREFIX,
     TaskStepRecord,
-    task_step_result_bytes,
+    TaskStepSize,
 )
 
 #: What the API answers with 404 for a step the task didn't save.
@@ -61,53 +61,47 @@ class TaskStepPage(BaseModel):
 
 
 class TaskStepSource(Protocol):
-    """The two reads of a ``TaskStepStore`` this needs."""
+    """The two reads of a ``TaskStepStore`` that showing a task's steps needs."""
 
     async def load_step(self, task_id: str, step: str) -> TaskStepRecord | None: ...
 
-    async def list_steps(
+    async def list_step_sizes(
         self, task_id: str, *, after: str | None = None, limit: int = 100
-    ) -> list[TaskStepRecord]: ...
+    ) -> list[TaskStepSize]: ...
 
 
 async def read_task_steps(
     store: TaskStepSource, task_id: str, *, after: str | None = None, limit: int = 100
 ) -> TaskStepPage:
-    """One page of ``task_id``'s saved steps and claims."""
+    """One page of ``task_id``'s saved steps and claims, without reading their results."""
 
-    records = await store.list_steps(task_id, after=after, limit=limit)
-    listed = {record.step for record in records}
+    listed = await store.list_step_sizes(task_id, after=after, limit=limit)
     steps = []
-    for record in records:
-        claimed = record.step.removeprefix(TASK_STEP_CLAIM_PREFIX)
-        stored = record.result
-        if (
-            claimed == record.step
-            or not isinstance(stored, dict)
-            or not isinstance(stored.get("token"), str)
-        ):
-            size = len(task_step_result_bytes(stored))
+    for item in listed:
+        stored = item.claim
+        if not isinstance(stored, dict) or not isinstance(stored.get("token"), str):
             steps.append(
-                TaskStepSummary(step=record.step, saved_at=record.saved_at, result_bytes=size)
+                TaskStepSummary(
+                    step=item.step, saved_at=item.saved_at, result_bytes=item.result_bytes
+                )
             )
             continue
         steps.append(
             TaskStepSummary(
-                step=claimed,
-                saved_at=record.saved_at,
+                step=item.step.removeprefix(TASK_STEP_CLAIM_PREFIX),
+                saved_at=item.saved_at,
                 claim=TaskStepClaimSummary(
                     token=stored["token"],
                     data=stored.get("data"),
-                    claimed_at=record.saved_at,
-                    result_saved=claimed in listed
-                    or await store.load_step(task_id, claimed) is not None,
+                    claimed_at=item.saved_at,
+                    result_saved=item.claimed_step_saved,
                 ),
             )
         )
     return TaskStepPage(
         task_id=task_id,
         steps=tuple(steps),
-        next_after=records[-1].step if len(records) == limit else None,
+        next_after=listed[-1].step if len(listed) == limit else None,
     )
 
 

@@ -7,9 +7,14 @@ from typing import Any
 from psycopg.rows import tuple_row
 
 from cayu.storage._postgres_base import _PostgresStoreBase
-from cayu.storage._task_step_schema import TASK_STEPS_REVISION, TASK_STEPS_TABLE
+from cayu.storage._task_step_schema import (
+    POSTGRES_TASK_STEP_SIZES_QUERY,
+    TASK_STEPS_REVISION,
+    TASK_STEPS_TABLE,
+)
 from cayu.tasks.steps import (
     TaskStepRecord,
+    TaskStepSize,
     TaskStepStore,
     encode_task_step_result,
     optional_task_step_key,
@@ -18,6 +23,7 @@ from cayu.tasks.steps import (
     task_step_list_limit,
     task_step_record,
     task_step_saved_at_ms,
+    task_step_size,
 )
 
 _SELECT = f"SELECT task_id, step, result_json, saved_at_ms FROM {TASK_STEPS_TABLE}"
@@ -44,27 +50,35 @@ class PostgresTaskStepStore(_PostgresStoreBase, TaskStepStore):
     async def save_step(self, task_id: str, step: str, result: Any) -> TaskStepRecord:
         key = task_step_ids(task_id, step)
         encoded = encode_task_step_result(result)
-        # The no-op update locks and returns the existing row, so a concurrent
-        # delete can't leave the save with nothing to read back.
+        saved_at_ms = task_step_saved_at_ms()
+        insert = (
+            f"INSERT INTO {TASK_STEPS_TABLE} AS existing "
+            "(task_id, step, result_json, saved_at_ms) VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (task_id, step)"
+        )
+        row = (*key, encoded, saved_at_ms)
+        stored: tuple[Any, ...] | None = row
         async with self._ready_connection() as conn:
             try:
                 async with conn.cursor(row_factory=tuple_row) as cur:
-                    await cur.execute(
-                        f"INSERT INTO {TASK_STEPS_TABLE} AS existing "
-                        "(task_id, step, result_json, saved_at_ms) VALUES (%s, %s, %s, %s) "
-                        "ON CONFLICT (task_id, step) DO UPDATE "
-                        "SET result_json = existing.result_json "
-                        "RETURNING task_id, step, result_json, saved_at_ms",
-                        (*key, encoded, task_step_saved_at_ms()),
-                    )
-                    row = await cur.fetchone()
+                    await cur.execute(f"{insert} DO NOTHING", row)
+                    if cur.rowcount == 0:
+                        # Another save won, and its result is the one to return. The no-op
+                        # update locks and returns that row, so a concurrent delete can't
+                        # leave this save with nothing to read back.
+                        await cur.execute(
+                            f"{insert} DO UPDATE SET result_json = existing.result_json "
+                            "RETURNING task_id, step, result_json, saved_at_ms",
+                            row,
+                        )
+                        stored = await cur.fetchone()
                 await conn.commit()
             except BaseException:
                 await conn.rollback()
                 raise
-        if row is None:  # pragma: no cover - INSERT ... RETURNING always returns the row
+        if stored is None:  # pragma: no cover - INSERT ... RETURNING always returns the row
             raise RuntimeError("Saving a task step returned no row.")
-        return task_step_record(*row)
+        return task_step_record(*stored)
 
     async def list_steps(
         self, task_id: str, *, after: str | None = None, limit: int = 100
@@ -81,6 +95,18 @@ class PostgresTaskStepStore(_PostgresStoreBase, TaskStepStore):
             rows = await cur.fetchall()
             await conn.commit()
         return [task_step_record(*row) for row in rows]
+
+    async def list_step_sizes(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[TaskStepSize]:
+        task_id = task_step_key(task_id, "task_id")
+        after = optional_task_step_key(after, "after")
+        limit = task_step_list_limit(limit)
+        async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(POSTGRES_TASK_STEP_SIZES_QUERY, (task_id, after, after, limit))
+            rows = await cur.fetchall()
+            await conn.commit()
+        return [task_step_size(*row) for row in rows]
 
     async def delete_steps(self, task_id: str, *, step: str | None = None) -> int:
         task_id = task_step_key(task_id, "task_id")

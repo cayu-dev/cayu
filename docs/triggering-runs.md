@@ -838,7 +838,9 @@ passes `CayuApp(task_step_store=...)`; without one `app.task_step_store` is `Non
 `SQLiteTaskStepStore` and `PostgresTaskStepStore` keep results in their own
 table (storage revision 136) and work beside any task store; point them at the
 task store's database. `InMemoryTaskStepStore` is for tests. `TaskStepStore` is
-the contract for another backend. Nothing in the worker requires a step store,
+the contract for another backend; override its `list_step_sizes` too where the backend
+can measure a result without reading it, since the default reads each result a list
+shows. Nothing in the worker requires a step store,
 and the store does not check task ownership. A saved result does not make a
 step's external effect happen only once: the worker can be lost after the
 effect and before the save, so a step that writes to another system still needs

@@ -77,6 +77,23 @@ class TaskStepRecord(BaseModel):
     saved_at: datetime
 
 
+class TaskStepSize(BaseModel):
+    """One saved step as a list shows it: the size of its result instead of the result.
+
+    A step under :data:`TASK_STEP_CLAIM_PREFIX` also has what it holds, in ``claim``, and
+    whether the step it claims has a result.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str
+    step: str
+    saved_at: datetime
+    result_bytes: int
+    claim: Any = None
+    claimed_step_saved: bool = False
+
+
 def task_step_key(value: object, field_name: str) -> str:
     """Validate a task id or step name the way every store does."""
 
@@ -140,6 +157,26 @@ def task_step_record(task_id: str, step: str, result_json: str, saved_at_ms: int
     )
 
 
+def task_step_size(
+    task_id: str,
+    step: str,
+    saved_at_ms: int,
+    result_bytes: int,
+    claim_json: str | None,
+    claimed_step_saved: bool | int,
+) -> TaskStepSize:
+    """Build a list entry from the columns a store read for it."""
+
+    return TaskStepSize(
+        task_id=task_id,
+        step=step,
+        saved_at=datetime.fromtimestamp(saved_at_ms / 1000, tz=UTC),
+        result_bytes=result_bytes,
+        claim=None if claim_json is None else json.loads(claim_json),
+        claimed_step_saved=bool(claimed_step_saved),
+    )
+
+
 class TaskStepClaim(BaseModel):
     """A claim on one step, saved before its external effect.
 
@@ -171,6 +208,14 @@ class TaskStepUnresolved(RuntimeError):
         self.claim = claim
 
 
+def _claimed_step(step: str) -> str | None:
+    """The step a stored name claims, or ``None`` for a name that isn't a claim's."""
+
+    if not step.startswith(TASK_STEP_CLAIM_PREFIX):
+        return None
+    return step[len(TASK_STEP_CLAIM_PREFIX) :]
+
+
 class TaskStepStore(ABC):
     """Storage contract for saved task step results.
 
@@ -194,6 +239,34 @@ class TaskStepStore(ABC):
         self, task_id: str, *, after: str | None = None, limit: int = 100
     ) -> list[TaskStepRecord]:
         """Return one task's saved steps ordered by step name, starting after ``after``."""
+
+    async def list_step_sizes(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[TaskStepSize]:
+        """Return the page :meth:`list_steps` returns, with sizes instead of results.
+
+        This default gives the right answer for any store, but reads every result on the
+        page to measure it. A store that can measure a result where it lies overrides it,
+        as Cayu's own stores do.
+        """
+
+        records = await self.list_steps(task_id, after=after, limit=limit)
+        listed = {record.step for record in records}
+        sizes = []
+        for record in records:
+            claimed = _claimed_step(record.step)
+            sizes.append(
+                TaskStepSize(
+                    task_id=record.task_id,
+                    step=record.step,
+                    saved_at=record.saved_at,
+                    result_bytes=len(task_step_result_bytes(record.result)),
+                    claim=record.result if claimed is not None else None,
+                    claimed_step_saved=bool(claimed)
+                    and (claimed in listed or await self.load_step(task_id, claimed) is not None),
+                )
+            )
+        return sizes
 
     @abstractmethod
     async def delete_steps(self, task_id: str, *, step: str | None = None) -> int:
@@ -225,15 +298,39 @@ class InMemoryTaskStepStore(TaskStepStore):
     ) -> list[TaskStepRecord]:
         task_id = task_step_key(task_id, "task_id")
         after = optional_task_step_key(after, "after")
-        limit = task_step_list_limit(limit)
+        return [
+            task_step_record(task_id, step, *self._steps[(task_id, step)])
+            for step in self._page(task_id, after, task_step_list_limit(limit))
+        ]
+
+    async def list_step_sizes(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[TaskStepSize]:
+        task_id = task_step_key(task_id, "task_id")
+        after = optional_task_step_key(after, "after")
+        sizes = []
+        for step in self._page(task_id, after, task_step_list_limit(limit)):
+            result_json, saved_at_ms = self._steps[(task_id, step)]
+            claimed = _claimed_step(step)
+            sizes.append(
+                task_step_size(
+                    task_id,
+                    step,
+                    saved_at_ms,
+                    len(result_json.encode("utf-8")),
+                    None if claimed is None else result_json,
+                    (task_id, claimed) in self._steps,
+                )
+            )
+        return sizes
+
+    def _page(self, task_id: str, after: str | None, limit: int) -> list[str]:
         steps = sorted(
             step
             for owner, step in self._steps
             if owner == task_id and (after is None or step > after)
         )
-        return [
-            task_step_record(task_id, step, *self._steps[(task_id, step)]) for step in steps[:limit]
-        ]
+        return steps[:limit]
 
     async def delete_steps(self, task_id: str, *, step: str | None = None) -> int:
         task_id = task_step_key(task_id, "task_id")
@@ -468,6 +565,7 @@ __all__ = [
     "InMemoryTaskStepStore",
     "TaskStepClaim",
     "TaskStepRecord",
+    "TaskStepSize",
     "TaskStepStore",
     "TaskStepUnresolved",
     "TaskSteps",

@@ -12,10 +12,15 @@ from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
-from cayu.storage._task_step_schema import TASK_STEPS_REVISION, TASK_STEPS_TABLE
+from cayu.storage._task_step_schema import (
+    TASK_STEPS_REVISION,
+    TASK_STEPS_TABLE,
+    sqlite_task_step_sizes_query,
+)
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks.steps import (
     TaskStepRecord,
+    TaskStepSize,
     TaskStepStore,
     encode_task_step_result,
     optional_task_step_key,
@@ -24,6 +29,7 @@ from cayu.tasks.steps import (
     task_step_list_limit,
     task_step_record,
     task_step_saved_at_ms,
+    task_step_size,
 )
 
 _T = TypeVar("_T")
@@ -63,6 +69,10 @@ class SQLiteTaskStepStore(TaskStepStore):
             sqlite_support.reconcile_schema(
                 self._connection, schema_mode, app_min_supported=TASK_STEPS_REVISION
             )
+            # Fixed once a database has a table. SQLite measures text in this encoding,
+            # and a step's size is that of its result in UTF-8.
+            (encoding,) = self._connection.execute("PRAGMA encoding").fetchone()
+            self._measures_utf8 = encoding == "UTF-8"
         except BaseException:
             self._connection.close()
             raise
@@ -127,6 +137,24 @@ class SQLiteTaskStepStore(TaskStepStore):
                     (task_id, after, after, limit),
                 ).fetchall()
             return [task_step_record(*row) for row in rows]
+
+        return await self._run(list_rows)
+
+    async def list_step_sizes(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[TaskStepSize]:
+        if not self._measures_utf8:
+            return await super().list_step_sizes(task_id, after=after, limit=limit)
+        task_id = task_step_key(task_id, "task_id")
+        after = optional_task_step_key(after, "after")
+        limit = task_step_list_limit(limit)
+
+        def list_rows(connection: sqlite3.Connection) -> list[TaskStepSize]:
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                rows = connection.execute(
+                    sqlite_task_step_sizes_query(), (task_id, after, after, limit)
+                ).fetchall()
+            return [task_step_size(*row) for row in rows]
 
         return await self._run(list_rows)
 

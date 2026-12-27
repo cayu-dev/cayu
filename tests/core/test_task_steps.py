@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 from datetime import datetime
 from uuid import uuid4
@@ -11,7 +12,11 @@ import pytest
 
 from cayu.storage import SQLiteTaskStepStore, SQLiteTaskStore
 from cayu.storage import migrations as schema
-from cayu.storage._task_step_schema import TASK_STEPS_REVISION
+from cayu.storage._task_step_schema import (
+    POSTGRES_TASK_STEP_SIZES_QUERY,
+    TASK_STEPS_REVISION,
+    sqlite_task_step_sizes_query,
+)
 from cayu.tasks import (
     TASK_STEP_NOT_DONE,
     TASK_STEP_RESULT_MAX_BYTES,
@@ -26,6 +31,7 @@ from cayu.tasks import (
     requeue_restartable_task,
     task_steps,
 )
+from cayu.tasks.steps import task_step_result_bytes
 
 pytestmark = pytest.mark.anyio
 
@@ -109,6 +115,136 @@ async def test_list_orders_by_step_pages_and_isolates_tasks(open_store) -> None:
     assert await store.list_steps("missing") == []
     with pytest.raises(ValueError, match="limit"):
         await store.list_steps("task-a", limit=0)
+
+
+class _CustomStore(TaskStepStore):
+    """A store from outside Cayu, with only what the contract requires."""
+
+    def __init__(self, store: TaskStepStore) -> None:
+        self._store = store
+
+    async def load_step(self, task_id, step):
+        return await self._store.load_step(task_id, step)
+
+    async def save_step(self, task_id, step, result):
+        return await self._store.save_step(task_id, step, result)
+
+    async def list_steps(self, task_id, *, after=None, limit=100):
+        return await self._store.list_steps(task_id, after=after, limit=limit)
+
+    async def delete_steps(self, task_id, *, step=None):
+        return await self._store.delete_steps(task_id, step=step)
+
+
+async def test_sizes_are_those_of_the_results_a_list_would_return(open_store) -> None:
+    """Every field of every page, against the contract's default, which reads the results."""
+
+    store = open_store()
+    task_id = f"task-sizes-{uuid4().hex}"
+    claim = {"token": "t", "data": {"note": "\u00fc\u20ac"}}
+    saved = {
+        "result": {"rows": [1, 2.5, None, True], "text": 'quote " \u20ac \U0001f600'},
+        "large": "x" * (TASK_STEP_RESULT_MAX_BYTES - 2),
+        "null": None,
+        "claimed and done \u20ac": "done",
+        "cayu:claim:claimed and done \u20ac": claim,
+        "cayu:claim:unknown": claim,
+        "cayu:claim:null": None,
+        "cayu:claim:odd": "text",
+        "cayu:claim": 1,
+        "Cayu:claim:result": 1,
+    }
+    for step, result in saved.items():
+        await store.save_step(task_id, step, result)
+    await store.save_step(f"{task_id}-other", "unknown", 1)
+
+    everything = await store.list_step_sizes(task_id)
+    assert [item.step for item in everything] == sorted(saved)
+    for item in everything:
+        record = await store.load_step(task_id, item.step)
+        assert record is not None and item.saved_at == record.saved_at
+        assert item.result_bytes == len(task_step_result_bytes(saved[item.step]))
+        is_claim = item.step.startswith("cayu:claim:")
+        assert item.claim == (saved[item.step] if is_claim else None)
+    assert {item.step for item in everything if item.claimed_step_saved} == {
+        "cayu:claim:claimed and done \u20ac",
+        "cayu:claim:null",
+    }
+
+    custom = _CustomStore(store)
+    for after in (None, *sorted(saved), "zzz"):
+        for limit in (1, 3, 100):
+            page = await store.list_step_sizes(task_id, after=after, limit=limit)
+            assert page == await custom.list_step_sizes(task_id, after=after, limit=limit)
+    assert await store.list_step_sizes("missing") == []
+    with pytest.raises(ValueError, match="limit"):
+        await store.list_step_sizes(task_id, limit=0)
+
+
+def test_an_older_sqlite_measures_the_same_sizes(tmp_path) -> None:
+    """Without ``octet_length``, which SQLite has from 3.43 on."""
+
+    path = tmp_path / "steps.sqlite"
+
+    async def seed() -> None:
+        store = SQLiteTaskStepStore(path)
+        for step, result in (("a", "\u20ac"), ("cayu:claim:a", {"token": "t"}), ("b", None)):
+            await store.save_step("task", step, result)
+        await store.close()
+
+    asyncio.run(seed())
+    older = sqlite_task_step_sizes_query((3, 42, 0))
+    assert "octet_length" not in older
+    assert "octet_length" in sqlite_task_step_sizes_query((3, 43, 0))
+    with sqlite3.connect(path) as connection:
+        rows = connection.execute(older, ("task", None, None, 10)).fetchall()
+    assert [row[1] for row in rows] == ["a", "b", "cayu:claim:a"]
+    assert [row[3] for row in rows] == [len('"\u20ac"'.encode()), 4, len('{"token":"t"}')]
+    assert [row[4:] for row in rows] == [(None, 0), (None, 0), ('{"token":"t"}', 1)]
+
+
+async def test_sizes_are_utf8_in_a_utf16_sqlite_database(tmp_path) -> None:
+    path = tmp_path / "steps.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.executescript("PRAGMA encoding = 'UTF-16'; CREATE TABLE other (id INTEGER);")
+    store = SQLiteTaskStepStore(path)
+    try:
+        for step in ("a", "cayu:claim:a"):
+            await store.save_step("task", step, "\u20ac")
+        [result, claim] = await store.list_step_sizes("task")
+        assert result.result_bytes == claim.result_bytes == len('"\u20ac"'.encode())
+        assert claim.claimed_step_saved and claim.claim == "\u20ac"
+    finally:
+        await store.close()
+
+
+async def test_a_list_of_sizes_returns_no_result_from_postgres(postgres_dsn) -> None:
+    from cayu.storage import PostgresTaskStepStore
+
+    store = PostgresTaskStepStore(postgres_dsn, schema_mode=schema.SchemaMode.CREATE)
+    try:
+        task_id = f"task-{uuid4().hex}"
+        await store.save_step(task_id, "large", os.urandom(100_000).hex())
+        async with store._ready_connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + POSTGRES_TASK_STEP_SIZES_QUERY,
+                (task_id, None, None, 10),
+            )
+            [[[plan]]] = await cur.fetchall()
+        # 100 KB of text that doesn't compress to a page or two stay unread.
+        read = plan["Plan"]["Shared Hit Blocks"] + plan["Plan"]["Shared Read Blocks"]
+        assert read < 10
+    finally:
+        await store.close()
+
+
+async def test_saves_that_race_return_the_one_stored_result(open_store) -> None:
+    task_id = f"task-race-{uuid4().hex}"
+    stores = [open_store() for _ in range(4)]
+    records = await asyncio.gather(
+        *(store.save_step(task_id, "step", n) for n, store in enumerate(stores))
+    )
+    assert records == [await stores[0].load_step(task_id, "step")] * 4
 
 
 async def test_delete_one_step_or_every_step_of_a_task(open_store) -> None:
