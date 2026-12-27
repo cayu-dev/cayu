@@ -472,6 +472,10 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "builtin_feature_level_required"),
         # `cayu cloud gateway usage month`: why Cloud has no monthly usage to send.
         (503, "billing_usage_unavailable"),
+        # `cayu cloud compound obstacles`: a mission Cloud has no record of, or an Organization's
+        # Compound from before it recorded obstacles.
+        (404, "compound_record_not_found"),
+        (409, "compound_obstacles_unsupported"),
         # `cayu cloud compound`: why Cloud refused to start, read or change a mission.
         (403, "compound_disabled"),
         (403, "unbounded_not_allowed"),

@@ -6167,6 +6167,7 @@ cayu cloud compound readiness --application my-agent
 cayu cloud compound start --application my-agent --brief brief.json --budget budget.json
 cayu cloud compound status MISSION_ID
 cayu cloud compound at-a-glance --application my-agent
+cayu cloud compound obstacles --application my-agent --since 7d
 cayu cloud compound approve-plan MISSION_ID --plan PLAN_FINGERPRINT
 cayu cloud compound watch MISSION_ID
 cayu cloud compound requests list MISSION_ID
@@ -6247,6 +6248,25 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   evaluations cost, and its seed's and current head's eval score (`seed_validation`,
   `current_head_validation`), each null where Compound doesn't say. A Cloud without this
   route answers `404`, which exits `2` like any other refusal.
+- **What got in the way.** `obstacles` lists what got in the way of the Organization's
+  missions, grouped by kind, component and error class, the one met last first. Each row says
+  how often it was met and in how many missions, the time and evaluation cost it took (`-`
+  where unknown), how often the work went on after it, did not or is undecided, and when it
+  was last met. `REPORTED BY` (`reported_by`) is `code` for what the service itself recorded
+  and `root` for what the mission's own root agent reported, and is blank when Cloud doesn't
+  say. `--application` and `--mission MISSION_ID` narrow it, and `--since` and
+  `--until` keep what was met from one time up to, not including, another: each a span back
+  from now (`90m`, `12h`, `2d`) or an ISO 8601 time, in local time without an offset. Without
+  `--limit` it lists every one; with it, `--cursor` goes on from `next_cursor` with the same
+  options. Give the window as times when paging, since a span moves with the clock: when more
+  follow, the table's last line gives the times to pass, and `--json` has the same ones in
+  `window` (`since` and `until`, whichever were given) beside `result`. The table also says how
+  many groups Cloud left out of this page because they name a mission it doesn't show in that
+  scope (`withheld`), which `total` still counts, and which missions' records could not be
+  read (`unread_missions`). `--json` prints the JSON document, with each group's missions and
+  `cost_microunits` in millionths of a US dollar. A Compound from before obstacles were
+  recorded is refused with `compound_obstacles_unsupported`, and a Cloud without this route
+  with the category `compound_obstacles_unavailable`.
 - **A failing root.** A running mission whose root's turns fail (its model calls never
   complete, its provider refuses them, or a limit stops a turn before its first step) stays
   `running` and tries again after a backoff. Its `hosted.root_failure` says why: the last
@@ -6340,6 +6360,7 @@ the review. Cloud checks it against the current proposal. Review again when
 the proposal changes. Never use this flag to approve a particular action.
 The host still enforces each action's approval rules.
 
+`obstacles` prints a table, and its JSON document with `--json`. Apart from that one:
 Every command prints one JSON document. Writes (`start`, `approve-plan`, `steer`, `pause`,
 `resume`, `requests answer`, `changes approve`) take `--idempotency-key`; without one a fresh
 key is chosen and printed, on an error too, so a write whose answer was lost can be sent

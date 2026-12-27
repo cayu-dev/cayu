@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ def test_help_lists_every_mission_command(capsys: pytest.CaptureFixture[str]) ->
         "approve-plan",
         "list",
         "at-a-glance",
+        "obstacles",
         "status",
         "watch",
         "steer",
@@ -1113,6 +1115,237 @@ def test_at_a_glance_prints_clouds_rows_and_a_cloud_without_the_route_exits_2(
 
     assert code == 2
     assert output["error"]["category"] == "api_request_rejected", output
+
+
+_OBSTACLES = "/v1/compound/obstacles"
+
+
+def _obstacles(*items: dict[str, Any], **changes: object) -> dict[str, Any]:
+    return {
+        "items": list(items),
+        "next_cursor": None,
+        "total": len(items),
+        "withheld": 0,
+        "unread_missions": [],
+        "observed_at": "2026-10-18T10:05:00+00:00",
+        **changes,
+    }
+
+
+def _obstacle(**changes: object) -> dict[str, Any]:
+    return {
+        "kind": "finalization_failed",
+        "component": "compound",
+        "error_class": "ControlInspectionFailed",
+        "count": 3,
+        "missions": [{"mission_id": "m-example", "agent_id": "support-agent", "count": 3}],
+        "wall_seconds": 12.5,
+        "cost_microunits": 300,
+        "went_on": 1,
+        "did_not_go_on": 0,
+        "undecided": 2,
+        "first_at": "2026-10-18T09:00:00+00:00",
+        "last_at": "2026-10-18T10:00:00+00:00",
+        "reported_by": "code",
+        **changes,
+    }
+
+
+def _obstacles_text(arguments: list[str], capsys: pytest.CaptureFixture[str]) -> str:
+    assert main(["cloud", "compound", "obstacles", *arguments]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("arguments", "query", "window"),
+    [
+        ([], "", {}),
+        (["--application", "Month-end close"], "?application_id=month-end-close", {}),
+        (["--mission", "m-example"], "?mission=m-example", {}),
+        (
+            ["--since", "2026-10-18T09:00:00Z"],
+            "?since=2026-10-18T09%3A00%3A00%2B00%3A00",
+            {"since": "2026-10-18T09:00:00+00:00"},
+        ),
+        (
+            ["--until", "2026-10-18T11:00:00+02:00"],
+            "?until=2026-10-18T09%3A00%3A00%2B00%3A00",
+            {"until": "2026-10-18T09:00:00+00:00"},
+        ),
+        (["--limit", "5", "--cursor", "-a+b="], "?limit=5&cursor=-a%2Bb%3D", {}),
+    ],
+)
+def test_obstacles_sends_each_option_and_prints_clouds_answer_as_json(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    query: str,
+    window: dict[str, str],
+) -> None:
+    answer = _obstacles(_obstacle(), next_cursor="next")
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _OBSTACLES + query): httpx.Response(200, json=answer),
+        }
+    )
+
+    code, output = _run(["obstacles", *arguments, "--json"], capsys)
+
+    assert code == 0, output
+    # The window goes beside Cloud's answer, only where one was given.
+    beside = {"window": window} if window else {}
+    assert output == {"ok": True, "operation": "compound.obstacles", "result": answer, **beside}
+
+
+def test_obstacles_sends_a_span_as_a_time_with_its_offset(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+    cursors = ["next", "next", None]
+
+    def answer(self: object, method: str, path: str, *, query: dict[str, str]) -> dict[str, Any]:
+        assert (method, path) == ("GET", _OBSTACLES)
+        sent.append(query["since"])
+        return _obstacles(_obstacle(), next_cursor=cursors.pop(0), total=2)
+
+    cloud({})
+    monkeypatch.setattr(_cloud_compound.CloudApiClient, "request", answer)
+    text = _obstacles_text(["--since", "4h", "--limit", "1"], capsys)
+
+    since = datetime.fromisoformat(sent[0])
+    assert since.utcoffset() == timedelta(0)
+    assert timedelta(0) <= datetime.now(UTC) - timedelta(hours=4) - since < timedelta(minutes=5)
+    # The next page takes the same window, which the span itself would move.
+    assert text.endswith(
+        "Obstacles shown: 1 of 2.\n"
+        f"More obstacles follow: pass --cursor next --since {sent[0]} with the same other "
+        "options.\n"
+    )
+    # A script reads the same instant beside the cursor, and no window once the listing ends.
+    code, output = _run(["obstacles", "--since", "4h", "--limit", "1", "--json"], capsys)
+    assert (code, output["window"]) == (0, {"since": sent[1]})
+    code, output = _run(["obstacles", "--since", sent[1], "--cursor", "next", "--json"], capsys)
+    assert code == 0
+    assert "window" not in output
+    assert sent[2] == sent[1]
+
+
+def test_obstacles_prints_a_table(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    # A kind this CLI doesn't know prints as it came, its controls replaced.
+    newer = _obstacle(kind="newer\x1b_kind", missions=[], wall_seconds=None, cost_microunits=None)
+    # A Cloud that doesn't say who reported an obstacle leaves the field out, or null.
+    unsaid = _obstacle()
+    del unsaid["reported_by"]
+    answer = _obstacles(
+        _obstacle(wall_seconds=184),
+        newer,
+        _obstacle(reported_by="root"),
+        unsaid,
+        _obstacle(reported_by=None),
+    )
+    cloud({("GET", _OBSTACLES): httpx.Response(200, json=answer)})
+
+    lines = _obstacles_text([], capsys).splitlines()
+
+    row = (
+        "finalization_failed compound ControlInspectionFailed 3 1 12.5 s $0.0003 1 0 2 "
+        "2026-10-18 10:00Z"
+    )
+    assert [" ".join(line.split()) for line in lines] == [
+        "KIND COMPONENT ERROR CLASS COUNT MISSIONS TIME LOST EVAL COST WENT ON DID NOT "
+        "UNDECIDED LAST MET REPORTED BY",
+        "finalization_failed compound ControlInspectionFailed 3 1 3 min 4 s $0.0003 1 0 2 "
+        "2026-10-18 10:00Z code",
+        "newer?_kind compound ControlInspectionFailed 3 0 - - 1 0 2 2026-10-18 10:00Z code",
+        f"{row} root",
+        row,
+        row,
+        "",
+        "Obstacles shown: 5 of 5.",
+    ]
+
+
+def test_obstacles_says_when_there_are_none_and_what_is_left_out(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answers = [
+        _obstacles(),
+        _obstacles(withheld=2, unread_missions=["m-one", "m-two"], next_cursor="next"),
+    ]
+    cloud({("GET", _OBSTACLES): lambda _request: httpx.Response(200, json=answers.pop(0))})
+
+    assert _obstacles_text([], capsys) == "No obstacles to show.\n"
+    assert _obstacles_text([], capsys).splitlines() == [
+        "No obstacles to show.",
+        "Left out of this page: 2, for naming a mission Cayu Cloud doesn't show in this scope.",
+        "Missions whose records could not be read: m-one, m-two.",
+        "More obstacles follow: pass --cursor next with the same options.",
+    ]
+
+
+def _refused(location: list[str], kind: str, message: str) -> list[dict[str, Any]]:
+    return [{"loc": location, "type": kind, "msg": message, "input": "do not echo"}]
+
+
+_TOO_OLD = "This Compound is from before obstacles were recorded."
+_NO_ROUTE = "This Cayu Cloud can't list what got in the way of missions yet."
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "category", "code", "message"),
+    [
+        (
+            409,
+            {"code": "compound_obstacles_unsupported", "message": _TOO_OLD},
+            "api_request_rejected",
+            "compound_obstacles_unsupported",
+            f"Cayu Cloud API returned HTTP 409: {_TOO_OLD}",
+        ),
+        (
+            404,
+            {"code": "compound_record_not_found", "message": "No such mission."},
+            "api_request_rejected",
+            "compound_record_not_found",
+            "Cayu Cloud API returned HTTP 404: No such mission.",
+        ),
+        # An older Cloud takes `obstacles` for the name of one of its older lists.
+        (
+            422,
+            _refused(["path", "resource"], "literal_error", "Input should be 'changes'"),
+            "compound_obstacles_unavailable",
+            None,
+            _NO_ROUTE,
+        ),
+        (404, "Not Found", "compound_obstacles_unavailable", None, _NO_ROUTE),
+        (
+            422,
+            _refused(["query", "limit"], "less_than_equal", "Input should be at most 200"),
+            "api_request_rejected",
+            None,
+            "Cayu Cloud refused the request (query.limit): Input should be at most 200",
+        ),
+    ],
+)
+def test_obstacles_reports_a_refusal(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    detail: object,
+    category: str,
+    code: str | None,
+    message: str,
+) -> None:
+    cloud({("GET", _OBSTACLES): httpx.Response(status, json={"detail": detail})})
+
+    exit_code, output = _run(["obstacles", "--json"], capsys)
+
+    assert exit_code == 2
+    assert output["error"].get("code") == code
+    assert (output["error"]["category"], output["error"]["message"]) == (category, message)
+
+    assert main(["cloud", "compound", "obstacles"]) == 2
+    assert capsys.readouterr().err == f"Error: {message}\n"
 
 
 def test_evaluation_set_replaces_the_settings_and_refuses_a_repeated_name(

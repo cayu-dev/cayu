@@ -7,6 +7,7 @@ asks questions a person answers, and proposes changes a person approves or rejec
 `changes pull` records a kept change on a branch of a local git checkout
 (`_cloud_compound_pull`). Writes
 take `--idempotency-key` (`_cloud_writes`).
+`obstacles` prints a table instead, and its JSON document with `--json`.
 """
 
 from __future__ import annotations
@@ -17,17 +18,23 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
-from cayu.cli._cloud_compass import _invalid_here
+from cayu.cli._cloud_compass import _invalid_here, _query
 from cayu.cli._cloud_compass_findings import DIMENSIONS
 from cayu.cli._cloud_compound_pull import pull_change, review_rule_note
+from cayu.cli._cloud_eval_isolated import _duration
 from cayu.cli._cloud_features import _reworded
+from cayu.cli._cloud_gateway import _page_query, _route_missing
+from cayu.cli._cloud_gateway_amounts import nano_to_dollars
 from cayu.cli._cloud_mission_cost import MISSION_COST_NOTE
+from cayu.cli._cloud_releases import _when, add_output_argument
+from cayu.cli._cloud_service_logs import log_time
+from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._cloud_writes import (
     CloudWriteError,
     add_idempotency_key_argument,
@@ -67,6 +74,7 @@ def add_compound_parser(
             "Run Compound missions on an Agent: start one on a Release, approve its plan, "
             "answer what it asks, and approve or reject the changes it keeps. Every command "
             "prints one JSON document."
+            " obstacles prints a table unless given --json."
         ),
     )
     actions = compound.add_subparsers(dest="compound_command", required=True)
@@ -255,6 +263,40 @@ def add_compound_parser(
         ),
     )
     glance.add_argument("--application", help="Only this Agent's missions.")
+    obstacles = actions.add_parser(
+        "obstacles",
+        help="What got in the way of your Organization's missions.",
+        description=(
+            "What got in the way of your Organization's missions, grouped by kind, component "
+            "and error class, the one met last first: how often and in how many missions, the "
+            "time and evaluation cost it took, and whether the work went on after it."
+        ),
+    )
+    obstacles.add_argument("--application", help="Only this Agent's missions.")
+    obstacles.add_argument("--mission", metavar="MISSION_ID", help="Only this mission.")
+    obstacles.add_argument(
+        "--since",
+        type=log_time,
+        metavar="TIME",
+        help="Met at or after this time: a span back from now (90m, 12h, 2d) or ISO 8601.",
+    )
+    obstacles.add_argument(
+        "--until",
+        type=log_time,
+        metavar="TIME",
+        help="Met before this time: a span back from now or an ISO 8601 time.",
+    )
+    obstacles.add_argument(
+        "--limit", type=_positive, metavar="N", help="List at most N (default: every one)."
+    )
+    obstacles.add_argument(
+        "--cursor",
+        help=(
+            "Go on after an earlier listing, from its next_cursor, with the same options. Give "
+            "--since and --until as the times it printed, since a span moves with the clock."
+        ),
+    )
+    add_output_argument(obstacles, render_obstacles)
     actions.add_parser(
         "status",
         help="One mission.",
@@ -491,6 +533,8 @@ def compound_command(
         path = "/v1/compound/missions" if action == "list" else "/v1/compound/at-a-glance"
         query = None if application_id is None else {"application_id": application_id}
         return _answer(action, client.request("GET", path, query=query))
+    if action == "obstacles":
+        return _obstacles(client, arguments, application_id)
     mission = _mission(arguments.mission_id)
     if action == "status":
         detail = client.request("GET", mission)
@@ -607,6 +651,104 @@ def compound_command(
     return _answer(
         operation,
         client.request("POST", f"{change}/reject", payload={"reason": arguments.reason}),
+    )
+
+
+def _obstacles(
+    client: CloudApiClient, arguments: argparse.Namespace, application_id: str | None
+) -> dict[str, Any]:
+    window = {
+        name: moment.isoformat()
+        for name in ("since", "until")
+        if (moment := getattr(arguments, name)) is not None
+    }
+    query = _query(
+        application_id=application_id,
+        mission=arguments.mission,
+        **window,
+        **_page_query(arguments),
+    )
+    try:
+        result = client.request("GET", "/v1/compound/obstacles", query=query)
+    except CloudApiError as exc:
+        raise _obstacles_unavailable(exc) or _invalid_here(exc) or exc from None
+    items = result.get("items")
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise CloudApiError("api_response_invalid", "Cayu Cloud's list of obstacles is invalid.")
+    answer = _answer("obstacles", result)
+    if window and isinstance(result.get("next_cursor"), str):
+        # The instants sent: the next page takes the same window, and a span moves.
+        answer["window"] = window
+    return answer
+
+
+def _obstacles_unavailable(exc: CloudApiError) -> CloudApiError | None:
+    """A Cloud from before the obstacles route, in words; None for any other refusal.
+
+    Such a Cloud takes `obstacles` for the name of one of its older lists, so it refuses the
+    path's own `resource`, which this command never sends and the route itself doesn't have."""
+
+    older = exc.status_code == 422 and any(
+        field == "path.resource" for field, _ in exc.rejected_fields
+    )
+    if not older and not _route_missing(exc):
+        return None
+    message = "This Cayu Cloud can't list what got in the way of missions yet."
+    return _reworded(exc, message, category="compound_obstacles_unavailable")
+
+
+def render_obstacles(output: Mapping[str, Any]) -> str:
+    """What `obstacles` prints without `--json`."""
+
+    result = output["result"]
+    items = result["items"]
+    lines = ["No obstacles to show."]
+    if items:
+        lines = _table(
+            (
+                *("KIND", "COMPONENT", "ERROR CLASS", "COUNT", "MISSIONS", "TIME LOST"),
+                *("EVAL COST", "WENT ON", "DID NOT", "UNDECIDED", "LAST MET", "REPORTED BY"),
+            ),
+            [_obstacle_row(item) for item in items],
+        )
+        total = result.get("total")
+        shown = f"{len(items)} of {total}" if type(total) is int else str(len(items))
+        lines.extend(["", f"Obstacles shown: {shown}."])
+    if withheld := _count(result.get("withheld")):
+        lines.append(
+            f"Left out of this page: {withheld}, for naming a mission Cayu Cloud doesn't show in "
+            "this scope."
+        )
+    unread = result.get("unread_missions")
+    if isinstance(unread, list) and unread:
+        names = ", ".join(_cell(mission) for mission in unread)
+        lines.append(f"Missions whose records could not be read: {names}.")
+    cursor = result.get("next_cursor")
+    if isinstance(cursor, str):
+        window = output.get("window", {})
+        again = "".join(f" --{name} {moment}" for name, moment in window.items())
+        same = "the same other options" if window else "the same options"
+        lines.append(
+            f"More obstacles follow: pass --cursor {terminal_safe(cursor)}{again} with {same}."
+        )
+    return "\n".join(lines)
+
+
+def _obstacle_row(item: Mapping[str, Any]) -> tuple[str, ...]:
+    missions, seconds = item.get("missions"), item.get("wall_seconds")
+    cost = item.get("cost_microunits")
+    known = isinstance(seconds, (int, float))
+    # Absent or null from a Cloud that doesn't say.
+    reporter = item.get("reported_by")
+    return (
+        *(_cell(item.get(name)) for name in ("kind", "component", "error_class", "count")),
+        str(len(missions)) if isinstance(missions, list) else "-",
+        (_duration(round(seconds * 1000)) if known else None) or "-",
+        # Millionths of a dollar, in the nano-dollars the CLI's amounts are counted in.
+        nano_to_dollars(cost * 1000 if type(cost) is int else None),
+        *(_cell(item.get(name)) for name in ("went_on", "did_not_go_on", "undecided")),
+        _when(item.get("last_at")),
+        "" if reporter is None else _cell(reporter),
     )
 
 
