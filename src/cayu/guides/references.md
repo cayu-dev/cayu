@@ -528,6 +528,9 @@ else:
 - `max_web_search_calls` holds the provider's hosted searches, at the book's search
   price. Use the bound the request sets. If the provider takes none, pass
   `unbounded_web_search=True`: only limits with `allow_unpriced=True` admit it.
+- A charge is one request. If the model's price has a fee per request, turn off the SDK's
+  own retries and reserve each attempt as its own charge: a repeat the SDK makes by itself
+  is not held.
 - The amount stays held until you end the charge: `settle` with its usage, `abandon`
   when the request may have run and its usage is lost (the whole allowance is
   charged), or `release` when it was never sent. The first outcome recorded stands.

@@ -258,6 +258,21 @@ class ExternalAgentRecorder:
             omitted = {"reason": refused.code, "bytes": size}
         await self.emit("custom.external_agent.raw", {"omitted": omitted})
 
+    def _usage_metrics(self, observation: ExternalAgentEvent) -> dict[str, Any]:
+        """The event's normalized usage, when a reader couldn't tell it from the raw usage."""
+
+        if observation.usage_dialect is None and observation.counts_as_request:
+            return {}
+        metrics = normalize_usage_metrics(
+            provider_name=self.session.provider_name,
+            model=observation.model or self.model,
+            raw_usage=observation.payload,
+            usage_dialect=observation.usage_dialect,
+        )
+        if metrics is not None and not observation.counts_as_request:
+            metrics = metrics.model_copy(update={"counts_as_request": False})
+        return {"usage_metrics": usage_metrics_payload(metrics)}
+
     async def record(
         self,
         observation: ExternalAgentEvent,
@@ -278,6 +293,7 @@ class ExternalAgentRecorder:
                 "model": observation.model,
                 "payload": observation.payload,
                 "usage_dialect": observation.usage_dialect,
+                "counts_as_request": observation.counts_as_request,
             },
             "external observation",
         )
@@ -301,20 +317,7 @@ class ExternalAgentRecorder:
                         "external_agent": True,
                         "provider_name": self.session.provider_name,
                         "model": observation.model or self.model,
-                        **(
-                            {
-                                "usage_metrics": usage_metrics_payload(
-                                    normalize_usage_metrics(
-                                        provider_name=self.session.provider_name,
-                                        model=observation.model or self.model,
-                                        raw_usage=observation.payload,
-                                        usage_dialect=observation.usage_dialect,
-                                    )
-                                )
-                            }
-                            if observation.usage_dialect is not None
-                            else {}
-                        ),
+                        **self._usage_metrics(observation),
                     },
                 )
                 self.pending_usage[observation.id] = event

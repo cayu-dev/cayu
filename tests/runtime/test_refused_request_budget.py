@@ -1,22 +1,24 @@
-"""A request the provider refused over HTTP costs its budget nothing."""
+"""A request the provider refused over HTTP costs nothing, its fee per request included."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
 import pytest
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest, SessionStatus
+from cayu.budgets.aggregates import estimate_usage_rollup_cost
 from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
     BudgetReservation,
     session_budget_inspection,
 )
-from cayu.budgets.pricing import ModelPrice, PriceBook
+from cayu.budgets.pricing import ModelPrice, PriceBook, estimate_session_cost
 from cayu.providers.anthropic import AnthropicProvider, HttpxAnthropicTransport
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime._run_limits import (
@@ -24,6 +26,8 @@ from cayu.runtime._run_limits import (
     UNKNOWN_POST_DISPATCH_BUDGET_REASON,
 )
 from cayu.sessions import run_to_completion
+from cayu.sessions._call_inspection import CallPricer
+from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage import SQLiteBudgetLedger, SQLiteSessionStore
 
 _MODEL = "claude-test"
@@ -40,7 +44,7 @@ def _stream(*events: dict) -> httpx.Response:
     )
 
 
-def _answer() -> httpx.Response:
+def _answer(input_tokens: int = 10, output_tokens: int = 5) -> httpx.Response:
     return _stream(
         {
             "type": "message_start",
@@ -51,7 +55,7 @@ def _answer() -> httpx.Response:
                 "model": _MODEL,
                 "content": [],
                 "stop_reason": None,
-                "usage": {"input_tokens": 10, "output_tokens": 0},
+                "usage": {"input_tokens": input_tokens, "output_tokens": 0},
             },
         },
         {
@@ -68,7 +72,7 @@ def _answer() -> httpx.Response:
         {
             "type": "message_delta",
             "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 5},
+            "usage": {"output_tokens": output_tokens},
         },
         {"type": "message_stop"},
     )
@@ -77,13 +81,32 @@ def _answer() -> httpx.Response:
 class _Run:
     """One app on SQLite whose provider answers with the given responses in order."""
 
-    def __init__(self, tmp_path, *responses: httpx.Response, attempts: int = 2) -> None:
+    def __init__(
+        self,
+        tmp_path,
+        *responses: httpx.Response,
+        attempts: int = 2,
+        cap: str = "0.0025",
+        reserve: bool = True,
+        **fee,
+    ) -> None:
         self.store = SQLiteSessionStore(tmp_path / "sessions.sqlite")
         self.ledger = SQLiteBudgetLedger(tmp_path / "budgets.sqlite")
         self.responses = list(responses)
         transport = HttpxAnthropicTransport()
         transport._client._client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: self.responses.pop(0))
+        )
+        self.pricing = PriceBook(
+            prices=(
+                ModelPrice.fixed(
+                    provider_name="anthropic",
+                    model=_MODEL,
+                    input_per_million=1,
+                    output_per_million=1,
+                    **fee,
+                ),
+            )
         )
         self.app = CayuApp(
             session_store=self.store,
@@ -93,20 +116,11 @@ class _Run:
                 limits=(
                     BudgetLimit(
                         scope="app",
-                        max_estimated_cost=Decimal("0.0025"),
-                        pricing=PriceBook(
-                            prices=(
-                                ModelPrice.fixed(
-                                    provider_name="anthropic",
-                                    model=_MODEL,
-                                    input_per_million=1,
-                                    output_per_million=1,
-                                ),
-                            )
-                        ),
-                        reservation=BudgetReservation(
-                            max_input_tokens=1000, max_output_tokens=1000
-                        ),
+                        max_estimated_cost=Decimal(cap),
+                        pricing=self.pricing,
+                        reservation=BudgetReservation(max_input_tokens=1000, max_output_tokens=1000)
+                        if reserve
+                        else None,
                     ),
                 )
             ),
@@ -142,10 +156,10 @@ class _Run:
         await self.store.close()
 
 
-def _with(tmp_path, *responses, attempts: int = 2):
+def _with(tmp_path, *responses, attempts: int = 2, **options):
     def decorate(scenario):
         async def main() -> None:
-            run = _Run(tmp_path, *responses, attempts=attempts)
+            run = _Run(tmp_path, *responses, attempts=attempts, **options)
             try:
                 await scenario(run)
             finally:
@@ -235,3 +249,104 @@ def test_a_caller_that_stops_at_the_refusal_is_not_charged(tmp_path) -> None:
             "released",
             REFUSED_REQUEST_BUDGET_RELEASE_REASON,
         )
+
+
+async def _charged(run: _Run, session_id: str = "refused") -> dict[str, Decimal]:
+    """What each reader of cost says the session cost."""
+
+    book = run.pricing
+    events = await run.store.load_events(session_id)
+    now = datetime.now(UTC)
+    grouped = estimate_usage_rollup_cost(
+        await run.store.aggregate_usage(
+            UsageRollupQuery(
+                start_at=now - timedelta(days=1),
+                end_at=now + timedelta(days=1),
+                include_pricing_inputs=True,
+            )
+        ),
+        book,
+    )
+    pricer = CallPricer(book)
+    calls = [pricer.observe(event) for event in events if event.type is EventType.MODEL_COMPLETED]
+    inspection = session_budget_inspection(events)
+    assert all(call is not None and call.amount is not None for call in calls)
+    return {
+        "ledger": sum(
+            (record.actual_amount or Decimal(0) for record in await run.reservations(session_id)),
+            Decimal(0),
+        ),
+        "session": estimate_session_cost(
+            session_id=session_id, events=events, pricing=book
+        ).total_cost,
+        "grouped": grouped.currencies[0].total_cost,
+        "calls": sum((call.amount for call in calls if call and call.amount), Decimal(0)),
+        "inspection": Decimal(inspection.amount or 0),
+    }
+
+
+@pytest.mark.parametrize(
+    ("answer", "cost"),
+    [
+        pytest.param((10, 5), Decimal("0.001015"), id="tokens"),
+        # The call was made, whatever tokens it reports.
+        pytest.param((0, 0), Decimal("0.001"), id="zero-tokens"),
+    ],
+)
+def test_every_reader_charges_an_answer_its_fee_and_a_refusal_nothing(
+    tmp_path, answer: tuple[int, int], cost: Decimal
+) -> None:
+    # Each call holds 0.003 of 0.0045: the retry fits only once the refusal is free.
+    @_with(
+        tmp_path,
+        _refusal(429, "rate_limit_error"),
+        _answer(*answer),
+        cap="0.0045",
+        per_request=Decimal("0.001"),
+    )
+    async def scenario(run: _Run) -> None:
+        assert (await run.run()).status is SessionStatus.COMPLETED
+        refused, answered = await run.reservations()
+        assert (refused.status, refused.reason) == (
+            "released",
+            REFUSED_REQUEST_BUDGET_RELEASE_REASON,
+        )
+        assert answered.reserved_amount == Decimal("0.003")
+        charged = await _charged(run)
+        assert charged == dict.fromkeys(charged, cost)
+
+
+@pytest.mark.parametrize("answer", [(10, 5), (0, 0)], ids=["tokens", "zero-tokens"])
+def test_a_limit_without_a_reservation_counts_the_same(tmp_path, answer) -> None:
+    # Two answers reach the cap and one doesn't. With the refusal's fee the first run would
+    # reach it, and without the answers' fees the second wouldn't.
+    @_with(
+        tmp_path,
+        _refusal(429, "rate_limit_error"),
+        _answer(*answer),
+        _answer(*answer),
+        cap="0.002",
+        reserve=False,
+        per_request=Decimal("0.001"),
+    )
+    async def scenario(run: _Run) -> None:
+        assert (await run.run("first")).status is SessionStatus.COMPLETED
+        assert (await run.run("second")).status is SessionStatus.INTERRUPTED
+
+
+def test_the_fee_counts_against_a_strict_cap_before_the_call(tmp_path) -> None:
+    @_with(tmp_path, _answer(), per_request=Decimal("0.001"))
+    async def scenario(run: _Run) -> None:
+        assert (await run.run()).status is not SessionStatus.COMPLETED
+        assert len(run.responses) == 1
+
+
+def test_a_fee_is_refused_before_a_client_that_may_repeat_the_request(tmp_path) -> None:
+    @_with(tmp_path, _answer(), cap="1", per_request=Decimal("0.001"))
+    async def scenario(run: _Run) -> None:
+        provider = run.app.get_provider("anthropic")
+        provider.may_repeat_requests = True
+        assert (await run.run()).status is SessionStatus.FAILED
+        assert len(run.responses) == 1
+        provider.may_repeat_requests = False
+        assert (await run.run("once")).status is SessionStatus.COMPLETED

@@ -58,7 +58,8 @@ def _prices(
     """The row's prices: its default tier's and each service tier's it prices in full.
 
     A tier needs input and output rates of its own; one without them is left out. A row
-    with a dimension the book can't hold, or a charge per request or tool call, gives none.
+    with a dimension the book can't hold, or a charge per tool call, gives none. A charge
+    per request applies at every tier.
     """
     metadata = row.get("cayu")
     if (
@@ -98,8 +99,15 @@ def _prices(
             context.prec = 50
             context.rounding = ROUND_CEILING
             rates[dimension] = Decimal(amount) / Decimal(units * 1000)
-    if rates.get("requests", 0) or rates.get("provider_tool_calls", 0):
+    # Nothing bounds a call's hosted tool calls before it runs, and no reply counts them.
+    if rates.get("provider_tool_calls", 0):
         return ()
+    # The rates above are per million units; a fee is per request. Zero is no fee, so a
+    # row that names one at zero keeps the price it has without it.
+    fee = rates.get("requests")
+    with localcontext() as context:
+        context.prec = 50
+        per_request = fee.scaleb(-6) if fee else None
     provenance = Provenance(
         source=f"{source} price_id={metadata['price_id']}", url=url, as_of="unspecified"
     )
@@ -127,6 +135,7 @@ def _prices(
             cache_write_1h_per_million=(
                 rates.get("cache_write_1h_tokens") if tier is None else None
             ),
+            per_request=per_request,
         )
         prices.append(
             ModelPrice(
@@ -227,6 +236,8 @@ def _planning_components(chat: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not prefix:
             add("cache_write_1h_tokens", missing=input_key)
     add("reasoning_tokens")
+    # One request ends on one route, so the dearest route's fee covers it.
+    add("requests")
     return components
 
 

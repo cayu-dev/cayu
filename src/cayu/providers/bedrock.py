@@ -480,6 +480,8 @@ class BedrockProvider(ModelProvider):
     name = "bedrock"
     billing_provider_name = "bedrock"
     usage_dialect = UsageDialect.ANTHROPIC
+    # The AWS SDK retries inside one call, as its client is configured.
+    may_repeat_requests = True
 
     def output_token_option_path(self) -> tuple[str, ...]:
         return ("bedrock", "inferenceConfig", "maxTokens")

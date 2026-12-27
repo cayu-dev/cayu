@@ -6470,6 +6470,10 @@ export type ComparisonCostLineItemInput = {
      */
     provider_name?: string | null;
     /**
+     * Request Cost
+     */
+    request_cost?: number | string;
+    /**
      * Requested Model
      */
     requested_model?: string | null;
@@ -6602,6 +6606,10 @@ export type ComparisonCostLineItemOutput = {
      * Provider Name
      */
     provider_name?: string | null;
+    /**
+     * Request Cost
+     */
+    request_cost?: string;
     /**
      * Requested Model
      */
@@ -7407,6 +7415,10 @@ export type CostLineItem = {
      * Provider Name
      */
     provider_name?: string | null;
+    /**
+     * Request Cost
+     */
+    request_cost?: string;
     /**
      * Requested Model
      */
@@ -26871,6 +26883,9 @@ export type ThinkingPart = {
  * ``batch`` is carried for completeness and future use. Contextual pricing
  * applies ``cache_write_1h_per_million`` only to usage explicitly attributed
  * to a one-hour cache write.
+ *
+ * ``per_request`` is a fee for each request, whatever its tokens. A model attempt is
+ * one request; one the provider refused before any work is counted as free.
  */
 export type TieredPricing = {
     batch?: PriceTier | null;
@@ -26886,6 +26901,10 @@ export type TieredPricing = {
      * Currency
      */
     currency?: string;
+    /**
+     * Per Request
+     */
+    per_request?: number | string | null;
     /**
      * Standard
      */
@@ -28264,6 +28283,10 @@ export type UsageDimensionCostRemainder = {
 export type UsageMetrics = {
     billing_identity?: BillingIdentity | null;
     cache?: CacheUsageMetrics;
+    /**
+     * Counts As Request
+     */
+    counts_as_request?: boolean;
     hosted_tools?: HostedToolUsageMetrics;
     /**
      * Input Tokens

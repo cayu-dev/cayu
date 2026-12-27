@@ -1544,6 +1544,10 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
         self.transport = (
             transport if transport is not None else HttpxOpenAITransport(allow_http=allow_http)
         )
+        # From the class: building or checking a provider touches no transport.
+        self.may_repeat_requests = (
+            getattr(type(self.transport), "may_repeat_requests", False) is True
+        )
         if self.background:
             missing_operations = [
                 operation

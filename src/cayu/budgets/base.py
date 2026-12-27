@@ -4751,8 +4751,13 @@ def _budget_reservation_amount(
     effective_at: datetime,
     billing_identity: BillingIdentity | None = None,
     allowance: BudgetReservation | None = None,
+    may_repeat_requests: bool = False,
 ) -> Decimal:
-    """Price one worst case by the limit's book: ``allowance``, or the limit's own reservation."""
+    """Price one worst case by the limit's book: ``allowance``, or the limit's own reservation.
+
+    ``may_repeat_requests`` is the provider's own: one attempt may then be several billed
+    requests, so a price with a fee per request bounds nothing and is refused.
+    """
 
     reservation = limit.reservation if allowance is None else allowance
     if reservation is None:
@@ -4778,6 +4783,14 @@ def _budget_reservation_amount(
         if price.currency.upper() != limit.currency.upper():
             raise ValueError(
                 f"Budget reservation currency {price.currency} does not match {limit.currency}."
+            )
+        if may_repeat_requests and price.per_request:
+            raise ValueError(
+                f"Budget reservation cannot be priced for {provider_name}/{model}: its price "
+                "has a fee per request, and the provider's client may send one request more "
+                "than once. Configure the client not to repeat requests and set "
+                "may_repeat_requests = False on the provider, or use a limit without a "
+                "reservation."
             )
         cache_read_price = (
             price.input_per_million
@@ -4810,6 +4823,8 @@ def _budget_reservation_amount(
             + _token_cost(reservation.max_cache_read_input_tokens, cache_read_price)
             + _token_cost(reservation.max_cache_write_input_tokens, cache_write_price)
             + _web_search_cost(reservation.max_web_search_calls, price.web_search_per_thousand)
+            # A reservation covers one model attempt, which is one request.
+            + price.per_request
         )
     return max(amounts)
 

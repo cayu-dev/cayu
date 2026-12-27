@@ -18,7 +18,9 @@ class ExternalAgentEvent:
     """One SDK observation. Usage is incremental, never a cumulative total.
 
     ``model`` names the model a CLI chose itself (``{"model": name}``). ``raw`` carries
-    one of the CLI's own events, unchanged, as ``{"event": event}``.
+    one of the CLI's own events, unchanged, as ``{"event": event}``. ``counts_as_request``
+    is false for usage that is no model request of its own, such as a run's cost total
+    beside the usage of each call.
     """
 
     kind: Literal[
@@ -28,6 +30,7 @@ class ExternalAgentEvent:
     id: str
     model: str | None = None
     usage_dialect: Literal["anthropic", "openai"] | None = None
+    counts_as_request: bool = True
 
     def __post_init__(self) -> None:
         if self.kind not in {

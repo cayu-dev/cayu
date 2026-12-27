@@ -1569,6 +1569,16 @@ class ModelProvider(ABC):
     error status that the HTTP response itself carries as a refusal before any
     model work only for an adapter that declares ``True``.
     """
+    may_repeat_requests: bool = False
+    """Whether one ``stream()`` call may send its model request more than once.
+
+    Set it to ``True`` in an adapter whose client repeats a request by itself: a vendor
+    SDK that retries by default, an HTTP client with transport retries, or a connection
+    that sends the request again when it breaks. A budget then can't tell how many
+    requests one call is billed for, so a limit with a reservation refuses a model whose
+    price has a fee per request. Leave it ``False`` when every repeat is a new
+    ``stream()`` call, as the runtime's own retries are.
+    """
     serves_model_limits: bool = False
     """Whether ``served_model_catalog()`` can give model limits. A context policy that
     finds no bundled limits for this provider's model waits for that read, on the

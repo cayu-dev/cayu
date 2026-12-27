@@ -3207,6 +3207,7 @@ class RunLimitController:
         admitted_pricing: Mapping[str, PriceBook] | None,
         seen: PriceBook | None,
         allowance: BudgetReservation | None = None,
+        may_repeat_requests: bool = False,
     ) -> tuple[Decimal, PriceBook | None]:
         """What ``limit`` reserves for one step, and the book it was priced with when that
         isn't the limit's own.
@@ -3234,6 +3235,7 @@ class RunLimitController:
                     effective_at=effective_at,
                     billing_identity=billing_identity,
                     allowance=allowance,
+                    may_repeat_requests=may_repeat_requests,
                 )
             except ValueError:
                 book = (
@@ -3252,6 +3254,7 @@ class RunLimitController:
             effective_at=effective_at,
             billing_identity=billing_identity,
             allowance=allowance,
+            may_repeat_requests=may_repeat_requests,
         )
         return amount, book
 
@@ -3278,6 +3281,7 @@ class RunLimitController:
         admitted_pricing: Mapping[str, PriceBook] | None = None,
         runtime_tool_step: bool = False,
         hosted_tools: tuple[HostedTool, ...] = (),
+        may_repeat_requests: bool = False,
     ) -> BudgetReservationSetup:
         """Reserve one model step against every limit that applies to it.
 
@@ -3363,6 +3367,7 @@ class RunLimitController:
                     billing_identity=billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    may_repeat_requests=may_repeat_requests,
                     allowance=searches,
                 ),
             )
@@ -3388,6 +3393,7 @@ class RunLimitController:
                 admitted_pricing=admitted_pricing,
                 runtime_tool_step=runtime_tool_step,
                 web_search_calls=web_search_calls,
+                may_repeat_requests=may_repeat_requests,
             )
             try:
                 emitted_events = tuple(
@@ -3498,6 +3504,7 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    may_repeat_requests=may_repeat_requests,
                     allowance=_with_web_searches(expected_limit, web_search_calls),
                 )
                 authority = _new_publishable_budget_reservation_authority(
@@ -5378,6 +5385,7 @@ class RunLimitController:
         authoritative_failure_types: tuple[type[BaseException], ...],
         billing_identity: BillingIdentity | None = None,
         pricing_provider_name: str | None = None,
+        may_repeat_requests: bool = False,
         execution_profile_fingerprint: str | None = None,
         reservation_identity_guard: BudgetReservationIdentityGuard | None = None,
         before_provider_dispatch: Callable[[], Awaitable[None]] | None = None,
@@ -5474,6 +5482,7 @@ class RunLimitController:
                 model=model,
                 model_attempt_identity=model_attempt_identity,
                 environment_name=environment_name,
+                may_repeat_requests=may_repeat_requests,
                 billing_identity=billing_identity,
                 execution_profile_fingerprint=execution_profile_fingerprint,
                 reservation_identity_guard=identity_guard,
@@ -5887,6 +5896,7 @@ class RunLimitController:
         admitted_pricing: Mapping[str, PriceBook] | None = None,
         runtime_tool_step: bool = False,
         web_search_calls: int = 0,
+        may_repeat_requests: bool = False,
     ) -> OperationReservationSetup:
         """Reserve one operation against its limits, or release what it took and say why.
 
@@ -5937,6 +5947,7 @@ class RunLimitController:
                     billing_identity=billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    may_repeat_requests=may_repeat_requests,
                     allowance=reserved_allowance,
                 ),
             )
@@ -6022,6 +6033,7 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    may_repeat_requests=may_repeat_requests,
                     allowance=reserved_allowance
                     or _with_web_searches(expected_limit, web_search_calls),
                 )
@@ -6204,6 +6216,7 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    may_repeat_requests=may_repeat_requests,
                     allowance=reserved_allowance
                     or _with_web_searches(expected_limit, web_search_calls),
                 )

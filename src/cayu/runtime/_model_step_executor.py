@@ -3930,6 +3930,7 @@ class ModelStepRun:
             admitted_pricing=self._limit_gate.admitted_pricing,
             runtime_tool_step=runtime_tool_step,
             hosted_tools=model_request.hosted_tools,
+            may_repeat_requests=self._request_provider.may_repeat_requests,
         )
         budget_reservations = list(reservation_setup.reservations)
         try:
@@ -4050,6 +4051,7 @@ class ModelStepRun:
                 admitted_pricing=self._limit_gate.admitted_pricing,
                 runtime_tool_step=runtime_tool_step,
                 hosted_tools=model_request.hosted_tools,
+                may_repeat_requests=self._request_provider.may_repeat_requests,
             )
             if retry_setup.error is not None:
                 return settlement_events + list(retry_setup.events), None, retry_setup.error

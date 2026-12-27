@@ -34,7 +34,7 @@ from cayu.budgets.pricing import (
     PriceBook,
     _combine_hosted_cost_metrics,
     _cost_usage_metrics_from_event_payload,
-    estimate_model_step_cost,
+    _estimate_model_usage_cost,
 )
 from cayu.budgets.usage import (
     UsageMetrics,
@@ -131,20 +131,23 @@ class CallPricer:
         )
         if metrics is None:
             return CallCost(priced=False, reason="no usage evidence")
-        return self._price(metrics, event.timestamp)
+        return self._price(metrics, event.timestamp, requests=1)
 
     def unclaimed(self) -> list[CallCost]:
         """Hosted tool calls no completion claimed, each priced on its own."""
 
         return [
-            self._price(metrics, at)
+            self._price(metrics, at, requests=0)
             for metrics, at in (*self._loose, *self._hosted.values())
             if not hosted_tool_is_free(metrics)
         ]
 
-    def _price(self, metrics: UsageMetrics, at: datetime) -> CallCost:
-        estimate = estimate_model_step_cost(
-            metrics=metrics, pricing=self.pricing, effective_on=at.astimezone(UTC).date()
+    def _price(self, metrics: UsageMetrics, at: datetime, *, requests: int) -> CallCost:
+        estimate = _estimate_model_usage_cost(
+            metrics=metrics,
+            pricing=self.pricing,
+            effective_on=at.astimezone(UTC).date(),
+            requests=requests,
         )
         if not estimate.priced or estimate.currency is None:
             return CallCost(

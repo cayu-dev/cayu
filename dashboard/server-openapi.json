@@ -12861,6 +12861,20 @@
             ],
             "title": "Provider Name"
           },
+          "request_cost": {
+            "anyOf": [
+              {
+                "maximum": 9.223372036854776e+18,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "0",
+            "title": "Request Cost"
+          },
           "requested_model": {
             "anyOf": [
               {
@@ -13169,6 +13183,11 @@
               }
             ],
             "title": "Provider Name"
+          },
+          "request_cost": {
+            "default": "0",
+            "title": "Request Cost",
+            "type": "string"
           },
           "requested_model": {
             "anyOf": [
@@ -15049,6 +15068,11 @@
               }
             ],
             "title": "Provider Name"
+          },
+          "request_cost": {
+            "default": "0",
+            "title": "Request Cost",
+            "type": "string"
           },
           "requested_model": {
             "anyOf": [
@@ -52757,7 +52781,7 @@
       },
       "TieredPricing": {
         "additionalProperties": false,
-        "description": "Full pricing for one model: context-band tiers plus optional batch and\ncache-write-duration rates.\n\nOnly the context-band ``standard`` tiers feed the cost engine today. A tier-local\ncache-write rate takes precedence over the model-wide\n``cache_write_5m_per_million`` fallback.\n``batch`` is carried for completeness and future use. Contextual pricing\napplies ``cache_write_1h_per_million`` only to usage explicitly attributed\nto a one-hour cache write.",
+        "description": "Full pricing for one model: context-band tiers plus optional batch and\ncache-write-duration rates.\n\nOnly the context-band ``standard`` tiers feed the cost engine today. A tier-local\ncache-write rate takes precedence over the model-wide\n``cache_write_5m_per_million`` fallback.\n``batch`` is carried for completeness and future use. Contextual pricing\napplies ``cache_write_1h_per_million`` only to usage explicitly attributed\nto a one-hour cache write.\n\n``per_request`` is a fee for each request, whatever its tokens. A model attempt is\none request; one the provider refused before any work is counted as free.",
         "properties": {
           "batch": {
             "anyOf": [
@@ -52803,6 +52827,21 @@
             "default": "USD",
             "title": "Currency",
             "type": "string"
+          },
+          "per_request": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Request"
           },
           "standard": {
             "items": {
@@ -55382,6 +55421,11 @@
           },
           "cache": {
             "$ref": "#/components/schemas/CacheUsageMetrics"
+          },
+          "counts_as_request": {
+            "default": true,
+            "title": "Counts As Request",
+            "type": "boolean"
           },
           "hosted_tools": {
             "$ref": "#/components/schemas/HostedToolUsageMetrics"

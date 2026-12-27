@@ -2512,6 +2512,7 @@ class SessionCompaction:
                     reservations=budget_reservations,
                     events=attempt_events,
                     billing_identity=billing_identity,
+                    may_repeat_requests=provider.may_repeat_requests,
                     reservation_identity_guard=reservation_identity_guard,
                     execution_profile_fingerprint=(compaction_execution_profile.fingerprint),
                 )
@@ -4517,6 +4518,7 @@ class SessionCompaction:
         events: list[Event],
         reservation_identity_guard: BudgetReservationIdentityGuard,
         billing_identity: BillingIdentity | None = None,
+        may_repeat_requests: bool = False,
         execution_profile_fingerprint: str | None = None,
     ) -> BudgetReservationResult | None:
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
@@ -4528,6 +4530,7 @@ class SessionCompaction:
             provider_name=provider_name,
             model=model,
             model_attempt_identity=model_attempt_identity,
+            may_repeat_requests=may_repeat_requests,
             environment_name=environment_name,
             settlement_event_payload=self._event_writer.prepare_budget_settlement_template(
                 Event(

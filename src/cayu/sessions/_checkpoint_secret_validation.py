@@ -275,6 +275,7 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "namespace",
     "options",
     "output_per_million",
+    "per_request",
     "path",
     "period",
     "policy_context_version",

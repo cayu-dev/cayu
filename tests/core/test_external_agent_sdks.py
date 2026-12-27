@@ -20,10 +20,22 @@ from cayu.external_agents.claude import ClaudeAgentAdapter
 from cayu.external_agents.codex import CodexAgentAdapter
 
 
-@pytest.mark.parametrize("model_alias", [False, True])
+@pytest.mark.parametrize(
+    ("final", "requests"),
+    [
+        ({"claude": (10, 6)}, 1),
+        ({"claude-alias": (10, 6)}, 1),
+        # The total corrects the streamed call, under its name or another.
+        ({"claude": (10, 7)}, 1),
+        ({"claude-alias": (10, 7)}, 1),
+        # A second model made a call that nobody streamed.
+        ({"claude": (10, 6), "helper": (3, 2)}, 2),
+        ({"claude": (10, 7), "helper": (3, 2)}, 2),
+    ],
+)
 @pytest.mark.parametrize("sources", [(), ("project",)])
 def test_claude_observations_deduplicate_usage_and_gate_every_tool(
-    sources, monkeypatch, model_alias, capsys
+    sources, monkeypatch, final, requests, capsys
 ):
     import cayu.external_agents.claude as module
 
@@ -43,10 +55,8 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
     class Result:
         model_usage: dict = field(
             default_factory=lambda: {
-                ("claude-alias" if model_alias else "claude"): {
-                    "inputTokens": 10,
-                    "outputTokens": 6,
-                }
+                model: {"inputTokens": tokens[0], "outputTokens": tokens[1]}
+                for model, tokens in final.items()
             }
         )
         usage: dict = field(default_factory=dict)
@@ -154,9 +164,12 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
                 )
             )
         ]
-        usage = [event.payload for event in events if event.kind == "usage"]
-        assert sum(item.get("input_tokens", 0) for item in usage) == 10
-        assert sum(item.get("output_tokens", 0) for item in usage) == 6
+        reported = [event for event in events if event.kind == "usage"]
+        assert sum(event.counts_as_request for event in reported) == requests
+        usage = [event.payload for event in reported]
+        input_tokens, output_tokens = map(sum, zip(*final.values(), strict=True))
+        assert sum(item.get("input_tokens", 0) for item in usage) == input_tokens
+        assert sum(item.get("output_tokens", 0) for item in usage) == output_tokens
         assert usage[-1]["cost"] == "0.200000000"
         text = [event for event in events if event.kind == "text"]
         assert len({event.id for event in text}) == 2
@@ -193,17 +206,21 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
         cost = await app.get_session_cost(
             recorded.session_id,
             pricing=PriceBook(
-                prices=(
+                prices=tuple(
                     ModelPrice.fixed(
                         provider_name="anthropic",
-                        model="claude",
+                        model=model,
                         input_per_million=Decimal("1000"),
                         output_per_million=Decimal("1000"),
-                    ),
+                        per_request=Decimal("1"),
+                    )
+                    for model in {"claude", *final}
                 )
             ),
         )
-        assert cost.total_cost == Decimal("0.016")
+        # Each request pays one fee; the run's cost total beside it is no request.
+        tokens = input_tokens + output_tokens
+        assert cost.total_cost == requests + Decimal(tokens) / 1000
         from datetime import UTC, datetime, timedelta
 
         from cayu.sessions.usage import UsageRollupQuery

@@ -333,6 +333,30 @@ when the attempts ran out: `cayu session events SESSION_ID --type
 model.retry,model.error --include-payload`. With fallback targets, these local
 retries run before Cayu moves to the next candidate.
 
+### Clients that repeat requests themselves
+
+Each of these retries is a new model attempt with its own reservation. A client below the
+adapter can also repeat a request by itself, unseen: the AWS SDK behind `BedrockProvider`
+retries by default, and `WebSocketOpenAITransport` may send a call again in full. Such a
+provider has `may_repeat_requests = True`, and a budget with a reservation refuses its
+models when their price has a fee per request, since nothing bounds how many it pays.
+Configure the client not to repeat requests, then say so:
+
+```python
+from botocore.config import Config
+from cayu.providers import BedrockProvider
+
+client = session.client("bedrock-runtime", config=Config(retries={"total_max_attempts": 1}))
+provider = BedrockProvider(client=client)
+provider.may_repeat_requests = False
+```
+
+For OpenAI, use the default HTTP transport. When your own adapter, or a client or
+transport you pass to one of ours, can send one `stream()` call's request more than once,
+set `may_repeat_requests = True` on the **provider**, where the budget reads it: for a
+vendor SDK with retries on, an HTTP client with transport retries, or a connection that
+resends after it breaks. The default is `False`, and nothing checks it.
+
 ## Explicit fallback targets
 
 Use `RunRequest.failover=ModelFailoverPolicy(...)` with explicit provider/model pairs
@@ -746,7 +770,7 @@ The book has no batch tier and no tier reasoning rate, so a row with any other
 dimension, such as a tier's reasoning tokens, is still left out whole.
 `usage_price_book()` reads the prices of retired IDs the same way, tiers included.
 
-Models with nonzero request/tool-call charges, unknown dimensions, unsupported
+Models with nonzero tool-call charges, unknown dimensions, unsupported
 currency/version, malformed or duplicate components, or missing input/output rates
 are omitted. Absent cache rates remain absent. Explicit zero token rates remain valid
 zero prices. Duplicate/invalid model identities reject the catalog; an empty catalog
@@ -755,10 +779,14 @@ catalog fallback is installed. An omitted model fails ordinary reserving-budget
 admission before dispatch. Keep those budgets configured; omitting a budget is not a
 substitute for handling a failed price lookup.
 
-A model with a request or tool-call charge is left out because a `PriceBook` can't
+A model's `requests` charge becomes `per_request` on its price, in USD per request, at
+every tier. A budget reserves it once for each model attempt, and a completed attempt
+costs it once. A model that several providers serve reserves the highest of their fees.
+
+A model with a tool-call charge is left out because a `PriceBook` can't
 carry that charge in full, and pricing only its tokens would count less than the
-Gateway charges. A price has rates per token and, for a provider's own web search,
-`web_search_per_thousand`, but no rate per request. The catalog's tool-call charge
+Gateway charges. A price has rates per token and per request and, for a provider's own
+web search, `web_search_per_thousand`. The catalog's tool-call charge
 counts every provider-hosted tool call the route makes, while a book prices hosted web
 searches alone, from the hosted calls a provider's own response reports; a Gateway
 Chat Completions response reports none, so there is nothing to count them by. A budget

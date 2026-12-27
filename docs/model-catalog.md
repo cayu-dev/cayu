@@ -231,6 +231,52 @@ snapshot to record. Its model page lists `web_search`, and preflight admits it w
 the active catalog has no record for it. A catalog that does define `chat-latest`
 decides for it like any other model.
 
+## A fee per request
+
+`per_request` on a schedule's pricing is a charge for each request, whatever its tokens:
+
+```python
+from decimal import Decimal
+
+from cayu.budgets import ModelPrice
+
+price = ModelPrice.fixed(
+    provider_name="example",
+    model="example-model",
+    input_per_million=Decimal("1"),
+    output_per_million=Decimal("4"),
+    per_request=Decimal("0.005"),
+)
+```
+
+One model attempt is one request: each retry, each fallback target and each compaction
+call pays its own.
+
+- A reservation holds the fee once, on top of its tokens. A provider whose client may
+  repeat a request by itself (`ModelProvider.may_repeat_requests`) gives no bound on the
+  fee, so a limit with a reservation refuses the model before the call. A limit without
+  one counts the fee once per attempt, which is then a lower bound.
+- A completed attempt costs the fee once, as `request_cost` on its line item, also when
+  its usage is zero tokens.
+- An attempt that was never sent costs nothing. So does a request the provider refused
+  before any work (an HTTP 400, 401, 402, 403, 404 or 429 in place of the stream): Cayu
+  counts it as free, for its fee as for its tokens. If your provider charges its fee for
+  refused requests, Cayu counts less than you are billed.
+- An attempt that ended without usage, by a timeout, a server error or a stream cut off,
+  may have been charged. A reservation is then charged whole, fee included. Cost reports
+  and limits without a reservation have no usage to price, so they don't count its fee,
+  as they don't count its tokens. A refused compaction call is the one refusal whose
+  reservation is charged whole.
+- An external agent counts one request for each usage its adapter reports. An adapter that
+  reports only a total for the run counts one request, however many calls it made. A cost
+  total, or a correction to calls already reported, counts none
+  (`ExternalAgentEvent.counts_as_request`).
+- `ClaudeAgentAdapter` compares the run's total with the calls it saw. A model that appears
+  only in the total, beside the ones it saw, counts as one request, however many calls it
+  made: Cayu can count too few there, or one too many if the total splits one model over two
+  names. When the total names a single model, whatever is left counts as a correction, so a
+  call the adapter didn't see is not counted.
+
 ## Hosted search prices
 
 `web_search_per_thousand` on a schedule's pricing is the provider's price for 1,000 of its

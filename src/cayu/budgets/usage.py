@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    StrictBool,
     StrictInt,
     ValidationInfo,
     field_validator,
@@ -129,6 +130,11 @@ class UsageMetrics(BaseModel):
             value.web_search_calls == 0 and value.web_search_outcome_unknown == 0
         ),
     )
+    # Left out when true, so other usage keeps its stored form.
+    counts_as_request: StrictBool = Field(default=True, exclude_if=lambda value: value)
+    """Whether a price's fee per request applies. The recorder of the usage sets it to
+    false for a request the provider refused before any work, and for a cost total that
+    belongs to requests recorded on their own. Zero counters don't say so."""
 
     @field_validator("provider_name", "requested_model", "model")
     @classmethod

@@ -374,6 +374,7 @@ _USAGE_METRICS_FIELD_NAMES = frozenset(
         "total_tokens",
         "reasoning_output_tokens",
         "cache",
+        "counts_as_request",
     }
 )
 

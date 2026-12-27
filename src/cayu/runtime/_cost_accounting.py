@@ -341,6 +341,7 @@ class CostAccountingReducer:
                 pricing=self._pricing,
                 currency=self._currency,
                 effective_on=_effective_date(event.timestamp),
+                requests=1,
                 execution_profile_fingerprint=profile,
             )
         self._add_item(
@@ -379,6 +380,7 @@ class CostAccountingReducer:
                     pricing=self._pricing,
                     currency=self._currency,
                     effective_on=_effective_date(self._hosted_time),
+                    requests=0,
                     execution_profile_fingerprint=self._hosted_profile,
                 ),
             )

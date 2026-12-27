@@ -784,6 +784,10 @@ class OpenAISubscriptionProvider(ModelProvider):
             stream_deadlines=stream_deadlines,
         )
         self.transport = transport if transport is not None else HttpxOpenAITransport()
+        # From the class: building or checking a provider touches no transport.
+        self.may_repeat_requests = (
+            getattr(type(self.transport), "may_repeat_requests", False) is True
+        )
         self.extra_headers = copy_headers(
             extra_headers,
             protected=_PROTECTED_SUBSCRIPTION_HEADERS,

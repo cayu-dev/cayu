@@ -427,6 +427,10 @@ class WebSocketOpenAITransport:
     the calls that do not stream; it defaults to `HttpxOpenAITransport`.
     """
 
+    # A request the server can't chain is sent again in full, and one that finds its
+    # pooled connection closed is sent on a new one (``ModelProvider.may_repeat_requests``).
+    may_repeat_requests = True
+
     def __init__(
         self,
         *,

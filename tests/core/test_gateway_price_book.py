@@ -112,10 +112,9 @@ async def test_catalog_maps_dimensions_and_retains_exact_provenance(reasoning, e
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("dimension", ["requests", "provider_tool_calls"])
 @pytest.mark.parametrize("amount", [0, 1])
-async def test_unsupported_charges_are_not_free(dimension, amount):
-    book = await book_for([model("other"), model(extra=[component(dimension, amount)])])
+async def test_unsupported_charges_are_not_free(amount):
+    book = await book_for([model("other"), model(extra=[component("provider_tool_calls", amount)])])
     assert ("example/model" in [p.model for p in book.prices]) is (amount == 0)
 
 
@@ -169,7 +168,7 @@ async def test_catalog_bounds_empty_duplicate_and_numeric_precision():
     for rows in ([], [model(), model()], [model(str(i)) for i in range(257)]):
         with pytest.raises(ValueError, match="Gateway catalog"):
             await book_for(rows)
-    row = model(extra=[component("requests", 1)])
+    row = model(extra=[component("provider_tool_calls", 1)])
     with pytest.raises(ValueError, match="no supported"):
         await book_for([row])
     row = model()
@@ -401,7 +400,7 @@ async def test_unchanged_catalog_preserves_resume_identity_after_reconstruction(
 async def test_public_run_uses_ordinary_reservations(tmp_path, request, backend, case):
     identity = "budgeted-" + uuid4().hex
     posts = []
-    selected = model(extra=[component("requests", 1)] if case == "unpriced" else [])
+    selected = model(extra=[component("provider_tool_calls", 1)] if case == "unpriced" else [])
 
     def handle(request):
         if request.method == "GET":

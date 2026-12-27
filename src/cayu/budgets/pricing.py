@@ -109,6 +109,9 @@ class TieredPricing(BaseModel):
     ``batch`` is carried for completeness and future use. Contextual pricing
     applies ``cache_write_1h_per_million`` only to usage explicitly attributed
     to a one-hour cache write.
+
+    ``per_request`` is a fee for each request, whatever its tokens. A model attempt is
+    one request; one the provider refused before any work is counted as free.
     """
 
     model_config = _MODEL_ENTITY_CONFIG
@@ -123,6 +126,12 @@ class TieredPricing(BaseModel):
         ge=0,
         exclude_if=lambda value: value is None,
     )
+    # Left out when unset, so a price without a fee keeps its stored form and identity.
+    per_request: Decimal | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("currency")
     @classmethod
@@ -133,6 +142,7 @@ class TieredPricing(BaseModel):
         "cache_write_5m_per_million",
         "cache_write_1h_per_million",
         "web_search_per_thousand",
+        "per_request",
     )
     @classmethod
     def validate_decimal(cls, value: Decimal | None, info) -> Decimal | None:
@@ -351,6 +361,7 @@ class ModelPrice(BaseModel):
         cache_read_input_per_million: Decimal | None = None,
         cache_write_input_per_million: Decimal | None = None,
         web_search_per_thousand: Decimal | None = None,
+        per_request: Decimal | None = None,
         currency: str = "USD",
         aliases: tuple[str, ...] = (),
         match: Literal["exact", "prefix"] = "prefix",
@@ -385,6 +396,7 @@ class ModelPrice(BaseModel):
                     pricing=TieredPricing(
                         currency=currency,
                         web_search_per_thousand=web_search_per_thousand,
+                        per_request=per_request,
                         standard=(
                             PriceTier(
                                 input_per_million=input_per_million,
@@ -1106,6 +1118,12 @@ class CostLineItem(BaseModel):
     cache_read_input_cost: Decimal = Field(ge=0)
     cache_write_input_cost: Decimal = Field(ge=0)
     web_search_cost: Decimal = Field(default=Decimal("0"), ge=0)
+    # Left out when nothing was charged, so other line items keep their stored form.
+    request_cost: Decimal = Field(
+        default=Decimal("0"),
+        ge=0,
+        exclude_if=lambda value: value == 0,
+    )
     total_cost: Decimal = Field(ge=0)
     unpriced_reason: UnpricedReason | None = None
     missing_pricing_reason: str | None = None
@@ -1514,6 +1532,7 @@ def _estimate_session_cost(
                 pricing=pricing,
                 currency=currency,
                 effective_on=_effective_date(event.timestamp),
+                requests=1,
                 execution_profile_fingerprint=execution_profile_fingerprint,
             ).model_copy(update={"auxiliary_attempt": auxiliary})
         )
@@ -1532,6 +1551,7 @@ def _estimate_session_cost(
                 pricing=pricing,
                 currency=currency,
                 effective_on=_effective_date(timestamp),
+                requests=0,
                 execution_profile_fingerprint=execution_profile_fingerprint,
             )
         )
@@ -1671,6 +1691,10 @@ class _ResolvedPrice(NamedTuple):
         return self.schedule.pricing.web_search_per_thousand
 
     @property
+    def per_request(self) -> Decimal:
+        return self.schedule.pricing.per_request or Decimal(0)
+
+    @property
     def cache_write_1h_per_million(self) -> Decimal | None:
         return self.schedule.pricing.cache_write_1h_per_million
 
@@ -1708,7 +1732,25 @@ def estimate_model_step_cost(
     pricing: PriceBook,
     effective_on: date,
 ) -> ModelStepCostEstimate:
-    """Estimate one normalized model step in its price-book-native currency."""
+    """Estimate one normalized model step in its price-book-native currency.
+
+    The step is one request, so a price's ``per_request`` fee is counted once, or not at
+    all when ``metrics.counts_as_request`` is false.
+    """
+
+    return _estimate_model_usage_cost(
+        metrics=metrics, pricing=pricing, effective_on=effective_on, requests=1
+    )
+
+
+def _estimate_model_usage_cost(
+    *,
+    metrics: UsageMetrics,
+    pricing: PriceBook,
+    effective_on: date,
+    requests: int,
+) -> ModelStepCostEstimate:
+    """``estimate_model_step_cost`` for usage of ``requests`` model attempts."""
 
     if type(metrics) is not UsageMetrics:
         raise TypeError("metrics must be a UsageMetrics instance.")
@@ -1721,6 +1763,7 @@ def estimate_model_step_cost(
         pricing=pricing,
         effective_on=effective_on,
         resolution=_resolve_price(metrics=metrics, pricing=pricing, effective_on=effective_on),
+        requests=requests,
     )
 
 
@@ -1731,6 +1774,7 @@ def _estimate_usage_group_cost(
     effective_on: date,
     min_input_tokens: int,
     max_input_tokens: int,
+    requests: int,
 ) -> ModelStepCostEstimate:
     """Estimate the summed counters of events that share one price.
 
@@ -1738,7 +1782,8 @@ def _estimate_usage_group_cost(
     ``min_input_tokens`` and ``max_input_tokens``. The price tier comes from that
     per-event range, never from the summed input tokens. A range that crosses one
     of the matched price's tier boundaries is unpriced rather than priced at
-    either tier.
+    either tier. ``requests`` is how many model attempts the group sums: none for
+    hosted-call evidence, which belongs to an attempt counted elsewhere.
     """
 
     resolution = _resolve_price(
@@ -1759,6 +1804,7 @@ def _estimate_usage_group_cost(
         pricing=pricing,
         effective_on=effective_on,
         resolution=resolution,
+        requests=requests,
     )
 
 
@@ -1768,6 +1814,7 @@ def _estimate_resolved_cost(
     pricing: PriceBook,
     effective_on: date,
     resolution: _PriceResolution,
+    requests: int,
 ) -> ModelStepCostEstimate:
     if resolution.resolved is None:
         return ModelStepCostEstimate(
@@ -1786,6 +1833,7 @@ def _estimate_resolved_cost(
         currency=currency,
         effective_on=effective_on,
         price_resolution=resolution,
+        requests=requests,
     )
     if not line_item.priced:
         return ModelStepCostEstimate(
@@ -1889,6 +1937,7 @@ def _cost_line_item(
     pricing: PriceBook,
     currency: str,
     effective_on: date,
+    requests: int,
     price_resolution: _PriceResolution | None = None,
     execution_profile_fingerprint: str | None = None,
 ) -> CostLineItem:
@@ -1992,7 +2041,9 @@ def _cost_line_item(
         * (price.web_search_per_thousand or Decimal("0"))
         / _CALLS_PER_THOUSAND
     )
+    request_cost = price.per_request * requests if metrics.counts_as_request else Decimal(0)
     total_cost = input_cost + output_cost + cache_read_cost + cache_write_cost + web_search_cost
+    total_cost += request_cost
 
     return CostLineItem(
         model_step=model_step,
@@ -2025,6 +2076,7 @@ def _cost_line_item(
         cache_read_input_cost=cache_read_cost,
         cache_write_input_cost=cache_write_cost,
         web_search_cost=web_search_cost,
+        request_cost=request_cost,
         total_cost=total_cost,
     )
 

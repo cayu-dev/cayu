@@ -130,6 +130,13 @@ class ComparisonCostLineItem(BaseModel):
     cache_read_input_cost: Decimal = Field(ge=0, le=_MAX_COST_VALUE)
     cache_write_input_cost: Decimal = Field(ge=0, le=_MAX_COST_VALUE)
     web_search_cost: Decimal = Field(default=Decimal("0"), ge=0, le=_MAX_COST_VALUE)
+    # Left out when nothing was charged, so other line items keep their stored form.
+    request_cost: Decimal = Field(
+        default=Decimal("0"),
+        ge=0,
+        le=_MAX_COST_VALUE,
+        exclude_if=lambda value: value == 0,
+    )
     total_cost: Decimal = Field(ge=0, le=_MAX_COST_VALUE)
     missing_pricing_reason: str | None = Field(default=None, max_length=_MAX_REFERENCE_CHARS)
 
@@ -172,6 +179,7 @@ class ComparisonCostLineItem(BaseModel):
             cache_read_input_cost=item.cache_read_input_cost,
             cache_write_input_cost=item.cache_write_input_cost,
             web_search_cost=item.web_search_cost,
+            request_cost=item.request_cost,
             total_cost=item.total_cost,
             missing_pricing_reason=item.missing_pricing_reason,
         )
@@ -215,6 +223,7 @@ class ComparisonCostLineItem(BaseModel):
         "cache_read_input_cost",
         "cache_write_input_cost",
         "web_search_cost",
+        "request_cost",
         "total_cost",
     )
     @classmethod
@@ -1103,6 +1112,7 @@ def _cost_is_consistent(attempt: PairedCostAttempt) -> bool:
         + cost.cache_read_input_cost
         + cost.cache_write_input_cost
         + cost.web_search_cost
+        + cost.request_cost
     )
     if component_cost != cost.total_cost:
         return False
@@ -1125,6 +1135,7 @@ def _cost_is_consistent(attempt: PairedCostAttempt) -> bool:
         and cost.cache_read_input_cost == 0
         and cost.cache_write_input_cost == 0
         and cost.web_search_cost == 0
+        and cost.request_cost == 0
         and cost.missing_pricing_reason is not None
     )
 

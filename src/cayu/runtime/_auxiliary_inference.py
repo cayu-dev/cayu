@@ -564,6 +564,7 @@ class AuxiliaryInferenceOwner:
             execution_profile_fingerprint=invocation.profile.fingerprint,
             settlement_event_payload={"interaction_id": binding.interaction_id},
             billing_identity=billing_identity,
+            may_repeat_requests=provider.may_repeat_requests,
             binding=budget_binding,
             rejection_release_reason="Auxiliary inference admission was rejected before dispatch.",
             accepted_record_error="Auxiliary inference reservation lost its durable identity.",

@@ -880,6 +880,7 @@ def _usage_metrics_with_counters(metrics: UsageMetrics, counters: Iterable[int])
             web_search_calls=web_search_calls,
             web_search_outcome_unknown=web_search_outcome_unknown,
         ),
+        counts_as_request=metrics.counts_as_request,
     )
 
 
@@ -2473,11 +2474,13 @@ def _estimate_usage_cost(
             + item.metrics.hosted_tools.web_search_outcome_unknown
         )
         min_input_tokens, max_input_tokens = _event_input_token_range(item, item.metrics)
+        requests = model_step_occurrences + auxiliary_occurrences
         estimate_key = (
             item.effective_on,
             usage_pricing_metrics_key(item.metrics),
             min_input_tokens,
             max_input_tokens,
+            requests,
         )
         estimate = None if estimate_cache is None else estimate_cache.get(estimate_key)
         if estimate is None:
@@ -2487,6 +2490,7 @@ def _estimate_usage_cost(
                 effective_on=item.effective_on,
                 min_input_tokens=min_input_tokens,
                 max_input_tokens=max_input_tokens,
+                requests=requests,
             )
             if estimate_cache is not None:
                 estimate_cache[estimate_key] = estimate

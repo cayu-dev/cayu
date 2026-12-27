@@ -1372,6 +1372,8 @@ def _compaction_usage_metrics(
             sanitized_metrics["billing_identity"] = metrics_identity
         if not has_usage_counter:
             return None, False, metrics_identity
+        if supplied_metrics.get("counts_as_request") is False:
+            sanitized_metrics["counts_as_request"] = False
         return UsageMetrics(**sanitized_metrics), False, metrics_identity
     raw_usage, invalid = _compaction_raw_usage(payload.get("usage"))
     if invalid:
@@ -6061,6 +6063,7 @@ def _failed_compaction_provider_attempt_payload(
                         provider_name=provider_name,
                         requested_model=model,
                         model=payload["model"],
+                        counts_as_request=False,
                     )
                 ),
             }

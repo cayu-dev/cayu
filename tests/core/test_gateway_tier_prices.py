@@ -153,7 +153,7 @@ def test_untiered_row_keeps_its_price_and_book_identity():
         # A dimension the book can't hold leaves the whole row out, as before.
         ([component("batch_input_tokens", 500)], None),
         ([component("priority_reasoning_tokens", 500)], None),
-        ([component("priority_input_tokens", 2000), component("requests", 1)], None),
+        ([component("priority_input_tokens", 2000), component("provider_tool_calls", 1)], None),
         # A tier without both its input and output rates is left out; the rest stay.
         ([component("priority_input_tokens", 2000)], [None]),
         (

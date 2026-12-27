@@ -621,6 +621,7 @@ def _responses_compaction_app(
     streaming: bool = True,
     subscription: bool = False,
     provider: ModelProvider | None = None,
+    pricing: PriceBook | None = None,
 ) -> CayuApp:
     app = CayuApp(
         enable_logging=False,
@@ -629,7 +630,7 @@ def _responses_compaction_app(
                 BudgetLimit(
                     scope="app",
                     max_estimated_cost=Decimal("1"),
-                    pricing=_SUMMARY_PRICES,
+                    pricing=pricing or _SUMMARY_PRICES,
                     reservation=BudgetReservation(max_input_tokens=1_000, max_output_tokens=1_000),
                 ),
             )
@@ -721,6 +722,35 @@ def test_http_refusal_before_stream_is_priced_and_keeps_the_scope_open(
         for e in later
         if e.type in {EventType.BUDGET_LIMIT_REACHED, EventType.SESSION_INTERRUPTED}
     ]
+
+
+def test_refused_compaction_costs_no_fee() -> None:
+    fee = ModelPrice.fixed(
+        provider_name="openai",
+        model="summary-model",
+        input_per_million=Decimal("1"),
+        output_per_million=Decimal("1"),
+        per_request=Decimal("0.01"),
+    )
+    book = PriceBook(prices=(_SUMMARY_PRICES.prices[0], fee))
+    app = _responses_compaction_app(
+        ScriptedResponsesTransport(_http_answer(400), "summary"), max_attempts=1, pricing=book
+    )
+
+    events = _run(app, "sess_refused_fee")
+
+    [refused] = [
+        item
+        for item in estimate_session_cost(
+            session_id="sess_refused_fee", events=events, pricing=book
+        ).line_items
+        if item.model == "summary-model"
+    ]
+    assert refused.priced
+    assert refused.total_cost == 0
+    # The ledger charges a compaction call that ended without usage all it held.
+    [settled] = [event.payload for event in events if event.type is EventType.BUDGET_RECONCILED]
+    assert Decimal(settled["actual_amount"]) == Decimal("0.012")
 
 
 async def _run_single(app: CayuApp, session_id: str) -> list[Event]:

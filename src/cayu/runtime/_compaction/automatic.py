@@ -2984,6 +2984,7 @@ class AutomaticCompactionRun:
                     model_attempt_identity=model_attempt_identity,
                     billing_identity=billing_identity,
                     pricing_provider_name=pricing_provider_name,
+                    may_repeat_requests=provider.may_repeat_requests,
                     authoritative_failure_types=(ContextBuildError,),
                     execution_profile_fingerprint=(
                         None
