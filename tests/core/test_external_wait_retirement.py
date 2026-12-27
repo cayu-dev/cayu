@@ -1,13 +1,14 @@
 """Retirement is an exact terminal decision, not permission to discard handoffs."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from tests.external_wait_support import CONTEXT, Policy, registration, reservation, stores
 
 from cayu.external_waits import ExternalEventWaits
-from cayu.sessions.external_waits import ExternalWaitConflict
+from cayu.sessions.external_waits import ExternalWaitConflict, ExternalWaitUnavailable
 
 
 class AdministrationPolicy(Policy):
@@ -298,6 +299,8 @@ def test_concurrent_reservation_and_retirement_have_one_native_winner(backend, t
             first = ExternalEventWaits(store=store, access_policy=AdministrationPolicy())
             second = ExternalEventWaits(store=reopen(), access_policy=AdministrationPolicy())
             expected = reservation()
+            # The reopened store connects before the race, not in its bounded wait.
+            assert await second.lookup(expected, context=CONTEXT) is None
             ready = asyncio.Event()
 
             async def reserve():
@@ -313,12 +316,93 @@ def test_concurrent_reservation_and_retirement_have_one_native_winner(backend, t
             pending = [asyncio.create_task(reserve()), asyncio.create_task(retire())]
             ready.set()
             outcomes = await asyncio.gather(*pending, return_exceptions=True)
-            assert sum(isinstance(value, ExternalWaitConflict) for value in outcomes) == 1
+            conflicts = [isinstance(value, ExternalWaitConflict) for value in outcomes]
+            assert sum(conflicts) == 1, outcomes
             if isinstance(outcomes[0], ExternalWaitConflict):
                 assert outcomes[1].correlation_count == 0
                 assert await first.lookup(expected, context=CONTEXT) is None
             else:
                 assert (await second.lookup(expected, context=CONTEXT)).correlation == outcomes[0]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("scope_known", [False, True], ids=["new-scope", "known-scope"])
+@pytest.mark.parametrize("first", ["reserve", "retire"])
+def test_the_second_of_a_reservation_and_a_retirement_waits_for_the_first_and_loses(
+    first, scope_known, tmp_path, request, monkeypatch
+):
+    """The first holds its transaction open before the commit. The second waits for it: one
+    that stops waiting learns only that the outcome isn't known, and the same operation
+    again then says that it lost."""
+
+    async def scenario():
+        import psycopg
+
+        dsn = request.getfixturevalue("postgres_dsn")
+        async with stores("postgres", tmp_path, request, [datetime.now(UTC)]) as (store, reopen):
+            leading = ExternalEventWaits(store=store, access_policy=AdministrationPolicy())
+            waiting = ExternalEventWaits(store=reopen(), access_policy=AdministrationPolicy())
+            expected = reservation()
+            assert await waiting.lookup(expected, context=CONTEXT) is None
+            if scope_known:
+                earlier = await leading.reserve_correlation(
+                    expected.model_copy(update={"correlation_key": "earlier"}), context=CONTEXT
+                )
+                await leading.cancel(earlier, operation_key="cancel", context=CONTEXT)
+
+            def reserve(waits):
+                return waits.reserve_correlation(expected, context=CONTEXT)
+
+            def retire(waits):
+                return waits.retire_scope(expected.scope, operation_key="retire", context=CONTEXT)
+
+            lead, follow = (reserve, retire) if first == "reserve" else (retire, reserve)
+            written, release = asyncio.Event(), asyncio.Event()
+            connect = store._connection
+
+            @asynccontextmanager
+            async def held_before_commit():
+                async with connect() as connection:
+                    yield connection
+                    written.set()
+                    await release.wait()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_connection", held_before_commit)
+                led = asyncio.create_task(lead(leading))
+                try:
+                    await asyncio.wait_for(written.wait(), 30)
+                    with monkeypatch.context() as bound:
+                        bound.setattr(waiting._owners, "observation_timeout", 0.2)
+                        with pytest.raises(ExternalWaitUnavailable):
+                            await follow(waiting)
+                    # It didn't fail or win: its transaction waits for the first one's.
+                    async with (
+                        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as watcher,
+                        asyncio.timeout(30),
+                    ):
+                        while not await (
+                            await watcher.execute(
+                                "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' "
+                                "AND datname=current_database()"
+                            )
+                        ).fetchone():
+                            await asyncio.sleep(0.02)
+                    assert not led.done()
+                finally:
+                    release.set()
+                won = await led
+            with pytest.raises(
+                ExternalWaitConflict, match="unresolved" if first == "reserve" else "retired"
+            ):
+                await follow(waiting)
+            found = await waiting.lookup(expected, context=CONTEXT)
+            if first == "reserve":
+                assert found is not None and found.correlation == won
+            else:
+                assert found is None and won.correlation_count == int(scope_known)
 
     asyncio.run(scenario())
 

@@ -54,7 +54,12 @@ async def stores(backend, tmp_path, request, clock, *, public_authority_alias_co
         return store
 
     try:
-        yield reopen(), reopen
+        store = reopen()
+        if backend == "postgres":
+            # The first use of a new database sets its schema up. A wait operation is
+            # observed for a bounded time, which that setup must not use up.
+            await store.load("not-a-session")
+        yield store, reopen
     finally:
         for store in opened:
             await store.close()
