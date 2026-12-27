@@ -233,6 +233,16 @@ failures get 0.5, 1, 2 and 4 seconds of backoff between them, each plus up to
 honored up to `max_delay_s` (60 seconds by default). Failures Cayu can't
 classify stop after `max_unknown_attempts` (2).
 
+`BedrockProvider` turns the AWS SDK's own retries off in the client it makes, whatever
+`AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE` or the AWS config file say, so each attempt is one
+request. A client you pass in (`BedrockProvider(client=...)`) keeps its own settings, and
+the SDK's default is several requests per call. Cayu reserves budget for one, and its events
+show one, so a spend cap can be passed if AWS bills the others. Build such a client with
+`Config(retries={"total_max_attempts": 1})` when a cap has to hold.
+For Bedrock, `retry_on_timeout` decides about a request that was sent and got no answer in
+time, and `retry_on_connection_error` about a connection that was never made or was lost.
+Bedrock may have processed a request before the connection was lost.
+
 Rate limits and overloads (HTTP 429, 503 and 529, or a rate-limit message) have
 a time budget, `max_retry_elapsed_s` (300 seconds by default), counted from the
 model step's first attempt. The first retry uses ordinary backoff, so a brief

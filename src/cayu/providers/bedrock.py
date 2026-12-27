@@ -171,6 +171,14 @@ _SAFE_BEDROCK_STRUCTURED_FIELDS = frozenset(
         "ServiceUnavailableException",
         "ThrottlingException",
         "ValidationException",
+        # The AWS SDK's own errors for a request that got no answer.
+        "ConnectTimeoutError",
+        "ConnectionClosedError",
+        "EndpointConnectionError",
+        "ProxyConnectionError",
+        "ReadTimeoutError",
+        "ResponseStreamingError",
+        "SSLError",
         "context_length_exceeded",
         "internalServerException",
         "invalid_request_error",
@@ -312,6 +320,31 @@ _BEDROCK_PROMPT_CACHE_MODEL_PREFIXES = (
 )
 # A Bedrock model ID's version suffix (``-v1:0``, ``-v1``) and release date.
 _BEDROCK_MODEL_VERSION_SUFFIX = re.compile(r"(?:-\d{8})?(?:-v\d+(?::\d+)?)?$")
+# What ``RetryPolicy`` may repeat: Bedrock's own passing failures, and what the AWS SDK repeats
+# by itself (its "legacy" list), since Cayu's own client sends each request once.
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 509})
+_RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "InternalServerException",
+        "ModelErrorException",
+        "ModelNotReadyException",
+        "ProvisionedThroughputExceededException",
+        "RequestThrottledException",
+        "ServiceUnavailableException",
+        "ThrottledException",
+        "Throttling",
+        "ThrottlingException",
+    }
+)
+# The request arrived and may have been processed, so ``RetryPolicy.retry_on_timeout`` decides.
+_TIMEOUT_ERROR_CODES = frozenset(
+    {"ModelTimeoutException", "RequestTimeout", "RequestTimeoutException"}
+)
+# The kind of a failure is all that is kept of its text: ``RetryPolicy`` reads it from these.
+_SAFE_FAILURE_MESSAGES = {
+    "connection": "Bedrock connection error",
+    "timeout": "Bedrock request timed out",
+}
 _STREAM_ERROR_STATUS = {
     "internalServerException": 500,
     "modelStreamErrorException": 424,
@@ -327,6 +360,8 @@ class BedrockError(RuntimeError):
 
 class BedrockAPIError(BedrockError, ModelProviderError):
     """Amazon Bedrock request or stream failure with provider-neutral fields."""
+
+    _kind: Literal["connection", "timeout"] | None = None
 
     def __init__(
         self,
@@ -781,7 +816,12 @@ class BedrockProvider(ModelProvider):
             else:
                 error_event = ModelStreamEvent.error(str(deadline_error), cause=deadline_error)
         except Exception as exc:
-            safe = _credential_safe_bedrock_error(_bedrock_error_from_exception(exc))
+            failure = _bedrock_error_from_exception(exc)
+            if attempt.sdk_failure == "open" and (kind := _sdk_failure_kind(exc)) is not None:
+                # Typed, so that every reader of the event finds the kind in it.
+                failure = BedrockAPIError(str(exc), error_type=type(exc).__name__)
+                failure._kind = kind
+            safe = _credential_safe_bedrock_error(failure)
             labels = attempt.labels(exc, safe)
             if completion_emitted:
                 post_completion_failure = credential_safe_post_completion_failure(
@@ -884,6 +924,13 @@ class BedrockProvider(ModelProvider):
             client_options["region_name"] = self.region_name
         if self.endpoint_url is not None:
             client_options["endpoint_url"] = self.endpoint_url
+        # One request for each attempt, so that ``RetryPolicy`` alone decides about a repeat and
+        # every one of them is reserved and recorded. The SDK's own default is several. A value
+        # set here wins over ``AWS_MAX_ATTEMPTS``, ``AWS_RETRY_MODE`` and the AWS config file.
+        # The mode is named because ``adaptive`` also holds requests back before it sends them.
+        client_options["config"] = _botocore_config_module().Config(
+            retries={"total_max_attempts": 1, "mode": "standard"}
+        )
         return session.client("bedrock-runtime", **client_options)
 
     def _close_owned_client(self) -> None:
@@ -930,7 +977,7 @@ def _credential_safe_bedrock_error(
     if isinstance(error, BedrockAPIError):
         assert source is not None
         return BedrockAPIError(
-            "Bedrock provider failed",
+            _SAFE_FAILURE_MESSAGES.get(error._kind or "", "Bedrock provider failed"),
             **common,
             retryable=source.retryable,
             retry_after_s=source.retry_after_s,
@@ -2108,14 +2155,11 @@ def _bedrock_error_from_exception(exc: Exception) -> Exception:
     }
     if error_class is BedrockAPIError:
         kwargs["retry_after_s"] = retry_after_s
-        kwargs["retryable"] = code in {
-            "ThrottlingException",
-            "ModelNotReadyException",
-            "ModelTimeoutException",
-            "InternalServerException",
-            "ServiceUnavailableException",
-            "ModelErrorException",
-        }
+        if code in _TIMEOUT_ERROR_CODES:
+            timed_out = BedrockAPIError(message, **kwargs)
+            timed_out._kind = "timeout"
+            return timed_out
+        kwargs["retryable"] = code in _RETRYABLE_ERROR_CODES or status in _RETRYABLE_STATUS_CODES
     return error_class(message, **kwargs)
 
 
@@ -2145,6 +2189,29 @@ def _is_count_tokens_unsupported(exc: Exception) -> bool:
         return False
     lowered = message.lower()
     return "support counting tokens" in lowered or "support counttokens" in lowered
+
+
+def _sdk_failure_kind(exc: Exception) -> Literal["connection", "timeout"] | None:
+    """How the SDK got no answer; ``None`` when it doesn't say whether it sent the request.
+
+    A connection that was never made (``ConnectionError`` with its endpoint, proxy, TLS and
+    connect-timeout kinds) processed nothing. One that closed or broke off without an answer
+    may have, as with any provider. A read timeout may have too, and is a timeout.
+    """
+
+    try:
+        sdk = importlib.import_module("botocore.exceptions")
+    except ImportError:
+        # Injected clients can run without the optional SDK.
+        return None
+    if isinstance(exc, sdk.ReadTimeoutError):
+        return "timeout"
+    lost = (sdk.ConnectionError, sdk.ConnectionClosedError, sdk.ResponseStreamingError)
+    return "connection" if isinstance(exc, lost) else None
+
+
+def _botocore_config_module() -> Any:
+    return importlib.import_module("botocore.config")
 
 
 def _boto3_module() -> Any:

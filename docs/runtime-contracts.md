@@ -13643,6 +13643,8 @@ the caller's general ceiling, while `effective_max_attempts` is the ceiling
 that applies to the classified failure. Unknown failures also carry
 `reason="unknown_provider"` on `model.error`, `model.retry`, and
 `model.attempt_discarded` evidence, including the terminal unknown failure.
+A failure whose message names its kind, such as a timeout, is not unknown: with that
+kind switched off it is not retried.
 
 Retries are deliberately scoped to the model provider request. The runtime emits
 `model.started` for each attempt. If a retryable provider error happens, Cayu

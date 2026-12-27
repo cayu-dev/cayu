@@ -293,7 +293,9 @@ def test_recognized_category_retains_policy_exclusion(flag, message, reason, ena
         ({"error": "timeout connection reset"}, "retry_scheduled", True),
         ({"error": "timeout insufficient_quota"}, "permanent_provider_error", False),
         ({"suppression": RetrySuppression.COMPLETION_OBSERVED}, "suppressed", False),
-        ({"unknown_provider_error": True}, "retry_scheduled", True),
+        # Its kind is known, and this policy switches it off.
+        ({"unknown_provider_error": True}, "policy_disallowed", False),
+        ({"error": "failed", "unknown_provider_error": True}, "retry_scheduled", True),
     ],
 )
 def test_policy_exclusion_diagnostics_preserve_existing_retry_precedence(fields, expected, retry):
@@ -305,6 +307,6 @@ def test_policy_exclusion_diagnostics_preserve_existing_retry_precedence(fields,
     assert decision.disposition.value == expected
     assert decision.retry is retry
     assert decision.provider_retryable is fields.get("retryable")
-    if fields.get("unknown_provider_error"):
+    if retry and fields.get("unknown_provider_error"):
         assert decision.reason == "unknown_provider"
         assert decision.effective_max_attempts == 2

@@ -1237,6 +1237,10 @@ async def test_bedrock_provider_excludes_consumer_pause_from_idle_deadlines() ->
     assert [first.delta, remaining[0].delta] == ["first", "second"]
 
 
+class FakeBotocoreConfig:
+    Config = dict
+
+
 @pytest.mark.anyio
 async def test_bedrock_provider_creates_lazy_client_once_off_event_loop(
     monkeypatch: pytest.MonkeyPatch,
@@ -1261,6 +1265,7 @@ async def test_bedrock_provider_creates_lazy_client_once_off_event_loop(
         Session = FakeSession
 
     monkeypatch.setattr(bedrock_module, "_boto3_module", lambda: FakeBoto3)
+    monkeypatch.setattr(bedrock_module, "_botocore_config_module", lambda: FakeBotocoreConfig)
     provider = BedrockProvider(region_name="us-west-2")
     tasks = [asyncio.create_task(provider._get_client()) for _ in range(8)]
     assert await asyncio.to_thread(creation_started.wait, 1) is True
@@ -1289,6 +1294,7 @@ async def test_bedrock_provider_aclose_only_closes_owned_clients(
         Session = FakeSession
 
     monkeypatch.setattr(bedrock_module, "_boto3_module", lambda: FakeBoto3)
+    monkeypatch.setattr(bedrock_module, "_botocore_config_module", lambda: FakeBotocoreConfig)
     owned_provider = BedrockProvider()
     injected_provider = BedrockProvider(client=injected_client)
     assert await owned_provider._get_client() is owned_client

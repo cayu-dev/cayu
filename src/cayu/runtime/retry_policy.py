@@ -136,7 +136,14 @@ def retry_decision(
         )
     ):
         reason = RetryReason.OUTPUT
-    if reason is None and unknown_provider_error and status_code is None and retryable is None:
+    if (
+        reason is None
+        and unknown_provider_error
+        and status_code is None
+        and retryable is None
+        # A kind that the policy switches off is known, and stays terminal.
+        and not _recognized_message_retry_reasons(error.lower())
+    ):
         reason = RetryReason.UNKNOWN_PROVIDER
     if suppression is not None:
         reason = None
