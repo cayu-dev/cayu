@@ -17397,6 +17397,11 @@ zombie outlasts that time. A process that is still alive in the group, or that
 left it and holds the command's output open, makes the cleanup `failed`. A
 process that left the group and closed those outputs is not noticed.
 
+A command can already run before its launch has returned. A cancellation that
+arrives in between waits for the launch and then stops the command and what it
+started, as at any later moment. A launch that takes longer than `timeout_s` after
+the cancellation is given up, and the cleanup is `failed`.
+
 `LaunchedRunner(runner, launcher)` sends every command of any runner through a
 caller-chosen launcher: an argv prefix, or a function from `ExecCommand` to
 `ExecCommand`. `exec`, `exec_redacted`, `exec_stream`, interactive processes,

@@ -1107,8 +1107,24 @@ async def _started(root: Path) -> None:
             await asyncio.sleep(0.01)
 
 
-def test_a_command_left_running_is_stopped_before_the_call_ends(tmp_path: Path) -> None:
+@pytest.mark.parametrize("launched", [True, False])
+def test_a_command_left_running_is_stopped_before_the_call_ends(
+    tmp_path: Path, launched: bool
+) -> None:
     async def body(wrap: Wrap, ctx: ToolContext) -> ToolResult:
+        if not launched:
+            # asyncio runs the command before it has connected its pipes: hold it there
+            # until the call stops the run.
+            loop = asyncio.get_running_loop()
+            connect = loop.connect_write_pipe
+
+            async def connect_late(*args: Any) -> Any:
+                while not wrap.seen[0].cancelling():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                return await connect(*args)
+
+            loop.connect_write_pipe = connect_late  # type: ignore[method-assign]
         run = ctx.tools.run("exec_command", SLOW, at=wrap.place)
         wrap.seen.append(asyncio.create_task(run))
         await _started(tmp_path)

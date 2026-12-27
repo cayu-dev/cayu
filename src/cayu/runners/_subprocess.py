@@ -8,7 +8,7 @@ import signal
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import BinaryIO, TypeVar
+from typing import Any, BinaryIO, TypeVar
 
 from cayu._validation import require_durable_clean_nonblank, require_durable_text
 from cayu.runners._cleanup import _cleanup_artifact
@@ -264,7 +264,20 @@ async def run_subprocess(
         # The spawn coroutine owns the detached environment now. Drop this
         # frame's direct reference before cancellation can cross the await.
         environment = {}
-        process = await spawn
+        launch = asyncio.ensure_future(spawn)
+        launch_cancellation = await _await_launch(launch)
+        if launch_cancellation is not None:
+            failure = launch.exception() if launch.done() else TimeoutError()
+            if failure is not None:
+                # A program that isn't there or can't be run was never started, so there
+                # is nothing to stop. After any other failure that isn't known.
+                if report_cleanup:
+                    never_ran = isinstance(failure, (FileNotFoundError, PermissionError))
+                    attach_cancellation_artifacts(
+                        launch_cancellation, [_local_cleanup_artifact(never_ran)]
+                    )
+                raise launch_cancellation
+        process = launch.result()
     except FileNotFoundError:
         message = f"Command not found: {owned_command.command_name}"
         return _redact_and_bound_exec_result(
@@ -320,6 +333,8 @@ async def run_subprocess(
     wait_task = asyncio.create_task(process.wait())
     cleanup_complete = False
     try:
+        if launch_cancellation is not None:
+            raise launch_cancellation
         completed, _ = await asyncio.wait(
             (stdin_task, stdout_task, stderr_task, wait_task),
             timeout=timeout,
@@ -833,6 +848,35 @@ def _local_cleanup_artifact(complete: bool) -> dict:
         status="completed" if complete else "failed",
         timeout_s=_DRAIN_AFTER_KILL_S,
     )
+
+
+async def _await_launch(launch: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+    """Let a launch finish, remembering a cancellation that arrives meanwhile.
+
+    asyncio starts the process first and connects its pipes after that. Cancelled in
+    between, it kills only the process it started and returns no handle, so whatever
+    that process started keeps running and nobody can stop it.
+
+    A launch doesn't wait for the command, so it ends soon. After a cancellation it
+    still gets no more than the cleanup's time: then it is cancelled and left pending,
+    and the caller can't say what still runs.
+    """
+    loop = asyncio.get_running_loop()
+    cancellation: asyncio.CancelledError | None = None
+    deadline: float | None = None
+    while not launch.done():
+        remaining = None if deadline is None else deadline - loop.time()
+        if remaining is not None and remaining <= 0:
+            launch.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+            launch.cancel()
+            break
+        try:
+            await asyncio.wait((launch,), timeout=remaining)
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+                deadline = loop.time() + _DRAIN_AFTER_KILL_S
+    return cancellation
 
 
 async def _await_task_resisting_cancellation(
