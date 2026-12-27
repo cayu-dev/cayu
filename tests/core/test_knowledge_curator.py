@@ -1992,6 +1992,11 @@ def test_curated_entry_carries_basis_without_putting_it_in_receipt_requests() ->
     for kept in (request, activation.authority.request):
         dumped = kept.model_dump(mode="json")["candidate_entry"]
         assert not {"basis", "valid_until", "last_confirmed_at"} & set(dumped)
+    # The policy itself is shown them, beside the entry.
+    assert request.candidate_validity is not None
+    assert request.candidate_validity.basis == list(_basis())
+    assert request.candidate_validity.valid_until == entry.valid_until
+    assert activation.authority.request.candidate_validity is None
     assert set(publication.model_dump(mode="json")) == {
         "operation_id",
         "entry_id",

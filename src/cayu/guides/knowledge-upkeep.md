@@ -217,8 +217,18 @@ source, still let the model use `remember_knowledge`. Give `RememberKnowledgeToo
 policy_identity=..., policy_version=...)`. The activation policy answers `activate`,
 `route_to_review` or `reject` for each new note, and Cayu keeps its
 code and annotations with a note it stored (`load_entry_activation_receipt`). It is shown
-the note's text and session but not its `basis`; a guard in the agent's `GuardedToolPolicy`
-sees the call's arguments, `basis` included.
+the note's text and session (`request.candidate_entry`) and what the note rests on and until
+when it holds (`request.candidate_validity.basis` and `.valid_until`). The receipt doesn't
+repeat those two; the stored revision has them.
+
+When it rejects a note, the model is told the `code` you gave the decision, such as
+`quote_not_in_source`, and the code is published with the call's result. Choose it from a
+fixed set of your own; never build it from the note's text.
+
+To tell the model in words what to fix, refuse the note with `note_refusal` instead: its
+reason reaches the model and is published the same way. The reason of a guard in the agent's
+`GuardedToolPolicy` doesn't: `remember_knowledge` keeps its arguments out of events, so the
+model reads only "Tool call denied by policy."
 
 ## Keep flags where people can find them
 

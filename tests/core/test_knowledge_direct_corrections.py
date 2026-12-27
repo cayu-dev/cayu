@@ -561,7 +561,9 @@ async def test_propose_follows_the_applications_rule_for_new_knowledge(
     assert request.access_scope == _ACTIVE_PENDING
     current = await env.entry()
     proposal = await env.entry(knowledge_correction_id(NOTE, REASON))
+    assert request.candidate_validity.entry_revision == 2
     if outcome == "applied":
+        assert request.candidate_validity.basis == current.basis != []
         _assert_corrected(current)
         recorded = current.metadata[KNOWLEDGE_EDIT_METADATA_KEY]["correction"]
         assert recorded["activation"] == {

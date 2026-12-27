@@ -3990,7 +3990,9 @@ with the same basis and `valid_until` finds the entry already published, and the
 reported as `published_proposal_conflict`, not written over it. A candidate without them
 has the same fingerprint, serialized form and entry it had before candidates could carry
 them. The activation request (and so its receipt) leaves the entry's basis and
-`valid_until` out, as for every governed write; the publication digest binds them. Under a
+`valid_until` out, as for every governed write; the publication digest binds them. The
+activation policy is shown them beside the request's entry, as `request.candidate_validity`,
+which is never serialized and is `None` on a request read back from a receipt. Under a
 store's basis requirement (see [Requiring a basis](#requiring-a-basis)), a candidate with
 no basis is reported `invalid` with the code `basis_required`, and nothing is written.
 

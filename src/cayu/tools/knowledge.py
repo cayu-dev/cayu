@@ -2699,8 +2699,12 @@ def _remember_knowledge_success_result(
 def _remember_knowledge_rejected_result(result: Any, *, code: str) -> ToolResult:
     """Report an intentional policy rejection without claiming a write failure."""
 
+    code = require_clean_nonblank(code, "code")
     return ToolResult(
-        content="Knowledge was not stored because application activation policy rejected it.",
+        content=(
+            "Knowledge was not stored because application activation policy rejected it. "
+            f"Its code: {code}."
+        ),
         structured={
             "entry": None,
             "chunk_count": result.chunk_count,
@@ -2709,7 +2713,7 @@ def _remember_knowledge_rejected_result(result: Any, *, code: str) -> ToolResult
             "source_hash": result.source_hash,
             "status": None,
             "activation_disposition": KnowledgeActivationDisposition.REJECT.value,
-            "activation_code": require_clean_nonblank(code, "code"),
+            "activation_code": code,
         },
     )
 

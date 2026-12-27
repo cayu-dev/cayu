@@ -42,9 +42,11 @@ class KnowledgeActivationPolicy(Protocol):
     it is stored: ``activate`` keeps it, ``route_to_review`` stores it for a person and
     ``reject`` stores nothing. The decision's ``code`` and ``annotations`` are kept with the
     revision; read them with ``KnowledgeStore.load_entry_activation_receipt``. A rejection
-    leaves no receipt. The request holds the note's text and its session
-    (``candidate_entry.source_id``) but not its ``basis`` or ``valid_until``; a tool policy
-    guard (``cayu.tools.policy.GuardedToolPolicy``) sees those in the call's arguments.
+    leaves no receipt; its ``code`` is told to the model and published with the tool's
+    result, so choose it from a fixed set and never build it from the note's text. The
+    request holds the note's text, its session (``candidate_entry.source_id``) and, in
+    ``candidate_validity``, its ``basis`` and ``valid_until``. To refuse a note in words of
+    your own, give ``RememberKnowledgeTool`` a ``note_refusal``.
     """
 
     async def decide_activation(

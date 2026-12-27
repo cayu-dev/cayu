@@ -17,6 +17,7 @@ from cayu.knowledge.records import (
     KnowledgeEntry,
     KnowledgeEvidence,
     KnowledgeStatus,
+    KnowledgeValidity,
     _copy_entry_chunks,
     _copy_entry_evidence,
     _knowledge_activation_identity,
@@ -27,6 +28,7 @@ from cayu.knowledge.records import (
     copy_knowledge_chunk,
     copy_knowledge_entry,
     copy_knowledge_evidence,
+    current_knowledge_validity,
     knowledge_entry_without_validity,
 )
 from cayu.knowledge.scopes import (
@@ -163,6 +165,11 @@ class KnowledgeActivationRequest(BaseModel):
     evaluator_result: dict[str, Any] | None = None
     evaluator_decision_sha256: str | None = None
     forbidden_authority_identities: tuple[str, ...] = ()
+    #: What the candidate rests on and until when it holds, for the policy that is asked
+    #: (``candidate_entry`` is without them). Never serialized and not in the fingerprint,
+    #: so it is ``None`` on a request read back from a receipt; the revision's publication
+    #: digest binds it instead.
+    candidate_validity: KnowledgeValidity | None = Field(default=None, exclude=True)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -188,6 +195,11 @@ class KnowledgeActivationRequest(BaseModel):
         # refuses an entry that carries them. The revision's own validity is bound by
         # its publication digest instead.
         return knowledge_entry_without_validity(value)
+
+    @field_validator("candidate_validity")
+    @classmethod
+    def copy_validity(cls, value: KnowledgeValidity | None) -> KnowledgeValidity | None:
+        return None if value is None else value.model_copy(deep=True)
 
     @field_validator("chunks", mode="before")
     @classmethod
@@ -295,6 +307,12 @@ class KnowledgeActivationRequest(BaseModel):
                 raise ValueError("Review approval must bind the current pending revision.")
         elif candidate_revision != self.target_revision:
             raise ValueError("Generated activation candidates must bind the target revision.")
+        validity = self.candidate_validity
+        if validity is not None and (validity.entry_id, validity.entry_revision) != (
+            self.candidate_entry.id,
+            candidate_revision,
+        ):
+            raise ValueError("`candidate_validity` must be the candidate revision's own.")
         _copy_entry_chunks(self.candidate_entry.id, candidate_revision, list(self.chunks))
         _copy_entry_evidence(
             self.candidate_entry.id,
@@ -424,6 +442,16 @@ class KnowledgeActivationAuthority(BaseModel):
         if type(value) is KnowledgeActivationRequest:
             return value.model_copy(deep=True)
         return value
+
+    @field_validator("request")
+    @classmethod
+    def omit_candidate_validity(
+        cls, value: KnowledgeActivationRequest
+    ) -> KnowledgeActivationRequest:
+        # Receipts don't keep it, so an authority equals the one its receipt holds.
+        if value.candidate_validity is None:
+            return value
+        return value.model_copy(update={"candidate_validity": None})
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -579,7 +607,9 @@ def copy_knowledge_activation_request(
 ) -> KnowledgeActivationRequest:
     if type(request) is not KnowledgeActivationRequest:
         raise TypeError("KnowledgeActivationRequest instances must not be subclasses.")
-    return KnowledgeActivationRequest.model_validate(request.model_dump(mode="python"))
+    return KnowledgeActivationRequest.model_validate(
+        {**request.model_dump(mode="python"), "candidate_validity": request.candidate_validity}
+    )
 
 
 def copy_knowledge_activation_decision(
@@ -683,6 +713,7 @@ def prepare_knowledge_activation_request(
         evaluator_result=evaluator_result,
         evaluator_decision_sha256=evaluator_decision_sha256,
         forbidden_authority_identities=forbidden_authority_identities,
+        candidate_validity=current_knowledge_validity(candidate),
     )
 
 
