@@ -302,6 +302,13 @@ def _check(
                 and not _same(world, result[name], model.unknown.get(name))
             ):
                 broken.append(f"B: {name} was replaced though the run left it alone")
+            elif (
+                world.policy == "require_revision"
+                and name in before
+                and name not in owned
+                and not _same(world, before[name], after[name])
+            ):
+                broken.append(f"B: {name} was replaced though it wasn't known to be the run's")
         elif name not in may_delete and not any(p.startswith(f"{name}/") for p in run_wrote):
             broken.append(f"B: {name} was deleted though it wasn't the run's")
         elif world.policy != "overwrite" and not any(

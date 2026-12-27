@@ -50,6 +50,7 @@ from cayu.environments._sync_publication import (
     SentFiles,
     SyncPublication,
     compare_files,
+    staged_file,
     unsettled_from_json,
     unsettled_to_json,
 )
@@ -97,6 +98,8 @@ from cayu.workspaces._transfer_processes import OpenFile
 from cayu.workspaces.base import (
     WorkspaceContentManifest,
     WorkspaceGitModeMismatchError,
+    WorkspacePathExcludedError,
+    WorkspacePreconditionUnsupportedError,
     WorkspaceRevisionMismatchError,
     matches_list_pattern,
     validate_list_pattern,
@@ -245,7 +248,7 @@ class _SettledCopyBack:
 
     state: _SyncBindingState
     # Files that hold what was sent, but aren't known to be the run's: the revision to
-    # write them at again, and those the run has dropped since, which stay.
+    # write the same again at, and those the run has dropped since, which stay.
     found: dict[str, _SyncSourceRevision] = field(default_factory=dict)
     left: tuple[str, ...] = ()
 
@@ -337,7 +340,10 @@ _REFUSED_CHANGES = (
     FileExistsError,
     FileNotFoundError,
     IsADirectoryError,
+    NotADirectoryError,
     WorkspaceGitModeMismatchError,
+    WorkspacePathExcludedError,
+    WorkspacePreconditionUnsupportedError,
     WorkspaceRevisionMismatchError,
 )
 _SYNC_GIT_MODE_TAR_OWNER = "cayu.git-mode.v1"
@@ -401,15 +407,21 @@ _SyncTargetDigest = tuple[str, int, str]
 class SyncBindingSourceConflictError(RuntimeError):
     """Copy-back refused because the durable source changed concurrently."""
 
-    def __init__(self, path: str, *, applied_paths: tuple[str, ...] = ()) -> None:
-        self.path = require_clean_nonblank(path, "path")
+    def __init__(
+        self, path: str, *, applied_paths: tuple[str, ...] = (), what_to_do: str = ""
+    ) -> None:
+        # A file's name may start or end with a space, or be nothing else.
+        if type(path) is not str or not path:
+            raise ValueError("`path` must name a file.")
+        self.path = path
         self.applied_paths = tuple(applied_paths)
         detail = (
             "before any copy-back mutation"
             if not applied_paths
             else f"after {len(applied_paths)} copy-back mutations"
         )
-        super().__init__(f"SyncBinding source revision conflict for {path!r} {detail}.")
+        message = f"SyncBinding source revision conflict for {path!r} {detail}."
+        super().__init__(f"{message} {what_to_do}".rstrip())
 
 
 GIT_REPOSITORY_METADATA_KEY = "git_repository"
@@ -2501,6 +2513,7 @@ class SyncBinding(WorkspaceBinding):
                     deleted_paths=deleted_paths,
                     revisions=state.source_revisions,
                     found=settled.found,
+                    sent_before=state.unsettled,
                     staging_capacity=self.staging_capacity,
                     allow_idempotent_replay=state.recovered,
                     publication=publication,
@@ -2601,8 +2614,6 @@ class SyncBinding(WorkspaceBinding):
             self._record_publication(state_key, publication)
         except BaseException as error:
             conflict = isinstance(error, SyncBindingSourceConflictError)
-            if conflict and isinstance(error.__cause__, _REFUSED_CHANGES):
-                publication.in_flight = {}
             self._record_publication(state_key, publication)
             self._restore_sync_state(state_key)
             # A conflict says itself what was applied.
@@ -2964,6 +2975,7 @@ class SyncBinding(WorkspaceBinding):
         deleted_paths: tuple[str, ...],
         revisions: tuple[_SyncSourceRevision, ...],
         found: dict[str, _SyncSourceRevision],
+        sent_before: SentFiles,
         staging_capacity: SyncBindingStagingCapacity,
         allow_idempotent_replay: bool,
         publication: SyncPublication,
@@ -3049,6 +3061,30 @@ class SyncBinding(WorkspaceBinding):
                     mode="r",
                 )
                 members = {member.name: member for member in tar}
+                for path in sorted(found):
+                    # It may be somebody else's, so only the very same file goes there again.
+                    staged = await _await_sync_mutation(
+                        lambda tar=tar, member=members[path]: asyncio.to_thread(
+                            staged_file,
+                            tar,
+                            member,
+                            _tar_member_git_mode if self.preserve_git_modes else None,
+                        ),
+                        operation=f"SyncBinding revision archive check for {path!r}",
+                    )
+                    if staged != sent_before[path]:
+                        raise SyncBindingSourceConflictError(
+                            path,
+                            what_to_do=(
+                                "An earlier copy-back sent this new file and got no answer. The "
+                                "source has an equal file, and nothing tells whether it is that "
+                                "one or somebody else's, so the version the run has made since "
+                                "wasn't sent. That version is still in the target workspace "
+                                f"{target.id!r}. To use it, move the source's file away; to keep "
+                                "the source's file, rename or delete the run's. Then copy back "
+                                "again."
+                            ),
+                        )
             revision_map = {item.path: item for item in revisions}
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.COPY_BACK_CONFLICT_PREFLIGHT,
@@ -3205,8 +3241,16 @@ class SyncBinding(WorkspaceBinding):
                             ),
                         )
 
+                    async def mutate() -> None:
+                        try:
+                            await mutate_and_record()
+                        except _REFUSED_CHANGES:
+                            # An answer too, whatever error the pass ends with.
+                            publication.in_flight = {}
+                            raise
+
                     await _await_sync_mutation(
-                        mutate_and_record,
+                        mutate,
                         operation=f"SyncBinding conditional source mutation for {path!r}",
                     )
                 except Exception as exc:

@@ -2816,8 +2816,12 @@ by comparing the file in the source with what was sent:
 
 - The same: a file the run was given counts as written. A new file isn't known to be the run's,
   because an equal one may have been there all along. If the run still has it, it is written once
-  more. If the run has dropped it, it stays, and the final snapshot has `kept_files`, `kept_paths`
-  and `kept_paths_cut`.
+  more. If the run has changed it since, `"require_revision"` fails with that path before anything
+  changes, and `"overwrite"` writes it. The error names the target workspace, which still
+  has the run's version: move the source's file away, or rename or delete the run's, and copy back
+  again. That works as long as the target exists: a reused brokered sandbox is destroyed after a
+  failed finalization. If the run has dropped it, it stays, and the final
+  snapshot has `kept_files`, `kept_paths` and `kept_paths_cut`.
 - Different, or gone: a write counts as not sent, and a deletion that left nothing is done. What the
   run was given stays known, so a file it has put back counts as one it left alone.
 - The source doesn't show the whole file and its mode: the copy-back fails with an error that names
@@ -2825,9 +2829,9 @@ by comparing the file in the source with what was sent:
   when two versions of it were sent without an answer and the source has a file other than the
   later one: it may be the earlier one.
 
-So `"require_revision"` neither reports the run's own write as a conflict nor overwrites someone
-else's. Another process that finishes the copy-back from the state saved after the failure does the
-same.
+So `"require_revision"` never replaces what someone else wrote, and it reports the run's own write as
+a conflict only for a new file that the run has changed since. Another process that finishes the
+copy-back from the state saved after the failure does the same.
 
 Copy-in can work the same way for a target that keeps its files between binds, such as a reused
 brokered sandbox. With `copy_in_scope="changed"` (the default is `"all"`) the binding has the

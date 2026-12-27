@@ -63,6 +63,21 @@ async def _nothing_to_do() -> None:
     return None
 
 
+def staged_file(
+    tar: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    git_mode: Callable[[tarfile.TarInfo], WorkspaceGitMode] | None,
+) -> SentFile | None:
+    """What a staged file will be sent as, read in pieces: nothing reserves room for it whole."""
+
+    content = tar.extractfile(member)
+    if content is None:
+        return None
+    with content:
+        digest = hashlib.file_digest(cast("BufferedReader", content), "sha256")
+    return digest.hexdigest(), member.size, None if git_mode is None else git_mode(member)
+
+
 @dataclass(slots=True)
 class SyncPublication:
     """What one copy-back did to the source so far.
@@ -114,11 +129,7 @@ class SyncPublication:
             return sent
         with open_reader() as reader, tarfile.open(fileobj=reader, mode="r") as tar:
             for member in tar:
-                if (content := tar.extractfile(member)) is not None:
-                    with content:
-                        digest = hashlib.file_digest(cast("BufferedReader", content), "sha256")
-                    mode = None if git_mode is None else git_mode(member)
-                    sent[member.name] = (digest.hexdigest(), member.size, mode)
+                sent[member.name] = staged_file(tar, member, git_mode)
         return sent
 
     def note_on(self, error: BaseException, *, only_in_flight: bool = False) -> None:

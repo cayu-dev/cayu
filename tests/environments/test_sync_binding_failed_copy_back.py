@@ -13,11 +13,13 @@ from typing import Any
 
 import pytest
 
+from cayu.environments import bindings
 from cayu.environments._sync_publication import FileMatch, compare_files
 from cayu.environments._sync_staging import SyncBindingStagingCapacity
 from cayu.environments.bindings import SyncBinding, SyncBindingSourceConflictError
 from cayu.runners import LocalRunner
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace
+from cayu.workspaces.base import WorkspacePathExcludedError
 
 POLICIES = ("overwrite", "require_revision")
 # Either policy sends "a.txt", which the run changed too, before any of these.
@@ -599,6 +601,129 @@ def test_a_file_put_back_after_two_changes_without_an_answer(
         ours.write_text("given\n")
         assert await run.copy_back() is None
         assert source.read_text() == "given\n"
+
+    _run(run, steps)
+
+
+@pytest.mark.parametrize("theirs", [True, False], ids=["theirs", "arrived"])
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["same-process", "another-process"])
+@pytest.mark.parametrize("keep", ["source", "run"])
+def test_a_new_file_changed_after_a_write_without_an_answer(
+    tmp_path: Path, theirs: bool, elsewhere: bool, keep: str
+) -> None:
+    """The source's equal file may be somebody else's, so only the same bytes go there again."""
+
+    run = _Run(tmp_path, "require_revision", pattern="**/*.txt", copy_back_pattern="**/*")
+    ours, source = run.target_root / "report.log", run.source_root / "report.log"
+
+    async def steps() -> None:
+        async def somebody_makes_it(change: Callable[[], Awaitable[Any]]) -> Any:
+            source.write_text("")
+            raise OSError("lost before it arrived")
+
+        ours.write_text("")
+        _stop_the_first_change(run.source, somebody_makes_it if theirs else _after)
+        assert "'report.log'" in _said(await run.copy_back())
+        if elsewhere:
+            await run.go_on_elsewhere()
+        ours.write_text("filled in\n")
+        (run.target_root / "a.txt").write_text("run\n")
+        error = await run.copy_back()
+        assert isinstance(error, SyncBindingSourceConflictError)
+        assert error.path == "report.log" and error.applied_paths == ()
+        assert source.read_text() == ""
+        assert (run.source_root / "a.txt").read_text() == "given\n"
+        assert "still in the target workspace 'target'" in str(error)
+        assert ours.read_text() == "filled in\n"
+        # What the error says to do: one of the two goes elsewhere.
+        if keep == "source":
+            ours.rename(ours.with_name("report-2.log"))
+        else:
+            source.rename(tmp_path / "moved.log")
+        assert await run.copy_back() is None
+        assert (run.source_root / "a.txt").read_text() == "run\n"
+        if keep == "source":
+            assert source.read_text() == ""
+            assert (run.source_root / "report-2.log").read_text() == "filled in\n"
+            return
+        assert source.read_text() == "filled in\n"
+        # The source has answered now, so the file is the run's.
+        ours.write_text("more\n")
+        assert await run.copy_back() is None
+        assert source.read_text() == "more\n"
+
+    _run(run, steps)
+
+
+@pytest.mark.parametrize("name", [" report.log", "report.log "])
+def test_a_file_name_with_a_space_at_its_end_is_a_conflict_like_any(
+    tmp_path: Path, name: str
+) -> None:
+    run = _Run(tmp_path, "require_revision", pattern="**/*.txt", copy_back_pattern="**/*")
+    ours, source = run.target_root / name, run.source_root / name
+
+    async def steps() -> None:
+        source.write_text("")
+        ours.write_text("")
+        for _ in range(2):
+            error = await run.copy_back()
+            assert isinstance(error, SyncBindingSourceConflictError) and error.path == name
+        ours.write_text("filled in\n")
+        assert isinstance(await run.copy_back(), SyncBindingSourceConflictError)
+        assert source.read_text() == ""
+
+    _run(run, steps)
+
+
+@pytest.mark.parametrize("end", ["cancelled", "excluded"])
+def test_a_refused_change_is_answered_however_the_pass_ends(tmp_path: Path, end: str) -> None:
+    """An equal file that was in the way isn't taken for the run's by the next pass."""
+
+    run = _Run(tmp_path, "require_revision", pattern="**/*.txt", copy_back_pattern="**/*")
+    ours, source = run.target_root / "report.log", run.source_root / "report.log"
+
+    async def steps() -> None:
+        async def refused(change: Callable[[], Awaitable[Any]]) -> Any:
+            if end == "excluded":
+                raise WorkspacePathExcludedError("left out")
+            passes[0].cancel()
+            await asyncio.sleep(0)
+            return await change()
+
+        source.write_text("")
+        ours.write_text("")
+        _stop_the_first_change(run.source, refused)
+        passes = [asyncio.create_task(run.running._copy_back_while_bound(run.bound))]
+        # A cancelled pass raises the refusal and the cancellation together.
+        ends_with = BaseExceptionGroup if end == "cancelled" else SyncBindingSourceConflictError
+        with pytest.raises(ends_with) as raised:
+            await passes[0]
+        assert "doesn't know" not in _said(raised.value)
+        assert isinstance(await run.copy_back(), SyncBindingSourceConflictError)
+
+    _run(run, steps)
+
+
+def test_checking_a_file_sent_before_holds_no_copy_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transfer reserves room for one whole file at a time, which is the one it writes."""
+
+    run = _Run(tmp_path, "require_revision")
+    read = bindings._read_sync_tar_member
+    whole: list[str] = []
+
+    def reading(tar: Any, member: Any) -> bytes:
+        whole.append(member.name)
+        return read(tar, member)
+
+    async def steps() -> None:
+        (run.target_root / "new.txt").write_text("run\n")
+        _stop_the_first_change(run.source, _after)
+        assert await run.copy_back() is not None
+        monkeypatch.setattr(bindings, "_read_sync_tar_member", reading)
+        assert await run.copy_back() is None
+        assert whole == ["new.txt"] and run.arrived()
 
     _run(run, steps)
 
