@@ -118,6 +118,7 @@ from cayu.providers._credential_boundary import (
 from cayu.providers.base import ModelStreamDeadlineError
 from cayu.runtime import _approval_publication as approval_publication
 from cayu.runtime import _approval_support as approval_support
+from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _resume_ledger as resume_ledger
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_execution as tool_execution
@@ -218,8 +219,8 @@ from cayu.runtime._terminal_evidence_reader import (
     TerminalEvidenceReader,
 )
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
-from cayu.runtime._tool_invocation.context import _restore_targeted_tool_invocation_event_authority
 from cayu.runtime._tool_invocation.terminal import ToolTerminalPublisher
+from cayu.runtime._tool_round_continuation import publish_staged_terminal
 from cayu.runtime._tool_round_executor import (
     ToolRoundFinishCutoffRequest,
     ToolRoundLimitRequest,
@@ -4210,6 +4211,7 @@ class SessionFinalization:
                 approval_resolution_request_digest=approval_resolution_request_digest,
                 tool_round_identity=tool_round_identity,
                 execution_profile=execution_profile,
+                invocation_context=invocation_context,
             ):
                 yield event
 
@@ -4429,6 +4431,7 @@ class SessionFinalization:
         approval_resolution_request_digest: str | None = None,
         tool_round_identity: ToolRoundIdentity | None = None,
         execution_profile: ExecutionProfileIdentity | None,
+        invocation_context: InvocationContext | None = None,
         projection_cursor: int = 0,
     ) -> AsyncGenerator[Event, None]:
         if tool_round_identity is None and pending_approval_to_clear is not None:
@@ -4515,6 +4518,7 @@ class SessionFinalization:
                 approval_resolution_request_digest=approval_resolution_request_digest,
                 tool_round_identity=tool_round_identity,
                 execution_profile=execution_profile,
+                invocation_context=invocation_context,
             ):
                 yield event
             return
@@ -4563,7 +4567,10 @@ class SessionFinalization:
         approval_resolution_request_digest: str,
         tool_round_identity: ToolRoundIdentity,
         execution_profile: ExecutionProfileIdentity | None,
+        invocation_context: InvocationContext | None,
     ) -> AsyncGenerator[Event, None]:
+        if execution_profile is None:
+            raise RuntimeError("Closing a limited approval requires its execution profile.")
         source_checkpoint, publication_round = await pending_round_reader.load_pending_tool_round(
             self.session_store,
             session.id,
@@ -4584,16 +4591,32 @@ class SessionFinalization:
         completed_tool_outcomes = list(completed_tool_outcomes)
         completed_ids = {outcome.call.id for outcome in completed_tool_outcomes}
         pending_calls = {call.tool_call_id: call for call in publication_round.tool_calls}
+        # As in the round's continuation, and before anything is published: a tool set can
+        # know secrets that the application doesn't. ``tool_calls`` leaves recorded calls out.
+        base_round_redactor = _redactor_for_tool_calls(
+            self._secret_redactor,
+            registered_agent=registered_agent,
+            tool_calls=[
+                approval_support.tool_call_request_from_pending(call)
+                for call in publication_round.tool_calls
+            ],
+        )
         coordinator = _ToolRoundPublicationCoordinator(
             session_id=session.id,
             session_instance_id=session.instance_id,
             run_epoch=session.run_epoch,
             tool_round_identity=tool_round_identity,
             session_store=self.session_store,
-            redactor=self._secret_redactor,
+            redactor=base_round_redactor,
             execution_profile=execution_profile,
             tool_exposure=publication_round.tool_exposure,
             clock=self._clock,
+        )
+        static_scope = (
+            invocation_secrets.continuation_secret_resolution_scope(
+                pending_approval_to_clear.secret_resolution_scope, registered_environment
+            )
+            == "static"
         )
         # Staged terminals already own call outcomes, even before their public
         # append. Publish them before deciding which calls a limit may skip.
@@ -4607,9 +4630,9 @@ class SessionFinalization:
                 )
                 coordinator.terminal_published(staged.event.id)
                 continue
-            if staged.hooks_state != "completed":
-                # Like ordinary approval recovery, do not replay hooks whose
-                # invocation-secret scope was lost with the worker.
+            pending_call = pending_calls[staged.tool_call_id]
+            if staged.hooks_state != "completed" and not static_scope:
+                # Do not replay hooks whose invocation-secret scope was lost with the worker.
                 await self.session_store.transform_checkpoint(
                     session.id,
                     tool_round_recovery.completed_staged_terminal_transform(
@@ -4627,22 +4650,38 @@ class SessionFinalization:
                     )
                     if item.tool_call_id == staged.tool_call_id
                 )
-            staged = await coordinator.start_publication(staged)
-            pending_call = pending_calls[staged.tool_call_id]
-            terminal = _restore_targeted_tool_invocation_event_authority(
-                coordinator.restore_started_publication_authority(staged),
-                approval_support.tool_call_request_from_pending(pending_call),
-                redactor=self._secret_redactor,
-            )
-            terminal = event_with_runtime_payload_authority(terminal, "approval_id")
-            yield await self._tool_terminal_publisher.emit_staged(terminal)
-            coordinator.terminal_published(terminal.id)
-            completed_tool_outcomes.append(
-                resume_ledger.tool_call_outcome_from_terminal_event(
-                    event=terminal,
-                    pending_tool_call=pending_call,
+            # A stored result has one way out, the one of the round's continuation: masked,
+            # and through its after-tool hooks unless they are done.
+            async with contextlib.aclosing(
+                publish_staged_terminal(
+                    coordinator=coordinator,
+                    staged=staged,
+                    tool_call=approval_support.tool_call_request_from_pending(pending_call),
+                    hook_mode=None,
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    task_id=pending_approval_to_clear.task_id,
+                    execution_profile=execution_profile,
+                    invocation_context=invocation_context,
+                    publication_governor=self._tool_terminal_publisher.governor,
+                    pause_authority={"approval_id": pending_approval_to_clear.approval_id},
+                    emit_result=self._tool_terminal_publisher.publish_result,
+                    emit_terminal=self._tool_terminal_publisher.emit_staged,
                 )
-            )
+            ) as published:
+                async for event, _outcome in published:
+                    if event.type in tool_round_recovery._TOOL_ROUND_TERMINAL_EVENT_TYPES:
+                        coordinator.terminal_published(event.id)
+                        # The transcript repeats what was published, arguments too: a later
+                        # resume compares the two and fails the session if they differ.
+                        completed_tool_outcomes.append(
+                            resume_ledger.tool_call_outcome_from_terminal_event(
+                                event=event,
+                                pending_tool_call=pending_call,
+                            )
+                        )
+                    yield event
             completed_ids.add(staged.tool_call_id)
         self._tool_terminal_publisher.governor.release_round(
             session_id=session.id,
@@ -4683,18 +4722,9 @@ class SessionFinalization:
             )
             for outcome in skipped_outcomes
         ]
-        completed_tool_outcomes = tool_results.redact_tool_call_outcomes(
-            completed_tool_outcomes,
-            self._secret_redactor,
-        )
         skipped_outcomes = tool_results.redact_tool_call_outcomes(
             skipped_outcomes,
-            self._secret_redactor,
-        )
-        base_round_redactor = _redactor_for_tool_calls(
-            self._secret_redactor,
-            registered_agent=registered_agent,
-            tool_calls=tool_calls,
+            base_round_redactor,
         )
         # Recovered calls can have durable results without a sealed publication scope.
         # Legacy checkpoints do not prove which invocation secrets those calls resolved.
