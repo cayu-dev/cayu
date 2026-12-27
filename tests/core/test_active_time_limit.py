@@ -317,28 +317,6 @@ def test_a_wait_is_given_back_behind_a_shorter_event(
     asyncio.run(scenario())
 
 
-def test_content_for_a_session_the_limit_interrupted_waits() -> None:
-    async def scenario() -> None:
-        class Slow(ScriptedModelProvider):
-            async def stream(self, request):
-                await asyncio.Event().wait()
-                yield ModelStreamEvent.completed()
-
-        store = InMemorySessionStore()
-        app = CayuApp(session_store=store, enable_logging=False)
-        app.register_provider(Slow([]), default=True)
-        app.register_agent(AgentSpec(name="plain", model="m"))
-        async with active_time_limit(store, 1, sessions=SessionQuery(labels={"job": "cut"})):
-            await _run(app, "cut", "plain", labels={"job": "cut"})
-        assert (await store.load("cut")).status is SessionStatus.INTERRUPTED
-        content = OutsideContent(session_id="cut", key="m", title="Reply", data={"said": "ok"})
-        with default_run_deadline(ExecutionDeadline.after(600)):
-            delivery = await deliver_outside_content(app, content)
-        assert delivery.run is None and delivery.status.value == "queued"
-
-    asyncio.run(scenario())
-
-
 def _never_answers(store) -> CayuApp:
     class Slow(ScriptedModelProvider):
         async def stream(self, request):
@@ -351,47 +329,79 @@ def _never_answers(store) -> CayuApp:
     return app
 
 
-def test_nothing_is_left_once_the_limit_has_ended_a_run() -> None:
+async def _cut_after(app, skip_ahead, seconds, *, job) -> None:
+    """A run cut off when its first model call has taken ``seconds`` on the deadline clock.
+
+    What its turn records is real time, so that stays far below ``seconds`` however busy the
+    machine is."""
+
+    request = RunRequest(
+        agent_name="plain",
+        session_id="first",
+        messages=[Message.text("user", "go")],
+        labels={"job": job},
+    )
+    async for event in app.run(request):
+        if event.type is EventType.MODEL_STARTED:
+            skip_ahead(seconds)
+
+
+def test_content_for_a_session_the_limit_interrupted_waits(skip_ahead) -> None:
     async def scenario() -> None:
         store = InMemorySessionStore()
         app = _never_answers(store)
-        query = SessionQuery(labels={"job": "used-up"})
-        async with active_time_limit(store, 1, sessions=query):
-            await _run(app, "first", "plain", labels={"job": "used-up"})
+        async with active_time_limit(store, 600, sessions=SessionQuery(labels={"job": "cut"})):
+            await _cut_after(app, skip_ahead, 600, job="cut")
         assert (await store.load("first")).status is SessionStatus.INTERRUPTED
-        # Starting the session took time no turn records, so the records alone leave some.
-        assert await active_seconds(store, query) < 1
-        with pytest.raises(ExecutionDeadlineExceeded):
-            async with active_time_limit(store, 1, sessions=query):
-                raise AssertionError("an attempt started with nothing left")
-        # The same item, with its filters written in another order and listed another way.
-        again = SessionQuery(labels={"job": "used-up"}, include_total_count=True, limit=5)
-        with pytest.raises(ExecutionDeadlineExceeded):
-            async with active_time_limit(store, 1, sessions=again):
-                raise AssertionError("an attempt started with nothing left")
-        # A raised limit leaves the difference, and another item's limit is its own.
-        async with active_time_limit(store, 5, sessions=query) as raised:
-            assert 3.9 < raised.remaining_seconds() <= 4
-        wider = SessionQuery(labels={"job": "used-up"}, agent_name="plain")
-        async with active_time_limit(store, 1, sessions=wider) as other:
-            assert 0 < other.remaining_seconds() < 1
+        content = OutsideContent(session_id="first", key="m", title="Reply", data={"said": "ok"})
+        with default_run_deadline(ExecutionDeadline.after(600)):
+            delivery = await deliver_outside_content(app, content)
+        assert delivery.run is None and delivery.status.value == "queued"
 
     asyncio.run(scenario())
 
 
-def test_a_shorter_limit_that_ends_the_run_leaves_the_items_time() -> None:
+def test_nothing_is_left_once_the_limit_has_ended_a_run(skip_ahead) -> None:
+    async def scenario() -> None:
+        store = InMemorySessionStore()
+        app = _never_answers(store)
+        query = SessionQuery(labels={"job": "used-up"})
+        async with active_time_limit(store, 600, sessions=query):
+            await _cut_after(app, skip_ahead, 600, job="used-up")
+        assert (await store.load("first")).status is SessionStatus.INTERRUPTED
+        # Starting the session took time no turn records, so the records alone leave some.
+        assert await active_seconds(store, query) < 600
+        with pytest.raises(ExecutionDeadlineExceeded):
+            async with active_time_limit(store, 600, sessions=query):
+                raise AssertionError("an attempt started with nothing left")
+        # The same item, with its filters written in another order and listed another way.
+        again = SessionQuery(labels={"job": "used-up"}, include_total_count=True, limit=5)
+        with pytest.raises(ExecutionDeadlineExceeded):
+            async with active_time_limit(store, 600, sessions=again):
+                raise AssertionError("an attempt started with nothing left")
+        # A raised limit leaves the difference, and another item's limit is its own.
+        async with active_time_limit(store, 1000, sessions=query) as raised:
+            assert 300 < raised.remaining_seconds() <= 400
+        wider = SessionQuery(labels={"job": "used-up"}, agent_name="plain")
+        async with active_time_limit(store, 600, sessions=wider) as other:
+            assert 300 < other.remaining_seconds() < 600
+
+    asyncio.run(scenario())
+
+
+def test_a_shorter_limit_that_ends_the_run_leaves_the_items_time(skip_ahead) -> None:
     async def scenario() -> None:
         store = InMemorySessionStore()
         app = _never_answers(store)
         query = SessionQuery(labels={"job": "handler"})
-        with default_run_deadline(ExecutionDeadline.after(1, source="handler")):
-            async with active_time_limit(store, 60, sessions=query):
-                await _run(app, "first", "plain", labels={"job": "handler"})
+        with default_run_deadline(ExecutionDeadline.after(600, source="handler")):
+            async with active_time_limit(store, 2000, sessions=query):
+                await _cut_after(app, skip_ahead, 600, job="handler")
         first = await store.load("first")
         assert first.status is SessionStatus.INTERRUPTED
         assert first.execution_deadline.source == "active_time_limit"
-        async with active_time_limit(store, 60, sessions=query) as left:
-            assert 58 < left.remaining_seconds() < 60
+        async with active_time_limit(store, 2000, sessions=query) as left:
+            assert 1500 < left.remaining_seconds() < 2000
 
     asyncio.run(scenario())
 
