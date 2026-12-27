@@ -839,6 +839,11 @@ class WorkspaceBinding(ABC):
             raise TypeError("WorkspaceBinding retained release requires a BoundWorkspace.")
         return None
 
+    def _source_publisher(self) -> WorkspaceBinding:
+        """The binding whose finalization writes to the source: a wrapper names its inner one."""
+
+        return self
+
     def _requires_mutation_quiescence(self, bound: BoundWorkspace) -> bool:
         """Whether releasing ``bound`` requires positive external mutation quiescence."""
 

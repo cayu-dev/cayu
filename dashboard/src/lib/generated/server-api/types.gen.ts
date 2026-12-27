@@ -989,6 +989,111 @@ export type ApiArtifactSummary = {
 };
 
 /**
+ * ApiEnvironmentAllocation
+ *
+ * An `EnvironmentAllocationEvidence` without its private allocation id and what the
+ * provider calls the sandbox; ``resource_named`` says whether the store has the latter.
+ */
+export type ApiEnvironmentAllocation = {
+    /**
+     * Acknowledged At
+     */
+    acknowledged_at: string | null;
+    /**
+     * Adapter Generation
+     */
+    adapter_generation: string | null;
+    /**
+     * Disposal
+     */
+    disposal: 'disposed' | 'never_created' | 'unknown';
+    /**
+     * Disposal Proof
+     */
+    disposal_proof: 'finalized' | 'reaped' | 'attested' | null;
+    /**
+     * Ended At
+     */
+    ended_at: string | null;
+    /**
+     * Environment Name
+     */
+    environment_name: string | null;
+    /**
+     * Factory Type
+     */
+    factory_type: string | null;
+    /**
+     * Prepared At
+     */
+    prepared_at: string | null;
+    /**
+     * Provider
+     */
+    provider: string | null;
+    /**
+     * Resource Named
+     */
+    resource_named: boolean;
+};
+
+/**
+ * ApiEnvironmentBinding
+ *
+ * An `EnvironmentBindingEvidence` without its private generation id.
+ */
+export type ApiEnvironmentBinding = {
+    /**
+     * Allocation Action
+     */
+    allocation_action: string | null;
+    /**
+     * Bind
+     */
+    bind: 'completed' | 'failed' | 'unknown';
+    /**
+     * Binding Type
+     */
+    binding_type: string | null;
+    /**
+     * Copied Bytes
+     */
+    copied_bytes: number | null;
+    /**
+     * Copied Files
+     */
+    copied_files: number | null;
+    /**
+     * Copy Back
+     */
+    copy_back: 'published' | 'not_published' | 'unknown';
+    /**
+     * Deleted Files
+     */
+    deleted_files: number | null;
+    /**
+     * Environment Name
+     */
+    environment_name: string | null;
+    /**
+     * Finalization
+     */
+    finalization: 'completed' | 'failed' | 'unknown';
+    /**
+     * Finalized At
+     */
+    finalized_at: string | null;
+    /**
+     * Outcome
+     */
+    outcome: string | null;
+    /**
+     * Started At
+     */
+    started_at: string | null;
+};
+
+/**
  * ApiEnvironmentSummary
  */
 export type ApiEnvironmentSummary = {
@@ -23401,6 +23506,30 @@ export type SessionDisplaysResponse = {
 };
 
 /**
+ * SessionEnvironmentsResponse
+ *
+ * `cayu session environments` for one session; see `SessionEnvironmentEvidence`.
+ */
+export type SessionEnvironmentsResponse = {
+    /**
+     * Allocations
+     */
+    allocations: Array<ApiEnvironmentAllocation>;
+    /**
+     * Bindings
+     */
+    bindings: Array<ApiEnvironmentBinding>;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Start Stored
+     */
+    session_start_stored: boolean;
+};
+
+/**
  * SessionEventChainBreak
  */
 export type SessionEventChainBreak = {
@@ -34930,6 +35059,40 @@ export type EstimateSessionCostApiSessionsSessionIdCostPostResponses = {
 };
 
 export type EstimateSessionCostApiSessionsSessionIdCostPostResponse = EstimateSessionCostApiSessionsSessionIdCostPostResponses[keyof EstimateSessionCostApiSessionsSessionIdCostPostResponses];
+
+export type GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/environments';
+};
+
+export type GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetErrors = {
+    /**
+     * The session does not exist.
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetError = GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetErrors[keyof GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetErrors];
+
+export type GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionEnvironmentsResponse;
+};
+
+export type GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetResponse = GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetResponses[keyof GetSessionEnvironmentsApiSessionsSessionIdEnvironmentsGetResponses];
 
 export type ListSessionEventHeadsApiSessionsSessionIdEventHeadsGetData = {
     body?: never;

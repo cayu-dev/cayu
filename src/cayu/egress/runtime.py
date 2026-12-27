@@ -5958,6 +5958,9 @@ class _EgressTeardownBinding(WorkspaceBinding):
         self._inner._defer_finalize_release(bound)
         self._defer_inner_release = True
 
+    def _source_publisher(self) -> WorkspaceBinding:
+        return self._inner._source_publisher()
+
     def _requires_mutation_quiescence(self, bound: BoundWorkspace) -> bool:
         return self._inner._requires_mutation_quiescence(bound)
 

@@ -213,6 +213,12 @@ from cayu.server.sse import (
     SseErrorKind,
 )
 from cayu.session_metadata import MAX_SESSION_SUMMARY_LENGTH, MAX_SESSION_TITLE_LENGTH, SummaryTone
+from cayu.sessions._environment_evidence import (
+    AllocationDisposal,
+    AllocationDisposalProof,
+    CopyBackOutcome,
+    Settlement,
+)
 from cayu.sessions._execution_profile_checkpoint import SessionExecutionProfiles
 from cayu.sessions._rollup import SessionTiming
 from cayu.sessions.execution import SessionExecutionState
@@ -3568,6 +3574,48 @@ class SessionTimingResponse(SessionTiming):
     """`cayu session show`'s time breakdown for one session; see `SessionTiming`."""
 
     session_id: str
+
+
+class ApiEnvironmentAllocation(ApiBaseModel):
+    """An `EnvironmentAllocationEvidence` without its private allocation id and what the
+    provider calls the sandbox; ``resource_named`` says whether the store has the latter."""
+
+    environment_name: str | None
+    factory_type: str | None
+    provider: str | None
+    adapter_generation: str | None
+    resource_named: StrictBool
+    prepared_at: datetime | None
+    acknowledged_at: datetime | None
+    disposal: AllocationDisposal
+    disposal_proof: AllocationDisposalProof | None
+    ended_at: datetime | None
+
+
+class ApiEnvironmentBinding(ApiBaseModel):
+    """An `EnvironmentBindingEvidence` without its private generation id."""
+
+    environment_name: str | None
+    binding_type: str | None
+    bind: Settlement
+    outcome: str | None
+    finalization: Settlement
+    copy_back: CopyBackOutcome
+    copied_files: int | None
+    copied_bytes: int | None
+    deleted_files: int | None
+    allocation_action: str | None
+    started_at: datetime | None
+    finalized_at: datetime | None
+
+
+class SessionEnvironmentsResponse(ApiBaseModel):
+    """`cayu session environments` for one session; see `SessionEnvironmentEvidence`."""
+
+    session_id: str
+    session_start_stored: StrictBool
+    allocations: list[ApiEnvironmentAllocation]
+    bindings: list[ApiEnvironmentBinding]
 
 
 class ApiRuntimeTimingCall(ApiBaseModel):

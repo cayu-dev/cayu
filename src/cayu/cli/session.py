@@ -427,6 +427,19 @@ def add_session_parser(subparsers: Any) -> None:
     tools_parser.add_argument("--interaction-id")
     add_output_options(tools_parser, formats=FORMAT_CHOICES)
 
+    environments_parser = commands.add_parser(
+        "environments",
+        help="Show the session's sandboxes and what became of each.",
+        description=(
+            "Show each sandbox the session was given, whether an event proves that it is gone, "
+            "and what each workspace binding copied back. `unknown` means that no event proves "
+            "it. Ids are shown from a local store only."
+        ),
+    )
+    environments_parser.add_argument("session_id")
+    _add_target_options(environments_parser)
+    add_output_options(environments_parser, formats=FORMAT_CHOICES)
+
     events_parser = commands.add_parser(
         "events",
         help="Page durable session events.",
@@ -1495,6 +1508,8 @@ async def _run_session_command(
             return await _session_usage(args, reader)
         if args.session_command == "tools":
             return await _session_tools(args, reader)
+        if args.session_command == "environments":
+            return await _session_environments(args, reader)
         if args.session_command == "events":
             return await _session_events(args, reader)
         if args.session_command == "transcript":
@@ -2723,6 +2738,62 @@ async def _session_tools(args: argparse.Namespace, reader: SessionReader) -> int
         ),
     )
     return 0
+
+
+async def _session_environments(args: argparse.Namespace, reader: SessionReader) -> int:
+    await reader.require_session(args.session_id)
+    evidence = await reader.environments(args.session_id)
+    rows = [
+        {
+            "kind": "sandbox",
+            "id": item.get("resource_id") or item.get("allocation_id"),
+            "type": item["provider"] or item["factory_type"],
+            "state": item["disposal"],
+            "detail": item["disposal_proof"],
+            "environment": item["environment_name"],
+            "started_at": item["prepared_at"],
+            "ended_at": item["ended_at"],
+        }
+        for item in evidence["allocations"]
+    ] + [
+        {
+            "kind": "binding",
+            "id": item.get("binding_generation_id"),
+            "type": item["binding_type"],
+            "state": "bind failed" if item["bind"] == "failed" else item["finalization"],
+            "detail": _copy_back_cell(item),
+            "environment": item["environment_name"],
+            "started_at": item["started_at"],
+            "ended_at": item["finalized_at"],
+        }
+        for item in evidence["bindings"]
+    ]
+    _render_collection(
+        args.output_format,
+        {"schema_version": CLI_SCHEMA_VERSION, **evidence},
+        rows,
+        headers=(
+            "kind",
+            "state",
+            "detail",
+            "type",
+            "environment",
+            "id",
+            "started_at",
+            "ended_at",
+        ),
+    )
+    if args.output_format != "json" and not evidence["session_start_stored"]:
+        print(
+            "The session's start isn't stored: earlier sandboxes may be missing.", file=sys.stderr
+        )
+    return 0
+
+
+def _copy_back_cell(binding: dict[str, Any]) -> str:
+    counts = f" ({binding['copied_files']} files, {binding['deleted_files']} deleted)"
+    published = binding["copy_back"] == "published"
+    return f"copy-back {binding['copy_back']}{counts if published else ''}"
 
 
 def _runner_commands_cell(call: dict[str, Any]) -> str | None:

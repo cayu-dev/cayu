@@ -28,6 +28,7 @@ from cayu.sessions._call_inspection import (
     inspect_tool_calls,
     redact_inspection_value,
 )
+from cayu.sessions._environment_evidence import environment_evidence
 from cayu.sessions._event_loop_lag import read_event_loop_lag
 from cayu.sessions._inbox_item_ids import PENDING_INBOX_KINDS, inbox_session_item_id
 from cayu.sessions._rollup import RollupPage, SessionRollupQuery, rollup_page, session_timing
@@ -147,6 +148,10 @@ class SessionReader(Protocol):
         self, session_id: str, window: InspectionWindow, *, offset: int, limit: int
     ) -> dict[str, Any]:
         """`inspect_tool_calls`: paired tool calls without result bodies."""
+        ...
+
+    async def environments(self, session_id: str) -> dict[str, Any]:
+        """What the session's events prove about its sandboxes and bindings."""
         ...
 
     async def rollup_page(self, query: SessionRollupQuery) -> RollupPage:
@@ -496,6 +501,10 @@ class StoreSessionReader:
         self, session_id: str, window: InspectionWindow, *, offset: int, limit: int
     ) -> dict[str, Any]:
         return await inspect_tool_calls(self.store, session_id, window, offset=offset, limit=limit)
+
+    async def environments(self, session_id: str) -> dict[str, Any]:
+        (evidence,) = await environment_evidence(self.store, session_ids=(session_id,))
+        return evidence.model_dump(mode="json")
 
     async def rollup_page(self, query: SessionRollupQuery) -> RollupPage:
         return await rollup_page(self.store, query)

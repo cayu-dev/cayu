@@ -531,6 +531,9 @@ cayu session usage SESSION_ID --interaction-id INTERACTION_ID --output json
 # Paired parallel tool calls, timing, status, and result sizes, without results.
 cayu session tools SESSION_ID --interaction-id INTERACTION_ID
 
+# Each sandbox the session had, whether it is known to be gone, and what came back from it.
+cayu session environments SESSION_ID
+
 # Stable sequence pagination. Payloads appear only when explicitly bounded.
 cayu session events SESSION_ID --type tool.call.completed --output jsonl
 cayu session events SESSION_ID --after-sequence 120 --include-payload 2048
@@ -1251,7 +1254,7 @@ settles the session's environment through that application, so it doesn't take
 ### Sessions of a Cloud Agent
 
 Add `--application NAME` to `list`, `rollup`, `show`, `workflow`, `interactions`, `usage`,
-`tools`, `events`, `transcript`, `output` or `runtime-timing` to read a Cayu Cloud Agent's sessions instead of a local
+`tools`, `environments`, `events`, `transcript`, `output` or `runtime-timing` to read a Cayu Cloud Agent's sessions instead of a local
 store. `NAME` is the Agent's id, name or slug, as in `cayu cloud` commands. The CLI signs
 in the same way: `CAYU_CLOUD_API_KEY` or an API-key file, the selected private context
 (`--context PATH`, `CAYU_CLOUD_CONTEXT`, or `cayu cloud context use`), or `cayu cloud login`.

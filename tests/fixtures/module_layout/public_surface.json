@@ -3947,6 +3947,12 @@
           "runtime_publication_checkpoint_mutation",
           "runtime_publication_checkpoint_value_digest"
         ],
+        "cayu.sessions._environment_evidence": [
+          "EnvironmentAllocationEvidence",
+          "EnvironmentBindingEvidence",
+          "SessionEnvironmentEvidence",
+          "environment_evidence"
+        ],
         "cayu.sessions._execution_profile_checkpoint": [
           "ActiveInvocationExecutionProfile",
           "SessionExecutionProfiles",

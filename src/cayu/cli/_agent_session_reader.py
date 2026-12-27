@@ -341,6 +341,9 @@ class AgentSessionReader:
             session_id, "tool-calls", params=_window_params(window, offset, limit)
         )
 
+    async def environments(self, session_id: str) -> dict[str, Any]:
+        return self._session_get(session_id, "environments")
+
     async def rollup_page(self, query: SessionRollupQuery) -> RollupPage:
         if self.rollup_pricing_unsupported:
             query = query.model_copy(update={"pricing": None})

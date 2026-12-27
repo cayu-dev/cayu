@@ -159,7 +159,7 @@ def _source_publication_receipt_payload(
     """Publish the fixed, secret-free settlement fields owned by ``SyncBinding``."""
 
     if (
-        not isinstance(binding, SyncBinding)
+        not isinstance(binding._source_publisher(), SyncBinding)
         or snapshot is None
         or snapshot.source != "sync"
         or expected_destination_workspace_id is None

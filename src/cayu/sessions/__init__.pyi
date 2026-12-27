@@ -27,6 +27,16 @@ from cayu.sessions._checkpoint_mutations import (
 from cayu.sessions._checkpoint_publication import (
     INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY as INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY,
 )
+from cayu.sessions._environment_evidence import (
+    EnvironmentAllocationEvidence as EnvironmentAllocationEvidence,
+)
+from cayu.sessions._environment_evidence import (
+    EnvironmentBindingEvidence as EnvironmentBindingEvidence,
+)
+from cayu.sessions._environment_evidence import (
+    SessionEnvironmentEvidence as SessionEnvironmentEvidence,
+)
+from cayu.sessions._environment_evidence import environment_evidence as environment_evidence
 from cayu.sessions._execution_profile_checkpoint import (
     EXECUTION_PROFILE_METADATA_KEY as EXECUTION_PROFILE_METADATA_KEY,
 )
@@ -719,6 +729,8 @@ __all__ = [
     "DelegatedActionReference",
     "EnqueueSessionMessageRequest",
     "EnqueueSessionMessageResult",
+    "EnvironmentAllocationEvidence",
+    "EnvironmentBindingEvidence",
     "EventOrder",
     "EventQuery",
     "EventQueryResultTooLarge",
@@ -880,6 +892,7 @@ __all__ = [
     "SessionBudgetInspection",
     "SessionClosedConflict",
     "SessionDebugState",
+    "SessionEnvironmentEvidence",
     "SessionExecutionConfig",
     "SessionExecutionInProgress",
     "SessionExecutionProfiles",
@@ -985,6 +998,7 @@ __all__ = [
     "decode_supervision_event_cursor",
     "deliver_outside_content",
     "encode_supervision_event_cursor",
+    "environment_evidence",
     "exception_detail",
     "is_runtime_owned_session_metadata_key",
     "price_supervision_events",

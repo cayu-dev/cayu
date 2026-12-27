@@ -4436,6 +4436,51 @@ can still show a provider's identifiers in their factory or reconnect metadata.
 
 `event.type` is `EventType.ENVIRONMENT_ALLOCATION`.
 
+`environment_evidence` reads these events, and those of each workspace binding, so that
+no caller needs the session's checkpoint:
+
+```python
+from cayu.sessions import environment_evidence
+
+for session in await environment_evidence(session_store, session_ids=session_ids):
+    left = [item for item in session.allocations if item.disposal == "unknown"]
+```
+
+Each session has its `allocations` (provider, adapter generation, the provider's id and
+name, `disposal` and its proof) and its `bindings`, in the order they began. A binding says
+whether its bind and its finalization completed or failed, and what `copy_back` did:
+
+| `copy_back` | What the events prove |
+| --- | --- |
+| `published` | A `SyncBinding`, also one behind virtual egress, wrote to the source; the counts say how much |
+| `not_published` | No write was started: its policy is `never`, or it is `on_success` and the finalization completed for a failed or interrupted run, with no earlier attempt that may have written |
+| `unknown` | Neither. The finalization has no recorded end, it or an earlier attempt failed and may have written some files, or the binding isn't one that copies back |
+
+`outcome` is the one the finalization acted on. When a producer's turn completed and only queued
+input interrupted its session, that is `completed` once the work is copied back. A finalization
+that failed before the copy ended has the session's own `interrupted`, although it was copying a
+completed turn's work, so `copy_back` is `unknown` there.
+
+An environment that is bound again after a bind settled has another binding in the list.
+`allocation_action` is what the runtime asked a finalization to do with the sandbox instead of
+releasing it (`preserve`, `park`), not whether that happened.
+
+A reconnect is no second allocation. A session from a release before these events, a brokered
+sandbox and an allocation shared by several sessions have allocations with the disposal
+`unknown`, and with no `allocation_id` when nothing recorded one. A factory's start that ended
+without naming an allocation is listed that way too, since it may have made a sandbox.
+`session_start_stored` says whether the session's first event is still there: without it,
+pruning, or a session that began as a fork, may hide earlier allocations.
+
+For an allocation that a workflow run shares among its steps, ask about the run:
+`CayuApp.list_shared_allocations(workflow_run_id=...)`, or `cayu environment allocations list
+--workflow-run RUN_ID`, shows what the run still has on record. One that is missing there is
+not proven gone, and an allocation that an agent session shares with its subagents isn't listed.
+
+`cayu session environments SESSION_ID` prints the same, and
+`GET /api/sessions/{session_id}/environments` returns it without the allocation ids,
+binding ids and the provider's ids and names.
+
 When the session store does not outlive the process (the in-memory store, or
 SQLite `:memory:`), these records end with the process.
 `EnvironmentFactoryRequest.process_local_owner` (on creation and reconnect

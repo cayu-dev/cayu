@@ -94,6 +94,7 @@ async def answering_producer(
     provider_events=ANSWER,
     tools=(),
     config=None,
+    environment=None,
 ):
     (
         app,
@@ -110,7 +111,7 @@ async def answering_producer(
         provider_events=provider_events,
         tools=tools,
         config=config,
-        environment=Environment(ENVIRONMENT, binding=binding),
+        environment=environment or Environment(ENVIRONMENT, binding=binding),
     )
     monkeypatch.setattr(app._request_coordinator._owners, "observation_timeout", 60)
     await app.register_producer_output(command, execution, context=resolver.recipient.context)

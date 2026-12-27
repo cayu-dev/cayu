@@ -189,6 +189,7 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/sessions/{session_id}/event-heads",
             "/sessions/{session_id}/trace",
             "/sessions/{session_id}/trace/spans/{span_id}/events",
+            "/sessions/{session_id}/environments",
             "/sessions/{session_id}/events/stream",
             "/sessions/{session_id}/human-review",
             "/sessions/{session_id}/interactions",

@@ -1766,6 +1766,285 @@
         "title": "ApiArtifactSummary",
         "type": "object"
       },
+      "ApiEnvironmentAllocation": {
+        "additionalProperties": false,
+        "description": "An `EnvironmentAllocationEvidence` without its private allocation id and what the\nprovider calls the sandbox; ``resource_named`` says whether the store has the latter.",
+        "properties": {
+          "acknowledged_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledged At"
+          },
+          "adapter_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter Generation"
+          },
+          "disposal": {
+            "enum": [
+              "disposed",
+              "never_created",
+              "unknown"
+            ],
+            "title": "Disposal",
+            "type": "string"
+          },
+          "disposal_proof": {
+            "anyOf": [
+              {
+                "enum": [
+                  "finalized",
+                  "reaped",
+                  "attested"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disposal Proof"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "environment_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Environment Name"
+          },
+          "factory_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Type"
+          },
+          "prepared_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prepared At"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "resource_named": {
+            "title": "Resource Named",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "environment_name",
+          "factory_type",
+          "provider",
+          "adapter_generation",
+          "resource_named",
+          "prepared_at",
+          "acknowledged_at",
+          "disposal",
+          "disposal_proof",
+          "ended_at"
+        ],
+        "title": "ApiEnvironmentAllocation",
+        "type": "object"
+      },
+      "ApiEnvironmentBinding": {
+        "additionalProperties": false,
+        "description": "An `EnvironmentBindingEvidence` without its private generation id.",
+        "properties": {
+          "allocation_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allocation Action"
+          },
+          "bind": {
+            "enum": [
+              "completed",
+              "failed",
+              "unknown"
+            ],
+            "title": "Bind",
+            "type": "string"
+          },
+          "binding_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Binding Type"
+          },
+          "copied_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Copied Bytes"
+          },
+          "copied_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Copied Files"
+          },
+          "copy_back": {
+            "enum": [
+              "published",
+              "not_published",
+              "unknown"
+            ],
+            "title": "Copy Back",
+            "type": "string"
+          },
+          "deleted_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted Files"
+          },
+          "environment_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Environment Name"
+          },
+          "finalization": {
+            "enum": [
+              "completed",
+              "failed",
+              "unknown"
+            ],
+            "title": "Finalization",
+            "type": "string"
+          },
+          "finalized_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finalized At"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          }
+        },
+        "required": [
+          "environment_name",
+          "binding_type",
+          "bind",
+          "outcome",
+          "finalization",
+          "copy_back",
+          "copied_files",
+          "copied_bytes",
+          "deleted_files",
+          "allocation_action",
+          "started_at",
+          "finalized_at"
+        ],
+        "title": "ApiEnvironmentBinding",
+        "type": "object"
+      },
       "ApiEnvironmentSummary": {
         "additionalProperties": false,
         "properties": {
@@ -46545,6 +46824,42 @@
         "title": "SessionDisplaysResponse",
         "type": "object"
       },
+      "SessionEnvironmentsResponse": {
+        "additionalProperties": false,
+        "description": "`cayu session environments` for one session; see `SessionEnvironmentEvidence`.",
+        "properties": {
+          "allocations": {
+            "items": {
+              "$ref": "#/components/schemas/ApiEnvironmentAllocation"
+            },
+            "title": "Allocations",
+            "type": "array"
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ApiEnvironmentBinding"
+            },
+            "title": "Bindings",
+            "type": "array"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "session_start_stored": {
+            "title": "Session Start Stored",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "session_start_stored",
+          "allocations",
+          "bindings"
+        ],
+        "title": "SessionEnvironmentsResponse",
+        "type": "object"
+      },
       "SessionEventChainBreak": {
         "additionalProperties": false,
         "properties": {
@@ -66851,6 +67166,50 @@
           }
         },
         "summary": "Estimate Session Cost"
+      }
+    },
+    "/api/sessions/{session_id}/environments": {
+      "get": {
+        "description": "Which sandboxes one session was given, whether its events prove that each is gone, and what each workspace binding copied back, as `cayu session environments` reports them. `unknown` means that no event proves it. The allocation ids and the provider's own ids and names stay in the store.",
+        "operationId": "get_session_environments_api_sessions__session_id__environments_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionEnvironmentsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "The session does not exist."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Environments"
       }
     },
     "/api/sessions/{session_id}/event-heads": {

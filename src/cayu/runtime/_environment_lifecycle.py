@@ -3487,6 +3487,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         result: EnvironmentFactoryResult | None = adopted_factory_result
         environment: Environment | None = None
         allocation_context: DurableEnvironmentAllocationContext | None = None
+        # The allocation this invocation creates or reconnects to, when it is a named one.
+        allocation_id: str | None = None
         allocation_checkpointed = False
         allocation_checkpoint_may_be_committed = False
         effective_operation = operation
@@ -3676,6 +3678,11 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 EnvironmentLifecyclePhase.OWNERSHIP_ADMISSION,
                 EnvironmentLifecycleProgressStatus.COMPLETED,
             )
+            if (
+                effective_operation is EnvironmentFactoryOperation.RECONNECT
+                and allocation_receipt is not None
+            ):
+                allocation_id = allocation_receipt.intent.allocation_id
             if adopted_factory_result is not None:
                 if operation is not EnvironmentFactoryOperation.RECONNECT:
                     raise ValueError(
@@ -3724,6 +3731,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                         scope=allocation_scope,
                         existing=allocation_record,
                     )
+                    allocation_id = allocation_context.intent.allocation_id
                     result = await invoke_factory(
                         lambda: factory.create_recoverable(request, allocation_context),
                         phase=EnvironmentLifecyclePhase.FACTORY_PROVISIONING,
@@ -3895,15 +3903,11 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                         "result_metadata",
                     ),
                     "reconnect_metadata": reconnect_metadata,
-                    **(
-                        {}
-                        if allocation_context is None
-                        else {"allocation_id": (allocation_context.intent.allocation_id)}
-                    ),
+                    **({} if allocation_id is None else {"allocation_id": allocation_id}),
                     **_phase_timings_payload(phase_timer, include_unfinished=False),
                 },
             )
-            if allocation_context is not None:
+            if allocation_id is not None:
                 completed_event = event_with_runtime_payload_authority(
                     completed_event,
                     "allocation_id",
@@ -4122,10 +4126,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                                 **base_payload,
                                 **(
                                     {}
-                                    if allocation_context is None
-                                    else {
-                                        "allocation_id": (allocation_context.intent.allocation_id)
-                                    }
+                                    if allocation_id is None
+                                    else {"allocation_id": allocation_id}
                                 ),
                                 **exception_failure_payload(
                                     exc,
@@ -4134,7 +4136,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                                 **_phase_timings_payload(phase_timer, include_unfinished=True),
                             },
                         )
-                        if allocation_context is not None:
+                        if allocation_id is not None:
                             failed_event = event_with_runtime_payload_authority(
                                 failed_event,
                                 "allocation_id",
@@ -7347,6 +7349,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 error_payload = {
                     **base_payload,
                     **finalize_error_payload,
+                    **turn.saved_payload(),
                     **_phase_timings_payload(phase_timer, include_unfinished=True),
                 }
                 if final_revision_payload is not None:
