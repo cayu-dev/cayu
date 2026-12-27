@@ -200,6 +200,48 @@ def test_a_store_lists_only_its_current_parked_handoffs_in_pages(backend, tmp_pa
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("page", [1, 2, 3])
+def test_a_receipt_that_cannot_be_read_hides_no_later_one(backend, page, tmp_path, request):
+    async def scenario() -> None:
+        store = _store(backend, tmp_path, request)
+        try:
+            before = {r.request.task_id for r in await _all_parked(store)}
+            parked = [await _released(store, "unreadable", parked=_WAKE) for _ in range(6)]
+            ids = sorted(task.id for task in parked)
+            # Two in a row, one alone, as a later version with another kind of wait writes them.
+            for task_id in (ids[0], ids[1], ids[3]):
+                _name_another_kind(backend, tmp_path, request, task_id)
+            listed = [r.request.task_id for r in await _all_parked(store, page=page)]
+            assert [i for i in listed if i not in before] == [ids[2], ids[4], ids[5]]
+        finally:
+            await _close(store)
+
+    asyncio.run(scenario())
+
+
+def _name_another_kind(backend, tmp_path, request, task_id: str) -> None:
+    table = "cayu_task_interrupted_handoff_receipts"
+    if backend == "sqlite":
+        import sqlite3
+
+        with sqlite3.connect(tmp_path / "tasks.db") as connection:
+            connection.execute(
+                f"UPDATE {table} SET request_json = "
+                "json_set(request_json, '$.parked.kind', 'later') WHERE task_id = ?",
+                (task_id,),
+            )
+        return
+    import psycopg
+
+    with psycopg.connect(request.getfixturevalue("postgres_dsn")) as connection:
+        connection.execute(
+            f"UPDATE {table} SET request_json = "
+            "jsonb_set(request_json, '{parked,kind}', '\"later\"') WHERE task_id = %s",
+            (task_id,),
+        )
+
+
 async def _all_parked(store, page: int = 100):
     listed, after = [], None
     while True:

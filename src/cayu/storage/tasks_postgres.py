@@ -3885,32 +3885,37 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     ) -> list[TaskInterruptedHandoffReceipt]:
         after, limit = prepare_parked_handoff_page(after=after, limit=limit)
         await self._ensure_ready()
+        receipts: list[TaskInterruptedHandoffReceipt] = []
         async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
-            await cur.execute(
-                "SELECT receipt.request_sha256, receipt.request_json, receipt.task_json, "
-                "receipt.committed_at, receipt.task_id, receipt.handoff_id "
-                "FROM cayu_task_interrupted_handoff_receipts AS receipt "
-                "JOIN cayu_tasks AS task ON task.id = receipt.task_id "
-                "AND task.interrupted_handoff_id = receipt.handoff_id "
-                "WHERE receipt.request_json ? 'parked' "
-                "AND task.status = %s AND task.worker_id IS NULL "
-                "AND task.lease_expires_at IS NULL AND receipt.task_id > %s "
-                "ORDER BY receipt.task_id LIMIT %s",
-                (str(TaskStatus.RUNNING), after or "", limit),
-            )
-            rows = await cur.fetchall()
-        receipts = []
-        for row in rows:
-            try:
-                receipts.append(
-                    _postgres_interrupted_task_handoff_receipt(
-                        task_id=row[4], handoff_id=row[5], row=row
-                    )
+            while True:
+                missing = limit - len(receipts)
+                await cur.execute(
+                    "SELECT receipt.request_sha256, receipt.request_json, receipt.task_json, "
+                    "receipt.committed_at, receipt.task_id, receipt.handoff_id "
+                    "FROM cayu_task_interrupted_handoff_receipts AS receipt "
+                    "JOIN cayu_tasks AS task ON task.id = receipt.task_id "
+                    "AND task.interrupted_handoff_id = receipt.handoff_id "
+                    "WHERE receipt.request_json ? 'parked' "
+                    "AND task.status = %s AND task.worker_id IS NULL "
+                    "AND task.lease_expires_at IS NULL AND receipt.task_id > %s "
+                    "ORDER BY receipt.task_id LIMIT %s",
+                    (str(TaskStatus.RUNNING), after or "", missing),
                 )
-            except TaskInterruptedHandoffConflict:
-                # A malformed receipt is left to the claim that rejects it.
-                continue
-        return receipts
+                rows = await cur.fetchall()
+                for row in rows:
+                    after = row[4]
+                    try:
+                        receipts.append(
+                            _postgres_interrupted_task_handoff_receipt(
+                                task_id=row[4], handoff_id=row[5], row=row
+                            )
+                        )
+                    except TaskInterruptedHandoffConflict:
+                        # A malformed receipt is left to the claim that rejects it.
+                        continue
+                # Read on past malformed rows: a short page tells the caller it was the last.
+                if len(rows) < missing or len(receipts) == limit:
+                    return receipts
 
     async def claim_interrupted_task_continuation(
         self,

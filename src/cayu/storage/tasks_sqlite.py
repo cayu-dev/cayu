@@ -6099,31 +6099,36 @@ class SQLiteTaskStore(TaskStore):
         limit: int = 100,
     ) -> list[TaskInterruptedHandoffReceipt]:
         after, limit = prepare_parked_handoff_page(after=after, limit=limit)
-        async with self._lock:
-            rows = self._connection.execute(
-                "SELECT receipt.task_id, receipt.handoff_id, receipt.request_sha256, "
-                "receipt.request_json, receipt.task_json, receipt.committed_at "
-                "FROM cayu_task_interrupted_handoff_receipts AS receipt "
-                "JOIN cayu_tasks AS task ON task.id = receipt.task_id "
-                "AND task.interrupted_handoff_id = receipt.handoff_id "
-                "WHERE json_extract(receipt.request_json, '$.parked') IS NOT NULL "
-                "AND task.status = ? AND task.worker_id IS NULL "
-                "AND task.lease_expires_at IS NULL AND receipt.task_id > ? "
-                "ORDER BY receipt.task_id LIMIT ?",
-                (str(TaskStatus.RUNNING), after or "", limit),
-            ).fetchall()
-        receipts = []
-        for row in rows:
-            try:
-                receipts.append(
-                    _sqlite_interrupted_task_handoff_receipt(
-                        task_id=row["task_id"], handoff_id=row["handoff_id"], row=row
+        receipts: list[TaskInterruptedHandoffReceipt] = []
+        while True:
+            missing = limit - len(receipts)
+            async with self._lock:
+                rows = self._connection.execute(
+                    "SELECT receipt.task_id, receipt.handoff_id, receipt.request_sha256, "
+                    "receipt.request_json, receipt.task_json, receipt.committed_at "
+                    "FROM cayu_task_interrupted_handoff_receipts AS receipt "
+                    "JOIN cayu_tasks AS task ON task.id = receipt.task_id "
+                    "AND task.interrupted_handoff_id = receipt.handoff_id "
+                    "WHERE json_extract(receipt.request_json, '$.parked') IS NOT NULL "
+                    "AND task.status = ? AND task.worker_id IS NULL "
+                    "AND task.lease_expires_at IS NULL AND receipt.task_id > ? "
+                    "ORDER BY receipt.task_id LIMIT ?",
+                    (str(TaskStatus.RUNNING), after or "", missing),
+                ).fetchall()
+            for row in rows:
+                after = row["task_id"]
+                try:
+                    receipts.append(
+                        _sqlite_interrupted_task_handoff_receipt(
+                            task_id=row["task_id"], handoff_id=row["handoff_id"], row=row
+                        )
                     )
-                )
-            except TaskInterruptedHandoffConflict:
-                # A malformed receipt is left to the claim that rejects it.
-                continue
-        return receipts
+                except TaskInterruptedHandoffConflict:
+                    # A malformed receipt is left to the claim that rejects it.
+                    continue
+            # Read on past malformed rows: a short page tells the caller it was the last.
+            if len(rows) < missing or len(receipts) == limit:
+                return receipts
 
     async def claim_interrupted_task_continuation(
         self,

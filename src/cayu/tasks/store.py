@@ -1425,6 +1425,9 @@ class TaskStore(ABC):
     ) -> list[TaskInterruptedHandoffReceipt]:
         """List one page of current parked handoffs, ordered by task id.
 
+        A page shorter than ``limit`` is the last one: a stored receipt that can't be
+        read is left out, and the page filled from the ones after it.
+
         Each receipt is the one a running, workerless task currently names. Stores
         that declare ``supports_parked_interrupted_task_handoffs`` implement it, so
         reconciliation can release a parked handoff whose wait has gone away.
