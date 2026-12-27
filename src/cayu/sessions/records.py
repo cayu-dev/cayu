@@ -704,6 +704,15 @@ class SessionStatusConflict(ValueError):
     """
 
 
+class SessionClosedConflict(SessionStatusConflict):
+    """The session was closed or abandoned for good, so nothing continues it any more.
+
+    A plain ``SessionStatusConflict`` may pass, such as one for a session that another
+    worker is running. This one never does. A fork of the session starts without the
+    closing.
+    """
+
+
 class SessionApprovalCheckpointPending(RuntimeError):
     """Admission was blocked by a retained ``pending_tool_approval`` checkpoint.
 

@@ -2721,6 +2721,11 @@ with an unfinished task, and sessions whose agent isn't registered are refused w
 `dismiss` of an approval or question, which passes the item's own ID as
 `waiting_on`, call it.
 
+Continuing or messaging a session that was closed or abandoned raises
+`SessionClosedConflict`, a `SessionStatusConflict` that never passes. A dispatch that
+waits in the queue for such a session fails with it, where one for a session that is
+only busy goes back to the queue.
+
 `CayuApp.abandon_session` permanently fails a session stopped on an unknown
 external tool effect, retaining the uncertain receipt evidence and releasing its
 environment without another tool or model call. When that call ran under a resolved

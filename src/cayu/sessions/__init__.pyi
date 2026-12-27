@@ -456,6 +456,7 @@ from cayu.sessions.records import Session as Session
 from cayu.sessions.records import (
     SessionApprovalCheckpointPending as SessionApprovalCheckpointPending,
 )
+from cayu.sessions.records import SessionClosedConflict as SessionClosedConflict
 from cayu.sessions.records import SessionIdentity as SessionIdentity
 from cayu.sessions.records import SessionInputCheckpointPending as SessionInputCheckpointPending
 from cayu.sessions.records import SessionInvocationSnapshot as SessionInvocationSnapshot
@@ -874,6 +875,7 @@ __all__ = [
     "SessionAggregateFilter",
     "SessionApprovalCheckpointPending",
     "SessionBudgetInspection",
+    "SessionClosedConflict",
     "SessionDebugState",
     "SessionExecutionConfig",
     "SessionExecutionInProgress",

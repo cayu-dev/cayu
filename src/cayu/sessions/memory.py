@@ -112,6 +112,7 @@ from cayu.sessions import records as session_record_rules
 from cayu.sessions import recovery as session_recovery_rules
 from cayu.sessions import requests as session_request_contracts
 from cayu.sessions import terminal_evidence as terminal_session_evidence
+from cayu.sessions._abandonment_checkpoint import refused_by_status
 from cayu.sessions._checkpoint_mutations import (
     RuntimePublicationMutation,
     SessionRuntimePublicationConflict,
@@ -3028,8 +3029,9 @@ class InMemorySessionStore(
             for owner in self._session_closure_progress.owners((session_id,)):
                 closure_records._check_closure_lineage_owner(owner, (session_id,))
             if session.status not in allowed_statuses:
-                raise SessionStatusConflict(
-                    f"Session status transition not allowed: {session.status} -> {to_status}"
+                raise refused_by_status(
+                    self._checkpoints.get(session_id),
+                    f"Session status transition not allowed: {session.status} -> {to_status}",
                 )
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
@@ -3216,8 +3218,9 @@ class InMemorySessionStore(
             for owner in self._session_closure_progress.owners((session_id,)):
                 closure_records._check_closure_lineage_owner(owner, (session_id,))
             if session.status not in allowed_statuses:
-                raise SessionStatusConflict(
-                    f"Session status transition not allowed: {session.status} -> {to_status}"
+                raise refused_by_status(
+                    self._checkpoints.get(session_id),
+                    f"Session status transition not allowed: {session.status} -> {to_status}",
                 )
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
@@ -4202,7 +4205,10 @@ class InMemorySessionStore(
             if session is None:
                 raise KeyError(f"Session not found: {session_id}")
             if session.status not in allowed_statuses:
-                raise SessionStatusConflict(f"Session status cannot be fenced: {session.status}")
+                raise refused_by_status(
+                    self._checkpoints.get(session_id),
+                    f"Session status cannot be fenced: {session.status}",
+                )
             for owner in self._session_closure_progress.owners((session_id,)):
                 closure_records._check_closure_lineage_owner(owner, (session_id,))
             current = self._checkpoints.get(session_id)

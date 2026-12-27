@@ -114,7 +114,11 @@ from cayu.sessions.invocation import (
     TaskExecutionSource,
     copy_session_invocation_binding,
 )
-from cayu.sessions.records import SessionStatusConflict, SessionToolEffectPending
+from cayu.sessions.records import (
+    SessionClosedConflict,
+    SessionStatusConflict,
+    SessionToolEffectPending,
+)
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction, IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import ResumeRequest
 from cayu.tasks._cancellation import (
@@ -1735,17 +1739,19 @@ class TaskStoreDispatcher(Dispatcher):
                 # prior invocation's profile fence. After a worker crash, recover stale
                 # session ownership so the requeued dispatch can proceed.
                 async def recover_and_requeue(failure: Exception = exc) -> DispatchHandle | None:
-                    recovery = await self._recover_stalled_session(
-                        durable_runtime,
-                        request,
-                    )
-                    if recovery.permanent_rejection is not None:
+                    recovery = _StalledSessionRecovery()
+                    # A closed session never frees up.
+                    rejection = failure if isinstance(failure, SessionClosedConflict) else None
+                    if rejection is None:
+                        recovery = await self._recover_stalled_session(durable_runtime, request)
+                        rejection = recovery.permanent_rejection
+                    if rejection is not None:
                         return await self._reject_claimed_dispatch(
                             durable_runtime,
                             task=task,
                             worker_id=worker_id,
                             lease_authority=lease_authority,
-                            error=recovery.permanent_rejection,
+                            error=rejection,
                             envelope=envelope,
                         )
                     released = await self._release_drained_dispatch_claim(
@@ -1824,7 +1830,7 @@ class TaskStoreDispatcher(Dispatcher):
                     # A call with an unknown outside effect waits for a person. Released,
                     # this dispatch would be claimed first again and hold up the queue.
                     if is_durable_subagent_authority_rejected(exc) or every_failure_is(
-                        exc, (SessionToolEffectPending,)
+                        exc, (SessionToolEffectPending, SessionClosedConflict)
                     ):
                         return await self._reject_claimed_dispatch(
                             durable_runtime,

@@ -48,14 +48,14 @@ def require_open_admission(status: str, checkpoint: object, *, admit_idle: bool 
     from cayu.sessions._completion_finalization import (
         PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
     )
-    from cayu.sessions.records import SessionStatusConflict
+    from cayu.sessions.records import SessionClosedConflict, SessionStatusConflict
 
+    if isinstance(checkpoint, dict) and ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint:
+        raise SessionClosedConflict("A closed session takes no messages.")
     if not admit_idle and status not in {"pending", "running"}:
         raise SessionStatusConflict(
             "Session messages may be enqueued only while a session is pending or running."
         )
-    if isinstance(checkpoint, dict) and ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint:
-        raise SessionStatusConflict("A closed session takes no messages.")
     if isinstance(checkpoint, dict) and (
         PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in checkpoint
     ):

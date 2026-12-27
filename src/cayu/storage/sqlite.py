@@ -26,6 +26,7 @@ from cayu.session_metadata import SummaryTone, summary_metadata
 from cayu.sessions import _deadline_replacement as deadline_replacement
 from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import creation_fence
+from cayu.sessions._abandonment_checkpoint import refused_by_status
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
     CLOSURE_INVENTORY_SUMMARY,
@@ -3796,8 +3797,9 @@ class SQLiteSessionStore(
                             f"Session run epoch no longer owns {session_id}: expected "
                             f"{expected_run_epoch}, current {loaded.run_epoch}."
                         )
-                    raise SessionStatusConflict(
-                        f"Session status transition not allowed: {loaded.status} -> {to_status}"
+                    raise refused_by_status(
+                        self._load_checkpoint_unlocked(session_id),
+                        f"Session status transition not allowed: {loaded.status} -> {to_status}",
                     )
                 if to_status is SessionStatus.RUNNING:
                     if admission_source is None:
@@ -3913,8 +3915,9 @@ class SQLiteSessionStore(
                 for owner in self._closure_lineage_owners_unlocked((session_id,)):
                     _check_closure_lineage_owner(owner, (session_id,))
                 if loaded.status not in allowed_statuses:
-                    raise SessionStatusConflict(
-                        f"Session status transition not allowed: {loaded.status} -> {to_status}"
+                    raise refused_by_status(
+                        self._load_checkpoint_unlocked(session_id),
+                        f"Session status transition not allowed: {loaded.status} -> {to_status}",
                     )
                 if loaded.status in OWED_OUTCOME_STATUSES:
                     require_owed_outcome_kept(
@@ -4763,7 +4766,10 @@ class SQLiteSessionStore(
                 if loaded is None:
                     raise KeyError(f"Session not found: {session_id}")
                 if loaded.status not in allowed_statuses:
-                    raise SessionStatusConflict(f"Session status cannot be fenced: {loaded.status}")
+                    raise refused_by_status(
+                        self._load_checkpoint_unlocked(session_id),
+                        f"Session status cannot be fenced: {loaded.status}",
+                    )
                 for owner in self._closure_lineage_owners_unlocked((session_id,)):
                     _check_closure_lineage_owner(owner, (session_id,))
                 current_checkpoint = self._load_checkpoint_unlocked(session_id)

@@ -445,6 +445,7 @@ payload lists the unknown calls under `tool_effect_outcome_unknown`, and
 recovery finalizes its environment binding. The result reports
 `abandoned_tool_effect`. Abandonment is permanent: resuming the session raises
 `SessionStatusConflict`, while a fork of it starts without the abandonment.
+It is the subclass `SessionClosedConflict`: another conflict may pass, this one never does.
 Abandonment does not reconcile the downstream system: check it with the
 call's idempotency key if the effect may have happened.
 

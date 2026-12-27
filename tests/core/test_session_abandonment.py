@@ -26,7 +26,7 @@ from cayu.sessions import (
     PendingActionQuery,
     SessionExecutionConfig,
 )
-from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.records import SessionClosedConflict, SessionStatusConflict
 from cayu.tasks import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tools import UserInputTool
@@ -481,9 +481,8 @@ def test_sweep_abandons_unknown_outcomes_held_by_a_resolved_gate(
             ]
             assert failed.payload["error_type"] == "SessionAbandoned"
             assert failed.payload["tool_effect_outcome_unknown"] == [unknown]
-            # The gate left with the round, so it cannot be resolved again.
-            pending = "tool approval" if gate == "approval" else "user input"
-            with pytest.raises(RuntimeError, match=f"no pending {pending}"):
+            # The gate left with the round, and a closed session continues by no decision.
+            with pytest.raises(SessionClosedConflict):
                 stream = (
                     app.resolve_tool_approval(ToolApprovalRequest.model_validate_json(resolution))
                     if gate == "approval"

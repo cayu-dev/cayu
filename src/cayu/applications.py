@@ -388,6 +388,7 @@ from cayu.runtime._checkpoint_store import (
     load_runtime_session_checkpoint_snapshot,
     runtime_checkpoint_session_store,
 )
+from cayu.runtime._closed_refusals import says_closed
 from cayu.runtime._compaction.automatic import AutomaticCompaction
 from cayu.runtime._compaction.explicit import SessionCompaction
 from cayu.runtime._continuation_deadline import (
@@ -7406,6 +7407,7 @@ class CayuApp(
                 yield await self._project_emitted_event_for_public_api(event)
 
     @_admitted_entrance
+    @says_closed
     async def _resume_private(
         self,
         request: ResumeRequest,
@@ -8200,10 +8202,11 @@ class CayuApp(
             del operation
 
     @_admitted_entrance
+    @says_closed
     async def _dispatch_queued(
         self,
         envelope: _QueuedDispatchEnvelope,
-    ) -> AsyncIterator[Event]:
+    ) -> AsyncGenerator[Event, None]:
         """Run or replay one queue-owned dispatch under its frozen profile."""
 
         stream = self._queued_dispatch_coordinator.execute(envelope)
@@ -8212,6 +8215,7 @@ class CayuApp(
             async for event in owned_stream:
                 yield event
 
+    @says_closed
     async def _dispatch_inline_private(
         self,
         request: DispatchRequest,
@@ -9064,6 +9068,7 @@ class CayuApp(
             async for event in owned_stream:
                 yield await self._project_emitted_event_for_public_api(event)
 
+    @says_closed
     async def _resolve_user_input_private(
         self,
         response: UserInputResponse,
@@ -9196,6 +9201,7 @@ class CayuApp(
             async for event in owned_stream:
                 yield await self._project_emitted_event_for_public_api(event)
 
+    @says_closed
     async def _recover_user_input_private(
         self,
         request: UserInputRecoveryRequest,
@@ -9417,6 +9423,7 @@ class CayuApp(
             prepared
         )
 
+    @says_closed
     async def _resolve_tool_approval_private(
         self,
         request: ToolApprovalRequest,
@@ -9572,6 +9579,7 @@ class CayuApp(
             async for event in owned_stream:
                 yield await self._project_emitted_event_for_public_api(event)
 
+    @says_closed
     async def _recover_tool_approval_private(
         self,
         request: ToolApprovalRecoveryRequest,

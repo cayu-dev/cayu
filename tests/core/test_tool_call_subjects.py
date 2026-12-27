@@ -47,6 +47,7 @@ from cayu.runtime._tool_call_subjects import _Subject, _unanswered
 from cayu.sessions import InterruptSessionRequest, PendingActionQuery, RunRequest
 from cayu.sessions._pending_approval_reader import APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.sessions.records import SessionClosedConflict
 from cayu.sessions.store import SessionStore
 from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
 from cayu.storage.sqlite import SQLiteSessionStore
@@ -920,7 +921,7 @@ def test_a_decision_made_after_the_close_is_refused(tmp_path: Path) -> None:
         asked = await _ask(old)
         app = _app(PayV2(), SQLiteSessionStore(path))
         current = await _ask(app)
-        with pytest.raises(Exception, match="no pending tool approval|already"):
+        with pytest.raises(SessionClosedConflict):
             await _decide(old, asked, "approve")
         first = await app.read_tool_call_proposal(FIRST)
         await old.aclose()

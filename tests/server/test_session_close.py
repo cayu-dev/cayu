@@ -19,7 +19,7 @@ from cayu import EventType, Message, ResumeRequest, RunRequest, SessionStatus
 from cayu._application_provider_registry import ProviderNotRegistered
 from cayu.approvals.actors import ResolutionActor
 from cayu.server import ServerConfig, create_server
-from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.records import SessionClosedConflict, SessionStatusConflict
 
 
 def _client(app) -> TestClient:
@@ -271,7 +271,8 @@ def test_closing_a_session_whose_provider_is_no_longer_registered(tmp_path) -> N
 
         again = _close(client, "moved", "signer", reason="Moved providers.")
         assert again.status_code == 200, again.text
-        with pytest.raises(ProviderNotRegistered, match="scripted"):
+        # Registering that provider again would not help any more.
+        with pytest.raises(SessionClosedConflict):
             _portal(client).call(resume)
 
 
