@@ -1123,7 +1123,10 @@ class SessionFork:
         store_resolved_source_session_id: str | None = None,
         fork_controller: VerifiedForkController | None = None,
     ) -> AsyncGenerator[Event, None]:
-        """Fork, rolling back an isolated workspace branch the child never got."""
+        """Fork, or return the child that an identical fork published first.
+
+        Rolls back an isolated workspace branch the child never got.
+        """
 
         arguments: dict[str, Any] = {
             "request_sha256": request_sha256,
@@ -1134,14 +1137,17 @@ class SessionFork:
         pending = _fork_workspaces.PendingForkBranch()
         intent = _UnusedForkIntent()
         arguments["unused_intent"] = intent
+        answered = False
         try:
             async for event in self.fork_session(request, pending=pending, **arguments):
+                answered = True
                 yield event
             return
         except Exception:
-            child_session_id = None if pending.entry is None else pending.entry.child_session_id
-            # A concurrent identical fork published first: replay its child.
-            if child_session_id is None or await self.session_store.load(child_session_id) is None:
+            # Another fork may have taken the destination first. Then this one is answered
+            # as if it had come later: with the child, which may have run since, if the
+            # request was the same, and with a conflict otherwise.
+            if answered or not await self._destination_exists(request):
                 raise
         finally:
             try:
@@ -1153,6 +1159,11 @@ class SessionFork:
                 yield event
         finally:
             await intent.take_back()
+
+    async def _destination_exists(self, request: ForkSessionRequest) -> bool:
+        # On its own, so that no traceback of a refused fork holds that session's content.
+        destination = request.session_id or generated_fork_session_id(request)
+        return await self.session_store.load(destination) is not None
 
     async def fork_session(
         self,

@@ -64,7 +64,6 @@ class _Plan:
     transcript: TranscriptSnapshot
     context: SuccessorContextSeed
     request: ForkSessionRequest
-    request_sha256s: tuple[str, ...]
     successor_id: str
     exists: bool
 
@@ -244,17 +243,9 @@ class SessionRolloverEntrances:
                     "larger context window."
                 ) from compaction_error
             break
-        try:
-            successor_id = await self._fork_successor(planned.request)
-        except Exception as error:
-            # The other caller of a race may have created the successor, and it may have
-            # run since. The fork's own replay returns it if this request started it.
-            taken = await self.session_store.load(planned.successor_id)
-            if not _started_by_request(
-                taken, planned.successor_id, source_id, planned.request_sha256s, cause=error
-            ):
-                raise
-            successor_id = await self._fork_successor(planned.request)
+        # The fork answers a race for the id: the successor this same request started, or a
+        # conflict.
+        successor_id = await self._fork_successor(planned.request)
         context = planned.context
         return SessionRollover(
             source_session_id=source_id,
@@ -396,7 +387,6 @@ class SessionRolloverEntrances:
             transcript=transcript,
             context=context,
             request=request.model_copy(update={"source_session_id": public_source_id}),
-            request_sha256s=prepared.accepted_request_sha256s,
             successor_id=successor_id,
             exists=exists,
         )

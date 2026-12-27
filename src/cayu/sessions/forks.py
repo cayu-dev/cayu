@@ -1381,7 +1381,9 @@ def validate_profiled_fork_evidence(
     if type(relationship) is not SessionForkProfileRelationship:
         raise TypeError("relationship must be a SessionForkProfileRelationship.")
     fork_ceiling = tool_capability_ceiling_from_session_metadata(fork.metadata)
-    if relationship.selected_profile.component(
+    # A resume may have narrowed the tools since the fork, and the expected profile with
+    # them. The profile the fork was created with is compared below, with the baseline.
+    if execution_profile_from_session_metadata(fork.metadata).component(
         ExecutionProfileComponentClass.TOOL_VIEW_GRANTS
     ) != direct_tool_capability_ceiling_component(fork_ceiling.tool_names):
         raise ValueError("Fork child profile conflicts with its tool capability ceiling.")

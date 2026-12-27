@@ -84,6 +84,7 @@ from cayu.tools.exposure import (
     ToolExposureMode,
     ToolExposurePolicy,
     ToolExposurePolicyRequest,
+    session_metadata_with_tool_capability_ceiling,
 )
 from cayu.tools.inference import AuxiliaryInferencePolicy, InferenceLimits
 from cayu.tools.policy import (
@@ -872,6 +873,69 @@ def test_forks_inherit_and_may_narrow_the_durable_ceiling() -> None:
                 )
             ]
         assert await store.load("ceiling-fork-widened") is None
+
+    asyncio.run(exercise())
+
+
+def test_a_repeated_fork_returns_a_child_that_was_resumed_with_fewer_tools() -> None:
+    async def exercise() -> None:
+        completed = [
+            ModelStreamEvent.text_delta("done"),
+            ModelStreamEvent.completed({"finish_reason": "stop"}),
+        ]
+        store = InMemorySessionStore()
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(_ScriptedProvider([completed, completed]), default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[_RecordingTool("alpha"), _RecordingTool("beta")],
+        )
+        both = ToolCapabilityCeiling(tool_names=("alpha", "beta"))
+        await _collect(
+            app,
+            RunRequest(
+                agent_name="assistant",
+                session_id="repeated-fork-source",
+                messages=[Message.text("user", "start")],
+                tool_capability_ceiling=both,
+            ),
+        )
+        request = ForkSessionRequest(
+            source_session_id="repeated-fork-source", session_id="repeated-fork-child"
+        )
+        forked = [event async for event in app.fork_session(request)]
+        alpha = ToolCapabilityCeiling(tool_names=("alpha",))
+        resumed = [
+            event
+            async for event in app.resume(
+                ResumeRequest(
+                    session_id="repeated-fork-child",
+                    messages=[Message.text("user", "narrow")],
+                    tool_capability_ceiling=alpha,
+                )
+            )
+        ]
+        assert resumed[-1].type is EventType.SESSION_COMPLETED
+
+        repeated = [event async for event in app.fork_session(request)]
+        assert [event.id for event in repeated] == [event.id for event in forked]
+        child = await store.load("repeated-fork-child")
+        assert child is not None and child.tool_capability_ceiling == alpha
+
+        # A ceiling that differs from the profile the child may run with is still refused.
+        async def widened(session_id: str) -> Session | None:
+            loaded = await InMemorySessionStore.load(store, session_id)
+            if loaded is None or session_id != "repeated-fork-child":
+                return loaded
+            return loaded.model_copy(
+                update={
+                    "metadata": session_metadata_with_tool_capability_ceiling(loaded.metadata, both)
+                }
+            )
+
+        store.load = widened
+        with pytest.raises(ValueError, match="conflicts with its tool capability ceiling"):
+            _ = [event async for event in app.fork_session(request)]
 
     asyncio.run(exercise())
 
