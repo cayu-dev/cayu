@@ -111,10 +111,13 @@ large content, a slow disk or a busy event loop. It also bounds
 `store.close()`, `drain_collaboration_requests()` without a `timeout_s`, and the
 application's request, wait and continuation operations. It cancels nothing: an
 operation that takes longer raises `CollaborationUnavailable`, stays owned, and
-must be read back. The setting is local to the process. It is never stored and
-is not part of the bootstrap binding, so replicas can use different values and a
-restart can change it. Applications that share one store instance wait for its
-participant, permit and wait records as long as the longest of their settings.
+must be read back. Opening a PostgreSQL store, which creates the schema in
+`CREATE` mode, is not one of them: `initialize_collaboration()` waits for it
+first, however long it takes. The setting is local to the process. It is never
+stored and is not part of the bootstrap binding, so replicas can use different
+values and a restart can change it. Applications that share one store instance
+wait for its participant, permit and wait records as long as the longest of
+their settings.
 
 Cancellation preserves sanitized failure evidence already available from the
 completed operation; it does not wait indefinitely for future failures.

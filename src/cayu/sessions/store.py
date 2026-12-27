@@ -3034,11 +3034,14 @@ class SessionStore(ABC):
         retained = TemporaryServiceTarget.model_validate(raw)
         if target_reference(retained) != reference:
             raise ContinuationUnavailable("Side-session target changed during indexed readback.")
+        # The source is reserved with the acknowledged permit before the target admits, and
+        # a target excluded first never holds it. Both sides then agree on the preparation.
         observed = retained.service.admission
-        if isinstance(observed, TemporaryServiceAdmission) and not isinstance(
-            expected, TemporaryServiceAdmission
-        ):
-            observed = observed.preparation
+        if isinstance(observed, TemporaryServiceAdmission):
+            if not isinstance(expected, TemporaryServiceAdmission):
+                observed = observed.preparation
+        elif isinstance(expected, TemporaryServiceAdmission):
+            expected = expected.preparation
         if observed != expected:
             raise ContinuationConflict("Side-session target conflicts with the expected operation.")
         return retained
@@ -3132,9 +3135,13 @@ class SessionStore(ABC):
             raise ContinuationUnavailable(
                 "Temporary service has no source responsibility to reconcile."
             )
+        settled = previous.state in {"returned", "excluded"}
+        # Read before the target, which a service that finishes in between only advances: a
+        # target read first could be older than the outcome it is compared with.
+        observed = None if settled else await self._read_temporary_continuation_outcome(expected)
         target_record = None
         if expected.dispatch.intent.mode == "side_session":
-            if previous.state in {"returned", "excluded"}:
+            if settled:
                 target = expected.dispatch.intent.target
                 target_session = await self.load(target.object_id)
                 if target_session is None or target_session.instance_id != target.incarnation:
@@ -3147,7 +3154,7 @@ class SessionStore(ABC):
             target_record = await self._load_temporary_service_target(expected)
             if target_record is None:
                 raise ContinuationUnavailable("Side-session receiving fence is unavailable.")
-        if previous.state in {"returned", "excluded"}:
+        if settled:
             if target_record is not None:
                 from cayu.sessions._temporary_service_target import acknowledge_side_target
 
@@ -3156,7 +3163,6 @@ class SessionStore(ABC):
                     proposed=acknowledge_side_target(target_record, previous),
                 )
             return previous
-        observed = await self._read_temporary_continuation_outcome(expected)
         if observed is None:
             if previous.state == "admitted":
                 raise ContinuationUnavailable(
@@ -3172,17 +3178,17 @@ class SessionStore(ABC):
             )
         if observed == previous:
             return previous
-        settled = await self._publish_temporary_continuation_service(
+        reconciled = await self._publish_temporary_continuation_service(
             previous=previous, proposed=observed
         )
-        if target_record is not None and settled.state == "returned":
+        if target_record is not None and reconciled.state == "returned":
             from cayu.sessions._temporary_service_target import acknowledge_side_target
 
             await self._publish_temporary_service_target(
                 previous=target_record,
-                proposed=acknowledge_side_target(target_record, settled),
+                proposed=acknowledge_side_target(target_record, reconciled),
             )
-        return settled
+        return reconciled
 
     async def _initialize_continuation_namespace(
         self, namespace: ContinuationNamespace

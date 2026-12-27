@@ -319,6 +319,45 @@ def test_native_side_target_admission_and_exclusion_race(store_factory, ordering
     asyncio.run(run_owned(store_factory, run))
 
 
+@pytest.mark.parametrize("finishes_between_reads", (False, True))
+def test_reconciling_a_reservation_its_target_has_not_admitted(
+    store_factory, finishes_between_reads, monkeypatch
+):
+    """Admission reserves the source, then the target. A reconciliation can read in between."""
+    from tests.core.test_temporary_continuation_admission import native_command
+
+    from cayu.runtime._temporary_continuation_scope import temporary_admission_scope
+
+    async def run(store):
+        expected, command = await native_command(store, side_session=True)
+        source = TemporaryServiceRecord(admission=expected, state="reserved")
+        await store._publish_temporary_continuation_service(previous=None, proposed=source)
+        prepared = TemporaryServiceTarget(
+            service=TemporaryServiceRecord(admission=expected.preparation, state="prepared")
+        )
+        await store._publish_temporary_service_target(previous=None, proposed=prepared)
+        load_target = store._load_temporary_service_target
+
+        async def then_finish(selected):
+            observed = await load_target(selected)
+            with temporary_admission_scope(expected, command):
+                await store.apply_invocation_lifecycle_command(command)
+            await interrupt_and_release_test_invocation(store, command.session_id)
+            return observed
+
+        with monkeypatch.context() as patch:
+            if finishes_between_reads:
+                patch.setattr(store, "_load_temporary_service_target", then_finish)
+            assert await store._reconcile_temporary_continuation_service(expected) == source
+        if finishes_between_reads:
+            returned = await store._reconcile_temporary_continuation_service(expected)
+            assert returned.state == "returned"
+            return
+        assert await store._load_temporary_service_target(expected) == prepared
+
+    asyncio.run(run_owned(store_factory, run))
+
+
 def test_native_side_target_exclusion_requires_preparation(store_factory):
     from tests.core.test_temporary_continuation_admission import native_command
 

@@ -25,7 +25,9 @@ from cayu.collaboration.participants import (
 from cayu.collaboration.request_access import RequestRegistration
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.storage import SQLiteSessionStore
+from cayu.storage.collaboration_postgres import PostgresCollaborationStore
 from cayu.storage.collaboration_sqlite import SQLiteCollaborationStore
+from cayu.storage.migrations import SchemaMode
 
 stores = identity.stores
 backend = exports.backend
@@ -143,6 +145,39 @@ async def test_longer_store_timeout_waits_for_a_slow_operation(stores, monkeypat
     finally:
         release.set()
     assert (await caller).event.sequence == 2
+
+
+@pytest.mark.anyio
+async def test_creating_the_schema_is_not_timed_as_an_operation(postgres_test_dsn, monkeypatch):
+    store = PostgresCollaborationStore(postgres_test_dsn, schema_mode=SchemaMode.CREATE)
+    application = identity.app(store, collaboration(observation_timeout_s=SHORT))
+    entered, release = asyncio.Event(), asyncio.Event()
+    create_schema = store._reconcile_schema
+
+    async def slow():
+        entered.set()
+        await release.wait()
+        await create_schema()
+
+    monkeypatch.setattr(store, "_reconcile_schema", slow)
+    try:
+        abandoned = asyncio.create_task(application.initialize_collaboration())
+        await entered.wait()
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+        # It goes on for the next caller, who joins it and waits past the setting.
+        caller = asyncio.create_task(application.initialize_collaboration())
+        await asyncio.sleep(2 * SHORT)
+        assert not caller.done()
+        # The initialization itself is timed, so give it time once the schema is there.
+        store._owners.observation_timeout = 30
+        release.set()
+        initialized = await caller
+        assert await application.initialize_collaboration() == initialized
+    finally:
+        release.set()
+        await store.close()
 
 
 @pytest.mark.anyio
