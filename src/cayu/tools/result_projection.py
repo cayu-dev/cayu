@@ -560,6 +560,7 @@ class ArtifactExternalizingToolResultPolicy(ToolResultProjectionPolicy):
             structured=result.structured,
             artifacts=[*result.artifacts, reference],
             is_error=result.is_error,
+            no_outside_content=result.no_outside_content,
         )
         return ToolResultProjection(
             result=projected_result,
@@ -618,6 +619,7 @@ class ArtifactExternalizingToolResultPolicy(ToolResultProjectionPolicy):
             structured=request.result.structured,
             artifacts=request.result.artifacts,
             is_error=request.result.is_error,
+            no_outside_content=request.result.no_outside_content,
         )
         return ToolResultProjection(
             result=projected_result,
@@ -705,6 +707,7 @@ def projection_failure(
         structured=request.result.structured,
         artifacts=request.result.artifacts,
         is_error=request.result.is_error,
+        no_outside_content=request.result.no_outside_content,
     )
     return ToolResultProjection(
         result=projected_result,
@@ -751,7 +754,11 @@ def validate_tool_result_projection(
         raise TypeError("Observed artifact write settlements must be an exact tuple.")
     if type(projection) is not ToolResultProjection:
         raise TypeError("Tool-result projection policies must return ToolResultProjection.")
-    copied = ToolResultProjection(result=projection.result, record=projection.record)
+    # What the tool said about outside content is the tool's to say, not the policy's.
+    result = projection.result.model_copy(
+        update={"no_outside_content": request.result.no_outside_content}
+    )
+    copied = ToolResultProjection(result=result, record=projection.record)
     if copied.record.policy_id != policy.identity:
         raise ValueError("Tool-result projection record has a conflicting policy identity.")
     if copied.record.original_bytes != len(request.result.content.encode("utf-8")):

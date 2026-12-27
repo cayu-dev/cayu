@@ -137,6 +137,7 @@ def validate_tool_result(result: ToolResult) -> ToolResult:
         structured=copy_durable_json_value(result.structured, "structured"),
         artifacts=copy_durable_json_value(result.artifacts, "artifacts"),
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 
@@ -213,6 +214,7 @@ def redact_tool_result(result: ToolResult, redactor: SecretRedactor) -> ToolResu
         structured=redactor.redact_json(result.structured),
         artifacts=redactor.redact_json(result.artifacts),
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 
@@ -294,6 +296,7 @@ def redact_tool_result_event(
             structured=structured,
             artifacts=redacted_result.artifacts,
             is_error=redacted_result.is_error,
+            no_outside_content=redacted_result.no_outside_content,
         )
     if event_controls:
         payload.update(event_controls)
@@ -480,6 +483,7 @@ def _tool_result_without_terminal_controls(
         structured=structured,
         artifacts=result.artifacts,
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 
@@ -541,6 +545,7 @@ def redact_runtime_owned_tool_call_outcomes(
                 structured=redacted_structured,
                 artifacts=redacted_result.artifacts,
                 is_error=redacted_result.is_error,
+                no_outside_content=redacted_result.no_outside_content,
             )
         redacted_outcomes.append(
             runtime_records.ToolCallOutcome(
@@ -919,6 +924,7 @@ def _redact_terminal_result(result: ToolResult, redactor: SecretRedactor) -> Too
         structured=redacted_structured,
         artifacts=redactor.redact_json(result.artifacts),
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 

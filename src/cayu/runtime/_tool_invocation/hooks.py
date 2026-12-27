@@ -146,6 +146,7 @@ def _prepare_hook_authored_tool_result(
         ),
         artifacts=tool_results.strip_runtime_tool_result_projection_authority(validated.artifacts),
         is_error=validated.is_error,
+        no_outside_content=validated.no_outside_content,
     )
     return tool_results.redact_tool_result(sanitized, redactor)
 

@@ -875,6 +875,9 @@ class TaintAwareToolPolicy(ToolPolicy):
     Cayu's runtime supplies durable prior labels through
     ``request.metadata["cayu:taint_labels"]`` and adds same-round labels while
     planning a batch of tool calls.
+
+    Every call of a source tool adds its labels, a failed one too, since an error can carry
+    outside text. A call whose result says ``no_outside_content`` adds none.
     """
 
     def __init__(

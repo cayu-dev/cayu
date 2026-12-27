@@ -671,7 +671,9 @@ def _terminal_result_payload_is_valid(payload: dict[str, Any]) -> bool:
     result = payload.get("result")
     if type(result) is not dict:
         return False
-    if set(result) - {"content", "structured", "artifacts", "is_error"}:
+    if set(result) - {"content", "structured", "artifacts", "is_error", "no_outside_content"}:
+        return False
+    if type(result.get("no_outside_content", False)) is not bool:
         return False
     if "content" in result and type(result["content"]) is not str:
         return False

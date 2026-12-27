@@ -1366,6 +1366,31 @@ def test_after_hooks_preserve_only_genuine_runtime_routing_controls() -> None:
     assert "forged" not in repr((public_events, durable_events, result))
 
 
+def test_a_hook_of_a_routed_fetch_can_say_that_it_read_nothing_from_outside() -> None:
+    class NothingRead(RuntimeHook):
+        async def after_tool_call(self, context: ToolCallHookContext) -> AfterToolCallDecision:
+            result = ToolResult(content="Not fetched.", no_outside_content=True)
+            return AfterToolCallDecision(action="modify", modified_result=result)
+
+    _, durable_events, _ = asyncio.run(
+        _run_routed_runtime_result(
+            WebBridge.routed(
+                routes=(WebBridgeRoute("hosted", _bridge(_FetchAdapter(_success()))),),
+                policy=WebAccessRoutePolicy(entry_route_id="hosted"),
+            ),
+            session_id="routed-hook-nothing-read",
+            app_hooks=(NothingRead(),),
+        )
+    )
+    [stored] = [
+        record.event.payload["result"]
+        for record in durable_events
+        if record.event.type.value == "tool.call.completed"
+    ]
+    assert "webbridge_route" in stored["structured"]
+    assert stored["no_outside_content"] is True
+
+
 def test_fallback_adapter_exception_is_owned_by_the_runtime_routing_terminal() -> None:
     primary = _FetchAdapter(_status(401))
     replacement = _RaisingFetchAdapter()

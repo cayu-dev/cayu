@@ -752,6 +752,7 @@ _TOOL_RESULT_NESTED_PATHS = frozenset(
         ("result", "structured"),
         ("result", "artifacts"),
         ("result", "is_error"),
+        ("result", "no_outside_content"),
         ("result", "structured", "terminal_outcome"),
         ("result", "structured", "tool_effect"),
         ("result", "structured", "outcome_unknown"),

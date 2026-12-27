@@ -368,6 +368,7 @@ def redact_tool_result_with(redactor: SecretRedactor, result: ToolResult) -> Too
         structured=redactor.redact_json(dumped["structured"]),
         artifacts=redactor.redact_json(dumped["artifacts"]),
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 

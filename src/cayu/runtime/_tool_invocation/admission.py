@@ -56,7 +56,7 @@ from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
-from cayu.runtime._approval_context import TAINT_SOURCE_EVENT_TYPES, approval_context
+from cayu.runtime._approval_context import TAINT_SOURCE_EVENT_TYPES, approval_context, brings_taint
 from cayu.runtime._durable_tool_round import (
     InterruptedToolRoundRequest as InterruptedToolRoundRequest,
 )
@@ -1346,7 +1346,7 @@ class ToolInvocationAdmission:
                 ),
             )
             for record in records:
-                if record.event.tool_name is not None:
+                if record.event.tool_name is not None and brings_taint(record.event):
                     for name in registered_agent.taint_source_names(record.event.tool_name):
                         labels.update(taint_policy.labels_for_source_tool(name))
         return labels

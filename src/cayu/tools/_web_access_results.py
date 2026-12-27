@@ -130,6 +130,7 @@ def preserve_attested_controls_across_hook(
         structured=preserved_structured,
         artifacts=preserved.artifacts,
         is_error=preserved.is_error,
+        no_outside_content=preserved.no_outside_content,
     )
 
 
@@ -451,6 +452,7 @@ def _result_with_controls(result: ToolResult, controls: Mapping[str, Any]) -> To
         structured=structured,
         artifacts=result.artifacts,
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 

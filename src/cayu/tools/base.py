@@ -588,6 +588,11 @@ class ToolResult(BaseModel):
     structured: Mapping[str, Any] | None = None
     artifacts: Sequence[Mapping[str, Any]] = Field(default_factory=list)
     is_error: StrictBool = False
+    # Set by a tool whose call read nothing from outside, such as a mail that doesn't exist: the
+    # call then adds none of the labels a ``TaintAwareToolPolicy`` gives the tool. It answers for
+    # the whole call, the tools it ran through ``ctx.tools`` included. Left out when it isn't
+    # set, so a result without it is stored as before.
+    no_outside_content: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
 
     @field_validator("structured", "artifacts", mode="before")
     @classmethod

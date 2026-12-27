@@ -6084,7 +6084,7 @@ def test_exec_command_tool_policy_deny_blocks_runner():
         "artifacts": [],
         "is_error": True,
     }
-    assert dict(result) == result.model_dump()
+    assert dict(result) == {**result.model_dump(), "no_outside_content": False}
     assert result == ToolResult(**result.model_dump())
     assert policy.requests[0][1].cwd == "repo"
     assert policy.requests[0][1].canonical_cwd == "/workspace/repo"

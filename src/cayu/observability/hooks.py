@@ -536,4 +536,5 @@ def _copy_tool_result(result: ToolResult) -> ToolResult:
         structured=copy_json_value(result.structured, "structured"),
         artifacts=copy_json_value(result.artifacts, "artifacts"),
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )

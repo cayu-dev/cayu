@@ -1136,6 +1136,11 @@ def _extract_evidence(
                 structured=result.structured,
                 artifacts=result.artifacts,
                 is_error=result.is_error,
+                # The transcript doesn't carry it; the terminal event does.
+                no_outside_content=(
+                    type(terminal_result) is dict
+                    and terminal_result.get("no_outside_content") is True
+                ),
             )
         except (TypeError, ValueError) as exc:
             raise _ReplayUnavailable(RuntimeReplayReason.SOURCE_TOOL_EVIDENCE_UNAVAILABLE) from exc
@@ -1846,6 +1851,11 @@ def _candidate_tool_divergence(
                 structured=candidate_result.structured,
                 artifacts=candidate_result.artifacts,
                 is_error=candidate_result.is_error,
+                # The transcript doesn't carry it, so it comes from the replay's terminal.
+                no_outside_content=(
+                    type(terminal.payload.get("result")) is dict
+                    and terminal.payload["result"].get("no_outside_content") is True
+                ),
             )
             != outcome.result
         ):

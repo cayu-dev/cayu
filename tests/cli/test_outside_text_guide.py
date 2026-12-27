@@ -26,6 +26,7 @@ from cayu.providers import ModelStreamEvent
 from cayu.runtime.execution_profiles import ExecutionProfileAdoptionIntent
 from cayu.sessions import (
     EnqueueSessionMessageRequest,
+    EventQuery,
     ForkSessionRequest,
     ResumeRequest,
     RunRequest,
@@ -217,6 +218,58 @@ def test_a_review_policy_lists_every_call_of_the_step(guide, tmp_path: Path) -> 
         ]
 
     _check(guide, tmp_path, [_calls(OTHER, READ, CHANGE)], scenario, build_app)
+
+
+@pytest.mark.parametrize("says_so", [False, True])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_a_reading_tool_can_say_that_a_call_read_nothing(
+    guide, tmp_path: Path, says_so: bool, parallel: bool
+) -> None:
+    class ReadMail(guide["ReadMail"]):
+        async def run(self, ctx, args):
+            result = await super().run(ctx, args)
+            if result.is_error and says_so:
+                return result.model_copy(update={"no_outside_content": True})
+            return result
+
+    guide["ReadMail"] = ReadMail  # The guide's build_app looks its tools up by name.
+
+    async def scenario(harness: RestartHarness) -> None:
+        first = await harness.run(_run())
+        assert first.completed
+        failed = [event for event in first.events if event.type == "tool.call.failed"]
+        assert len(failed) == (2 if parallel else 1)
+        for event in failed:
+            # Stored only when the tool said it.
+            assert event.payload["result"].get("no_outside_content") is (True if says_so else None)
+
+        await harness.restart()
+        second = await harness.run(_resume())
+        assert len(second.pending_approvals) == (0 if says_so else 1)
+        if not says_so:
+            return
+        assert second.completed and len(guide["ACCOUNTS"]) == 1
+
+        # A mail that was read counts as ever, and the approval names that call.
+        assert (await harness.run(_resume())).completed
+        [approval] = (await harness.run(_resume())).pending_approvals
+        [source] = approval.approval_context.taint_sources
+        events = await harness.app.session_store.query_events(
+            EventQuery(session_id="s", event_type="tool.call.completed")
+        )
+        [read] = [r for r in events if r.event.tool_name == "read_mail"]
+        assert source.event_sequence == read.sequence
+
+    script = [
+        _calls(*([NO_SUCH_MAIL] * (2 if parallel else 1))),
+        _says(),
+        _calls(CHANGE),
+        _says(),
+        _calls(READ),
+        _says(),
+        _calls(CHANGE),
+    ]
+    _check(guide, tmp_path, script, scenario)
 
 
 def test_a_fork_takes_the_labels_with_it(guide, tmp_path: Path) -> None:

@@ -99,6 +99,15 @@ round of tool calls. With SQLite or PostgreSQL stores they hold in a later run, 
 process and after a restart.
 
 - A call of a reading tool that failed counts too: an error can carry outside text.
+  An error page or a refusal is written by the other side, so Cayu doesn't guess which failures
+  are harmless.
+- A reading tool that knows a call read nothing can say so. In `read_mail`, return
+  `ToolResult(content="There is no such mail.", is_error=True, no_outside_content=True)` when
+  the mail doesn't exist, and that call adds no label. Say it only when nothing in the result
+  came from outside. A call that raised, timed out or returned an invalid result always counts,
+  and so does one that didn't say it.
+- Which calls of a step wait is decided before any of them runs, so a change asked for in the
+  same step as a read waits whatever the read then says.
 - When the model asks for a mail and then a change in one step, the change needs approval, so
   both wait. A change that comes before the mail needs none, and waits only when another call
   of the step does.

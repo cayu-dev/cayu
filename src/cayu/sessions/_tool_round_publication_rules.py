@@ -583,8 +583,12 @@ def _validate_tool_round_publication(
             "artifacts": part.artifacts,
             "is_error": part.is_error,
         }
+        terminal_result = terminal.payload.get("result")
+        if type(terminal_result) is dict and terminal_result.get("no_outside_content") is True:
+            # The transcript doesn't carry what the tool said about its call.
+            expected_result["no_outside_content"] = True
         if not session_authority_rules._runtime_publication_json_equal(
-            terminal.payload.get("result"),
+            terminal_result,
             expected_result,
         ):
             raise ValueError(

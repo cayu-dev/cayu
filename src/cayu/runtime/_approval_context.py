@@ -13,7 +13,7 @@ from typing import Any
 
 from cayu.approvals.authorization_grants import is_mandatory_approval
 from cayu.approvals.tools import ApprovalContext, ApprovalPolicyKind, ApprovalTaintSource
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.runtime._session_queries import query_all_event_records
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.store import SessionStore
@@ -34,6 +34,16 @@ TAINT_SOURCE_EVENT_TYPES = (
     EventType.TOOL_CALL_FAILED,
     EventType.SESSION_MESSAGE_QUEUED,
 )
+
+
+def brings_taint(event: Event) -> bool:
+    """Whether a source tool's event adds its labels: always, unless its result says otherwise.
+
+    A failed call counts too, since an error can carry outside text.
+    """
+
+    result = event.payload.get("result")
+    return not (isinstance(result, Mapping) and result.get("no_outside_content") is True)
 
 
 async def approval_context(
@@ -116,7 +126,11 @@ async def _taint_sources(
     remaining = set(labels)
     sources: list[ApprovalTaintSource] = []
     candidates = [
-        *((record.event.tool_name, record.sequence) for record in sorted(records, key=_sequence)),
+        *(
+            (record.event.tool_name, record.sequence)
+            for record in sorted(records, key=_sequence)
+            if brings_taint(record.event)
+        ),
         *((name, None) for name in same_round_sources),
     ]
     for name, sequence in candidates:

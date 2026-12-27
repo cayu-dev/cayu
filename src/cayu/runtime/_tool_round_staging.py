@@ -1081,6 +1081,7 @@ def _prepare_tool_result_event(
         ),
         artifacts=tool_results.strip_runtime_tool_result_projection_authority(result.artifacts),
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
     event = web_access_results.attest_runtime_web_access_result(
         event,

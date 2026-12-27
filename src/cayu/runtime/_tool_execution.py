@@ -303,6 +303,7 @@ class ToolExecutionOutcome:
             ),
             artifacts=validated_result.artifacts,
             is_error=validated_result.is_error,
+            no_outside_content=validated_result.no_outside_content,
         )
         copied_payload = copy_durable_json_object(
             terminal_payload,

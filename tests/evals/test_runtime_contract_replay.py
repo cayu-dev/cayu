@@ -100,6 +100,7 @@ class _RoundWeatherTool(Tool):
         parallel_safe: bool,
         error_cities: frozenset[str] = frozenset(),
         include_artifacts: bool = False,
+        no_outside_content: bool = False,
     ) -> None:
         super().__init__(
             ToolSpec(
@@ -117,6 +118,7 @@ class _RoundWeatherTool(Tool):
         )
         self.error_cities = error_cities
         self.include_artifacts = include_artifacts
+        self.no_outside_content = no_outside_content
         self.calls: list[str] = []
         self.active_calls = 0
         self.max_active_calls = 0
@@ -140,6 +142,7 @@ class _RoundWeatherTool(Tool):
                     else []
                 ),
                 is_error=is_error,
+                no_outside_content=self.no_outside_content,
             )
         finally:
             self.active_calls -= 1
@@ -184,6 +187,7 @@ async def _captured_multi_tool_round(
     parallel_safe: bool,
     error_cities: frozenset[str] = frozenset(),
     include_artifacts: bool = False,
+    no_outside_content: bool = False,
     cities: tuple[str, ...] = ("Bishkek", "Osh"),
 ) -> tuple[CayuApp, _RoundWeatherTool, Trajectory]:
     provider = ScriptedModelProvider(
@@ -218,6 +222,7 @@ async def _captured_multi_tool_round(
         parallel_safe=parallel_safe,
         error_cities=error_cities,
         include_artifacts=include_artifacts,
+        no_outside_content=no_outside_content,
     )
     app.register_agent(
         AgentSpec(
@@ -576,6 +581,30 @@ def test_runtime_contract_replay_substitutes_recorded_artifact_results() -> None
     assert "weather-observation" not in serialized
     assert "Bishkek" not in serialized
     assert "Osh" not in serialized
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_runtime_contract_replay_compares_what_a_tool_said_about_outside_content(
+    dropped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolve = runtime_replay_module._RecordedToolTracker.resolve
+
+    async def without_it(self, **kwargs):
+        result = await resolve(self, **kwargs)
+        return result.model_copy(update={"no_outside_content": False})
+
+    async def scenario():
+        app, _tool, trajectory = await _captured_multi_tool_round(
+            parallel_safe=True,
+            error_cities=frozenset({"Osh"}),
+            no_outside_content=True,
+        )
+        if dropped:
+            monkeypatch.setattr(runtime_replay_module._RecordedToolTracker, "resolve", without_it)
+        return await replay_session(app, RuntimeReplayRequest(trajectory=trajectory))
+
+    report = asyncio.run(scenario())
+    assert (report.disposition is RuntimeReplayDisposition.MATCHED) is not dropped
 
 
 def test_runtime_contract_replay_supports_rounds_above_the_default_call_bound() -> None:

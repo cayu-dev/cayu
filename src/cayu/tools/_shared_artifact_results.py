@@ -262,6 +262,7 @@ def _result_with_controls(result: ToolResult, controls: Mapping[str, Any]) -> To
         structured=structured,
         artifacts=result.artifacts,
         is_error=result.is_error,
+        no_outside_content=result.no_outside_content,
     )
 
 

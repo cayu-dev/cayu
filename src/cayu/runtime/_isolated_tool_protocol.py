@@ -353,6 +353,7 @@ def encode_isolated_tool_success(
             structured=result.structured,
             artifacts=result.artifacts,
             is_error=result.is_error,
+            no_outside_content=result.no_outside_content,
         )
         document = IsolatedToolTerminalEnvelope(
             request_sha256=request_sha256,
