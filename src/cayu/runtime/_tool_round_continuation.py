@@ -267,6 +267,14 @@ class ToolRoundContinuation:
         if not stages:
             return set()
         staged_ids = {item.tool_call_id for item in stages}
+        if resume_undispatched_siblings:
+            # The round's secret scope is positively static, whatever it waited for, so a
+            # restart lost nothing. As in a round that never waited, the stages are published
+            # through their after-tool hooks, again where a hook may have run already, and the
+            # remaining calls re-enter their normal effect/dispatch owners.
+            # Dynamic or unknown scopes never take this continuation entrance.
+            return staged_ids
+
         # An approval stage can still say "pending" when no after-tool hook
         # exists. Once all scopes are sealed, publication needs no lost hook
         # redactor for these results. Staging settles external effects atomically;
@@ -289,18 +297,19 @@ class ToolRoundContinuation:
         for staged in stages:
             if staged.tool_call_id in recorded_ids or staged.hooks_state == "completed":
                 continue
-            if staged.staged_at is not None and staged.publication_started_at is None:
-                if resume_undispatched_siblings:
-                    # With static scope, normal publication can run the hooks once.
+            if (
+                staged.staged_at is not None
+                and staged.publication_started_at is None
+                and hook_free_approval
+                and staged.event.tool_name is not None
+            ):
+                tool = self._registered_agent.executable_tool(staged.event.tool_name)
+                if (
+                    tool is not None
+                    and not tool.workspace_mutation
+                    and (tool.effect is not ToolEffect.EXTERNAL or static_scope)
+                ):
                     continue
-                if hook_free_approval and staged.event.tool_name is not None:
-                    tool = self._registered_agent.executable_tool(staged.event.tool_name)
-                    if (
-                        tool is not None
-                        and not tool.workspace_mutation
-                        and (tool.effect is not ToolEffect.EXTERNAL or static_scope)
-                    ):
-                        continue
             unavailable = tool_round_recovery.hook_scope_unavailable_recovery_event(staged.event)
             await self._session_store.transform_checkpoint(
                 self._session.id,
@@ -309,13 +318,6 @@ class ToolRoundContinuation:
                     event=unavailable,
                 ),
             )
-
-        if resume_undispatched_siblings:
-            # The round's secret scope is positively static, whatever it waited for.
-            # Existing stages still receive the conservative hook projection
-            # above; remaining calls re-enter their normal effect/dispatch owners.
-            # Dynamic or unknown scopes never take this continuation entrance.
-            return staged_ids
 
         planned_by_id = {call.tool_call_id: call for call in planned_calls}
         for tool_call in self._tool_calls:

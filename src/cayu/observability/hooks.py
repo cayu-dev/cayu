@@ -459,6 +459,10 @@ class RuntimeHook:
 
         Return ``None`` to pass the result through unchanged, or an `AfterToolCallDecision` to
         replace it.
+
+        After a crash it can be called again for the same call. Build the key of anything else
+        the hook does from ``context.tool_event.payload["idempotency_key"]``, which stays the
+        same. ``context.tool_event.id`` changes when the call runs again.
         """
         return None
 
