@@ -860,6 +860,14 @@ async def execution_deadline_scope(
             ):
                 failure = ExecutionDeadlineExceeded(selected, "execution")
             failure.__dict__["execution_deadline"] = selected.inspection()
+            if task is not None:
+                # The timer took its own request back. An outer one, such as a handler's
+                # time limit, still has its own, and must find only that.
+                from cayu.workspaces.observation_recovery import (
+                    retire_pending_cancellation_request,
+                )
+
+                retire_pending_cancellation_request(exc, still_pending=task.cancelling())
             if task is not None and task.cancelling() == 0:
                 # asyncio.timeout has consumed its own cancellation request.
                 # Keep this process-local authority on the escaping exception;

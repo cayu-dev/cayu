@@ -299,6 +299,27 @@ def retain_workspace_observation_pending_cancellation_requests(
         raise RuntimeError("Could not retain workspace observation cancellation authority.")
 
 
+def retire_pending_cancellation_request(error: BaseException, *, still_pending: int) -> None:
+    """Take one request off those that ``error`` retains, down to ``still_pending``.
+
+    For a timer that took its own request back: restoring that one while the error passes
+    on would leave the task cancelled by nobody. The others stay retained, because cleanup
+    may have taken them off the task to finish its work.
+    """
+
+    for candidate in iter_exception_tree(error):
+        retained = _workspace_observation_retained_cancellation_requests(candidate)
+        if retained > still_pending:
+            set_exception_state(
+                candidate,
+                _WORKSPACE_OBSERVATION_PENDING_CANCELLATION_ATTRIBUTE,
+                (_WORKSPACE_OBSERVATION_PENDING_CANCELLATION_AUTHORITY, retained - 1),
+            )
+        concurrent = _workspace_observation_concurrent_cancellation_requests(candidate)
+        if concurrent > still_pending:
+            set_exception_state(candidate, "cancellation_requests_pending", concurrent - 1)
+
+
 def copy_workspace_observation_pending_cancellation_requests(
     source: BaseException,
     target: BaseException,

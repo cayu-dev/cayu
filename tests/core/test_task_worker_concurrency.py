@@ -516,13 +516,12 @@ def test_handler_cancellation_does_not_cancel_healthy_peer():
         try:
             await asyncio.wait_for(peer_ready.wait(), 5)
             async with asyncio.timeout(5):
-                while (await store.load_task(tasks[0].id)).status is not TaskStatus.CANCELLED:
+                while (await store.load_task(tasks[0].id)).status is not TaskStatus.FAILED:
                     await asyncio.sleep(0.01)
             release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(worker, 5)
+            assert await asyncio.wait_for(worker, 5) == 3
             assert (await store.load_task(tasks[1].id)).status is TaskStatus.COMPLETED
-            assert (await store.load_task(tasks[2].id)).status is TaskStatus.PENDING
+            assert (await store.load_task(tasks[2].id)).status is TaskStatus.COMPLETED
         finally:
             release.set()
             if not worker.done():

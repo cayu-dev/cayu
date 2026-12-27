@@ -543,6 +543,13 @@ async def _reconcile_observed_abandoned_task_cancellation(
     return (await task_store.reconcile_task_cancellation(request)).task
 
 
+class _TaskHandlerCancelled(RuntimeError):
+    """A handler ended cancelled, though nobody cancelled its worker: only its task fails."""
+
+    def __init__(self) -> None:
+        super().__init__("The task handler ended cancelled, though its worker was not cancelled.")
+
+
 class _TaskHandedBack(Exception):
     """The worker process is stopping, so a restartable task's handler was stopped and its
     claim settled: the task is back in the queue, or ended as its handler or someone left it.
@@ -3089,6 +3096,12 @@ async def _await_task_handler(
             # exactly as the bare cancellation would, then keeps its group.
             # Only a delivered one is the owner's; otherwise the handler's own.
             owner_task = asyncio.current_task()
+            if _handler_was_cancelled_alone(
+                handler_task, owner_task, cancellation_baseline
+            ) and not exception_tree_contains(
+                grouped_failure, (KeyboardInterrupt, SystemExit, GeneratorExit)
+            ):
+                raise _TaskHandlerCancelled from grouped_failure
             await settle_ordinary_cancellation(
                 grouped_cancellation,
                 code=(
@@ -3173,6 +3186,8 @@ async def _await_task_handler(
                 "Task retry handler was unexpectedly cancelled without cancellation "
                 "of its owning worker."
             ) from owner_cancellation
+        if _handler_was_cancelled_alone(handler_task, owner_task, cancellation_baseline):
+            raise _TaskHandlerCancelled from owner_cancellation
         if task.retry_series is not None:
             await _raise_task_retry_owner_cancellation(
                 task_store,
@@ -3192,6 +3207,20 @@ async def _await_task_handler(
             ) from None
         await settle_ordinary_cancellation(owner_cancellation)
         raise owner_cancellation from exception_cause(owner_cancellation)
+
+
+def _handler_was_cancelled_alone(
+    handler_task: asyncio.Future[Any],
+    owner_task: asyncio.Task[Any] | None,
+    cancellation_baseline: int,
+) -> bool:
+    """Whether a cancellation came out of the ended handler and none reached its worker."""
+
+    return (
+        handler_task.done()
+        and owner_task is not None
+        and owner_task.cancelling() <= cancellation_baseline
+    )
 
 
 _HANDLER_TIME_LIMIT_WATCHERS: set[asyncio.Task[None]] = set()
@@ -6964,6 +6993,8 @@ def _task_failure_payload(app: CayuApp, exc: Exception) -> dict[str, Any]:
     }
     if isinstance(exc, ExecutionDeadlineExceeded) and exc.diagnostics.get("source") == "task_event":
         payload["code"] = "event_elapsed_exhausted"
+    if isinstance(exc, _TaskHandlerCancelled):
+        payload.update(error="CancelledError", code="task_handler_cancelled")
     if diagnostic.durable_value_error_code is not None:
         payload["durable_value_error_code"] = diagnostic.durable_value_error_code
         payload["durable_value_error_path"] = diagnostic.durable_value_error_path
