@@ -25,6 +25,10 @@ from cayu.storage import PostgresSessionStore, SQLiteSessionStore
 from cayu.storage.migrations import SchemaMode
 from cayu.tools import AlwaysRequireApprovalToolPolicy, UserInputTool
 
+# An elapsed limit also arms a real timer for each step in flight, which these tests' clock
+# doesn't stop, so the limit is far longer than any step here.
+_ELAPSED_LIMIT_SECONDS = 600
+
 
 @asynccontextmanager
 async def _stores(backend, request, sqlite_resources):
@@ -137,7 +141,7 @@ def test_three_day_human_wait_does_not_consume_run_elapsed_limit(
                         agent_name="assistant",
                         session_id=session_id,
                         messages=[Message.text("user", "Act after my decision")],
-                        limits=RunLimits(max_elapsed_seconds=10, scope="run"),
+                        limits=RunLimits(max_elapsed_seconds=_ELAPSED_LIMIT_SECONDS, scope="run"),
                     )
                 )
             ]
@@ -192,7 +196,7 @@ def test_legacy_shaped_approval_limit_skip_resumes_after_restart(
                 ],
             )
             session_id = "legacy-limit-skip"
-            limits = RunLimits(max_elapsed_seconds=10, scope="session")
+            limits = RunLimits(max_elapsed_seconds=_ELAPSED_LIMIT_SECONDS, scope="session")
             _ = [
                 event
                 async for event in app.run(
@@ -467,7 +471,7 @@ def test_resolution_claim_retries_keep_first_durable_pause_end(pause_kind):
                     agent_name="assistant",
                     session_id="claim-retry",
                     messages=[Message.text("user", "Wait")],
-                    limits=RunLimits(max_elapsed_seconds=10),
+                    limits=RunLimits(max_elapsed_seconds=_ELAPSED_LIMIT_SECONDS),
                 )
             )
         ]

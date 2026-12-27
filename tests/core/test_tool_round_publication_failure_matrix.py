@@ -557,6 +557,11 @@ def test_two_call_round_replays_exact_request_after_lost_acknowledgement(
     asyncio.run(scenario())
 
 
+# A run's elapsed limit also arms a real timer for each step in flight, which a frozen clock
+# doesn't stop. The limit is far longer than any step here, so only the clock reaches it.
+_ELAPSED_LIMIT_SECONDS = 3600
+
+
 def _limited_runtime(store, *, completed_first, monkeypatch, session_id):
     # Freeze limit accounting through setup; only the first completed tool advances it.
     elapsed = [time.monotonic()]
@@ -569,7 +574,7 @@ def _limited_runtime(store, *, completed_first, monkeypatch, session_id):
     class LimitedTool(_SideEffectTool):
         async def run(self, ctx, args):
             result = await super().run(ctx, args)
-            elapsed[0] = time.monotonic() + 5
+            elapsed[0] = time.monotonic() + _ELAPSED_LIMIT_SECONDS + 5
             return result
 
     provider = _TwoCallProvider([_tool_call_response()])
@@ -580,7 +585,9 @@ def _limited_runtime(store, *, completed_first, monkeypatch, session_id):
         session_id=session_id,
         messages=[Message.text("user", "stop at the configured limit")],
         limits=(
-            RunLimits(max_elapsed_seconds=1) if completed_first else RunLimits(max_tool_calls=1)
+            RunLimits(max_elapsed_seconds=_ELAPSED_LIMIT_SECONDS)
+            if completed_first
+            else RunLimits(max_tool_calls=1)
         ),
     )
     return app, provider, tool, request

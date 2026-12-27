@@ -424,7 +424,8 @@ def test_a_run_limit_skip_of_an_edited_call_keeps_the_marker_and_notice():
         tools=[tool],
         tool_policy=_WindowlessApprovalPolicy(),
     )
-    limits = RunLimits(max_elapsed_seconds=10, scope="session")
+    # Far longer than any step here: a real timer bounds each step, whatever `now` says.
+    limits = RunLimits(max_elapsed_seconds=600, scope="session")
 
     async def scenario():
         events = await _drain(

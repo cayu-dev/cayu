@@ -28,6 +28,11 @@ class Workflow(WorkflowBase):
         yield await self.context(session_id).start()
 
 
+# A run's elapsed limit also arms a real timer for each step in flight, which the test clock
+# doesn't stop. The limit is far longer than any step here, so only the clock reaches it.
+_ELAPSED_LIMIT_SECONDS = 3600
+
+
 @pytest.mark.parametrize("sqlite", [False, True])
 @pytest.mark.parametrize(
     "kind",
@@ -73,7 +78,7 @@ def test_native_limit_identity_and_replay(tmp_path, sqlite, kind):
                 else:
                     yield ModelStreamEvent.text_delta("synthetic response")
                 if limited and kind == "elapsed_seconds":
-                    now += timedelta(seconds=2)
+                    now += timedelta(seconds=_ELAPSED_LIMIT_SECONDS + 1)
                 tokens = (550 if kind in {"cumulative", "tool_calls"} else 1100) if limited else 10
                 if kind in {"total_tokens", "proposed_tool"}:
                     yield ModelStreamEvent.completed(
@@ -138,7 +143,7 @@ def test_native_limit_identity_and_replay(tmp_path, sqlite, kind):
             "output_tokens": 10,
             "tool_calls": 1,
             "model_steps": 1,
-            "elapsed_seconds": 1,
+            "elapsed_seconds": _ELAPSED_LIMIT_SECONDS,
         }.get(limit, 1000)
         result = await parallel(
             [
@@ -191,16 +196,13 @@ def test_native_limit_identity_and_replay(tmp_path, sqlite, kind):
         )
         assert usage.model_steps == (2 if kind in {"cumulative", "tool_calls"} else 1)
         assert usage.tool_calls == len(executed)
-        if kind == "elapsed_seconds":
-            assert 1 <= terminal.payload["actual"] <= 2
-        else:
-            assert terminal.payload["actual"] == {
-                "input_tokens": 1100,
-                "output_tokens": 10,
-                "tool_calls": 2,
-                "model_steps": 1,
-                "elapsed_seconds": 2,
-            }.get(limit, usage.usage.total_tokens)
+        assert terminal.payload["actual"] == {
+            "input_tokens": 1100,
+            "output_tokens": 10,
+            "tool_calls": 2,
+            "model_steps": 1,
+            "elapsed_seconds": _ELAPSED_LIMIT_SECONDS + 1,
+        }.get(limit, usage.usage.total_tokens)
         assert len(executed) == (1 if kind in {"cumulative", "tool_calls", "model_steps"} else 0)
         assert len(calls) == (3 if kind in {"cumulative", "tool_calls"} else 2)
         assert completed == [result.successes[0].session_id]

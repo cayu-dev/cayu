@@ -9,11 +9,13 @@ from typing import Any
 
 import pytest
 from tests.core.test_ceiling_gateway_prices import (
+    ELAPSED_LIMIT,
     OPENAI,
     STEP,
     Gateway,
     _checks,
     _completed,
+    _elapsed_limit_passes_in_a_stalled_read,
     _resume,
     _run,
     _spent,
@@ -149,15 +151,16 @@ def test_a_rate_limited_catalog_is_read_again_after_its_retry_after() -> None:
     asyncio.run(scenario())
 
 
-def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit() -> None:
+def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit(monkeypatch) -> None:
     async def scenario() -> None:
         upstream = Gateway()
         upstream.stalled = asyncio.Event()
+        _elapsed_limit_passes_in_a_stalled_read(upstream, monkeypatch)
         request = RunRequest(
             session_id="s",
             agent_name="assistant",
             messages=[Message.text("user", "Hi")],
-            limits=RunLimits(max_elapsed_seconds=1),
+            limits=RunLimits(max_elapsed_seconds=ELAPSED_LIMIT),
         )
         events = [event async for event in _app(upstream).run(request)]
         assert events[-1].type is EventType.SESSION_INTERRUPTED

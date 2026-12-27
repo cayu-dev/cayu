@@ -36,15 +36,17 @@ async def _worker(path, action, metric, phase):
     store = SQLiteSessionStore(path)
     now = datetime(2026, 9, 13, tzinfo=UTC)
     if phase == "recover" and metric == "elapsed":
-        now += timedelta(seconds=30)
+        now += timedelta(seconds=630)
     if phase == "recover" and metric == "human_elapsed":
         now += timedelta(days=3, seconds=1)
+    # The elapsed limit also arms a real timer for each step in flight, which `now` doesn't stop,
+    # so it is far longer than any step here.
     limits = RunLimits(
         **{
             "tokens": {"max_total_tokens": 3},
             "tools": {"max_tool_calls": 1},
-            "elapsed": {"max_elapsed_seconds": 10},
-            "human_elapsed": {"max_elapsed_seconds": 10},
+            "elapsed": {"max_elapsed_seconds": 600},
+            "human_elapsed": {"max_elapsed_seconds": 600},
         }.get(metric, {})
     )
 
