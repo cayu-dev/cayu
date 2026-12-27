@@ -297,6 +297,37 @@ def terminal_result_payload_bytes(result: ToolResult) -> int:
     return _durable_payload_utf8_size(result.model_dump(mode="json"))
 
 
+def published_without_a_hook(
+    planned_event: Event,
+    planned: runtime_records.ToolCallOutcome,
+    event: Event,
+    published: runtime_records.ToolCallOutcome,
+) -> bool:
+    """Whether ``published`` is ``planned`` as publishing alone leaves it.
+
+    Publishing may move a long text into an artifact, or replace a result that is over a
+    size limit. Either leaves its record on the event, where a hook cannot write.
+    """
+
+    if published == planned:
+        return True
+    if published.call != planned.call or event.payload.get("result") != published.result.model_dump(
+        mode="json"
+    ):
+        return False
+    added = event.payload.keys() - planned_event.payload.keys()
+    if "durable_value_error_code" in added:
+        return event.payload.get("terminal_outcome") == "invalid_tool_output"
+    record = event.payload.get("tool_result_projection")
+    return (
+        "tool_result_projection" in added
+        and type(record) is dict
+        and record.get("original_bytes") == len(planned.result.content.encode("utf-8"))
+        and published.result.structured == planned.result.structured
+        and published.result.is_error == planned.result.is_error
+    )
+
+
 class ToolTerminalPublisher:
     """Publish live or recovered outcomes through the same terminal boundary."""
 
@@ -696,6 +727,7 @@ class ToolTerminalPublisher:
         invocation_context: InvocationContext | None = None,
         executed_runtime_tool: object | None = None,
         approved_arguments_notice: bool = False,
+        tool_wrote_result: bool = True,
     ) -> AsyncGenerator[tuple[Event, runtime_records.ToolCallOutcome | None], None]:
         if invocation_context is not None and (
             invocation_context.binding.session_id != session.id
@@ -734,6 +766,8 @@ class ToolTerminalPublisher:
             )
             event, result = _with_approved_arguments_notice(event, result)
         registered_tool = registered_agent.executable_tool(tool_call.name)
+        # What a tool declares about its output says nothing about the runtime's own text.
+        limited_tool = registered_tool if tool_wrote_result else None
         quarantine_hook_output = (
             registered_tool is not None and not registered_tool.publish_arguments
         )
@@ -902,7 +936,7 @@ class ToolTerminalPublisher:
         event, result, result_limit_failed = await self._enforce_terminal_result_payload_limit(
             event=event,
             result=result,
-            registered_tool=registered_tool,
+            registered_tool=limited_tool,
             redactor=resolved_redactor,
         )
         if result_limit_failed:
@@ -1096,7 +1130,7 @@ class ToolTerminalPublisher:
         ) = await self._enforce_terminal_result_payload_limit(
             event=event,
             result=final_result,
-            registered_tool=registered_tool,
+            registered_tool=limited_tool,
             redactor=resolved_redactor,
         )
         event = _restore_targeted_tool_invocation_event_authority(

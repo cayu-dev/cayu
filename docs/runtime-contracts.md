@@ -2097,8 +2097,26 @@ outer call fails with it.
 one entry per place and tool with `runs` and `refused`, or `{"omitted": true}`
 when the list is too large to store. Commands appear as `runner.exec.*` events
 with a `place`. An `EXTERNAL` outer call that fails ends as
-`tool.effect.outcome_unknown`, as any such call does, and that event has no
-`places`; its `runner.exec.*` events still say what ran where.
+`tool.effect.outcome_unknown`, as any such call does; its `places` have the
+number of `runs` that may have started and no `refused`.
+
+Before an inner tool with an effect starts, the runtime stores one
+`custom.cayu.tool.place.started` event (`EventType.TOOL_PLACE_STARTED`) with the
+outer call's ids, the `place`, the run's `key` and the tool's `effect`; if it
+can't be stored, the tool doesn't start. The checks that allowed the start are
+asked again after that write. If one now refuses, or the tool's command policy
+refuses its command, a `custom.cayu.tool.place.not_started` event
+(`EventType.TOOL_PLACE_NOT_STARTED`) takes the start back, and the place isn't
+named for that run. So a call whose process died still says
+where something may have changed: when Cayu recovers it with an unknown outcome,
+its result names those places in its text and in `structured.places`, and for an
+`EXTERNAL` call, which waits to be reconciled instead, `tool.effect.outcome_unknown`
+does. A process that died between the event and the tool's own code can't be told
+from one that died inside it, so read these as places to check, not as proof that
+something ran. A tool that only reads records no start.
+
+`cayu.testing.try_tool_call` makes one real call of a tool in a test, with
+`ctx.tools`; see the authoring guide.
 
 ## ToolPolicy
 
@@ -11130,6 +11148,8 @@ two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
   cover what the session's own factory allocates recoverably, so an attempt that was given a
   shared or brokered sandbox, or one from a factory without recoverable allocation, is
   returned. An environment registered as it is belongs to the application and doesn't count.
+- A tool that another tool runs through `ctx.tools` counts through the outer call. Its effect
+  can't be stronger than the outer tool's, so an external one always has an external outer call.
 - Closing writes an abandonment record with the reason `superseded` and the next session's
   id in `next_session_id`. A tool round the session still held moves from the checkpoint
   into the record's `tool_round`. The status and the last event stay as they were, and no

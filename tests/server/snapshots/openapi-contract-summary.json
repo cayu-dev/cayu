@@ -18490,6 +18490,8 @@
         "tool.call.started",
         "tool.call.completed",
         "tool.call.failed",
+        "custom.cayu.tool.place.started",
+        "custom.cayu.tool.place.not_started",
         "tool.effect.reconciliation.observed",
         "tool.effect.outcome_unknown",
         "tool.effect.cleanup.observed",

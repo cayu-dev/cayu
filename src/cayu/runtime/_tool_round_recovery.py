@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -1001,6 +1001,19 @@ def validate_tool_round_recovery_target(
         )
 
 
+_MISSING_TERMINAL_REASON = "pending_tool_round_missing_terminal_event"
+
+
+def is_unknown_recovered_result(result: ToolResult) -> bool:
+    """Whether the runtime wrote ``result`` for a started call without a recorded end."""
+
+    structured = result.structured
+    return (
+        isinstance(structured, Mapping)
+        and structured.get("recovery_reason") == _MISSING_TERMINAL_REASON
+    )
+
+
 def unknown_recovered_tool_result(
     *,
     pending_tool_call: PendingToolCallApproval,
@@ -1008,7 +1021,13 @@ def unknown_recovered_tool_result(
     started: bool,
     effect: ToolEffect | None = None,
     arguments_shown: bool = False,
+    places: Sequence[Mapping[str, Any]] = (),
 ) -> ToolResult:
+    """What the model reads about a call without a recorded end.
+
+    ``places`` is where the call's inner tools may have started (``ToolRuns.run``).
+    """
+
     if not started:
         return ToolResult(
             content=(
@@ -1056,6 +1075,9 @@ def unknown_recovered_tool_result(
         guidance = (
             "The external side-effect outcome is unknown; inspect external state before retrying."
         )
+    if places:
+        began = ", ".join(f"{item['tool']} in {item['place']}" for item in places)
+        guidance += f" It may have started {began}; discard or inspect what is there."
     return ToolResult(
         content=(
             f"Tool call {pending_tool_call.tool_name} ({pending_tool_call.tool_call_id}) "
@@ -1064,12 +1086,13 @@ def unknown_recovered_tool_result(
         ),
         structured={
             "recovered": True,
-            "recovery_reason": "pending_tool_round_missing_terminal_event",
+            "recovery_reason": _MISSING_TERMINAL_REASON,
             **pending_rounds.pending_tool_round_identity(pending_round).payload(),
             "tool_call_id": pending_tool_call.tool_call_id,
             "tool_name": pending_tool_call.tool_name,
             "started": True,
             "outcome_unknown": True,
+            **({"places": [dict(item) for item in places]} if places else {}),
         },
         is_error=True,
     )

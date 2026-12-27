@@ -105,6 +105,7 @@ class ToolTerminalPublisher(Protocol):
         deferred_terminal_finalizer: Callable[[Event], Awaitable[Event]] | None,
         terminal_event_emitter: Callable[[Event], Awaitable[Event]] | None,
         hooks_already_completed: bool,
+        tool_wrote_result: bool = True,
     ) -> AsyncGenerator[tuple[Event, runtime_records.ToolCallOutcome | None], None]: ...
 
 

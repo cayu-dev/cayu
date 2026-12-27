@@ -25,12 +25,14 @@ from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime._environment_exposure import record_runner_terminal_event, runner_is_terminal
 from cayu.runtime._event_writer import RuntimeEventWriter, prepare_runtime_event
+from cayu.runtime._tool_invocation.place_starts import place_event
 from cayu.runtime._tool_invocation.resources import ToolInvocationCall
 from cayu.runtime._tool_round_staging import (
     _event_with_tool_round_authority,
 )
 from cayu.sessions.store import SessionStore
 from cayu.tools._redaction import InvocationRedactorSnapshot
+from cayu.tools.base import ToolEffect
 from cayu.vaults.redaction import SecretRedactor
 
 
@@ -138,25 +140,11 @@ class InvocationEvidence:
             tool_name=self._call.tool_call.name,
             payload={
                 **payload,
-                "tool_call_id": self._call.tool_call.id,
-                "idempotency_key": self._call.idempotency_key,
-                **self._call.tool_round_identity.payload(),
-                **(
-                    {"approval_id": self._call.approval_id}
-                    if self._call.approval_id is not None
-                    else {}
-                ),
-                **({"input_id": self._call.input_id} if self._call.input_id is not None else {}),
                 # A command another tool's run started in its own place, not the session's.
                 **({"place": place} if place is not None else {}),
             },
         )
-        event = event_with_execution_profile_authority(event, self._call.execution_profile)
-        event = _event_with_tool_round_authority(
-            event,
-            self._call.tool_round_identity,
-            *(field for field in ("approval_id", "input_id") if field in event.payload),
-        )
+        event = self._linked_to_call(event)
 
         command = event.payload.get("command")
         if not isinstance(command, dict) or command.get("kind") not in {
@@ -195,6 +183,49 @@ class InvocationEvidence:
             )
             return
         self._staged_runner_completion_events.append((event, command_evidence_revision))
+
+    async def record_place(
+        self, event_type: EventType, *, place: dict[str, Any], key: str, effect: ToolEffect
+    ) -> None:
+        """Store that a tool with an effect is about to start in a place, or then didn't."""
+
+        event = place_event(
+            event_type,
+            session_id=self._call.session.id,
+            agent_name=self._call.registered_agent.spec.name,
+            environment_name=self._call.environment_name,
+            tool_name=self._call.tool_call.name,
+            place=place,
+            key=key,
+            effect=effect,
+        )
+        self.runner_events.append(
+            await self._event_writer.emit(
+                prepare_runtime_event(
+                    self._linked_to_call(event), redactor=self._secret_scope.redactor
+                )
+            )
+        )
+
+    def _linked_to_call(self, event: Event) -> Event:
+        """``event`` with the identities of this call, its round and its profile."""
+
+        call = self._call
+        optional = {"approval_id": call.approval_id, "input_id": call.input_id}
+        given = {name: value for name, value in optional.items() if value is not None}
+        event = event.model_copy(
+            update={
+                "payload": {
+                    **event.payload,
+                    "tool_call_id": call.tool_call.id,
+                    "idempotency_key": call.idempotency_key,
+                    **call.tool_round_identity.payload(),
+                    **given,
+                }
+            }
+        )
+        event = event_with_execution_profile_authority(event, call.execution_profile)
+        return _event_with_tool_round_authority(event, call.tool_round_identity, *given)
 
     async def publish_runner(
         self,

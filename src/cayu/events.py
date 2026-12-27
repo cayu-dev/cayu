@@ -261,6 +261,9 @@ class EventType(StrEnum):
     TOOL_CALL_STARTED = "tool.call.started"
     TOOL_CALL_COMPLETED = "tool.call.completed"
     TOOL_CALL_FAILED = "tool.call.failed"
+    #: See :mod:`cayu.runtime._tool_invocation.place_starts` for its ``custom.`` value.
+    TOOL_PLACE_STARTED = "custom.cayu.tool.place.started"
+    TOOL_PLACE_NOT_STARTED = "custom.cayu.tool.place.not_started"
     TOOL_EFFECT_RECONCILIATION_OBSERVED = "tool.effect.reconciliation.observed"
     TOOL_EFFECT_OUTCOME_UNKNOWN = "tool.effect.outcome_unknown"
     TOOL_EFFECT_CLEANUP_OBSERVED = "tool.effect.cleanup.observed"

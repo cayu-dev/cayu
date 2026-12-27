@@ -9,6 +9,7 @@ The outer call keeps the only start, end and effect record.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import aclosing, asynccontextmanager, suppress
@@ -26,7 +27,7 @@ from cayu._workspace_mutation import (
     WorkspaceMutationSettlementError,
 )
 from cayu.deadlines import current_execution_deadline
-from cayu.events import Event
+from cayu.events import Event, EventType
 from cayu.execution_profiles import EXECUTION_PROFILE_FINGERPRINT_FIELD
 from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
@@ -65,6 +66,7 @@ from cayu.tools._terminal_bounds import (
 )
 from cayu.tools.base import (
     ToolContext,
+    ToolEffect,
     ToolResult,
     _bind_place_tool_invocation_authority,
 )
@@ -89,6 +91,13 @@ class _PlaceRecord:
     tool: str
     runs: int = 0
     refused: int = 0
+
+
+def _place_payload(place: ToolPlace, tool_name: str) -> dict[str, Any]:
+    """The place an event names, and the tool that works there."""
+
+    workspace_id = getattr(place.workspace, "id", None)
+    return {"name": place.name, "workspace_id": workspace_id, "tool": tool_name}
 
 
 def _areas(*holders: Any) -> list[WorkArea]:
@@ -479,7 +488,7 @@ class PlaceToolRuns:
             mutation_owner=owner,
             observe_runner_execution=partial(
                 self._evidence.observe_runner,
-                place={"name": place.name, "workspace_id": workspace_id, "tool": inner.name},
+                place=_place_payload(place, inner.name),
             ),
             publish_arguments=(
                 inner.publish_arguments and self._call.registered_tool.publish_arguments
@@ -530,12 +539,16 @@ class PlaceToolRuns:
         place: ToolPlace,
         key: str,
     ) -> _Answer:
-        from cayu.resource_access import require_dispatch
-
-        await require_dispatch()
-        current_execution_deadline().require_admission("tool")
-        # Nothing is awaited between this and the tool's own code.
-        self._require_live()
+        await self._require_start_allowed()
+        if inner.effect is not ToolEffect.NONE:
+            try:
+                await self._record_place(EventType.TOOL_PLACE_STARTED, inner, place, key)
+                # The write waited, so what allowed the start may have ended meanwhile.
+                await self._require_start_allowed()
+            except (Exception, asyncio.CancelledError):
+                await self._record_not_started(inner, place, key)
+                raise
+        # Nothing is awaited between those checks and the tool's own code.
         fence = WorkspaceMutationProcessFence()
         # A tool that only reads may still start a command, and the place can be reused or
         # discarded only once that command is known to have stopped.
@@ -579,6 +592,8 @@ class PlaceToolRuns:
             self.command_refused = True
             self._brought_in.pop(key, None)
             said = _REFUSED
+            if inner.effect is not ToolEffect.NONE:
+                await self._record_not_started(inner, place, key)
         receipt = dict(result.structured or {})
         if receipt.get("idempotency_key") == context.idempotency_key:
             # A receipt names its call, and the outer tool may return this result as its own:
@@ -586,6 +601,38 @@ class PlaceToolRuns:
             del receipt["idempotency_key"]
             result = result.model_copy(update={"structured": receipt})
         return _Answer(result, secret_scope.redactor, said)
+
+    async def _require_start_allowed(self) -> None:
+        from cayu.resource_access import require_dispatch
+
+        await require_dispatch()
+        current_execution_deadline().require_admission("tool")
+        self._require_live()
+
+    async def _record_place(
+        self,
+        event_type: EventType,
+        inner: runtime_records.RegisteredTool,
+        place: ToolPlace,
+        key: str,
+    ) -> None:
+        from cayu.resource_access import _runtime_owned_store_access
+
+        async with _runtime_owned_store_access():
+            await self._evidence.record_place(
+                event_type,
+                place=_place_payload(place, inner.name),
+                key=key,
+                effect=inner.effect,
+            )
+
+    async def _record_not_started(
+        self, inner: runtime_records.RegisteredTool, place: ToolPlace, key: str
+    ) -> None:
+        """Take back a recorded start. If that can't be stored, the place reads as touched."""
+
+        with contextlib.suppress(Exception):
+            await self._record_place(EventType.TOOL_PLACE_NOT_STARTED, inner, place, key)
 
     def _result_bound(self, inner: runtime_records.RegisteredTool) -> int:
         """The outer tool usually returns this result, inside its own bound."""

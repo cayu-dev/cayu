@@ -648,6 +648,58 @@ A stand-in is never called unless the host names the tool in the controller's
 The call's events say `simulated_by: author_stand_in`; the model can't tell the
 answer from a real one. See `docs/fork-overlays.md`, "Simulated tools".
 
+### Test a tool that runs another tool
+
+A tool can prepare a copy of a project and run Cayu's file and command tools
+there through `ctx.tools` (`docs/runtime-contracts.md`, "Running another tool in
+another workspace"). `ctx.tools` exists only during a real call, so calling
+`tool.run(...)` yourself doesn't test it. `cayu.testing.try_tool_call` makes one
+real call in an in-memory application, without a model:
+
+```python
+import asyncio
+
+from cayu.runners.local import LocalRunner
+from cayu.testing import try_tool_call
+from cayu.tools import ExecCommandTool, Tool, ToolEffect, ToolPlace, ToolSpec
+from cayu.workspaces.local import LocalWorkspace
+
+
+class CheckCopy(Tool):
+    spec = ToolSpec(
+        name="check_copy",
+        description="Run the checks in a copy of the project.",
+        input_schema={"type": "object", "properties": {}},
+        effect=ToolEffect.EXTERNAL,
+        parallel_safe=False,
+    )
+    runs_tools = (ExecCommandTool(),)
+
+    def __init__(self, folder):
+        super().__init__(self.spec)
+        self.folder = folder
+
+    async def run(self, ctx, args):
+        place = ToolPlace("copy", LocalWorkspace(self.folder), LocalRunner(self.folder))
+        return await ctx.tools.run("exec_command", {"argv": ["ls"]}, at=place)
+
+
+def test_checks_run_in_the_copy(tmp_path):
+    (tmp_path / "notes.txt").write_text("hello")
+    trial = asyncio.run(try_tool_call(CheckCopy(tmp_path)))
+    assert "notes.txt" in trial.result.content
+    assert [(p["place"], p["tool"], p["runs"]) for p in trial.places] == [
+        ("copy", "exec_command", 1)
+    ]
+```
+
+The inner tool really runs, and meets the checks it meets in production. Pass
+`tool_policy=`, `runtime_hooks=` or `environment=` to try the call under yours; a
+place that turns out to be the environment's own workspace is refused, as it would
+be there. To avoid real commands, build the place with a runner of your own.
+`trial.outcome` says how the call ended, also when it waits for approval, and
+`trial.events` has what was recorded.
+
 ### End each turn through a known tool
 
 If every turn must end in a particular tool, such as a clarification question

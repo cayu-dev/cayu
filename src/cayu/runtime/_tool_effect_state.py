@@ -43,6 +43,7 @@ from cayu.runtime._tool_execution import (
     APPROVED_ARGUMENTS_TERMINAL_FIELD,
     content_carries_approved_arguments_notice,
 )
+from cayu.runtime._tool_invocation.place_starts import load_started_places
 from cayu.runtime.tool_effects import (
     TOOL_EFFECT_RECEIPT_MAX_BYTES,
     TOOL_EFFECT_RECEIPT_MAX_NODES,
@@ -729,6 +730,13 @@ class ToolEffectStateOwner:
             ):
                 raise ToolEffectConflict("Failure evidence does not match the uncertain dispatch.")
         if expected is not None and expected.state == "executing" and state == "outcome_unknown":
+            call_ids = {
+                "model_step_id": intent.model_step_id,
+                "model_attempt_id": intent.model_attempt_id,
+                "tool_round_id": intent.tool_round_id,
+                "tool_call_id": intent.tool_call_id,
+            }
+            places = await load_started_places(self._store, intent.session_id, call_ids)
             events = (
                 *events,
                 Event(
@@ -741,6 +749,7 @@ class ToolEffectStateOwner:
                     payload={
                         "schema_version": 1,
                         "state": "outcome_unknown",
+                        **({"places": places} if places else {}),
                         **(
                             {"unverified_output": unverified_output}
                             if unverified_output is not None
@@ -754,16 +763,8 @@ class ToolEffectStateOwner:
                         "record_revision": expected.revision + 1,
                         "intent_digest": _digest(intent.model_dump(mode="json")),
                         "dispatch_id": dispatch_id,
-                        **{
-                            name: getattr(intent, name)
-                            for name in (
-                                "model_step_id",
-                                "model_attempt_id",
-                                "tool_round_id",
-                                "tool_call_id",
-                                "approval_id",
-                            )
-                        },
+                        **call_ids,
+                        "approval_id": intent.approval_id,
                     },
                 ),
             )

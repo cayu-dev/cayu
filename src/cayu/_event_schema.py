@@ -2007,6 +2007,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
     policies[EventType.TOOL_EFFECT_OUTCOME_UNKNOWN] = _policy(
         "schema_version",
         "failure_evidence",
+        "places",
         "unverified_output",
         "state",
         "record_revision",
@@ -2019,7 +2020,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "approval_id",
         authority_keys=_MODEL_EXECUTION_AUTHORITY_KEYS | {"tool_call_id", "approval_id"},
         aliased_authority_keys={"approval_id", "tool_call_id", "tool_round_id"},
-        untrusted_container_keys={"unverified_output"},
+        untrusted_container_keys={"places", "unverified_output"},
     )
     policies[EventType.TOOL_EFFECT_CLEANUP_OBSERVED] = _policy(
         "schema_version",
@@ -3439,6 +3440,15 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
         untrusted_container_keys={"command", "place"},
     )
+    place_policy = _observed_policy(
+        "approval_id effect execution_profile_fingerprint idempotency_key input_id key "
+        "model_attempt_id model_step_id place schema_version tool_call_id tool_round_id",
+        authority_keys=_TOOL_LINKAGE_AUTHORITY_KEYS,
+        public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
+        untrusted_container_keys={"place"},
+    )
+    policies[EventType.TOOL_PLACE_STARTED] = place_policy
+    policies[EventType.TOOL_PLACE_NOT_STARTED] = place_policy
     policies[EventType.RUNNER_EXEC_STARTED] = runner_policy
     policies[EventType.RUNNER_EXEC_COMPLETED] = runner_policy
 

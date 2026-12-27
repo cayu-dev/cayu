@@ -21,6 +21,7 @@ from tests.core.test_environment_allocation_record_faults import World as Contai
 from tests.core.test_run_once_attempt_states import (
     BACKENDS,
     _failed,
+    _Post,
     _result_never_stored,
     process,
     world,
@@ -53,7 +54,9 @@ from cayu.tasks import InMemoryTaskStore, TaskStatus
 from cayu.tasks.dispatch import DispatchRequest, TaskStoreDispatcher
 from cayu.tasks.queries import TaskQuery
 from cayu.tools import AlwaysRequireApprovalToolPolicy
+from cayu.tools.base import ToolEffect
 from cayu.tools.rounds import ToolRoundRecoveryRequest
+from cayu.tools.tool_runs import ToolPlace
 from cayu.workspaces import LocalWorkspace
 
 MORE = [Message.text("user", "Go on.")]
@@ -462,6 +465,77 @@ def test_an_attempt_that_still_owes_its_files_is_returned(tmp_path, world) -> No
     world(scenario, "sqlite")
 
 
+class _PostsInAPlace(_Post):
+    """Posts through an inner tool of the same effect, in a workspace of its own."""
+
+    def __init__(self, effect, folder) -> None:
+        super().__init__(effect)
+        self.inner = _Post(effect)
+        self.inner.spec = self.inner.spec.model_copy(update={"name": "inner"})
+        self.inner.runs_in_place = True
+        self.runs_tools, self.folder = (self.inner,), folder
+
+    async def run(self, ctx, args):
+        place = ToolPlace("copy", LocalWorkspace(self.folder, workspace_id="copy"))
+        return await ctx.tools.run("inner", {}, at=place, key="only")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("inner", [True, False], ids=["in a place", "direct"])
+@pytest.mark.parametrize(
+    ("effect", "ends", "again"),
+    [
+        # Nobody knows whether it posted, so no other attempt may post again.
+        ("external", "cancelled", False),
+        ("external", "broke", False),
+        # It answered, and only the model failed after it.
+        ("external", "answered", True),
+        # Made to be repeated.
+        ("idempotent", "cancelled", True),
+        ("idempotent", "broke", True),
+    ],
+)
+def test_an_inner_tools_effect_decides_as_a_direct_calls(
+    effect, ends, again, inner, backend, world, tmp_path
+) -> None:
+    async def scenario(world):
+        made = (lambda effect: _PostsInAPlace(effect, tmp_path)) if inner else _Post
+        world.build("post", "fail", effect=effect, post=made)
+        tool = world.post.inner if inner else world.post
+        tool.blocks, tool.breaks = ends == "cancelled", ends == "broke"
+        if ends == "cancelled":
+            await world.start_and_cancel(tool.started)
+        else:
+            await world.ask(attempts=1)
+        tool.blocks = tool.breaks = False
+        events = await world.store.query_events(EventQuery(session_id=world.name))
+        starts = [row for row in events if row.event.type == EventType.TOOL_PLACE_STARTED]
+        assert len(starts) == inner and tool.started.is_set()
+        world.model.steps.clear()
+        tool.started.clear()
+        outcome = await world.ask(attempts=2)
+        assert outcome.session_id == (run_once_attempt_id(world.name, 2) if again else world.name)
+        assert not tool.started.is_set()
+
+    world(scenario, backend)
+
+
+def test_no_tool_may_hide_a_stronger_effect_of_an_inner_one(tmp_path, world) -> None:
+    """So an inner tool whose repeat isn't safe always has an outer call that says so."""
+
+    async def scenario(world):
+        def hidden(effect):
+            tool = _PostsInAPlace("external", tmp_path)
+            tool.spec = tool.spec.model_copy(update={"effect": ToolEffect(effect)})
+            return tool
+
+        for effect in ("none", "idempotent"):
+            with pytest.raises(ValueError, match="weaker than external"):
+                world.build("post", effect=effect, post=hidden)
+
+    world(scenario, "memory")
+
+
 # Every other event a session can have is the run's own. A new event type needs a decision:
 # here, or in ``INPUT_EVENT_TYPES`` when it says that something else reached the session.
 OWN_EVENT_TYPES = """
@@ -506,6 +580,7 @@ OWN_EVENT_TYPES = """
     workspace.revision.observed workspace.mutation.recorded workspace.observation.finalized
     hook.started hook.completed hook.failed tool.call.started tool.call.completed
     tool.call.failed tool.effect.outcome_unknown tool.effect.cleanup.observed
+    custom.cayu.tool.place.started custom.cayu.tool.place.not_started
     tool.call.blocked tool.call.approval_requested workflow.started workflow.step.started
     workflow.step.completed workflow.completed memory.search runner.exec.started
     runner.exec.completed runtime.sink.failed runtime.event_loop.lagged

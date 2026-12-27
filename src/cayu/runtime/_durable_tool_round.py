@@ -97,6 +97,8 @@ from cayu.runtime._tool_effect_state import (
     ToolEffectRecord,
     ToolEffectStateOwner,
 )
+from cayu.runtime._tool_invocation.place_starts import load_started_places
+from cayu.runtime._tool_invocation.terminal import published_without_a_hook
 from cayu.runtime._tool_round_continuation import ToolRoundContinuation
 from cayu.runtime._tool_round_staging import (
     StagedTerminalBatch,
@@ -1314,10 +1316,23 @@ class DurableToolRound:
                 result, confirmed_effect_record = await reconcile_call(pending_tool_call, tool_call)
             if result is None:
                 registered_tool = registered_agent.executable_tool(pending_tool_call.tool_name)
+                started = pending_tool_call.tool_call_id in effective_started_ids
                 result = tool_round_recovery.unknown_recovered_tool_result(
                     pending_tool_call=pending_tool_call,
                     pending_round=pending_round,
-                    started=pending_tool_call.tool_call_id in effective_started_ids,
+                    started=started,
+                    places=(
+                        await load_started_places(
+                            self._session_store,
+                            self._session.id,
+                            {
+                                **self._identity.payload(),
+                                "tool_call_id": pending_tool_call.tool_call_id,
+                            },
+                        )
+                        if started and registered_tool is not None and registered_tool.runs_tools
+                        else ()
+                    ),
                     effect=None if registered_tool is None else registered_tool.effect,
                     arguments_shown=(
                         pending_round.assistant_publication is not None
@@ -1772,6 +1787,10 @@ class DurableToolRound:
                 ),
                 hooks_already_completed=hooks_state == "completed",
                 invocation_context=invocation_context,
+                tool_wrote_result=(
+                    expected_outcome.call.id in staged_events_by_id
+                    or not tool_round_recovery.is_unknown_recovered_result(expected_outcome.result)
+                ),
             )
             async with aclosing(terminal_stream) as terminal_events:
                 async for event, emitted_outcome in terminal_events:
@@ -1786,7 +1805,9 @@ class DurableToolRound:
                     if (
                         emitted_outcome is not None
                         and hooks_state != "pending"
-                        and emitted_outcome != expected_public_outcome
+                        and not published_without_a_hook(
+                            terminal_event, expected_public_outcome, event, emitted_outcome
+                        )
                     ):
                         raise RuntimeError("Recovered tool-round hooks changed terminal evidence.")
 

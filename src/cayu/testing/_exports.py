@@ -28,6 +28,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "ScriptedModelProvider": ("cayu.evals.testing", "ScriptedModelProvider"),
     "StrEnum": ("cayu.testing.base", "StrEnum"),
     "StrictBool": ("cayu.testing.base", "StrictBool"),
+    "ToolCallTrial": ("cayu.testing.tool_calls", "ToolCallTrial"),
     "ToolContext": ("cayu.testing.base", "ToolContext"),
     "ToolEffect": ("cayu.testing.base", "ToolEffect"),
     "ToolEffectVerification": ("cayu.testing.base", "ToolEffectVerification"),
@@ -50,6 +51,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "require_durable_text": ("cayu.testing.base", "require_durable_text"),
     "require_nonblank": ("cayu.testing.base", "require_nonblank"),
     "tempfile": ("cayu.testing.base", "tempfile"),
+    "try_tool_call": ("cayu.testing.tool_calls", "try_tool_call"),
     "verify_provider_credential_isolation": (
         "cayu.testing.base",
         "verify_provider_credential_isolation",
@@ -79,6 +81,7 @@ PUBLIC_NAMES = [
     "ScriptedModelProvider",
     "StrEnum",
     "StrictBool",
+    "ToolCallTrial",
     "ToolContext",
     "ToolEffect",
     "ToolEffectVerification",
@@ -101,6 +104,7 @@ PUBLIC_NAMES = [
     "require_durable_text",
     "require_nonblank",
     "tempfile",
+    "try_tool_call",
     "verify_provider_credential_isolation",
     "verify_tool_effect",
 ]
