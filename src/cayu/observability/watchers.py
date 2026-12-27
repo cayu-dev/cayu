@@ -374,6 +374,7 @@ class EventWatcherStore(ABC):
         lease_seconds: float,
         max_attempts: int = 3,
         read_after: int = 0,
+        releases: int | None = None,
     ) -> EventWatcherClaim | EventWatcherDelivery | None:
         """Claim one event for at-least-once processing.
 
@@ -384,18 +385,35 @@ class EventWatcherStore(ABC):
         ``read_after`` is the cursor after which the caller read the event. A cursor that is
         behind it belongs to a watcher that was forgotten since: it starts from the first
         event, so the store returns ``None`` instead of skipping what comes before this one.
+
+        ``releases`` is the sequence of a later event that waits for a retry. The query
+        matches this one too, since it was changed, so the claim takes its place and the later
+        event comes again in its order, its attempts counted anew.
+
+        An event that already has a dead letter under this name isn't delivered again: the
+        cursor moves past it and the store returns ``None``.
         """
 
-    async def settle_missing_event(
-        self, watcher_name: str, *, event_id: str, event_sequence: int
+    async def settle_pending_event(
+        self,
+        watcher_name: str,
+        *,
+        event_id: str,
+        event_sequence: int,
+        reason: EventWatcherSettleReason,
+        untouched_seconds: float = 0,
+        move_cursor: bool = False,
     ) -> EventWatcherDelivery | None:
-        """Dead-letter the pending event when it was deleted before it was delivered.
+        """Dead-letter a pending event that this watcher can't deliver any more.
 
-        Runtime calls this once it found that the session store no longer has the event,
-        which can never be delivered. The cursor moves past it, so later events go on.
-        ``None`` when a live claim holds the event, or when it is no longer the pending one.
+        Runtime calls this when the session store no longer has the event, or the watcher's
+        query no longer matches it. Later events then go on. The cursor stays, because a
+        changed query can match events before this one, unless ``move_cursor`` says that
+        there are none: then it moves to the event. ``None`` when a live claim holds the
+        event, when it is no longer the pending one, or when its state changed within
+        ``untouched_seconds``: a version with another query may still be retrying it.
         """
-        raise NotImplementedError("This event watcher store can't settle a deleted event.")
+        raise NotImplementedError("This event watcher store can't settle a pending event.")
 
     async def renew_claim(
         self, claim: EventWatcherClaim, *, lease_seconds: float
@@ -501,6 +519,8 @@ def claim_event_watcher_transition(
     lease_seconds: float,
     max_attempts: int,
     read_after: int = 0,
+    releases: int | None = None,
+    settled: bool = False,
 ) -> EventWatcherTransition:
     """Apply admission/exhaustion under the adapter's transaction and clock."""
 
@@ -512,7 +532,14 @@ def claim_event_watcher_transition(
         return EventWatcherTransition(state, None)
     if _lease_is_live(state, now):
         return EventWatcherTransition(state, None)
+    waiting = state.pending_event_sequence
+    if settled and (waiting is None or record.sequence < waiting):
+        return EventWatcherTransition(
+            state.model_copy(update={"cursor_sequence": record.sequence}), None
+        )
     pending = state.pending_event_id is not None
+    if waiting is not None and waiting == releases and record.sequence < waiting:
+        pending = False
     if pending and (
         state.pending_event_id != record.event.id or state.pending_event_sequence != record.sequence
     ):
@@ -548,21 +575,38 @@ def claim_event_watcher_transition(
     )
 
 
-def missing_event_watcher_transition(
-    state: EventWatcherState, *, event_id: str, event_sequence: int, now: datetime
+#: Why a pending event can't be delivered any more.
+EventWatcherSettleReason = Literal["deleted", "query changed"]
+_SETTLE_ERRORS: dict[EventWatcherSettleReason, str] = {
+    "deleted": "The event was deleted, with its session, before it was delivered.",
+    "query changed": "The watcher's query was changed and no longer matches this event.",
+}
+
+
+def settle_pending_event_transition(
+    state: EventWatcherState,
+    *,
+    event_id: str,
+    event_sequence: int,
+    reason: EventWatcherSettleReason,
+    untouched_seconds: float,
+    move_cursor: bool,
+    now: datetime,
 ) -> EventWatcherTransition:
-    """Dead-letter a pending event that was deleted, under the adapter's transaction."""
+    """Dead-letter a pending event without a delivery, under the adapter's transaction."""
 
     if (
         state.pending_event_id != event_id
         or state.pending_event_sequence != event_sequence
         or _lease_is_live(state, now)
+        or (untouched_seconds and state.updated_at + timedelta(seconds=untouched_seconds) > now)
     ):
         return EventWatcherTransition(state, None)
-    error = "The event was deleted, with its session, before it was delivered."
+    error = _SETTLE_ERRORS[reason]
     if state.last_error is not None:
         error = _clean_error(f"{error} The last attempt failed: {state.last_error}")
-    return _dead_letter_pending_transition(state, now=now, error=error)
+    cursor = None if move_cursor else state.cursor_sequence
+    return _dead_letter_pending_transition(state, now=now, error=error, cursor=cursor)
 
 
 def _lease_is_live(state: EventWatcherState, now: datetime) -> bool:
@@ -574,9 +618,12 @@ def _lease_is_live(state: EventWatcherState, now: datetime) -> bool:
 
 
 def _dead_letter_pending_transition(
-    state: EventWatcherState, *, now: datetime, error: str
+    state: EventWatcherState, *, now: datetime, error: str, cursor: int | None = None
 ) -> EventWatcherTransition:
-    """Dead-letter the pending event without another delivery."""
+    """Dead-letter the pending event without another delivery.
+
+    The cursor moves to the event, or to ``cursor`` when it is given.
+    """
 
     assert state.pending_event_id is not None and state.pending_event_sequence is not None
     claim = EventWatcherClaim(
@@ -588,7 +635,9 @@ def _dead_letter_pending_transition(
         lease_expires_at=state.lease_expires_at or now,
     )
     status = EventWatcherDeliveryStatus.DEAD_LETTERED
-    updated = _terminal_watcher_state(state, claim, status=status, error=error, now=now)
+    updated = _terminal_watcher_state(
+        state, claim, status=status, error=error, now=now, cursor=cursor
+    )
     return EventWatcherTransition(
         updated,
         _delivery_from_claim(
@@ -659,10 +708,11 @@ def _terminal_watcher_state(
     status: EventWatcherDeliveryStatus,
     error: str | None,
     now: datetime,
+    cursor: int | None = None,
 ) -> EventWatcherState:
     return state.model_copy(
         update={
-            "cursor_sequence": claim.event_sequence,
+            "cursor_sequence": claim.event_sequence if cursor is None else cursor,
             "pending_event_id": None,
             "pending_event_sequence": None,
             "pending_attempt": 0,
@@ -746,31 +796,48 @@ class InMemoryEventWatcherStore(EventWatcherStore):
         lease_seconds: float,
         max_attempts: int = 3,
         read_after: int = 0,
+        releases: int | None = None,
     ) -> EventWatcherClaim | EventWatcherDelivery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
         max_attempts = _validate_max_attempts(max_attempts)
         transition = await self._transition(
             watcher_name,
-            lambda state, now: claim_event_watcher_transition(
+            lambda state, now, settled: claim_event_watcher_transition(
                 state,
                 record,
                 now=now,
                 lease_seconds=lease_seconds,
                 max_attempts=max_attempts,
                 read_after=read_after,
+                releases=releases,
+                settled=settled,
             ),
+            sequence=record.sequence,
         )
         return transition.outcome
 
-    async def settle_missing_event(
-        self, watcher_name: str, *, event_id: str, event_sequence: int
+    async def settle_pending_event(
+        self,
+        watcher_name: str,
+        *,
+        event_id: str,
+        event_sequence: int,
+        reason: EventWatcherSettleReason,
+        untouched_seconds: float = 0,
+        move_cursor: bool = False,
     ) -> EventWatcherDelivery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         transition = await self._transition(
             watcher_name,
-            lambda state, now: missing_event_watcher_transition(
-                state, event_id=event_id, event_sequence=event_sequence, now=now
+            lambda state, now, _settled: settle_pending_event_transition(
+                state,
+                event_id=event_id,
+                event_sequence=event_sequence,
+                reason=reason,
+                untouched_seconds=untouched_seconds,
+                move_cursor=move_cursor,
+                now=now,
             ),
         )
         assert not isinstance(transition.outcome, EventWatcherClaim)
@@ -779,14 +846,20 @@ class InMemoryEventWatcherStore(EventWatcherStore):
     async def _transition(
         self,
         watcher_name: str,
-        step: Callable[[EventWatcherState, datetime], EventWatcherTransition],
+        step: Callable[[EventWatcherState, datetime, bool], EventWatcherTransition],
+        *,
+        sequence: int | None = None,
     ) -> EventWatcherTransition:
+        """Apply ``step``. It is told whether the event ``sequence`` has a dead letter, which
+        is looked up only when the watcher ever had one."""
+
         async with self._lock:
             now = self._clock()
             state = self._states.get(watcher_name)
             if state is None:
                 state = EventWatcherState(watcher_name=watcher_name, updated_at=now)
-            transition = step(state, max(now, state.updated_at))
+            settled = sequence in self._dead_letters.get(watcher_name, {})
+            transition = step(state, max(now, state.updated_at), settled)
             self._states[watcher_name] = transition.state
             letter = transition.dead_letter
             if letter is not None:
@@ -949,6 +1022,15 @@ def event_watcher_query_document(query: EventQuery) -> dict[str, Any]:
     return copy_event_query(query).model_dump(
         mode="json", exclude_defaults=True, exclude={"limit", "order_by"}
     )
+
+
+def event_watcher_query(known: EventWatcherQuery) -> EventQuery | None:
+    """A registered query, or ``None`` for one with a filter that only a newer version knows."""
+
+    try:
+        return EventQuery.model_validate_json(json.dumps(known.query))
+    except ValueError:
+        return None
 
 
 def with_event_watcher_query(

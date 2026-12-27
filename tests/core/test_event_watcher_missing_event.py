@@ -1,11 +1,13 @@
-"""A watcher whose pending event was deleted records that and goes on with later events."""
+"""A watcher whose pending event was deleted, or no longer matches, goes on with the others."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from itertools import product
 from typing import Any
 from uuid import uuid4
 
@@ -284,7 +286,7 @@ def test_only_the_pending_event_can_be_settled_as_deleted(run) -> None:
     async def scenario(harness: Harness) -> None:
         await harness.ended("first")
         record = await harness.record("first")
-        settle = harness.watchers.settle_missing_event
+        settle = partial(harness.watchers.settle_pending_event, reason="deleted")
         assert (
             await settle("mail", event_id=record.event.id, event_sequence=record.sequence) is None
         )
@@ -306,7 +308,9 @@ def test_an_event_that_stopped_matching_the_query_is_not_taken_for_deleted(run) 
         await harness.ended("first")
         harness.during = _fail
         await harness.idle()
-        await harness.idle(harness.watcher(kind=EventType.SESSION_COMPLETED))
+        # The old query is still registered, so a version that uses it may be retrying.
+        changed = harness.watcher(kind=EventType.SESSION_COMPLETED)
+        assert await harness.idle(changed) == [("held_elsewhere", 0, 0)]
         assert await harness.letters() == []
         assert (await harness.watchers.load_state("mail")).pending_event_id is not None
 
@@ -477,11 +481,470 @@ def test_a_store_without_the_call_reports_it_and_stays(run) -> None:
         await harness.idle()
         await harness.delete("first")
 
-        harness.watchers.settle_missing_event = EventWatcherStore.settle_missing_event.__get__(
+        harness.watchers.settle_pending_event = EventWatcherStore.settle_pending_event.__get__(
             harness.watchers
         )
         [result] = await harness.app.run_event_watchers([harness.watcher()])
-        assert result.error is not None and "can't settle a deleted event" in result.error
+        assert result.error is not None and "can't settle a pending event" in result.error
         assert result.deliveries == []
+
+    run(scenario)
+
+
+CHANGED = "The watcher's query was changed and no longer matches this event."
+
+
+class Versions:
+    """Versions of one watcher, told apart by the kinds of event their query matches."""
+
+    def __init__(self, harness: Harness) -> None:
+        self.harness = harness
+        #: Each delivery: the version's kinds, the event's kind and the attempt.
+        self.calls: list[tuple[str, str, int]] = []
+        self.failing: set[str] = set()
+        self.sequences: dict[str, int] = {}
+
+    async def append(self, *names: str) -> None:
+        """One event for each name, of the kind that the name starts with."""
+
+        session_id = f"{self.harness.prefix}events"
+        if not self.sequences:
+            await self.harness.sessions.create(
+                RunRequest(session_id=session_id, agent_name="assistant", messages=[]),
+                identity=SessionIdentity(provider_name="fake", model="fake-model"),
+            )
+        for name in names:
+            event = Event(type=f"custom.{name[0]}", session_id=session_id, payload={"name": name})
+            await self.harness.sessions.append_event(session_id, event)
+            query = EventQuery(session_id=session_id, event_type=event.type)
+            self.sequences[name] = (await self.harness.sessions.query_events(query))[-1].sequence
+
+    def watcher(self, kinds: str, *, lease_seconds: float = 60, **query: Any) -> EventWatcher:
+        async def handler(context: Any) -> None:
+            self.calls.append((kinds, context.record.event.payload["name"], context.attempt))
+            if kinds in self.failing:
+                raise RuntimeError("the mail server is down")
+
+        types = tuple(f"custom.{kind}" for kind in kinds)
+        return EventWatcher(
+            name="mail",
+            query=EventQuery(event_types=types, **query),
+            handler=handler,
+            lease_seconds=lease_seconds,
+        )
+
+    async def run(self, kinds: str, **options: Any) -> Any:
+        [result] = await self.harness.app.run_event_watchers([self.watcher(kinds, **options)])
+        assert result.error is None, result.error
+        return result
+
+    async def retire(self, kinds: str) -> None:
+        """Forget a version's query, as a person does once it no longer runs."""
+
+        store = self.harness.watchers
+        query = {"event_types": [f"custom.{kind}" for kind in kinds]}
+        known = (await store.load_state("mail")).queries
+        [query_id] = [item.query_id for item in known if item.query == query]
+        marked = await store.forget_watcher_query("mail", query_id)
+        assert await store.forget_watcher_query("mail", query_id, confirm=marked.forget_mark)
+
+    async def letters(self) -> list[tuple[str, int]]:
+        names = {sequence: name for name, sequence in self.sequences.items()}
+        return [(names[at], attempts) for at, attempts, _ in await self.harness.letters()]
+
+
+@pytest.mark.parametrize("later", [True, False])
+def test_an_event_that_no_query_matches_any_more_is_recorded(run, later: bool) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("b1", "a2", *(["b3"] if later else []))
+        versions.failing.add("a")
+        await versions.run("a")
+        await versions.run("a")
+        await versions.retire("a")
+        result = await versions.run("b")
+        # What only the new query matches is delivered, also from before the settled event.
+        expected = ["b1", "b3"] if later else ["b1"]
+        assert [name for kinds, name, _ in versions.calls if kinds == "b"] == expected
+        assert result.deliveries[0].status.value == "dead_lettered"
+        assert await versions.letters() == [("a2", 2)]
+        [(_, _, error)] = await harness.letters()
+        assert error.startswith(CHANGED) and "the mail server is down" in error
+        assert await harness.idle(versions.watcher("b")) == [("nothing_waiting", 0, 0)]
+
+    run(scenario)
+
+
+def test_the_last_event_of_a_changed_query_does_not_wait_for_a_newer_one(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1")
+        versions.failing.add("a")
+        await versions.run("a")
+        assert await harness.idle(versions.watcher("b")) == [("held_elsewhere", 0, 0)]
+        await versions.retire("a")
+        assert await harness.idle(versions.watcher("b")) == [("nothing_waiting", 0, 1)]
+        assert await versions.letters() == [("a1", 1)]
+
+    run(scenario)
+
+
+def test_an_earlier_event_that_matches_now_goes_before_the_waiting_one(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("b1", "a2", "b3")
+        versions.failing.add("a")
+        await versions.run("a")
+        await versions.run("a")
+        versions.calls.clear()
+        await versions.run("ab")
+        assert versions.calls == [("ab", "b1", 1), ("ab", "a2", 1), ("ab", "b3", 1)]
+        assert await versions.letters() == []
+
+    run(scenario)
+
+
+def test_an_abandoned_event_is_recorded_once_nothing_touched_it_for_a_lease(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1", "b2")
+        versions.failing.add("a")
+        await versions.run("a")
+        result = await versions.run("b", lease_seconds=60)
+        assert result.blocked_by_active_lease and result.deliveries == []
+        await asyncio.sleep(0.3)
+        await versions.run("b", lease_seconds=0.2)
+        assert await versions.letters() == [("a1", 1)]
+        assert versions.calls == [("a", "a1", 1), ("b", "b2", 1)]
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("new", ["b", "ab"])
+def test_versions_side_by_side_do_not_undo_each_others_attempts(run, new: str) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("b1", "a2")
+        versions.failing |= {"a", new}
+        for _ in range(12):
+            await versions.run("a")
+            await versions.run(new)
+        await versions.append("a3", "b4")
+        versions.failing.clear()
+        await versions.run("a")
+        await versions.run(new)
+        # Each event was given up on after its three attempts, and none was tried again.
+        attempts: dict[str, list[int]] = {}
+        for _, name, attempt in versions.calls:
+            attempts.setdefault(name, []).append(attempt)
+        assert attempts["a2"][-3:] == [1, 2, 3]
+        assert ("a2", 3) in await versions.letters()
+        if new == "ab":
+            # The first version's one attempt was put back when the earlier event took its place.
+            assert attempts["a2"] == [1, 1, 2, 3] and attempts["b1"] == [1, 2, 3]
+            assert await versions.letters() == [("b1", 3), ("a2", 3)]
+        assert attempts["a3"] == [1] and attempts["b4"] == [1]
+
+    run(scenario)
+
+
+def test_a_settled_event_is_not_delivered_again_when_the_query_goes_back(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1")
+        versions.failing.add("a")
+        await versions.run("a")
+        await versions.retire("a")
+        await versions.run("b")
+        versions.failing.clear()
+        versions.calls.clear()
+        await versions.append("a2")
+        # Resolved or not, the letter says that this name is done with the event.
+        await harness.watchers.resolve_dead_letter("mail", versions.sequences["a1"])
+        assert await harness.idle(versions.watcher("a")) == [("nothing_waiting", 1, 0)]
+        assert versions.calls == [("a", "a2", 1)]
+
+    run(scenario)
+
+
+def test_a_running_delivery_decides_an_event_the_query_no_longer_matches(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1", "b2")
+        await versions.run("b", before_sequence=versions.sequences["a1"])
+        query = EventQuery(event_type="custom.a", session_id=f"{harness.prefix}events")
+        [record] = await harness.sessions.query_events(query)
+        claim = await harness.watchers.claim_event(
+            watcher_name="mail", record=record, lease_seconds=60
+        )
+        # No registered query matches it, and still the live claim holds.
+        assert (await versions.run("b")).blocked_by_active_lease
+        delivery = await harness.watchers.mark_success(claim)
+        assert delivery.status.value == "succeeded"
+        await versions.run("b")
+        assert versions.calls == [("b", "b2", 1)] and await versions.letters() == []
+
+    run(scenario)
+
+
+def test_an_event_outside_a_calls_window_stays_for_another_call(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1")
+        versions.failing.add("a")
+        await versions.run("a")
+        query = EventQuery(event_type="custom.a", session_id=f"{harness.prefix}events")
+        [record] = await harness.sessions.query_events(query)
+        for window in (
+            {"until": record.event.timestamp - timedelta(days=1)},
+            {"before_sequence": record.sequence},
+        ):
+            # Untouched for longer than its lease, so nothing else keeps it pending.
+            await asyncio.sleep(0.1)
+            result = await versions.run("a", lease_seconds=0.05, **window)
+            assert (result.deliveries, result.blocked_by_active_lease) == ([], False)
+        assert await versions.letters() == []
+        await versions.run("a")
+        assert versions.calls[-1] == ("a", "a1", 2)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("window", ["until", "before_sequence"])
+def test_a_call_that_ends_before_the_waiting_event_does_not_put_it_back(run, window: str) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("b1", "a2")
+        versions.failing.add("a")
+        await versions.run("a")
+        await versions.run("a")
+        query = EventQuery(event_type="custom.a", session_id=f"{harness.prefix}events")
+        [record] = await harness.sessions.query_events(query)
+        # Later in sequence, but with an earlier time: ``until`` lets it in.
+        early = Event(
+            type="custom.b",
+            session_id=f"{harness.prefix}events",
+            payload={"name": "b3"},
+            timestamp=record.event.timestamp - timedelta(days=1),
+        )
+        await harness.sessions.append_event(early.session_id, early)
+        end: dict[str, Any] = {
+            "until": {"until": record.event.timestamp - timedelta(microseconds=1)},
+            "before_sequence": {"before_sequence": record.sequence},
+        }[window]
+        [result] = await harness.app.run_event_watchers([versions.watcher("ab", **end)])
+        assert result.deliveries == []
+        assert result.error is not None and "must settle first" in result.error
+        state = await harness.watchers.load_state("mail")
+        assert (state.pending_event_sequence, state.pending_attempt) == (record.sequence, 2)
+
+    run(scenario)
+
+
+def test_a_query_marked_to_be_forgotten_still_keeps_its_versions_event(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1")
+        versions.failing.add("a")
+        await versions.run("a")
+        [known] = (await harness.watchers.load_state("mail")).queries
+        await harness.watchers.forget_watcher_query("mail", known.query_id)
+        # The version still runs, and registers its query again with its next pass.
+        assert (await versions.run("b")).blocked_by_active_lease
+        assert await versions.letters() == []
+        await versions.run("a")
+        assert versions.calls == [("a", "a1", 1), ("a", "a1", 2)]
+
+    run(scenario)
+
+
+def test_a_registered_query_that_ends_before_the_event_does_not_keep_it(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1", "b2")
+        versions.failing.add("a")
+        await versions.run("a")
+        await versions.retire("a")
+        ended = versions.watcher("a", before_sequence=versions.sequences["a1"])
+        await harness.watchers.register_watcher("mail", ended.query)
+        assert not (await versions.run("b")).blocked_by_active_lease
+        assert await versions.letters() == [("a1", 1)]
+        assert versions.calls[-1] == ("b", "b2", 1)
+
+    run(scenario)
+
+
+def test_what_a_pass_does_with_a_waiting_event_it_does_not_read_first(run) -> None:
+    """Every case of: the call's window, the query, who else wants the event, and the lease."""
+
+    async def scenario(harness: Harness) -> None:
+        start = datetime.now(UTC) - timedelta(days=1)
+        lease = 1.0
+        cases = list(
+            product(
+                ("open", "until", "before_sequence"),
+                ("matches", "changed"),
+                ("nobody", "other version", "marked"),
+                ("fresh", "over"),
+            )
+        )
+        prepared: list[tuple[str, dict[str, Any], int, int]] = []
+        calls: dict[str, list[tuple[str, int]]] = {}
+
+        def watcher(name: str, query: dict[str, Any], *, fails: bool, seconds: float) -> Any:
+            async def handler(context: Any) -> None:
+                if fails:
+                    raise RuntimeError("the mail server is down")
+                event = context.record.event
+                calls.setdefault(name, []).append((event.type, context.attempt))
+
+            return EventWatcher(
+                name=name, query=EventQuery(**query), handler=handler, lease_seconds=seconds
+            )
+
+        for number, (window, _, wanted_by, _) in enumerate(cases):
+            name = f"mail-{number}"
+            session_id = f"{harness.prefix}{name}"
+            await harness.sessions.create(
+                RunRequest(session_id=session_id, agent_name="assistant", messages=[]),
+                identity=SessionIdentity(provider_name="fake", model="fake-model"),
+            )
+            for hours, kind in enumerate(("early", "waiting")):
+                await harness.sessions.append_event(
+                    session_id,
+                    Event(
+                        type=f"custom.{kind}",
+                        session_id=session_id,
+                        timestamp=start + timedelta(hours=hours),
+                    ),
+                )
+            early, waiting = [
+                record.sequence
+                for record in await harness.sessions.query_events(
+                    EventQuery(
+                        session_id=session_id, event_types=("custom.early", "custom.waiting")
+                    )
+                )
+            ]
+            old = {"session_id": session_id, "event_type": "custom.waiting"}
+            [failed] = await harness.app.run_event_watchers(
+                [watcher(name, old, fails=True, seconds=60)]
+            )
+            assert [delivery.status.value for delivery in failed.deliveries] == ["failed"]
+            [known] = (await harness.watchers.load_state(name)).queries
+            if wanted_by != "other version":
+                marked = await harness.watchers.forget_watcher_query(name, known.query_id)
+                if wanted_by == "nobody":
+                    assert await harness.watchers.forget_watcher_query(
+                        name, known.query_id, confirm=marked.forget_mark
+                    )
+            end = {
+                "open": {},
+                "until": {"until": start + timedelta(minutes=30)},
+                "before_sequence": {"before_sequence": waiting},
+            }[window]
+            prepared.append((name, {"session_id": session_id, **end}, early, waiting))
+
+        await asyncio.sleep(lease)
+        for case, (name, query, early, waiting) in zip(cases, prepared, strict=True):
+            window, matching, wanted_by, age = case
+            types = ("custom.early", "custom.waiting") if matching == "matches" else None
+            query["event_types"] = types or ("custom.early",)
+            seconds = lease if age == "over" else 600
+            [result] = await harness.app.run_event_watchers(
+                [watcher(name, query, fails=False, seconds=seconds)]
+            )
+            state = await harness.watchers.load_state(name)
+            letters = [(at, attempts) for at, attempts, _ in await harness.letters(name)]
+            seen = calls.get(name, [])
+            pending = (state.pending_event_sequence, state.pending_attempt, state.cursor_sequence)
+            if window != "open":
+                # Not now: neither put back nor given up on.
+                assert result.error is not None and "must settle first" in result.error, case
+                assert (pending, letters, seen) == ((waiting, 1, 0), [], []), case
+            elif matching == "matches":
+                # Put back, and delivered in its order.
+                assert result.error is None, case
+                assert (pending, letters) == ((None, 0, waiting), []), case
+                assert seen == [("custom.early", 1), ("custom.waiting", 1)], case
+            elif wanted_by == "nobody" or age == "over":
+                # Given up on, and what waited before it is delivered.
+                assert result.error is None, case
+                assert (pending, letters) == ((None, 0, early), [(waiting, 1)]), case
+                assert seen == [("custom.early", 1)], case
+            else:
+                assert result.blocked_by_active_lease and result.error is None, case
+                assert (pending, letters, seen) == ((waiting, 1, 0), [], []), case
+
+    run(scenario)
+
+
+def test_the_cursor_moves_to_a_settled_event_when_nothing_waits_before_it(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("a1")
+        versions.failing.add("a")
+        await versions.run("a")
+        await versions.retire("a")
+        await versions.run("b")
+        # A release that doesn't look for the dead letter doesn't find the event again either.
+        state = await harness.watchers.load_state("mail")
+        assert state.cursor_sequence == versions.sequences["a1"]
+        assert await versions.letters() == [("a1", 1)]
+
+    run(scenario)
+
+
+def test_the_cursor_stays_while_a_write_before_the_settled_event_is_open(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        if harness.dsn is None:
+            pytest.skip("Only PostgreSQL has open writes beside a reader.")
+        import psycopg
+
+        versions = Versions(harness)
+        await versions.append("b1")
+        await versions.run("b")
+        await versions.retire("b")
+        cursor = (await harness.watchers.load_state("mail")).cursor_sequence
+        one_session = {"session_id": f"{harness.prefix}other"}
+        async with await psycopg.AsyncConnection.connect(harness.dsn) as connection:
+            await connection.execute(
+                "INSERT INTO cayu_events (session_id, session_order, event_id, event_type, "
+                "timestamp, payload, event) SELECT session_id, session_order + 100, "
+                "event_id || '-open', event_type, timestamp, payload, event "
+                "FROM cayu_events ORDER BY sequence LIMIT 1"
+            )
+            await harness.ended("other")
+            # A watcher of one session reads past the open write.
+            old = replace(
+                versions.watcher("a"), query=EventQuery(event_type="custom.done", **one_session)
+            )
+            versions.failing.add("a")
+            await harness.app.run_event_watchers([old])
+            [known] = (await harness.watchers.load_state("mail")).queries
+            marked = await harness.watchers.forget_watcher_query("mail", known.query_id)
+            await harness.watchers.forget_watcher_query(
+                "mail", known.query_id, confirm=marked.forget_mark
+            )
+            [result] = await harness.app.run_event_watchers([versions.watcher("b")])
+            assert [item.status.value for item in result.deliveries] == ["dead_lettered"]
+            assert (await harness.watchers.load_state("mail")).cursor_sequence == cursor
+            await connection.rollback()
+
+    run(scenario)
+
+
+def test_a_deleted_event_of_a_changed_query_passes_over_nothing(run) -> None:
+    async def scenario(harness: Harness) -> None:
+        versions = Versions(harness)
+        await versions.append("b1")
+        await harness.ended("first")
+        harness.during = _fail
+        await harness.idle()
+        await harness.delete("first")
+        await versions.run("b")
+        assert versions.calls == [("b", "b1", 1)]
+        [(_, _, error)] = await harness.letters()
+        assert error.startswith(DELETED)
 
     run(scenario)

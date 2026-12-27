@@ -10762,15 +10762,40 @@ dead-letters an exhausted pending event and advances its cursor without another
 handler invocation, including when every previous worker died before publishing
 failure. A pending nonterminal event prevents admission of later events.
 
-A pending event can be deleted with its session before it is delivered again. The next
-pass that finds it gone calls `settle_missing_event`: the store dead-letters the event,
-with an error that says it was deleted and how its last attempt failed, and moves the
-cursor past it, so later events go on. The delivery reports `dead_lettered`. While a live
-lease holds the event, that worker's outcome counts instead. An event that still exists
-but no longer matches the watcher's query stays pending, and so does one whose deletion
-can't be told: when the pass runs with limited data access, or a custom session store has
-no `event_exists`. A dead letter whose event was
-deleted keeps nothing from being deleted; `resolve_dead_letter` settles it as any other.
+While an event waits for its retry it can be deleted with its session, or the watcher's query
+can be changed. A pass whose first event is another one finds out which:
+
+- **Deleted, or no longer matched by the query:** the pass calls `settle_pending_event`. The
+  store dead-letters the event, with an error that says why and how its last attempt failed,
+  and later events go on. The delivery reports `dead_lettered`. The cursor stays, so events
+  before this one that a new query matches are delivered too. When the query was changed and
+  nothing before the event waits, the pass sets `move_cursor`, and the cursor moves to it.
+- **Still matched, but an earlier event matches now too:** that one is delivered first. The
+  waiting one follows in its order, and its attempts count from one again.
+- **Outside of this call's `before_sequence` or `until`:** it stays pending for a call that
+  looks further, whether the query matches it or not. If this call finds other events, it
+  reports an error and delivers none.
+- **Held by a live lease:** that worker's outcome counts.
+- **Not known:** it stays pending, when the pass runs with limited data access, or a custom
+  session store has no `event_exists`.
+
+Two versions of an application can run one watcher name with different queries. An event
+that this version's query doesn't match, but another registered query does, also one that is
+marked to be forgotten, may still be
+retried by that version. The pass then reports `blocked_by_active_lease`, and settles the event
+only once nothing touched it for the watcher's `lease_seconds`. So `lease_seconds` should exceed
+the time between two passes while two versions run: a version that runs less often looks
+abandoned, and its event can be dead-lettered before its attempts are used up. The versions
+share one cursor, so each passes over events that only the other's query matches.
+
+An event with a dead letter isn't delivered again under that name, also when the query is
+changed back. To handle it, list the letters (`list_dead_letters`), read the event by its
+sequence, give it to the handler, and call `resolve_dead_letter`. A letter whose event was
+deleted keeps nothing from being deleted.
+Releases up to 0.35 don't look for the letter. When the cursor stayed before the event, because
+a changed query matched earlier ones, and you roll back to such a release and to the old query
+before a later event was delivered, it delivers the event again from its first attempt, also
+after the letter was resolved. Handlers have to allow for a second delivery anyway.
 
 Runtime renews the claim before invoking a handler and throughout execution using
 the shared durable-worker heartbeat. `renew_claim` preserves claim identity and
@@ -10814,13 +10839,16 @@ store these four are optional: the default `register_watcher` keeps nothing, and
 three raise `NotImplementedError`. `claim_event` gets the cursor after which the event was
 read as `read_after`, and returns `None` when the stored one is behind it: the watcher was
 forgotten in between and starts from the first event.
+It gets the sequence of a waiting later event as `releases` when this event goes before it: the
+store then claims this one and drops the waiting one from the state, in one transaction. For an
+event with a dead letter it moves the cursor past the event and returns `None`.
 A store that implements `register_watcher` returns the queries from `load_state`, or it is
 called on every pass. A query that contains a workload secret is refused, as a name is.
 
 Custom stores must implement atomic max-attempt admission, `renew_claim`, fenced
 settlement, and exact replay receipts with the same semantics. Missing renewal
 support fails before Runtime invokes the handler.
-A store without `settle_missing_event` keeps a deleted event pending, and each pass
+A store without `settle_pending_event` keeps such an event pending, and each pass
 reports that in `EventWatcherRunResult.error`.
 
 `EventWatcher.lease_seconds` and every built-in claim/renew operation

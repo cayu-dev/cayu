@@ -20,6 +20,7 @@ from cayu.observability.watchers import (
     EventWatcherDeliveryStatus,
     EventWatcherQuery,
     EventWatcherSettlement,
+    EventWatcherSettleReason,
     EventWatcherState,
     EventWatcherStore,
     EventWatcherTransition,
@@ -29,11 +30,11 @@ from cayu.observability.watchers import (
     dump_event_watcher_queries,
     forget_event_watcher_query,
     load_event_watcher_queries,
-    missing_event_watcher_transition,
     refuse_to_forget_a_delivery,
     renew_event_watcher_transition,
     replay_event_watcher_settlement,
     settle_event_watcher_transition,
+    settle_pending_event_transition,
     with_event_watcher_query,
 )
 from cayu.observability.watchers import (
@@ -207,31 +208,48 @@ class SQLiteEventWatcherStore(EventWatcherStore):
         lease_seconds: float,
         max_attempts: int = 3,
         read_after: int = 0,
+        releases: int | None = None,
     ) -> EventWatcherClaim | EventWatcherDelivery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
         max_attempts = validate_watcher_max_attempts(max_attempts)
         transition = await self._transition(
             watcher_name,
-            lambda state, now: claim_event_watcher_transition(
+            lambda state, now, settled: claim_event_watcher_transition(
                 state,
                 record,
                 now=now,
                 lease_seconds=lease_seconds,
                 max_attempts=max_attempts,
                 read_after=read_after,
+                releases=releases,
+                settled=settled,
             ),
+            sequence=record.sequence,
         )
         return transition.outcome
 
-    async def settle_missing_event(
-        self, watcher_name: str, *, event_id: str, event_sequence: int
+    async def settle_pending_event(
+        self,
+        watcher_name: str,
+        *,
+        event_id: str,
+        event_sequence: int,
+        reason: EventWatcherSettleReason,
+        untouched_seconds: float = 0,
+        move_cursor: bool = False,
     ) -> EventWatcherDelivery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         transition = await self._transition(
             watcher_name,
-            lambda state, now: missing_event_watcher_transition(
-                state, event_id=event_id, event_sequence=event_sequence, now=now
+            lambda state, now, _settled: settle_pending_event_transition(
+                state,
+                event_id=event_id,
+                event_sequence=event_sequence,
+                reason=reason,
+                untouched_seconds=untouched_seconds,
+                move_cursor=move_cursor,
+                now=now,
             ),
         )
         assert not isinstance(transition.outcome, EventWatcherClaim)
@@ -240,13 +258,28 @@ class SQLiteEventWatcherStore(EventWatcherStore):
     async def _transition(
         self,
         watcher_name: str,
-        step: Callable[[EventWatcherState, datetime], EventWatcherTransition],
+        step: Callable[[EventWatcherState, datetime, bool], EventWatcherTransition],
+        *,
+        sequence: int | None = None,
     ) -> EventWatcherTransition:
+        """Apply ``step``. It is told whether the event ``sequence`` has a dead letter, which
+        is looked up only when the watcher ever had one."""
+
         async with self._lock:
             try:
                 await self._begin_immediate()
                 state = self._load_state_unlocked(watcher_name)
-                transition = step(state, max(self._clock(), state.updated_at))
+                settled = (
+                    sequence is not None
+                    and state.dead_lettered_count > 0
+                    and self._connection.execute(
+                        "SELECT 1 FROM cayu_event_watcher_dead_letters "
+                        "WHERE watcher_name = ? AND event_sequence = ?",
+                        (watcher_name, sequence),
+                    ).fetchone()
+                    is not None
+                )
+                transition = step(state, max(self._clock(), state.updated_at), settled)
                 self._upsert_state_unlocked(transition.state)
                 if transition.dead_letter is not None:
                     self._insert_dead_letter_unlocked(transition.dead_letter)

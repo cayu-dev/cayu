@@ -1305,7 +1305,7 @@ async def _event_delivery_backlog(
 def _watcher_queries(queries_json: str | None) -> list[tuple[str, EventQuery]]:
     """What a watcher waits for, each with its name. Every event counts when it isn't known."""
 
-    from cayu.observability.watchers import load_event_watcher_queries
+    from cayu.observability.watchers import event_watcher_query, load_event_watcher_queries
     from cayu.sessions.event_queries import EventQuery
 
     known = load_event_watcher_queries(queries_json)
@@ -1315,11 +1315,8 @@ def _watcher_queries(queries_json: str | None) -> list[tuple[str, EventQuery]]:
     for item in known:
         since = item.registered_at.isoformat(timespec="seconds")
         described = f"query {item.query_id} registered {since}"
-        try:
-            queries.append((described, EventQuery.model_validate_json(json.dumps(item.query))))
-        except ValueError:
-            # A newer version may have written a filter this one doesn't know.
-            queries.append((described, EventQuery()))
+        # A newer version may have written a filter this one doesn't know.
+        queries.append((described, event_watcher_query(item) or EventQuery()))
     return queries
 
 

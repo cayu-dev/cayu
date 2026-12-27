@@ -172,6 +172,11 @@ It knows a watcher once a process has run it, so start the application with a ne
 before the next `cayu storage prune`. After you remove a watcher, run
 `cayu storage watchers --forget NAME`, or it keeps those sessions for good.
 
+You can change a watcher's query and keep its name. An event that waits for a retry and that no
+version's query matches any more becomes a dead letter; `list_dead_letters` on the store shows it.
+While an old version still runs beside the new one, keep `lease_seconds` above the time between
+two passes of either: an event that nobody touched for that long counts as abandoned.
+
 A worker that exits when it has nothing to do calls
 `await run_event_watchers_until_idle(app)` instead, before its tasks, so what the
 handlers queue runs in the same visit. It delivers until nothing is waiting and
