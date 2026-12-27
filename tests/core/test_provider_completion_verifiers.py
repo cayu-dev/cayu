@@ -53,6 +53,7 @@ from cayu.tasks.contracts import (
     work_contract_from_draft,
 )
 from cayu.tasks.creation import TaskCreate
+from cayu.tasks.handler_cancellation import TaskCancellationSignal, TaskStopRequest
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.store import TaskStore
 from cayu.verification.completion_verifiers import (
@@ -519,6 +520,31 @@ def test_retryable_provider_failure_retries_inside_one_execution(
             assert summary.outcomes == {"completed": 1, "failed": 1}
         finally:
             await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("attempts_made", [0, 1])
+def test_no_verifier_attempt_starts_after_the_task_was_asked_to_stop(attempts_made: int) -> None:
+    async def scenario() -> None:
+        store = InMemoryTaskStore()
+        proposal_id = await _proposal(store, _contract("stopped"), "stopped")
+        provider = CountingProvider(_rate_limited(), _completion(_answer()))
+        app = _app(store, provider, Judge())
+
+        async def stopped() -> TaskStopRequest | None:
+            return TaskStopRequest.CANCELLED if provider.calls == attempts_made else None
+
+        with TaskCancellationSignal(ask=stopped).bind(), pytest.raises(Exception) as caught:
+            await app.verify_completion_proposal(_execution(proposal_id))
+        assert "asked to stop" in str(caught.value) or "TaskCancellationRequested" in str(
+            caught.value
+        )
+        assert provider.calls == attempts_made
+        # The refused attempt left no record that would count against the budget.
+        dispatches = await app.list_completion_verifier_dispatches(proposal_id)
+        assert len(dispatches) == attempts_made
+        assert await store.load_completion_decision_for_proposal(proposal_id) is None
 
     asyncio.run(scenario())
 

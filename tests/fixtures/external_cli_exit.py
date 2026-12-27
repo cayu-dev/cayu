@@ -2,12 +2,20 @@
 
 import json
 import os
+import runpy
 import sys
 import time
 
 
 def send(value):
     print(json.dumps(value), flush=True)
+
+
+def work():
+    """Whatever the CLI does before it answers, a script of the test's own."""
+
+    if script := os.environ.get("CLI_WORK"):
+        runpy.run_path(script)
 
 
 def finish():
@@ -36,6 +44,7 @@ for line in sys.stdin:
                 }
             )
         elif message.get("type") == "user":
+            work()
             send(
                 {
                     "type": "result",
@@ -93,6 +102,7 @@ for line in sys.stdin:
                     },
                 }
             )
+            work()
             send(
                 {
                     "method": "item/completed",

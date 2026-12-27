@@ -63,6 +63,7 @@ from cayu.tasks.contracts import (
     CompletionVerifierRef,
     copy_completion_verifier_decision,
 )
+from cayu.tasks.handler_cancellation import refuse_model_call_after_task_cancellation
 from cayu.tasks.store import TaskStore
 from cayu.vaults.redaction import SecretRedactor
 from cayu.verification.completion_verifiers import CompletionVerifierRequest
@@ -203,6 +204,7 @@ class ProviderCompletionVerifierRuntime:
                 "The provider verifier execution already used its provider retries."
             )
         for provider_attempt in range(first_attempt, attempts + 1):
+            await refuse_model_call_after_task_cancellation()
             dispatch = await self._record_intent(
                 store,
                 CompletionVerifierDispatchRequest(

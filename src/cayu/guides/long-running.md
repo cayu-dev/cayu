@@ -639,7 +639,12 @@ bounds a hung call. Which limit ends what:
   These are configurable retry limits, not a deadline that cancels a model call.
   Choose them for the provider and workload before retrying whole sessions;
   see `cayu guide providers#provider-retries`.
-- `cayu task cancel` (or `cancel_task`) ends a running handler early: at the
+- After `cayu task cancel` (or `cancel_task`) the task's handler starts no further
+  model call: each call first asks the task store, one small read. A call already
+  under way finishes, and so do its tool calls. The run then ends `session.interrupted`
+  with reason `task_cancellation_requested`, and the handler gets that outcome. A
+  handler that calls a provider itself, without Cayu, asks the signal below.
+- The same cancel ends a running handler early: at the
   worker's next heartbeat `current_task_cancellation().requested` is true and new
   runs are refused with `TaskCancellationRequested`; after the grace period the
   handler is cancelled and a running session ends `session.interrupted`. The

@@ -191,6 +191,7 @@ from cayu.tasks.cancellation import (
 from cayu.tasks.continuation_claims import TaskContinuationExpectation, TaskContinuationUnsupported
 from cayu.tasks.handler_cancellation import (
     TaskCancellationSignal,
+    TaskStopRequest,
     _enclosing_task_cancellation_requested,
     current_task_cancellation,
 )
@@ -854,7 +855,8 @@ async def run_task_worker(
       whose event budget is shorter than ``execution_timeout_s``, it logs a
       warning once per task type; the budget still applies.
     - ``interrupt_on_cancel`` decides what happens when a running task is
-      cancelled (``TaskStore.cancel_task``, ``cayu task cancel``). The worker
+      cancelled (``TaskStore.cancel_task``, ``cayu task cancel``). Its next
+      model call is refused either way, from the stored request. The worker
       sees the request at its next heartbeat and requests the handler's
       :func:`cayu.tasks.current_task_cancellation` signal, so new top-level
       runs in the call are refused with ``TaskCancellationRequested`` and
@@ -2689,6 +2691,14 @@ async def _await_task_handler(
     handler_view = copy_task(task)
     settlement_authority = copy_task(task)
 
+    async def ask_store() -> TaskStopRequest | None:
+        # A model call inside a tool also asks this. It is the worker's own
+        # question about its task, not a read by the model's tool.
+        from cayu.resource_access import _runtime_owned_store_access
+
+        async with _runtime_owned_store_access():
+            return await task_store.load_task_stop_request(task.id)
+
     callback_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     # A cancellation request reaches the handler through this signal, then by
     # cancelling it after the grace period unless the worker opted out. A
@@ -2696,7 +2706,7 @@ async def _await_task_handler(
     # flight), that its time limit already cancelled or that an enclosing
     # handler's interrupt was already forwarded to is not cancelled again.
     cancellation = _TaskCancellationDelivery(
-        signal=TaskCancellationSignal(),
+        signal=TaskCancellationSignal(ask=ask_store),
         interrupt_after_s=cancellation_grace_s,
         app=app,
         stopped_before_interrupt=lambda: (
@@ -6011,9 +6021,10 @@ async def _run_bounded_interrupted_task_handler(
             return TaskHandlerOutcome.SESSION_INTERRUPTED
     if _worker_should_stop(app, stop):
         return TaskHandlerOutcome.SESSION_INTERRUPTED
-    # The heartbeat may have requested cancellation during history reads or backoff.
+    # A cancellation may have been stored during history reads or backoff, after the
+    # last heartbeat.
     cancellation = current_task_cancellation()
-    if cancellation is not None and cancellation.requested:
+    if cancellation is not None and await cancellation._asked_to_stop():
         return None
     return await handler(app, task, worker_id)
 

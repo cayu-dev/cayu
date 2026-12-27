@@ -136,6 +136,7 @@ from cayu.sessions.checkpoints import (
 )
 from cayu.sessions.records import Session, copy_session
 from cayu.sessions.requests import COMPACTION_INSTRUCTIONS_MAX_CHARS
+from cayu.tasks.handler_cancellation import refuse_model_call_after_task_cancellation
 from cayu.tools.base import ToolSpec
 from cayu.vaults.redaction import SecretRedactor
 
@@ -5144,6 +5145,8 @@ async def _run_compaction_model(
             try:
                 run_dispatch = _AUTOMATIC_COMPACTION_DISPATCH_RUNNER.get()
                 if run_dispatch is None:
+                    # Called outside a runtime compaction, whose runner asks this itself.
+                    await refuse_model_call_after_task_cancellation()
                     summary, completed_metadata = await dispatch()
                 else:
                     summary, completed_metadata = await run_dispatch(

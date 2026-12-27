@@ -307,6 +307,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "TaskCancellationRequested",
     ),
     "TaskCancellationSignal": ("cayu.tasks.handler_cancellation", "TaskCancellationSignal"),
+    "TaskStopRequest": ("cayu.tasks.handler_cancellation", "TaskStopRequest"),
     "current_task_cancellation": (
         "cayu.tasks.handler_cancellation",
         "current_task_cancellation",
@@ -640,6 +641,7 @@ PUBLIC_NAMES = [
     "complete_managed_task",
     "TaskCancellationRequested",
     "TaskCancellationSignal",
+    "TaskStopRequest",
     "current_task_cancellation",
     "cancelled_at_restart_limit",
     "completion_gap_fingerprint",

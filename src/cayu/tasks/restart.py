@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from cayu._clock import normalize_utc_datetime
 from cayu._validation import require_clean_nonblank
 from cayu.tasks._cancellation import _task_cancellation_terminalization_request
-from cayu.tasks.cancellation import _task_cancellation_requested, _task_retry_cancellation_requested
+from cayu.tasks.cancellation import (
+    _TASK_CANCELLATION_FENCE_STATUSES,
+    _TASK_CANCELLATION_REQUESTED_REASON,
+    _TASK_RETRY_CANCELLATION_REQUESTED_REASON,
+    _task_cancellation_requested,
+    _task_retry_cancellation_requested,
+)
+from cayu.tasks.handler_cancellation import TaskStopRequest
 from cayu.tasks.records import (
     TASK_MAX_RESTARTS_LIMIT,
     Task,
@@ -181,16 +188,44 @@ def fenced_by_worker_loss(task: Task) -> bool:
     the fence's error is the task's ``error``, so the answer stays the same afterwards.
     """
 
-    payload = task.status_payload if type(task.status_payload) is dict else {}
+    return _worker_loss_left_fence(task.status, task.status_payload, task.error)
+
+
+def _worker_loss_left_fence(
+    status: TaskStatus,
+    status_payload: dict[str, Any] | None,
+    task_error: dict[str, Any] | None,
+) -> bool:
+    payload = status_payload if type(status_payload) is dict else {}
     error = payload.get("error")
     if (
         error is None
-        and task.status is TaskStatus.CANCELLED
+        and status is TaskStatus.CANCELLED
         and "cancellation_reconciliation" in payload
     ):
-        error = task.error
+        error = task_error
     code = error.get("code") if type(error) is dict else None
     return type(code) is str and code in WORKER_LOSS_FENCE_CODES
+
+
+def _task_stop_request(
+    status: TaskStatus,
+    status_reason: str | None,
+    status_payload: dict[str, Any] | None,
+    error: dict[str, Any] | None,
+) -> TaskStopRequest | None:
+    """What a task's stored state says about stopping its handler."""
+
+    asked = status is TaskStatus.CANCELLED or (
+        status in _TASK_CANCELLATION_FENCE_STATUSES
+        and status_reason
+        in {_TASK_CANCELLATION_REQUESTED_REASON, _TASK_RETRY_CANCELLATION_REQUESTED_REASON}
+    )
+    if not asked:
+        return None
+    if _worker_loss_left_fence(status, status_payload, error):
+        return TaskStopRequest.WORKER_LOST
+    return TaskStopRequest.CANCELLED
 
 
 def _same_evidence(record: TaskRestartRecord, request: AbandonedTaskRestartRequest) -> bool:

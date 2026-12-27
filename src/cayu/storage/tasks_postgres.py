@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         TaskGroupQuiescenceResolution,
         TaskGroupSnapshot,
     )
+    from cayu.tasks.handler_cancellation import TaskStopRequest
     from cayu.tasks.operations import TaskCreationOperation
     from cayu.tasks.restart import AbandonedTaskRestartRequest
 try:
@@ -2219,6 +2220,26 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
 
                 require_read(task, _access_bounds)
             return task
+
+    async def load_task_stop_request(self, task_id: str) -> TaskStopRequest | None:
+        from cayu.tasks.restart import _task_stop_request
+
+        task_id = require_clean_nonblank(task_id, "task_id")
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT status, status_reason, status_payload, error FROM cayu_tasks WHERE id = %s",
+                (task_id,),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return _task_stop_request(
+            TaskStatus(row[0]),
+            row[1],
+            pg_support._loads(row[2]),
+            pg_support._loads(row[3]),
+        )
 
     async def load_active_attached_task_worker(
         self,

@@ -52,6 +52,7 @@ if TYPE_CHECKING:
         TaskGroupQuiescenceResolution,
         TaskGroupSnapshot,
     )
+    from cayu.tasks.handler_cancellation import TaskStopRequest
     from cayu.tasks.operations import TaskCreationOperation
     from cayu.tasks.restart import AbandonedTaskRestartRequest
 from cayu._clock import normalize_utc_datetime, utc_clock
@@ -2722,6 +2723,18 @@ class InMemoryTaskStore(TaskStore):
             if task is None:
                 return None
             return task.model_copy(deep=True)
+
+    async def load_task_stop_request(self, task_id: str) -> TaskStopRequest | None:
+        from cayu.tasks.restart import _task_stop_request
+
+        task_id = require_clean_nonblank(task_id, "task_id")
+        async with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return None
+            return _task_stop_request(
+                task.status, task.status_reason, task.status_payload, task.error
+            )
 
     async def load_active_attached_task_worker(
         self,

@@ -16,6 +16,10 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
+from cayu._task_wait import (
+    absorb_consumed_cancellation_delivery,
+    consume_pending_task_cancellation,
+)
 from cayu._validation import extract_durable_value_error
 from cayu.applications import CayuApp
 from cayu.budgets.base import (
@@ -59,16 +63,23 @@ from cayu.sessions._invocation_scope import (
     _activate_owned_session_run_fence,
     _deactivate_session_run_fence,
 )
+from cayu.sessions._terminal_evidence import INTERRUPTION_REASON_TASK_CANCELLED
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import Session, SessionIdentity, SessionStatus
 from cayu.sessions.requests import RunRequest, copy_run_request, run_request_with_task_invocation
 from cayu.tasks.creation import TaskCreate
+from cayu.tasks.handler_cancellation import (
+    _enclosing_task_cancellation_requested,
+    _enclosing_task_cancelled,
+    refuse_model_call_after_task_cancellation,
+)
 from cayu.tasks.records import Task
 from cayu.tasks.worker import complete_managed_task, fail_managed_task
 
 # What a session names as its model when the CLI picks one: the session is created before
 # the CLI starts, and a session's model doesn't change afterwards.
 CLI_DEFAULT_MODEL = "cli-default"
+_TASK_STOPPED = "External session ended because its task was asked to stop."
 
 
 class ExternalAgentRecorder:
@@ -494,8 +505,12 @@ async def _run_external_agent(
     access = AsyncExitStack()
     owner = asyncio.current_task()
     assert owner is not None
+    cancellations_before = owner.cancelling()
+    run_ended = stop_delivered = False
+    context: ExternalAgentContext | None = None
 
     async def observe_interrupt() -> None:
+        nonlocal stop_delivered
         assert session is not None
         while True:
             await asyncio.sleep(0.1)
@@ -517,6 +532,16 @@ async def _run_external_agent(
                 cancel_run_once(
                     session, (owner,), message="External session execution authority ended."
                 )
+                return
+            if _enclosing_task_cancellation_requested():
+                if context is not None and context.model_request_lock.locked():
+                    # A model call or tool the gateway admitted finishes and is accounted.
+                    continue
+                # Nobody can refuse the calls a CLI makes by itself, so its run ends.
+                if not run_ended:
+                    delivered = owner.cancelling()
+                    cancel_run_once(session, (owner,), message=_TASK_STOPPED)
+                    stop_delivered = owner.cancelling() > delivered
                 return
 
     async def stop_monitor() -> None:
@@ -613,6 +638,7 @@ async def _run_external_agent(
         async with execution_deadline_scope(request.execution_deadline):
             request.execution_deadline.require_admission("external agent launch")
             await recorder.check_budget()
+            await refuse_model_call_after_task_cancellation()
             launched = True
             async with aclosing(adapter.stream(context)) as stream:
                 async for observation in stream:
@@ -642,6 +668,10 @@ async def _run_external_agent(
         if output_schema is not None:
             Draft202012Validator(output_schema).validate(output)
         await join_cleanup(stop_monitor())
+        if _enclosing_task_cancellation_requested():
+            # The CLI may have made its result up after a refusal, and it can end before
+            # the observer looks. Either way the run ends as one that was stopped.
+            raise ExternalAgentError(_TASK_STOPPED)
         await app.session_store.append_transcript_messages(
             session.id, [Message.text("assistant", str(app._secret_redactor.redact_json(output)))]
         )
@@ -652,6 +682,15 @@ async def _run_external_agent(
         await _settle_task(app, attached, request, error=None)
         return ExternalAgentResult(session.id, attached.id, output)
     except BaseException as failure:
+        # From here on the observer's stop would only reach whoever awaits this run.
+        run_ended = True
+        stopped_by_observer = False
+        if stop_delivered and owner.cancelling() <= cancellations_before + 1:
+            # That stop was this run's own signal. Left pending, it would cancel the
+            # handler too, or its worker. A further request is the caller's.
+            stopped_by_observer = isinstance(failure, asyncio.CancelledError)
+            consume_pending_task_cancellation(preserve_requests=cancellations_before)
+            await absorb_consumed_cancellation_delivery()
         if isinstance(failure, asyncio.CancelledError) and failure.args == (
             "External session access was revoked.",
         ):
@@ -672,9 +711,17 @@ async def _run_external_agent(
                 # Cleanup has joined before join_cleanup restores cancellation.
                 # Retain it through terminal settlement as for adapter cancellation.
                 failure = cancellation
+                stopped_by_observer = False
                 if cancellation.args == ("External session access was revoked.",):
                     failure = ResourceAccessDenied()
         operator_interrupted = False
+        # The CLI may also have ended by itself after the gateway refused its call.
+        # A cancellation from the caller stays the caller's.
+        task_stopped = (
+            _enclosing_task_cancellation_requested()
+            and not request.execution_deadline.expired
+            and (not isinstance(failure, asyncio.CancelledError) or stopped_by_observer)
+        )
         if (
             recorder is not None
             and recorder.budget_exhausted
@@ -698,6 +745,8 @@ async def _run_external_agent(
             codes = exc.codes if isinstance(exc, ExternalAgentError) and not expired else {}
             if codes:
                 error["codes"] = codes
+            if task_stopped and _enclosing_task_cancelled():
+                error["reason"] = INTERRUPTION_REASON_TASK_CANCELLED
             current = await app.session_store.load(session_id)
             operator_interrupted = (
                 not expired
@@ -711,8 +760,10 @@ async def _run_external_agent(
                 if attached is not None:
                     await _settle_task(app, attached, request, error=None)
                 return
-            cancelled = operator_interrupted or (
-                isinstance(exc, asyncio.CancelledError) and not expired
+            cancelled = (
+                operator_interrupted
+                or task_stopped
+                or (isinstance(exc, asyncio.CancelledError) and not expired)
             )
             if current is not None:
                 await app.session_store.transition_status(
@@ -793,6 +844,8 @@ async def _run_external_agent(
             request.task_worker_id is not None or not isinstance(failure, asyncio.CancelledError)
         ):
             raise ExternalAgentError("External session was interrupted by its operator.") from None
+        if task_stopped:
+            raise ExternalAgentError(_TASK_STOPPED) from None
         if isinstance(failure, (asyncio.CancelledError, ExternalAgentError)):
             raise failure from None
         raise ExternalAgentError(f"External harness failed ({type(failure).__name__}).") from None

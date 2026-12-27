@@ -492,6 +492,11 @@ run settles. A failed sandbox removal retains the live task and execution presen
 while cleanup retries. For an unleased run, the recovery helper can release that
 wait only after its supervisor callback proves quiescence. Deadline expiry fails the task; operator interruption stops the
 harness and cancels that task while its worker continues accepting other jobs.
+A run whose task was asked to stop (`cayu task cancel`) launches no CLI. If the CLI is
+already running, the gateway answers its next model call with a 403 and its next
+native-tool call isn't run. The run then ends `interrupted` and raises
+`ExternalAgentError`. A CLI that calls its model without the gateway is stopped
+when the worker's heartbeat sees the request.
 Managed worker shutdown remains owned by the worker. Create the
 queue task with `TaskCreate(restartable=True)` to requeue it after graceful worker
 shutdown: the worker joins adapter and sandbox cleanup, retires the old session,

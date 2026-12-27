@@ -132,6 +132,7 @@ from cayu.runtime._run_limits import (
     RunLimitController,
     RunLimitGate,
 )
+from cayu.runtime._session_control import interrupt_run_of_stopped_task
 from cayu.sessions import _checkpoint_transforms as checkpoint_transforms
 from cayu.sessions._checkpoint_mutations import runtime_publication_checkpoint_mutation
 from cayu.sessions._invocation_scope import _current_session_interaction_id
@@ -2444,6 +2445,7 @@ class AutomaticCompactionRun:
             max_attempts: int,
             model_attempt_identity: ModelAttemptIdentity,
         ) -> None:
+            await interrupt_run_of_stopped_task(self._session.id)
             provider_name = require_durable_clean_nonblank(
                 provider_name,
                 "compactor_request_provider_name",

@@ -9614,6 +9614,35 @@ cancellation intent wins a concurrent completion or failure. Expired-claim
 reclamation excludes a cancellation-requested task because lease expiry proves
 only owner loss, not handler quiescence or external-effect settlement.
 
+A model call that starts in the handler doesn't wait for that heartbeat. Right
+before the call's start is recorded, the runtime reads the task's stop
+request (`TaskStore.load_task_stop_request`, one read per call, and none once the
+signal is set) and refuses the call when there is one. A request that commits
+after that read finds a call that has already started; its answer and its tool
+calls are recorded, and the next call is refused. This covers a run's calls,
+their retries and failover, compaction, model calls inside tools and subagents,
+completion verifiers and the gateway's calls for an external
+agent. Where a provider counts tokens under the same dispatch record, the read
+comes before the count. A refused call has no dispatch record, its budget
+reservations are released, no `model.started` is written for it and nothing is
+reported as spent. Its `request.footprint.recorded` and token-count events can be
+there, since they describe a request and not a call. A run ends
+`session.interrupted` with reason `task_cancellation_requested`, and its session
+can be resumed outside the task; an explicit compaction or a completion
+verification raises. When the read itself fails, the call isn't made and
+the error surfaces. The task settles `cancelled`, whatever the handler does with
+the outcome. An interrupted continuation makes the same read right before its
+handler starts, after any backoff.
+
+An external agent's CLI that calls its model without the gateway can't be
+refused one call: its run is stopped once the signal is set, at the heartbeat.
+A model call or native tool that the gateway already admitted finishes first,
+unless the handler itself is cancelled after its grace period, and its usage is
+recorded. Once the signal is set, a result that the CLI still returns
+doesn't complete the run.
+Code in a handler that calls a provider's `stream` itself, embeddings and token
+counts aren't gated; it can watch `current_task_cancellation()`.
+
 The built-in worker renews a running task's lease every third of the lease, or
 every second when that is sooner. A renewal that fails because the task store
 could not be reached (a connection the database closed, a timeout) is logged and

@@ -47,6 +47,7 @@ if TYPE_CHECKING:
         TaskGroupQuiescenceResolution,
         TaskGroupSnapshot,
     )
+    from cayu.tasks.handler_cancellation import TaskStopRequest
     from cayu.tasks.operations import TaskCreationOperation
     from cayu.tasks.restart import AbandonedTaskRestartRequest
 
@@ -4611,6 +4612,29 @@ class SQLiteTaskStore(TaskStore):
 
             require_read(task, _access_bounds)
         return task
+
+    async def load_task_stop_request(self, task_id: str) -> TaskStopRequest | None:
+        from cayu.tasks.restart import _task_stop_request
+
+        task_id = require_clean_nonblank(task_id, "task_id")
+
+        def read(connection: sqlite3.Connection) -> TaskStopRequest | None:
+            row = connection.execute(
+                "SELECT status, status_reason, status_payload_json, error_json "
+                "FROM cayu_tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            status_payload, error = row["status_payload_json"], row["error_json"]
+            return _task_stop_request(
+                TaskStatus(row["status"]),
+                row["status_reason"],
+                None if status_payload is None else json.loads(status_payload),
+                None if error is None else json.loads(error),
+            )
+
+        return await self._task_readers.run(read)
 
     async def load_tasks(self, task_ids: Sequence[str]) -> list[Task]:
         from cayu.resource_access import current_data_bounds

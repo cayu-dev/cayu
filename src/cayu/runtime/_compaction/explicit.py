@@ -179,6 +179,7 @@ from cayu.sessions.requests import (
 )
 from cayu.sessions.store import SessionStore
 from cayu.tasks.contracts import TaskCompletionDecisionRequired
+from cayu.tasks.handler_cancellation import refuse_model_call_after_task_cancellation
 from cayu.tasks.store import TaskStore
 from cayu.vaults.redaction import SecretRedactor
 
@@ -2095,6 +2096,7 @@ class SessionCompaction:
                 max_dispatch_attempts: int,
                 model_attempt_identity: ModelAttemptIdentity,
             ) -> None:
+                await refuse_model_call_after_task_cancellation()
                 detached_request = _detach_model_request(model_request)
                 if self._request_footprint.enabled:
                     footprint = analyze_request_footprint(

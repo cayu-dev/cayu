@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         TaskGroupQuiescenceResolution,
         TaskGroupSnapshot,
     )
+    from cayu.tasks.handler_cancellation import TaskStopRequest
     from cayu.tasks.operations import TaskCreationOperation
     from cayu.tasks.restart import AbandonedTaskRestartRequest
     from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
@@ -977,6 +978,26 @@ class TaskStore(ABC):
     @abstractmethod
     async def load_task(self, task_id: str, *, _access_bounds=None) -> Task | None:
         """Load a task by id."""
+
+    async def load_task_stop_request(self, task_id: str) -> TaskStopRequest | None:
+        """Whether a task was asked to stop, or ``None``.
+
+        A worker's handler asks this before every model call, so a store that can
+        read a task's status without its input should override it. The answer must
+        include every request that was committed before this was called. A task the
+        store doesn't have was not asked to stop.
+        """
+
+        from cayu.tasks.restart import _task_stop_request
+
+        task = await self.load_task(task_id)
+        return (
+            None
+            if task is None
+            else _task_stop_request(
+                task.status, task.status_reason, task.status_payload, task.error
+            )
+        )
 
     async def load_active_attached_task_worker(
         self,

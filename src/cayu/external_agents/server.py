@@ -32,6 +32,10 @@ from cayu.external_agents.environment import join_cleanup
 from cayu.external_agents.tools import CallableToolEndpoint
 from cayu.runtime.mcp_manifest_policy import McpManifestPolicyError
 from cayu.sessions.mcp_manifest_history import McpManifestHistoryConflict
+from cayu.tasks.handler_cancellation import (
+    TaskCancellationRequested,
+    refuse_model_call_after_task_cancellation,
+)
 from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
@@ -177,8 +181,11 @@ class ExternalAgentGateway:
         assert task is not None
         grant.tasks.add(task)
         try:
-            async with execution_deadline_scope(grant.context.execution_deadline):
-                yield
+            with grant.context._inside_task_handler():
+                async with execution_deadline_scope(grant.context.execution_deadline):
+                    yield
+        except TaskCancellationRequested:
+            raise HTTPException(403, "External run's task was asked to stop.") from None
         finally:
             grant.tasks.discard(task)
 
@@ -232,6 +239,7 @@ class ExternalAgentGateway:
                         await grant.context.check_budget()
                     except ExternalAgentBudgetExceeded:
                         raise HTTPException(403, "External run budget exhausted.") from None
+                await refuse_model_call_after_task_cancellation()
                 headers = {
                     name: value
                     for name, value in request.headers.items()

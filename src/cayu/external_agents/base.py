@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from cayu.deadlines import ExecutionDeadline
+from cayu.tasks.handler_cancellation import _captured_task_cancellation
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,10 @@ class ExternalAgentContext:
     claim_model_usage: Callable[[], None] | None = None
     model_request_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     pending_model_usage: dict[str, ExternalAgentEvent] = field(default_factory=dict, repr=False)
+    # The task handler this run belongs to, for requests a gateway serves elsewhere.
+    _inside_task_handler: Callable[[], AbstractContextManager[None]] = field(
+        default_factory=_captured_task_cancellation, init=False, repr=False
+    )
 
     async def allow_tool(self, name: str, arguments: dict[str, Any], call_id: str) -> bool:
         self.execution_deadline.require_admission("external tool authorization")

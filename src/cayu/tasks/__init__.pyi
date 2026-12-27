@@ -224,6 +224,7 @@ from cayu.tasks.groups import TaskGroupStatus as TaskGroupStatus
 from cayu.tasks.groups import TaskGroupUnavailable as TaskGroupUnavailable
 from cayu.tasks.handler_cancellation import TaskCancellationRequested as TaskCancellationRequested
 from cayu.tasks.handler_cancellation import TaskCancellationSignal as TaskCancellationSignal
+from cayu.tasks.handler_cancellation import TaskStopRequest as TaskStopRequest
 from cayu.tasks.handler_cancellation import current_task_cancellation as current_task_cancellation
 from cayu.tasks.handoff import (
     InterruptedTaskContinuationClaimPage as InterruptedTaskContinuationClaimPage,

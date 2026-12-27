@@ -104,6 +104,7 @@ from cayu.sessions._model_stage import (
 from cayu.sessions._runtime_publication import RuntimePublicationRequest
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
+from cayu.tasks.handler_cancellation import refuse_model_call_after_task_cancellation
 from cayu.tools.inference import InferenceLimits, copy_inference_limits, validate_inference_purpose
 from cayu.vaults.redaction import SecretRedactor
 
@@ -852,6 +853,7 @@ class AuxiliaryInferenceOwner:
                 invocation._validate()
 
             cleanup = reserve_provider_stream_cleanup(admission.max_concurrent_streams)
+            await refuse_model_call_after_task_cancellation()
         except BaseException as preparation_failure:
             if admission is not None:
                 admission.close()

@@ -15,12 +15,18 @@ from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._session_execution_presence import SessionExecutionPresence
 from cayu.sessions._terminal_evidence import (
     INTERRUPTION_REASON_PRODUCER_COMPLETED,
+    INTERRUPTION_REASON_TASK_CANCELLED,
     interruption_request_id_from_payload,
 )
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.execution import SessionExecutionConfig
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.store import SessionStore
+from cayu.tasks.handler_cancellation import (
+    TaskCancellationRequested,
+    _enclosing_task_cancelled,
+    refuse_model_call_after_task_cancellation,
+)
 
 INTERRUPT_REQUESTED_SESSION_STATUSES = {
     SessionStatus.INTERRUPTING,
@@ -50,6 +56,24 @@ class ProducerCompletedWithQueuedMessages(SessionInterruptedByRequest):
     """A producer's completed turn cannot consume the messages still queued behind it."""
 
     reason = INTERRUPTION_REASON_PRODUCER_COMPLETED
+
+
+class TaskStoppedBeforeModelCall(SessionInterruptedByRequest):
+    """The task whose handler owns this run was asked to stop before its next model call."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(session_id)
+        if _enclosing_task_cancelled():
+            self.reason = INTERRUPTION_REASON_TASK_CANCELLED
+
+
+async def interrupt_run_of_stopped_task(session_id: str) -> None:
+    """End the run before a model call that its task's cancellation refuses."""
+
+    try:
+        await refuse_model_call_after_task_cancellation()
+    except TaskCancellationRequested:
+        raise TaskStoppedBeforeModelCall(session_id) from None
 
 
 @dataclass

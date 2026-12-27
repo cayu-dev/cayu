@@ -329,6 +329,7 @@ from cayu.runtime._session_control import (
     ActiveSessionRun,
     SessionControl,
     SessionInterruptedByRequest,
+    interrupt_run_of_stopped_task,
 )
 from cayu.runtime._tool_call_proposals import (
     ToolCallProposalContextPolicy,
@@ -2048,6 +2049,7 @@ class ModelStepExecutor:
                     # context, then reuse that exact dispatch below.
                     deadline_admission = ProviderStreamDeadlineAdmission(provider.stream_deadlines)
                     await refresh_live_model_semantics()
+                    await interrupt_run_of_stopped_task(session.id)
                     pre_count_completion_dispatch = await prepare_model_completion_dispatch(
                         attempt_model_request,
                         memory_evidence_reference,
@@ -2076,6 +2078,10 @@ class ModelStepExecutor:
                     provider,
                     attempt_model_request,
                 )
+                if pre_count_completion_dispatch is None:
+                    # Before the start is recorded: a refused call leaves no attempt that
+                    # usage reports would wait for, and only releases its reservations.
+                    await interrupt_run_of_stopped_task(session.id)
                 model_started = _event_with_model_identity_authority(
                     Event(
                         type=EventType.MODEL_STARTED,
