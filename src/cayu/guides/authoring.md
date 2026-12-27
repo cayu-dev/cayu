@@ -57,6 +57,7 @@ only when the requested behavior requires it.
 | Files or commands during a run | `Environment`, `Workspace`, `Runner` | `cayu guide references#environments` |
 | Application workspace references or inventories | `WorkspaceReferenceBinding`, `ToolContext.require_workspace_binding` | `cayu guide authoring#workspace-references-and-inventories` |
 | Durable uploads or generated files | `ArtifactStore`, artifact/workspace bridges | `cayu guide references#artifacts` |
+| Changes wait for a person once a mail, web page or other outside text was read | `TaintAwareToolPolicy`, whose labels last with the session | `cayu guide outside-text` |
 | Run untrusted code / choose a sandbox | Docker locally, a Cayu Cloud sandbox on Cayu Cloud, Lambda MicroVM in your own AWS account; shared-kernel caveat | `cayu guide untrusted-code` |
 | Secrets or restricted network access | `cayu[egress]`, virtual credentials, `HttpEgressPolicy` | `cayu guide references#secrets-egress` |
 | Tools exposed over MCP | MCP adapters and manifest policy | `cayu guide references#mcp` |

@@ -80,6 +80,10 @@ _GUIDES = {
         "long-running.md",
         "Approvals, outside replies, timers, spend caps and restart tests, with files to add them.",
     ),
+    "outside-text": (
+        "outside-text.md",
+        "Make changes wait for a person once a mail, web page or other outside text was read.",
+    ),
     "knowledge-upkeep": (
         "knowledge-upkeep.md",
         "Keep kept knowledge true: what entries rest on, checks, flags and rejected work.",
@@ -155,6 +159,7 @@ _RELATED = {
         "human-attention",
         "references",
     ),
+    "outside-text": ("long-running", "diagnostics", "restart-tests"),
     "knowledge-upkeep": ("references", "long-running", "human-attention"),
     "lost-worker": ("long-running", "restart-tests", "tool-effects", "durable-operations"),
     "providers": ("thinking", "authoring", "diagnostics"),

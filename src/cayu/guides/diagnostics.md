@@ -551,9 +551,11 @@ or that a person answers (`ask_user`) need no protection, and a source whose
 every call is denied isn't reported. A tool decided by a custom policy, a
 `TaintAwareToolPolicy` subclass included, can't be shown to be protected, so it
 is reported. The report names the source in `tool`,
-the unprotected tools in `tools` and the source's labels in `labels`. What the
-taint policy holds is an in-process fact: a manifest read back from JSON reports
-every declared source.
+the unprotected tools in `tools` and the source's labels in `labels`.
+The check reads the policy's settings in this process, where the application was built.
+A manifest read back from JSON doesn't have them, so there every declared source is reported.
+This is about the check only: the labels of a session are stored with it and hold in every
+process (`cayu guide outside-text`).
 
 ## tool-policy-setting-invalid
 

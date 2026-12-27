@@ -10,7 +10,7 @@
     "evals/agent.py": "1613d6581bec912308594b9f39ea14fce8b764f46b7d2edd9a16f019fbdd4496",
     "pyproject.toml": "82bcd0ec3d4905ebd42f5e24b58642b29c5136a09103bb09412efe600d8f442e",
     "README.md": "c7f5af6c3571ff464829c5628ec08385df74ca57ea4d860336dabdbb2028ec7e",
-    "AGENTS.md": "0486fdd04bbb7757c776eb9053b9fbae37caf13ce791d258782808f505133732",
+    "AGENTS.md": "7f5c399687dbd6ddf04d94ba69ada12ecaedf2d2a273cbef9403304250d5b68d",
     ".gitignore": "5445abda44e437cf821fe71cb903c0b165f63bdf7e331e75d93b8e0f83daca92",
     "prompts/__init__.py": "8976b112f24bab9fad5523eb4f81dc2bb5fbc26f6cd60a9f6f88092ade9b83c3",
     "tools/__init__.py": "cb7d16f8eef087d6cb76b20b2f1b3199f0914f88cfb3df5ab601b7849d790ac4",

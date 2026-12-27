@@ -41,6 +41,9 @@ Pending page resolves it; resolving after the expiry denies the call.
 a crash, so pass it to your provider. Deep guides: `cayu guide durable-operations`
 and `cayu guide tool-effects`.
 
+To ask only once a mail or other outside text was read, see `cayu guide outside-text`. It also
+says what to do when the user keeps talking while a call waits: a resume is refused until then.
+
 Cayu keeps the exact arguments of a waiting call, edited ones included, until it settles,
 and the decision and who made it until you delete the session. With SQLite or PostgreSQL
 stores all of it survives a restart, so don't copy it into a table of your own. Read a

@@ -746,6 +746,7 @@ wait for capacity as before.
 tool, command, and network policy. Billing, budgets, quotas, and rate limits are
 cost-governance controls. Taint tracks information flow. Events and telemetry
 provide observability and audit evidence.
+To make changes wait for a person once outside text was read, see `cayu guide outside-text`.
 
 A `NONE` tool can still be expensive, sensitive, denied by policy, or heavily
 audited. An `IDEMPOTENT` tool is not automatically authorized. Classify replay

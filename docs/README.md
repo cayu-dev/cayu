@@ -18,6 +18,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Task event execution](task-event-execution.md): shared event identity, budgets and execution deadlines.
 
 - [Long-running jobs](../src/cayu/guides/long-running.md) (`cayu guide long-running`): approvals, outside replies, timers, spend caps and restart tests
+- [Changes wait for a person once outside text was read](../src/cayu/guides/outside-text.md) (`cayu guide outside-text`): taint labels for mail, web pages and messages, and how long they last
 - [Task handlers that survive a lost worker](../src/cayu/guides/lost-worker.md) (`cayu guide lost-worker`): restart after worker loss, reuse finished sessions and saved steps, and repeatable external effects
 - [Human-attention notifications](../src/cayu/guides/human-attention.md) (`cayu guide human-attention`)
 - [The generated web app and application UIs over sessions](../src/cayu/guides/app-ui.md) (`cayu guide app-ui`)
