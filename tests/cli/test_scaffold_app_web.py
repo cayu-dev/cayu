@@ -227,6 +227,11 @@ def test_the_b2b_app_is_the_generic_app_with_the_organizations_layer() -> None:
         "src/agent/members.tsx",
         "src/agent/organization.tsx",
         "src/agent/sign-in.tsx",
+        # Members decide in the app itself, over Cayu's scoped inbox routes.
+        "src/api/inbox.ts",
+        "src/generated/inbox/index.tsx",
+        "e2e/inbox-answers.json",
+        "e2e/inbox.spec.ts",
         # Its smoke test signs a demonstration person in first.
         "e2e/smoke.spec.ts",
     } <= from_layer

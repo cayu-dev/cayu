@@ -1,0 +1,605 @@
+{
+  "items": {
+    "approval": {
+      "id": "id-1",
+      "kind": "approval",
+      "attention_id": "attention_id-2",
+      "session_id": "session_id-3",
+      "session_title": null,
+      "agent_name": "sender",
+      "created_at": "2026-01-05T10:00:00+00:00",
+      "title": "Tool approval required",
+      "detail": "Approve it.",
+      "tool_name": "send",
+      "arguments": null,
+      "arguments_unavailable_reason": "no_review_policy",
+      "approval": {
+        "tool_effect": "external",
+        "policy": null,
+        "matched_taint_labels": [],
+        "taint_sources": [],
+        "calls": [
+          {
+            "tool_name": "send",
+            "on_grant": "eligible",
+            "reason": "Approve it."
+          }
+        ]
+      },
+      "review": null,
+      "question": null,
+      "options": [],
+      "knowledge": null,
+      "notice": null,
+      "decisions": ["approve", "deny"],
+      "recovery": null,
+      "command_summary": null,
+      "execution_deadline": null
+    },
+    "several": {
+      "id": "id-4",
+      "kind": "approval",
+      "attention_id": "attention_id-5",
+      "session_id": "session_id-6",
+      "session_title": null,
+      "agent_name": "sender",
+      "created_at": "2026-01-05T10:00:00+00:00",
+      "title": "Tool approval required",
+      "detail": "Approve it.",
+      "tool_name": "send",
+      "arguments": null,
+      "arguments_unavailable_reason": "no_review_policy",
+      "approval": {
+        "tool_effect": "external",
+        "policy": null,
+        "matched_taint_labels": [],
+        "taint_sources": [],
+        "calls": [
+          {
+            "tool_name": "look_up",
+            "on_grant": "eligible",
+            "reason": null
+          },
+          {
+            "tool_name": "send",
+            "on_grant": "eligible",
+            "reason": "Approve it."
+          },
+          {
+            "tool_name": "publish",
+            "on_grant": "eligible",
+            "reason": "Approve it."
+          },
+          {
+            "tool_name": "remove",
+            "on_grant": "denied",
+            "reason": "Never removed here."
+          }
+        ]
+      },
+      "review": null,
+      "question": null,
+      "options": [],
+      "knowledge": null,
+      "notice": null,
+      "decisions": ["approve", "deny"],
+      "recovery": null,
+      "command_summary": null,
+      "execution_deadline": null
+    },
+    "unknown_tool": {
+      "id": "id-7",
+      "kind": "approval",
+      "attention_id": "attention_id-8",
+      "session_id": "session_id-9",
+      "session_title": null,
+      "agent_name": "sender",
+      "created_at": "2026-01-05T10:00:00+00:00",
+      "title": "Tool approval required",
+      "detail": "Approval required",
+      "tool_name": "send",
+      "arguments": null,
+      "arguments_unavailable_reason": "no_review_policy",
+      "approval": {
+        "tool_effect": "external",
+        "policy": null,
+        "matched_taint_labels": [],
+        "taint_sources": [],
+        "calls": [
+          {
+            "tool_name": "send",
+            "on_grant": "eligible",
+            "reason": null
+          },
+          {
+            "tool_name": null,
+            "on_grant": "withheld",
+            "reason": null
+          }
+        ]
+      },
+      "review": null,
+      "question": null,
+      "options": [],
+      "knowledge": null,
+      "notice": null,
+      "decisions": ["approve", "deny"],
+      "recovery": null,
+      "command_summary": null,
+      "execution_deadline": null
+    },
+    "question": {
+      "id": "id-10",
+      "kind": "question",
+      "attention_id": "attention_id-11",
+      "session_id": "session_id-12",
+      "session_title": null,
+      "agent_name": "sender",
+      "created_at": "2026-01-05T10:00:00+00:00",
+      "title": "User input required",
+      "detail": "<b>Which</b> [city](https://example.com)?",
+      "tool_name": "ask_user",
+      "arguments": null,
+      "arguments_unavailable_reason": null,
+      "approval": null,
+      "review": null,
+      "question": "<b>Which</b> [city](https://example.com)?",
+      "options": ["Oslo", "Rome"],
+      "knowledge": null,
+      "notice": null,
+      "decisions": ["answer"],
+      "recovery": null,
+      "command_summary": null,
+      "execution_deadline": null
+    }
+  },
+  "settled": {
+    "approve": {
+      "replayed": false,
+      "item": {
+        "id": "id-1",
+        "kind": "approval",
+        "status": "settled",
+        "session_id": "session_id-3",
+        "agent_name": "sender",
+        "item": null,
+        "settlement": {
+          "decision": "approve",
+          "reason": null,
+          "decided_by": {
+            "subject": "carol",
+            "tenant": null,
+            "source": "http_auth"
+          },
+          "decided_at": "2026-01-05T10:00:00+00:00",
+          "evidence": null
+        },
+        "knowledge_relied_on": null
+      }
+    },
+    "deny": {
+      "replayed": false,
+      "item": {
+        "id": "id-4",
+        "kind": "approval",
+        "status": "settled",
+        "session_id": "session_id-6",
+        "agent_name": "sender",
+        "item": null,
+        "settlement": {
+          "decision": "deny",
+          "reason": null,
+          "decided_by": {
+            "subject": "carol",
+            "tenant": null,
+            "source": "http_auth"
+          },
+          "decided_at": "2026-01-05T10:00:00+00:00",
+          "evidence": null
+        },
+        "knowledge_relied_on": null
+      }
+    },
+    "answer": {
+      "replayed": false,
+      "item": {
+        "id": "id-10",
+        "kind": "question",
+        "status": "settled",
+        "session_id": "session_id-12",
+        "agent_name": "sender",
+        "item": null,
+        "settlement": {
+          "decision": "answer",
+          "reason": null,
+          "decided_by": {
+            "subject": "carol",
+            "tenant": null,
+            "source": "http_auth"
+          },
+          "decided_at": "2026-01-05T10:00:00+00:00",
+          "evidence": null
+        },
+        "knowledge_relied_on": null
+      }
+    }
+  },
+  "states": {
+    "pending": {
+      "id": "id-1",
+      "kind": "approval",
+      "status": "pending",
+      "session_id": "session_id-3",
+      "agent_name": "sender",
+      "item": {
+        "id": "id-1",
+        "kind": "approval",
+        "attention_id": "attention_id-2",
+        "session_id": "session_id-3",
+        "session_title": null,
+        "agent_name": "sender",
+        "created_at": "2026-01-05T10:00:00+00:00",
+        "title": "Tool approval required",
+        "detail": "Approve it.",
+        "tool_name": "send",
+        "arguments": null,
+        "arguments_unavailable_reason": "no_review_policy",
+        "approval": {
+          "tool_effect": "external",
+          "policy": null,
+          "matched_taint_labels": [],
+          "taint_sources": [],
+          "calls": [
+            {
+              "tool_name": "send",
+              "on_grant": "eligible",
+              "reason": "Approve it."
+            }
+          ]
+        },
+        "review": null,
+        "question": null,
+        "options": [],
+        "knowledge": null,
+        "notice": null,
+        "decisions": ["approve", "deny"],
+        "recovery": null,
+        "command_summary": null,
+        "execution_deadline": null
+      },
+      "settlement": null,
+      "knowledge_relied_on": null
+    },
+    "superseded": {
+      "id": "id-13",
+      "kind": "question",
+      "status": "superseded",
+      "session_id": "session_id-14",
+      "agent_name": "sender",
+      "item": null,
+      "settlement": null,
+      "knowledge_relied_on": null
+    },
+    "unavailable": {
+      "id": "id-15",
+      "kind": "approval",
+      "status": "unavailable",
+      "session_id": "session_id-16",
+      "agent_name": "sender",
+      "item": null,
+      "settlement": null,
+      "knowledge_relied_on": null
+    }
+  },
+  "refused": {
+    "already_settled": {
+      "status": 409,
+      "json": {
+        "detail": {
+          "code": "already_settled",
+          "message": "This item was already settled.",
+          "item": {
+            "id": "id-1",
+            "kind": "approval",
+            "status": "settled",
+            "session_id": "session_id-3",
+            "agent_name": "sender",
+            "item": null,
+            "settlement": {
+              "decision": "approve",
+              "reason": null,
+              "decided_by": {
+                "subject": "carol",
+                "tenant": null,
+                "source": "http_auth"
+              },
+              "decided_at": "2026-01-05T10:00:00+00:00",
+              "evidence": null
+            },
+            "knowledge_relied_on": null
+          }
+        }
+      }
+    },
+    "superseded": {
+      "status": 409,
+      "json": {
+        "detail": {
+          "code": "superseded",
+          "message": "This item was replaced before it was settled.",
+          "item": {
+            "id": "id-13",
+            "kind": "question",
+            "status": "superseded",
+            "session_id": "session_id-14",
+            "agent_name": "sender",
+            "item": null,
+            "settlement": null,
+            "knowledge_relied_on": null
+          }
+        }
+      }
+    },
+    "unavailable": {
+      "status": 409,
+      "json": {
+        "detail": {
+          "code": "unavailable",
+          "message": "The item's current state can't be read right now. Try again.",
+          "item": {
+            "id": "id-15",
+            "kind": "approval",
+            "status": "unavailable",
+            "session_id": "session_id-16",
+            "agent_name": "sender",
+            "item": null,
+            "settlement": null,
+            "knowledge_relied_on": null
+          }
+        }
+      }
+    },
+    "profile_changed": {
+      "status": 409,
+      "json": {
+        "detail": {
+          "code": "profile_changed",
+          "message": "Session session_id execution profile changed in: execution_policies, provider_adapter, tool_implementations. No resumed work was admitted.",
+          "item": {
+            "id": "id-17",
+            "kind": "approval",
+            "status": "pending",
+            "session_id": "session_id-18",
+            "agent_name": "sender",
+            "item": {
+              "id": "id-17",
+              "kind": "approval",
+              "attention_id": "attention_id-19",
+              "session_id": "session_id-18",
+              "session_title": null,
+              "agent_name": "sender",
+              "created_at": "2026-01-05T10:00:00+00:00",
+              "title": "Tool approval required",
+              "detail": "Approve it.",
+              "tool_name": "send",
+              "arguments": null,
+              "arguments_unavailable_reason": "no_review_policy",
+              "approval": {
+                "tool_effect": "external",
+                "policy": null,
+                "matched_taint_labels": [],
+                "taint_sources": [],
+                "calls": [
+                  {
+                    "tool_name": "send",
+                    "on_grant": "eligible",
+                    "reason": "Approve it."
+                  }
+                ]
+              },
+              "review": null,
+              "question": null,
+              "options": [],
+              "knowledge": null,
+              "notice": null,
+              "decisions": ["approve", "deny"],
+              "recovery": null,
+              "command_summary": null,
+              "execution_deadline": null
+            },
+            "settlement": null,
+            "knowledge_relied_on": null
+          }
+        }
+      }
+    },
+    "unread": {
+      "status": 403,
+      "json": {
+        "detail": "Human-review decision is not authorized."
+      }
+    }
+  },
+  "review": {
+    "needs": {
+      "required": true,
+      "purpose": "approvals"
+    },
+    "item": {
+      "id": "id-20",
+      "kind": "approval",
+      "attention_id": "attention_id-21",
+      "session_id": "session_id-22",
+      "session_title": null,
+      "agent_name": "sender",
+      "created_at": "2026-01-05T10:00:00+00:00",
+      "title": "Tool approval required",
+      "detail": "Approve it.",
+      "tool_name": "send",
+      "arguments": null,
+      "arguments_unavailable_reason": "quarantined",
+      "approval": {
+        "tool_effect": "external",
+        "policy": null,
+        "matched_taint_labels": [],
+        "taint_sources": [],
+        "calls": [
+          {
+            "tool_name": "send",
+            "on_grant": "eligible",
+            "reason": "Approve it."
+          },
+          {
+            "tool_name": "publish",
+            "on_grant": "eligible",
+            "reason": "Approve it."
+          }
+        ]
+      },
+      "review": null,
+      "question": null,
+      "options": [],
+      "knowledge": null,
+      "notice": null,
+      "decisions": ["approve", "deny"],
+      "recovery": null,
+      "command_summary": null,
+      "execution_deadline": null
+    },
+    "view": {
+      "status": "permitted",
+      "guidance": "Review all calls before deciding.",
+      "session_id": "session_id-22",
+      "interaction_id": "interaction_id-23",
+      "tool_round_id": "tool_round_id-24",
+      "tool_call_id": "call-1",
+      "kind": "tool_approval",
+      "calls": [
+        {
+          "tool_call_id": "call-1",
+          "tool_name": "send",
+          "on_grant": "eligible"
+        },
+        {
+          "tool_call_id": "call-2",
+          "tool_name": "publish",
+          "on_grant": "eligible"
+        }
+      ],
+      "fields": [
+        {
+          "label": "send (call 1): body",
+          "text": "&lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more."
+        },
+        {
+          "label": "send (call 1): note",
+          "text": "&lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more."
+        },
+        {
+          "label": "Not shown",
+          "text": "194688 more characters of the arguments above are not shown. The decision covers the complete arguments."
+        }
+      ],
+      "long_fields": [
+        {
+          "key": "1.2",
+          "label": "send (call 1): note",
+          "characters": 608000
+        }
+      ],
+      "summary": {
+        "label": "body",
+        "text": "&lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more."
+      },
+      "reference": {
+        "shown": "what the review returned"
+      },
+      "display_format": "html_escaped_text"
+    },
+    "long_field": {
+      "status": "permitted",
+      "session_id": "session_id-22",
+      "key": "1.2",
+      "label": "send (call 1): note",
+      "text": "&lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more. &lt;a href=&quot;https://example.com&quot;&gt;Click [here](https://example.com)&lt;/a&gt; &amp; more.",
+      "characters": 608000,
+      "display_format": "html_escaped_text"
+    },
+    "question": {
+      "id": "id-25",
+      "kind": "question",
+      "attention_id": "attention_id-26",
+      "session_id": "session_id-27",
+      "session_title": null,
+      "agent_name": "sender",
+      "created_at": "2026-01-05T10:00:00+00:00",
+      "title": "User input required",
+      "detail": "<b>Which</b> [city](https://example.com)?",
+      "tool_name": "ask_user",
+      "arguments": null,
+      "arguments_unavailable_reason": null,
+      "approval": null,
+      "review": null,
+      "question": "<b>Which</b> [city](https://example.com)?",
+      "options": ["Oslo", "Rome"],
+      "knowledge": null,
+      "notice": null,
+      "decisions": ["answer"],
+      "recovery": null,
+      "command_summary": null,
+      "execution_deadline": null
+    },
+    "question_view": {
+      "status": "permitted",
+      "guidance": "Review all calls before deciding.",
+      "session_id": "session_id-27",
+      "interaction_id": "interaction_id-28",
+      "tool_round_id": "tool_round_id-29",
+      "tool_call_id": "call-1",
+      "kind": "user_input",
+      "calls": [
+        {
+          "tool_call_id": "call-1",
+          "tool_name": "ask_user",
+          "on_grant": "eligible"
+        },
+        {
+          "tool_call_id": "call-2",
+          "tool_name": "look_up",
+          "on_grant": "eligible"
+        },
+        {
+          "tool_call_id": "call-3",
+          "tool_name": "remove",
+          "on_grant": "denied"
+        }
+      ],
+      "fields": [
+        {
+          "label": "Question",
+          "text": "&lt;b&gt;Which&lt;/b&gt; [city](https://example.com)?"
+        },
+        {
+          "label": "Options",
+          "text": "Oslo\nRome"
+        }
+      ],
+      "long_fields": [],
+      "summary": null,
+      "reference": {
+        "shown": "what the review returned"
+      },
+      "display_format": "html_escaped_text"
+    }
+  },
+  "empty": {
+    "items": [],
+    "next_cursor": null,
+    "has_more": false,
+    "issues": []
+  },
+  "needs": {
+    "required": false,
+    "purpose": null
+  }
+}

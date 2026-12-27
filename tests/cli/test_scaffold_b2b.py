@@ -204,9 +204,9 @@ def test_the_generated_web_app_routes_are_composed_with_b2bs_people_and_metrics(
     assert "build_generated_router(" in http
     assert "overview_metrics=overview_metrics" in http
     assert "fixed_settings=fixed_settings" in http
-    # The Overview counts what waits in the member's own conversations. Without an Inbox page
-    # of its own it links nowhere: members can't open the Developer dashboard's.
-    assert "inbox_page=" not in http
+    # The Overview counts what waits in the member's own conversations and links to the app's
+    # Inbox page: members can't open the Developer dashboard's.
+    assert 'inbox_page="/inbox"' in http
     inbox = generated["integrations/http/generated/inbox.py"]
     assert ".inbox.counts()" in inbox
     assert not any("/cayu/inbox" in text for text in generated.values())

@@ -1174,17 +1174,33 @@ _MEMBER_INBOX_PY = '''"""GENERATED. What waits for the signed-in person, for the
 
 An organization's member decides the approvals and questions of their own conversations.
 Cayu's scoped routes list and settle those (`create_resource_router(inbox=True)`), so this
-adds no route: it only counts them, by the same rule. Notices, knowledge proposals and
-interrupted sessions are the operators', on the Developer dashboard.
+only counts them, by the same rule, and says whether the Agent's review policy wants them
+read first (`GET /app/inbox-review`). Notices, knowledge proposals and interrupted sessions
+are the operators', on the Developer dashboard.
 """
 
 from __future__ import annotations
 
 from cayu import CayuApp
-from fastapi import Request
+from fastapi import APIRouter, Depends, Request
 
 from integrations.http.generated.overview import InboxCounter, InboxView, inbox_view
-from integrations.http.generated.whoami import Person
+from integrations.http.generated.whoami import Person, PersonDependency
+
+
+def router(app: CayuApp, *, person: PersonDependency) -> APIRouter:
+    # Only a signed-in person reads it.
+    routes = APIRouter(dependencies=[Depends(person)])
+
+    @routes.get("/inbox-review")
+    async def review() -> dict[str, bool | str | None]:
+        """Whether a decision needs the scoped human review, and the purpose to read it for."""
+        return {
+            "required": app.human_review_configured,
+            "purpose": app.human_review_purpose,
+        }
+
+    return routes
 
 
 def counter(app: CayuApp, inbox_page: str | None = None) -> InboxCounter:
@@ -1215,12 +1231,12 @@ _OPERATOR_INBOX = {
     "__INBOX_ROUTES__": "    routes.include_router(inbox.router(person=person))\n",
 }
 _MEMBER_INBOX = {
-    "__INBOX_LINE__": "",
+    "__INBOX_LINE__": "- `/app/inbox-review`: whether a decision needs a protected review first (`inbox`).\n",
     "__INBOX_COVERS__": """\
     The Overview counts what the person may decide: the approvals and questions of their own
     conversations, which `/app/resources/inbox` lists and settles. ``inbox_page`` is the app's
     page where they decide them; without one, the counts link nowhere.""",
-    "__INBOX_ROUTES__": "",
+    "__INBOX_ROUTES__": "    routes.include_router(inbox.router(app, person=person))\n",
 }
 
 

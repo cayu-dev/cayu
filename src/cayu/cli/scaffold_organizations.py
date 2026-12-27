@@ -635,6 +635,7 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
             application=cloud_application(),
             overview_metrics=overview_metrics,
             fixed_settings=fixed_settings,
+            inbox_page="/inbox",
         )
     )
 
@@ -2045,7 +2046,9 @@ both at it, and no page changes.
 
 A person decides the approvals and questions of their own conversations, whatever their role:
 nobody decides in another person's, an organization's admin included. `/app/resources/inbox`
-lists them, `/app/resources/inbox/{item_id}/settle` decides one, and the Overview counts them.
+lists them, `/app/resources/inbox/{item_id}/settle` decides one, the Overview counts them, and
+the app's Inbox page (`web/src/generated/inbox/`) is where people decide. It shows a call's
+arguments only with a human review policy (`CayuApp(human_review_policy=...)`), and says so.
 
 Notices, knowledge proposals and interrupted sessions are for the Agent's operators, in
 Cayu's Inbox (`/cayu/inbox`) on the Developer dashboard. The app doesn't link there:

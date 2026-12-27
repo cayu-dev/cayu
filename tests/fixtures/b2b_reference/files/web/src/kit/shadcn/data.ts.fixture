@@ -30,14 +30,17 @@ export class ApiError extends Error {
   readonly kind: ApiErrorKind;
   readonly status?: number;
   readonly detail?: string;
+  /** Why the server refused, when it names a reason (`{"detail": {"code", "message"}}`). */
+  readonly code?: string;
   /** An `unauthorized` failure that loading the page again signs in (`signInRequired`). */
   readonly signInRequired: boolean;
-  constructor(kind: ApiErrorKind, message: string, options: { status?: number; detail?: string; cause?: unknown; signInRequired?: boolean } = {}) {
+  constructor(kind: ApiErrorKind, message: string, options: { status?: number; detail?: string; code?: string; cause?: unknown; signInRequired?: boolean } = {}) {
     super(message, { cause: options.cause });
     this.name = "ApiError";
     this.kind = kind;
     this.status = options.status;
     this.detail = options.detail;
+    this.code = options.code;
     this.signInRequired = options.signInRequired ?? false;
   }
 }
@@ -70,13 +73,16 @@ export type Requester = <T>(path: string, options?: RequestOptions<T>) => Promis
 async function failure(response: Response, write: boolean): Promise<ApiError> {
   const status = response.status;
   let detail: string | undefined;
+  let code: string | undefined;
   try {
     const body = (await response.json()) as { detail?: unknown };
-    if (typeof body?.detail === "string" && body.detail) detail = body.detail;
+    const why = (typeof body?.detail === "string" ? { message: body.detail } : (body?.detail ?? {})) as { code?: unknown; message?: unknown };
+    if (typeof why.message === "string" && why.message) detail = why.message;
+    if (typeof why.code === "string") code = why.code;
   } catch {
     // No JSON body; the default message stands.
   }
-  const answer = (kind: ApiErrorKind, fallback: string) => new ApiError(kind, detail ?? fallback, { status, detail });
+  const answer = (kind: ApiErrorKind, fallback: string) => new ApiError(kind, detail ?? fallback, { status, detail, code });
   if (status === 401) return new ApiError("unauthorized", "Your sign-in expired.", { status, detail, signInRequired: signInRequired(response) });
   if (status === 403) return answer("forbidden", "You don't have access to this.");
   if (status === 404) return answer("not-found", "Not found.");

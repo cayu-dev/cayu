@@ -25,7 +25,7 @@
     },
     "integrations/http/__init__.py": {
       "reference_sha256": "ae6dd5369a24ee7e1e5c2c6aee0ec098e5005ec761469a683cdfa3b6ed130cae",
-      "deviation": "No inbox_page: without an Inbox page of its own, the Overview's counts link nowhere. Members have an inbox of their own conversations (create_resource_router's inbox=True) instead of the application's, which a deployment refuses them; the reference is to make the same change. may_decide is true. No /app/ui router (integrations/web.py). Served at / by `cayu serve` ([tool.cayu.serve] ui), not under /app/ui/ by the project's own router. The Settings page's commands name the Cloud application (CAYU_CLOUD_APPLICATION_ID, else the slug `cayu cloud init` makes from the project's name), not the specialist's name. Imports cayu.memberships instead of carrying copies of the membership policy, sharing labels and membership SQL. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice. The reference is to make the same change. The project is named b2b-reference here, not after the reference's repository. Builds the /app router with cayu.server.app_errors.AppErrorRoute, so the Agent's own routes answer LookupError, PermissionError, Cayu's conflicts and ValueError as API errors; the reference is to make the same change. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
+      "deviation": "inbox_page is the members' own Inbox page. Members have an inbox of their own conversations (create_resource_router's inbox=True) instead of the application's, which a deployment refuses them; the reference is to make the same change. may_decide is true. No /app/ui router (integrations/web.py). Served at / by `cayu serve` ([tool.cayu.serve] ui), not under /app/ui/ by the project's own router. The Settings page's commands name the Cloud application (CAYU_CLOUD_APPLICATION_ID, else the slug `cayu cloud init` makes from the project's name), not the specialist's name. Imports cayu.memberships instead of carrying copies of the membership policy, sharing labels and membership SQL. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice. The reference is to make the same change. The project is named b2b-reference here, not after the reference's repository. Builds the /app router with cayu.server.app_errors.AppErrorRoute, so the Agent's own routes answer LookupError, PermissionError, Cayu's conflicts and ValueError as API errors; the reference is to make the same change. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
     },
     "integrations/http/fixed_settings.py": {
       "reference_sha256": "bf0aa72f9896de69495087332a8d75a21cddef749b7ba003dc3f8715cefb3ec7",
@@ -37,7 +37,7 @@
     },
     "integrations/http/generated/inbox.py": {
       "reference_sha256": "61da01208e2d026b32b02734de27f5888abaa606091700911e1d9bac0caec479",
-      "deviation": "Only counts, for the Overview, what waits in the person's own conversations. Members have an inbox of their own conversations (create_resource_router's inbox=True) instead of the application's, which a deployment refuses them; the reference is to make the same change. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
+      "deviation": "Counts, for the Overview, what waits in the person's own conversations, and says whether a decision needs a protected review first (/app/inbox-review). Members have an inbox of their own conversations (create_resource_router's inbox=True) instead of the application's, which a deployment refuses them; the reference is to make the same change. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
     },
     "integrations/http/generated/overview.py": {
       "reference_sha256": "05ea3c3217d4d135d3b723059b4341a8a296e9bb18bc2ad06786e72209f909b7",
@@ -74,6 +74,14 @@
     "web/e2e/.gitignore": {
       "reference_sha256": null,
       "deviation": "The smoke test's package and Playwright configuration, shared with the operator app and now part of the generic app; the reference has no smoke test."
+    },
+    "web/e2e/inbox-answers.json": {
+      "reference_sha256": null,
+      "deviation": "What Cayu's own inbox routes answered, for the Inbox page's browser test. The reference has no browser test."
+    },
+    "web/e2e/inbox.spec.ts": {
+      "reference_sha256": null,
+      "deviation": "The Inbox page's own browser test: what a person confirms is what is decided, and lost answers, refusals, reviews and hidden pages. The reference has no browser test."
     },
     "web/e2e/package-lock.json": {
       "reference_sha256": null,
@@ -121,7 +129,7 @@
     },
     "web/src/agent/index.tsx": {
       "reference_sha256": "4b92b6bad8409859dc707a116eaae51b7c6d71dedbdb36bf99b93a64326068fc",
-      "deviation": "No Inbox area (The reference imports the Developer dashboard's Inbox from an ejected dashboard/, which generated projects don't have (until Cayu ships it as a part). The shell leaves out the links to Cayu's Inbox and Developer dashboard, which a deployment refuses members.) The Agent's name is the page title, which `cayu new` writes into both index.html files, so the committed build is the same for every project."
+      "deviation": "The Inbox area is the members' own, src/generated/inbox. (The shell leaves out the links to Cayu's Inbox and Developer dashboard, which a deployment refuses members.) The Agent's name is the page title, which `cayu new` writes into both index.html files, so the committed build is the same for every project."
     },
     "web/src/agent/markdown.tsx": {
       "reference_sha256": "8346a8d7e9866f44e8577e2d75a5ef144dfcf03ccbd713e5b1200b08e7d1a6b2",
@@ -142,6 +150,10 @@
     "web/src/agent/sign-in.tsx": {
       "reference_sha256": "fb816b0c2cc32eb634ae1b960909889ef50d71086edd9faea7da12202b2c1c92",
       "same": true
+    },
+    "web/src/api/inbox.ts": {
+      "reference_sha256": "c0bb6425f65d55bde08e7b117c21edb55c5d7067f8314f65c8ede3d1674a65e0",
+      "deviation": "Members decide here through Cayu's scoped inbox routes, with the kit's AgentDecision. The reference imports the Developer dashboard's Inbox from an ejected dashboard/, for the application's whole inbox, which a deployment refuses members."
     },
     "web/src/api/overview.ts": {
       "reference_sha256": "c2bc877daeb1d8c7b169e784d7495cfbfe72d4706361cd05c366eb821b9ae6d6",
@@ -178,6 +190,10 @@
     "web/src/blocks/task-runs.tsx": {
       "reference_sha256": "0c5d2e7283eb0a0a2bdb3b4d8ea3db1502a397ca64dc987604a2320d0633f56c",
       "deviation": "The comment no longer names an issue. Labels the `partial` run status. Exports taskRunsApi and taskRunsQuery, which follows /app/task-runs with the kit's watchInterval. Formatted with Vite+ (`vp fmt`)."
+    },
+    "web/src/generated/inbox/index.tsx": {
+      "reference_sha256": "77b2b155ebf96cb352dc47d07f0131698c09a683780b3187af0fdc18238fd9ca",
+      "deviation": "Members decide here through Cayu's scoped inbox routes, with the kit's AgentDecision. The reference imports the Developer dashboard's Inbox from an ejected dashboard/, for the application's whole inbox, which a deployment refuses members."
     },
     "web/src/generated/overview/index.tsx": {
       "reference_sha256": "1cfb58c9154f94508a2533e757926bfbf2152e1cdfa80ce3f2825dd7a21e3cb7",
@@ -321,7 +337,7 @@
     },
     "web/src/kit/shadcn/data.ts": {
       "reference_sha256": "83a7ec973d43d6030564f213c33150d4d93099ad24c4cf58ffc4a3c7cf6e5052",
-      "deviation": "RequestOptions takes read: true for a read sent with another method (a query POST), so its failures are read failures, retried as reads. Adds watchInterval, a refetchInterval with Cayu's watch cadence for reads of /app. The fetch wrapper's comment says reads revalidate through the browser's HTTP cache, which turns a 304 into the kept answer. ApiError carries signInRequired, onUnauthorized gets the error, and the session store's expire takes it. A 401 from a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header loads the page again once (kit/sign-in.ts), which signs the person in, before the sign-in-again page."
+      "deviation": "ApiError carries the code and message of a refusal whose detail is an object, as an inbox conflict's is. RequestOptions takes read: true for a read sent with another method (a query POST), so its failures are read failures, retried as reads. Adds watchInterval, a refetchInterval with Cayu's watch cadence for reads of /app. The fetch wrapper's comment says reads revalidate through the browser's HTTP cache, which turns a 304 into the kept answer. ApiError carries signInRequired, onUnauthorized gets the error, and the session store's expire takes it. A 401 from a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header loads the page again once (kit/sign-in.ts), which signs the person in, before the sign-in-again page."
     },
     "web/src/kit/shadcn/hooks/index.tsx": {
       "reference_sha256": "1641ceaa3daeed1ab5929b0d179d7e37c25a3a297e1e99ae2f47fc9b9e5a10c4",
@@ -443,8 +459,6 @@
   "not_generated": {
     "integrations/web.py": "The project no longer serves its pages; `cayu serve` serves web/static at / ([tool.cayu.serve] ui).",
     "web/.npmrc": "The reference also builds on a second component kit; Cayu ships only the shadcn kit, so its scripts, aliases and comments are gone.",
-    "web/src/api/inbox.ts": "The reference imports the Developer dashboard's Inbox from an ejected dashboard/, which generated projects don't have (until Cayu ships it as a part). Until then the Overview counts what waits, without a link.",
-    "web/src/generated/inbox/index.tsx": "The reference imports the Developer dashboard's Inbox from an ejected dashboard/, which generated projects don't have (until Cayu ships it as a part). Until then the Overview counts what waits, without a link.",
     "web/src/kit/design/data.ts": "The reference also builds on a second component kit; Cayu ships only the shadcn kit, so its scripts, aliases and comments are gone.",
     "web/src/kit/design/hooks.ts": "The reference also builds on a second component kit; Cayu ships only the shadcn kit, so its scripts, aliases and comments are gone.",
     "web/src/kit/design/icons.ts": "The reference also builds on a second component kit; Cayu ships only the shadcn kit, so its scripts, aliases and comments are gone.",

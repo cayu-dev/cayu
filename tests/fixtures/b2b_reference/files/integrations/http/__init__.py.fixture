@@ -113,6 +113,7 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
             application=cloud_application(),
             overview_metrics=overview_metrics,
             fixed_settings=fixed_settings,
+            inbox_page="/inbox",
         )
     )
 

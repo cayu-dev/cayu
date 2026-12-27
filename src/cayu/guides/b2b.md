@@ -134,15 +134,22 @@ The app calls only the application's API under `/app`, never Cayu's `/api`:
 | `GET /app/settings` | The Agent's managed settings, where each value comes from and the `cayu cloud settings` commands that change it, and the settings it reads at start-up |
 | `GET /app/overview` | The Agent's metrics for the person (`integrations/http/overview_metrics.py`) and what waits for their own decision |
 | `GET /app/task-runs` | The person's Cayu tasks, one row per run of the Agent's work |
+| `GET /app/inbox-review` | Whether the Agent's human review policy wants an item read before it is decided |
 
-The last four are generated (`integrations/http/generated/`, each file marked `GENERATED.`);
+The last five are generated (`integrations/http/generated/`, each file marked `GENERATED.`);
 the Agent supplies its people, metrics and start-up settings to `build_generated_router` in
 `integrations/http/__init__.py`. Each module's `router(...)` also works on its own.
 
 A person decides only what waits in their own conversations: nobody, an organization's admin
-included, decides in another person's, even one shared with the organization. The app has no
-Inbox page: the Overview counts what waits, and `POST /app/resources/inbox/{item_id}/settle`
-decides it.
+included, decides in another person's, even one shared with the organization. They do it on
+the app's Inbox page (`/inbox`, `web/src/generated/inbox/`), which the Overview's counts link
+to; it settles an item with `POST /app/resources/inbox/{item_id}/settle`.
+
+An approval names its tool, and shows arguments only when the Agent has a human review policy
+such as `ToolArgumentReview({"send_letter": ("to", "body")})`, passed to `CayuApp` as
+`human_review_policy`. The page then has the person read them before it takes a decision, and
+Cayu refuses the decision if they changed since. Without a policy the page says that they
+aren't shown.
 
 Notices, knowledge proposals and interrupted sessions stay with the Agent's operators, in
 Cayu's Inbox (`/cayu/inbox`) on the Developer dashboard. The app doesn't link there, since a

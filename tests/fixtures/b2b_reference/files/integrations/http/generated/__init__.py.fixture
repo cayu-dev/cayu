@@ -4,6 +4,7 @@
 - `GET /app/settings`: the Agent's managed settings (`settings`);
 - `GET /app/overview`: the Agent's metrics and Cayu's inbox counts (`overview`);
 - `GET /app/task-runs`: the Agent's Cayu tasks, one row per run (`task_runs`);
+- `/app/inbox-review`: whether a decision needs a protected review first (`inbox`).
 
 The Agent supplies what only it knows, as arguments to `build_generated_router`: who a
 request's person is and their role, its overview metrics, the settings it reads from its
@@ -69,6 +70,7 @@ def build_generated_router(
             inbox=inbox.counter(app, inbox_page),
         )
     )
+    routes.include_router(inbox.router(app, person=person))
     routes.include_router(
         task_runs.router(
             app,
