@@ -28,7 +28,11 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from cayu._validation import canonical_durable_json_bytes
-from cayu.external_wait_host import ExternalWaitHost
+from cayu.external_wait_host import (
+    _MAX_SERVICE_RETRY_BACKOFF,
+    _SERVICE_RETRY_BACKOFF,
+    ExternalWaitHost,
+)
 from cayu.external_wait_scheduler import (
     EXTERNAL_WAIT_TASK_TYPE,
     TaskStoreWaitScheduler,
@@ -79,10 +83,8 @@ if TYPE_CHECKING:
 EXTERNAL_WAIT_SERVICE_TASK_TYPE = "cayu.external-wait-service.v1"
 #: How long a service task that found its wait not ready yet keeps retrying.
 EXTERNAL_WAIT_SERVICE_RETRY_WINDOW = timedelta(hours=24)
-_SERVICE_RETRY_BACKOFF = timedelta(seconds=30)
 # Backoff and window bound the attempts; this only bounds a scan of malformed data.
 _MAX_SERVICE_ATTEMPTS = 128
-_MAX_SERVICE_RETRY_BACKOFF = timedelta(hours=1)
 _DEFAULT_SCHEDULER_ID = "cayu-external-waits"
 # A webhook body carries the event payload plus the sender's own envelope.
 _DELIVERY_ENVELOPE_BYTES = 16 * 1024

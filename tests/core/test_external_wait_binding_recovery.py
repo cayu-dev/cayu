@@ -348,8 +348,13 @@ def test_host_recovers_ticket_committed_before_external_binding(
 
                 with monkeypatch.context() as patch:
                     patch.setattr(restored_waits, "_mutate", lose_repair_ack)
-                    with pytest.raises(RuntimeError, match="repair acknowledgement lost"):
-                        await host.service_once(scope=correlation.request.scope, source="renderer")
+                    lost = await host.service_once(
+                        scope=correlation.request.scope, source="renderer"
+                    )
+                    assert lost.pending == (correlation.request.correlation_key,)
+                    assert [(row.kind, row.error) for row in lost.failures] == [
+                        ("failed", "RuntimeError")
+                    ]
                 repaired = await restored._read_external_wait(
                     correlation.request.scope, correlation.request.correlation_key
                 )

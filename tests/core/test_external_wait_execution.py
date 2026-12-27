@@ -133,8 +133,13 @@ def test_real_initial_execution_parks_the_exact_external_binding(
 
                 with monkeypatch.context() as patch:
                     patch.setattr(settlement, "acknowledge_retirement", lose_ack)
-                    with pytest.raises(RuntimeError, match="retirement acknowledgement lost"):
-                        await host.service_once(scope=correlation.request.scope, source="renderer")
+                    lost = await host.service_once(
+                        scope=correlation.request.scope, source="renderer"
+                    )
+                    assert lost.pending == (correlation.request.correlation_key,)
+                    assert [(row.kind, row.error) for row in lost.failures] == [
+                        ("failed", "RuntimeError")
+                    ]
                 outstanding = await store._read_external_wait(
                     correlation.request.scope, correlation.request.correlation_key
                 )

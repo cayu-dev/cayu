@@ -474,6 +474,13 @@ explicit `run()` loop logs each failing row once per failure kind until it
 recovers, drains all available pages, then waits `interval_s` between sweeps.
 Authorization failures and invalid discovery requests propagate.
 
+Any other error of one wait is the row failure `failed`, with the error's type in
+`error`: a turn that was cut off before it parked, and whose tools, environment or
+provider this process has changed or no longer has, is one. The wait stays pending
+and the others are serviced. `run()` tries such a wait again after 30 seconds, then after
+twice as long each time, up to an hour, and at once when the wait itself changes or the
+process restarts. When the store can't be read, the error is the host's and propagates.
+
 `recover_to_wait(registration, context=..., inactive_for_seconds=60)` uses the
 native recovery lease to reconstruct a committed assistant result interrupted
 before parking. It checks the original profile and current wait authorization,
