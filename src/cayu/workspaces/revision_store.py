@@ -36,9 +36,10 @@ if TYPE_CHECKING:
 #
 # Only a rename puts an entry into ``revisions`` or ``branches`` or takes it out, so
 # nothing is ever visible there half-made. The locks only tell a leftover of a dead process
-# from work in progress. A network disk can drop one while its owner still runs,
-# so no result depends on them: each entry has a name of its own, is renamed
-# away before it is deleted, and the files' digest decides what a revision is.
+# from work in progress. A network disk can drop one while its owner still runs, and some
+# container sandboxes don't share them, so no result depends on them: each entry has a
+# name of its own, is renamed away before it is deleted, and the files' digest decides
+# what a revision is.
 _FORMAT = "format-1"
 _FOLDERS = ("revisions", "staging", "locks")
 _RESERVED = (*_FOLDERS, "branches")
@@ -228,8 +229,11 @@ class LocalRevisionStore:
     async def delete_leftovers(self) -> LocalRevisionLeftovers:
         """Delete what killed processes left in staging.
 
-        An entry whose lock is held is in use and stays. On a network disk a running
-        process can lose its lock; call this there when nothing else uses the store.
+        An entry whose lock is held is in use and stays. Some container sandboxes
+        don't share these locks, and a network disk can drop one that is held. There, call
+        this only when nothing else uses the store: it can take away a copy in progress.
+        Its caller gets ``LocalRevisionRetryError``, or the error of its own ``prepare``,
+        and can call again.
         An entry that can't be deleted, such as files of another user, doesn't stop
         the others. Its error is raised at the end.
         """

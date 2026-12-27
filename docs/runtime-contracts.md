@@ -18823,15 +18823,17 @@ revision: the application decides what to delete. A store that a newer Cayu wrot
 another format is refused, and nothing in it changes.
 
 The store needs POSIX file operations; on Windows the constructor raises `RuntimeError`.
-Processes and containers that share the root exclude each other through lock files in
-the root itself.
+Processes that share the root see each other's copies in progress through lock files in
+the root itself. Some container sandboxes don't share these locks, and a network disk can
+drop one that is held. There, call `delete_leftovers()` only when nothing else uses the
+store: it can take away a copy in progress. Its caller gets `LocalRevisionRetryError`, or
+the error that its own `prepare` raises when its folder disappears, and can call again. No
+result depends on a lock, and what is already stored stays as it is.
 
 On a network disk the store doesn't promise more than the disk does:
 
-- A process that is cut off can lose its lock and go on. No result depends on a lock,
-  so the worst case is that `delete_leftovers()` takes away a live copy and its
-  `add_revision` raises `LocalRevisionRetryError`. Call `delete_leftovers()` there when
-  nothing else uses the store.
+- A process that is cut off can lose its lock and go on, so the rule for
+  `delete_leftovers()` holds on every network disk.
 - Another machine may see a new revision, or the end of a deleted one, only after its
   cached folder listing expires. "Not found" can be out of date for that long.
 - The second read of a folder can't notice another machine's write that this machine

@@ -40,6 +40,7 @@ def cooperative_path_lock(
     are in that folder and named by the path alone. Processes that share the
     folder then exclude each other even when their temporary directories or the
     device numbers of ``root`` differ, as in two containers with one volume.
+    Some container sandboxes and network disks don't share these locks.
     That folder has to exist: made here, it could appear in a place that was
     moved or deleted meanwhile.
     """
