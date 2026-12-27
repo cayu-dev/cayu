@@ -15553,6 +15553,12 @@ export type InboxNotice = {
      */
     agent?: string | null;
     /**
+     * Answer By
+     *
+     * When the question it asks expires; null when it never does.
+     */
+    answer_by?: string | null;
+    /**
      * Fields
      *
      * Its named values, in the application's order.
@@ -15684,7 +15690,8 @@ export type InboxRecovery = {
  * it also takes the question's ``answer``. ``dismiss`` settles a recovery item by
  * abandoning its session, or an approval or question whose session can't resume
  * by closing that session, and requires a ``reason``. ``keep`` and ``drop``
- * settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
+ * settle a knowledge proposal, and ``acknowledge`` a notice, or ``answer`` one that
+ * asks a question (with ``answer`` alone). An approval can
  * carry ``profile_adoption`` to settle after an upgrade changed the
  * application's execution profile.
  * An approval can carry ``knowledge_seen``, the ``digest`` of the
@@ -15772,9 +15779,15 @@ export type InboxSettleResponse = {
  * ``decided_by`` is ``None`` when the Runtime has no record of the person: a
  * knowledge proposal dropped or kept outside the inbox, or a request settled
  * under open local access. ``evidence`` is set only on a recovery settled on a
- * validated receipt.
+ * validated receipt, and ``answer`` only on a notice whose question was answered.
  */
 export type InboxSettlement = {
+    /**
+     * Answer
+     *
+     * The recorded answer to a notice's question: a person's text, to be shown as escaped text. Absent otherwise; a session keeps the answer to its own question.
+     */
+    answer?: string | null;
     /**
      * Decided At
      */

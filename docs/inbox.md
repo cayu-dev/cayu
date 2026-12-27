@@ -32,7 +32,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool; `approval` says what kind of action it is and why it was asked (see [What an approval is for](#what-an-approval-is-for)). | `approve`, `deny` |
 | `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
 | `recovery` | A tool call whose outcome is unknown after an interruption. `recovery` says what recovering it takes. | `recover`, when the call can be checked or has no effect record (see [Recovering a recovery item](#recovering-a-recovery-item)); `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)) |
-| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`), and its `role`, `agent`, `link` and `fields` (see [Who a notice is for, and what it is about](#who-a-notice-is-for-and-what-it-is-about)); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
+| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`), and its `role`, `agent`, `link` and `fields` (see [Who a notice is for, and what it is about](#who-a-notice-is-for-and-what-it-is-about)); `title` is the notice's title and `detail` its whole text. One that [asks a question](#asking-a-person-a-question) has it in `question`, its choices in `options` and its deadline in `notice.answer_by`. | `acknowledge`, or `answer` for one that asks a question |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
 When a role policy gives you read-and-decide access, recovery items stay visible
@@ -571,9 +571,15 @@ if notice.question_state == "answered":
 ```
 
 Without `choices` the answer is free text, and without `answer_by` the question never expires.
-`app.answer_notice(key, occurrence, text, by=...)` records an answer. The inbox, its counts and
-the CLI show an open question but don't take its answer: `decisions` is empty for it. Your
-application takes it, from people it has checked.
+
+A person answers it in the dashboard's inbox, with `cayu inbox answer ITEM_ID TEXT` (or
+`--option N`), or with `{"decision": "answer", "answer": "..."}` on the item's settle route, which
+records the signed-in person as `by`. Whoever may acknowledge a notice may answer one. The request
+takes only the answer: a `reason` or a task or review field is refused with 422, and so is text
+that isn't one of the choices. An answer that came too late gets 409: `already_settled` with who
+answered and what (`settlement.answer`, and in the message), `expired`, or `superseded` when the question was asked again, which is a new item. The
+same answer again replays. An application that takes answers on a page of its own calls
+`app.answer_notice(key, occurrence, text, by=...)`.
 
 `notice.question_state` says what came of the question:
 
@@ -594,7 +600,8 @@ application takes it, from people it has checked.
 - **The first answer counts.** The same answer again replays. Another one, or one to a question
   that was withdrawn, expired or replaced, raises `NoticeConflict`, which says so and holds the
   notice as recorded. Text that isn't one of the choices raises `ValueError`.
-- **Acknowledging a question is refused**: seeing it is no answer.
+- **Acknowledging a question is refused**: seeing it is no answer. Its item doesn't offer it, and the settle
+  route answers 409 `not_settleable`.
 - **Nothing announces that a question expired.** It is read from the clock, so your next pass sees
   it. An expired question leaves the inbox's list and `count_notices`; `list_notices` still
   returns it, and the inbox item, read by its id, is settled with the decision `expire`.
@@ -655,7 +662,7 @@ it records that the entry is still correct.
 | Status | Means |
 | --- | --- |
 | `pending` | Still waiting. `item` holds the item. |
-| `settled` | Decided. `settlement` holds the `decision` (`approve`, `deny`, `expire`, `answer`, `recover`, `keep` or `drop`), `decided_by`, `decided_at` and the optional `reason`. |
+| `settled` | Decided. `settlement` holds the `decision` (`approve`, `deny`, `expire`, `answer`, `recover`, `keep` or `drop`), `decided_by`, `decided_at` and the optional `reason`, and for a notice's question the recorded `answer`. |
 | `superseded` | Replaced before anyone decided it: an operator interrupt replaced the question, or the proposal was revised. |
 | `unavailable` | The state can't be read right now, for example while the Runtime is between recording a decision and publishing it. Read it again. |
 

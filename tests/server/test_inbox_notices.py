@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -79,6 +81,7 @@ def test_notices_are_listed_counted_and_acknowledged_once() -> None:
             "agent": None,
             "link": None,
             "fields": [],
+            "answer_by": None,
         }
         assert scan["decisions"] == ["acknowledge"] and scan["session_id"] is None
         assert quota["notice"]["severity"] == "info"
@@ -237,6 +240,7 @@ def test_a_notice_is_listed_by_role_with_its_details() -> None:
             "fields": [
                 {"name": "claimed", "type": "amount", "value": "1250.10", "currency": "USD"}
             ],
+            "answer_by": None,
         }
         assert _items(client, "operator-a", role="analyst", kind="approval") == []
         assert len(_items(client, "operator-a")) == 3
@@ -324,8 +328,10 @@ def test_a_question_is_shown_until_it_is_answered_or_expires(monkeypatch) -> Non
             _call(client, app.raise_notice, key, "Go on?", question=question)
         items = _items(client, "operator-a")
         assert [item["notice"]["key"] for item in items] == ["answered", "expired"]
-        # The application takes the answer; seeing the question settles nothing.
-        assert all(item["decisions"] == [] for item in items)
+        # Seeing the question settles nothing, so that isn't offered.
+        assert all(item["decisions"] == ["answer"] for item in items)
+        assert (items[0]["question"], items[0]["options"]) == ("Go on?", ["Yes", "No"])
+        assert items[0]["notice"]["answer_by"] == "2030-01-05T01:00:00Z"
         path = f"/api/inbox/{items[0]['id']}"
         acknowledged = _settle(client, items[0]["id"], "operator-a", decision="acknowledge")
         assert acknowledged.status_code == 409
@@ -412,3 +418,146 @@ def test_a_question_that_expires_between_two_pages_or_after_the_count_is_not_lis
         assert keys == ["a", "d"]
         counts = client.get("/api/inbox/counts", headers=_as("operator-a")).json()
         assert counts["counts"]["notice"] == 2
+
+
+def _answer(client: TestClient, item_id: str, text: str, person: str = "operator-a", **extra):
+    return _settle(client, item_id, person, decision="answer", answer=text, **extra)
+
+
+def test_a_person_answers_a_notices_question_once() -> None:
+    app = _app(notice_store=InMemoryNoticeStore())
+    question = NoticeQuestion(choices=("Yes", "No"))
+    with _client(app) as client:
+        _call(client, app.raise_notice, "limit", "Raise it?", question=question)
+        [item] = _items(client, "operator-a")
+
+        # Refused before anything is recorded: a text that is no choice, what only a session
+        # takes, and a name in the request.
+        assert "one of the question's choices" in _answer(client, item["id"], "Maybe").text
+        for extra in ({"reason": "Why"}, {"task_continuation": "claim"}, {"by": "someone"}):
+            assert _answer(client, item["id"], "Yes", **extra).status_code == 422
+        notice = _call(client, app.notice_store.get_notice, "limit")
+        assert notice.question_state == "open"
+
+        first = _answer(client, item["id"], "Yes")
+        assert first.status_code == 200 and first.json()["replayed"] is False
+        settlement = first.json()["item"]["settlement"]
+        assert (settlement["decision"], settlement["answer"]) == ("answer", "Yes")
+        assert settlement["decided_by"]["subject"] == "operator-a"
+        notice = _call(client, app.notice_store.get_notice, "limit")
+        assert (notice.answer.text, notice.answer.by) == ("Yes", "operator-a")
+        assert _items(client, "operator-a") == []
+
+        # The answer to the first request was lost: the same one gives what was recorded,
+        # also when someone else sends it.
+        for person in ("operator-a", "operator-b"):
+            again = _answer(client, item["id"], "Yes", person)
+            assert again.json() == {"replayed": True, "item": first.json()["item"]}
+        other = _answer(client, item["id"], "No", "operator-b")
+        assert other.status_code == 409
+        assert other.json()["detail"]["code"] == "already_settled"
+        # Whoever comes second learns which answer counts, in the message too.
+        assert other.json()["detail"]["message"] == 'This question was already answered: "Yes"'
+        assert other.json()["detail"]["item"]["settlement"] == settlement
+
+        # Used by the application, it still replays.
+        _call(client, app.resolve_notice, "limit")
+        assert _answer(client, item["id"], "Yes").json()["replayed"] is True
+
+
+def test_an_answer_that_no_longer_fits_says_why(monkeypatch) -> None:
+    clock = [datetime(2030, 1, 5, tzinfo=UTC)]
+    monkeypatch.setattr("cayu.notices._now", lambda: clock[0])
+    app = _app(notice_store=InMemoryNoticeStore())
+    soon = NoticeQuestion(answer_by=clock[0] + timedelta(hours=1))
+    with _client(app) as client:
+        for key in ("again", "expired", "withdrawn"):
+            _call(client, app.raise_notice, key, "Go on?", question=soon)
+        _call(client, app.raise_notice, "plain", "Look")
+        ids = {i["notice"]["key"]: i["id"] for i in _items(client, "operator-a")}
+        _call(client, app.raise_notice, "again", "Go on now?", question=soon)
+        _call(client, app.resolve_notice, "withdrawn", reason="The job ended.")
+        for key, code, message in (
+            ("again", "superseded", "The question was asked again as a new item; answer that one."),
+            (
+                "withdrawn",
+                "already_settled",
+                "The application withdrew this question. The job ended.",
+            ),
+        ):
+            refused = _answer(client, ids[key], "Yes")
+            assert refused.status_code == 409
+            detail = refused.json()["detail"]
+            assert (detail["code"], detail["message"]) == (code, message)
+        assert "asks no question" in _answer(client, ids["plain"], "Yes").text
+        withdrawn = client.get(f"/api/inbox/{ids['withdrawn']}", headers=_as("operator-a")).json()
+        assert withdrawn["settlement"]["reason"] == "The job ended."
+
+        # One moment before the deadline and at it.
+        clock[0] += timedelta(hours=1)
+        late = _answer(client, ids["expired"], "Yes")
+        assert late.status_code == 409 and late.json()["detail"]["code"] == "expired"
+        clock[0] -= timedelta(microseconds=1)
+        assert _answer(client, ids["expired"], "Yes").status_code == 200
+        [asked_again, _plain] = _items(client, "operator-a")
+        assert asked_again["id"] != ids["again"]
+        assert _answer(client, asked_again["id"], "Yes").status_code == 200
+
+
+@pytest.mark.parametrize("texts", [("Yes", "No"), ("Yes", "Yes")], ids=["different", "same"])
+def test_of_two_answers_at_once_one_counts_and_both_people_read_it(monkeypatch, texts) -> None:
+    app = _app(notice_store=InMemoryNoticeStore())
+    people = ("operator-a", "operator-b")
+    with _client(app) as client:
+        _call(client, app.raise_notice, "limit", "Raise it?", question=NoticeQuestion())
+        [item] = _items(client, "operator-a")
+        answer_notice, arrived, both = app.answer_notice, [], asyncio.Event()
+
+        async def together(*args, **kwargs):
+            # Both requests have read the question as open before either answer is recorded.
+            arrived.append(args)
+            if len(arrived) == len(people):
+                both.set()
+            await asyncio.wait_for(both.wait(), 30)
+            return await answer_notice(*args, **kwargs)
+
+        monkeypatch.setattr(app, "answer_notice", together)
+        with ThreadPoolExecutor(len(people)) as pool:
+            responses = list(
+                pool.map(
+                    lambda sent: _answer(client, item["id"], *sent), zip(texts, people, strict=True)
+                )
+            )
+        monkeypatch.undo()
+        answer = _call(client, app.notice_store.get_notice, "limit").answer
+        settlements = []
+        for response, text, person in zip(responses, texts, people, strict=True):
+            body = response.json()
+            if text == answer.text:
+                assert response.status_code == 200
+                assert body["replayed"] is (person != answer.by)
+                settlements.append(body["item"]["settlement"])
+            else:
+                assert response.status_code == 409
+                assert body["detail"]["message"].endswith(f': "{answer.text}"')
+                settlements.append(body["detail"]["item"]["settlement"])
+        assert settlements[0] == settlements[1]
+        assert settlements[0]["answer"] == answer.text
+        assert settlements[0]["decided_by"]["subject"] == answer.by
+
+
+def test_a_recorded_answer_is_redacted_and_quoted_in_a_refusal(monkeypatch) -> None:
+    app = _app(notice_store=InMemoryNoticeStore())
+    with _client(app) as client:
+        _call(client, app.raise_notice, "note", "What?", question=NoticeQuestion())
+        [item] = _items(client, "operator-a")
+        assert _answer(client, item["id"], "a hidden word\nerror: made up").status_code == 200
+        redact = app.redact_json
+        monkeypatch.setattr(
+            app,
+            "redact_json",
+            lambda value: value.replace("hidden", "***") if type(value) is str else redact(value),
+        )
+        detail = _answer(client, item["id"], "Other").json()["detail"]
+        assert detail["item"]["settlement"]["answer"] == "a *** word\nerror: made up"
+        assert detail["message"].endswith(': "a *** word\\nerror: made up"')

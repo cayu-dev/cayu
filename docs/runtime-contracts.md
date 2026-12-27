@@ -2394,7 +2394,7 @@ deployed application, workflow targets included, stay out of the receiver.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool, "notice_details"?: bool, "knowledge"?: bool, "knowledge_sequence"?: int or null, "knowledge_version"?: str or null, "knowledge_newest"?: int or null}` |
+| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool, "notice_details"?: bool, "notice_questions"?: bool, "knowledge"?: bool, "knowledge_sequence"?: int or null, "knowledge_version"?: str or null, "knowledge_newest"?: int or null}` |
 | `POST observations` | `{"observations": [observation, ...], "session_scope"?: {"session_id", "complete"}, "scan"?: {"cursor", "complete"}}`, at most 200 observations | `{"verify": [reference, ...]}`; other fields are the receiver's |
 | `GET references?after=&session_id=&limit=` | | `{"items": [reference, ...], "next_after": str or null}`, open requests ordered by `attention_id` |
 | `POST notices` | `{"notices": [notice, ...], "complete": bool}`, plus `"after": str or null` for a receiver that takes pages; at most 200 notices; sent only when `GET state` returned `"notices": true` | any JSON object |
@@ -2433,6 +2433,15 @@ application's own site, never the receiver's. Every `link` is an `https://` addr
 with one `/`, so a leading `/` tells the two apart: a receiver that doesn't know the
 application's address shows a path as text. Check a link again before showing it, and
 show where it leads. Configured secrets are redacted; a link that holds one is null.
+
+A receiver whose `GET state` also returns `"notice_questions": true` gets the key `"question"` on
+each notice: null, or `{"choices", "answer_by"}` for one that asks a person something. `choices` is
+a list of strings, empty when the answer is free text, and `answer_by` an ISO 8601 time or null.
+The question's words are the notice's title and text. The answer goes back as every decision does,
+as the person who gave it: `{"decision": "answer", "answer": "..."}` to
+`POST /api/inbox/{item_id}/settle`. Recording it wakes the repair loop. Any other receiver gets the
+notice without the key; the inbox item's `decisions` then holds `answer` and not `acknowledge`, so
+offer only the decisions an item lists.
 
 Notices carry no title or text; the receiver reads them from the
 inbox. Raising, resolving or acknowledging a notice wakes the repair loop.

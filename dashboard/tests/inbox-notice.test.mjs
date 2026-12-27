@@ -1,6 +1,11 @@
 import assert from "node:assert/strict"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { test } from "vite-plus/test"
 import { applicationPage } from "../src/lib/application-page.ts"
+import { PartsHostProvider } from "../src/parts/host.tsx"
+import { InboxCard } from "../src/parts/inbox/inbox-card.tsx"
 import { noticeFields, noticeLines, noticeLink } from "../src/parts/inbox/inbox-notice.ts"
 
 test("a notice card shows its title, and its text when it has one", () => {
@@ -79,4 +84,38 @@ test("a notice's values are shown exactly as recorded", () => {
     ],
   )
   assert.deepEqual(noticeFields(undefined), [])
+})
+
+test("a notice that asks a question takes an answer and offers no Acknowledge", () => {
+  const card = (options, decisions) =>
+    renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: new QueryClient() },
+        createElement(
+          PartsHostProvider,
+          { value: { now: () => 0, Link: () => null, inbox: { api: {}, decide: true } } },
+          createElement(InboxCard, {
+            item: {
+              id: "n",
+              kind: "notice",
+              title: "<b>Raise</b> it?",
+              question: "<b>Raise</b> it?",
+              options,
+              created_at: "2030-01-01T00:00:00Z",
+              decisions,
+              notice: { key: "k", occurrence: 1, severity: "info", fields: [] },
+            },
+          }),
+        ),
+      ),
+    )
+  const choices = card(["<i>Yes</i>", "No"], ["answer"])
+  assert.match(choices, /Needs your answer/)
+  assert.match(choices, /&lt;b&gt;Raise&lt;\/b&gt; it\?/)
+  assert.match(choices, /&lt;i&gt;Yes&lt;\/i&gt;/)
+  // With choices only one of them is taken, so nothing else can be typed; no reason either.
+  assert.doesNotMatch(choices, /Acknowledge|Type an answer|Or type|Decision options/)
+  assert.match(card([], ["answer"]), /Type an answer/)
+  assert.match(card([], ["acknowledge"]), /Acknowledge/)
 })

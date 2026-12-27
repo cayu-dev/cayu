@@ -14,6 +14,7 @@ import asyncio
 import getpass
 import html
 import json
+import re
 import secrets
 import shlex
 import shutil
@@ -25,7 +26,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 from cayu._notice_details import NoticeField, notice_role, sorted_by_field
 from cayu.cli._agent_commands import organization_words
@@ -243,11 +244,13 @@ def add_inbox_parser(subparsers: Any) -> None:
         "answer",
         help="Answer a pending question.",
         description=(
-            "Answer a question the agent asked (ask_user): with TEXT, or with --option N, "
+            "Answer a question the agent asked (ask_user), or one a notice asks: with TEXT, "
+            "or with --option N, "
             "one of the question's choices as `cayu inbox show` numbers them. The answer "
             "goes through the same settle and human-review flow as the dashboards and is "
             "recorded with you as its decider. Locally the session then continues in this "
-            "process until it pauses or ends."
+            "process until it pauses or ends. A notice's question continues no session; it "
+            "takes only the answer, and only one of its choices when it has any."
         ),
     )
     _add_item_options(answer)
@@ -1066,7 +1069,8 @@ async def _ask(args: argparse.Namespace, inbox: InboxClient) -> int:
             print()
         who = "Agent" if message.get("sender") == "agent" else "You"
         # Later lines are indented, so an answer can't print one that looks like the person's.
-        print(f"{who}: {_plain(message.get('text')).replace(chr(10), chr(10) + '    ')}")
+        said = f"{who}: {_plain(message.get('text'))}".split("\n")
+        print("\n    ".join(part for line in said for part in _wrapped(line, 4, sys.stdout)))
     if failed:
         print("error: the agent didn't answer; ask again.", file=sys.stderr)
         return 1
@@ -1133,7 +1137,8 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             "`cayu inbox dismiss` dismisses recovery items, approvals and questions; "
             f"this item is a {item.get('kind')}.",
         )
-    if decision == "answer" and item.get("kind") != "question":
+    asks = item.get("kind") == "notice" and item.get("question") is not None
+    if decision == "answer" and item.get("kind") != "question" and not asks:
         raise InboxClientError(
             "not_a_question",
             f"`cayu inbox answer` answers questions; this item is a {item.get('kind')}.",
@@ -1154,6 +1159,12 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         raise InboxClientError(
             "not_an_approval",
             f"`cayu inbox {decision}` settles tool approvals; this item is a {item.get('kind')}.",
+        )
+    if asks and decision == "acknowledge":
+        raise InboxClientError(
+            "asks_a_question",
+            "This notice asks a question: answer it with `cayu inbox answer`.",
+            item=state,
         )
     body: dict[str, Any] = {"decision": decision}
     review: dict[str, Any] | None = None
@@ -1178,6 +1189,8 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         review = await _decision_review(args, inbox, item, decision)
         if review is not None:
             body["review_reference"] = review["reference"]
+    # An answer to a notice continues no session.
+    continuing = decision in _CONTINUING and not asks
     grant = _grant_request(args) if decision == "approve" else None
     answer = (
         await inbox.settle(args.item_id, body)
@@ -1196,14 +1209,12 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             f"recorded as {decision}. Read it with `cayu inbox show` and try again.",
             item=settled or None,
         )
-    if inbox.where == "local" and decision in _CONTINUING and args.output_format != "json":
+    if inbox.where == "local" and continuing and args.output_format != "json":
         print(
             f"Recorded. Session {_plain(item.get('session_id'))} continues in this process...",
             file=sys.stderr,
         )
-    session_status = (
-        None if decision not in _CONTINUING else await inbox.after_settle(item.get("session_id"))
-    )
+    session_status = await inbox.after_settle(item.get("session_id")) if continuing else None
     if args.output_format == "json":
         _print_json(
             {
@@ -1233,13 +1244,13 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         "acknowledge": "Acknowledged",
     }[decision]
     again = " (already recorded)" if answer.get("replayed") is True else ""
-    print(f"{done} {args.item_id}{again}" + (f" as {_plain(who)}." if who else "."))
+    _print_own(f"{done} {args.item_id}{again}" + (f" as {_plain(who)}." if who else "."))
     if decision in {"approve", "deny"} and (calls := _settled_calls(item, review)) is not None:
-        print(calls)
+        print("\n".join(_listed_lines(calls, indent=0)))
     if grant is not None:
-        print(_remembered(answer.get("grant")))
+        _print_own(_remembered(answer.get("grant")))
     if session_status is not None:
-        print(f"Session {_plain(item.get('session_id'))} is {session_status}.")
+        _print_own(f"Session {_plain(item.get('session_id'))} is {session_status}.")
     return 0
 
 
@@ -1492,6 +1503,7 @@ def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) ->
             ("for role", notice.get("role")),
             ("about", notice.get("agent")),
             ("link", _link_text(notice.get("link"))),
+            ("answer by", notice.get("answer_by")),
             ("fields", "\n".join(_field_texts(item)) or None),
             ("tool", item.get("tool_name")),
             ("command", _command_summary_text(item.get("command_summary"))),
@@ -1515,6 +1527,7 @@ def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) ->
         evidence = settlement.get("evidence")
         rows += [
             ("decision", settlement.get("decision")),
+            ("answer", settlement.get("answer")),
             ("decided by", decided_by.get("subject")),
             ("decided at", settlement.get("decided_at")),
             ("reason", settlement.get("reason")),
@@ -1528,36 +1541,70 @@ def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) ->
         ]
     width = max(len(name) for name, _ in rows)
     for name, value in rows:
-        if value is not None and name in _WRITTEN_ROWS:
+        if value is None:
+            continue
+        if name in _LISTING_ROWS:
+            lines = _listed_lines(value, indent=width + 2)
+        else:
             lines = _own_lines(value, indent=width + 2)
-            print(f"{name.ljust(width)}  " + ("\n" + " " * (width + 2)).join(lines))
-        elif value is not None:
-            # A value of several lines (the numbered options) keeps its column.
-            print(f"{name.ljust(width)}  " + _plain(value).replace("\n", "\n" + " " * (width + 2)))
+        print(f"{name.ljust(width)}  " + ("\n" + " " * (width + 2)).join(lines))
 
 
-# Rows whose text an Agent, its model or a person wrote.
-_WRITTEN_ROWS = {"title", "detail", "question", "reason"}
+# A row holds text that an Agent, its model, its application or a person wrote, unless it is
+# named here: these are lists whose line breaks are the CLI's own.
+_LISTING_ROWS = frozenset({"fields", "options", "taint from", "decides", "relies on"})
+_ONE_WORD = re.compile(r"[!-~]+")
 
 
-def _own_lines(value: object, *, indent: int) -> list[str]:
+def _wrapped(line: str, indent: int, stream: TextIO) -> list[str]:
+    """One line of text in pieces that fit the terminal; whole when ``stream`` isn't one.
+
+    The terminal would start the rest of a long line at the left edge, where it can pass for
+    a line of the CLI's own. A word of visible ASCII is never cut, whatever its length: it may
+    be an id or a digest that a person copies into a command, and a line of the CLI's own has
+    a blank, so its rest can't pass for one.
+    """
+
+    if not stream.isatty():
+        return [line]
+    room = max(20, shutil.get_terminal_size().columns - indent - 2)
+    pieces = [""]
+    for word in re.findall(r"\S+|\s", line.expandtabs(1)):
+        # Anything else is cut where it must be, for a character can look like a blank.
+        whole = _columns(word) <= room or _ONE_WORD.fullmatch(word)
+        for part in [word] if whole else textwrap.wrap(word, room // 2, break_on_hyphens=False):
+            if pieces[-1] and _columns(pieces[-1] + part) > room:
+                pieces.append("")
+            pieces[-1] += part
+    return pieces
+
+
+def _own_lines(value: object, *, indent: int, stream: TextIO | None = None) -> list[str]:
     """Written text, with every line after its first marked, so that none can pass for a row
-    or a call of its own. On a terminal it is wrapped here: the terminal would start the rest
-    of a long line at the left edge, unmarked."""
+    or a call of its own."""
 
-    lines = _plain(value).split("\n")
-    if sys.stdout.isatty():
-        # A character takes up to two columns.
-        room = max(20, shutil.get_terminal_size().columns - indent - 2)
-        lines = [
-            part
-            for line in lines
-            for part in textwrap.wrap(
-                line.expandtabs(1), room if line.isascii() else room // 2, drop_whitespace=False
-            )
-            or [""]
-        ]
+    lines = [
+        part
+        for line in _plain(value).split("\n")
+        for part in _wrapped(line, indent, stream or sys.stdout)
+    ]
     return [lines[0], *(f"| {line}" for line in lines[1:])]
+
+
+def _listed_lines(value: object, *, indent: int) -> list[str]:
+    """A list of the CLI's own, one entry a line, with the rest of a long entry marked."""
+
+    return [
+        line if index == 0 else f"| {line}"
+        for entry in _plain(value).split("\n")
+        for index, line in enumerate(_wrapped(entry, indent, sys.stdout))
+    ]
+
+
+def _print_own(text: str, *, first: str = "", rest: str = "    ") -> None:
+    """Print a line that ends in written text, with its later lines indented and marked."""
+
+    print(first + ("\n" + rest).join(_own_lines(text, indent=len(rest))))
 
 
 def _command_summary_text(summary: Any) -> str | None:
@@ -1605,7 +1652,7 @@ def _relied_on_text(relied: Any) -> str | None:
         gaps = [gap for gap in relied.get("incomplete_because") or () if gap != "withheld"]
         if gaps or not withheld:
             lines.append("may be incomplete" + (f": {', '.join(gaps)}" if gaps else ""))
-    return "\n".join(lines)
+    return "\n".join(line.replace("\n", " ") for line in lines)
 
 
 def _numbered(options: Any) -> str | None:
@@ -1632,37 +1679,39 @@ def _print_arguments(
                 "Configure one, such as ToolArgumentReview, to show selected arguments."
             )
         elif review_error is not None:
-            print(f"Arguments are not shown: {_plain(str(review_error))}")
+            _print_own(f"Arguments are not shown: {review_error}")
         else:
             print("Arguments are not shown.")
         return
-    print(f"Review ({review.get('status')}): {_plain(review.get('guidance'))}")
+    _print_own(f"Review ({review.get('status')}): {_plain(review.get('guidance'))}")
     fields = review.get("fields") or ()
     if fields:
         print("Arguments the policy shows:")
         for display in fields:
-            print(f"  {_plain(display.get('label'))}: {_continued(display.get('text'))}")
+            text = f"{_plain(display.get('label'))}: {_review_text(display.get('text'))}"
+            _print_own(text, first="  ")
     elif review.get("status") == "permitted":
         print("The policy shows no arguments for this call.")
     calls = review.get("calls") or ()
     if calls:
         print("Calls this decision covers:")
         for call in map(_inbox_call, calls):
-            print(f"  {_plain(call['tool_name'] or _UNNAMED_CALL)}: {_plain(call['on_grant'])}")
+            text = f"{_plain(call['tool_name'] or _UNNAMED_CALL)}: {_plain(call['on_grant'])}"
+            _print_own(text, first="  ")
     for long_field in review.get("long_fields") or ():
         key = str(long_field.get("key"))
         read = long_text.get(key)
         label = _plain(long_field.get("label"))
         if read is None:
-            print(
+            _print_own(
                 f"{label} is shown only in part ({long_field.get('characters')} characters); "
                 "run with --full to read it whole."
             )
         elif read.get("status") == "permitted":
-            print(f"{label}, whole:")
-            print(f"    | {_continued(read.get('text'))}")
+            _print_own(f"{label}, whole:")
+            _print_own(_review_text(read.get("text")), first="    | ")
         else:
-            print(f"{label} can't be read whole ({read.get('status')}).")
+            _print_own(f"{label} can't be read whole ({read.get('status')}).")
 
 
 def _approval_marks(item: dict[str, Any]) -> str:
@@ -1696,7 +1745,7 @@ def _approval_rows(
         ("effect", approval.get("tool_effect")),
         ("asked by", approval.get("policy")),
         ("taint", ", ".join(map(str, approval.get("matched_taint_labels") or ())) or None),
-        ("taint from", "\n".join(sources) or None),
+        ("taint from", "\n".join(source.replace("\n", " ") for source in sources) or None),
         ("decides", _decided_calls(item, review)),
     ]
 
@@ -1819,13 +1868,6 @@ def _summary(item: dict[str, Any]) -> str:
     return text if len(text) <= _CELL_MAX_CHARS else text[: _CELL_MAX_CHARS - 3] + "..."
 
 
-def _continued(value: object) -> str:
-    """A review value whose later lines are marked as its own, so a value can't print lines
-    that look like other arguments the policy shows."""
-
-    return _review_text(value).replace("\n", "\n    | ")
-
-
 def _local_reviewer() -> str:
     try:
         return f"local:{getpass.getuser()}"
@@ -1863,9 +1905,34 @@ def _print_table(headers: tuple[str, ...], rows: list[dict[str, Any]]) -> None:
         max(len(header), *(len(row[index]) for row in rendered))
         for index, header in enumerate(headers)
     ]
-    print("  ".join(header.upper().ljust(widths[index]) for index, header in enumerate(headers)))
-    for row in rendered:
-        print("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)).rstrip())
+    for row in ([header.upper() for header in headers], *rendered):
+        for line in _table_lines([v.ljust(widths[i]) for i, v in enumerate(row)]):
+            print(line)
+
+
+def _table_lines(cells: list[str]) -> list[str]:
+    """One row of a table. A row wider than the terminal goes on in marked lines, so that no
+    cell's text starts at the left edge, where it can pass for a row."""
+
+    whole = "  ".join(cells).rstrip()
+    if len(_wrapped(whole, 0, sys.stdout)) == 1:
+        return [whole]
+    lines, room = [""], shutil.get_terminal_size().columns
+    for padded in cells:
+        cell = padded.rstrip()
+        for part in _wrapped(cell, 2, sys.stdout):
+            joined = f"{lines[-1]}  {part}" if lines[-1] else part
+            if lines[-1] and _columns(joined) > room:
+                lines.append(f"| {part}")
+            else:
+                lines[-1] = joined
+        lines[-1] = lines[-1] + " " * (len(padded) - len(cell))
+    return [line.rstrip() for line in lines]
+
+
+def _columns(text: str) -> int:
+    # Outside ASCII a character takes up to two columns.
+    return len(text) if text.isascii() else 2 * len(text)
 
 
 def _print_json(payload: dict[str, Any]) -> None:
@@ -1882,17 +1949,19 @@ def _render_error(
     if getattr(args, "output_format", "table") == "json":
         _print_json({"error": {"code": code, "message": message}, "item": item})
         return
-    print(f"error: {_plain(message)}", file=sys.stderr)
+    # A message can quote what a person or an application wrote, such as a recorded answer.
+    lines = _own_lines(f"error: {message}", indent=4, stream=sys.stderr)
+    print("\n    ".join(lines), file=sys.stderr)
     settlement = (item or {}).get("settlement")
     if isinstance(settlement, dict) and settlement.get("decision") == "expire":
         print(f"It expired at {_plain(settlement.get('decided_at'))}.", file=sys.stderr)
     elif isinstance(settlement, dict):
         who = (settlement.get("decided_by") or {}).get("subject") or "someone"
-        print(
-            f"It was settled: {_plain(settlement.get('decision'))} by {_plain(who)} at "
-            f"{_plain(settlement.get('decided_at'))}.",
-            file=sys.stderr,
+        settled = (
+            f"It was settled: {settlement.get('decision')} by {who} at "
+            f"{settlement.get('decided_at')}."
         )
+        print("\n    ".join(_own_lines(settled, indent=4, stream=sys.stderr)), file=sys.stderr)
 
 
 def _remembered(view: Any) -> str:

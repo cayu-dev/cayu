@@ -210,7 +210,9 @@ export function InboxCard({
     item.kind === "approval" && settleItem.variables && isProfileChangedConflict(settleItem.error)
       ? settleItem.variables
       : null
-  const { icon: kindIcon, label } = KIND[item.kind]
+  // A notice that asks a question is answered like one, with its choices when it has any.
+  const asks = item.kind === "notice" && item.decisions.includes("answer")
+  const { icon: kindIcon, label } = KIND[asks ? "question" : item.kind]
   const busy =
     mutationBlocked ||
     !available ||
@@ -221,6 +223,49 @@ export function InboxCard({
   let body: ReactNode
   let actions: ReactNode
   const marks = item.kind === "approval" ? approvalMarks(item) : null
+  const options = item.options ?? []
+  const answering = (
+    <div className="w-full space-y-2">
+      {options.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {options.map((o) => (
+            <Button
+              key={o}
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => decide("answer", { answer: o })}
+            >
+              {o}
+            </Button>
+          ))}
+        </div>
+      )}
+      {!(asks && options.length > 0) && (
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (answer.trim()) decide("answer", { answer: answer.trim() })
+          }}
+        >
+          <label htmlFor={`answer-${item.id}`} className="sr-only">
+            Your answer
+          </label>
+          <input
+            id={`answer-${item.id}`}
+            value={answer}
+            onChange={(e) => setAnswer(e.target.value)}
+            placeholder={options.length ? "Or type an answer" : "Type an answer"}
+            className="h-7 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus:border-ring"
+          />
+          <Button size="sm" variant="secondary" type="submit" disabled={busy || !answer.trim()}>
+            Send
+          </Button>
+        </form>
+      )}
+    </div>
+  )
   if (item.kind === "approval") {
     const calls = decidedCalls(item)
     body = (
@@ -299,46 +344,7 @@ export function InboxCard({
     )
   } else if (item.kind === "question") {
     body = <p className="leading-relaxed">{item.question}</p>
-    actions = (
-      <div className="w-full space-y-2">
-        {(item.options ?? []).length > 0 && (
-          <div className="flex flex-wrap gap-2">
-            {item.options?.map((o) => (
-              <Button
-                key={o}
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => decide("answer", { answer: o })}
-              >
-                {o}
-              </Button>
-            ))}
-          </div>
-        )}
-        <form
-          className="flex gap-2"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (answer.trim()) decide("answer", { answer: answer.trim() })
-          }}
-        >
-          <label htmlFor={`answer-${item.id}`} className="sr-only">
-            Your answer
-          </label>
-          <input
-            id={`answer-${item.id}`}
-            value={answer}
-            onChange={(e) => setAnswer(e.target.value)}
-            placeholder={(item.options ?? []).length ? "Or type an answer" : "Type an answer"}
-            className="h-7 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus:border-ring"
-          />
-          <Button size="sm" variant="secondary" type="submit" disabled={busy || !answer.trim()}>
-            Send
-          </Button>
-        </form>
-      </div>
-    )
+    actions = answering
   } else if (item.kind === "notice") {
     const [heading, text] = noticeLines(item)
     const link = item.notice?.link
@@ -382,7 +388,9 @@ export function InboxCard({
         )}
       </>
     )
-    actions = (
+    actions = asks ? (
+      answering
+    ) : (
       <Button
         size="sm"
         disabled={busy || !item.decisions.includes("acknowledge")}
@@ -619,7 +627,12 @@ export function InboxCard({
         {item.kind !== "approval" && item.arguments_unavailable_reason === "quarantined" && (
           <p className="text-xs text-muted-foreground">{QUARANTINED_NOTE}</p>
         )}
-        {!decided && item.kind !== "recovery" && (
+        {asks && item.notice?.answer_by && !decided && (
+          <p className="text-xs text-muted-foreground">
+            Answer by {new Date(item.notice.answer_by).toLocaleString()}
+          </p>
+        )}
+        {!decided && item.kind !== "recovery" && !asks && (
           <details className="text-xs" open={override || !!argumentError}>
             <summary className="cursor-pointer text-muted-foreground">Decision options</summary>
             <div className="mt-3 space-y-3">

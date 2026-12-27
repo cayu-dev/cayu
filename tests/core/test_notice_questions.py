@@ -528,6 +528,28 @@ async def test_an_expired_question_is_not_handed_over(clock) -> None:
         await app.aclose()
 
 
+async def test_a_receiver_that_takes_questions_gets_the_choices_and_the_deadline(clock) -> None:
+    store = InMemoryNoticeStore()
+    await _ask(store)
+    await store.raise_notice("plain", "Look")
+    app = CayuApp(enable_logging=False, notice_store=store)
+    asked = {"choices": list(ASK.choices), "answer_by": DEADLINE.isoformat().replace("+00:00", "Z")}
+    try:
+        for state, sent in ({"notice_questions": True}, [asked, None]), ({}, ["-", "-"]):
+            posted: list[dict] = []
+            handoff = HumanAttentionHandoff(_receiver(posted, [], {"notices": True, **state}))
+            handoff.bind(app)
+            await handoff.reconcile_once()
+            assert [n.get("question", "-") for body in posted for n in body["notices"]] == sent
+        # An answer wakes the loop, and the next pass closes the item.
+        posted.clear()
+        await app.answer_notice("limit", 1, ASK.choices[0], by="person")
+        await handoff.reconcile_once()
+        assert [n["key"] for body in posted for n in body["notices"]] == ["plain"]
+    finally:
+        await app.aclose()
+
+
 def _after_call(held: set[str], body: dict) -> set[str]:
     """What a receiver holds after one call, as docs/runtime-contracts.md has it."""
 

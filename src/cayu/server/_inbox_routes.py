@@ -634,11 +634,12 @@ def _knowledge_item(
 
 def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
     text = None if notice.text is None else cayu_app.redact_json(notice.text)
+    title, question = cayu_app.redact_json(notice.title), notice.question
     return InboxItem(
         id=inbox_notice_item_id(notice.key, notice.occurrence),
         kind="notice",
         created_at=notice.raised_at,
-        title=cayu_app.redact_json(notice.title),
+        title=title,
         # The whole text: a notice is one bounded record (``NOTICE_RECORD_MAX_BYTES``).
         detail=text,
         notice=InboxNotice(
@@ -646,9 +647,11 @@ def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
             occurrence=notice.occurrence,
             severity=notice.severity,
             **shown_details(notice, cayu_app.redact_json),
+            answer_by=None if question is None else question.answer_by,
         ),
-        # A question takes an answer, through ``app.answer_notice``.
-        decisions=[] if notice.question is not None else list(INBOX_DECISIONS["notice"]),
+        question=None if question is None else title,
+        options=[] if question is None else [cayu_app.redact_json(c) for c in question.choices],
+        decisions=["acknowledge" if question is None else "answer"],
     )
 
 
@@ -671,6 +674,7 @@ def _notice_state(
     elif notice.acknowledged_at is not None:
         settlement = InboxSettlement(
             decision="acknowledge" if notice.answer is None else "answer",
+            answer=None if notice.answer is None else cayu_app.redact_json(notice.answer.text),
             reason=notice.acknowledged_reason,
             decided_by=None
             if notice.acknowledged_by is None
@@ -678,7 +682,11 @@ def _notice_state(
             decided_at=notice.acknowledged_at,
         )
     else:
-        settlement = InboxSettlement(decision="resolve", decided_at=notice.resolved_at)
+        settlement = InboxSettlement(
+            decision="resolve",
+            reason=cayu_app.redact_json(notice.resolved_reason),
+            decided_at=notice.resolved_at,
+        )
     return InboxItemState(id=item_id, kind="notice", status="settled", settlement=settlement)
 
 
@@ -2669,7 +2677,9 @@ def inbox_operations(
         auth_context: AuthContext | None,
     ) -> InboxSettleResponse:
         if body.decision not in INBOX_DECISIONS["notice"]:
-            raise HTTPException(status_code=422, detail="A notice accepts acknowledge.")
+            raise HTTPException(status_code=422, detail="A notice accepts acknowledge or answer.")
+        if body.decision == "answer":
+            return await answer_notice_item(locator, state, body, auth_context)
         if state.status == "settled" and state.settlement is not None:
             if state.settlement.decision == "acknowledge":
                 return InboxSettleResponse(replayed=True, item=state)
@@ -2700,6 +2710,52 @@ def inbox_operations(
         if current is None:
             raise HTTPException(status_code=404, detail=_NOT_FOUND)
         return InboxSettleResponse(replayed=False, item=current)
+
+    async def answer_notice_item(
+        locator: _NoticeLocator,
+        state: InboxItemState,
+        body: InboxSettleRequest,
+        auth_context: AuthContext | None,
+    ) -> InboxSettleResponse:
+        """Record an answer; the store decides whether this occurrence still takes one."""
+
+        extra = (body.reason, body.task_worker_id, body.task_continuation, body.review_reference)
+        if any(value is not None for value in extra):
+            # Only a waiting session's question takes these: refused rather than dropped.
+            raise HTTPException(status_code=422, detail="A notice takes only the answer itself.")
+        assert body.answer is not None
+        by = None if auth_context is None else auth_context.subject
+        try:
+            answered = await cayu_app.answer_notice(
+                locator.key, locator.occurrence, body.answer, by=by
+            )
+        except NoticeConflict as exc:
+            current = await notice_state(locator)
+            if current is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
+            if current.status == "pending":
+                detail = "This notice asks no question; it accepts acknowledge."
+                raise HTTPException(status_code=422, detail=detail) from exc
+            if current.status == "superseded":
+                message = "The question was asked again as a new item; answer that one."
+                raise _conflict("superseded", message, current) from exc
+            ended = current.settlement
+            expired = ended is not None and ended.decision == "expire"
+            code = "expired" if expired else "already_settled"
+            message = cayu_app.redact_json(str(exc))
+            if ended is not None and ended.answer is not None:
+                # Quoted as JSON, so what a person wrote stays on one line and apart from ours.
+                recorded_text = json.dumps(ended.answer, ensure_ascii=False)
+                message = f"{message.rstrip('.')}: {recorded_text}"
+            raise _conflict(code, message, current) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # From the notice as recorded, so what the application does next doesn't hide it.
+        recorded = _notice_state(answered, locator, cayu_app)
+        assert recorded is not None
+        # Read as open and yet somebody else's: theirs was recorded just before this one.
+        first = answered.answer is not None and answered.answer.by != by
+        return InboxSettleResponse(replayed=state.status == "settled" or first, item=recorded)
 
     async def tail_items(
         phase: _Phase,
@@ -3210,7 +3266,7 @@ def register_inbox_routes(
         description=(
             "Settle one item as the authenticated caller: approve (optionally with "
             "changed arguments) or deny an approval, answer a question, keep or drop a "
-            "knowledge proposal, acknowledge a notice. Returns once the Runtime durably "
+            "knowledge proposal, acknowledge a notice or answer the question it asks. Returns once the Runtime durably "
             "accepted the decision; the agent carries on in the background. Repeating the exact decision returns "
             "the recorded settlement with `replayed: true`. Any other settle of a settled, "
             "replaced or expired item gets 409 with the item's current state."

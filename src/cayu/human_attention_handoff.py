@@ -824,13 +824,20 @@ class HumanAttentionHandoff:
                 app,
                 paged=state.get("notice_pages") is True,
                 detailed=state.get("notice_details") is True,
+                questions=state.get("notice_questions") is True,
             )
         except BaseException:
             self._notices_pending = True
             raise
 
     async def _hand_off_notices(
-        self, receiver: HumanAttentionReceiver, app: CayuApp, *, paged: bool, detailed: bool
+        self,
+        receiver: HumanAttentionReceiver,
+        app: CayuApp,
+        *,
+        paged: bool,
+        detailed: bool,
+        questions: bool,
     ) -> bool:
         """Hand the receiver the open notices in key order; whether that was all of them.
 
@@ -838,7 +845,8 @@ class HumanAttentionHandoff:
         ``after`` up to its last one, or to the end when ``complete``; the last non-empty
         page carries ``complete``. Unpaged, one call holds the first page, and
         ``complete`` is true only when that is every open notice. ``detailed`` adds each
-        one's role, agent, link and fields, which a receiver that doesn't know them refuses.
+        one's role, agent, link and fields, which a receiver that doesn't know them refuses,
+        and ``questions`` what it asks.
         """
 
         from cayu._notice_details import shown_details
@@ -854,10 +862,14 @@ class HumanAttentionHandoff:
             return parsed is None or parsed[1] != PERSON_CONFIRMED_REASON
 
         def details(notice: Notice) -> dict[str, Any]:
-            if not detailed:
-                return {}
-            shown = shown_details(notice, app.redact_json)
-            return {**shown, "fields": [field.model_dump() for field in shown["fields"]]}
+            sent: dict[str, Any] = {}
+            if detailed:
+                shown = shown_details(notice, app.redact_json)
+                sent = {**shown, "fields": [field.model_dump() for field in shown["fields"]]}
+            if questions:
+                asked = notice.question
+                sent["question"] = asked and app.redact_json(asked.model_dump(mode="json"))
+            return sent
 
         store = app.notice_store
         assert store is not None

@@ -367,11 +367,15 @@ export interface InboxNotice {
     value: string
     currency: string | null
   }[]
+  /** When the question it asks expires. An item that takes `answer` asks one. */
+  answer_by?: string | null
 }
 
 export interface InboxSettlement {
   reason: string | null
   decision: InboxSettledDecision
+  /** The recorded answer to a notice's question, a person's text; absent otherwise. */
+  answer?: string
   /** `null` when the Runtime has no record of the person. */
   decided_by: { subject: string; tenant: string | null; source: string | null } | null
   decided_at: string | null
