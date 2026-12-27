@@ -3827,6 +3827,7 @@ def test_sync_binding_releases_extracted_member_buffer_before_its_capacity_lease
                 archive,
                 staging_capacity=capacity,
                 transient_reserved=False,
+                publication=bindings_module.SyncPublication(recognizes=False),
             )
         finally:
             archive.close()

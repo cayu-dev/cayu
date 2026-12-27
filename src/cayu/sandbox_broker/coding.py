@@ -834,7 +834,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     revision-aware: a source file changed outside the sandbox after copy-in
     fails finalization with a conflict.
 
-    ``pattern``, ``delete_missing``, ``source_conflict_policy`` and
+    ``pattern``, ``copy_back_pattern``, ``delete_missing``, ``source_conflict_policy`` and
     ``copy_back_scope`` are ``SyncBinding``'s own options and go to each
     session's binding; only the default conflict policy differs from its.
     ``source_conflict_policy="overwrite"`` publishes over a source file changed
@@ -843,7 +843,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     unchanged keeps the source's change, but when the sandbox's files can't be
     measured, every file ``pattern`` matches is copied back. ``pattern`` limits both directions: the
     sandbox gets only the files it matches, and a file the session writes
-    outside it is not published. It must match every dependency input of a
+    outside it is not published, unless ``copy_back_pattern`` selects what
+    comes back. ``pattern`` must match every dependency input of a
     ``toolchain_profile``, and each ``package.json`` and ``.npmrc`` of its npm
     projects. A coding-product run needs the defaults of all but
     ``copy_back_scope``, and a ``sync_back`` other than ``"never"``.
@@ -992,6 +993,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         transfer_limits: SandboxWorkspaceTransferLimits | None = None,
         sync_back: Literal["always", "on_success", "never"] = "on_success",
         pattern: str = "**/*",
+        copy_back_pattern: str | None = None,
         delete_missing: bool = True,
         source_conflict_policy: SyncSourceConflictPolicy = "require_revision",
         copy_back_scope: SyncCopyBackScope = "changed",
@@ -1051,6 +1053,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         # The binding's own rules for its options, once, before any allocation.
         copy_back = SyncBinding(
             pattern=validate_list_pattern(pattern),
+            copy_back_pattern=copy_back_pattern,
             max_file_bytes=transfer_limits.max_file_bytes,
             max_total_bytes=transfer_limits.max_total_bytes,
             sync_back=sync_back,
@@ -1117,6 +1120,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.transfer_limits = transfer_limits
         self.sync_back = sync_back
         self.pattern = copy_back.pattern
+        self.copy_back_pattern = copy_back.copy_back_pattern
         self.delete_missing = copy_back.delete_missing
         self.source_conflict_policy: SyncSourceConflictPolicy = copy_back.source_conflict_policy
         self.copy_back_scope: SyncCopyBackScope = copy_back.copy_back_scope
@@ -1179,6 +1183,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             else self.transfer_limits,
             "sync_back": self.sync_back,
             "pattern": self.pattern,
+            "copy_back_pattern": self.copy_back_pattern,
             "delete_missing": self.delete_missing,
             "source_conflict_policy": self.source_conflict_policy,
             "copy_back_scope": self.copy_back_scope,
@@ -1938,6 +1943,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             clean_target="always",
             sync_back=self.sync_back,
             pattern=self.pattern,
+            copy_back_pattern=self.copy_back_pattern,
             delete_missing=self.delete_missing,
             source_conflict_policy=self.source_conflict_policy,
             copy_back_scope=self.copy_back_scope,
@@ -2149,11 +2155,12 @@ async def _admit_toolchain(runner: BrokeredSandboxRunner, profile: CodingToolcha
 
 def _non_default_copy_options(
     factory: BrokeredSandboxCodingEnvironmentFactory,
-) -> dict[str, str | bool]:
+) -> dict[str, str | bool | None]:
     """The binding's options this factory was given another value for than its default."""
 
-    defaults: dict[str, str | bool] = {
+    defaults: dict[str, str | bool | None] = {
         "pattern": "**/*",
+        "copy_back_pattern": None,
         "delete_missing": True,
         "source_conflict_policy": "require_revision",
         "copy_back_scope": "changed",

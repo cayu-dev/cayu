@@ -26,6 +26,7 @@ from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 
 _OPTIONS: list[dict[str, Any]] = [
     {"pattern": "docs/**"},
+    {"copy_back_pattern": "docs/**"},
     {"delete_missing": False},
     {"source_conflict_policy": "overwrite"},
     {"copy_back_scope": "all"},
@@ -181,6 +182,20 @@ def test_a_pattern_limits_what_goes_in_and_what_comes_back(tmp_path: Path) -> No
     assert (source / "removed.txt").read_text() == "given\n"
 
 
+def test_a_copy_back_pattern_limits_only_what_comes_back(tmp_path: Path) -> None:
+    source = _project(tmp_path)
+
+    async def work(workspace) -> None:
+        await _edit_and_remove(workspace)
+        await workspace.write_bytes("docs/guide.md", b"session\n")
+
+    _session(FakeBroker(tmp_path / "cloud"), source, work, copy_back_pattern="docs/**")
+
+    assert (source / "docs" / "guide.md").read_text() == "session\n"
+    assert (source / "edited.txt").read_text() == "given\n"
+    assert (source / "removed.txt").read_text() == "given\n"
+
+
 def test_a_reused_sandbox_starts_from_the_source_with_overwrite(tmp_path: Path) -> None:
     source = _project(tmp_path)
     broker = FakeBroker(tmp_path / "cloud")
@@ -221,6 +236,7 @@ def test_a_reused_sandbox_starts_from_the_source_with_overwrite(tmp_path: Path) 
         ({"pattern": " "}, ValueError, "pattern"),
         ({"pattern": "../other/**"}, ValueError, "inside the workspace"),
         ({"pattern": "[z-a]*"}, re.error, "bad character range"),
+        ({"copy_back_pattern": "[z-a]*"}, re.error, "bad character range"),
     ],
 )
 def test_an_invalid_option_is_refused_when_the_factory_is_built(
@@ -302,6 +318,7 @@ def test_only_another_value_than_the_default_changes_the_identity(
         broker,
         source,
         pattern="**/*",
+        copy_back_pattern=None,
         delete_missing=True,
         source_conflict_policy="require_revision",
         copy_back_scope="changed",

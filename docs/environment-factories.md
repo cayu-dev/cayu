@@ -587,9 +587,10 @@ checked when it is built:
 | Option | Default | Other values |
 |---|---|---|
 | `source_conflict_policy` | `"require_revision"`: a source file changed outside the sandbox after copy-in fails finalization, even one the session left alone. | `"overwrite"`: the session's version of a file it changed or deleted wins, whatever the source holds by then. A file that copy-back skips as unchanged keeps the source's change. A failure partway can leave some files published, with either policy. |
-| `copy_back_scope` | `"changed"`: only the files the session changed. When the sandbox's files can't be hashed, at copy-in or at copy-back, every file `pattern` matches is copied back, so with `"overwrite"` the source's own changes to files the session left alone are undone too. | `"all"`: every file. With `"overwrite"` that also undoes the source's own changes. |
+| `copy_back_scope` | `"changed"`: only the files the session changed. When the sandbox's files can't be hashed, at copy-in or at copy-back, every file that may come back does, so with `"overwrite"` the source's own changes to files the session left alone are undone too. | `"all"`: every file. With `"overwrite"` that also undoes the source's own changes. |
 | `delete_missing` | `True`: a file the session deleted is deleted in the source. | `False`: the source keeps it. |
-| `pattern` | `"**/*"`: every file. | Limits copy-in as well as copy-back: the sandbox gets only the files it matches, and a file written outside it is lost with the sandbox. With a `toolchain_profile` it must match each of the profile's dependency inputs, and each `package.json` and `.npmrc` of its npm projects. |
+| `pattern` | `"**/*"`: every file. | Limits copy-in, and copy-back too unless `copy_back_pattern` is set: the sandbox gets only the files it matches, and a file written outside it is lost with the sandbox. With a `toolchain_profile` it must match each of the profile's dependency inputs, and each `package.json` and `.npmrc` of its npm projects. |
+| `copy_back_pattern` | `None`: what `pattern` matches. | Selects what comes back on its own, whatever went in. `"reports/**"` gives the sandbox the whole project and brings back only its reports. |
 
 With `reuse`, `"overwrite"` still keeps the sandbox for the next session but copies the whole
 source in again. A coding-product run needs the defaults, except for `copy_back_scope`, and a
@@ -2785,6 +2786,48 @@ target file is copied back as before. `copy_back_scope="all"` asks for that ever
 snapshot reports `copy_back_scope` (`changed` or `all`, what was done) and `unchanged_files`. With
 `source_conflict_policy="overwrite"`, a skipped file keeps whatever the source holds, so a change
 made to it outside the run is no longer overwritten by the copy taken at bind.
+
+`copy_back_pattern` selects what comes back when that isn't what `pattern` sent in. Neither has to
+contain the other. Only a file that went in, or that an earlier copy-back of the binding published,
+can be deleted, and only one that matches `copy_back_pattern`. A file that never went in but exists
+in the source is a conflict under `"require_revision"` and is replaced under `"overwrite"`. What the
+run changed outside the pattern stays in the target; when copy-back hashed the target, the
+snapshot's `changed_outside_files` says how many of the files that went in those are. Files the run
+created outside it aren't counted. When the run put a file in place of a directory, or a directory
+in place of a file, and the pattern leaves out what is in the way in the source, the copy-back is
+refused before anything changes. With `"require_revision"`, a source change to any file that went in
+is still a conflict, inside the pattern or not, also when another process finishes the copy-back.
+
+A copy-back that fails partway can leave some files published. With `"overwrite"` it deletes and
+clears directories only once everything it is going to write is staged, so a result over the limits
+changes nothing. Between two workspaces without a bulk transfer, and with every limit `None`, it
+copies file by file and stages nothing.
+
+The error of a failed copy-back, or its cancellation, carries a note with the files it had already
+written, those it had deleted or found already gone, and those it had sent without an answer. The
+note names twenty of each at most and counts them all. `SyncBindingSourceConflictError` has the
+first two in `applied_paths`, and a note only for the third. A copy-back in one call, as between two
+sandboxes, sends all its files at once. When that call fails, also because the source refused one of
+them, no file of it has an answer.
+
+A later copy-back of the same binding may delete only what the run was given and what it wrote with
+an answer from the source. A change without an answer is settled first, before anything else changes,
+by comparing the file in the source with what was sent:
+
+- The same: a file the run was given counts as written. A new file isn't known to be the run's,
+  because an equal one may have been there all along. If the run still has it, it is written once
+  more. If the run has dropped it, it stays, and the final snapshot has `kept_files`, `kept_paths`
+  and `kept_paths_cut`.
+- Different, or gone: a write counts as not sent, and a deletion that left nothing is done. What the
+  run was given stays known, so a file it has put back counts as one it left alone.
+- The source doesn't show the whole file and its mode: the copy-back fails with an error that names
+  the file, and the change stays unsettled. A new file that the run has dropped is only named, also
+  when two versions of it were sent without an answer and the source has a file other than the
+  later one: it may be the earlier one.
+
+So `"require_revision"` neither reports the run's own write as a conflict nor overwrites someone
+else's. Another process that finishes the copy-back from the state saved after the failure does the
+same.
 
 Copy-in can work the same way for a target that keeps its files between binds, such as a reused
 brokered sandbox. With `copy_in_scope="changed"` (the default is `"all"`) the binding has the
