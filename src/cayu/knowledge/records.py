@@ -101,6 +101,7 @@ def _knowledge_activation_identity(value: object, field_name: str) -> str:
 class KnowledgeEvidenceRole(StrEnum):
     ORIGIN = "origin"
     SUPPORTING = "supporting"
+    CONTRADICTING = "contradicting"
 
 
 class KnowledgeEvidenceDisposition(StrEnum):

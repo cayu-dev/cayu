@@ -24,6 +24,7 @@ from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
     MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+    _evidence_an_activation_binds,
 )
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
@@ -208,9 +209,19 @@ async def load_review_rejection(
         decision = KnowledgeRejectionDecision.model_validate(
             successor.metadata.get(kind.metadata_key)
         )
-        _, expected, _chunks, _evidence, digest = await _prepare(
+        _, expected, chunks, evidence, digest = await _prepare(
             workflow, entry_id, revision, decision, receipt.entry_updated_at, operation_id, kind
         )
+        kept = _evidence_an_activation_binds(evidence)
+        if digest != receipt.request_sha256 and len(kept) < len(evidence):
+            # A binary that predates contradicting evidence copied and bound the rest.
+            *_, digest = prepare_knowledge_publication(
+                expected,
+                chunks,
+                evidence=kept,
+                operation_id=operation_id,
+                expected_revision=revision,
+            )
     except (TypeError, ValueError):
         raise KnowledgePublicationConflict("malformed_rejection") from None
     if (

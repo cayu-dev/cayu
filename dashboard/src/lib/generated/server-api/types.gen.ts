@@ -1889,6 +1889,44 @@ export type ApiKnowledgeConfirmer = {
 };
 
 /**
+ * ApiKnowledgeEvidence
+ *
+ * One record of what speaks for or against a knowledge revision.
+ */
+export type ApiKnowledgeEvidence = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Disposition
+     */
+    disposition: 'live' | 'detached' | 'retained';
+    /**
+     * Role
+     */
+    role: 'contradicting' | 'supporting' | 'origin';
+    /**
+     * Source Id
+     *
+     * Null, with source_uri and source_revision, when the source is a session.
+     */
+    source_id: string | null;
+    /**
+     * Source Revision
+     */
+    source_revision: string | null;
+    /**
+     * Source Type
+     */
+    source_type: string;
+    /**
+     * Source Uri
+     */
+    source_uri: string | null;
+};
+
+/**
  * ApiKnowledgeListItem
  */
 export type ApiKnowledgeListItem = {
@@ -4777,6 +4815,12 @@ export type ArchivedKnowledgeDetailResponse = {
      * Entry Id
      */
     entry_id: string;
+    /**
+     * Evidence
+     *
+     * The revision's evidence the caller may see, what contradicts it first; null when the store can't say.
+     */
+    evidence?: Array<ApiKnowledgeEvidence> | null;
     /**
      * Expires At
      */
@@ -15799,6 +15843,12 @@ export type KeptKnowledgeDetailResponse = {
      */
     entry_id: string;
     /**
+     * Evidence
+     *
+     * The revision's evidence the caller may see, what contradicts it first; null when the store can't say.
+     */
+    evidence?: Array<ApiKnowledgeEvidence> | null;
+    /**
      * Expires At
      */
     expires_at: string | null;
@@ -19331,6 +19381,12 @@ export type PendingKnowledgeDetailResponse = {
      * Entry Id
      */
     entry_id: string;
+    /**
+     * Evidence
+     *
+     * The revision's evidence the caller may see, what contradicts it first; null when the store can't say.
+     */
+    evidence?: Array<ApiKnowledgeEvidence> | null;
     /**
      * Expires At
      */

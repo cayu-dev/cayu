@@ -1442,6 +1442,12 @@ cayu knowledge export --application acme-agent --output knowledge.jsonl
 cayu knowledge export --status archived --namespace reviews > archived.jsonl
 ```
 
+`cayu knowledge show` lists the entry's evidence by role, what contradicts it first
+([evidence](memory-foundation.md#revision-bound-evidence-and-atomic-changes)): `none` when
+there is none, and `unknown`, with the reason, when the store can't say or the Agent runs a
+Cayu that doesn't report it. The three detail routes return it as `evidence`, `null` when
+the store can't say.
+
 `cayu knowledge list --full` adds each entry's whole text, redacted as `show` redacts
 it, with `expires_at`, `basis`, `valid_until` and `last_confirmed_at`, a page at a time
 (`text=true` above; from a local store, the same bound applies). Without `--json` it

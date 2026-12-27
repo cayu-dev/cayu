@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from cayu.cli import main
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeEvidence, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.storage import SQLiteKnowledgeStore
 from cayu.storage import migrations as schema
@@ -464,6 +465,65 @@ def test_application_pending_listing_on_an_older_server_without_a_cursor(
     assert code == 1
     assert out["error"]["category"] == "unsupported"
     assert "deploy it with a newer Cayu" in out["error"]["message"]
+
+
+def test_show_lists_evidence_by_role(database: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    async def seed() -> None:
+        store = SQLiteKnowledgeStore(database, access_scope=SCOPE)
+        try:
+            await store.create_entry(
+                KnowledgeEntry(id="rule", text="Orders close at noon."),
+                evidence=[
+                    KnowledgeEvidence(
+                        id=f"rule-{role}",
+                        entry_id="rule",
+                        role=role,
+                        source_type="tool",
+                        source_id=f"session-{role}",
+                        source_revision="1",
+                    )
+                    for role in ("origin", "contradicting")
+                ],
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    target = ("--sqlite", str(database))
+    code, shown = _run(capsys, "show", "rule", *target, "--json")
+    assert code == 0
+    assert [(item["role"], item["source_id"]) for item in shown["entry"]["evidence"]] == [
+        ("contradicting", "session-contradicting"),
+        ("origin", "session-origin"),
+    ]
+    code, out = _run(capsys, "show", "rule", *target)
+    assert code == 0
+    assert "contradicting_evidence" in out and "tool session-contradicting 1" in out
+    code, out = _run(capsys, "show", "fact", *target)
+    assert code == 0
+    assert re.search(r"evidence\s+none", out)
+
+
+@pytest.mark.parametrize(
+    ("reported", "said"),
+    [
+        ({}, "unknown (the agent runs a Cayu that doesn't report it)"),
+        ({"evidence": None}, "unknown (its store can't say)"),
+        ({"evidence": []}, "none"),
+    ],
+)
+def test_application_show_tells_no_evidence_from_not_knowing(
+    agent: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    reported: dict[str, Any],
+    said: str,
+) -> None:
+    entry = _api_entry("denial", status="active", text="Denied.", chunks=[])
+    entry.pop("evidence", None)
+    agent["routes"]["/cayu/api/knowledge/kept/denial"] = (200, {**entry, **reported})
+    code, out = _run(capsys, "show", "denial", "--application", "bug-hunter")
+    assert code == 0
+    assert re.search(rf"evidence\s+{re.escape(said)}", out)
 
 
 def test_application_show_falls_back_to_pending_on_an_older_server(

@@ -23,10 +23,12 @@ from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.storage import _knowledge_order_schema as knowledge_order_schema
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
-from cayu.storage._knowledge_validity_schema import (
-    KNOWLEDGE_CHECK_RENEWALS_REVISION,
-    KNOWLEDGE_VALIDITY_REVISION,
+from cayu.storage._knowledge_evidence_schema import (
+    CONTRADICTING_EVIDENCE_REVISION,
+    POSTGRES_ALL_EVIDENCE,
+    evidence_by_table,
 )
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_VALIDITY_REVISION
 
 if TYPE_CHECKING:
     from cayu.knowledge.maintenance_governance import (
@@ -111,6 +113,7 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeActivationReceipt,
     KnowledgeActivationSource,
     KnowledgeReviewApproval,
+    _evidence_an_activation_binds,
     _knowledge_activation_receipt_json,
     _knowledge_activation_retirement,
     _knowledge_activation_retirement_json,
@@ -494,7 +497,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
     # Lists drive from cayu_knowledge_entry_order.
     # What revisions rest on, and their confirmations, live in revision-166 tables.
     # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
-    _min_required_revision = KNOWLEDGE_CHECK_RENEWALS_REVISION
+    _min_required_revision = CONTRADICTING_EVIDENCE_REVISION
     # Inspection (`cayu knowledge`) reads through a store whose every transaction is read-only.
     _supports_read_only = True
 
@@ -1473,10 +1476,9 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         current.id,
                         revision=current.revision,
                     )
-                    if (
-                        list(request.chunks) != current_chunks
-                        or list(request.evidence) != current_evidence
-                    ):
+                    if list(request.chunks) != current_chunks or list(
+                        request.evidence
+                    ) != _evidence_an_activation_binds(current_evidence):
                         raise KnowledgeActivationConflict("candidate_material_mismatch")
                     activated = current.model_copy(
                         update={
@@ -3006,9 +3008,11 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 uri_types = [pair[0] for pair in uri_batch]
                 source_uris = [pair[1] for pair in uri_batch]
                 await cur.execute(
-                    """
+                    cast(
+                        "LiteralString",
+                        f"""
                     SELECT COUNT(*), MAX(octet_length(e.locator::text) + octet_length(e.metadata::text))
-                    FROM cayu_knowledge_evidence e
+                    FROM {POSTGRES_ALL_EVIDENCE} e
                     WHERE EXISTS (
                         SELECT 1 FROM unnest(%s::text[], %s::text[]) AS selected(source_type, source_id)
                         WHERE e.source_type = selected.source_type AND e.source_id = selected.source_id
@@ -3017,6 +3021,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         WHERE e.source_type = selected.source_type AND e.source_uri = selected.source_uri
                     )
                     """,
+                    ),
                     (source_types, source_ids, uri_types, source_uris),
                 )
                 sizes = await cur.fetchone()
@@ -3027,11 +3032,13 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 ):
                     raise ValueError("Knowledge closure inventory exceeds its bounds.")
                 await cur.execute(
-                    """
+                    cast(
+                        "LiteralString",
+                        f"""
                     SELECT e.id, e.entry_id, e.entry_revision, e.chunk_id, e.role,
                            e.source_type, e.source_id, e.source_uri, e.source_revision,
                            e.source_hash, e.locator, e.disposition, e.created_at, e.metadata
-                    FROM cayu_knowledge_evidence e
+                    FROM {POSTGRES_ALL_EVIDENCE} e
                     WHERE EXISTS (
                         SELECT 1 FROM unnest(%s::text[], %s::text[]) AS selected(source_type, source_id)
                         WHERE e.source_type = selected.source_type AND e.source_id = selected.source_id
@@ -3041,6 +3048,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                     )
                     ORDER BY e.id LIMIT %s
                     """,
+                    ),
                     (
                         source_types,
                         source_ids,
@@ -3182,11 +3190,14 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             if entry is None:
                 return None
             await cur.execute(
-                """
+                cast(
+                    "LiteralString",
+                    f"""
                 SELECT COUNT(*)
-                FROM cayu_knowledge_evidence
+                FROM {POSTGRES_ALL_EVIDENCE} AS evidence
                 WHERE entry_id = %s AND entry_revision = %s
                 """,
+                ),
                 (entry.id, entry.revision),
             )
             total_row = await cur.fetchone()
@@ -5137,33 +5148,35 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         cur: Any,
         evidence: list[KnowledgeEvidence],
     ) -> None:
-        if not evidence:
-            return
-        await cur.executemany(
-            """
-            INSERT INTO cayu_knowledge_evidence (
-                id,
-                entry_id,
-                entry_revision,
-                chunk_id,
-                role,
-                source_type,
-                source_id,
-                source_uri,
-                source_revision,
-                source_hash,
-                locator,
-                disposition,
-                created_at,
-                metadata
+        for table, items in evidence_by_table(evidence):
+            await cur.executemany(
+                cast(
+                    "LiteralString",
+                    f"""
+                INSERT INTO {table} (
+                    id,
+                    entry_id,
+                    entry_revision,
+                    chunk_id,
+                    role,
+                    source_type,
+                    source_id,
+                    source_uri,
+                    source_revision,
+                    source_hash,
+                    locator,
+                    disposition,
+                    created_at,
+                    metadata
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s::jsonb, %s, %s, %s::jsonb
+                )
+                """,
+                ),
+                [_knowledge_evidence_row_values(item) for item in items],
             )
-            VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s::jsonb, %s, %s, %s::jsonb
-            )
-            """,
-            [_knowledge_evidence_row_values(item) for item in evidence],
-        )
 
     async def _load_evidence(
         self,
@@ -5180,7 +5193,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         await cur.execute(
             cast(
                 "LiteralString",
-                """
+                f"""
             SELECT
                 id,
                 entry_id,
@@ -5196,7 +5209,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 disposition,
                 created_at,
                 metadata
-            FROM cayu_knowledge_evidence
+            FROM {POSTGRES_ALL_EVIDENCE} AS evidence
             WHERE entry_id = %s AND entry_revision = %s
             ORDER BY id COLLATE "C"
             """
@@ -5224,7 +5237,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 f"""
                 WITH occupied AS (
                     SELECT DISTINCT entry_id
-                    FROM cayu_knowledge_evidence
+                    FROM {POSTGRES_ALL_EVIDENCE} AS evidence
                     WHERE id = ANY(%s)
                 )
                 SELECT

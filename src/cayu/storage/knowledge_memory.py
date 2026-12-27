@@ -54,6 +54,7 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeActivationReceipt,
     KnowledgeActivationSource,
     KnowledgeReviewApproval,
+    _evidence_an_activation_binds,
     _knowledge_activation_retirement,
     _KnowledgeActivationRetirement,
     _require_knowledge_activation_retirement_capacity,
@@ -1772,7 +1773,9 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         )
         current_chunks = self._chunks.get((current.id, current.revision), [])
         current_evidence = self._evidence.get((current.id, current.revision), [])
-        if list(request.chunks) != current_chunks or list(request.evidence) != current_evidence:
+        if list(request.chunks) != current_chunks or list(
+            request.evidence
+        ) != _evidence_an_activation_binds(current_evidence):
             raise KnowledgeActivationConflict("candidate_material_mismatch")
         activated = current.model_copy(
             update={

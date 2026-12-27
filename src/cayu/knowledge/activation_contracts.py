@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -16,6 +17,7 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeEvidence,
+    KnowledgeEvidenceRole,
     KnowledgeStatus,
     KnowledgeValidity,
     _copy_entry_chunks,
@@ -140,8 +142,19 @@ class KnowledgeGovernanceConfig(BaseModel):
         return self
 
 
+def _evidence_an_activation_binds(evidence: Iterable[KnowledgeEvidence]) -> list[KnowledgeEvidence]:
+    """``evidence`` without what contradicts the revision, which an activation request and
+    its receipt leave out. The revision keeps it, and its publication digest covers it."""
+
+    return [item for item in evidence if item.role is not KnowledgeEvidenceRole.CONTRADICTING]
+
+
 class KnowledgeActivationRequest(BaseModel):
-    """Copied bounded material presented to one application activation policy."""
+    """Copied bounded material presented to one application activation policy.
+
+    ``evidence`` leaves out what contradicts the revision (``contradicting``). The revision
+    isn't stored yet when a policy decides, so the application gives it to one that weighs it.
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -228,6 +241,15 @@ class KnowledgeActivationRequest(BaseModel):
             copy_knowledge_evidence(item) if type(item) is KnowledgeEvidence else item
             for item in value
         )
+
+    @field_validator("evidence")
+    @classmethod
+    def omit_contradicting(
+        cls, value: tuple[KnowledgeEvidence, ...]
+    ) -> tuple[KnowledgeEvidence, ...]:
+        # As with validity: receipts keep this request, and a binary that predates the
+        # role refuses it.
+        return tuple(_evidence_an_activation_binds(value))
 
     @field_validator("expected_revision", mode="before")
     @classmethod

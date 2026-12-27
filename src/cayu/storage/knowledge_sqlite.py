@@ -98,6 +98,7 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeActivationReceipt,
     KnowledgeActivationSource,
     KnowledgeReviewApproval,
+    _evidence_an_activation_binds,
     _knowledge_activation_receipt_json,
     _knowledge_activation_retirement,
     _knowledge_activation_retirement_json,
@@ -257,8 +258,12 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
+from cayu.storage._knowledge_evidence_schema import (
+    CONTRADICTING_EVIDENCE_REVISION,
+    SQLITE_ALL_EVIDENCE,
+    evidence_by_table,
+)
 from cayu.storage._knowledge_note_rules import note_check_sql
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -278,7 +283,7 @@ _MAINTENANCE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
 # Lists drive from cayu_knowledge_entry_order.
 # What revisions rest on, and their confirmations, live in revision-166 tables.
 # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
-_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_CHECK_RENEWALS_REVISION
+_SQLITE_MIN_REQUIRED_REVISION = CONTRADICTING_EVIDENCE_REVISION
 
 
 class SQLiteKnowledgeStore(KnowledgeStore):
@@ -1204,10 +1209,9 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     current.id,
                     revision=current.revision,
                 )
-                if (
-                    list(request.chunks) != current_chunks
-                    or list(request.evidence) != current_evidence
-                ):
+                if list(request.chunks) != current_chunks or list(
+                    request.evidence
+                ) != _evidence_an_activation_binds(current_evidence):
                     raise KnowledgeActivationConflict("candidate_material_mismatch")
                 activated = current.model_copy(
                     update={
@@ -2534,13 +2538,13 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     sizes = self._connection.execute(
                         "SELECT COUNT(*), MAX("
                         "length(CAST(locator_json AS BLOB)) + length(CAST(metadata_json AS BLOB))"
-                        ") FROM cayu_knowledge_evidence WHERE " + predicates,
+                        f") FROM {SQLITE_ALL_EVIDENCE} WHERE " + predicates,
                         params,
                     ).fetchone()
                     if sizes[0] > query.max_records or (sizes[1] or 0) > query.max_bytes:
                         raise ValueError("Knowledge closure inventory exceeds its bounds.")
                     cursor = self._connection.execute(
-                        "SELECT * FROM cayu_knowledge_evidence WHERE "
+                        f"SELECT * FROM {SQLITE_ALL_EVIDENCE} WHERE "
                         + predicates
                         + " ORDER BY id LIMIT ?",
                         (*params, query.max_records + 1),
@@ -4346,30 +4350,29 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         self._insert_entry_fts_unlocked(entry, chunks)
 
     def _insert_evidence_unlocked(self, evidence: list[KnowledgeEvidence]) -> None:
-        if not evidence:
-            return
-        self._connection.executemany(
-            """
-            INSERT INTO cayu_knowledge_evidence (
-                id,
-                entry_id,
-                entry_revision,
-                chunk_id,
-                role,
-                source_type,
-                source_id,
-                source_uri,
-                source_revision,
-                source_hash,
-                locator_json,
-                disposition,
-                created_at,
-                metadata_json
+        for table, items in evidence_by_table(evidence):
+            self._connection.executemany(
+                f"""
+                INSERT INTO {table} (
+                    id,
+                    entry_id,
+                    entry_revision,
+                    chunk_id,
+                    role,
+                    source_type,
+                    source_id,
+                    source_uri,
+                    source_revision,
+                    source_hash,
+                    locator_json,
+                    disposition,
+                    created_at,
+                    metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [_evidence_row_values(item) for item in items],
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [_evidence_row_values(item) for item in evidence],
-        )
 
     def _load_evidence_unlocked(
         self,
@@ -4399,7 +4402,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 disposition,
                 created_at,
                 metadata_json
-            FROM cayu_knowledge_evidence
+            FROM {SQLITE_ALL_EVIDENCE}
             WHERE entry_id = ? AND entry_revision = ?
             ORDER BY id COLLATE BINARY
             {limit_sql}
@@ -4410,9 +4413,9 @@ class SQLiteKnowledgeStore(KnowledgeStore):
 
     def _count_evidence_unlocked(self, entry_id: str, *, revision: int) -> int:
         row = self._connection.execute(
-            """
+            f"""
             SELECT COUNT(*) AS evidence_count
-            FROM cayu_knowledge_evidence
+            FROM {SQLITE_ALL_EVIDENCE}
             WHERE entry_id = ? AND entry_revision = ?
             """,
             (entry_id, revision),
@@ -4434,7 +4437,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             rows = self._connection.execute(
                 f"""
                 SELECT DISTINCT entry_id
-                FROM cayu_knowledge_evidence
+                FROM {SQLITE_ALL_EVIDENCE}
                 WHERE id IN ({placeholders})
                 ORDER BY entry_id
                 """,

@@ -47,6 +47,7 @@ from cayu.sessions._runtime_publication_rules import (
 from cayu.storage import _retention_sql as audit
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _transcript_tool_results as transcript_tool_results
+from cayu.storage._knowledge_evidence_schema import EVIDENCE_TABLES
 from cayu.storage._retention_sql import (
     PostgresRetentionSql,
     RetentionSql,
@@ -694,11 +695,11 @@ async def session_artifact_references(backend: SessionRetentionBackend) -> froze
             ("cayu_session_operations", backend.operation_record),
         ):
             found |= await audit.json_reference_atoms(sql, table, column, key_suffix="artifact_id")
-        if await sql.existing_tables(("cayu_knowledge_evidence",)):
+        for table in sorted(await sql.existing_tables(EVIDENCE_TABLES)):
             found.update(
                 row[0]
                 for row in await sql.all(
-                    "SELECT source_id FROM cayu_knowledge_evidence "
+                    f"SELECT source_id FROM {table} "
                     "WHERE source_type = 'artifact' AND disposition <> 'detached' "
                     "AND source_id IS NOT NULL"
                 )
@@ -1292,9 +1293,7 @@ async def _read_references(
     # Counts and document sizes are not mutation revisions: an update can
     # introduce a new reference without changing either. Re-read under the
     # apply transaction, including between lineages.
-    present = await sql.existing_tables(
-        (*_EVAL_TABLES, "cayu_knowledge_evidence", *_SNAPSHOT_TABLES)
-    )
+    present = await sql.existing_tables((*_EVAL_TABLES, *EVIDENCE_TABLES, *_SNAPSHOT_TABLES))
     if lock and sql.postgres and present:
         # Reference publishers need not participate in a retention-specific
         # advisory lock. SHARE excludes their writes until this batch commits.
@@ -1305,9 +1304,9 @@ async def _read_references(
             eval_ids |= await _eval_session_atoms(sql, table, column)
     knowledge_ids: set[str] = set()
     knowledge_events: set[str] = set()
-    if "cayu_knowledge_evidence" in present:
+    for evidence_table in present.intersection(EVIDENCE_TABLES):
         for source_type, source_id, source_uri in await sql.all(
-            "SELECT source_type, source_id, source_uri FROM cayu_knowledge_evidence "
+            f"SELECT source_type, source_id, source_uri FROM {evidence_table} "
             "WHERE disposition <> 'detached' AND (source_type IN ('session', 'tool', "
             "'session_event') OR substr(source_uri, 1, 16) = 'cayu://sessions/')"
         ):

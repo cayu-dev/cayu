@@ -639,6 +639,7 @@ def test_postgres_budget_ledger_does_not_infer_identity_for_existing_rows(
                 await cur.execute("DROP TABLE cayu_knowledge_revision_validity")
                 # Made with the knowledge store's schema, so only after a knowledge test.
                 await cur.execute("DROP TABLE IF EXISTS cayu_knowledge_check_renewals")
+                await cur.execute("DROP TABLE IF EXISTS cayu_knowledge_contradicting_evidence")
                 await cur.execute("DROP INDEX idx_cayu_budget_reservations_limit")
                 await cur.execute(
                     "ALTER TABLE cayu_budget_reservations DROP COLUMN budget_limit_id"

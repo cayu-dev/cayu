@@ -1085,6 +1085,7 @@ _LATER_KNOWLEDGE_REVISION_TABLES = (
     "cayu_knowledge_relation_publication_receipts",
     "cayu_knowledge_relations",
     "cayu_knowledge_revision_validity",
+    "cayu_knowledge_contradicting_evidence",
     "cayu_knowledge_confirmations",
     "cayu_knowledge_check_renewals",
 )

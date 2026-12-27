@@ -23,6 +23,7 @@ from cayu._validation import (
     require_nonblank,
     require_unicode_scalar_text,
 )
+from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
 from cayu.knowledge._publication import (
     KnowledgePublicationCapacityExhausted,
     KnowledgePublicationOperationConflict,
@@ -3769,6 +3770,11 @@ class ReadKnowledgeTool(Tool):
             else await _read_validity(store, read_ref)
         )
         validity = None if read is None else read[1]
+        evidence = (
+            None
+            if read_ref is None or check == "withheld"
+            else await _read_evidence(store, read_ref)
+        )
         if self._mark_unrecheckable and read is not None:
             notes = notes.marking_unrecheckable([read[0]])
         marks = [] if read_ref is None else notes.check_lines(read_ref, redactor.redact_text)
@@ -3823,6 +3829,13 @@ class ReadKnowledgeTool(Tool):
         ):
             structured["validity"] = _validity_payload(validity, redactor)
             content = "\n".join([content, *_validity_lines(validity, redactor)])
+        if evidence is not None:
+            # As many bytes as the caller takes of text, what contradicts the entry first.
+            shown = _evidence_within(evidence, max_bytes, redactor)
+            structured["evidence"] = shown
+            if len(shown) < len(evidence):
+                structured["evidence_truncated"] = True
+            content = "\n".join([content, *_evidence_lines(shown, len(evidence))])
         return ToolResult(content=content, structured=structured)
 
 
@@ -4922,6 +4935,65 @@ async def _read_validity(
     except Exception:
         # The chunks were read; what they rest on is extra and never fails the read.
         return None
+
+
+async def _read_evidence(store: Any, ref: KnowledgeRevisionRef) -> list[dict[str, Any]] | None:
+    """``ref``'s evidence the scope may see, or ``None`` when the store can't say."""
+
+    try:
+        return await visible_evidence(
+            await store.read_evidence(ref.entry_id, revision=ref.revision, **ALL_EVIDENCE),
+            lambda entry_id, revision: store.get_entry(entry_id, revision=revision),
+            sessions=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Like the validity: extra, and never fails the read.
+        return None
+
+
+def _evidence_within(
+    evidence: list[dict[str, Any]], max_bytes: int, redactor: SecretRedactor
+) -> list[dict[str, Any]]:
+    shown: list[dict[str, Any]] = []
+    for item in evidence:
+        item = {
+            key: value if value is None else redactor.redact_text(value)
+            for key, value in item.items()
+        }
+        max_bytes -= len(canonical_durable_json_bytes(item, "knowledge evidence"))
+        if max_bytes < 0:
+            break
+        shown.append(item)
+    return shown
+
+
+_EVIDENCE_HEADINGS = {
+    "contradicting": "Evidence against it:",
+    "supporting": "Evidence for it:",
+    "origin": "Comes from:",
+}
+
+
+def _evidence_lines(shown: list[dict[str, Any]], total: int) -> list[str]:
+    lines: list[str] = []
+    for role, heading in _EVIDENCE_HEADINGS.items():
+        items = [item for item in shown if item["role"] == role]
+        if items:
+            lines.append(heading)
+        for item in items:
+            name = item["source_id"] or item["source_uri"]
+            revision = item["source_revision"]
+            lines.append(
+                f"- {item['source_type']}"
+                + ("" if name is None else f" {name}")
+                + ("" if revision is None else f" at {revision}")
+                + f" (recorded {item['created_at']})"
+            )
+    if len(shown) < total:
+        lines.append(f"{total - len(shown)} more evidence records not shown.")
+    return lines
 
 
 def _validity_payload(validity: KnowledgeValidity, redactor: SecretRedactor) -> dict[str, Any]:

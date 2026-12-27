@@ -202,7 +202,11 @@ class LearningSourceReference(_CuratorModel):
     source_revision: StrictStr | None = None
     source_hash: StrictStr | None = None
     locator: dict[str, Any] = Field(default_factory=dict)
-    role: KnowledgeEvidenceRole = KnowledgeEvidenceRole.ORIGIN
+    # What a signal was learned from or is supported by. It can't be evidence against the
+    # candidate, and queued batches stay readable by a binary that predates that role.
+    role: Literal[KnowledgeEvidenceRole.ORIGIN, KnowledgeEvidenceRole.SUPPORTING] = (
+        KnowledgeEvidenceRole.ORIGIN
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("source_type")

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import StringConstraints, ValidationError
 
 from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
+from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
 from cayu.knowledge._flag_views import knowledge_check_standing
 from cayu.knowledge._list_text import fit_texts
 from cayu.knowledge._retrieval_results import _truncate_text_to_bytes as truncate_text_to_bytes
@@ -70,6 +71,7 @@ from cayu.storage.knowledge_review import DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES, Kno
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.server.proxy_identity import ControlPlaneRoles
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 
@@ -89,6 +91,7 @@ def register_kept_knowledge(
     heavy_read: list[Any],
     workflow: Callable[[], KnowledgeReviewWorkflow],
     gate: InboxAccessGate,
+    roles: ControlPlaneRoles | None,
     seal: InboxCursorSeal,
     optional_auth_context: Any,
     serialize_item: Callable[[Any], dict[str, Any]],
@@ -682,6 +685,17 @@ def register_kept_knowledge(
             confirmation = None
         # What it rests on, with the latest confirmation's time and refreshed fingerprints.
         detail.update(serialize_knowledge_validity(entry, confirmation))
+        try:
+            detail["evidence"] = await visible_evidence(
+                await store.read_evidence(
+                    entry.id, revision=entry.revision, access_scope=scope, **ALL_EVIDENCE
+                ),
+                # An entry it names is shown only to a caller who may read that one too.
+                gate.entry_loader(auth_context, owner, roles),
+                sessions=False,
+            )
+        except (NotImplementedError, PermissionError):
+            detail["evidence"] = None
         if status is KnowledgeStatus.ACTIVE:
             # Checks judge kept entries only; the registry decides, as when they run.
             detail["checks"] = knowledge_check_standing(

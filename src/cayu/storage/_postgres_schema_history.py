@@ -44,6 +44,10 @@ from cayu.storage._external_content_schema import (
     POSTGRES_EXTERNAL_CONTENT_DDL,
 )
 from cayu.storage._external_wait_schema import POSTGRES_EXTERNAL_WAIT_DDL
+from cayu.storage._knowledge_evidence_schema import (
+    CONTRADICTING_EVIDENCE_REVISION,
+    POSTGRES_CONTRADICTING_EVIDENCE_DDL,
+)
 from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
     POSTGRES_KNOWLEDGE_LOOKUP_DDL,
@@ -1145,6 +1149,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     EXTERNAL_CONTENT_REVISION: POSTGRES_EXTERNAL_CONTENT_DDL,
     # A notice's role, agent, link and fields, and the index that lists a role's notices.
     NOTICE_DETAILS_REVISION: POSTGRES_NOTICE_DETAILS_DDL,
+    # Evidence that contradicts a knowledge revision, apart from the other roles.
+    CONTRADICTING_EVIDENCE_REVISION: POSTGRES_CONTRADICTING_EVIDENCE_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

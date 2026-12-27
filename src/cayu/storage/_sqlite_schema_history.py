@@ -39,6 +39,10 @@ from cayu.storage._external_content_schema import (
     SQLITE_EXTERNAL_CONTENT_DDL,
 )
 from cayu.storage._external_wait_schema import SQLITE_EXTERNAL_WAIT_DDL
+from cayu.storage._knowledge_evidence_schema import (
+    CONTRADICTING_EVIDENCE_REVISION,
+    SQLITE_CONTRADICTING_EVIDENCE_DDL,
+)
 from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
     SQLITE_KNOWLEDGE_LOOKUP_DDL,
@@ -928,6 +932,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     EXTERNAL_CONTENT_REVISION: SQLITE_EXTERNAL_CONTENT_DDL,
     # A notice's role, agent, link and fields, and the index that lists a role's notices.
     NOTICE_DETAILS_REVISION: SQLITE_NOTICE_DETAILS_DDL,
+    # Evidence that contradicts a knowledge revision, apart from the other roles.
+    CONTRADICTING_EVIDENCE_REVISION: SQLITE_CONTRADICTING_EVIDENCE_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

@@ -36,6 +36,7 @@ from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
+from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
@@ -909,6 +910,19 @@ REVISIONS: tuple[Revision, ...] = (
     # revision 161's. Notice stores require it.
     Revision(
         revision=NOTICE_DETAILS_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_knowledge_contradicting_evidence keeps evidence that contradicts a knowledge
+    # revision. A table of its own, because older binaries check the evidence table's
+    # exact shape, roles included. They also validate activation receipts strictly, so
+    # the request a receipt carries never includes this role; the publication digest
+    # binds it instead. Older binaries never read the table and keep working, and the
+    # foreign key removes its rows when they delete an entry. A revision they write
+    # doesn't carry the contradicting evidence on, and their retention doesn't see what
+    # only it names. The floor stays at revision 161's. Knowledge stores require it.
+    Revision(
+        revision=CONTRADICTING_EVIDENCE_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

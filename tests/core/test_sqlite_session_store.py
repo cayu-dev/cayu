@@ -2388,6 +2388,8 @@ def test_sqlite_latest_migrates_queue_and_event_side_effect_handoff(tmp_path):
     connection = sqlite3.connect(db_path)
     try:
         connection.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 19")
+        # A database that old has no table that references the knowledge ones it rebuilds.
+        connection.execute("DROP TABLE cayu_knowledge_contradicting_evidence")
         connection.execute("DROP TRIGGER IF EXISTS cayu_protect_undelivered_event_side_effects")
         connection.execute("DROP TABLE cayu_mcp_manifest_baselines")
         connection.execute("DROP TABLE cayu_persisted_event_side_effects")
@@ -2743,6 +2745,8 @@ def test_sqlite_revision_seventeen_requires_session_operation_migration(tmp_path
     connection = sqlite3.connect(db_path)
     try:
         connection.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 18")
+        # A database that old has no table that references the knowledge ones it rebuilds.
+        connection.execute("DROP TABLE cayu_knowledge_contradicting_evidence")
         connection.execute("DROP TABLE cayu_session_operations")
         connection.execute("PRAGMA user_version = 17")
         connection.commit()
@@ -3675,6 +3679,7 @@ def test_sqlite_session_store_migrates_revision_one_database_to_latest_schema(tm
         (174, 161),
         (175, 161),
         (176, 161),
+        (177, 161),
     ]
     assert version == schema_migrations.LATEST_REVISION
 

@@ -710,6 +710,7 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
         for item in entry.get("basis") or ()
         if isinstance(item, dict)
     )
+    rows.extend(_evidence_rows(entry))
     rows.extend(_review_rows(entry.get("metadata")))
     rows.extend(_correction_rows(entry.get("metadata")))
     rows.extend(_applied_correction_rows(entry.get("metadata"), entry.get("revision")))
@@ -737,6 +738,26 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     if isinstance(chunks, list) and len(chunks) > 1:
         print(f"\n{len(chunks)} chunks; --json prints each.")
     return 0
+
+
+def _evidence_rows(entry: dict[str, Any]) -> list[dict[str, str]]:
+    """What speaks for and against the entry, or why that isn't known."""
+
+    if "evidence" not in entry:
+        known = "unknown (the agent runs a Cayu that doesn't report it)"
+    elif entry["evidence"] is None:
+        known = "unknown (its store can't say)"
+    else:
+        known = "none"
+    parts = ("source_type", "source_id", "source_uri", "source_revision", "created_at")
+    return [
+        {
+            "field": f"{item.get('role')}_evidence",
+            "value": " ".join(_display(item[part]) for part in parts if item.get(part)),
+        }
+        for item in entry.get("evidence") or ()
+        if isinstance(item, dict)
+    ] or [{"field": "evidence", "value": known}]
 
 
 def _check_standing(source: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:

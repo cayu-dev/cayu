@@ -3365,6 +3365,83 @@
       "title": "ApiKnowledgeConfirmer",
       "type": "object"
     },
+    "ApiKnowledgeEvidence": {
+      "additionalProperties": false,
+      "description": "One record of what speaks for or against a knowledge revision.",
+      "properties": {
+        "created_at": {
+          "title": "Created At",
+          "type": "string"
+        },
+        "disposition": {
+          "enum": [
+            "live",
+            "detached",
+            "retained"
+          ],
+          "title": "Disposition",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "contradicting",
+            "supporting",
+            "origin"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "source_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null, with source_uri and source_revision, when the source is a session.",
+          "title": "Source Id"
+        },
+        "source_revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Revision"
+        },
+        "source_type": {
+          "title": "Source Type",
+          "type": "string"
+        },
+        "source_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Uri"
+        }
+      },
+      "required": [
+        "role",
+        "source_type",
+        "source_id",
+        "source_uri",
+        "source_revision",
+        "disposition",
+        "created_at"
+      ],
+      "title": "ApiKnowledgeEvidence",
+      "type": "object"
+    },
     "ApiKnowledgeListItem": {
       "additionalProperties": false,
       "properties": {
@@ -9152,6 +9229,21 @@
         "entry_id": {
           "title": "Entry Id",
           "type": "string"
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/components/schemas/ApiKnowledgeEvidence"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The revision's evidence the caller may see, what contradicts it first; null when the store can't say.",
+          "title": "Evidence"
         },
         "expires_at": {
           "anyOf": [
@@ -21790,6 +21882,21 @@
           "title": "Entry Id",
           "type": "string"
         },
+        "evidence": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/components/schemas/ApiKnowledgeEvidence"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The revision's evidence the caller may see, what contradicts it first; null when the store can't say.",
+          "title": "Evidence"
+        },
         "expires_at": {
           "anyOf": [
             {
@@ -24835,6 +24942,21 @@
         "entry_id": {
           "title": "Entry Id",
           "type": "string"
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/components/schemas/ApiKnowledgeEvidence"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The revision's evidence the caller may see, what contradicts it first; null when the store can't say.",
+          "title": "Evidence"
         },
         "expires_at": {
           "anyOf": [

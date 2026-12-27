@@ -263,6 +263,7 @@ class StoreKnowledgeReader:
         return await workflow.archived_decision(entry)
 
     async def load_entry(self, entry_id: str) -> dict[str, Any] | None:
+        from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
         from cayu.knowledge.records import (
             current_knowledge_validity,
             knowledge_confirmer_json,
@@ -293,6 +294,15 @@ class StoreKnowledgeReader:
             **knowledge_validity_json(validity),
             # Who confirmed it, for the person reading; the model is never shown it.
             **knowledge_confirmer_json(validity),
+            "evidence": await visible_evidence(
+                await self._store.read_evidence(
+                    entry.id, revision=entry.revision, access_scope=self._scope, **ALL_EVIDENCE
+                ),
+                lambda named, revision: self._store.get_entry(
+                    named, revision=revision, access_scope=self._scope
+                ),
+                sessions=True,
+            ),
             "chunks": _redacted_chunks(chunks),
             "chunk_limit": _DETAIL_MAX_CHUNKS,
             "chunk_max_bytes": _DETAIL_MAX_BYTES,

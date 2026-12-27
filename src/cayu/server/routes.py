@@ -9940,6 +9940,7 @@ def create_router(
         heavy_read=heavy_read(),
         workflow=_knowledge_review_workflow,
         gate=inbox_gate,
+        roles=role_policy if isinstance(role_policy, ControlPlaneRoles) else None,
         seal=inbox_cursor,
         optional_auth_context=optional_auth_context,
         serialize_item=_serialize_knowledge_list_item,

@@ -10,10 +10,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
+from cayu.knowledge._retrieval_results import _bounded_knowledge_evidence
 from cayu.knowledge.activation_contracts import (
+    MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
+    MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
     KnowledgeActivationAuthority,
     KnowledgeActivationDisposition,
     KnowledgeActivationSource,
+    _evidence_an_activation_binds,
     _require_knowledge_activation_retirement_capacity,
     copy_knowledge_activation_authority,
 )
@@ -264,8 +268,19 @@ def _validate_activation_publication_material(
     )
     if request.candidate_entry != candidate_entry:
         raise ValueError("Activation authority does not bind the publication entry material.")
-    if list(request.chunks) != chunks or list(request.evidence) != evidence:
+    bound_evidence = _evidence_an_activation_binds(evidence)
+    if list(request.chunks) != chunks or list(request.evidence) != bound_evidence:
         raise ValueError("Activation authority does not bind publication chunks and evidence.")
+    if decision.disposition is KnowledgeActivationDisposition.ROUTE_TO_REVIEW and len(
+        _bounded_knowledge_evidence(
+            evidence,
+            max_records=MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
+            max_bytes=MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+        )
+    ) < len(evidence):
+        # The request's own bound doesn't count what contradicts the revision, and a
+        # reviewer's decision reads all of it: more could be neither kept nor dropped.
+        raise ValueError("Knowledge evidence exceeds what a reviewed decision reads.")
     if access_scope is not None and request.access_scope_sha256 != knowledge_access_scope_sha256(
         access_scope
     ):

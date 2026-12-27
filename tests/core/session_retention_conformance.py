@@ -565,16 +565,20 @@ async def assert_knowledge_evidence_protects(harness: RetentionHarness) -> None:
             "metadata_json",
         )
     )
-    await harness.sql(
-        "INSERT INTO cayu_knowledge_evidence (id, entry_id, entry_revision, role, source_type, "
-        f"source_id, source_revision, {locator}, disposition, created_at, {metadata}) "
-        "VALUES ('evidence-1', 'entry-1', 1, 'origin', 'session_event', 'cited-tool', 'r1', "
-        "'{}', 'live', ?, '{}')",
-        (T0.isoformat(),),
-        foreign_keys=False,
-    )
-    await assert_protected(harness, "cited", RetentionProtection.KNOWLEDGE_EVIDENCE)
-    await harness.sql("UPDATE cayu_knowledge_evidence SET disposition = 'detached'")
+    for table, role in (
+        ("cayu_knowledge_evidence", "origin"),
+        ("cayu_knowledge_contradicting_evidence", "contradicting"),
+    ):
+        await harness.sql(
+            f"INSERT INTO {table} (id, entry_id, entry_revision, role, source_type, "
+            f"source_id, source_revision, {locator}, disposition, created_at, {metadata}) "
+            f"VALUES ('evidence-1', 'entry-1', 1, '{role}', 'session_event', 'cited-tool', 'r1', "
+            "'{}', 'live', ?, '{}')",
+            (T0.isoformat(),),
+            foreign_keys=False,
+        )
+        await assert_protected(harness, "cited", RetentionProtection.KNOWLEDGE_EVIDENCE)
+        await harness.sql(f"UPDATE {table} SET disposition = 'detached'")
     report = await harness.store.apply_retention_policy(policy(mode=RetentionMode.DELETE))
     assert item_ids(report) == ["cited"]
 

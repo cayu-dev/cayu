@@ -18,6 +18,7 @@ from typing import Any
 
 from cayu._task_wait import run_thread_to_completion
 from cayu.artifacts.base import ArtifactMetadata
+from cayu.storage._knowledge_evidence_schema import EVIDENCE_TABLES
 from cayu.storage._retention_sql import (
     SNAPSHOT_TABLES,
     PostgresRetentionSql,
@@ -31,7 +32,7 @@ _TABLES = (
     "cayu_sessions",
     "cayu_transcript_messages",
     "cayu_session_operations",
-    "cayu_knowledge_evidence",
+    *EVIDENCE_TABLES,
     "cayu_eval_runs",
     "cayu_eval_results",
     "cayu_eval_result_records",
@@ -195,12 +196,14 @@ async def _protections(
             sql, table, column, key_suffix="artifact_id"
         ):
             reasons.add(reason)
-    if "cayu_knowledge_evidence" in present and await sql.exists(
-        "SELECT 1 FROM cayu_knowledge_evidence WHERE source_type = 'artifact' "
-        "AND disposition <> 'detached' AND source_id = ?",
-        (metadata.id,),
-    ):
-        reasons.add(RetentionProtection.KNOWLEDGE_EVIDENCE)
+    for table in EVIDENCE_TABLES:
+        if table in present and await sql.exists(
+            f"SELECT 1 FROM {table} WHERE source_type = 'artifact' "
+            "AND disposition <> 'detached' AND source_id = ?",
+            (metadata.id,),
+        ):
+            reasons.add(RetentionProtection.KNOWLEDGE_EVIDENCE)
+            break
     if set(SNAPSHOT_TABLES) <= present and metadata.id in await snapshot_pin_text(sql):
         reasons.add(RetentionProtection.SNAPSHOT_PIN)
     return reasons

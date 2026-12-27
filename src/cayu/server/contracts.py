@@ -4185,6 +4185,20 @@ class ApiKnowledgeConfirmer(ApiBaseModel):
     )
 
 
+class ApiKnowledgeEvidence(ApiBaseModel):
+    """One record of what speaks for or against a knowledge revision."""
+
+    role: Literal["contradicting", "supporting", "origin"]
+    source_type: StrictStr
+    source_id: StrictStr | None = Field(
+        description="Null, with source_uri and source_revision, when the source is a session."
+    )
+    source_uri: StrictStr | None
+    source_revision: StrictStr | None
+    disposition: Literal["live", "detached", "retained"]
+    created_at: StrictStr
+
+
 class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
     content_redacted: Literal[True]
     text: str
@@ -4207,6 +4221,13 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
         description=(
             "Who or what made the confirmation last_confirmed_at comes from; null when that "
             "time was written with the revision or the confirmation names no one."
+        ),
+    )
+    evidence: list[ApiKnowledgeEvidence] | None = Field(
+        default=None,
+        description=(
+            "The revision's evidence the caller may see, what contradicts it first; null when "
+            "the store can't say."
         ),
     )
     chunks: list[ApiKnowledgeChunk]

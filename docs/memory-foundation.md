@@ -697,11 +697,11 @@ backfilled.
 
 ## Revision-bound evidence and atomic changes
 
-`KnowledgeEvidence` records why one exact knowledge revision exists. Evidence
+`KnowledgeEvidence` records what speaks for or against one exact knowledge revision. Evidence
 is immutable, has a global ID, belongs to an exact entry revision, and may bind
 to one exact chunk from that revision. Its source identity is deliberately
 generic: a source type plus an ID or URI, a source revision or hash, a durable
-locator, an `origin` or `supporting` role, and a `live`, `detached`, or
+locator, an `origin`, `supporting` or `contradicting` role, and a `live`, `detached`, or
 `retained` disposition. Locator and metadata objects are bounded durable JSON;
 they do not become provider-specific columns.
 
@@ -723,6 +723,30 @@ revision keeps its text and status, carries its evidence forward, and adds one
 summary whose `source_count` review queues sort by. The tool contract is in
 [runtime contracts](runtime-contracts.md); `cayu.knowledge.corroboration` holds the
 helpers that read it.
+
+Evidence with the `contradicting` role says that a source disagrees with the revision. It
+changes nothing by itself: the entry keeps its status and confidence, and a later revision
+carries the evidence on as it does the other roles. An activation request, and the receipt
+that keeps it, leave it out. A policy decides before the revision is stored, so one that
+weighs contradictions must be given them by the application; a reviewer reads them from the
+stored pending revision. A publication routed to review is refused when its evidence, what
+contradicts it included, is more than a reviewed decision reads (`ValueError`). A learning
+source (`LearningSourceReference`) can't have this role.
+
+`read_knowledge` returns the revision's evidence as `evidence`, what contradicts it first,
+and lists it under "Evidence against it", "Evidence for it" and "Comes from".
+`cayu knowledge show ENTRY_ID` prints one row per record. Each gives the role, the source's
+type, id, URI and revision, and when it was recorded, never the `locator` or `metadata`.
+Evidence of the type `knowledge_revision` names another entry. When the reader may not read
+that entry, or it is gone, the record is left out and nothing says so. `read_knowledge` and
+the server's detail routes say that evidence comes from a session, not from which one.
+`read_knowledge` shows at most `max_bytes` of evidence, and then sets `evidence_truncated`.
+A store that can't return evidence leaves `evidence` out of the tool's result.
+
+The databases keep contradicting evidence in a table of its own, which a release from
+before the role ignores. After rolling back to one, a revision it writes doesn't carry the
+contradicting evidence on (the earlier revision still has it), and its retention doesn't
+protect a session or artifact that only contradicting evidence names.
 
 `read_evidence(...)` applies the same current-plus-historical authorization rule
 as entry and chunk reads and returns a record/byte-bounded result. Evidence IDs

@@ -2855,6 +2855,8 @@ def test_sqlite_budget_ledger_revisions_21_through_25_add_settlement_schema(
         connection.execute("ALTER TABLE cayu_budget_reservations DROP COLUMN budget_limit_id")
         connection.execute("ALTER TABLE cayu_budget_reservations DROP COLUMN billing_identity_json")
         connection.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 21")
+        # A database that old has no table that references the knowledge ones it rebuilds.
+        connection.execute("DROP TABLE cayu_knowledge_contradicting_evidence")
         connection.execute("PRAGMA user_version = 20")
         connection.commit()
     finally:
