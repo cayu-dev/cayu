@@ -270,6 +270,9 @@ class WorkflowEntrances:
     ) -> ToolCallProposalOutcome | None:
         """Where a proposal session's call stands now, or None when no such session exists.
 
+        A deleted session is one that doesn't exist, whatever was decided in it: save the
+        outcome first if you need it later (``cayu guide long-running``).
+
         It reads the session's persisted events as the public API shows them, so its
         identifiers are the ones ``propose_tool_call`` returned and
         ``resolve_tool_approval`` takes. A session that isn't a tool-call proposal

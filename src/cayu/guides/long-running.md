@@ -178,6 +178,86 @@ returns a result per watcher: `reason` is `nothing_waiting`, or says why events 
 be left (`held_elsewhere`, `failed`, `later_events`, `stopped`). A failing event is
 tried once per call.
 
+## Keep an outcome after its session
+
+Deleting a session deletes what was decided in it, and `read_tool_call_proposal` then returns
+`None` for an approved call and for a denied one. If you delete sessions, by hand or with
+storage retention, save the outcomes you need in a table of your own first:
+
+```python
+from cayu.events import EventType
+from cayu.observability import EventWatcher, run_event_watchers_until_idle
+from cayu.sessions import EventQuery
+
+KEPT = {}  # Stands in for a table of yours, one row per invoice.
+answered = (EventType.TOOL_CALL_APPROVED, EventType.TOOL_CALL_APPROVAL_DENIED,
+            EventType.TOOL_CALL_APPROVAL_EXPIRED, EventType.TOOL_CALL_COMPLETED,
+            EventType.TOOL_CALL_FAILED, EventType.TOOL_CALL_BLOCKED)
+
+
+async def save_outcome(app, session_id):
+    session = await app.session_store.load(session_id)
+    invoice = session and session.metadata.get("invoice")
+    outcome = await app.read_tool_call_proposal(session_id) if invoice else None
+    if outcome is None or outcome.status == "pending_approval":
+        return  # Not one of these proposals, already deleted, or not answered yet.
+    kept = KEPT.get(invoice)
+    if kept is None or kept["asked_at"] <= session.created_at:  # Never an older one over a newer.
+        KEPT[invoice] = {"asked_at": session.created_at, **outcome.model_dump(mode="json", include={
+            "status", "result", "reason", "decided_by", "decided_at", "decision_reason"})}
+
+
+def outcome_keeper(app):
+    async def keep(context):
+        await save_outcome(app, context.record.event.session_id)
+
+    return EventWatcher(name="kept-outcomes", query=EventQuery(event_types=answered), handler=keep)
+
+
+async def delete_kept_session(app, session_id):
+    for result in await run_event_watchers_until_idle(app):
+        if result.reason != "nothing_waiting":
+            raise RuntimeError(f"{result.watcher_name} isn't done: {result.reason}")
+    await save_outcome(app, session_id)  # The watcher may have given it up. If this raises,
+    await app.delete_session(session_id)  # nothing is deleted.
+
+
+async def save_given_up(app):
+    store = app.event_watcher_store
+    while letters := await store.list_dead_letters("kept-outcomes"):
+        for letter in letters:
+            at = letter.event_sequence
+            event = EventQuery(after_sequence=at - 1, before_sequence=at + 1)
+            for record in await app.session_store.query_events(event):
+                await save_outcome(app, record.event.session_id)
+            await store.resolve_dead_letter("kept-outcomes", at)
+```
+
+Register it in the factory with `app.register_event_watcher(outcome_keeper(app))`, and propose
+with `metadata={"invoice": invoice}`. The row is keyed by what the proposal is about, because
+the session id means nothing once the session is gone. Look in the table before you propose:
+Cayu can't say any more what was decided. After retention deleted the session,
+`propose_tool_call_once` asks again, and after `app.delete_session(...)` it raises
+`RunOnceSessionDeleted`. If people may read only some of your rows, save the session's `labels`
+too and check them. A row that says `unsettled` with a `decided_at` is a call that a person
+answered and whose end isn't known. What a failed tool said itself is in `result`.
+
+Save first, then delete. Compacting a session keeps its outcome. Storage retention waits for a
+watcher that has run in the same database, but a person who deletes a session in the CLI or the
+dashboard doesn't, and neither does `app.delete_session`. If the outcome isn't saved by then, it
+is lost.
+
+So delete with `delete_kept_session` in your own code. It waits for every registered watcher,
+because a session's events are deleted with it, and a watcher that still waits for one never gets
+it. Then it saves the outcome once more: a watcher with nothing waiting may have given an event up
+after `max_attempts` failures, such as when your table was down.
+
+Such an event is a dead letter, and storage retention keeps its session until the letter is
+resolved. When your table works again, call `save_given_up`: it saves each outcome and resolves
+the letter, so retention can go on. If saving fails, the letter stays.
+
+For denials alone, `DenialMemory` below does this for you.
+
 ## Remember what a person denied
 
 An agent that proposes the same thing after a person said no wastes that person's time.

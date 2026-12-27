@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from itertools import permutations
+from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -20,6 +23,7 @@ from tests.core.test_deleted_session_repeats import _delete
 from tests.core.test_tool_call_once import SendMail, _once
 from tests.core.test_tool_call_once import _app as _mail_app
 
+import cayu
 from cayu import AgentSpec, CayuApp
 from cayu.approvals import (
     ResolutionActor,
@@ -31,10 +35,13 @@ from cayu.approvals import (
 from cayu.budgets import RunLimits
 from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded, task_event_deadline_scope
 from cayu.events import EventType
+from cayu.observability import EventWatcher, run_event_watchers_until_idle
+from cayu.observability.hooks import BeforeToolCallDecision, RuntimeHook
 from cayu.runtime import ExecutionProfileBehaviorIdentity, _tool_call_proposal_reader
 from cayu.runtime._continuation_environment import ContinuationEnvironment
-from cayu.sessions import InterruptSessionRequest, SessionStatus
+from cayu.sessions import EventQuery, InterruptSessionRequest, SessionStatus
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.storage import open_application_stores
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools import AlwaysRequireApprovalToolPolicy, UserInputTool
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
@@ -50,6 +57,7 @@ UNSETTLED = ToolCallProposalStatus.UNSETTLED
 class Pay(Tool):
     def __init__(self, version: str = "1", *, raises: bool = False) -> None:
         self.raises = raises
+        self.declines: str | None = None
         self.runs = 0
         self.spec = ToolSpec(
             name="pay",
@@ -66,6 +74,8 @@ class Pay(Tool):
         self.runs += 1
         if self.raises:
             raise RuntimeError("The bank did not answer.")
+        if self.declines is not None and args.get("invoice") == self.declines:
+            return ToolResult(content="Payment declined.", is_error=True)
         return ToolResult(content="Paid.")
 
 
@@ -164,7 +174,7 @@ def test_approval_stopped_by_a_run_limit_names_who_approved() -> None:
         asked = await _ask(app, limits=RunLimits(max_elapsed_seconds=3600, scope="session"))
         now = datetime.now(UTC)
         app._run_limit_controller._clock = lambda: now + timedelta(hours=2)
-        await _decide(app, asked, "approve")
+        await _decide(app, asked, "approve", reason="Checked.")
         outcome = await _read(app)
         events = await app.session_store.load_events("invoice-7")
         await app.aclose()
@@ -175,6 +185,7 @@ def test_approval_stopped_by_a_run_limit_names_who_approved() -> None:
     [resumed] = [event for event in events if event.type is EventType.SESSION_RESUMED]
     assert outcome.status is ToolCallProposalStatus.FAILED and tool.runs == 0
     assert (outcome.decided_by, outcome.decided_at) == (ADA, resumed.timestamp)
+    assert outcome.decision_reason == "Checked." != outcome.reason
 
 
 @pytest.mark.parametrize("decision", ["approve", "deny"])
@@ -214,7 +225,9 @@ def test_expiry_cut_off_before_the_calls_events_is_no_ones_decision() -> None:
     outcome = ToolCallProposalOutcome.from_events(events[: cut + 1])
     assert outcome.status is UNSETTLED
     assert outcome.decided_by is None and outcome.decided_at is None
-    assert ToolCallProposalOutcome.from_events(events).status is ToolCallProposalStatus.EXPIRED
+    expired = ToolCallProposalOutcome.from_events(events)
+    assert expired.status is ToolCallProposalStatus.EXPIRED
+    assert outcome.decision_reason is None and expired.decision_reason is None
 
 
 def test_stopped_while_it_waited_reads_unsettled() -> None:
@@ -333,6 +346,10 @@ def test_denial_that_ends_its_session_reads_denied_before_its_event() -> None:
     meanwhile, after = asyncio.run(scenario())
     assert after.status is ToolCallProposalStatus.DENIED
     assert after.decided_by == ADA and after.reason == "Not this one."
+    assert (meanwhile[-1].decision_reason, after.decision_reason) == (
+        "Not this one.",
+        "Not this one.",
+    )
     # Records of denials are kept by the time of the decision, so it must not move.
     between = meanwhile[-1]
     assert (between.status, between.decided_by, between.decided_at, between.reason) == (
@@ -673,6 +690,186 @@ def test_a_task_events_deadline_that_passed_asks_for_no_new_one(skip_ahead, own_
     assert late.status is PENDING
     assert "task event" in late.approval_refusal and "can't extend" in late.approval_refusal
     assert denied.status is ToolCallProposalStatus.DENIED
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_the_reason_of_an_approval_is_there_whatever_the_call_came_to(raises: bool) -> None:
+    async def scenario():
+        app = _app(InMemorySessionStore(), Pay(raises=raises))
+        await _decide(app, await _ask(app), "approve", reason="Checked with the vendor.")
+        outcome = await _read(app)
+        await app.aclose()
+        return outcome
+
+    outcome = asyncio.run(scenario())
+    # Nobody knows how far a payment came that raised.
+    assert outcome.status.value == ("unsettled" if raises else "completed")
+    assert outcome.decision_reason == "Checked with the vendor."
+    assert outcome.reason != outcome.decision_reason
+
+
+class _FrozenAccount(RuntimeHook):
+    name = "frozen-account"
+
+    async def before_tool_call(self, context: Any) -> BeforeToolCallDecision | None:
+        if context.arguments.get("invoice") != "9":
+            return None
+        return BeforeToolCallDecision(action="block", block_reason="Frozen account.")
+
+
+def _guides_keeper() -> dict[str, Any]:
+    guide = Path(cayu.__file__).parent / "guides" / "long-running.md"
+    [example] = [
+        block
+        for block in re.findall(r"```python\n(.*?)```", guide.read_text("utf-8"), re.DOTALL)
+        if "def outcome_keeper" in block
+    ]
+    names: dict[str, Any] = {}
+    exec(compile(example, "long-running", "exec"), names)
+    return names
+
+
+def test_the_guides_keeper_tells_what_became_of_each_call_after_the_deletion(
+    tmp_path: Path,
+) -> None:
+    names = _guides_keeper()
+    pay = Pay()
+    pay.declines = "10"
+
+    async def scenario():
+        stores = open_application_stores(None, sqlite_path=tmp_path / "cayu.db")
+        async with stores:
+            app = _app(stores.session_store, pay, runtime_hooks=[_FrozenAccount()])
+            app.register_event_watcher(names["outcome_keeper"](app))
+            answers = [("7", "approve"), ("8", "deny"), ("9", "approve"), ("10", "approve")]
+            for invoice, decision in [*answers, (None, "deny")]:
+                asked = await app.propose_tool_call(
+                    "payer",
+                    "pay",
+                    {"invoice": invoice or "11"},
+                    metadata={} if invoice is None else {"invoice": invoice},
+                )
+                await _decide(app, asked, decision, reason=f"Because {decision}.")
+                await names["delete_kept_session"](app, asked.session_id)
+                assert await app.read_tool_call_proposal(asked.session_id) is None
+            await app.aclose()
+
+    asyncio.run(scenario())
+    kept = names["KEPT"]
+    assert {invoice: row["status"] for invoice, row in kept.items()} == {
+        "7": "completed",
+        "8": "denied",
+        "9": "blocked",
+        "10": "failed",
+    }
+    assert [row["decision_reason"] for row in kept.values()] == [
+        "Because approve.",
+        "Because deny.",
+        "Because approve.",
+        "Because approve.",
+    ]
+    assert kept["9"]["reason"] == "Frozen account."
+    assert kept["10"]["reason"] is None
+    assert "Payment declined." in kept["10"]["result"]["content"]
+    assert all(row["decided_by"]["subject"] == "ada" and row["decided_at"] for row in kept.values())
+
+
+def test_the_guides_deletion_saves_what_the_watcher_gave_up_and_never_an_older_answer(
+    tmp_path: Path,
+) -> None:
+    names = _guides_keeper()
+    table = names["KEPT"]
+
+    class Offline(dict):
+        def __setitem__(self, key: str, value: object) -> None:
+            raise ConnectionError("The table is offline.")
+
+    async def scenario():
+        stores = open_application_stores(None, sqlite_path=tmp_path / "cayu.db")
+        async with stores:
+            app = _app(stores.session_store)
+            app.register_event_watcher(names["outcome_keeper"](app))
+
+            async def answer(decision: str) -> str:
+                asked = await app.propose_tool_call(
+                    "payer", "pay", {"invoice": "7"}, metadata={"invoice": "7"}
+                )
+                await _decide(app, asked, decision, reason=f"Because {decision}.")
+                return asked.session_id
+
+            older = await answer("approve")
+            await run_event_watchers_until_idle(app)
+            assert table["7"]["status"] == "completed"
+
+            names["KEPT"] = Offline()
+            newer = await answer("deny")
+            for _ in range(10):
+                [result] = await run_event_watchers_until_idle(app)
+                if result.reason == "nothing_waiting":
+                    break
+            assert result.reason == "nothing_waiting"
+            assert await stores.event_watcher_store.list_dead_letters("kept-outcomes")
+            assert table["7"]["status"] == "completed"
+            with pytest.raises(ConnectionError):
+                await names["delete_kept_session"](app, newer)
+            assert (await app.read_tool_call_proposal(newer)).status.value == "denied"
+
+            # Nothing is resolved while the table can't take the outcome.
+            with pytest.raises(ConnectionError):
+                await names["save_given_up"](app)
+            assert await stores.event_watcher_store.list_dead_letters("kept-outcomes")
+
+            names["KEPT"] = table
+            await names["save_given_up"](app)
+            assert table["7"]["status"] == "denied"
+            assert not await stores.event_watcher_store.list_dead_letters("kept-outcomes")
+            table["7"]["status"] = "completed"
+            await names["delete_kept_session"](app, newer)
+            assert table["7"]["status"] == "denied"
+            await names["delete_kept_session"](app, older)
+            assert table["7"]["decision_reason"] == "Because deny."
+            assert await app.read_tool_call_proposal(newer) is None
+            assert await app.read_tool_call_proposal(older) is None
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_the_guides_deletion_waits_for_an_answer_and_for_every_watcher(tmp_path: Path) -> None:
+    names = _guides_keeper()
+
+    async def scenario():
+        stores = open_application_stores(None, sqlite_path=tmp_path / "cayu.db")
+        async with stores:
+            app = _app(stores.session_store)
+            app.register_event_watcher(names["outcome_keeper"](app))
+            down = True
+
+            def mail(_context: object) -> None:
+                if down:
+                    raise ConnectionError("The mail server is down.")
+
+            approved = EventQuery(event_type=EventType.TOOL_CALL_APPROVED)
+            app.register_event_watcher(EventWatcher(name="mail", query=approved, handler=mail))
+            asked = await app.propose_tool_call(
+                "payer", "pay", {"invoice": "7"}, metadata={"invoice": "7"}
+            )
+            with pytest.raises(ValueError, match="interrupted"):
+                await names["delete_kept_session"](app, asked.session_id)
+            assert names["KEPT"] == {}
+
+            await _decide(app, asked, "approve", reason="Checked.")
+            with pytest.raises(RuntimeError, match="mail isn't done: failed"):
+                await names["delete_kept_session"](app, asked.session_id)
+            assert await app.read_tool_call_proposal(asked.session_id) is not None
+
+            down = False
+            await names["delete_kept_session"](app, asked.session_id)
+            assert await app.read_tool_call_proposal(asked.session_id) is None
+            assert names["KEPT"]["7"]["status"] == "completed"
+            await app.aclose()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("how", ["app", "store"])

@@ -320,6 +320,10 @@ it can't go stale. Derive the id from the application's own key, such as
 `task_id=f"order-{order_id}"`, and the link needs no column either.
 `cayu guide lost-worker` shows these records carrying a rerun.
 
+An outcome that has to outlive its session is the exception, because Cayu's record goes when
+the session is deleted. Copy it before that, as "Keep an outcome after its session" in
+`cayu guide long-running` shows.
+
 ## Console contract
 
 `cayu console` constructs one console-local app and binds it as `app`. That name

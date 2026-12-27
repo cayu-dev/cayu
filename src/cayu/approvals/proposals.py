@@ -18,8 +18,9 @@ the request yourself instead to attach it to a durable task (pass ``task_id``,
 The session keeps the exact call, the wait, the decision and the result until the
 session is deleted, across a restart when the application uses a durable session store
 (SQLite or PostgreSQL). ``CayuApp.read_tool_call_proposal`` reads where the call stands
-from its session id, so an application needs no approval table of its own. What it may
-still have to keep is under ``ToolApprovalRequest``.
+from its session id, so an application needs no approval table of its own while it keeps
+the session. An application that deletes sessions saves the outcomes it needs first
+(``cayu guide long-running``). What else it may have to keep is under ``ToolApprovalRequest``.
 """
 
 from __future__ import annotations
@@ -115,6 +116,23 @@ def _actor(value: object) -> ResolutionActor | None:
         return None
 
 
+def _decision_reason(event: Event) -> str | None:
+    """The reason a person gave with the decision. An expiry's reason is Cayu's own."""
+
+    if event.type == EventType.TOOL_CALL_APPROVAL_EXPIRED or event.payload.get("expired") is True:
+        return None
+    reason = event.payload.get("reason")
+    return reason if type(reason) is str else None
+
+
+def _decision(event: Event) -> dict[str, Any]:
+    return {
+        "decided_by": _actor(event.payload.get("resolved_by")),
+        "decided_at": event.timestamp,
+        "decision_reason": _decision_reason(event),
+    }
+
+
 def _records_a_decision(event: Event) -> bool:
     """Whether the session continued to carry out a decision on the call's approval."""
 
@@ -139,7 +157,9 @@ class ToolCallProposalOutcome(BaseModel):
 
     ``decided_by`` and ``decided_at`` say who answered the approval and when, on an
     approved call too, whatever became of it. An expiry is decided by a ``SYSTEM``
-    actor. ``decided_by`` is ``None`` when the decision named nobody. An ``unsettled``
+    actor. ``decided_by`` is ``None`` when the decision named nobody. ``decision_reason``
+    is the reason a person gave with the approval or denial, when the event has it; it stays
+    beside the ``reason`` of a call that was approved and then failed. An ``unsettled``
     call with ``decided_at`` was answered, and stopped before the answer was carried out
     or before the tool's result was recorded.
 
@@ -151,15 +171,16 @@ class ToolCallProposalOutcome(BaseModel):
     without it, the session can still be recovered.
 
     Cayu keeps all of this with the session: store the session id and read the outcome again
-    with ``CayuApp.read_tool_call_proposal``. The outcome holds neither the call's arguments
-    nor the reason given with an approval. After the tool ran,
+    with ``CayuApp.read_tool_call_proposal``. Deleting the session deletes the outcome;
+    ``cayu guide long-running`` shows how to save it before that. The outcome doesn't hold
+    the call's arguments. After the tool ran,
     ``RunOutcome.from_events(await app.session_store.load_events(session_id)).tool_calls``
     has the proposed (``requested_arguments``) and run (``effective_arguments``) arguments,
     with secrets redacted. They are ``None`` for a denied call, a call settled with
     ``recover_tool_approval``, a tool that keeps its arguments private, and an approval in a
-    round of several calls, so keep a copy if you must show those later. The ``reason`` of
-    an approval is on its ``tool.call.approved`` event. In some environments neither an
-    approval nor a denial has its reason (``ToolApprovalRequest`` says which).
+    round of several calls, so keep a copy if you must show those later. In some
+    environments neither an approval nor a denial has its reason (``ToolApprovalRequest``
+    says which).
 
     ``approval_refusal`` says why approving a ``pending_approval`` call would be
     refused by the application that read it, for example after a deploy changed the
@@ -182,6 +203,7 @@ class ToolCallProposalOutcome(BaseModel):
     reason: str | None = None
     decided_by: ResolutionActor | None = None
     decided_at: datetime | None = None
+    decision_reason: str | None = None
     closed_by: ResolutionActor | None = None
     closed_at: datetime | None = None
     abandoned: bool = False
@@ -240,14 +262,13 @@ class ToolCallProposalOutcome(BaseModel):
                 # The call's own events follow; a run limit can stop them from coming.
                 status = ToolCallProposalStatus.UNSETTLED
                 if payload.get("expired") is not True:
-                    fields["decided_by"] = _actor(payload.get("resolved_by"))
-                    fields["decided_at"] = event.timestamp
+                    fields.update(_decision(event))
                 continue
             if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED:
                 status = ToolCallProposalStatus.PENDING_APPROVAL
                 # A call asked about again has no answer yet.
-                fields.pop("decided_by", None)
-                fields.pop("decided_at", None)
+                for name in _decision(event):
+                    fields.pop(name, None)
             elif terminal is not None:
                 # Expiry closes the round with a denial marked expired.
                 expired = event.type == EventType.TOOL_CALL_APPROVAL_DENIED and (
@@ -270,8 +291,7 @@ class ToolCallProposalOutcome(BaseModel):
             session_error = None
             ending = {}
             if event.type in _DECISION_EVENTS:
-                fields["decided_by"] = _actor(payload.get("resolved_by"))
-                fields["decided_at"] = event.timestamp
+                fields.update(_decision(event))
             if event.tool_name is not None:
                 fields["tool_name"] = event.tool_name
             for name in ("tool_call_id", "tool_round_id", "approval_id"):

@@ -139,7 +139,8 @@ class ToolApprovalRequest(BaseModel):
     deleted. ``CayuApp.read_tool_call_proposal`` returns who decided a proposed call and
     when; for any call, read its ``tool.call.approved`` or ``tool.call.approval_denied``
     event with ``app.session_store.load_events``. So don't copy the call or the decision
-    into a table so that a restart can replay it.
+    into a table so that a restart can replay it. A copy is right when the decision has to
+    outlive its session (``cayu guide long-running``, "Keep an outcome after its session").
 
     What it may not keep: the event has the redacted ``reason`` and bounded ``metadata``
     only when the call's environment has a static secret scope. With a vault, a credential
