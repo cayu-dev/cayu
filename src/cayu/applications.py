@@ -1515,6 +1515,7 @@ class CayuApp(
             session_cap_pricing=self.knowledge_recheck_caps.price,
             fork_tool_call_limits=lambda: self._agent_registry.fork_tool_call_limits,
             policy_prices=self._policy_prices,
+            managed_amount=self._managed_budget_amount,
         )
         self._agent_registry = ApplicationAgentRegistry(
             session_store=self.session_store,

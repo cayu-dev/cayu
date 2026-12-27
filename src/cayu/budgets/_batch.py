@@ -33,6 +33,8 @@ class BudgetBatchResult:
     # Post-reservation projected usage for each record, in record order.
     projected_usage: tuple[Decimal, ...] = ()
     failure: BudgetReservationResult | None = None
+    # The amount each reservation was admitted under, in record order.
+    maximums: tuple[Decimal, ...] = ()
 
 
 def prepare_batch(members: tuple[BudgetBatchMember, ...]) -> tuple[BudgetBatchMember, ...]:
@@ -138,4 +140,5 @@ def stamp_batch(
             for m in members
         ),
         projected_usage=projected_usage,
+        maximums=tuple(m.limit.max_estimated_cost for m in members),
     )

@@ -15,6 +15,7 @@ from cayu.budgets.base import (
     InMemoryBudgetLedger,
     _copy_effective_budget_limit,
     _operation_budget_limits_for_session,
+    app_budget_execution_profile_ids,
     budget_limits_for_session,
     request_budget_limits_for_session,
 )
@@ -133,6 +134,24 @@ def test_a_changed_policy_amount_changes_the_definition_and_not_the_ledger() -> 
     assert definitions(_limit()) != definitions(_limit(), _limit())[:1]
     other_agent = _limit().model_copy(update={"scope": "agent", "key": "other"})
     assert definitions(other_agent, _limit()) == definitions(_limit())
+
+
+def test_an_execution_profile_leaves_out_the_amount_of_a_policy_limit_that_reserves() -> None:
+    def recorded(*limits: BudgetLimit) -> tuple[str, ...]:
+        return app_budget_execution_profile_ids(
+            policy=BudgetPolicy(limits=limits), agent_name="assistant", causal_budget_id="job_1"
+        )
+
+    def check_only(maximum: str) -> BudgetLimit:
+        return _limit(maximum=maximum).model_copy(update={"reservation": None})
+
+    assert recorded(_limit(maximum="5")) == recorded(_limit(maximum="10"))
+    assert recorded(_limit(rate="2")) != recorded(_limit(rate="3"))
+    assert recorded(check_only("5")) != recorded(check_only("10"))
+    # The ledger orders limits that differ in amount alone by amount; the profile doesn't.
+    pair = recorded(_limit(maximum="5"), _limit(maximum="9"))
+    assert len(set(pair)) == 2 and pair == recorded(_limit(maximum="10"), _limit(maximum="9"))
+    assert pair != recorded(_limit(maximum="5"))
 
 
 @pytest.mark.parametrize("action", ["interrupt", "notify"])

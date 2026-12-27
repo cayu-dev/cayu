@@ -21,10 +21,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from pydantic import ValidationError
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
+from cayu.budgets._managed_amounts import ManagedAmount, ManagedAmountAnswer
 from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
     BudgetWindow,
+    _effective_budget_limit_id,
     _effective_budget_limits,
 )
 from cayu.configuration import MAX_STEPS, CayuConfig, CayuConfigSource, cayu_config_data
@@ -41,6 +43,7 @@ from cayu.managed_settings import (
     ManagedSetting,
     ManagedSettingReading,
     ManagedSettings,
+    ManagedSettingsSnapshot,
     agent_setting_defaults,
     managed_settings_schema_document,
     namespace_segment,
@@ -233,7 +236,8 @@ def budget_settings(policy: BudgetPolicy | None) -> tuple[ManagedSetting, ...]:
                 # The code's own amount may be smaller still; it stays a valid default.
                 minimum=min(_MIN_BUDGET_AMOUNT, amount),
                 default=amount,
-                applies="restart",
+                # A reservation reads the amount, so a change holds for the next call.
+                applies="restart" if limit.reservation is None else "live",
                 label=f"Budget {name} ({limit.currency})"[:80],
                 description=f"Most the {name} budget may spend, estimated from usage.",
             )
@@ -363,9 +367,11 @@ def _managed_amount(setting: ManagedSetting, value: Any, refused: dict[str, str]
 
 
 def managed_budget_policy(
-    policy: BudgetPolicy | None, values: Mapping[str, Any]
+    policy: BudgetPolicy | None, values: Mapping[str, Any], live: Mapping[str, Any]
 ) -> tuple[BudgetPolicy | None, dict[str, str]]:
     """The budget policy with Cloud's amounts and ceilings, and the values it refused.
+
+    ``values`` are those of the build, ``live`` the latest, for the limits that reserve.
 
     A ceiling is one more application limit, so the code's limits can't loosen it.
     """
@@ -375,7 +381,8 @@ def managed_budget_policy(
     refused: dict[str, str] = {}
     for limit in () if policy is None else policy.limits:
         setting = settings.get(f"budget.{budget_limit_name(limit)}.max_estimated_cost")
-        value = None if setting is None else values.get(setting.key)
+        source = live if setting is not None and setting.applies == "live" else values
+        value = None if setting is None else source.get(setting.key)
         if setting is not None and value is not None:
             amount = _managed_amount(setting, value, refused)
             if amount is not None:
@@ -390,6 +397,34 @@ def managed_budget_policy(
     if policy is None and not limits:
         return None, refused
     return BudgetPolicy(limits=tuple(limits)), refused
+
+
+def _live_budget(policy: BudgetPolicy | None) -> Mapping[str, tuple[ManagedSetting, Decimal]]:
+    settings = {setting.key: setting for setting in budget_settings(policy)}
+    live: dict[str, tuple[ManagedSetting, Decimal]] = {}
+    limits = () if policy is None else policy.limits
+    for limit in _effective_budget_limits(limits, identity_namespace="app_policy"):
+        setting = settings.get(f"budget.{budget_limit_name(limit)}.max_estimated_cost")
+        if setting is not None and setting.applies == "live":
+            live[limit.budget_limit_id] = (setting, limit.max_estimated_cost)
+    return MappingProxyType(live)
+
+
+def _managed_answer(
+    setting: ManagedSetting, snapshot: ManagedSettingsSnapshot | None
+) -> ManagedAmountAnswer | None:
+    """Cloud's answer for one amount, or None when there is none this Release can use."""
+
+    if snapshot is None or any(item.key == setting.key for item in snapshot.conflicts):
+        return None
+    value = snapshot.values.get(setting.key)
+    refused: dict[str, str] = {}
+    amount = None if value is None else _managed_amount(setting, value, refused)
+    if refused:
+        return None
+    return ManagedAmountAnswer(
+        amount=amount, revision=snapshot.revision, valid_until=snapshot.valid_until
+    )
 
 
 def _serve_gateway_prices(app: CayuApp, policy: BudgetPolicy | None) -> None:
@@ -407,6 +442,8 @@ class ManagedSettingsEntrances:
     # The code's config and its sources, before any value from Cloud.
     _managed_base: tuple[CayuConfig, Mapping[str, CayuConfigSource]] | None = None
     _managed_code_budget: tuple[BudgetPolicy | None] | None = None
+    # Each limit whose amount is read at its reservations: its setting and the code's amount.
+    _managed_live_budget: Mapping[str, tuple[ManagedSetting, Decimal]] = MappingProxyType({})
     _managed_refusals: Mapping[str, str] = MappingProxyType({})
     _managed_model_checks: Mapping[tuple[str, str], str | None] = MappingProxyType({})
     # Effective configs this process has used, newest first, so a session admitted
@@ -483,6 +520,26 @@ class ManagedSettingsEntrances:
             }
         )
         self._managed_model_checks = MappingProxyType({})
+        if self._managed_code_budget is not None:
+            self._budget_policy = self._managed_budget(self._managed_code_budget[0])
+
+    def _managed_budget_amount(self: CayuApp, limit: BudgetLimit) -> ManagedAmount | None:
+        """What this process knows now of a policy limit's amount, when Cloud manages it.
+
+        A ledger compares it with the latest answer any process gave it.
+        """
+
+        controller = self._managed_settings_controller
+        live = self._managed_live_budget.get(_effective_budget_limit_id(limit))
+        application_id = None if controller is None else controller.application_id
+        if controller is None or live is None or application_id is None:
+            return None
+        setting, code_amount = live
+        return ManagedAmount(
+            application_id=application_id,
+            code_amount=code_amount,
+            answer=_managed_answer(setting, controller.snapshot),
+        )
 
     def _with_application_run_defaults(
         self: CayuApp,
@@ -567,7 +624,7 @@ class ManagedSettingsEntrances:
         return apply(self._config)
 
     def _managed_budget(self: CayuApp, policy: BudgetPolicy | None) -> BudgetPolicy | None:
-        """Record the code's budget policy and apply Cloud's restart amounts to it.
+        """Record the code's budget policy and apply Cloud's amounts to it.
 
         The policy's limits that take the Gateways' prices get them (``PolicyPrices``).
         """
@@ -576,7 +633,10 @@ class ManagedSettingsEntrances:
             _serve_gateway_prices(self, policy)
             return policy
         self._managed_code_budget = (policy,)
-        managed, refused = managed_budget_policy(policy, self._managed_values(restart=True))
+        self._managed_live_budget = _live_budget(policy)
+        managed, refused = managed_budget_policy(
+            policy, self._managed_values(restart=True), self._managed_values(restart=False)
+        )
         self._managed_refusals = MappingProxyType(
             {
                 **{k: v for k, v in self._managed_refusals.items() if not k.startswith("budget.")},

@@ -236,7 +236,9 @@ Each application budget limit (`CayuApp(budget_policy=...)`) declares its
 amount, `budget.<name>.max_estimated_cost`, with owner `budget:<name>`. The
 name is the limit's scope, its key and its window: `app`, `app-month`,
 `agent-reviewer`, `agent-reviewer-86400s`. A limit whose name is not unique, or
-that can't be part of a key, is left out. Budget amounts apply at `restart`.
+that can't be part of a key, is left out.
+The amount of a limit with a `reservation` is `live`: [a change holds for the next
+call](#change-a-budget-while-work-runs). The amount of any other limit applies at `restart`.
 
 The `config.run.ceiling.*` settings are maximums (`RunCeiling`): a request or
 the code's defaults may ask for less, never more, and a request with no limit
@@ -248,6 +250,7 @@ adds an application limit to the budget policy, beside the code's own limits, so
 the lower amount wins. They apply at `restart`. Changing the application's
 budget limits changes the execution profile, so a session started before the
 change is refused on resume like after any other budget policy change.
+The amount of a limit with a `reservation` is the exception: it isn't in the profile.
 
 A budget ceiling uses Cayu's default price book, and the prices in the Cayu Gateway's
 catalog for models served through it. The catalog is read when a ceiling's check needs
@@ -271,15 +274,40 @@ the catalog. Limits your code sets are priced the same way when they have no boo
 their own, with a `reservation` or without; one with its own book keeps it (the
 providers guide, "Optional catalog-priced local budgets").
 
+### Change a budget while work runs
+
+A limit with a `reservation` reads its amount each time a model call reserves, so a
+change needs no restart:
+
+- **How soon.** Each process reads Cloud's settings every 25 seconds by default, and at
+  most every 30. The first one that knows the new amount and is about to check a budget
+  stores it in the budget ledger, also when the new amount stops that call. From then on it
+  holds for the next call of every worker on that ledger, also of one that can't reach Cloud.
+  Until then a worker follows once it has read the change itself. After a raise, a worker
+  still refuses at the old amount until its own read.
+- **Work in progress.** A call that was already sent finishes and settles. Reservations
+  above a lowered amount stay and count, and the next call is refused until it fits. A
+  retry is a new reservation, so it can be refused too.
+- **Paused sessions** resume under the amount the limit has then, with nothing to adopt.
+- **Clear the value** and the code's amount applies again.
+- **During a deploy**, a worker on a Cayu version without this keeps the amount it
+  started with.
+
+Applications that share a ledger each have their own amount. A `BudgetLedger` of your own,
+also one that replaces `reserve` or `reserve_batch` of a bundled one, gets the amount its
+process read last and has to admit by it, so there each worker follows its own reads.
+If Cloud's database was restored from a backup, its earlier settings hold once the stored
+answer has expired, which takes at most 5 minutes.
+
 ### When a setting applies
 
 - `restart`: read when the application is built. Cloud republishes the service
   when one changes.
 - `next_session`: read when a session starts. Running sessions, and sessions
   that resume, keep the values they started with.
-- `live`: read whenever the application asks for the value. Cayu applies none of
-  its own settings live; use it only for settings that are safe to change while a
-  session runs.
+- `live`: read whenever the application asks for the value. Use it only for settings
+  that are safe to change while a session runs. Of Cayu's own, the amount of a budget
+  limit with a `reservation` and `inbox.ask_tools` are live.
 
 ### Scaffolded projects
 

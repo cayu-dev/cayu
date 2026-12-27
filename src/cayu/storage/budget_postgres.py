@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -21,7 +22,14 @@ except ModuleNotFoundError as exc:
     ) from exc
 from cayu._clock import utc_clock, utc_duration_cutoff
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
-from cayu.budgets._batch import BudgetBatchResult, batch_failure, prepare_batch, replay_batch
+from cayu.budgets._batch import (
+    BudgetBatchResult,
+    batch_failure,
+    prepare_batch,
+    replay_batch,
+    stamp_batch,
+)
+from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
     BudgetBindingAllowanceExhausted,
@@ -46,6 +54,7 @@ from cayu.budgets.base import (
     _ensure_effective_budget_limit,
     _expired_before,
     _expired_reservation_reason,
+    _limit_at_stored_amount,
     _reconciled_record,
     _reconciliation_from_record,
     _released_record,
@@ -67,6 +76,17 @@ from cayu.execution_units import ModelAttemptIdentity, copy_model_attempt_identi
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage import migrations as schema
+from cayu.storage._budget_amount_schema import (
+    BUDGET_AMOUNT_REVISION,
+    DELETE_SQL,
+    INSERT_SQL,
+    READ_SQL,
+    stored_answer,
+)
+
+_READ_AMOUNTS_SQL = READ_SQL.replace("?", "%s")
+_DELETE_AMOUNTS_SQL = DELETE_SQL.replace("?", "%s")
+_INSERT_AMOUNT_SQL = INSERT_SQL.replace("?", "%s")
 
 _RECORD_COLUMNS = """
     reservation_id, budget_limit_id, model_step_id, model_attempt_id,
@@ -104,8 +124,9 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     machinery (revision 8).
     """
 
-    _min_required_revision = 109
+    _min_required_revision = BUDGET_AMOUNT_REVISION
     _producer_budget_readback_version = 1
+    _reads_managed_amounts = True
 
     def __init__(
         self,
@@ -292,8 +313,12 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                         await conn.commit()
                         return replay
                     now = await self._budget_database_now(cur)
-                    records = []
                     projected_usage = []
+                    limits = [await self._at_stored_amount(cur, m.limit, now) for m in members]
+                    members = tuple(
+                        replace(member, limit=limit)
+                        for member, limit in zip(members, limits, strict=True)
+                    )
                     for member in members:
                         await self._reap_expired(cur, now, limit=member.limit)
                         used = await self._used_amount(cur, member.limit, now=now)
@@ -302,11 +327,6 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                             await conn.commit()
                             return BudgetBatchResult((), failure=failure)
                         projected_usage.append(used + member.record.reserved_amount)
-                        records.append(
-                            member.record.model_copy(
-                                update={"created_at": now, "updated_at": now}, deep=True
-                            )
-                        )
                     if binding_id is not None:
                         if not all(
                             v is not None
@@ -355,13 +375,62 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                             raise BudgetBindingAllowanceExhausted(
                                 "Budget binding allowance is exhausted."
                             )
-                    for record in records:
+                    result = stamp_batch(members, now, tuple(projected_usage))
+                    for record in result.records:
                         await self._insert_record(cur, record)
                 await conn.commit()
-                return BudgetBatchResult(tuple(records), tuple(projected_usage))
+                return result
             except BaseException:
                 await conn.rollback()
                 raise
+
+    async def _learn_managed_amounts(self, limits: tuple[_EffectiveBudgetLimit, ...]) -> None:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn:
+            try:
+                async with conn.cursor() as cur:
+                    # The locks of ``reserve_batch``, in its order, so the two can't deadlock.
+                    ordered = sorted(limits, key=lambda limit: limit.budget_limit_id)
+                    for limit in ordered:
+                        await cur.execute(
+                            "SELECT pg_advisory_xact_lock(%s)", (_budget_advisory_lock_key(limit),)
+                        )
+                    now = await self._budget_database_now(cur)
+                    for limit in ordered:
+                        managed = limit.managed_amount
+                        if managed is None or managed.answer is None:
+                            continue
+                        key = (managed.application_id, limit.budget_limit_id)
+                        stored = await self._stored_amounts(cur, key)
+                        kept = kept_answers(stored, managed.answer, now=now)
+                        if kept == stored:
+                            continue
+                        await cur.execute(_DELETE_AMOUNTS_SQL, key)
+                        for answer in kept:
+                            amount = None if answer.amount is None else str(answer.amount)
+                            await cur.execute(
+                                _INSERT_AMOUNT_SQL,
+                                (*key, amount, answer.revision, answer.valid_until),
+                            )
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
+    async def _stored_amounts(
+        self, cur: Any, key: tuple[str, str]
+    ) -> tuple[ManagedAmountAnswer, ...]:
+        await cur.execute(_READ_AMOUNTS_SQL, key)
+        return tuple(stored_answer(row) for row in await cur.fetchall())
+
+    async def _at_stored_amount(
+        self, cur: Any, limit: _EffectiveBudgetLimit, now: datetime
+    ) -> _EffectiveBudgetLimit:
+        managed = limit.managed_amount
+        if managed is None:
+            return limit
+        key = (managed.application_id, limit.budget_limit_id)
+        return _limit_at_stored_amount(limit, await self._stored_amounts(cur, key), now=now)
 
     async def reserve(
         self,
@@ -441,6 +510,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                     )
                     current = await self._used_amount(cur, limit, now=accounting_now)
                     projected = current + requested
+                    limit = await self._at_stored_amount(cur, limit, now)
                     if projected > limit.max_estimated_cost:
                         # Reaping is an independent terminal transition with
                         # its own outbox evidence. Preserve it even when the

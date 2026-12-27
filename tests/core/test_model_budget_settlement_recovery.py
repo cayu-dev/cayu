@@ -1144,7 +1144,7 @@ def test_recovery_settles_durable_model_completion_without_redispatch(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("policy_change", ["unchanged", "replace", "remove"])
+@pytest.mark.parametrize("policy_change", ["unchanged", "amount", "replace", "remove"])
 @pytest.mark.parametrize("settled", [False, True])
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_recovery_plan_validates_policy_before_reporting_published_budget_ready(
@@ -1176,8 +1176,12 @@ def test_recovery_plan_validates_policy_before_reporting_published_budget_ready(
                 assert next(iter(ledger._records.values())).status == "active"
 
             policy = _budget_policy()
-            if policy_change == "replace":
+            if policy_change == "amount":
                 policy.limits[0].max_estimated_cost = Decimal("2")
+            elif policy_change == "replace":
+                policy.limits[0].reservation = BudgetReservation(
+                    max_input_tokens=2_000_000, max_output_tokens=0
+                )
             app.budget_policy = None if policy_change == "remove" else policy
 
             async def snapshot():
@@ -1201,7 +1205,7 @@ def test_recovery_plan_validates_policy_before_reporting_published_budget_ready(
             assert len(provider.requests) == 1
             assert len(plan.items) == 1
             item = plan.items[0]
-            if policy_change == "unchanged":
+            if policy_change in {"unchanged", "amount"}:
                 assert item.registration.status is RecoveryRegistrationStatus.READY
                 assert item.registration.validated_execution_profile_fingerprint is not None
                 assert item.registration.validated_execution_profile_fingerprint == (

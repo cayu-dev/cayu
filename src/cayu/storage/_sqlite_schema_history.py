@@ -12,6 +12,10 @@ from cayu.storage._artifact_index_schema import (
     SQLITE_ARTIFACT_INDEX_DDL,
 )
 from cayu.storage._authorization_grant_schema import SQLITE_TOOL_AUTHORIZATION_GRANT_DDL
+from cayu.storage._budget_amount_schema import (
+    BUDGET_AMOUNT_REVISION,
+    SQLITE_BUDGET_AMOUNT_DDL,
+)
 from cayu.storage._collaboration_schema import (
     SQLITE_COLLABORATION_CLARIFICATION_DDL,
     SQLITE_COLLABORATION_DDL,
@@ -952,6 +956,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",
+    # The latest amount Cayu Cloud gave a limit that reserves.
+    BUDGET_AMOUNT_REVISION: SQLITE_BUDGET_AMOUNT_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

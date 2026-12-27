@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from decimal import MAX_PREC, Decimal, localcontext
 from pathlib import Path
@@ -15,7 +16,14 @@ from cayu._validation import (
 from cayu._validation import (
     require_nonblank,
 )
-from cayu.budgets._batch import BudgetBatchResult, batch_failure, prepare_batch, replay_batch
+from cayu.budgets._batch import (
+    BudgetBatchResult,
+    batch_failure,
+    prepare_batch,
+    replay_batch,
+    stamp_batch,
+)
+from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
     BudgetBindingAllowanceExhausted,
@@ -40,6 +48,7 @@ from cayu.budgets.base import (
     _ensure_effective_budget_limit,
     _expired_before,
     _expired_reservation_reason,
+    _limit_at_stored_amount,
     _reconciled_record,
     _reconciliation_from_record,
     _released_record,
@@ -61,6 +70,13 @@ from cayu.execution_units import (
     ModelAttemptIdentity,
     copy_model_attempt_identity,
 )
+from cayu.storage._budget_amount_schema import (
+    BUDGET_AMOUNT_REVISION,
+    DELETE_SQL,
+    INSERT_SQL,
+    READ_SQL,
+    stored_answer,
+)
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -69,7 +85,7 @@ from . import _sqlite_records as sqlite_records
 from . import _sqlite_support as sqlite_support
 from . import migrations as schema
 
-_SQLITE_MIN_REQUIRED_REVISION = 109
+_SQLITE_MIN_REQUIRED_REVISION = BUDGET_AMOUNT_REVISION
 _RECORD_COLUMNS = """
     reservation_id, budget_limit_id, model_step_id, model_attempt_id,
     scope, budget_key, budget_window, currency, session_id,
@@ -94,6 +110,7 @@ class SQLiteBudgetLedger(BudgetLedger):
     """
 
     _producer_budget_readback_version = 1
+    _reads_managed_amounts = True
 
     def __init__(
         self,
@@ -283,6 +300,10 @@ class SQLiteBudgetLedger(BudgetLedger):
                     return replay
                 now = self._clock()
                 projected_usage: list[Decimal] = []
+                members = tuple(
+                    replace(member, limit=self._at_stored_amount_unlocked(member.limit, now))
+                    for member in members
+                )
                 for member in members:
                     self._reap_expired_unlocked(now, limit=member.limit)
                     used = self._used_amount_unlocked(member.limit, now=now)
@@ -333,17 +354,53 @@ class SQLiteBudgetLedger(BudgetLedger):
                             raise BudgetBindingAllowanceExhausted(
                                 "Budget binding allowance is exhausted."
                             )
-                records = tuple(
-                    m.record.model_copy(update={"created_at": now, "updated_at": now}, deep=True)
-                    for m in members
-                )
-                for record in records:
+                result = stamp_batch(members, now, tuple(projected_usage))
+                for record in result.records:
                     self._insert_record_unlocked(record)
                 self._connection.commit()
-                return BudgetBatchResult(records, tuple(projected_usage))
+                return result
             except BaseException:
                 self._connection.rollback()
                 raise
+
+    async def _learn_managed_amounts(self, limits: tuple[_EffectiveBudgetLimit, ...]) -> None:
+        async with self._lock:
+            try:
+                self._connection.execute("BEGIN IMMEDIATE")
+                now = self._clock()
+                for limit in limits:
+                    managed = limit.managed_amount
+                    if managed is None or managed.answer is None:
+                        continue
+                    key = (managed.application_id, limit.budget_limit_id)
+                    stored = self._stored_amounts_unlocked(key)
+                    kept = kept_answers(stored, managed.answer, now=now)
+                    if kept == stored:
+                        continue
+                    self._connection.execute(DELETE_SQL, key)
+                    for answer in kept:
+                        amount = None if answer.amount is None else str(answer.amount)
+                        self._connection.execute(
+                            INSERT_SQL,
+                            (*key, amount, answer.revision, answer.valid_until.isoformat()),
+                        )
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def _stored_amounts_unlocked(self, key: tuple[str, str]) -> tuple[ManagedAmountAnswer, ...]:
+        rows = self._connection.execute(READ_SQL, key).fetchall()
+        return tuple(stored_answer(row) for row in rows)
+
+    def _at_stored_amount_unlocked(
+        self, limit: _EffectiveBudgetLimit, now: datetime
+    ) -> _EffectiveBudgetLimit:
+        managed = limit.managed_amount
+        if managed is None:
+            return limit
+        key = (managed.application_id, limit.budget_limit_id)
+        return _limit_at_stored_amount(limit, self._stored_amounts_unlocked(key), now=now)
 
     def _record_exists_unlocked(self, reservation_id: str) -> bool:
         return (
@@ -471,6 +528,7 @@ class SQLiteBudgetLedger(BudgetLedger):
                 self._reap_expired_unlocked(now, limit=limit)
                 current = self._used_amount_unlocked(limit, now=now)
                 projected = current + requested
+                limit = self._at_stored_amount_unlocked(limit, now)
                 if projected > limit.max_estimated_cost:
                     # Reaping is an independent terminal transition with its
                     # own outbox evidence. Preserve it even when the new

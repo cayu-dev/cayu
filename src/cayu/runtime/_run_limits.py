@@ -39,6 +39,7 @@ from cayu._validation import (
     copy_json_value,
     require_clean_nonblank,
 )
+from cayu.budgets._managed_amounts import ManagedAmount, ManagedAmountAnswer
 from cayu.budgets._run_limit_accounting import RunBudgetAccountingAuthority
 from cayu.budgets.base import (
     MODEL_COMPLETION_BUDGET_SETTLEMENTS_KEY,
@@ -72,6 +73,7 @@ from cayu.budgets.base import (
     _reservation_result,
     _unpriced_cost,
     _UnpricedCost,
+    _with_managed_amount,
     budget_actual_cost_for_event,
     budget_check_from_events,
     budget_check_payload,
@@ -551,7 +553,8 @@ def _validate_ledger_reservation_result(
         or result.key != limit.key
         or result.window != limit.window
         or result.currency != limit.currency
-        or result.maximum != limit.max_estimated_cost
+        # A ledger that knows a later answer of Cayu Cloud's admits by that amount.
+        or (limit.managed_amount is None and result.maximum != limit.max_estimated_cost)
         or result.action != limit.action
     ):
         raise RuntimeError("Budget ledger reservation result changed its requested identity.")
@@ -1728,8 +1731,11 @@ class RunLimitController:
         session_cap_pricing: Callable[[Session], Awaitable[None]] | None = None,
         fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
         policy_prices: PolicyPrices | None = None,
+        managed_amount: Callable[[_EffectiveBudgetLimit], ManagedAmount | None] | None = None,
     ) -> None:
         self._session_store = session_store
+        # What the application knows now of a policy limit's managed amount.
+        self._managed_amount = managed_amount
         # The Gateways' prices, for the application limits that take them.
         self._policy_prices = policy_prices
         # Each enrolled controller's tool-call limit, by name; outside every profile, like the caps.
@@ -1749,6 +1755,8 @@ class RunLimitController:
         self._fork_lineage_owners: OrderedDict[tuple[str, str], str | None] = OrderedDict()
         self._budget_store = budget_store
         self._budget_ledger = budget_ledger
+        # The managed amounts this process told its ledger, by application and limit.
+        self._managed_amounts_told: dict[tuple[str, str], ManagedAmountAnswer] = {}
         self._event_writer = event_writer
         self._clock = clock
         self._budget_binding_receiver = budget_binding_receiver
@@ -2799,7 +2807,7 @@ class RunLimitController:
             causal_budget_id=session.causal_budget_id,
         )
         checks: list[OperationBudgetCheck] = []
-        for limit in budget_limits:
+        for limit in await self._at_managed_amounts(budget_limits):
             event_provider_name, event_model = _latest_model_event_identity(operation_events)
             effective_provider_name = event_provider_name or provider_name
             effective_model = event_model or model
@@ -3047,10 +3055,12 @@ class RunLimitController:
         usage_tracker: SessionUsageTracker | None = None,
     ) -> BudgetEvaluation:
         limits = (
-            *budget_limits_for_session(
-                policy=budget_policy,
-                agent_name=agent_name,
-                causal_budget_id=session.causal_budget_id,
+            *await self._at_managed_amounts(
+                budget_limits_for_session(
+                    policy=budget_policy,
+                    agent_name=agent_name,
+                    causal_budget_id=session.causal_budget_id,
+                )
             ),
             *await self.fork_lineage_budget_limits(session),
         )
@@ -3214,6 +3224,40 @@ class RunLimitController:
                 additional_fields=("budget_limit_id",),
             )
         )
+
+    async def _at_managed_amounts(
+        self, limits: Iterable[_EffectiveBudgetLimit]
+    ) -> tuple[_EffectiveBudgetLimit, ...]:
+        """``limits`` at the amounts this process knows now, for a check or a reservation.
+
+        A run keeps the policy it started with, so its limits hold the amounts of then.
+        The ledger learns every answer it wasn't told yet here, before anything can refuse
+        the call: a worker the new amount stops makes no reservation that could carry it.
+        """
+
+        lookup = self._managed_amount
+        if lookup is None:
+            return tuple(limits)
+        shared = self._budget_ledger._keeps_managed_amounts()
+        current: list[_EffectiveBudgetLimit] = []
+        news: dict[tuple[str, str], ManagedAmountAnswer] = {}
+        untold: list[_EffectiveBudgetLimit] = []
+        for limit in limits:
+            managed = lookup(limit)
+            if managed is not None:
+                limit = _with_managed_amount(
+                    limit, managed if shared else None, managed.amount(managed.answer)
+                )
+                key = (managed.application_id, limit.budget_limit_id)
+                answer = managed.answer
+                if shared and answer is not None and self._managed_amounts_told.get(key) != answer:
+                    news[key] = answer
+                    untold.append(limit)
+            current.append(limit)
+        if untold:
+            await self._budget_ledger._learn_managed_amounts(tuple(untold))
+            self._managed_amounts_told.update(news)
+        return tuple(current)
 
     def _reservation_amount(
         self,
@@ -3516,7 +3560,7 @@ class RunLimitController:
             )
         identity_guard = reservation_identity_guard or self.reservation_identity_guard()
         try:
-            for limit in limits:
+            for limit in await self._at_managed_amounts(limits):
                 expected_limit = _copy_effective_budget_limit(limit)
                 ledger_limit = _copy_effective_budget_limit(limit)
                 ledger_model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
@@ -5966,7 +6010,9 @@ class RunLimitController:
             identity_namespace="operation",
             preserve_effective=True,
         )
-        limits = [limit for limit in effective_limits if limit.reservation is not None]
+        limits = await self._at_managed_amounts(
+            limit for limit in effective_limits if limit.reservation is not None
+        )
         reserved_allowance = None if allowance is None else allowance.reservation
         if allowance is not None:
             checked_at = self._clock()
@@ -6144,8 +6190,17 @@ class RunLimitController:
                         or record.status != "active"
                     ):
                         raise RuntimeError("Budget ledger changed atomic reservation identity.")
+                    maximum = (
+                        batch.maximums[index]
+                        if index < len(batch.maximums)
+                        else limit.max_estimated_cost
+                    )
                     result = _reservation_result(
-                        limit=limit,
+                        limit=(
+                            limit
+                            if limit.managed_amount is None
+                            else _with_managed_amount(limit, limit.managed_amount, maximum)
+                        ),
                         model_attempt_identity=model_attempt_identity,
                         accepted=True,
                         requested=record.reserved_amount,

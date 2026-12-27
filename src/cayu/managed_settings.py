@@ -930,7 +930,13 @@ class ManagedSettingsSchemaMissing(Exception):
 
 
 class ManagedSettingsChannel(ABC):
-    """How the controller reaches Cloud; ``HttpManagedSettingsChannel`` is Cloud's own."""
+    """How the controller reaches Cloud; ``HttpManagedSettingsChannel`` is Cloud's own.
+
+    ``application_id`` is the Agent whose settings these are, when known before the first
+    answer.
+    """
+
+    application_id: str | None = None
 
     @property
     @abstractmethod
@@ -998,6 +1004,10 @@ class HttpManagedSettingsChannel(ManagedSettingsChannel):
     @property
     def release_id(self) -> str:
         return self._config.release_id
+
+    @property
+    def application_id(self) -> str:
+        return self._config.application_id
 
     def _url(self, suffix: str) -> str:
         return (
@@ -1190,6 +1200,13 @@ class ManagedSettings:
     @property
     def release_id(self) -> str:
         return self._channel.release_id
+
+    @property
+    def application_id(self) -> str | None:
+        """The Agent these settings belong to; None until a custom channel's first answer."""
+
+        snapshot = self._snapshot
+        return self._channel.application_id if snapshot is None else snapshot.application_id
 
     @property
     def snapshot(self) -> ManagedSettingsSnapshot | None:

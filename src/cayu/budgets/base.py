@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import MAX_PREC, Decimal, DecimalException, Inexact, localcontext
 from hashlib import sha256
@@ -38,6 +39,12 @@ from cayu._validation import (
 )
 from cayu._validation import (
     require_durable_clean_nonblank as require_clean_nonblank,
+)
+from cayu.budgets._managed_amounts import (
+    ManagedAmount,
+    ManagedAmountAnswer,
+    holding_answer,
+    kept_answers,
 )
 from cayu.budgets._price_book_identity import price_book_for_identity
 from cayu.budgets.billing import (
@@ -1383,13 +1390,14 @@ class _EffectiveBudgetLimit(BudgetLimit):
     )
 
     budget_limit_id: str
-    # The identity of the exact definition, amount included, which execution profiles
-    # record: a changed cap is a changed authority for a paused session.
+    # The identity of the exact definition, amount included.
     definition_id: str = Field(exclude=True, repr=False)
     identity_namespace: str = Field(exclude=True, repr=False)
     identity_definition_sha256: str = Field(exclude=True, repr=False)
     identity_occurrences: StrictInt = Field(ge=1, exclude=True, repr=False)
     identity_occurrence: StrictInt = Field(ge=0, exclude=True, repr=False)
+    # What this process knows of the amount Cayu Cloud manages, for a ledger to compare.
+    managed_amount: ManagedAmount | None = Field(default=None, exclude=True, repr=False)
 
     @field_validator("budget_limit_id", "definition_id")
     @classmethod
@@ -2109,6 +2117,32 @@ class BudgetLedger(ABC):
     """
 
     _producer_budget_readback_version = 0
+    # Set by a class whose own ``reserve`` admits by the latest answer any process gave it.
+    _reads_managed_amounts = False
+
+    def _keeps_managed_amounts(self) -> bool:
+        """Whether this ledger may answer with another amount than the limit it was given.
+
+        One that replaces a method of a bundled ledger is the application's own: it gets
+        the amount its process read last, and has to answer with that.
+        """
+
+        return all(
+            name not in vars(self)
+            and next(owner for owner in type(self).__mro__ if name in owner.__dict__).__dict__.get(
+                "_reads_managed_amounts"
+            )
+            is True
+            for name in ("reserve", "reserve_batch", "_learn_managed_amounts")
+        )
+
+    async def _learn_managed_amounts(self, limits: tuple[_EffectiveBudgetLimit, ...]) -> None:
+        """Keep each limit's ``managed_amount`` answer, unless it can't hold any more.
+
+        ``reserve`` and ``reserve_batch`` only read what this kept.
+        """
+
+        raise NotImplementedError("This BudgetLedger does not keep managed amounts.")
 
     def _supports_producer_budget_readback(self) -> bool:
         if (
@@ -2703,6 +2737,7 @@ class InMemoryBudgetLedger(BudgetLedger):
     """In-memory reservation ledger for single-process apps and tests."""
 
     _producer_budget_readback_version = 1
+    _reads_managed_amounts = True
 
     def __init__(
         self,
@@ -2712,6 +2747,8 @@ class InMemoryBudgetLedger(BudgetLedger):
     ) -> None:
         self._records: dict[str, BudgetReservationRecord] = {}
         self._reservation_ids_by_session: dict[str, list[str]] = {}
+        # The latest amount given for a managed limit, by application and limit.
+        self._managed_amounts: dict[tuple[str, str], tuple[ManagedAmountAnswer, ...]] = {}
         self._settlements: dict[str, BudgetSettlementRecord] = {}
         self._lock = asyncio.Lock()
         self._clock = utc_clock(clock)
@@ -2788,6 +2825,10 @@ class InMemoryBudgetLedger(BudgetLedger):
                         )
                     pending_binding_consumption = (cast("str", binding_consumption_id), consumed)
             projected_usage: list[Decimal] = []
+            members = tuple(
+                replace(member, limit=self._at_stored_amount_unlocked(member.limit, now))
+                for member in members
+            )
             for member in members:
                 self._reap_expired_unlocked(now, limit=member.limit)
                 used = _ledger_used_amount(self._records.values(), limit=member.limit, now=now)
@@ -2889,6 +2930,7 @@ class InMemoryBudgetLedger(BudgetLedger):
                 now=now,
             )
             projected = current + request
+            limit = self._at_stored_amount_unlocked(limit, now)
             if projected > limit.max_estimated_cost:
                 return _reservation_result(
                     limit=limit,
@@ -3250,6 +3292,27 @@ class InMemoryBudgetLedger(BudgetLedger):
                 settlement = settlement.model_copy(update={"event_published": True}, deep=True)
                 self._settlements[settlement_id] = settlement
             return settlement.model_copy(deep=True)
+
+    async def _learn_managed_amounts(self, limits: tuple[_EffectiveBudgetLimit, ...]) -> None:
+        async with self._lock:
+            now = self._clock()
+            for limit in limits:
+                managed = limit.managed_amount
+                if managed is None or managed.answer is None:
+                    continue
+                key = (managed.application_id, limit.budget_limit_id)
+                self._managed_amounts[key] = kept_answers(
+                    self._managed_amounts.get(key, ()), managed.answer, now=now
+                )
+
+    def _at_stored_amount_unlocked(
+        self, limit: _EffectiveBudgetLimit, now: datetime
+    ) -> _EffectiveBudgetLimit:
+        managed = limit.managed_amount
+        if managed is None:
+            return limit
+        key = (managed.application_id, limit.budget_limit_id)
+        return _limit_at_stored_amount(limit, self._managed_amounts.get(key, ()), now=now)
 
     def _store_settlement_unlocked(self, settlement: BudgetSettlementRecord) -> None:
         existing = self._settlements.get(settlement.settlement_id)
@@ -3659,6 +3722,37 @@ def request_budget_limits_for_session(
     return effective_limits
 
 
+def app_budget_execution_profile_ids(
+    *, policy: BudgetPolicy | None, agent_name: str, causal_budget_id: str
+) -> tuple[str, ...]:
+    """What an execution profile records of the application's limits.
+
+    The amount of one that reserves is read at each reservation, so it is left out: a
+    paused session resumes under the amount the limit has then. Limits that differ in
+    amount alone count here in the policy's order. The ledger's order goes by amount.
+    """
+
+    ids: list[str] = []
+    earlier: Counter[str] = Counter()
+    for limit in budget_limits_for_session(
+        policy=policy, agent_name=agent_name, causal_budget_id=causal_budget_id
+    ):
+        if limit.reservation is None:
+            ids.append(limit.definition_id)
+            continue
+        digests = _budget_limit_digests(limit, namespace=limit.identity_namespace)
+        ids.append(
+            _budget_limit_ledger_id(
+                namespace=limit.identity_namespace,
+                digests=digests,
+                occurrences=limit.identity_occurrences,
+                occurrence=earlier[digests.ledger],
+            )
+        )
+        earlier[digests.ledger] += 1
+    return tuple(ids)
+
+
 def request_budget_execution_profile_ids(
     *,
     limits: Iterable[BudgetLimit | Mapping[str, Any]] | None,
@@ -3979,6 +4073,46 @@ def _copy_effective_budget_limit(limit: _EffectiveBudgetLimit) -> _EffectiveBudg
         identity_definition_sha256=limit.identity_definition_sha256,
         identity_occurrences=limit.identity_occurrences,
         identity_occurrence=limit.identity_occurrence,
+        managed_amount=limit.managed_amount,
+    )
+
+
+def _with_managed_amount(
+    limit: _EffectiveBudgetLimit, managed: ManagedAmount | None, amount: Decimal
+) -> _EffectiveBudgetLimit:
+    """``limit`` at ``amount``, in the same ledger entry, which leaves the amount out."""
+
+    fields = _copy_budget_limit_fields(limit)
+    fields["max_estimated_cost"] = amount
+    namespace = limit.identity_namespace
+    digests = _budget_limit_digests(BudgetLimit(**fields), namespace=namespace)
+    return _EffectiveBudgetLimit(
+        **fields,
+        budget_limit_id=limit.budget_limit_id,
+        definition_id=_budget_limit_id_from_material(
+            namespace=namespace, digest=digests.definition, occurrences=1, occurrence=0
+        ),
+        identity_namespace=namespace,
+        identity_definition_sha256=digests.definition,
+        identity_occurrences=limit.identity_occurrences,
+        identity_occurrence=limit.identity_occurrence,
+        managed_amount=managed,
+    )
+
+
+def _limit_at_stored_amount(
+    limit: _EffectiveBudgetLimit, stored: tuple[ManagedAmountAnswer, ...], *, now: datetime
+) -> _EffectiveBudgetLimit:
+    """The limit at the amount that holds in its ledger, or else at the one its process knows."""
+
+    managed = limit.managed_amount
+    if managed is None:
+        return limit
+    amount = managed.amount(holding_answer(stored, now=now) or managed.answer)
+    return (
+        limit
+        if amount == limit.max_estimated_cost
+        else _with_managed_amount(limit, managed, amount)
     )
 
 

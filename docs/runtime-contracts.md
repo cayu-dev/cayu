@@ -6108,7 +6108,7 @@ baseline but cannot be rewritten in place as governed egress profiles.
 | `live_state_projection` | Configured live-state inputs that can enter model context | Reject as authority-changing. The current absence is represented explicitly as `none`, never inferred from an omitted component. |
 | `provider_adapter` | The selected provider adapter's bounded built-in behavior or application-declared identity | Reject as authority-changing; custom adapters without an identity are `process_local`. |
 | `provider_request_policy` | Effective provider-visible request controls and thinking configuration | Reject as authority-changing. Safe controls are structural; private controls use a process-scoped keyed commitment and are not cross-process comparable. |
-| `application_budget_policy` | Content-bound identities of application-wide budget limits, their amounts included. The budget ledger counts a policy limit that reserves under an identity without the amount, so what it holds counts against a changed cap. Prices that come from the bundled price book count as that book, whatever edition the release ships | Reject as authority-changing. |
+| `application_budget_policy` | Content-bound identities of application-wide budget limits. A limit that reserves is recorded without its amount, as the budget ledger counts it, so what the ledger holds counts against a changed cap and a paused session resumes under the amount of then. The amount of any other limit is included. Prices that come from the bundled price book count as that book, whatever edition the release ships | Reject as authority-changing. |
 | `invocation_budget_policy` | Content-bound identities of request/run budget limits | Reject as authority-changing. |
 | `structured_output` | Strategy, retry controls, and schema identity governing structured output | Reject as authority-changing. |
 | `finalization` | Step limits, retry/final-output controls, and terminal model-loop semantics | Reject as authority-changing. |
@@ -14110,6 +14110,10 @@ application-provided upper bounds; Cayu does not infer how large a future model
 step will be. Cayu fixes one pricing instant before calling `reserve()` and
 rejects a ledger response unless its requested amount exactly matches that
 configuration and an accepted result remains within the configured maximum.
+For an application limit whose amount Cayu Cloud manages, the bundled ledgers admit by the
+latest amount any process gave them and report that one as the result's `maximum`; a ledger
+of your own receives the amount its process read last
+([Managed settings](managed-settings.md#change-a-budget-while-work-runs)).
 Custom `reserve()` implementations must use the provided `effective_at` value
 when selecting a price schedule.
 Reservation limits require matching pricing and cannot use

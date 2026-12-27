@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
+from cayu.storage._budget_amount_schema import BUDGET_AMOUNT_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
@@ -956,6 +957,14 @@ REVISIONS: tuple[Revision, ...] = (
     # stays at revision 161's. Knowledge and notice stores require it.
     Revision(
         revision=KNOWLEDGE_ERASURE_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_budget_managed_amounts keeps what Cayu Cloud last answered for an application's
+    # limit that reserves. A table of its own: older binaries never read it and keep the
+    # amount they started with. The floor stays at revision 161's. Budget ledgers require it.
+    Revision(
+        revision=BUDGET_AMOUNT_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

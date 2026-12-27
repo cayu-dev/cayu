@@ -16,7 +16,7 @@ from cayu.approvals.tools import ResolutionActor
 from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
-    budget_limits_for_session,
+    app_budget_execution_profile_ids,
     request_budget_execution_profile_ids,
 )
 from cayu.budgets.run_limits import RunLimits, copy_run_limits
@@ -665,13 +665,10 @@ class ExecutionProfileContinuation:
             process_identity=self._execution_profile_process_identity,
         )
         effective_thinking = thinking if thinking is not None else registered_agent.spec.thinking
-        app_limit_ids = tuple(
-            limit.definition_id
-            for limit in budget_limits_for_session(
-                policy=budget_policy,
-                agent_name=registered_agent.spec.name,
-                causal_budget_id=session.causal_budget_id,
-            )
+        app_limit_ids = app_budget_execution_profile_ids(
+            policy=budget_policy,
+            agent_name=registered_agent.spec.name,
+            causal_budget_id=session.causal_budget_id,
         )
         request_limit_ids: tuple[str, ...] = ()
         if invocation_semantics_available:

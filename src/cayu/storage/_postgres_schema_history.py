@@ -21,6 +21,10 @@ from cayu.storage._artifact_index_schema import (
     POSTGRES_ARTIFACT_INDEX_DDL,
 )
 from cayu.storage._authorization_grant_schema import POSTGRES_TOOL_AUTHORIZATION_GRANT_DDL
+from cayu.storage._budget_amount_schema import (
+    BUDGET_AMOUNT_REVISION,
+    POSTGRES_BUDGET_AMOUNT_DDL,
+)
 from cayu.storage._collaboration_schema import (
     POSTGRES_COLLABORATION_CLARIFICATION_DDL,
     POSTGRES_COLLABORATION_DDL,
@@ -1169,6 +1173,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),
+    # The latest amount Cayu Cloud gave a limit that reserves.
+    BUDGET_AMOUNT_REVISION: POSTGRES_BUDGET_AMOUNT_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

@@ -514,7 +514,8 @@ cap = BudgetLimit.usd(
   its whole allowance.
 
 Resume: resuming with the same cap stops again without a provider call. The cap
-and its prices are part of the session's execution profile, so a raised cap
+and its prices are part of the session's execution profile (for a `BudgetPolicy`
+limit with a `reservation`, only its prices are), so a raised cap
 needs an `ExecutionProfilePolicy` that returns `ADOPT` with
 `authority_decision=AUTHORIZED` when only `INVOCATION_BUDGET_POLICY`,
 `APPLICATION_BUDGET_POLICY` or `RUNTIME` changed, plus
@@ -530,7 +531,10 @@ deployment-wide cap; reservations are atomic in the ledger. Every process must
 configure the identical limit, price book included, because the ledger counts
 spend per limit definition. Only a `BudgetPolicy` limit's amount can change without
 starting a new count: what it has reserved and spent in its window counts against
-the new amount. Without a reservation, or with the default
+the new amount. That amount isn't in a session's execution profile either, so a paused
+session resumes under the amount of then. In Cayu Cloud, its setting
+`budget.<name>.max_estimated_cost` changes it without a restart (`docs/managed-settings.md`).
+Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 
 To see what a shared budget has spent and still holds, ask the ledger, not its tables:

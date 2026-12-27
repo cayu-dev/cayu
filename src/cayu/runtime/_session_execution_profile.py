@@ -10,7 +10,7 @@ from cayu._validation import (
 from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
-    budget_limits_for_session,
+    app_budget_execution_profile_ids,
     request_budget_execution_profile_ids,
     require_budget_limits_fit_model_completion_recovery,
 )
@@ -131,13 +131,10 @@ def _execution_profile_identity(
     app_limit_ids: tuple[str, ...] = ()
     request_limit_ids: tuple[str, ...] = ()
     if causal_budget_id is not None:
-        app_limit_ids = tuple(
-            limit.definition_id
-            for limit in budget_limits_for_session(
-                policy=budget_policy,
-                agent_name=registered_agent.spec.name,
-                causal_budget_id=causal_budget_id,
-            )
+        app_limit_ids = app_budget_execution_profile_ids(
+            policy=budget_policy,
+            agent_name=registered_agent.spec.name,
+            causal_budget_id=causal_budget_id,
         )
         request_limit_ids = request_budget_execution_profile_ids(
             limits=request_budget_limits,
