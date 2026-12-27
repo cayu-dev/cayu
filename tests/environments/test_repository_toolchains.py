@@ -1236,6 +1236,7 @@ def test_a_resolved_lock_larger_than_one_read_is_installed(tmp_path: Path) -> No
             await prepare_toolchain_dependencies(clone.toolchain_profile, workspace, runner)
         await workspace.write_bytes("uv.lock", large.encode())
         assert await prepare_toolchain_dependencies(clone.toolchain_profile, workspace, runner)
+        environment.binding.abandon(bound)
         await created.release(EnvironmentFactoryReleaseAction.DISCARD)
 
     asyncio.run(scenario())
