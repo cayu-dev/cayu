@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import os
 import re
@@ -903,6 +904,26 @@ def test_autogenerate_writes_what_the_models_say_and_then_nothing(
     if db.backend == "postgres":
         with db.transaction() as connection:
             assert connection.execute("SELECT * FROM public.cayu_like").fetchall() == []
+
+
+@ON_BOTH
+def test_autogenerate_leaves_the_table_of_whole_data_moves_alone(
+    project: Config, db: AppDatabase
+) -> None:
+    from cayu.whole_data_moves import MoveOutcome, WholeDataMove, run_whole_data_move
+
+    command.revision(project, "models", autogenerate=True, rev_id="one")
+    command.upgrade(project, "head")
+    move = WholeDataMove(
+        "nothing",
+        lambda: db,
+        [min(NAMES)],
+        contextlib.nullcontext,
+        lambda _source, _connection: None,
+        lambda _source, _connection: [],
+    )
+    assert run_whole_data_move(move).outcome is MoveOutcome.KEPT
+    command.check(project)
 
 
 @ON_BOTH

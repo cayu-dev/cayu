@@ -120,6 +120,135 @@ that migrates the application's tables. Python code can call
 `run_data_move(move, dry_run=..., page_size=..., after=..., max_items=...)` directly and
 read the `DataMoveReport` it returns.
 
+## All or nothing
+
+A `DataMove` keeps each item by itself, so a run that stops halfway leaves half of the rows. Use
+a `WholeDataMove` when that must not happen: it fills tables of the
+[application database](app-database.md) in one transaction, checks them there, and commits only
+when the check finds nothing.
+
+```python
+from cayu.app_database import AppDatabase, app_database_url
+from cayu.whole_data_moves import WholeDataMove, run_whole_data_move
+
+
+def copy(old, connection) -> None:
+    for author in old.authors():
+        connection.execute(
+            "INSERT INTO app.authors (id, name) VALUES (%s, %s)", (author.id, author.name)
+        )
+
+
+def verify(old, connection) -> list[str]:
+    row = connection.execute("SELECT count(*) AS found FROM app.authors").fetchone()
+    expected = old.count_authors()
+    return [] if row["found"] == expected else [f"authors: {row['found']} instead of {expected}"]
+
+
+with AppDatabase(app_database_url()) as database:
+    move = WholeDataMove(
+        name="library",
+        target=lambda: database,
+        tables=("authors",),
+        source=open_old_library,
+        copy=copy,
+        verify=verify,
+    )
+    report = run_whole_data_move(move, dry_run=True)
+```
+
+- `source` is a function that returns a context manager. It is entered once, so `copy` and
+  `verify` read the same thing. Open one snapshot in it when the source can change, such as a
+  `REPEATABLE READ` transaction.
+- `copy(source, connection)` writes through the driver's connection, `psycopg` or `sqlite3`.
+- `verify(source, connection)` returns the problems it finds. It can only read: a write in it
+  fails.
+- `tables` are all the tables that `copy` fills, parents before the tables that refer to them.
+  Foreign keys are checked after the copy, before `verify`.
+- Neither function may commit or roll back. The database refuses a commit from inside them, so
+  half of a copy is never kept.
+
+The tables must be empty. With `replace=True` their rows are deleted first, in the same
+transaction. After the copy, identity columns, `serial` columns and numeric defaults that take a
+sequence go on after the highest copied number. Triggers of the tables run as for any other write.
+
+On PostgreSQL the role owns the tables' sequences and needs the right to create a table in the
+schema. While a move runs, nobody else gets a number from those sequences.
+
+### What is undone and what is refused
+
+A rollback takes back the rows. This is what happens to everything else, in a dry run and in a move
+that fails. A move that is refused changes nothing.
+
+| | PostgreSQL | SQLite |
+| --- | --- | --- |
+| Rows of any table that the copy writes, listed or not | Undone | Undone |
+| Numbers from a sequence that a listed column's default names, `setval` too | Undone | Undone (`AUTOINCREMENT`) |
+| Numbers from any other sequence, such as one that a trigger, a function or `nextval('x'::text)` asks | **Skipped**: they are not given out again | None there |
+| A sequence with `CACHE` above 1 on a listed column | Refused: an open connection may hold numbers that the copied rows use. The message has the statement that sets it to 1 | None there |
+| `replace` and a foreign key from an unlisted table, to a listed one or to any partition above or below it | Refused, with the table's name | Refused |
+| `replace` and an unlisted table that inherits from a listed one | Refused | None there |
+| `replace` and the partitions of a listed table | Deleted with it, and undone with it | None there |
+| `replace` and a trigger or rule that the delete sets off | Refused, unless disabled: what it writes can't be seen beforehand | Refused when it writes to an unlisted table |
+| Triggers and rules that the copy sets off | Run. What they write in this database is undone | Run, and undone |
+| Views, foreign tables and virtual tables among the listed ones, or foreign partitions of one | Refused | Refused |
+| Rows that row-level security hides from the role | Refused | None there |
+| Generated columns | Computed by the database, undone | Computed by the database, undone |
+| Materialized views | Undone when the copy refreshes one. The move doesn't: refresh them afterwards | None there |
+| Large objects | Those that the copy makes are undone. `replace` doesn't delete the ones that its rows named | None there |
+| `NOTIFY` | Sent only when the move is kept | None there |
+| Foreign keys that were broken before the move | Can't be, unless enforcement was off | Left as they are. Refused in a table without row ids, where new ones couldn't be told from them |
+| What a function does outside this database: a file, a program, another server | **Stays** | **Stays** |
+
+An `UNLOGGED` table is emptied by PostgreSQL after a crash, also when the move was kept.
+
+### What became of a run
+
+`report.outcome` says what the database kept, and `report.clean` is true for a move that was kept
+and for a dry run in which everything matched.
+
+| `report.outcome` | What it means | What to do |
+| --- | --- | --- |
+| `KEPT` | All rows are there | Nothing |
+| `UNDONE` | Nothing was kept. `verify_problems` or `reason` says why, except after a clean dry run | Fix that and run it again |
+| `UNKNOWN` | The connection was lost while committing, and the database couldn't be asked | `settle_whole_data_move(move, report.run_id)` |
+| `UNKNOWN` with `report.ended_itself` | `copy` or `verify` ended the transaction and may have written outside it | Look at the tables, correct the function, run with `replace=True` |
+
+Each run that is kept leaves a row in the table `cayu_data_moves`, beside the application's
+tables and written in the same transaction. That is how a lost answer is settled: the row is there
+or it isn't. A step that raises `psycopg.Rollback` is undone and reported as `UNDONE`. `run_migrations` leaves the table alone. A migration environment that doesn't use it
+must skip the table in its own `include_name`, or autogenerate drops it.
+
+- `settle_whole_data_move` waits until the run has ended, and so does another run. Pass
+  `waiting=` a function that tells the person so; it is called before the wait.
+  On SQLite the wait is for the file: it ends with SQLite's busy timeout and `database is
+  locked`, and `waiting` isn't called. Ask again once the run has ended.
+- Ctrl-C and a cancel end a run without a report. Pass a `run_id` of your own, a new one for each
+  run, to settle such a run.
+- `UNDONE` is final. A run that isn't in the database may not have begun yet, so
+  `settle_whole_data_move` writes the answer into `cayu_data_moves`, and that run is then refused.
+- It asks the database that `target` names, which must be the one the run wrote to, on its
+  primary server. A replica is refused, since it may not have the commit yet. After a failover
+  that lost the commit the answer is `UNDONE`, and that is right: the rows are gone too.
+
+### While a server runs
+
+A server on the same tables needs no setting and asks nothing. The database's own locks decide:
+
+| The server | What it sees |
+| --- | --- |
+| Reads while a move runs, whether it started before or during the move | The rows from before, until the move is kept; then all of the new ones |
+| Writes to a listed table while a move runs | On PostgreSQL the write waits for the end of the move. On SQLite any write to the file waits as long as SQLite's busy timeout, then raises `database is locked`: send it again |
+| Has a write open when a move begins | The move waits for it, and calls `waiting` first |
+| Starts after a move with an unknown outcome | All of the move or nothing of it. It can serve; `settle_whole_data_move` tells which |
+
+What a server keeps in memory, such as a cache of these tables, is its own to refresh after a
+move. On SQLite, `AppDatabase.transaction()` takes the file's write lock, also for a block that
+only reads.
+
+`cayu data-move` and the routes below move item by item. They refuse a `WholeDataMove`, in every
+state, and say to run it from Python.
+
 ## On a deployed Agent
 
 A Cayu Cloud Agent runs its declared moves itself, with its own database and secrets:

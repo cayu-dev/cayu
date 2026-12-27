@@ -78,9 +78,25 @@ def load_data_move(target: str, *, project: Path | None = None) -> DataMove[Any]
         value = load_target(target, label="Data move", normalize_errors=True)
     except TargetResolutionError as exc:
         raise DataMoveDeclarationError(str(exc)) from None
-    move = value if isinstance(value, DataMove) else value() if callable(value) else None
+    move = value if isinstance(value, DataMove) or not callable(value) else value()
+    if refusal := whole_data_move_refusal(move, target):
+        raise DataMoveDeclarationError(refusal)
     if not isinstance(move, DataMove):
         raise DataMoveDeclarationError(
             f"{target} is not a DataMove or a function that returns one."
         )
     return move
+
+
+def whole_data_move_refusal(move: object, name: str) -> str | None:
+    """Why the command and the server don't run `move`, when it is a whole data move."""
+
+    from cayu.whole_data_moves import WholeDataMove
+
+    if not isinstance(move, WholeDataMove):
+        return None
+    return (
+        f"{name} is a WholeDataMove, which has no pages to run or resume here. Run it from Python "
+        "with run_whole_data_move(move). If a run's outcome is unknown, "
+        "settle_whole_data_move(move, run_id) says whether it was kept."
+    )

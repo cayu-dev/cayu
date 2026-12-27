@@ -3898,6 +3898,11 @@
           "ToolEffectReconciliationResult",
           "ToolEffectReconciliationTarget",
           "operator_attested_reconciler"
+        ],
+        "cayu.runtime.tool_routes": [
+          "AgentToolRoutes",
+          "ToolRoute",
+          "describe_tool_routes"
         ]
       },
       "identities": {},
@@ -8104,6 +8109,16 @@
         "cayu.webhooks": [
           "verify_webhook_signature",
           "webhook_task_id"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.whole_data_moves": {
+      "defined_in": {
+        "cayu.whole_data_moves": [
+          "WholeDataMove",
+          "run_whole_data_move"
         ]
       },
       "identities": {},

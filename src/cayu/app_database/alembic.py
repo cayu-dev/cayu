@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from cayu.app_database._marker import check_still_marked
+from cayu.app_database._names import DATA_MOVES
 from cayu.app_database.errors import AppDatabaseError
 from cayu.app_database.revisions import foreign_key_violations, prepare_schema, scalars
 from cayu.storage.targets import SessionStoreBackend
@@ -73,6 +74,8 @@ def run_migrations(
         # Cayu's own tables are in the default schema, which arrives as None.
         if type_ == "schema" and name != schema:
             return False
+        if type_ == "table" and name == DATA_MOVES:
+            return False  # A data move's own table, which no model names.
         return include is None or include(name, type_, parent_names)
 
     render = options.pop("render_item", None)

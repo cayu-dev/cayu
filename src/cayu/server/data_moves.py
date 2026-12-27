@@ -34,7 +34,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
 
-from cayu._data_move_declarations import DataMoveDeclarationError, load_data_move
+from cayu._data_move_declarations import (
+    DataMoveDeclarationError,
+    load_data_move,
+    whole_data_move_refusal,
+)
 from cayu.data_move_runs import (
     DataMoveRun,
     DataMoveRunStore,
@@ -45,6 +49,7 @@ from cayu.data_move_runs import (
     reopen_run,
 )
 from cayu.data_moves import DataMove
+from cayu.whole_data_moves import WholeDataMove
 
 #: The path the router's routes live under, relative to where it is mounted.
 DATA_MOVES_PATH = "/data-moves"
@@ -121,7 +126,7 @@ def data_move_router(
         try:
             move = (
                 source
-                if isinstance(source, DataMove)
+                if isinstance(source, DataMove | WholeDataMove)
                 else (load_data_move(source) if isinstance(source, str) else source())
             )
         except DataMoveDeclarationError as exc:
@@ -129,10 +134,8 @@ def data_move_router(
                 409, detail={"code": "data_move_unavailable", "message": str(exc)}
             ) from None
         if not isinstance(move, DataMove):
-            raise HTTPException(
-                409,
-                detail={"code": "data_move_unavailable", "message": f"{name!r} is no DataMove."},
-            )
+            message = whole_data_move_refusal(move, repr(name)) or f"{name!r} is no DataMove."
+            raise HTTPException(409, detail={"code": "data_move_unavailable", "message": message})
         # Records and routes know a move by its declared name.
         return move if move.name == name else replace(move, name=name)
 

@@ -30,11 +30,13 @@ def broken(error: Exception, what: str = "The block") -> TransactionBroken | Non
     if code in _ENDED or (
         isinstance(error, sqlite3.OperationalError) and "no such savepoint" in str(error)
     ):
-        return TransactionBroken(
+        reason = TransactionBroken(
             f"{what} ended its own transaction (COMMIT, ROLLBACK or executescript), or SQLite undid "
             "it after an error that was caught. What it committed is still there; the rest is "
             "undone."
         )
+        reason.ended_itself = True
+        return reason
     return None
 
 

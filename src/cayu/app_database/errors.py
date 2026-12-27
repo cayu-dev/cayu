@@ -20,5 +20,8 @@ class TransactionBroken(AppDatabaseError):
 
     The block ended it itself (``COMMIT``, ``executescript``), so what ran before that was
     kept or undone there; or a statement failed, or the connection was lost, and the block
-    caught the error, so nothing was kept. The message says which.
+    caught the error, so nothing was kept. The message says which, and ``ended_itself`` is
+    true for the first.
     """
+
+    ended_itself = False
