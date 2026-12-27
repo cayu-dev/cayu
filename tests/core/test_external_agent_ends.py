@@ -578,7 +578,10 @@ def test_no_text_of_the_guest_is_in_what_the_caller_gets(error, where, stop) -> 
                 await _go(app, stream, seconds=0.3 if stop == "deadline" else 600)
 
         caller = asyncio.create_task(call())
-        await begun.wait()
+        started = asyncio.create_task(begun.wait())
+        # On a slow machine the deadline can pass before the run starts.
+        await asyncio.wait({caller, started}, return_when=asyncio.FIRST_COMPLETED)
+        started.cancel()
         if stop == "caller":
             caller.cancel()
         elif stop == "operator":

@@ -59,6 +59,8 @@ class TaskCancellationSignal:
     def __init__(self, *, ask: Callable[[], Awaitable[TaskStopRequest | None]] | None = None):
         self._requested = asyncio.Event()
         self._reason: TaskStopRequest | None = None
+        # Whether the handler was cancelled in the same event-loop turn.
+        self._with_cancellation = False
         self._ask = ask
 
     @property
@@ -75,11 +77,14 @@ class TaskCancellationSignal:
         self._reason = TaskStopRequest.CANCELLED
         self._requested.set()
 
-    def _request_without_cancellation(self, reason: TaskStopRequest) -> None:
+    def _request_without_cancellation(
+        self, reason: TaskStopRequest, *, handler_cancelled: bool = False
+    ) -> None:
         """Stop the handler for a ``reason`` that is nobody's cancellation."""
 
         if not self.requested:
             self._reason = reason
+            self._with_cancellation = handler_cancelled
             self._requested.set()
 
     def _request_for_time_limit(self) -> None:
@@ -92,6 +97,7 @@ class TaskCancellationSignal:
 
         if not self.requested:
             self._reason = TaskStopRequest.TIME_LIMIT
+            self._with_cancellation = True
             asyncio.get_running_loop().call_soon(self._requested.set)
 
     async def _asked_to_stop(self) -> bool:
@@ -137,6 +143,20 @@ def _enclosing_task_cancellation_requested() -> bool:
     while binding is not None:
         signal, binding = binding
         if signal.requested:
+            return True
+    return False
+
+
+def _enclosing_handler_cancelled_with_signal() -> bool:
+    """Whether a cancellation of an enclosing handler is on its way, sent with its signal.
+
+    A task that was asked to stop is signalled first and cancelled only after its grace.
+    """
+
+    binding = _CURRENT.get()
+    while binding is not None:
+        signal, binding = binding
+        if signal._with_cancellation:
             return True
     return False
 

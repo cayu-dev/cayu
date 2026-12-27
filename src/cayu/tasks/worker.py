@@ -4642,7 +4642,7 @@ def _ask_task_handler_to_stop(
     if handler_task.done():
         return None
 
-    def interrupt_handler() -> None:
+    def interrupt_handler() -> bool:
         # Cancel once, as the handler time limit does. A handler
         # that resists keeps the claim until it returns.
         if not handler_task.done() and cancellation.may_interrupt():
@@ -4650,15 +4650,19 @@ def _ask_task_handler_to_stop(
             # must not cancel the same handler again during cleanup.
             if cancellation.time_limit is not None:
                 cancellation.time_limit._disarm_cancellation()
-            cancel_owned_task(handler_task)
+            return cancel_owned_task(handler_task)
+        return False
 
+    interrupted = False
     if immediately and cancellation.interrupt_after_s is not None:
         # Cancel before setting the signal, in the same turn: a waiter woken by
         # the signal first can finish an enclosing ``wait_for`` that then
         # swallows the cancellation (Python 3.11).
-        interrupt_handler()
+        interrupted = interrupt_handler()
     if worker_loss:
-        cancellation.signal._request_without_cancellation(TaskStopRequest.WORKER_LOST)
+        cancellation.signal._request_without_cancellation(
+            TaskStopRequest.WORKER_LOST, handler_cancelled=interrupted
+        )
     else:
         cancellation.signal.request()
     if immediately or cancellation.interrupt_after_s is None:

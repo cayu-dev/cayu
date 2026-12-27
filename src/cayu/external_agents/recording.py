@@ -76,6 +76,7 @@ from cayu.sessions.records import Session, SessionIdentity, SessionStatus
 from cayu.sessions.requests import RunRequest, copy_run_request, run_request_with_task_invocation
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.handler_cancellation import (
+    _enclosing_handler_cancelled_with_signal,
     _enclosing_task_cancellation_requested,
     _enclosing_task_cancelled,
     refuse_model_call_after_task_cancellation,
@@ -532,6 +533,7 @@ async def _run_external_agent(
 
     async def observe_interrupt() -> None:
         assert session is not None
+        waited_for_the_caller = False
         while True:
             await asyncio.sleep(0.1)
             try:
@@ -556,6 +558,12 @@ async def _run_external_agent(
                     # A model call or tool the gateway admitted finishes and is accounted.
                     continue
                 # Nobody can refuse the calls a CLI makes by itself, so its run ends.
+                if _enclosing_handler_cancelled_with_signal() and not waited_for_the_caller:
+                    # The handler's cancellation stops the run too, and passes through a
+                    # `wait_for` or a `TaskGroup` some turns later. Only if it doesn't come,
+                    # because the handler shields the run, is there anything to do here.
+                    waited_for_the_caller = True
+                    continue
                 cancel_run_once((owner,), message=_TASK_STOPPED)
                 return
 

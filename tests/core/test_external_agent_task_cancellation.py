@@ -7,7 +7,7 @@ import json
 import shlex
 import socket
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 import httpx
@@ -18,7 +18,7 @@ from tests.core.test_no_model_call_after_task_cancellation import CallingProvide
 
 import cayu.external_agents.recording as recording
 from cayu import CayuApp, RunRequest, SessionStatus
-from cayu.deadlines import ExecutionDeadline
+from cayu.deadlines import ExecutionDeadline, execution_deadline_scope
 from cayu.events import EventType
 from cayu.external_agents import (
     CayuToolBridge,
@@ -35,6 +35,7 @@ from cayu.external_agents.tools import external_tool_scope
 from cayu.tasks import (
     InMemoryTaskStore,
     TaskCancellationSignal,
+    TaskClaimLost,
     TaskQuery,
     TaskStatus,
     current_task_cancellation,
@@ -503,6 +504,126 @@ def test_a_native_tool_the_cli_calls_starts_no_model_call_either(tmp_path):
         await _assert_stopped(job, handler, done)
 
     asyncio.run(scenario())
+
+
+async def _in_a_wait_for(run):
+    return await asyncio.wait_for(run, 60)
+
+
+async def _in_a_task_group(run):
+    async with asyncio.TaskGroup() as group:
+        task = group.create_task(run)
+    return task.result()
+
+
+async def _with_a_deadline(run):
+    async with execution_deadline_scope(ExecutionDeadline.after(1)):
+        return await run
+
+
+async def _with_a_timeout(run):
+    async with asyncio.timeout(1):
+        return await run
+
+
+async def _with_a_limited_wait(run):
+    return await asyncio.wait_for(run, 1)
+
+
+async def _with_a_cancel(run):
+    task = asyncio.create_task(run)
+    await asyncio.wait({task}, timeout=1)
+    task.cancel()
+    return await task
+
+
+def _shielded(inner):
+    async def wrap(run):
+        child = asyncio.create_task(inner(run))
+        try:
+            return await asyncio.shield(child)
+        finally:
+            await asyncio.wait({child})
+
+    return wrap
+
+
+async def _stopped_in_a_wrapper(monkeypatch, wrap, stop, cleanup_s):
+    """What the run saw when its observer looks between the signal and the cancellation."""
+
+    sleep, run, looked = (
+        asyncio.sleep,
+        run_external_agent,
+        recording._enclosing_task_cancellation_requested,
+    )
+    job, seen = Job(InMemoryTaskStore()), []
+
+    async def refused(*args, **options):
+        raise ConnectionError("The store refused the renewal.")
+
+    def looking():
+        if (found := looked()) and "looked" not in seen:
+            seen.append("looked")
+        return found
+
+    # In every turn, up to the first look that finds the signal.
+    monkeypatch.setattr(
+        asyncio, "sleep", lambda delay: sleep(0 if delay == 0.1 and "looked" not in seen else delay)
+    )
+    monkeypatch.setattr(recording, "_enclosing_task_cancellation_requested", looking)
+    monkeypatch.setitem(globals(), "run_external_agent", lambda *a, **k: wrap(run(*a, **k)))
+
+    async def stream(call):
+        if stop == "lost worker":
+            monkeypatch.setattr(job.store, "heartbeat", refused)
+        elif stop == "cancelled task":
+            await job.cancel()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            seen.append("interrupted")
+            try:
+                await sleep(cleanup_s)
+                seen.append("cleaned up")
+            except asyncio.CancelledError:
+                seen.append("cut short")
+            raise
+
+    worker = {
+        "time limit": {"execution_timeout_s": 0.5, "execution_grace_s": 0},
+        "lost worker": {"lease_seconds": 1},
+        "cancelled task": {"lease_seconds": 3, "execution_grace_s": 0.3},
+    }[stop]
+    lost = pytest.raises(TaskClaimLost) if stop == "lost worker" else nullcontext()
+    async with asyncio.timeout(25):
+        with lost:
+            await _run_a_guest(job, stream, **worker)
+    return seen
+
+
+@pytest.mark.parametrize("wrap", [_in_a_wait_for, _in_a_task_group])
+@pytest.mark.parametrize("stop", ["time limit", "lost worker"])
+def test_a_wrapped_run_hears_of_one_stop_once(monkeypatch, wrap, stop):
+    seen = asyncio.run(_stopped_in_a_wrapper(monkeypatch, wrap, stop, 0.3))
+    assert seen == ["looked", "interrupted", "cleaned up"]
+
+
+@pytest.mark.parametrize("wrap", [_in_a_wait_for, _in_a_task_group])
+def test_the_grace_of_a_cancelled_task_ends_a_cleanup_that_hangs(monkeypatch, wrap):
+    # It is signalled first, and its handler cancelled only after its grace.
+    seen = asyncio.run(_stopped_in_a_wrapper(monkeypatch, wrap, "cancelled task", 30))
+    assert seen == ["looked", "interrupted", "cut short"]
+
+
+@pytest.mark.parametrize(
+    "inner", [_with_a_deadline, _with_a_timeout, _with_a_limited_wait, _with_a_cancel]
+)
+@pytest.mark.parametrize("stop", ["time limit", "lost worker"])
+def test_a_shielded_run_hears_of_whatever_its_caller_sends(monkeypatch, inner, stop):
+    """The observer stops it. Any cancellation after that is another one, and gets through."""
+
+    seen = asyncio.run(_stopped_in_a_wrapper(monkeypatch, _shielded(inner), stop, 30))
+    assert seen == ["looked", "interrupted", "cut short"]
 
 
 @pytest.mark.parametrize("caller_cancels_too", [False, True])
