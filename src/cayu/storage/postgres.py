@@ -24,8 +24,8 @@ from cayu.runtime._cost_accounting import CostAccountingSnapshot
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.session_metadata import SummaryTone, summary_metadata
 from cayu.sessions import _deadline_replacement as deadline_replacement
+from cayu.sessions import _numbered_ids, creation_fence
 from cayu.sessions import _page_reads as page_reads
-from cayu.sessions import creation_fence
 from cayu.sessions._abandonment_checkpoint import refused_by_status
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
@@ -413,6 +413,7 @@ from cayu.sessions.records import (
     RunnerObservedEventIdentity,
     Session,
     SessionIdentity,
+    SessionIdRetired,
     SessionInvocationSnapshot,
     SessionLineage,
     SessionRuntimeIdentity,
@@ -1756,6 +1757,16 @@ class PostgresSessionStore(
         async with self._checked_read_cursor() as cur:
             return await page_read_ops.last_numbered_session_id(cur, prefix, after, before)
 
+    async def is_session_id_retired(self, session_id: str) -> bool:
+        async with self._checked_read_cursor() as cur:
+            return await page_read_ops.session_id_retired(cur, session_id)
+
+    async def last_retired_session_number(self, prefix: str) -> int | None:
+        bounds = _numbered_ids.bounds(prefix, None)
+        async with self._checked_read_cursor() as cur:
+            found = await page_read_ops.last_numbered_session_id(cur, prefix, *bounds, retired=True)
+        return None if found is None else _numbered_ids.session_number(prefix, found)
+
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         page = page_reads.page_session_ids(session_ids)
         if await page_reads.page_reads_are_bounded():
@@ -2309,14 +2320,11 @@ class PostgresSessionStore(
         return True
 
     async def _require_available_closure_identity(self, cur: Any, session_id: str) -> None:
+        # First: a finished closure leaves its progress record beside the receipt.
+        if await page_read_ops.session_id_retired(cur, session_id):
+            raise SessionIdRetired(session_id)
         for owner in await self._closure_lineage_owners(cur, (session_id,)):
             _check_closure_lineage_owner(owner, (session_id,))
-        await cur.execute(
-            "SELECT 1 FROM cayu_session_closure_receipts WHERE session_id = %s LIMIT 1",
-            (session_id,),
-        )
-        if await cur.fetchone() is not None:
-            raise ValueError("Session identity was retired by closure.")
 
     async def load_session_closure_tombstones(
         self, root_session_id: str, plan_id: str

@@ -40,6 +40,7 @@ from cayu.knowledge.access import inherited_session_labels
 from cayu.knowledge.scopes import metadata_with_own_agent_knowledge_scope
 from cayu.messages import Message
 from cayu.providers.retry_policy import RetryPolicy
+from cayu.resource_access import current_binding
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
 from cayu.runtime import _execution_profile_continuation as execution_profile_continuation
 from cayu.runtime import _runtime_records as runtime_records
@@ -61,6 +62,7 @@ from cayu.runtime._model_step_executor import (
 from cayu.runtime._session_finalization import SessionFinalization
 from cayu.runtime._task_execution_admission import (
     require_unretired_task_session_identity,
+    session_identity_retired,
     verifier_aware_task_execution_outcome,
 )
 from cayu.runtime._task_store_operation_boundary import (
@@ -544,9 +546,14 @@ class SessionPreparation:
             None if inspect_only and generated_session_id else request.session_id
         )
         task_store = self.task_store
-        await require_unretired_task_session_identity(
-            request.session_id, task_store=task_store, redactor=self._secret_redactor
-        )
+        creates_session = not inspect_only and runtime_prepared_session_authority(request) is None
+        # A scoped caller may not learn that the ID was somebody else's, deleted since: it is
+        # refused below, where one that is taken is.
+        hides_deletion = creates_session and current_binding() is not None
+        if not hides_deletion:
+            await require_unretired_task_session_identity(
+                request.session_id, task_store=task_store, redactor=self._secret_redactor
+            )
         task_id = request.task_id
         if task_id is not None:
             self._session_finalization.require_terminal_interaction_publication_protocol()
@@ -830,13 +837,26 @@ class SessionPreparation:
         prepared_session_id = request.session_id
         if prepared_session_id is None:
             raise AssertionError("Run request session identity was not assigned.")
-        if not inspect_only and runtime_prepared_session_authority(request) is None:
+        if creates_session:
             existing_session = await self.session_store.load(prepared_session_id)
-            if (
-                existing_session is not None
-                and not allow_existing_session_id
-                and (store_resolved_existing_session_id != prepared_session_id)
-            ):
+            if existing_session is None:
+                runtime_made_id = (
+                    generated_session_id
+                    or run_request_authority_is_runtime_generated(
+                        request, field_name="session_id", value=prepared_session_id
+                    )
+                )
+                taken = hides_deletion and await session_identity_retired(
+                    prepared_session_id,
+                    session_store=None if runtime_made_id else self.session_store,
+                    task_store=self.task_store,
+                    redactor=self._secret_redactor,
+                )
+            else:
+                taken = not allow_existing_session_id and (
+                    store_resolved_existing_session_id != prepared_session_id
+                )
+            if taken:
                 del existing_session
                 raise ValueError(
                     f"Session already exists: {prepared_session_id}. "

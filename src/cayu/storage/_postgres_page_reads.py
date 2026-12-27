@@ -102,11 +102,29 @@ LAST_NUMBERED_SESSION_ID = """
         AND substr(id, length(%(prefix)s) + 1) COLLATE "C" ~ %(pattern)s
     ORDER BY id DESC LIMIT 1
 """
+# The same read of the receipts that deleted sessions left, by their primary key.
+LAST_RETIRED_SESSION_ID = """
+    SELECT session_id FROM cayu_session_closure_receipts
+    WHERE session_id > %(after)s AND session_id < %(before)s
+        AND starts_with(session_id, %(prefix)s)
+        AND substr(session_id, length(%(prefix)s) + 1) COLLATE "C" ~ %(pattern)s
+    ORDER BY session_id DESC LIMIT 1
+"""
 
 
-async def last_numbered_session_id(cur: Any, prefix: str, after: str, before: str) -> str | None:
+async def session_id_retired(cur: Any, session_id: str) -> bool:
     await cur.execute(
-        LAST_NUMBERED_SESSION_ID,
+        "SELECT 1 FROM cayu_session_closure_receipts WHERE session_id = %s LIMIT 1",
+        (session_id,),
+    )
+    return await cur.fetchone() is not None
+
+
+async def last_numbered_session_id(
+    cur: Any, prefix: str, after: str, before: str, *, retired: bool = False
+) -> str | None:
+    await cur.execute(
+        LAST_RETIRED_SESSION_ID if retired else LAST_NUMBERED_SESSION_ID,
         {"prefix": prefix, "after": after, "before": before, "pattern": NUMBER_PATTERN},
     )
     row = await cur.fetchone()

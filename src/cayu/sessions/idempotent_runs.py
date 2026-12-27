@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from cayu.events import Event, EventType, event_with_durable_sequence
+from cayu.resource_access import _runtime_owned_store_access, current_binding
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.outcomes import RunOutcome, run_to_completion
 from cayu.sessions.records import Session, SessionStatus
@@ -41,7 +42,7 @@ _EVENT_PAGE_SIZE = 5000
 
 
 class RunOnceRefused(ValueError):
-    """``run_once`` found a session under the request's id that it will not reuse."""
+    """The session a repeated request names, or named, can't answer it; nothing was run."""
 
     def __init__(self, session_id: str, message: str) -> None:
         self.session_id = session_id
@@ -83,6 +84,48 @@ class RunOnceSessionNotFinished(RunOnceRefused):
         )
 
 
+class RunOnceSessionDeleted(RunOnceRefused):
+    """The request's session was deleted, and with it the record of what it did.
+
+    ``run_once``, ``CayuApp.run_tool_call_once`` and ``CayuApp.propose_tool_call_once`` raise
+    this instead of running again: the work may have been done. Name it anew to do it again.
+    """
+
+
+async def session_was_deleted(app: CayuApp, session_id: str, *, own_call: bool = False) -> bool:
+    """Whether a repeated call finds that its session was deleted, not only absent.
+
+    Under scoped access only a session ID the runtime derived from the caller's own call
+    (``own_call``) tells that. Any other may have named a session of somebody else's, so the
+    answer is ``False``, and starting the run then refuses the ID as one that is taken.
+    """
+
+    if not own_call and current_binding() is not None:
+        return False
+    # A tool may repeat its call, but the receipts are the runtime's to read.
+    async with _runtime_owned_store_access():
+        return await app.session_store.is_session_id_retired(session_id)
+
+
+async def refuse_deleted_run(app: CayuApp, session_id: str, *, own_call: bool = False) -> None:
+    """Refuse a run whose session was deleted. Ask once ``load`` found no session.
+
+    Nothing may be staged or created before: a retired ID also makes the task store and the
+    artifact store refuse the session, with errors that don't say why.
+    """
+
+    if await session_was_deleted(app, session_id, own_call=own_call):
+        raise _deleted_run(session_id)
+
+
+def _deleted_run(session_id: str) -> RunOnceSessionDeleted:
+    return RunOnceSessionDeleted(
+        session_id,
+        f"Session {session_id!r} was deleted, so what it did is unknown; nothing was run. "
+        "Use a new session id to do the work again.",
+    )
+
+
 async def run_once(app: CayuApp, request: RunRequest) -> RunOutcome:
     """Run ``request`` unless its session already ran, and return the outcome.
 
@@ -97,24 +140,40 @@ async def run_once(app: CayuApp, request: RunRequest) -> RunOutcome:
     - A session with that id is still pending, running or interrupting, or its
       terminal event was never published: raise
       :class:`RunOnceSessionNotFinished` and leave the session unchanged.
+    - A session with that id was deleted with ``CayuApp.delete_session``: raise
+      :class:`RunOnceSessionDeleted`. Retention and ``SessionStore.delete_session`` leave
+      nothing that says so, and the request runs again.
 
     A failed or interrupted session is returned as it ended; check
     ``outcome.ok`` and use a new session id to redo it. Messages and other request fields are not compared, so give each distinct
     piece of work its own session id. A setup failure is not stored, so its
     reused outcome has no ``error_detail``.
+
+    Under scoped access a deleted session's ID is refused like one that another subject's
+    session has: the outcome is ``FAILED``, says that the session already exists, and
+    nothing was run.
     """
+    return await run_call_once(app, request, own_call=False)
+
+
+async def run_call_once(app: CayuApp, request: RunRequest, *, own_call: bool) -> RunOutcome:
+    """``run_once``, told whether the session ID comes from the caller's own call."""
+
     session_id = request.session_id
     if session_id is None:
         raise ValueError("run_once needs request.session_id to name the session.")
     session = await app.session_store.load(session_id)
     if session is None:
+        await refuse_deleted_run(app, session_id, own_call=own_call)
         outcome = await run_to_completion(app, request)
         if outcome.events:
             return outcome
         # Setup failed before any event. Another caller may have created the
-        # session first; if so, answer from that session instead.
+        # session first; if so, answer from that session instead, or say that it was
+        # deleted since.
         session = await app.session_store.load(session_id)
         if session is None:
+            await refuse_deleted_run(app, session_id, own_call=own_call)
             return outcome
     return await _stored_outcome(app, session, request)
 
@@ -154,6 +213,9 @@ async def _stored_outcome(app: CayuApp, session: Session, request: RunRequest) -
         None,
     )
     if last is None or _SESSION_BOUNDARY_EVENTS[last] is not session.status:
+        if await app.session_store.load(session.id) is None:
+            # Deleted since it was loaded, and its events with it.
+            raise _deleted_run(session.id)
         raise RunOnceSessionNotFinished(
             session.id,
             session.status,

@@ -127,6 +127,9 @@ The proposal stays as it was asked when a later pass brings other arguments. Put
 be asked separately in the subject, or close the proposal to have it asked with the new ones.
 When two workers ask at once, one of them raises the proposal, and the other may read it as
 `unsettled` until it was asked. `docs/runtime-contracts.md` has the table of every status.
+Once the last proposal was deleted with `app.delete_session(...)`, the subject isn't asked
+about again: that raises `RunOnceSessionDeleted`, since the call may have run. Use another
+subject to ask again.
 
 ## React to approval outcomes
 
@@ -842,7 +845,9 @@ recovery settles it. `run_once` raises `RunOnceMismatch` when the stored session
 was run by another agent or with another structured-output spec, and
 `RunOnceSessionNotFinished` when it is still pending or running, or its terminal
 event was never published. That session may belong to a worker that died, or to
-one still running it, so `run_once` never touches it. Messages are not compared:
+one still running it, so `run_once` never touches it. A session deleted with
+`app.delete_session(...)` raises `RunOnceSessionDeleted`: its work may have been done, so
+decide yourself whether to do it under a new id. Messages are not compared:
 give each distinct piece of work its own session id.
 
 ## Restart tests

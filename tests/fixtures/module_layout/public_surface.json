@@ -4154,6 +4154,7 @@
         "cayu.sessions.idempotent_runs": [
           "RunOnceMismatch",
           "RunOnceRefused",
+          "RunOnceSessionDeleted",
           "RunOnceSessionNotFinished",
           "run_once"
         ],
@@ -4242,6 +4243,7 @@
           "RunnerObservedEventIdentity",
           "Session",
           "SessionApprovalCheckpointPending",
+          "SessionIdRetired",
           "SessionIdentity",
           "SessionInputCheckpointPending",
           "SessionInvocationSnapshot",

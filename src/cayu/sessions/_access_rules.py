@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
@@ -228,6 +229,26 @@ class _SessionAccessBounds:
 _creation_bounds: ContextVar[_SessionAccessBounds | None] = ContextVar(
     "session_access_creation", default=None
 )
+
+
+def _creation_is_scoped() -> bool:
+    from cayu.resource_access import current_binding
+
+    return _creation_bounds.get() is not None or current_binding() is not None
+
+
+@contextmanager
+def _as_taken_session_id(session_id: str) -> Iterator[None]:
+    """Refuse a deleted session's ID as one that is taken.
+
+    A scoped caller may not learn that somebody else's session was deleted. The stores
+    therefore look at its new ID where they find one that is taken, not first.
+    """
+
+    try:
+        yield
+    except ValueError:
+        raise ValueError(f"Session already exists: {session_id}") from None
 
 
 def _require_scoped_session_creation(request: RunRequest, parent: Session | None) -> None:

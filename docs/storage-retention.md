@@ -157,6 +157,11 @@ recovery or read compares against, and Cayu cannot prove that none will come
 publication after the session finished). They are removed with their session
 by `delete`, which goes through the store's deletion guards.
 
+Keep sessions longer than your application can repeat a `run_once` or
+`run_tool_call_once` session ID or a `propose_tool_call_once` subject. `delete` leaves no
+receipt that names the ID, so a later repeat runs, or asks, again
+([what a repeat does](runtime-contracts.md#repeating-work-whose-session-was-deleted)).
+
 `delete` removes the whole session through the store's own `delete_session`
 transaction and guards.
 

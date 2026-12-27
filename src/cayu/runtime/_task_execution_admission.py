@@ -7,6 +7,7 @@ from cayu.runtime._task_store_operation_boundary import (
     capture_task_store_operation,
     raise_task_store_operation_failure,
 )
+from cayu.sessions.store import SessionStore
 from cayu.tasks.contracts import TaskCompletionDecisionRequired
 from cayu.tasks.records import Task, copy_task, copy_task_session_closure_claim
 from cayu.tasks.store import TaskStore
@@ -17,8 +18,32 @@ async def require_unretired_task_session_identity(
     session_id: str, *, task_store: TaskStore | None, redactor: SecretRedactor
 ) -> None:
     """Refuse a new session while its dependent task namespace remains retired."""
+    if await task_session_identity_retired(session_id, task_store=task_store, redactor=redactor):
+        raise ValueError("Session identity remains retired by task closure.")
+
+
+async def session_identity_retired(
+    session_id: str,
+    *,
+    session_store: SessionStore | None,
+    task_store: TaskStore | None,
+    redactor: SecretRedactor,
+) -> bool:
+    """Whether a session was deleted under this ID, by either store that would refuse it.
+
+    Give no ``session_store`` for an ID that the runtime made. It is new, or it repeats the
+    caller's own work, and creating the session refuses it if it was deleted.
+    """
+    return (
+        session_store is not None and await session_store.is_session_id_retired(session_id)
+    ) or await task_session_identity_retired(session_id, task_store=task_store, redactor=redactor)
+
+
+async def task_session_identity_retired(
+    session_id: str, *, task_store: TaskStore | None, redactor: SecretRedactor
+) -> bool:
     if task_store is None or not task_store.supports_session_closure_claims:
-        return
+        return False
     outcome = await capture_task_store_operation(
         lambda: task_store.load_session_closure_claim(session_id),
         operation_name="Session identity task-closure lookup",
@@ -27,7 +52,7 @@ async def require_unretired_task_session_identity(
     if outcome.failure is not None:
         raise_task_store_operation_failure(outcome.failure)
     if outcome.result is None:
-        return
+        return False
     validation = capture_sensitive_validation(
         lambda claim=outcome.result: copy_task_session_closure_claim(claim),
         operation_name="Session identity task-closure validation",
@@ -39,8 +64,7 @@ async def require_unretired_task_session_identity(
     claim = validation.result
     if claim is None or claim.session_id != session_id:
         raise RuntimeError("Task store returned conflicting session closure authority.")
-    if claim.purpose == "deletion":
-        raise ValueError("Session identity remains retired by task closure.")
+    return claim.purpose == "deletion"
 
 
 async def verifier_aware_task_execution_outcome(

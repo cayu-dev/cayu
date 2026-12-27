@@ -18,6 +18,7 @@ from cayu.events import Event
 from cayu.messages import Message
 from cayu.session_metadata import inherited_display_metadata
 from cayu.sessions import creation_fence
+from cayu.sessions._access_rules import _as_taken_session_id, _creation_is_scoped
 from cayu.sessions._checkpoint_preservation import (
     _checkpoint_transform_result_preserving_completion_result_event_publications,
     _copy_checkpoint_for_transform,
@@ -129,6 +130,10 @@ async def create(
         try:
             connection.execute("BEGIN IMMEDIATE")
             with connection:
+                # First, as in every store: nothing else says that the ID's session was deleted.
+                scoped = _creation_is_scoped()
+                if request.session_id is not None and not scoped:
+                    require_available_closure_identity(request.session_id)
                 created_at = store_now()
                 from cayu.sessions._access_rules import (
                     _RECIPIENT_PROVENANCE_CAPABILITY,
@@ -163,7 +168,6 @@ async def create(
                     parent_session=parent_session,
                     created_at=created_at,
                 )
-                require_available_closure_identity(session.id)
                 require_external_creation(request)
                 admission = _copy_optional_interaction_admission(
                     session.id,
@@ -181,6 +185,9 @@ async def create(
                 )
                 if session.parent_session_id == session.id:
                     raise ValueError("Session cannot be its own parent.")
+                if scoped:
+                    with _as_taken_session_id(session.id):
+                        require_available_closure_identity(session.id)
                 connection.execute(
                     """
                         INSERT INTO cayu_sessions (
@@ -545,9 +552,11 @@ async def create_fork(
         require_authority_configuration(connection)
         try:
             connection.execute("BEGIN IMMEDIATE")
+            scoped = _creation_is_scoped()
+            if not scoped:
+                require_available_closure_identity(fork.id)
             for owner in closure_owners((source_session_id,)):
                 _check_closure_lineage_owner(owner, (source_session_id,))
-            require_available_closure_identity(fork.id)
             source_session = _validate_session_fork_source(
                 source_session=load_session(source_session_id),
                 source_session_id=source_session_id,
@@ -702,6 +711,9 @@ async def create_fork(
                 operation_initializer,
             )
 
+            if scoped:
+                with _as_taken_session_id(fork.id):
+                    require_available_closure_identity(fork.id)
             connection.execute(
                 """
                     INSERT INTO cayu_sessions (

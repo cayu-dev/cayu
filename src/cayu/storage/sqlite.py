@@ -24,8 +24,8 @@ from cayu.runtime._cost_accounting import CostAccountingSnapshot
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.session_metadata import SummaryTone, summary_metadata
 from cayu.sessions import _deadline_replacement as deadline_replacement
+from cayu.sessions import _numbered_ids, creation_fence
 from cayu.sessions import _page_reads as page_reads
-from cayu.sessions import creation_fence
 from cayu.sessions._abandonment_checkpoint import refused_by_status
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
@@ -389,6 +389,7 @@ from cayu.sessions.records import (
     RunnerObservedEventIdentity,
     Session,
     SessionIdentity,
+    SessionIdRetired,
     SessionInvocationSnapshot,
     SessionLineage,
     SessionRuntimeIdentity,
@@ -2346,6 +2347,20 @@ class SQLiteSessionStore(
             )
         )
 
+    async def is_session_id_retired(self, session_id: str) -> bool:
+        return await self._run_read(
+            lambda connection: page_read_ops.session_id_retired(connection, session_id)
+        )
+
+    async def last_retired_session_number(self, prefix: str) -> int | None:
+        bounds = _numbered_ids.bounds(prefix, None)
+        found = await self._run_read(
+            lambda connection: page_read_ops.last_numbered_session_id(
+                connection, prefix, *bounds, retired=True
+            )
+        )
+        return None if found is None else _numbered_ids.session_number(prefix, found)
+
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         page = page_reads.page_session_ids(session_ids)
         if await page_reads.page_reads_are_bounded():
@@ -2851,16 +2866,11 @@ class SQLiteSessionStore(
                 raise
 
     def _require_available_closure_identity_unlocked(self, session_id: str) -> None:
+        # First: a finished closure leaves its progress record beside the receipt.
+        if page_read_ops.session_id_retired(self._connection, session_id):
+            raise SessionIdRetired(session_id)
         for owner in self._closure_lineage_owners_unlocked((session_id,)):
             _check_closure_lineage_owner(owner, (session_id,))
-        if (
-            self._connection.execute(
-                "SELECT 1 FROM cayu_session_closure_receipts WHERE session_id = ? LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            is not None
-        ):
-            raise ValueError("Session identity was retired by closure.")
 
     async def load_session_closure_tombstones(
         self, root_session_id: str, plan_id: str

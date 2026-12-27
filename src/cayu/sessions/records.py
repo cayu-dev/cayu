@@ -704,6 +704,21 @@ class SessionStatusConflict(ValueError):
     """
 
 
+class SessionIdRetired(ValueError):
+    """A new session was refused because a deleted session had its id.
+
+    Deletion through ``CayuApp.delete_session`` or ``CayuApp.erase_session_closure`` keeps a
+    receipt, and the id can't name another session while the store has it.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            f"Session identity was retired by closure: a session with the id {session_id!r} was "
+            "deleted. Use a new session id."
+        )
+        self.session_id = session_id
+
+
 class SessionClosedConflict(SessionStatusConflict):
     """The session was closed or abandoned for good, so nothing continues it any more.
 

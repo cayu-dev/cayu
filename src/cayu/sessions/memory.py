@@ -241,6 +241,7 @@ from cayu.sessions.records import (
     RunnerObservedEventIdentity,
     Session,
     SessionIdentity,
+    SessionIdRetired,
     SessionInvocationSnapshot,
     SessionRuntimeIdentity,
     SessionStateSnapshot,
@@ -405,7 +406,10 @@ class InMemorySessionStore(
     receipt that retires the session id and lets the same erase be replayed.
     The store keeps at most ``closure_receipt_limit`` receipts and evicts the
     oldest first, so a long-running process that deletes finished sessions
-    stays bounded. Eviction frees this store's identity reservation and drops
+    stays bounded. After that many later deletions a repeated ``run_once``,
+    ``run_tool_call_once`` or ``propose_tool_call_once`` no longer finds that
+    its session was deleted, and runs or asks again unless a dependent store refuses the ID.
+    Eviction frees this store's identity reservation and drops
     erase replay evidence. Dependent stores may still retire the identity;
     application admission refuses retained task-deletion claims. Use fresh IDs
     for new sessions. Durable stores keep every receipt.
@@ -712,10 +716,10 @@ class InMemorySessionStore(
             return True
 
     def _require_available_closure_identity_unlocked(self, session_id: str) -> None:
+        if session_id in self._session_closure_receipt_counts:
+            raise SessionIdRetired(session_id)
         for owner in self._session_closure_progress.owners((session_id,)):
             closure_records._check_closure_lineage_owner(owner, (session_id,))
-        if session_id in self._session_closure_receipt_counts:
-            raise ValueError("Session identity was retired by closure.")
 
     async def load_session_closure_tombstones(
         self, root_session_id: str, plan_id: str
@@ -2290,6 +2294,22 @@ class InMemorySessionStore(
                     for session_id in self._sessions
                     if after < session_id < before
                     and _numbered_ids.session_number(prefix, session_id) is not None
+                ),
+                default=None,
+            )
+
+    async def is_session_id_retired(self, session_id: str) -> bool:
+        async with self._lock:
+            return session_id in self._session_closure_receipt_counts
+
+    async def last_retired_session_number(self, prefix: str) -> int | None:
+        _numbered_ids.require_prefix(prefix)
+        async with self._lock:
+            return max(
+                (
+                    number
+                    for session_id in self._session_closure_receipt_counts
+                    if (number := _numbered_ids.session_number(prefix, session_id)) is not None
                 ),
                 default=None,
             )

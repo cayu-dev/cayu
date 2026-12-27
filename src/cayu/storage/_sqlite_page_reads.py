@@ -123,15 +123,28 @@ def load_session_instance_ids(
 
 
 def last_numbered_session_id(
-    connection: sqlite3.Connection, prefix: str, after: str, before: str
+    connection: sqlite3.Connection, prefix: str, after: str, before: str, *, retired: bool = False
 ) -> str | None:
-    numbered = " OR ".join("substr(id, ?) GLOB ?" for _ in NUMBER_GLOBS)
+    table, column = (
+        ("cayu_session_closure_receipts", "session_id") if retired else ("cayu_sessions", "id")
+    )
+    numbered = " OR ".join(f"substr({column}, ?) GLOB ?" for _ in NUMBER_GLOBS)
     row = connection.execute(
-        f"SELECT id FROM cayu_sessions WHERE id > ? AND id < ? AND ({numbered}) "
-        "ORDER BY id DESC LIMIT 1",
+        f"SELECT {column} FROM {table} WHERE {column} > ? AND {column} < ? AND ({numbered}) "
+        f"ORDER BY {column} DESC LIMIT 1",
         (after, before, *(value for glob in NUMBER_GLOBS for value in (len(prefix) + 1, glob))),
     ).fetchone()
-    return None if row is None else row["id"]
+    return None if row is None else row[0]
+
+
+def session_id_retired(connection: sqlite3.Connection, session_id: str) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM cayu_session_closure_receipts WHERE session_id = ? LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        is not None
+    )
 
 
 def load_session_lineages(

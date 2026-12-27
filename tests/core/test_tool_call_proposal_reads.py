@@ -6,9 +6,19 @@ import asyncio
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from itertools import permutations
+from uuid import uuid4
 
 import pytest
+from tests.core.session_store_conformance.support import (
+    _close_store,
+    _open_store,
+    conformance_postgres_dsn,
+    session_store_case,
+)
 from tests.core.test_continuation_deadlines import skip_ahead
+from tests.core.test_deleted_session_repeats import _delete
+from tests.core.test_tool_call_once import SendMail, _once
+from tests.core.test_tool_call_once import _app as _mail_app
 
 from cayu import AgentSpec, CayuApp
 from cayu.approvals import (
@@ -29,7 +39,7 @@ from cayu.tools import AlwaysRequireApprovalToolPolicy, UserInputTool
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.vaults.redaction import SecretRedactor
 
-__all__ = ["skip_ahead"]
+__all__ = ["conformance_postgres_dsn", "session_store_case", "skip_ahead"]
 
 ADA = ResolutionActor(subject="ada")
 PENDING = ToolCallProposalStatus.PENDING_APPROVAL
@@ -551,3 +561,54 @@ def test_a_task_events_deadline_that_passed_asks_for_no_new_one(skip_ahead, own_
     assert late.status is PENDING
     assert "task event" in late.approval_refusal and "can't extend" in late.approval_refusal
     assert denied.status is ToolCallProposalStatus.DENIED
+
+
+@pytest.mark.parametrize("how", ["app", "store"])
+@pytest.mark.parametrize("stands", ["settled", "waiting", "closed"])
+def test_a_proposal_deleted_between_two_reads_is_never_an_error(
+    session_store_case, how, stands
+) -> None:
+    """After each read of the one reader, whatever its session holds."""
+
+    async def scenario() -> None:
+        store = await _open_store(session_store_case)
+        policy = None if stands == "settled" else AlwaysRequireApprovalToolPolicy()
+        app = _mail_app(SendMail(), store, tool_policy=policy)
+        reads = ("load", "query_events", "load_checkpoint")
+        deleted_after = []
+        while True:
+            mail = f"mail-{uuid4().hex}"
+            assert await _once(app, mail) is not None
+            if stands == "closed":
+                await app.close_session(mail, reason="Nobody needs it.")
+            whole = await app.read_tool_call_proposal(mail)
+            left = len(deleted_after)
+            passed = []
+
+            def patched(method, read, left=left, mail=mail, passed=passed):
+                async def then_deleted(*args, **options):
+                    value = await read(*args, **options)
+                    passed.append(method)
+                    if len(passed) == left + 1:
+                        for name in reads:
+                            delattr(store, name)
+                        await _delete(app, how, mail)
+                    return value
+
+                return then_deleted
+
+            for name in reads:
+                setattr(store, name, patched(name, getattr(store, name)))
+            outcome = await app.read_tool_call_proposal(mail)
+            if len(passed) <= left:
+                for name in reads:
+                    delattr(store, name)
+                assert outcome == whole
+                break
+            deleted_after.append(passed[left])
+            assert outcome is None or outcome.session_id == mail
+        assert {"load", "query_events"} <= set(deleted_after)
+        await app.aclose()
+        await _close_store(store)
+
+    asyncio.run(scenario())

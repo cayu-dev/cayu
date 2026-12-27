@@ -432,6 +432,11 @@ the other system. The status tells the rest:
 next run ask again. An id stands for one call: asking with other arguments raises
 `RunOnceMismatch`. Your tables need only the id, or whatever it is built from.
 
+The session is the only record, so keep it as long as you may ask again. After
+`app.delete_session(...)` the same id raises `RunOnceSessionDeleted`, here and in
+`run_once`. After session retention with `mode="delete"` nothing is left to say that the
+call was made, and it is made again.
+
 ## Putting it together
 
 ```python

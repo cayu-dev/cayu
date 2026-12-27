@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import FunctionType, MethodType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar, cast, overload
 
 from cayu.session_metadata import SummaryTone
 
@@ -448,6 +448,9 @@ def _continuation_writer_was_released(
         session_id=session.id,
         run_epoch=session.run_epoch,
     )
+
+
+_Answer = TypeVar("_Answer")
 
 
 class SessionStore(ABC):
@@ -5633,6 +5636,33 @@ class SessionStore(ABC):
             f"{type(self).__name__} can't look up the last numbered session. "
             "Implement load_last_numbered_session."
         )
+
+    async def is_session_id_retired(self, session_id: str) -> bool:
+        """Whether a deletion's receipt says that a deleted session had this ID.
+
+        The ID can't name another session then. Read it after ``load`` found none: the
+        receipt is written with the deletion. A store without closure receipts has nothing
+        that says so, and answers ``False``.
+        """
+
+        return self._no_receipts("is_session_id_retired", False)
+
+    async def last_retired_session_number(self, prefix: str) -> int | None:
+        """The greatest number that ``is_session_id_retired`` holds for under ``prefix``.
+
+        Numbers and ``prefix`` are those of ``load_last_numbered_session``.
+        """
+
+        _numbered_ids.require_prefix(prefix)
+        return self._no_receipts("last_retired_session_number", None)
+
+    def _no_receipts(self, method: str, answer: _Answer) -> _Answer:
+        if self.supports_session_closure_receipts:
+            raise NotImplementedError(
+                f"{type(self).__name__} keeps closure receipts but can't look one up by its "
+                f"session ID. Implement {method}."
+            )
+        return answer
 
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         """Which session each session runs under, without the rest of its row.

@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
+from cayu.resource_access import _runtime_owned_store_access
 from cayu.runtime._approval_refusal import approval_refusal
 from cayu.runtime._session_abandonment import (
     abandoned_session_from_checkpoint,
@@ -20,7 +21,7 @@ from cayu.runtime._session_queries import query_all_event_records
 from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
 from cayu.sessions._pending_approval_reader import PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
 from cayu.sessions.event_queries import EventQuery
-from cayu.sessions.records import SessionStatus
+from cayu.sessions.records import Session, SessionStatus
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -31,6 +32,8 @@ async def _public_events(app: CayuApp, session_id: str) -> list[Event]:
     records = await query_all_event_records(
         app.session_store, EventQuery(session_id=session_id, limit=1000)
     )
+    if not records:
+        raise ValueError(f"Session {session_id} has no events, so nothing says what it proposes.")
     return [app._project_persisted_event_record_for_exposure(record).event for record in records]
 
 
@@ -42,6 +45,17 @@ async def read_tool_call_proposal(app: CayuApp, session_id: str) -> ToolCallProp
     session = await app.session_store.load(session_id)
     if session is None:
         return None
+    try:
+        return await _read(app, session)
+    except Exception:
+        # A deletion between two reads leaves the later one nothing, or refuses it.
+        if await app.session_store.load(session_id) is None:
+            return None
+        raise
+
+
+async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
+    session_id = session.id
     if session.provider_name != TOOL_CALL_PROPOSAL_PROVIDER_NAME:
         raise ValueError(f"Session {session_id} is not a tool-call proposal.")
     events = await _public_events(app, session_id)
@@ -53,7 +67,11 @@ async def read_tool_call_proposal(app: CayuApp, session_id: str) -> ToolCallProp
         # The events tell all of it: what a settled call ordinarily reads as.
         return outcome
     # Before the checkpoint: when the wait ends during this, that says so, not the refusal.
-    refusal = await approval_refusal(app, session) if pending else None
+    refusal = None
+    if pending:
+        # The caller has read the session; what it runs under is the runtime's to compare.
+        async with _runtime_owned_store_access():
+            refusal = await approval_refusal(app, session)
     checkpoint = await app.session_store.load_checkpoint(session_id) or {}
     if pending and PENDING_TOOL_APPROVAL_CHECKPOINT_KEY in checkpoint:
         return outcome.model_copy(update={"approval_refusal": refusal})

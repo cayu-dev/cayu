@@ -363,6 +363,7 @@ from cayu.sessions.forks import (
 )
 from cayu.sessions.idempotent_runs import RunOnceMismatch as RunOnceMismatch
 from cayu.sessions.idempotent_runs import RunOnceRefused as RunOnceRefused
+from cayu.sessions.idempotent_runs import RunOnceSessionDeleted as RunOnceSessionDeleted
 from cayu.sessions.idempotent_runs import RunOnceSessionNotFinished as RunOnceSessionNotFinished
 from cayu.sessions.idempotent_runs import run_once as run_once
 from cayu.sessions.inspection import SerializedRecordSummary as SerializedRecordSummary
@@ -458,6 +459,7 @@ from cayu.sessions.records import (
 )
 from cayu.sessions.records import SessionClosedConflict as SessionClosedConflict
 from cayu.sessions.records import SessionIdentity as SessionIdentity
+from cayu.sessions.records import SessionIdRetired as SessionIdRetired
 from cayu.sessions.records import SessionInputCheckpointPending as SessionInputCheckpointPending
 from cayu.sessions.records import SessionInvocationSnapshot as SessionInvocationSnapshot
 from cayu.sessions.records import SessionStateSnapshot as SessionStateSnapshot
@@ -856,6 +858,7 @@ __all__ = [
     "RunInterruption",
     "RunOnceMismatch",
     "RunOnceRefused",
+    "RunOnceSessionDeleted",
     "RunOnceSessionNotFinished",
     "RunOutcome",
     "RunRequest",
@@ -889,6 +892,7 @@ __all__ = [
     "SessionForkComparison",
     "SessionForkProfileRelationship",
     "SessionForkRow",
+    "SessionIdRetired",
     "SessionIdentity",
     "SessionInputCheckpointPending",
     "SessionInspectionIdentity",

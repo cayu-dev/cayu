@@ -22,7 +22,11 @@ from cayu.sessions import _invocation_scope as invocation_scope
 from cayu.sessions import _memory_transcripts as memory_transcripts
 from cayu.sessions import creation_fence
 from cayu.sessions import forks as session_fork_rules
-from cayu.sessions._access_rules import _RECIPIENT_PROVENANCE_CAPABILITY
+from cayu.sessions._access_rules import (
+    _RECIPIENT_PROVENANCE_CAPABILITY,
+    _as_taken_session_id,
+    _creation_is_scoped,
+)
 from cayu.sessions._model_stage import MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
 from cayu.sessions._run_identity import (
     RUN_LINEAGE_METADATA_KEY,
@@ -284,6 +288,10 @@ async def create(
         raise TypeError("result_checkpoint_transform must be callable.")
     async with locked_state() as state:
         session_id = request.session_id or str(uuid4())
+        # First, as in every store: nothing else says that the ID's session was deleted.
+        scoped = _creation_is_scoped()
+        if not scoped:
+            state.require_available_closure_identity(session_id)
         state.require_external_creation(request)
         if participant_provenance is _RECIPIENT_PROVENANCE_CAPABILITY and creation_target is None:
             raise PermissionError("Recipient creation requires its exact durable target.")
@@ -295,13 +303,15 @@ async def create(
                 request_commitment=participant_request_commitment,
                 requested_session_id=request.session_id,
             )
-        state.require_available_closure_identity(session_id)
         admission = interaction_rules._copy_optional_interaction_admission(
             session_id,
             interaction_started_event,
             interaction_source_messages,
             defer_transcript=True,
         )
+        if scoped:
+            with _as_taken_session_id(session_id):
+                state.require_available_closure_identity(session_id)
         if session_id in state.sessions:
             raise ValueError(f"Session already exists: {session_id}")
         if request.parent_session_id == session_id:
@@ -718,7 +728,9 @@ async def create_fork(
     )
     fork = fork.model_copy(update={"instance_id": str(uuid4())})
     async with locked_state() as state:
-        state.require_available_closure_identity(fork.id)
+        scoped = _creation_is_scoped()
+        if not scoped:
+            state.require_available_closure_identity(fork.id)
         for owner in state.session_closure_progress.owners((source_session_id,)):
             closure_records._check_closure_lineage_owner(owner, (source_session_id,))
         source_session = session_fork_rules._validate_session_fork_source(
@@ -739,6 +751,9 @@ async def create_fork(
             raise SessionForkActiveModelStageConflict(
                 "Cannot fork a session while a model-completion stage is active."
             )
+        if scoped:
+            with _as_taken_session_id(fork.id):
+                state.require_available_closure_identity(fork.id)
         if fork.id in state.sessions:
             raise ValueError(f"Session already exists: {fork.id}")
         if max_controller_forks is not None:

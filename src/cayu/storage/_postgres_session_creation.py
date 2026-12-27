@@ -16,6 +16,7 @@ from cayu.events import Event
 from cayu.messages import Message
 from cayu.session_metadata import inherited_display_metadata
 from cayu.sessions import creation_fence
+from cayu.sessions._access_rules import _as_taken_session_id, _creation_is_scoped
 from cayu.sessions._checkpoint_preservation import (
     _checkpoint_transform_result_preserving_completion_result_event_publications,
     _copy_checkpoint_for_transform,
@@ -138,7 +139,9 @@ async def create(
         try:
             async with conn.cursor() as cur:
                 await lock_closure_lineage(cur)
-                await require_available_closure_identity(cur, session_id)
+                scoped = _creation_is_scoped()
+                if not scoped:
+                    await require_available_closure_identity(cur, session_id)
                 await require_external_creation(conn, request)
                 from cayu.sessions._access_rules import (
                     _RECIPIENT_PROVENANCE_CAPABILITY,
@@ -216,6 +219,9 @@ async def create(
                     session,
                     operation_initializer,
                 )
+                if scoped:
+                    with _as_taken_session_id(session.id):
+                        await require_available_closure_identity(cur, session.id)
                 await cur.execute(
                     f"""
                         INSERT INTO cayu_sessions ({pg_support.SESSION_COLUMNS})
@@ -536,9 +542,11 @@ async def create_fork(
         try:
             async with conn.cursor() as cur:
                 await lock_closure_lineage(cur)
+                scoped = _creation_is_scoped()
+                if not scoped:
+                    await require_available_closure_identity(cur, fork.id)
                 for owner in await closure_owners(cur, (source_session_id,)):
                     _check_closure_lineage_owner(owner, (source_session_id,))
-                await require_available_closure_identity(cur, fork.id)
                 source_session = _validate_session_fork_source(
                     source_session=await load_for_update(cur, source_session_id),
                     source_session_id=source_session_id,
@@ -698,6 +706,9 @@ async def create_fork(
                     operation_initializer,
                 )
 
+                if scoped:
+                    with _as_taken_session_id(fork.id):
+                        await require_available_closure_identity(cur, fork.id)
                 await cur.execute(
                     f"""
                         INSERT INTO cayu_sessions ({pg_support.SESSION_COLUMNS})

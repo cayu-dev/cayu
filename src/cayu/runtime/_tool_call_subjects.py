@@ -3,7 +3,10 @@
 The proposals about a subject are sessions with numbered IDs under a prefix that only this
 agent, tool and subject give. The next one is raised only after the last one ended for good,
 so the last is the current one and no other record is needed. A session ID is used once, so
-two callers who both find the last one ended raise one proposal.
+two callers who both find the last one ended raise one proposal. The last one is the greatest
+number of the sessions and of the receipts that deleted ones left. When that is a receipt, the
+subject is refused: the call may have run, and nothing says so. An ``ask_again`` isn't asked
+about it, since it is never given a call that completed or was denied.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH
 from cayu.sessions._numbered_ids import numbered_session_id, session_number
 from cayu.sessions._tool_call_proposal_record import session_tool_call_proposal
+from cayu.sessions.idempotent_runs import RunOnceSessionDeleted
 from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import SessionExecutionInProgress
 
@@ -76,6 +80,19 @@ class _Subject:
             before = self.number(session.id)
         return session
 
+    async def refuse_deleted(self, app: CayuApp, after: int) -> None:
+        """Refuse the subject when a proposal later than number ``after`` was deleted."""
+
+        number = await app.session_store.last_retired_session_number(self.prefix)
+        if number is not None and number > after:
+            session_id = self.session_id(number)
+            raise RunOnceSessionDeleted(
+                session_id,
+                f"The last proposal of {self.tool_name!r} about this subject, session "
+                f"{session_id!r}, was deleted, so what became of it is unknown; nothing was "
+                "asked. Use another subject to ask again.",
+            )
+
     def owns(self, session: Session) -> bool:
         record = session_tool_call_proposal(session.metadata)
         return (
@@ -120,13 +137,15 @@ async def propose_tool_call_once(
     app._get_registered_agent(agent_name)
     row = _Subject.of(agent_name, tool_name, subject)
     session = await row.last(app)
-    number = 1
+    last = 0 if session is None else row.number(session.id) or 0
+    # After the sessions: one deleted since they were read has its receipt.
+    await row.refuse_deleted(app, last)
     if session is not None:
         outcome, stopped = await read_or_continue(app, session, fields)
         outcome, ended = await _end(app, session.id, outcome, stopped, ask_again or _unanswered)
         if not ended:
             return outcome
-        number = (row.number(session.id) or 0) + 1
+    number = last + 1
     while True:
         session_id = row.session_id(number)
         try:
@@ -136,6 +155,8 @@ async def propose_tool_call_once(
         except ValueError:
             session = await app.session_store.load(session_id)
             if session is None:
+                # Another caller's, deleted already.
+                await row.refuse_deleted(app, number - 1)
                 raise
             if not row.owns(session):
                 # Something else took the ID.
@@ -244,5 +265,9 @@ async def _close(app: CayuApp, session_id: str, reason: str) -> ToolCallProposal
             )
         current = await app.read_tool_call_proposal(session_id)
     if current is None:
-        raise RuntimeError(f"Session {session_id!r} was deleted while it was closed.")
+        raise RunOnceSessionDeleted(
+            session_id,
+            f"Session {session_id!r} was deleted while it was closed, so what became of its "
+            "call is unknown.",
+        )
     return current

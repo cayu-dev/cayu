@@ -83,6 +83,7 @@ from cayu.knowledge.scopes import (
 )
 from cayu.messages import Message, MessageRole, detach_message
 from cayu.providers.retry_policy import RetryPolicy
+from cayu.resource_access import current_binding
 from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
 from cayu.runtime import _execution_profile_continuation as execution_profile_continuation
@@ -132,6 +133,7 @@ from cayu.runtime._session_tool_discovery import (
 from cayu.runtime._task_execution_admission import (
     require_ordinary_session_execution,
     require_unretired_task_session_identity,
+    session_identity_retired,
 )
 from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
 from cayu.runtime.build_provenance import current_runtime_build_provenance
@@ -825,6 +827,12 @@ class _ForkPromptWorkflow:
         return self.succession.raw_fork_event(created)
 
 
+def _destination_conflict() -> ForkRequestConflict:
+    return ForkRequestConflict(
+        "Existing fork destination conflicts with the exact profiled request."
+    )
+
+
 def _fork_request_ceilings(
     request: ForkSessionRequest,
 ) -> tuple[ToolCapabilityCeiling | None, ToolCapabilityCeiling | None]:
@@ -1205,6 +1213,18 @@ class SessionFork:
             destination_session_id = runtime_generated_session_id
         if destination_session_id is not None:
             existing_descendant = await self.session_store.load(destination_session_id)
+            if existing_descendant is None and (
+                runtime_generated_session_id is None
+                and current_binding() is not None
+                and await session_identity_retired(
+                    destination_session_id,
+                    session_store=self.session_store,
+                    task_store=self._task_store,
+                    redactor=self._secret_redactor,
+                )
+            ):
+                # What a scoped caller is told of an ID that somebody else's session has.
+                raise _destination_conflict()
             if existing_descendant is None:
                 await require_unretired_task_session_identity(
                     destination_session_id,
@@ -1262,9 +1282,7 @@ class SessionFork:
                 ):
                     existing_descendant = None
                     relationship = None
-                    raise ForkRequestConflict(
-                        "Existing fork destination conflicts with the exact profiled request."
-                    ) from None
+                    raise _destination_conflict() from None
                 evidence_ids = fork_evidence_event_ids(
                     relationship.fork_event_id,
                     decision_event_id=(

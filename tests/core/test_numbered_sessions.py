@@ -27,7 +27,7 @@ from cayu.sessions.access import (
 )
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
-from cayu.storage._postgres_page_reads import LAST_NUMBERED_SESSION_ID
+from cayu.storage._postgres_page_reads import LAST_NUMBERED_SESSION_ID, LAST_RETIRED_SESSION_ID
 from cayu.storage.migrations import SchemaMode
 from cayu.storage.postgres import PostgresSessionStore
 
@@ -86,6 +86,15 @@ async def _check(store) -> None:
     await store.delete_session(OURS[-1])
     await store.delete_session(OURS[1])
     assert await last() == OURS[-2] and await last(9) == OURS[0]
+    # Deleted sessions count by the receipts they left, apart from the ones still there.
+    assert await store.last_retired_session_number(PREFIX) is None
+    retired = [*OTHERS, *OURS[2:5]]
+    receipt = {"plan_id": "0" * 64}
+    for session_id in retired:
+        await store.delete_session(session_id, closure_receipt=receipt)
+    assert await store.last_retired_session_number(PREFIX) == NUMBERS[4]
+    assert await store.last_retired_session_number("job-") is None
+    assert await last() == OURS[-2]
 
 
 def test_the_ids_sort_as_their_numbers_and_nothing_else_has_one() -> None:
@@ -100,6 +109,8 @@ def test_a_prefix_whose_order_depends_on_the_collation_is_refused(prefix) -> Non
     async def scenario() -> None:
         with pytest.raises(ValueError, match="prefix must be"):
             await InMemorySessionStore().load_last_numbered_session(prefix)
+        with pytest.raises(ValueError, match="prefix must be"):
+            await InMemorySessionStore().last_retired_session_number(prefix)
 
     asyncio.run(scenario())
 
@@ -158,20 +169,22 @@ def test_the_primary_key_serves_the_read_under_a_language_collation(postgres_dsn
         try:
             asyncio.run(scenario())
             with psycopg.connect(dsn) as connection:
+                # The tables are too small for the planner to prefer the index by itself.
                 connection.execute("SET enable_seqscan = off")
-                plan = "\n".join(
-                    row[0]
-                    for row in connection.execute(
-                        "EXPLAIN " + LAST_NUMBERED_SESSION_ID,
-                        {
-                            "prefix": PREFIX,
-                            "after": f"{PREFIX}n",
-                            "before": f"{PREFIX}o",
-                            "pattern": NUMBER_PATTERN,
-                        },
-                    )
-                )
-            assert "Backward using cayu_sessions_pkey" in plan and "Sort" not in plan, plan
+                connection.execute("SET enable_bitmapscan = off")
+                values = {
+                    "prefix": PREFIX,
+                    "after": f"{PREFIX}n",
+                    "before": f"{PREFIX}o",
+                    "pattern": NUMBER_PATTERN,
+                }
+                for query, key in (
+                    (LAST_NUMBERED_SESSION_ID, "cayu_sessions_pkey"),
+                    (LAST_RETIRED_SESSION_ID, "cayu_session_closure_receipts_pkey"),
+                ):
+                    rows = connection.execute("EXPLAIN " + query, values)
+                    plan = "\n".join(row[0] for row in rows)
+                    assert f"Backward using {key}" in plan and "Sort" not in plan, plan
         finally:
             server.execute(drop)
 

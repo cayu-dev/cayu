@@ -85,11 +85,12 @@ class AgentRuns:
         last user message. ``key`` tells apart several runs in one tool call.
         The session id comes from the tool call, so a retried call returns the
         earlier run's outcome when it finished (see ``cayu.sessions.run_once``);
-        one that is still running raises ``RunOnceSessionNotFinished``.
+        one that is still running raises ``RunOnceSessionNotFinished``, and one
+        whose session was deleted raises ``RunOnceSessionDeleted``.
         """
 
         from cayu.budgets.base import copy_request_budget_limits
-        from cayu.sessions.idempotent_runs import run_once
+        from cayu.sessions.idempotent_runs import refuse_deleted_run, run_call_once
         from cayu.sessions.requests import RunRequest, run_request_with_runtime_generated_authority
 
         agent_name = require_clean_nonblank(agent_name, "agent_name")
@@ -114,18 +115,24 @@ class AgentRuns:
             agent_name, environment_name, needs_files=bool(files)
         )
         if files and await self._app.session_store.load(session_id) is None:
-            parts = [
-                await self._app.attach_file(
-                    file.content,
-                    filename=file.filename,
-                    kind=file.kind,
-                    content_type=file.content_type,
-                    environment_name=environment_name,
-                    session_id=session_id,
-                    agent_name=agent_name,
-                )
-                for file in files
-            ]
+            await refuse_deleted_run(self._app, session_id, own_call=True)
+            try:
+                parts = [
+                    await self._app.attach_file(
+                        file.content,
+                        filename=file.filename,
+                        kind=file.kind,
+                        content_type=file.content_type,
+                        environment_name=environment_name,
+                        session_id=session_id,
+                        agent_name=agent_name,
+                    )
+                    for file in files
+                ]
+            except ValueError:
+                # The run may have been made and deleted by another caller since.
+                await refuse_deleted_run(self._app, session_id, own_call=True)
+                raise
             request_messages = _with_files(request_messages, parts)
         run_metadata = {
             **copy_durable_metadata(metadata or {}, "metadata"),
@@ -156,7 +163,7 @@ class AgentRuns:
         request = run_request_with_runtime_generated_authority(
             RunRequest(**fields), "causal_budget_id"
         )
-        return await run_once(self._app, request)
+        return await run_call_once(self._app, request, own_call=True)
 
     def _environment_for(
         self, agent_name: str, environment_name: str | None, *, needs_files: bool

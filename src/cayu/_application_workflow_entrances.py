@@ -190,6 +190,9 @@ class WorkflowEntrances:
 
         A session created for another agent, tool or arguments raises
         ``RunOnceMismatch``. Attach a call to a task with ``propose_tool_call``.
+        One deleted with ``delete_session`` raises ``RunOnceSessionDeleted``: the call may
+        have been made. Retention and ``SessionStore.delete_session`` leave nothing that
+        says so, and the call runs again.
 
         The session is the record that the call was made and what it returned, kept until
         the session is deleted, so an application needs no "sent" column of its own. An
@@ -233,7 +236,10 @@ class WorkflowEntrances:
           approved and a call that may have had its effect.
 
         Two callers at once raise one proposal; the other may read it as ``unsettled``
-        with no ``approval_id`` until it was asked. ``docs/runtime-contracts.md`` has the
+        with no ``approval_id`` until it was asked. Once the last proposal was deleted
+        with ``delete_session``, this raises ``RunOnceSessionDeleted``, whatever ``ask_again``
+        says: what became of the call is unknown. Use another
+        subject to ask again. ``docs/runtime-contracts.md`` has the
         table of every status. Attach a call to a task with ``propose_tool_call``.
         """
         from cayu.runtime._tool_call_subjects import propose_tool_call_once

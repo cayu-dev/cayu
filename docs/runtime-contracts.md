@@ -1942,6 +1942,7 @@ and `key` (default `"run"`; pass different keys for several runs in one call).
 A retried call therefore gets the earlier run back through
 `cayu.sessions.run_once` instead of paying for it again: a finished run returns
 its stored outcome, and one still running raises `RunOnceSessionNotFinished`.
+One whose session was deleted raises `RunOnceSessionDeleted`.
 The session's metadata records `tool_agent_run` with the parent session id, the
 tool call id and the key.
 
@@ -2247,7 +2248,7 @@ Proposal-only tools: `register_agent(..., proposal_tools=[...])` registers tools
 
 `CayuApp.run_tool_call_once(agent_name, tool_name, arguments, *, session_id, ...)` makes a proposal safe to repeat; the proposal session is its only record. With no session under that ID it calls `propose_tool_call`. Otherwise the session must propose the same agent, tool and argument digest, or it raises `RunOnceMismatch` with `field="tool_call"`. A session that is `COMPLETED`, `FAILED` or `INTERRUPTED` is read back unchanged, including one an operator stopped. One that is `PENDING` or `RUNNING`, or that recovery stopped because its process died (`recovered`, `runtime_interrupted`) and nothing continued, is resumed on the epoch that was read, so only one caller continues it and `resume` still refuses while an owner's lease is live. That applies the ordinary recovery rules: an interrupted `NONE` or `IDEMPOTENT` call is replayed under its original idempotency key when current policy allows it, an `EXTERNAL` call's outcome is unknown and is not dispatched again, and a call that policy was still deciding waits for a person. A call the lost process never raised is raised then. When the call has not settled and another process holds the session, or a takeover's claim on it has not expired, it raises `SessionExecutionInProgress`. When the session refuses to continue, for example after its deadline, that error is raised only if the call has not settled; a settled call is still read back. A call that was approved and then started is not replayed: it reads `unsettled` until its effect is reconciled or recorded with `recover_tool_approval`. Ordinary recovery, such as an application's own at startup, closes a started call when it reaches it first: a `NONE` or `IDEMPOTENT` one then reads `failed` instead of being replayed. A call whose process died after policy allowed it but before it started can read `failed` without having run. Request fields that `ResumeRequest` also has are applied to the continuation. Task attachment fields are refused, because a task's own recovery continues its session.
 
-`CayuApp.propose_tool_call_once(agent_name, tool_name, arguments, *, subject, ask_again=None, ...)` keeps one live proposal about each subject. A subject belongs to one agent and one tool: the same text names something else for another. The proposals of a subject are sessions with numbered IDs under a prefix made from a digest of the three, so read the ID from the outcome's `session_id`. The subject is their title, on one line and cut to a title's length, unless the call passes its own `title`; a subject with a registered secret is refused. An agent or a tool that is renamed starts new subjects, so a question still open under the old name can be asked again. The next one is raised only after the last one ended, so the last is the current one. `SessionStore.load_last_numbered_session` finds it in one read of the sessions' primary key, however many there were; a custom store that doesn't implement it raises `NotImplementedError`, and nothing is asked. It reads only IDs of the form `{prefix}n{digits}{number}` (`job-n19` is 9, `job-n210` is 10) and passes over any other, so every store and database collation gives the same answer. A session of something else that took one of the IDs is passed over, and its number is skipped. A subject has at most 999,999,999 proposals. Deleting earlier proposals changes nothing; when the last one is deleted, the latest that is left counts as current again, so its answer is returned or the subject is asked about again. A caller with scoped data access who may not read the current proposal gets an error, not a second question.
+`CayuApp.propose_tool_call_once(agent_name, tool_name, arguments, *, subject, ask_again=None, ...)` keeps one live proposal about each subject. A subject belongs to one agent and one tool: the same text names something else for another. The proposals of a subject are sessions with numbered IDs under a prefix made from a digest of the three, so read the ID from the outcome's `session_id`. The subject is their title, on one line and cut to a title's length, unless the call passes its own `title`; a subject with a registered secret is refused. An agent or a tool that is renamed starts new subjects, so a question still open under the old name can be asked again. The next one is raised only after the last one ended, so the last is the current one. `SessionStore.load_last_numbered_session` finds it in one read of the sessions' primary key, however many there were; a custom store that doesn't implement it raises `NotImplementedError`, and nothing is asked. It reads only IDs of the form `{prefix}n{digits}{number}` (`job-n19` is 9, `job-n210` is 10) and passes over any other, so every store and database collation gives the same answer. A session of something else that took one of the IDs is passed over, and its number is skipped. A subject has at most 999,999,999 proposals. Deleting earlier proposals changes nothing; when the last one is deleted, the latest that is left counts as current again, so its answer is returned. Where the subject would be asked about again, what the deletion left decides (see [Repeating work whose session was deleted](#repeating-work-whose-session-was-deleted)): the call raises `RunOnceSessionDeleted`, or asks. `ask_again` isn't consulted about a deleted proposal, because it is never given a call that completed or was denied, and the deleted one may have been either. Use another subject to ask again. A caller with scoped data access who may not read the current proposal gets an error, not a second question.
 
 | The current proposal | What the call does |
 | --- | --- |
@@ -10764,6 +10765,8 @@ interrupted session is returned as it ended, so callers check `outcome.ok` and
 use a new session id to redo it. Both errors subclass `RunOnceRefused`, a `ValueError` that carries
 `session_id`. If the first lookup misses but setup then fails because another
 caller created the session in the meantime, `run_once` answers from that session.
+When the session was deleted, `run_once` raises `RunOnceSessionDeleted`, also a
+`RunOnceRefused`.
 
 When a caller already has a loaded transcript, `final_output_text(transcript)`
 returns the concatenated text from the most recent assistant message that
@@ -10771,6 +10774,54 @@ contains text, or an empty string when none does. This is intentionally distinct
 from `run_to_completion(...).final_text`, which reports the last completed model
 turn observed in that live stream and can be empty even when an earlier persisted
 assistant message contains text.
+
+#### Repeating work whose session was deleted
+
+`run_once`, `CayuApp.run_tool_call_once`, `CayuApp.propose_tool_call_once` and
+`ctx.agents.run` keep their record in the session, so deleting the session deletes what
+they know. When a repeat finds no session it asks the store whether a deletion's receipt
+names the ID (`SessionStore.is_session_id_retired`), before it stores a file, creates a
+session or runs anything. For a proposal's subject the last proposal is the greatest number
+of the sessions and of the receipts (`SessionStore.last_retired_session_number`), so an
+earlier proposal never answers for a deleted one. What a repeat then does depends on how the
+session was deleted:
+
+| How the session was deleted | What a repeat does |
+| --- | --- |
+| `CayuApp.delete_session`, `erase_session_closure`, `cayu session delete` or `POST /api/sessions/deletions` | Raises `RunOnceSessionDeleted`; nothing runs and nobody is asked. The closure receipt says that a session had the ID, not what it did. |
+| The same, while the deletion is unfinished | Answers from the session while it is still there. Creating a session under an ID the deletion holds raises the store's error about an unfinished recursive closure. |
+| The same, while the repeat runs | Raises `RunOnceSessionDeleted` too, also when another caller made and deleted the session after the repeat had asked for a receipt. |
+| Session retention with `mode="delete"`, or `SessionStore.delete_session` without a receipt | Runs or asks again as if it were the first time: nothing is left that names the ID. |
+| The first way, in an `InMemorySessionStore` that has since deleted `closure_receipt_limit` more sessions (10,000 by default) | Runs or asks again: the receipt was evicted. With a task store or files, the claim that the deletion left there still refuses the ID, with a plain `ValueError`; `run_once` returns it as a failed outcome. |
+
+Keep a session at least as long as your application can repeat its ID or subject, and use a
+new one to do the work again. Any other creation or fork under a retired ID raises
+`SessionIdRetired`, a `ValueError` with the `session_id`, on every session store, before the
+store checks anything else about the request. In an application with a task store, that
+store's claim refuses the ID first, with a plain `ValueError` that says "retired by task
+closure". `run_to_completion` returns either as a failed outcome, like any other setup
+failure.
+
+One race stays open for `propose_tool_call_once`: a caller that found no proposal can still
+create the first one when, between its question and that creation, others made the first and
+the second, retention deleted the first and `delete_session` the second, and the call may
+then run again.
+
+Under scoped access (`app.access(subject)`) a repeat is told of a deletion only when the
+runtime made the session ID from the caller's own tool call, as `ctx.agents.run` does. An ID
+that the caller chose may have named somebody else's session, so a deleted one is refused in
+the words that an ID gets which another subject's session has now: `run_once` returns a failed
+outcome, and `run_tool_call_once` raises `ValueError`, that says the session already exists.
+Nothing runs either way. The same holds for a run, a session or a fork that names the ID
+itself. `propose_tool_call_once` needs a store read that scoped access doesn't offer to a
+tool, so there it raises `NotImplementedError` and asks nobody.
+
+A session store with closure receipts implements both reads; without receipts there is
+nothing to read, and they answer `False` and `None`.
+Without `is_session_id_retired`, `run_once`, `run_tool_call_once` and `ctx.agents.run` raise
+`NotImplementedError`, and so does a run or fork under scoped access that names its session
+ID. A run or fork without a session ID, a subagent and a workflow step don't look theirs up:
+it is new, or repeats the caller's own work, and creating the session refuses a deleted one's.
 
 ## Terminal-turn convenience
 

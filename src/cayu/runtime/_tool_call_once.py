@@ -6,7 +6,9 @@ continue it when its owner is lost. Continuing goes through ``app.resume``, whic
 the lost owner and decides whether an interrupted call may run again.
 
 The record lasts as long as the session: across restarts in a durable session store, and
-until the session is deleted. An application stores only the session id, or what it builds
+until the session is deleted. A deleted session's id is refused while the store keeps the
+deletion's receipt; where nothing is left, the call runs as a new one.
+An application stores only the session id, or what it builds
 the id from, and reads the outcome back by asking again or with
 ``CayuApp.read_tool_call_proposal``.
 """
@@ -20,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
 from cayu.events import EventType
 from cayu.messages import Message
+from cayu.resource_access import _runtime_owned_store_access
 from cayu.runtime._abandoned_session_recovery import (
     ABANDONED_EXECUTION_RECOVERED,
     _abandoned_execution,
@@ -29,7 +32,11 @@ from cayu.runtime._session_checkpoint_admission import _require_released_predece
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
 from cayu.sessions._tool_call_proposal_record import session_proposes_call
 from cayu.sessions.authority import SessionRunFenced
-from cayu.sessions.idempotent_runs import RunOnceMismatch
+from cayu.sessions.idempotent_runs import (
+    RunOnceMismatch,
+    RunOnceSessionDeleted,
+    session_was_deleted,
+)
 from cayu.sessions.records import (
     Session,
     SessionApprovalCheckpointPending,
@@ -74,6 +81,7 @@ async def run_tool_call_once(
         )
     session = await app.session_store.load(session_id)
     if session is None:
+        await _refuse_deleted(app, session_id, tool_name)
         try:
             return await app.propose_tool_call(
                 agent_name, tool_name, arguments, session_id=session_id, **fields
@@ -82,6 +90,8 @@ async def run_tool_call_once(
             # Another caller may have created the session first; it has the call then.
             session = await app.session_store.load(session_id)
             if session is None:
+                # That session may be deleted already.
+                await _refuse_deleted(app, session_id, tool_name)
                 raise
     if not session_proposes_call(
         session, agent_name=agent_name, tool_name=tool_name, arguments=arguments or {}
@@ -96,6 +106,15 @@ async def run_tool_call_once(
     if stopped is not None:
         raise stopped
     return outcome
+
+
+async def _refuse_deleted(app: CayuApp, session_id: str, tool_name: str) -> None:
+    if await session_was_deleted(app, session_id):
+        raise RunOnceSessionDeleted(
+            session_id,
+            f"Session {session_id!r} was deleted, so whether it made its call of {tool_name!r} "
+            "is unknown; nothing was run. Use a new session id to make the call again.",
+        )
 
 
 async def read_or_continue(
@@ -120,7 +139,11 @@ async def read_or_continue(
                 refused = await _take_over(app, released, fields)
     outcome = await app.read_tool_call_proposal(session_id)
     if outcome is None:
-        raise RuntimeError(f"Session {session_id!r} was deleted while its call was read.")
+        raise RunOnceSessionDeleted(
+            session_id,
+            f"Session {session_id!r} was deleted while its call was read, so what became of the "
+            "call is unknown.",
+        )
     if outcome.status is ToolCallProposalStatus.UNSETTLED:
         # A call that settled is read back even when its session can't continue, such as
         # one whose deadline passed. For any other the caller learns why it can't.
@@ -151,9 +174,11 @@ async def _lost_its_owner(app: CayuApp, session: Session) -> bool:
     checkpoint = await app.session_store.load_checkpoint(session.id) or {}
     stop = checkpoint.get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
     if stop is None and session.status is SessionStatus.INTERRUPTED:
-        latest = await app.session_store.query_latest_events(
-            [session.id], (EventType.SESSION_INTERRUPTED,)
-        )
+        # Of a session the caller has read already.
+        async with _runtime_owned_store_access():
+            latest = await app.session_store.query_latest_events(
+                [session.id], (EventType.SESSION_INTERRUPTED,)
+            )
         if session.id in latest:
             stop = latest[session.id].event.payload
     return (
