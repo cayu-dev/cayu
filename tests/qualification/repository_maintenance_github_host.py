@@ -69,7 +69,6 @@ def configured_github_connector_factory(artifact_store):
         account_id=configured.account_id,
         owner=configured.owner,
         repository_name=configured.name,
-        token_ref=configured.credentials.token,
-        secret_resolver=configured.credentials.resolver,
+        credentials=configured.credentials,
         api_base_url=configured.api_base_url,
     )

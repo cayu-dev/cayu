@@ -14,6 +14,7 @@ import pytest
 from cayu.delivery.github import (
     GitHubCheckPolicy,
     GitHubCheckState,
+    GitHubCredentials,
     GitHubDeliveryLimits,
     GitHubDeliveryState,
     GitHubOperation,
@@ -189,8 +190,11 @@ async def exercise_github_delivery(
                     account_id="fixture-account",
                     owner="fixture",
                     repository_name="maintenance",
-                    token_ref=SecretRef(name="fixture-github-token"),
-                    secret_resolver=StaticVault({"fixture-github-token": token}),
+                    credentials=GitHubCredentials(
+                        credential_profile_id="github-installation-token",
+                        token=SecretRef(name="fixture-github-token"),
+                        resolver=StaticVault({"fixture-github-token": token}),
+                    ),
                     api_base_url="https://api.github.example",
                 )
 

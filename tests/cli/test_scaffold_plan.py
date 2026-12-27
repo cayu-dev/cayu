@@ -23,6 +23,7 @@ from cayu.cli.scaffold_plan import (
     declared_plan,
     normalize_application_plan,
 )
+from cayu.connections import LocalConnections
 
 
 def _json_output(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
@@ -642,6 +643,47 @@ def test_github_delivery_implies_remote_git_and_emits_both_host_boundaries() -> 
     assert "github_pull_request_delivery_request" in files["README.md"]
     assert "GitHub delivery invariants" in files["AGENTS.md"]
     assert "generic GitHub API seam" in files["AGENTS.md"]
+    # Both deliveries call GitHub through one declared slot, with no token of their own.
+    assert "        declare_github_slot(app)\n" in files["app.py"]
+    assert "        declare_github_slot(composition.app)\n" in files["app.py"]
+    assert "RemoteGitSlotCredentials(" in files["integrations/github.py"]
+    assert "GitHubSlotCredentials(" in files["integrations/github.py"]
+    assert "SecretRef" not in files["integrations/github.py"]
+    assert "github_push_credentials()" in files["README.md"]
+
+
+def test_generated_github_credentials_call_the_configured_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = project_files(
+        "coder", preset="coding", execution="docker", with_capabilities=("github-delivery",)
+    )
+    generated: dict[str, Any] = {"__name__": "integrations.github"}
+    exec(files["integrations/github.py"], generated)
+    asked = []
+
+    def connections(**settings: Any) -> LocalConnections:
+        asked.append(settings["api_url"])
+        return LocalConnections({})
+
+    generated["connections_from_environment"] = connections
+    generated["github_push_credentials"](api_base_url="https://github.example/api/v3")
+    generated["github_push_credentials"]()
+    assert asked == ["https://github.example/api/v3", "https://api.github.com"]
+
+
+def test_only_github_delivery_declares_the_github_slot() -> None:
+    plan = normalize_application_plan(
+        name="coder",
+        agent_name="coder",
+        preset="coding",
+        execution="docker",
+        with_capabilities=("remote-git-delivery",),
+    )
+    files = project_files("coder", application_plan=plan)
+
+    assert "github" not in files["app.py"]
+    assert "RemoteGitSlotCredentials" not in files["integrations/remote_git.py"]
 
 
 def test_unconfigured_extension_only_capability_fails_before_target_creation(

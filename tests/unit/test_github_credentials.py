@@ -290,6 +290,17 @@ def test_connections_from_the_environment_choose_one_credential() -> None:
         choose(GITHUB_APP_ID="1234")
 
 
+def test_an_environments_credential_goes_to_the_server_named() -> None:
+    server = "https://github.example/api/v3"
+
+    def choose(**environ: str) -> Any:
+        return github.connections_from_environment(environ, permissions=PERMISSIONS, api_url=server)
+
+    assert choose(GITHUB_TOKEN="ghp_x")._slots["github"].base_url == server
+    app = choose(GITHUB_APP_ID="1234", GITHUB_APP_PRIVATE_KEY=PRIVATE_KEY)
+    assert app._github._slots["github"].base_url == server
+
+
 def test_a_workflow_on_the_app_lists_pulls_and_comments() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/installation"):

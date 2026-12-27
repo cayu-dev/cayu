@@ -157,6 +157,8 @@ it. It needs the `cayu-cloud` backend.
 An application that reaches GitHub only through a connection slot, and so has no token to
 clone with, makes the clone with
 [`checkout_commit`](connector-toolkits.md#a-checkout-of-a-commit).
+[Remote Git delivery through the same slot](remote-git-delivery.md#github-through-a-connection-slot)
+takes its result, with GitHub's commit as the base.
 
 `inspect_coding_repository(clone)` (in `cayu.environments`) reads the clone's
 `HEAD` commit and returns its toolchain profile, whose `dependency_mode` is

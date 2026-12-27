@@ -2697,7 +2697,10 @@ writes, deletion, tags, merge, and pull-request effects are forbidden.
 
 _GITHUB_INTEGRATION_PY = '''"""Optional approved GitHub PR, checks, and review boundary."""
 
+from cayu import CayuApp
 from cayu.artifacts import ArtifactStore
+from cayu.connections import ConnectionClient
+from cayu.connectors.github import connections_from_environment
 from cayu.delivery import (
     GitHubConnectorProfile,
     GitHubCredentials,
@@ -2705,11 +2708,63 @@ from cayu.delivery import (
     GitHubPullRequestConnector,
     GitHubRepositoryConfig,
     GitHubRestTransport,
+    GitHubSlotCredentials,
+    RemoteGitSlotCredentials,
     github_connector_behavior_fingerprint,
 )
-from cayu.vaults import SecretRef, SecretResolver
 
 GITHUB_DELIVERY_ENABLED = __GITHUB_ENABLED__
+GITHUB_SLOT = "github"
+GITHUB_API_URL = "https://api.github.com"
+GITHUB_CREDENTIAL_PROFILE_ID = "github-connection"
+# What the push and the pull request need of the GitHub App.
+GITHUB_PERMISSIONS = {
+    "checks": "read",
+    "contents": "write",
+    "issues": "write",
+    "pull_requests": "write",
+    "statuses": "read",
+}
+
+
+def declare_github_slot(app: CayuApp) -> None:
+    """Tell Cayu Cloud which connection delivery calls GitHub through."""
+
+    app.require_connection(
+        GITHUB_SLOT,
+        connectors=("github-app",),
+        scopes=tuple(f"{name}:{level}" for name, level in GITHUB_PERMISSIONS.items()),
+        description="Pushes approved commits and opens their pull requests",
+    )
+
+
+def _github_connections(api_base_url: str) -> ConnectionClient:
+    """The slot's connection on Cayu Cloud; elsewhere GITHUB_TOKEN, or the GitHub App of
+    GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY."""
+
+    connections = connections_from_environment(
+        permissions=GITHUB_PERMISSIONS, slot=GITHUB_SLOT, api_url=api_base_url
+    )
+    if connections is None:
+        raise RuntimeError(
+            "GitHub delivery has no credential: bind the github slot on Cayu Cloud, or set "
+            "GITHUB_TOKEN, or GITHUB_APP_ID with GITHUB_APP_PRIVATE_KEY."
+        )
+    return connections
+
+
+def github_push_credentials(
+    *, api_base_url: str = GITHUB_API_URL
+) -> RemoteGitSlotCredentials:
+    """The credentials with which build_remote_git_delivery_broker pushes through the slot.
+
+    Give a GitHub Enterprise Server's ``https://HOST/api/v3`` here and to
+    build_github_connector.
+    """
+
+    return RemoteGitSlotCredentials(
+        GITHUB_CREDENTIAL_PROFILE_ID, _github_connections(api_base_url), GITHUB_SLOT
+    )
 
 
 def build_github_connector(
@@ -2720,22 +2775,20 @@ def build_github_connector(
     account_id: str,
     owner: str,
     repository_name: str,
-    token_ref: SecretRef,
-    secret_resolver: SecretResolver,
-    api_base_url: str = "https://api.github.com",
+    credentials: GitHubCredentials | GitHubSlotCredentials | None = None,
+    api_base_url: str = GITHUB_API_URL,
 ) -> GitHubPullRequestConnector:
-    """Construct the host-only fixed-operation GitHub connector."""
+    """Construct the host-only fixed-operation GitHub connector, by default through the slot."""
 
     if not GITHUB_DELIVERY_ENABLED:
         raise RuntimeError(
             "GitHub delivery is disabled; regenerate with --with github-delivery "
             "or make an explicit application decision."
         )
-    credentials = GitHubCredentials(
-        credential_profile_id="github-installation-token",
-        token=token_ref,
-        resolver=secret_resolver,
-    )
+    if credentials is None:
+        credentials = GitHubSlotCredentials(
+            GITHUB_CREDENTIAL_PROFILE_ID, _github_connections(api_base_url), GITHUB_SLOT
+        )
     configured = GitHubRepositoryConfig(
         alias="github",
         repository_id=repository_id,
@@ -2760,19 +2813,91 @@ def build_github_connector(
 '''
 
 
+def _github_remote_git_source(source: str) -> str:
+    """The broker's factory with the credentials a push to GitHub takes."""
+
+    for old, new in (
+        (
+            "    RemoteGitRemoteConfig,\n",
+            "    RemoteGitHttpCredentials,\n    RemoteGitRemoteConfig,\n    RemoteGitSlotCredentials,\n",
+        ),
+        (
+            "    default_branch_ref: str,\n",
+            "    default_branch_ref: str,\n"
+            "    credentials: RemoteGitHttpCredentials | RemoteGitSlotCredentials | None = None,\n",
+        ),
+        (
+            '    """Construct the separate no-credential default delivery integration.\n\n'
+            "    Extend this application-owned seam with RemoteGitHttpCredentials and a\n"
+            "    SecretResolver when the admitted remote requires authentication. Never pass\n",
+            '    """Construct the separate host-side delivery integration.\n\n'
+            "    For a GitHub repository, pass github_push_credentials() of integrations.github\n"
+            "    as credentials: they push through the connection slot. Never pass\n",
+        ),
+        (
+            "        default_branch_ref=default_branch_ref,\n",
+            "        default_branch_ref=default_branch_ref,\n"
+            "        credential_profile_id=(\n"
+            '            "none" if credentials is None else credentials.credential_profile_id\n'
+            "        ),\n"
+            "        credentials=credentials,\n",
+        ),
+    ):
+        source = source.replace(old, new, 1)
+    return source
+
+
+def _github_app_source(source: str) -> str:
+    """``app.py`` with the slot that delivery calls GitHub through declared."""
+
+    source = source.replace(
+        "from operations.coding import",
+        "from integrations.github import declare_github_slot\nfrom operations.coding import",
+        1,
+    )
+    source = source.replace(
+        "    with close_on_failure(composition.app):\n",
+        "    with close_on_failure(composition.app):\n"
+        "        declare_github_slot(composition.app)\n",
+        1,
+    )
+    start = source.index("    return build_coding_app(\n")
+    end = source.index("\n    )\n", start) + len("\n    )\n")
+    built = source[start:end].replace(
+        "    return build_coding_app(", "    app = build_coding_app(", 1
+    )
+    return (
+        source[:start]
+        + built
+        + "    with close_on_failure(app):\n"
+        + "        declare_github_slot(app)\n"
+        + "    return app\n"
+        + source[end:]
+    )
+
+
 _GITHUB_README_APPEND = """
 
 ## Optional GitHub delivery
 
 This scaffold selected `--with github-delivery`, which also selects the remote
 Git prerequisite. `integrations/github.py` owns the host-only repository and
-installation mapping, vault token reference, fixed GitHub operations, and
-egress boundary. The connector consumes only the exact pushed commit/ref from
+installation mapping, connection slot, fixed GitHub operations, and egress
+boundary. The connector consumes only the exact pushed commit/ref from
 remote Git delivery, requires durable approval for mutations, and performs one
 bounded check/review observation per call. Provider feedback is untrusted input;
 follow-up work must use a new coding-product run and a new remote Git delivery.
 Merge, auto-merge, branch deletion, workflow dispatch, releases, and arbitrary
 GitHub API calls are forbidden in v1.
+
+The push and the pull request both go through the connection slot `github`,
+which `app.py` declares. On Cayu Cloud, bind it to a GitHub App connection that
+may call the repository: the application then holds no GitHub credential.
+Elsewhere set `GITHUB_TOKEN`, or `GITHUB_APP_ID` with `GITHUB_APP_PRIVATE_KEY`.
+Give `build_remote_git_delivery_broker(...)` the repository's
+`https://github.com/OWNER/NAME.git` URL and
+`credentials=github_push_credentials()`; the requests of both deliveries name
+the credential profile `github-connection`.
 
 The application orchestration order is explicit:
 
@@ -2802,8 +2927,8 @@ _GITHUB_AGENTS_APPEND = """
 ## GitHub delivery invariants
 
 Keep `integrations/github.py` as a host-only integration boundary. Do not place
-the connector, API network, owner/repository mapping, token reference, or
-resolved credential inside the coding agent, its tools, prompts, container, or
+the connector, connection slot, API network, owner/repository mapping, or a
+credential inside the coding agent, its tools, prompts, container, or
 source artifacts. Preserve the exact coding-product -> remote-Git -> GitHub
 request chain and obtain durable application approval before provider mutation.
 
@@ -8283,6 +8408,10 @@ def coding_project_files(
             coding_files["README.md"] += coding_render(_REMOTE_GIT_README_APPEND)
         coding_files["AGENTS.md"] += coding_render(_DOCKER_AGENTS_APPEND)
         if "github-delivery" in selected:
+            coding_files["app.py"] = _github_app_source(coding_files["app.py"])
+            coding_files["integrations/remote_git.py"] = _github_remote_git_source(
+                coding_files["integrations/remote_git.py"]
+            )
             coding_files["README.md"] += coding_render(_GITHUB_README_APPEND)
             coding_files["AGENTS.md"] += coding_render(_GITHUB_AGENTS_APPEND)
     return coding_files

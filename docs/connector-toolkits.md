@@ -611,7 +611,8 @@ await gh.post(f"/repos/{repo}/issues/{pulls.items[0]['number']}/comments", json=
 `connections_from_environment(permissions=...)` answers the broker on Cayu Cloud. Off it, it
 answers `GITHUB_TOKEN` as `token_connections(token)`, or a GitHub App from `GITHUB_APP_ID` and
 `GITHUB_APP_PRIVATE_KEY` as `app_connections(app_id, private_key, permissions=...)`; both set is
-an error, as they sign in different names. The App signs an RS256 token with its key, and mints
+an error, as they sign in different names. Both call github.com, or a GitHub Enterprise Server
+with `api_url="https://HOST/api/v3"`. The App signs an RS256 token with its key, and mints
 an installation token for each call's one repository with exactly `permissions`, as a binding
 fixes a slot's scopes on Cayu Cloud: no call asks for more. It keeps each repository's
 installation and token, for at most 256 repositories, mints once however many calls miss at

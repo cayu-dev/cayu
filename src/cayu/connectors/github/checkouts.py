@@ -29,6 +29,8 @@ from asyncio import timeout
 from collections.abc import AsyncIterator, Collection, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
+from hashlib import sha1
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -69,6 +71,9 @@ _IDENTITY = {
         ("DATE", "2000-01-01T00:00:00Z"),
     )
 }
+#: What the local commit of a checkout says. Remote Git delivery finds GitHub's commit by it
+#: (``checkout_head``), so a change here leaves checkouts already made undeliverable.
+_SOURCE_MESSAGE = "Source at {}"
 #: The operating system's words for a path the archive can't have here.
 _PATH_ERRORS = frozenset(
     {
@@ -583,7 +588,7 @@ def _finish_checkout(root: Path, tree: str, commit: str, rewrite: bool) -> None:
     if rewrite:
         _git(root, "read-tree", tree)
         _git(root, "checkout-index", "--all", "--force", "--index")
-    _set_head(root, tree, f"Source at {commit}")
+    _set_head(root, tree, _SOURCE_MESSAGE.format(commit))
 
 
 def _start_merge(merged: Path, checkout: Path, staging: Path, tree: str) -> None:
@@ -712,6 +717,19 @@ def _store(
 
 def _commit(repository: Path, tree: str, message: str, *options: str) -> str:
     return _git(repository, "commit-tree", tree, *options, "-m", message).decode().strip()
+
+
+def checkout_head(commit: str, tree: str) -> str:
+    """The id of the local commit that a checkout of GitHub's ``commit``, whose tree is
+    ``tree``, has as its ``HEAD``: who holds only that id can tell which commit it stands for."""
+
+    who = f"{_IDENTITY['GIT_AUTHOR_NAME']} <{_IDENTITY['GIT_AUTHOR_EMAIL']}>"
+    when = int(datetime.fromisoformat(_IDENTITY["GIT_AUTHOR_DATE"]).timestamp())
+    content = (
+        f"tree {tree}\nauthor {who} {when} +0000\ncommitter {who} {when} +0000\n\n"
+        f"{_SOURCE_MESSAGE.format(commit)}\n"
+    ).encode()
+    return sha1(b"commit %d\0" % len(content) + content, usedforsecurity=False).hexdigest()
 
 
 def _set_head(repository: Path, tree: str, message: str) -> None:

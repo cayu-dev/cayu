@@ -186,7 +186,7 @@ agent. See [Approved remote Git delivery](remote-git-delivery.md).
 
 Selecting `--with github-delivery` implies remote Git delivery and activates
 `integrations/github.py`. That separate host-only connector owns GitHub
-repository/installation mapping, vault credentials, fixed PR metadata effects,
+repository/installation mapping, the connection slot, fixed PR metadata effects,
 bounded exact-head checks and review observations, and follow-up evidence. It
 never edits code, pushes Git, or merges. See [GitHub delivery](github-delivery.md).
 

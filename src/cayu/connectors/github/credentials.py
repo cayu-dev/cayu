@@ -124,9 +124,11 @@ def connections_from_environment(
     *,
     permissions: Mapping[str, str],
     slot: str = DEFAULT_SLOT,
+    api_url: str = API_URL,
 ) -> ConnectionClient | None:
     """Cayu Cloud's broker when this process has one; else ``GITHUB_TOKEN``; else the App of
     ``GITHUB_APP_ID`` and ``GITHUB_APP_PRIVATE_KEY`` with ``permissions``; else None.
+    ``api_url`` is where the token or App calls GitHub; the broker's connection has its own.
 
     A token and an App both set is an error rather than a choice: they sign comments in
     different names, and a marker trusted by its author's login depends on which.
@@ -145,7 +147,7 @@ def connections_from_environment(
             f"{APP_PRIVATE_KEY_ENVIRONMENT}, not both: they act in different names."
         )
     if token:
-        return token_connections(token, slot=slot)
+        return token_connections(token, slot=slot, api_url=api_url)
     if not (app_id or private_key):
         return None
     if not (app_id and private_key):
@@ -154,7 +156,7 @@ def connections_from_environment(
         )
     if "\n" not in private_key:
         private_key = private_key.replace("\\n", "\n")
-    return app_connections(app_id, private_key, permissions=permissions, slot=slot)
+    return app_connections(app_id, private_key, permissions=permissions, slot=slot, api_url=api_url)
 
 
 class _TokenConnections(GitHubApiConnections):

@@ -95,22 +95,15 @@ def maintenance_project_files(
     remote_git = files["integrations/remote_git.py"]
     remote_git = _replace_once(
         remote_git,
-        "    RemoteGitRemoteConfig,\n",
-        "    RemoteGitHttpCredentials,\n    RemoteGitRemoteConfig,\n",
-    )
-    remote_git = _replace_once(
-        remote_git,
-        "    default_branch_ref: str,\n",
-        "    default_branch_ref: str,\n"
+        "    credentials: RemoteGitHttpCredentials | RemoteGitSlotCredentials | None = None,\n",
         "    credentials: RemoteGitHttpCredentials | None = None,\n"
         '    egress_profile_id: str = "application-local",\n',
     )
+    remote_git = _replace_once(remote_git, "    RemoteGitSlotCredentials,\n", "")
     remote_git = _replace_once(
         remote_git,
-        '    """Construct the separate no-credential default delivery integration.\n\n'
-        "    Extend this application-owned seam with RemoteGitHttpCredentials and a\n"
-        "    SecretResolver when the admitted remote requires authentication. Never pass\n",
-        '    """Construct the host-only delivery integration without resolving secrets.\n\n'
+        "    For a GitHub repository, pass github_push_credentials() of integrations.github\n"
+        "    as credentials: they push through the connection slot. Never pass\n",
         "    Optional native credentials are resolved only by broker remote operations.\n"
         "    The caller must enforce the configured egress boundary. Never pass\n",
     )
@@ -125,13 +118,8 @@ def maintenance_project_files(
     )
     remote_git = _replace_once(
         remote_git,
-        "        default_branch_ref=default_branch_ref,\n",
-        "        default_branch_ref=default_branch_ref,\n"
-        "        credential_profile_id=(\n"
-        '            "none" if credentials is None else credentials.credential_profile_id\n'
-        "        ),\n"
-        "        credentials=credentials,\n"
-        "        egress_profile_id=egress_profile_id,\n",
+        "        credentials=credentials,\n",
+        "        credentials=credentials,\n        egress_profile_id=egress_profile_id,\n",
     )
     files["integrations/remote_git.py"] = remote_git
     files["integrations/maintenance_git_host.py"] = (

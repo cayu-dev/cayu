@@ -14,9 +14,16 @@ cayu new mycoder --preset coding --execution docker --with github-delivery
 
 `github-delivery` implies `remote-git-delivery`. The generated
 `integrations/github.py` configures the host-only repository/installation
-mapping, `SecretRef`, resolver, API origin, egress identity, and fixed-operation
-transport. Neither the token, API network, owner/name mapping, nor connector is
-given to the coding agent or Docker environment.
+mapping, connection slot, API origin, egress identity, and fixed-operation
+transport. `app.py` declares the slot `github`, which both the push and the pull
+request use: bind a GitHub App connection to it on Cayu Cloud, or set
+`GITHUB_TOKEN` (or `GITHUB_APP_ID` with `GITHUB_APP_PRIVATE_KEY`) elsewhere.
+Pass `credentials=github_push_credentials()` to
+`build_remote_git_delivery_broker()` so the push goes through it too. For a
+GitHub Enterprise Server, give that function and `build_github_connector()` the
+same `api_base_url`. Neither
+the slot, API network, owner/name mapping, nor connector is given to the coding
+agent or Docker environment.
 
 ## Immutable request and approval
 

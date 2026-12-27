@@ -161,6 +161,8 @@ def test_generated_reviewer_runs_in_its_own_environment_and_aclose_closes_stores
         async def scenario():
             # No injected stores: build_app opens SQLite under .cayu/runtime.
             app = build_app(provider=_ReviewerProvider(), workspace_root=source)
+            slots = [slot.name for slot in app.connection_slots()]
+            assert slots == (["github"] if "github-delivery" in with_capabilities else [])
             events = [
                 event
                 async for event in app.run(

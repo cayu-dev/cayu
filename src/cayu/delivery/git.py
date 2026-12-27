@@ -8,15 +8,16 @@ import re
 import stat
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from enum import Enum, StrEnum
 from hashlib import new as hashlib_new
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -45,11 +46,23 @@ from cayu.coding_products import (
     CodingProductState,
     coding_product_completion_decision,
 )
+from cayu.connections import ConnectionClient
+from cayu.connectors.github.checkouts import checkout_head
+from cayu.connectors.github.client import DEFAULT_SLOT
 from cayu.delivery._git_configuration import executable_digest, require_inert_repository_config
 from cayu.delivery._git_ownership import (
     RemoteGitOwnershipUnavailable,
     delivery_write_pending,
     exclusive_delivery,
+)
+from cayu.delivery._github_git import (
+    MAX_BLOB_BYTES,
+    FileChange,
+    GitHubGit,
+    GitHubGitFailed,
+    NewCommit,
+    TreeFile,
+    blob_sha,
 )
 from cayu.runners import ExecCommand, ExecResult, LocalRunner
 from cayu.tasks.contracts import CompletionVerdict, WorkEvidenceReference
@@ -69,6 +82,7 @@ REMOTE_GIT_MAX_LIFECYCLE_RECEIPTS = 48
 _SHA256_RE = re.compile(r"(?:sha256:)?[0-9a-f]{64}\Z")
 _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _REF_RE = re.compile(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,240}\Z")
+_GITHUB_REPOSITORY_RE = re.compile(r"/([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})\Z")
 _EMAIL_RE = re.compile(r"[^\s<>@]+@[^\s<>@]+\Z")
 _PROTECTED_SOURCE_ROOTS = frozenset({".git", ".cayu", ".runtime"})
 _REMOTE_GIT_ENV_REMOVE = (
@@ -87,6 +101,7 @@ _REMOTE_GIT_ENV_REMOVE = (
     "SSH_AGENT_PID",
     "SSH_AUTH_SOCK",
 )
+_Answer = TypeVar("_Answer")
 
 
 class RemoteGitDeliveryError(RuntimeError):
@@ -775,6 +790,33 @@ class RemoteGitHttpCredentials:
 
 
 @dataclass(frozen=True)
+class RemoteGitSlotCredentials:
+    """A connection slot that holds a GitHub credential, so this process has none: Cayu
+    Cloud's broker, or a local token or GitHub App (``cayu.connectors.github``). The broker
+    then reads and writes the repository through GitHub's API, never with ``git`` over the
+    network."""
+
+    credential_profile_id: str
+    connections: ConnectionClient = dataclass_field(repr=False)
+    slot: str = DEFAULT_SLOT
+
+    def __post_init__(self) -> None:
+        _identifier(self.credential_profile_id, "credential_profile_id")
+        _identifier(self.slot, "slot", maximum=63)
+        if not callable(getattr(self.connections, "request", None)):
+            raise TypeError("connections must be a ConnectionClient.")
+
+
+def _github_repository(url: str) -> str:
+    """``owner/name`` of a GitHub repository's HTTPS URL."""
+
+    matched = _GITHUB_REPOSITORY_RE.fullmatch(urlsplit(url).path.removesuffix(".git"))
+    if matched is None or matched[1].split("/")[1] in {".", ".."}:
+        raise ValueError("A connection slot requires a GitHub URL, https://HOST/OWNER/NAME.")
+    return matched[1]
+
+
+@dataclass(frozen=True)
 class RemoteGitRemoteConfig:
     alias: str
     remote_identity: str
@@ -782,7 +824,7 @@ class RemoteGitRemoteConfig:
     default_branch_ref: str
     credential_profile_id: str = "none"
     egress_profile_id: str = "application-local"
-    credentials: RemoteGitHttpCredentials | None = None
+    credentials: RemoteGitHttpCredentials | RemoteGitSlotCredentials | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.alias, "alias")
@@ -813,7 +855,9 @@ class RemoteGitRemoteConfig:
             if self.credentials.credential_profile_id != self.credential_profile_id:
                 raise ValueError("Credential configuration conflicts with its public profile ID.")
             if parsed is None or parsed.scheme != "https":
-                raise ValueError("Vault-backed Remote Git credentials require HTTPS.")
+                raise ValueError("Remote Git credentials require HTTPS.")
+            if isinstance(self.credentials, RemoteGitSlotCredentials):
+                _github_repository(url)
         elif self.credential_profile_id != "none":
             raise ValueError("A non-none credential profile requires credential configuration.")
 
@@ -1334,7 +1378,8 @@ class RemoteGitDeliveryBroker:
         self, request: RemoteGitDeliveryRequest, remote: RemoteGitRemoteConfig
     ) -> None:
         credentials = remote.credentials
-        material = {
+        by_password = isinstance(credentials, RemoteGitHttpCredentials)
+        material: dict[str, object] = {
             "broker_id": self.profile.broker_id,
             "root": str(self.profile.root),
             "git_executable": self.profile.git_executable,
@@ -1344,15 +1389,17 @@ class RemoteGitDeliveryBroker:
             "default_branch_ref": remote.default_branch_ref,
             "username_ref": (
                 None
-                if credentials is None
+                if not by_password
                 else credentials.username.model_dump(mode="json", warnings=False)
             ),
             "password_ref": (
                 None
-                if credentials is None
+                if not by_password
                 else credentials.password.model_dump(mode="json", warnings=False)
             ),
         }
+        if isinstance(credentials, RemoteGitSlotCredentials):
+            material["connection_slot"] = credentials.slot
         authority = _RemoteGitConfigurationAuthority(
             request_fingerprint=request.fingerprint,
             configuration_sha256="sha256:"
@@ -1495,7 +1542,7 @@ class RemoteGitDeliveryBroker:
 
     def _remote_runner(self, remote: RemoteGitRemoteConfig) -> LocalRunner:
         credentials = remote.credentials
-        if credentials is None:
+        if not isinstance(credentials, RemoteGitHttpCredentials):
             return self._local_runner
         return LocalRunner(
             self.profile.root,
@@ -1526,7 +1573,7 @@ class RemoteGitDeliveryBroker:
             "GIT_ATTR_NOSYSTEM": "1",
             "LC_ALL": "C",
         }
-        if remote is not None and remote.credentials is not None:
+        if remote is not None and isinstance(remote.credentials, RemoteGitHttpCredentials):
             environment.update(
                 {
                     "GIT_ASKPASS": str(self._askpass_path()),
@@ -1556,6 +1603,7 @@ class RemoteGitDeliveryBroker:
         remote: RemoteGitRemoteConfig | None = None,
         stdin: str | None = None,
         commit: RemoteGitCommitAuthority | None = None,
+        output_limit_bytes: int | None = None,
     ) -> tuple[ExecResult, RemoteGitStepEvidence]:
         try:
             require_inert_repository_config(cwd)
@@ -1613,7 +1661,7 @@ class RemoteGitDeliveryBroker:
                 env_remove=_REMOTE_GIT_ENV_REMOVE,
                 timeout_s=request.limits.timeout_seconds,
                 stdin=stdin,
-                output_limit_bytes=request.limits.output_limit_bytes,
+                output_limit_bytes=output_limit_bytes or request.limits.output_limit_bytes,
             )
         except asyncio.CancelledError:
             raise
@@ -1699,6 +1747,9 @@ class RemoteGitDeliveryBroker:
         *,
         cwd: Path,
     ) -> tuple[dict[str, str], RemoteGitStepEvidence]:
+        github = _github(remote)
+        if github is not None:
+            return await self._observe_github(request, github)
         result, evidence = await self._git(
             request,
             "observe_remote_refs",
@@ -1731,6 +1782,147 @@ class RemoteGitDeliveryBroker:
                 "observed commit",
             )
         return refs, evidence
+
+    async def _github_step(
+        self,
+        request: RemoteGitDeliveryRequest,
+        operation: str,
+        call: Awaitable[_Answer],
+        *arguments: str,
+    ) -> tuple[_Answer, RemoteGitStepEvidence]:
+        """Await one operation on GitHub within a step's time, with the evidence that it ran."""
+
+        started = time.monotonic_ns()
+        try:
+            async with asyncio.timeout(request.limits.timeout_seconds):
+                answer = await call
+        except TimeoutError:
+            raise GitHubGitFailed("timed_out") from None
+        public = canonical_durable_json_bytes(["[GITHUB]", operation, *arguments], "github_step")
+        return answer, RemoteGitStepEvidence(
+            operation=operation,
+            argv_sha256="sha256:" + sha256(public).hexdigest(),
+            status="passed",
+            exit_code=0,
+            duration_ms=max(0, (time.monotonic_ns() - started) // 1_000_000),
+            output_sha256="sha256:" + sha256(repr(answer).encode()).hexdigest(),
+        )
+
+    async def _observe_github(
+        self, request: RemoteGitDeliveryRequest, github: GitHubGit
+    ) -> tuple[dict[str, str], RemoteGitStepEvidence]:
+        names = (request.repository.base_ref, request.repository.destination_ref)
+
+        async def read() -> dict[str, str]:
+            found = {name: await github.branch(name) for name in names}
+            return {
+                name: _object_id(commit, "observed commit")
+                for name, commit in found.items()
+                if commit is not None
+            }
+
+        try:
+            return await self._github_step(request, "observe_remote_refs", read(), *names)
+        except (GitHubGitFailed, ValueError):
+            raise RemoteGitDeliveryError("GitHub branches could not be observed.") from None
+
+    async def _load_github_parent(
+        self,
+        request: RemoteGitDeliveryRequest,
+        github: GitHubGit,
+        *,
+        root: Path,
+        steps: list[RemoteGitStepEvidence],
+    ) -> tuple[str, list[TreeFile]]:
+        """The parent commit's tree, rebuilt in the broker repository without its files'
+        contents: Git's own id for it proves the listing complete."""
+
+        async def read() -> tuple[str, list[TreeFile]]:
+            tree = await github.commit_tree(request.repository.parent_commit)
+            return tree, await github.files(tree, max_files=request.limits.max_git_objects)
+
+        try:
+            (tree, files), evidence = await self._github_step(
+                request, "read_parent_tree", read(), request.repository.parent_commit
+            )
+        except GitHubGitFailed as failed:
+            raise RemoteGitDeliveryError(
+                f"GitHub did not give the parent tree: {failed.reason}"
+            ) from None
+        steps.append(evidence)
+        for operation, arguments, stdin in (
+            (
+                "index_parent_tree",
+                ("update-index", "-z", "--index-info"),
+                "".join(f"{file.mode} {file.sha}\t{file.path}\0" for file in files),
+            ),
+            ("rebuild_parent_tree", ("write-tree", "--missing-ok"), None),
+        ):
+            result, evidence = await self._git(request, operation, arguments, cwd=root, stdin=stdin)
+            steps.append(evidence)
+            _require_git_success(result, operation)
+        if result.stdout.strip() != tree:
+            raise RemoteGitDeliveryAdmissionError("GitHub's parent tree listing is inconsistent.")
+        return tree, files
+
+    async def _load_github_blobs(
+        self,
+        request: RemoteGitDeliveryRequest,
+        github: GitHubGit,
+        files: Sequence[TreeFile],
+        observation: WorkspaceRevisionObservation,
+        *,
+        root: Path,
+        steps: list[RemoteGitStepEvidence],
+    ) -> None:
+        """Fetch the parent's files that the source no longer holds: what the reviewed delta
+        is applied to. Every other one is in the repository since the source was staged."""
+
+        held = {
+            blob_sha((root / Path(*PurePosixPath(entry.path).parts)).read_bytes())
+            for entry in observation.paths
+        }
+        wanted = {file.sha: file for file in files if file.is_blob and file.sha not in held}
+        if (
+            any(
+                file.size > min(MAX_BLOB_BYTES, request.limits.max_file_bytes)
+                for file in wanted.values()
+            )
+            or sum(file.size for file in wanted.values()) > request.limits.max_total_file_bytes
+        ):
+            raise RemoteGitDeliveryAdmissionError("A changed parent file exceeds delivery bounds.")
+        # Hashed from files, not from text: a parent file need not be UTF-8.
+        incoming = root / ".git" / "cayu-parent-blobs"
+        incoming.mkdir(mode=0o700)
+        names = sorted(wanted)
+        for name in names:
+            try:
+                content, _ = await self._github_step(
+                    request, "read_parent_file", github.blob(name), name
+                )
+            except GitHubGitFailed as failed:
+                raise RemoteGitDeliveryError(
+                    f"GitHub did not give a parent file: {failed.reason}"
+                ) from None
+            (incoming / name).write_bytes(content)
+        # One id and its newline are 41 bytes of the answer.
+        at_once = request.limits.output_limit_bytes // 41
+        for start in range(0, len(names), at_once):
+            batch = names[start : start + at_once]
+            result, evidence = await self._git(
+                request,
+                "store_parent_files",
+                ("hash-object", "-w", "--no-filters", "--stdin-paths"),
+                cwd=root,
+                stdin="".join(f".git/{incoming.name}/{name}\n" for name in batch),
+            )
+            steps.append(evidence)
+            _require_git_success(result, "store parent files")
+            if result.stdout.split() != batch:
+                raise RemoteGitDeliveryAdmissionError("Stored parent files conflict with GitHub.")
+        for name in names:
+            (incoming / name).unlink()
+        incoming.rmdir()
 
     async def _append_state(
         self,
@@ -1775,6 +1967,25 @@ class RemoteGitDeliveryBroker:
         await self.repository.append_lifecycle(request, receipt)
         receipts.append(receipt)
 
+    async def _is_checkout_of_parent(self, request: RemoteGitDeliveryRequest, head: str) -> bool:
+        """Whether ``head`` is the local commit that ``checkout_commit`` makes of the parent.
+        It has the parent's files under another id, which only GitHub's tree for the parent
+        gives: a checkout of any other commit has another."""
+
+        github = _github(self._remote(request))
+        if github is None:
+            return False
+        parent = request.repository.parent_commit
+        try:
+            tree, _ = await self._github_step(
+                request, "read_parent_commit", github.commit_tree(parent), parent
+            )
+        except GitHubGitFailed as failed:
+            raise RemoteGitDeliveryError(
+                f"GitHub did not give the parent commit: {failed.reason}"
+            ) from None
+        return head == checkout_head(parent, tree)
+
     async def _validated_product(
         self,
         request: RemoteGitDeliveryRequest,
@@ -1796,7 +2007,10 @@ class RemoteGitDeliveryBroker:
             raise RemoteGitDeliveryAdmissionError(
                 "Coding-product publication conflicts with durable result evidence."
             )
-        if candidate.initial_git.head_revision != request.repository.parent_commit:
+        baseline = candidate.initial_git.head_revision
+        if baseline != request.repository.parent_commit and not await self._is_checkout_of_parent(
+            request, baseline
+        ):
             raise RemoteGitDeliveryAdmissionError(
                 "Delivery parent conflicts with the retained coding baseline."
             )
@@ -2105,6 +2319,72 @@ class RemoteGitDeliveryBroker:
             )
         return format_evidence, index_evidence
 
+    async def _fetch_parent(
+        self,
+        request: RemoteGitDeliveryRequest,
+        remote: RemoteGitRemoteConfig,
+        *,
+        root: Path,
+        steps: list[RemoteGitStepEvidence],
+    ) -> None:
+        result, evidence = await self._git(
+            request,
+            "fetch_base",
+            (
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--depth=1",
+                remote.url,
+                request.repository.base_ref,
+            ),
+            cwd=root,
+            remote=remote,
+        )
+        steps.append(evidence)
+        _require_git_success(result, "fetch admitted base")
+        result, evidence = await self._git(
+            request,
+            "verify_fetched_base",
+            ("rev-parse", "--verify", "FETCH_HEAD"),
+            cwd=root,
+        )
+        steps.append(evidence)
+        _require_git_success(result, "verify fetched base")
+        if result.stdout.strip() != request.repository.expected_base_commit:
+            raise RemoteGitDeliveryAdmissionError("Fetched base conflicts with remote observation.")
+        if request.repository.expected_destination_commit is not None:
+            result, evidence = await self._git(
+                request,
+                "fetch_destination",
+                (
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    remote.url,
+                    request.repository.destination_ref,
+                ),
+                cwd=root,
+                remote=remote,
+            )
+            steps.append(evidence)
+            _require_git_success(result, "fetch admitted destination")
+            result, evidence = await self._git(
+                request,
+                "verify_fetched_destination",
+                ("rev-parse", "--verify", "FETCH_HEAD"),
+                cwd=root,
+            )
+            steps.append(evidence)
+            _require_git_success(result, "verify fetched destination")
+            if result.stdout.strip() != request.repository.expected_destination_commit:
+                raise RemoteGitDeliveryAdmissionError(
+                    "Fetched destination conflicts with exact previous-head authority."
+                )
+
     async def prepare(
         self,
         request: RemoteGitDeliveryRequest,
@@ -2196,63 +2476,14 @@ class RemoteGitDeliveryBroker:
         )
         steps.append(evidence)
         _require_git_success(result, "initialize broker repository")
-        result, evidence = await self._git(
-            request,
-            "fetch_base",
-            (
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--depth=1",
-                remote.url,
-                request.repository.base_ref,
-            ),
-            cwd=root,
-            remote=remote,
-        )
-        steps.append(evidence)
-        _require_git_success(result, "fetch admitted base")
-        result, evidence = await self._git(
-            request,
-            "verify_fetched_base",
-            ("rev-parse", "--verify", "FETCH_HEAD"),
-            cwd=root,
-        )
-        steps.append(evidence)
-        _require_git_success(result, "verify fetched base")
-        if result.stdout.strip() != request.repository.expected_base_commit:
-            raise RemoteGitDeliveryAdmissionError("Fetched base conflicts with remote observation.")
-        if request.repository.expected_destination_commit is not None:
-            result, evidence = await self._git(
-                request,
-                "fetch_destination",
-                (
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--depth=1",
-                    remote.url,
-                    request.repository.destination_ref,
-                ),
-                cwd=root,
-                remote=remote,
+        github = _github(remote)
+        parent, parent_files = request.repository.parent_commit, []
+        if github is None:
+            await self._fetch_parent(request, remote, root=root, steps=steps)
+        else:
+            parent, parent_files = await self._load_github_parent(
+                request, github, root=root, steps=steps
             )
-            steps.append(evidence)
-            _require_git_success(result, "fetch admitted destination")
-            result, evidence = await self._git(
-                request,
-                "verify_fetched_destination",
-                ("rev-parse", "--verify", "FETCH_HEAD"),
-                cwd=root,
-            )
-            steps.append(evidence)
-            _require_git_success(result, "verify fetched destination")
-            if result.stdout.strip() != request.repository.expected_destination_commit:
-                raise RemoteGitDeliveryAdmissionError(
-                    "Fetched destination conflicts with exact previous-head authority."
-                )
         result, evidence = await self._git(
             request,
             "initialize_empty_index",
@@ -2297,6 +2528,10 @@ class RemoteGitDeliveryBroker:
         steps.append(evidence)
         _require_git_success(result, "write exact tree")
         tree = _object_id(result.stdout.strip(), "prepared tree")
+        if github is not None:
+            await self._load_github_blobs(
+                request, github, parent_files, recorded, root=root, steps=steps
+            )
         # Independently reconstruct the reviewed delta on its exact parent.
         # Equal filename sets alone cannot authenticate the delivered contents.
         assert publication.candidate.git is not None
@@ -2321,7 +2556,7 @@ class RemoteGitDeliveryBroker:
             and candidate.git.entry_count == 0
         )
         for operation, arguments, input_text in (
-            ("load_reviewed_parent", ("read-tree", request.repository.parent_commit), None),
+            ("load_reviewed_parent", ("read-tree", parent), None),
             (
                 "apply_reviewed_delta",
                 ("apply", "--cached", "--whitespace=nowarn", "-"),
@@ -2352,7 +2587,7 @@ class RemoteGitDeliveryBroker:
                 "-z",
                 "-r",
                 "-M",
-                request.repository.parent_commit,
+                parent,
                 tree,
             ),
             cwd=root,
@@ -2612,18 +2847,21 @@ class RemoteGitDeliveryBroker:
         prepared: RemoteGitPreparedIntent,
         *,
         root: Path,
+        parent_held: bool,
     ) -> tuple[str, RemoteGitStepEvidence]:
+        # `commit-tree` needs the parent commit itself, which GitHub's API doesn't give.
+        if parent_held:
+            arguments = ("commit-tree", prepared.tree, "-p", request.repository.parent_commit)
+            stdin = request.commit.message
+        else:
+            arguments = ("hash-object", "-t", "commit", "-w", "--stdin")
+            stdin = self._commit_content(request, prepared)
         result, evidence = await self._git(
             request,
             "create_commit",
-            (
-                "commit-tree",
-                prepared.tree,
-                "-p",
-                request.repository.parent_commit,
-            ),
+            arguments,
             cwd=root,
-            stdin=request.commit.message,
+            stdin=stdin,
             commit=request.commit,
         )
         _require_git_success(result, "create exact commit")
@@ -2679,19 +2917,25 @@ class RemoteGitDeliveryBroker:
         )
 
     @staticmethod
-    def _expected_commit(
+    def _commit_content(
         request: RemoteGitDeliveryRequest, prepared: RemoteGitPreparedIntent
     ) -> str:
         instant = datetime.fromisoformat(request.commit.authored_at.replace("Z", "+00:00"))
         timestamp = int(instant.timestamp())
         timezone = instant.strftime("%z")
-        material = (
+        return (
             f"tree {prepared.tree}\nparent {request.repository.parent_commit}\n"
             f"author {request.commit.author_name} <{request.commit.author_email}> "
             f"{timestamp} {timezone}\n"
             f"committer {request.commit.committer_name} <{request.commit.committer_email}> "
             f"{timestamp} {timezone}\n\n{request.commit.message}"
-        ).encode()
+        )
+
+    @classmethod
+    def _expected_commit(
+        cls, request: RemoteGitDeliveryRequest, prepared: RemoteGitPreparedIntent
+    ) -> str:
+        material = cls._commit_content(request, prepared).encode()
         algorithm = "sha256" if len(request.repository.expected_base_commit) == 64 else "sha1"
         return hashlib_new(algorithm, f"commit {len(material)}\0".encode() + material).hexdigest()
 
@@ -2702,7 +2946,11 @@ class RemoteGitDeliveryBroker:
         commit: str,
         *,
         root: Path,
+        tree: str,
     ) -> tuple[ExecResult, RemoteGitStepEvidence]:
+        github = _github(remote)
+        if github is not None:
+            return await self._push_to_github(request, github, commit, root=root, tree=tree)
         return await self._git(
             request,
             "push_exact_commit",
@@ -2718,6 +2966,74 @@ class RemoteGitDeliveryBroker:
             cwd=root,
             remote=remote,
         )
+
+    async def _push_to_github(
+        self,
+        request: RemoteGitDeliveryRequest,
+        github: GitHubGit,
+        commit: str,
+        *,
+        root: Path,
+        tree: str,
+    ) -> tuple[ExecResult, RemoteGitStepEvidence]:
+        """Store the commit's new objects on GitHub, then point the branch at it. A call
+        GitHub refused ends as a rejected push does; any other failure leaves the push
+        unsettled, for a fresh look at the branch to decide."""
+
+        identity = request.commit
+        ref = request.repository.destination_ref
+
+        async def push() -> None:
+            parent_tree = await github.commit_tree(request.repository.parent_commit)
+            result, _ = await self._git(
+                request,
+                "list_new_files",
+                ("diff-tree", "-r", "-z", "--no-renames", parent_tree, tree),
+                cwd=root,
+                # Modes and ids too: far more than the paths that preparation listed.
+                output_limit_bytes=request.limits.max_manifest_bytes,
+            )
+            _require_git_success(result, "list new files")
+            await github.store(
+                NewCommit(
+                    sha=commit,
+                    tree=tree,
+                    parent=request.repository.parent_commit,
+                    message=identity.message,
+                    author={
+                        "name": identity.author_name,
+                        "email": identity.author_email,
+                        "date": identity.authored_at,
+                    },
+                    committer={
+                        "name": identity.committer_name,
+                        "email": identity.committer_email,
+                        "date": identity.authored_at,
+                    },
+                ),
+                parent_tree=parent_tree,
+                changes=_file_changes(result.stdout, root),
+            )
+            await github.move(ref, commit, expected=request.repository.expected_destination_commit)
+
+        try:
+            _, evidence = await self._github_step(request, "push_exact_commit", push(), commit, ref)
+        except GitHubGitFailed as failed:
+            if not failed.refused:
+                raise RemoteGitDeliveryError("The push to GitHub is unsettled.") from None
+            reason = canonical_durable_json_bytes([failed.reason], "github_push_refusal")
+            return ExecResult(exit_code=1), RemoteGitStepEvidence(
+                operation="push_exact_commit",
+                argv_sha256="sha256:"
+                + sha256(
+                    canonical_durable_json_bytes(["[GITHUB]", commit, ref], "github_push")
+                ).hexdigest(),
+                status="nonzero",
+                exit_code=1,
+                duration_ms=0,
+                output_sha256="sha256:" + sha256(reason).hexdigest(),
+            )
+        return ExecResult(), evidence
 
     async def run(
         self,
@@ -2927,7 +3243,9 @@ class RemoteGitDeliveryBroker:
                     RemoteGitDeliveryState.COMMITTING,
                     tree=prepared.tree,
                 )
-                commit, evidence = await self._commit_tree(request, prepared, root=root)
+                commit, evidence = await self._commit_tree(
+                    request, prepared, root=root, parent_held=_github(remote) is None
+                )
                 steps.append(evidence)
                 await self._append_state(
                     request,
@@ -2973,6 +3291,20 @@ class RemoteGitDeliveryBroker:
                 reason_code="source_evidence_changed_before_push",
             )
             return await self._publish_state(request, receipts, result)
+
+        def unobserved() -> RemoteGitDeliveryResult:
+            """The push may have landed, and the remote can't be asked now: a retry asks it."""
+
+            return self._result(
+                request,
+                RemoteGitDeliveryState.AMBIGUOUS,
+                prepared=prepared,
+                steps=steps,
+                approval=approval,
+                commit=commit,
+                reason_code="push_unobserved",
+            )
+
         try:
             push_attempts = sum(
                 receipt.state is RemoteGitDeliveryState.PUSHING for receipt in receipts
@@ -2997,7 +3329,9 @@ class RemoteGitDeliveryBroker:
                 tree=prepared.tree,
                 commit=commit,
             )
-            push_result, evidence = await self._push(request, remote, commit, root=root)
+            push_result, evidence = await self._push(
+                request, remote, commit, root=root, tree=prepared.tree
+            )
             steps.append(evidence)
         except asyncio.CancelledError as cancellation:
             await self._record_cancellation(
@@ -3021,7 +3355,10 @@ class RemoteGitDeliveryBroker:
             )
             return await self._publish_state(request, receipts, result)
         except RemoteGitDeliveryError:
-            refs, evidence = await self._observe_remote(request, remote, cwd=root)
+            try:
+                refs, evidence = await self._observe_remote(request, remote, cwd=root)
+            except RemoteGitDeliveryError:
+                return await self._publish_state(request, receipts, unobserved())
             steps.append(evidence)
             destination = refs.get(request.repository.destination_ref)
             remote_settled = commit is not None and destination == commit
@@ -3059,7 +3396,10 @@ class RemoteGitDeliveryBroker:
                 ),
             )
             return await self._publish_state(request, receipts, result)
-        refs, evidence = await self._observe_remote(request, remote, cwd=root)
+        try:
+            refs, evidence = await self._observe_remote(request, remote, cwd=root)
+        except RemoteGitDeliveryError:
+            return await self._publish_state(request, receipts, unobserved())
         steps.append(evidence)
         destination = refs.get(request.repository.destination_ref)
         if destination == commit:
@@ -3097,6 +3437,35 @@ class RemoteGitDeliveryBroker:
             ),
         )
         return await self._publish_state(request, receipts, result)
+
+
+def _github(remote: RemoteGitRemoteConfig) -> GitHubGit | None:
+    """GitHub through the remote's slot; None for a remote the ``git`` program reaches."""
+
+    credentials = remote.credentials
+    if not isinstance(credentials, RemoteGitSlotCredentials):
+        return None
+    return GitHubGit(credentials.connections, credentials.slot, _github_repository(remote.url))
+
+
+def _file_changes(raw: str, root: Path) -> list[FileChange]:
+    """``git diff-tree -r -z``'s changes, each new file read from the materialized source."""
+
+    fields = raw.split("\0")
+    changes = []
+    for described, path in zip(fields[::2], fields[1::2], strict=False):
+        parts = described.removeprefix(":").split(" ")
+        if len(parts) != 5:
+            raise RemoteGitDeliveryError("Git changed-file evidence is malformed.")
+        old_mode, new_mode, _, sha, status = parts
+        if status == "D":
+            changes.append(FileChange(path, old_mode, None))
+            continue
+        content = (root / Path(*PurePosixPath(_source_path(path)).parts)).read_bytes()
+        if blob_sha(content) != sha:
+            raise RemoteGitDeliveryError("Materialized source changed before the push.")
+        changes.append(FileChange(path, new_mode, content))
+    return changes
 
 
 def _require_git_success(result: ExecResult, operation: str) -> None:
@@ -3165,6 +3534,7 @@ __all__ = [
     "RemoteGitRemoteConfig",
     "RemoteGitRepositoryAuthority",
     "RemoteGitSecurityAuthority",
+    "RemoteGitSlotCredentials",
     "RemoteGitSourceAuthority",
     "RemoteGitStepEvidence",
     "approve_remote_git_delivery",

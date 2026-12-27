@@ -18,6 +18,7 @@ import pytest
 
 from cayu.connectors import github
 from cayu.connectors.github import CheckoutLimits, GitHubClient, checkouts, testing
+from cayu.connectors.github.checkouts import checkout_head
 from cayu.connectors.github.testing import FakeGitHub, reply
 from cayu.environments import inspect_coding_repository
 
@@ -133,6 +134,8 @@ def test_a_checkout_is_the_commit_byte_for_byte(fake: FakeGitHub, tmp_path: Path
 
     assert (made.root, made.commit) == (to, commit)
     assert _git(to, "rev-parse", "HEAD^{tree}").strip() == made.tree
+    # The delivery of a change made here knows the commit by this id.
+    assert _git(to, "rev-parse", "HEAD").strip() == checkout_head(commit, made.tree)
     for path, given in FILES.items():
         mode, content = given if isinstance(given, tuple) else ("100644", given)
         if mode == "120000":

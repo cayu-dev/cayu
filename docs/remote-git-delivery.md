@@ -42,6 +42,42 @@ access remain host-side application configuration. HTTPS authentication uses
 are redacted before output evidence is retained. URLs containing credentials
 are rejected.
 
+### GitHub through a connection slot
+
+`RemoteGitSlotCredentials(profile_id, connections, slot="github")` pushes through a
+[connection slot](connector-toolkits.md) in place of a password. On Cayu Cloud its broker holds
+the GitHub App, so the application has no GitHub credential; elsewhere
+`cayu.connectors.github.connections_from_environment(permissions=...)` answers a local token or
+App. The remote's URL is the repository's, `https://github.com/OWNER/NAME.git`, and the slot needs
+`contents:write`.
+
+The broker then runs no `git` command over the network. It reads the branches, the parent's tree
+and the parent's version of each changed file from GitHub's Git Data API, prepares the same tree in
+its own repository, and stores the new files, tree and commit through the API. Git names an object
+by its content, so each id must be the one the broker computed; otherwise no branch is touched. The
+last call creates or moves the branch. Every call is sent once.
+
+The source may be a [`checkout_commit`](connector-toolkits.md#a-checkout-of-a-commit) of the
+parent, made through the same slot. Its `HEAD` is a local commit, and the coding result records that
+id; the delivery request still names GitHub's own commit as its base (or as the branch's previous
+commit). The broker recognises the checkout by that commit and its tree on GitHub, and refuses a
+checkout of another commit. A checkout that `merge_base_into_checkout` replaced can't be delivered:
+its files are no single commit's.
+
+This differs from a push over HTTPS:
+
+- An existing branch is read right before it moves, and GitHub moves it only by a fast-forward.
+  There is no lease on the exact previous commit: a commit pushed in between is refused, but a
+  branch rewound in between to an ancestor is moved forward.
+- A file of more than about 3.75 MiB can't be sent or read, and GitHub lists at most 100,000 entries
+  of a tree at once; the broker lists a larger tree directory by directory.
+- `timeout_seconds` covers all the calls of one push. Each file that isn't text, or doesn't fit in
+  the tree's own call, takes one more.
+- A GitHub App without the `workflows` permission can't change files under `.github/workflows`.
+
+A slot changes the delivery's configuration identity, so an approval given for one slot, or for
+`git` over HTTPS, doesn't hold for another.
+
 The built-in broker requires a POSIX application host with file-size resource
 limits. Git and its transport/indexing children inherit
 `max_git_storage_bytes` as a per-file cap. A shallow
@@ -90,8 +126,9 @@ a fresh observation that the remote destination equals its exact commit.
 
 The push is limited to the configured `refs/heads/cayu/...` namespace by default.
 An absent `expected_destination_commit` requires a new branch with an empty
-expected-value lease. An explicit previous commit requires fetching and verifying
-that existing branch, using it as the exact coding baseline and new commit's
+expected-value lease. (Through a slot, see
+[above](#github-through-a-connection-slot).) An explicit previous commit requires fetching and
+verifying that existing branch, using it as the exact coding baseline and new commit's
 parent, and pushing with a lease bound to that previous commit. This permits only
 a fast-forward child, not a history rewrite. A competing destination change is a
 conflict. The separately admitted base branch must still match its expected commit.
