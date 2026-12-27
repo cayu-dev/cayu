@@ -154,6 +154,18 @@ and what it committed stays. So `CREATE INDEX CONCURRENTLY` and `VACUUM` can't b
 SQLite doesn't enforce foreign keys while a revision runs, so a table can be rebuilt; a revision
 that leaves rows pointing nowhere is undone.
 
+The rows that point nowhere are compared before and after it, not counted:
+
+- A revision that repairs some of them, or leaves them as they were, passes. One that breaks another
+  row is undone, however many it repairs.
+- A row is known by its table, its primary key, and the foreign key as declared, with its values. So a
+  table can be rebuilt with new row ids. Without a primary key a row is known by its row id.
+- When a table with such rows gets another name, or their key or value changes, they can't be told
+  from new ones. The revision is undone, and the error describes both. Repair or delete those rows
+  in an earlier revision.
+
+Alembic's migrations are checked the same way, all of one `upgrade` together.
+
 ## SQL that runs on both
 
 The SQLite file is attached under the schema's name, so `app.orders` works on both, and creating

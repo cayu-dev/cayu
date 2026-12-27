@@ -979,6 +979,169 @@ def test_sqlite_rebuilds_a_table_others_refer_to(sqlite_db: AppDatabase) -> None
         assert connection.execute("SELECT * FROM app.c").fetchall() == []
 
 
+PARENTS = """CREATE TABLE app.notes (id INTEGER PRIMARY KEY, code TEXT UNIQUE COLLATE NOCASE);
+INSERT INTO app.notes VALUES (1, 'a'), (2, 'B');"""
+# In each, rows 'one' and 'two' point nowhere and 'fine' does not.
+WITH_ROW_IDS = """CREATE TABLE app.tags (id TEXT PRIMARY KEY, note_id INTEGER REFERENCES notes (id));
+INSERT INTO app.tags VALUES ('gap', 1), ('one', 8), ('two', 9), ('fine', 2);"""
+WITHOUT_ROW_IDS = WITH_ROW_IDS.replace("(id));", "(id)) WITHOUT ROWID;")
+WITHOUT_A_KEY = WITH_ROW_IDS.replace("TEXT PRIMARY KEY", "TEXT")
+TWO_COLUMNS = """CREATE TABLE app.pairs (a INTEGER, b TEXT, PRIMARY KEY (b, a));
+INSERT INTO app.pairs VALUES (1, 'x'), (2, 'x');
+CREATE TABLE app.tags (id TEXT PRIMARY KEY, a INTEGER, note_id TEXT,
+    FOREIGN KEY (note_id, a) REFERENCES pairs) WITHOUT ROWID;
+INSERT INTO app.tags VALUES ('one', 8, 'x'), ('two', 9, 'x'), ('fine', 1, 'x'), ('null', 7, NULL);"""
+REBUILD = """DELETE FROM app.tags WHERE id = 'gap';
+CREATE TABLE app.fresh (added TEXT, id TEXT PRIMARY KEY, other INTEGER REFERENCES notes (id),
+    note_id INTEGER REFERENCES notes (id));
+INSERT INTO app.fresh (id, note_id) SELECT id, note_id FROM app.tags ORDER BY id DESC;
+DROP TABLE app.tags; ALTER TABLE app.fresh RENAME TO tags;"""
+
+
+def _damaged(db: AppDatabase, tables: str) -> list[AppRevision]:
+    """Rows that point nowhere, from a writer that didn't enforce foreign keys."""
+
+    revisions = [AppRevision("")]
+    db.migrate(revisions)
+    with db.transaction() as connection:
+        files = {row[1]: row[2] for row in connection.execute("PRAGMA database_list")}
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as other:
+        other.execute("ATTACH ? AS app", (files["app"],))
+        other.executescript(PARENTS + tables)
+    return revisions
+
+
+@pytest.mark.parametrize("tables", [WITH_ROW_IDS, WITHOUT_ROW_IDS, WITHOUT_A_KEY, TWO_COLUMNS])
+def test_sqlite_a_repaired_reference_does_not_hide_a_broken_one(
+    sqlite_db: AppDatabase, tables: str
+) -> None:
+    before = _damaged(sqlite_db, tables)
+    repair = "DELETE FROM app.tags WHERE id IN ('one', 'two');"
+    column = "a" if tables == TWO_COLUMNS else "note_id"
+    broken = AppRevision(f"{repair} UPDATE app.tags SET {column} = 77 WHERE id = 'fine'")
+    with pytest.raises(AppDatabaseError, match=r"tags\..*: 1, the first with .*77"):
+        sqlite_db.migrate([*before, broken])
+    with sqlite_db.transaction() as connection:
+        assert connection.execute("SELECT 1 FROM app.tags WHERE id = 'one'").fetchall()
+    # Only repairing passes, and so does leaving some as they are.
+    some = AppRevision("DELETE FROM app.tags WHERE id = 'one'")
+    assert sqlite_db.migrate([*before, some, AppRevision(""), AppRevision(repair)]) == (2, 3, 4)
+
+
+@pytest.mark.parametrize("tables", [WITH_ROW_IDS, WITHOUT_ROW_IDS])
+def test_sqlite_a_rebuilt_table_keeps_its_rows_that_point_nowhere(
+    sqlite_db: AppDatabase, tables: str
+) -> None:
+    before = _damaged(sqlite_db, tables)
+    # New row ids, a new column before the others and another number for the foreign key.
+    assert sqlite_db.migrate([*before, AppRevision(REBUILD)]) == (2,)
+    broken = AppRevision(REBUILD.replace("gap", "one") + "UPDATE app.tags SET other = 77;")
+    with pytest.raises(AppDatabaseError, match=r"tags\.other to notes \(id\): 2, the first with"):
+        sqlite_db.migrate([*before, AppRevision(REBUILD), broken])
+
+
+@pytest.mark.parametrize(
+    ("tables", "change"),
+    [
+        (WITH_ROW_IDS, "ALTER TABLE app.tags RENAME TO labels"),
+        (WITHOUT_ROW_IDS, "ALTER TABLE app.tags RENAME TO labels"),
+        (WITH_ROW_IDS, "ALTER TABLE app.tags RENAME COLUMN note_id TO note"),
+        (WITH_ROW_IDS, "ALTER TABLE app.notes RENAME TO pages"),
+        (WITH_ROW_IDS, "UPDATE app.tags SET note_id = note_id + 10 WHERE id = 'one'"),
+        (WITHOUT_A_KEY, REBUILD),
+    ],
+)
+def test_sqlite_refuses_references_it_cannot_tell_from_new_ones(
+    sqlite_db: AppDatabase, tables: str, change: str
+) -> None:
+    before = _damaged(sqlite_db, tables)
+    with pytest.raises(AppDatabaseError, match=r"can't be told") as refused:
+        sqlite_db.migrate([*before, AppRevision(change)])
+    # Both sides are described, and what to do about it.
+    assert str(refused.value).count("the first with") == 2
+    assert "Before it there were others: tags.note_id to notes" in str(refused.value)
+    repair = AppRevision("DELETE FROM app.tags WHERE id IN ('one', 'two')")
+    assert sqlite_db.migrate([*before, repair, AppRevision(change)]) == (2, 3)
+
+
+@pytest.mark.parametrize("tables", [WITH_ROW_IDS, WITHOUT_ROW_IDS])
+def test_sqlite_a_parent_that_is_gone_breaks_every_row(sqlite_db: AppDatabase, tables: str) -> None:
+    before = _damaged(sqlite_db, tables)
+    with pytest.raises(
+        AppDatabaseError, match=r"tags\.note_id to notes \(id\): 2, the first"
+    ) as refused:
+        sqlite_db.migrate([*before, AppRevision("DROP TABLE app.notes")])
+    assert "can't be told" not in str(refused.value)  # The earlier two are all still there.
+
+
+@pytest.mark.parametrize("without", ["", " WITHOUT ROWID"])
+def test_sqlite_a_parent_that_comes_back_repairs_only_some_rows(
+    sqlite_db: AppDatabase, without: str
+) -> None:
+    child = (
+        f"CREATE TABLE app.tags (id TEXT PRIMARY KEY, page_id INTEGER REFERENCES pages){without};"
+    )
+    before = _damaged(sqlite_db, child + "INSERT INTO app.tags VALUES ('one', 1), ('two', 3);")
+    back = "CREATE TABLE app.pages (id INTEGER PRIMARY KEY); INSERT INTO app.pages VALUES (1);"
+    assert sqlite_db.migrate([*before, AppRevision(back)]) == (2,)
+    gone = AppRevision("DROP TABLE app.pages")
+    with pytest.raises(AppDatabaseError, match=r"tags\.page_id to pages: 1, .*id='one'"):
+        sqlite_db.migrate([*before, AppRevision(back), gone])
+
+
+def test_sqlite_knows_rows_whose_row_id_no_name_reaches(sqlite_db: AppDatabase) -> None:
+    table = """CREATE TABLE app.tags (rowid TEXT, _rowid_ TEXT, oid TEXT,
+        note_id INTEGER REFERENCES notes (id));
+    CREATE INDEX app.backwards ON tags (note_id DESC, rowid);
+    INSERT INTO app.tags VALUES ('a', '', '', 8), ('b', '', '', 1), ('c', '', '', 9);"""
+    before = _damaged(sqlite_db, table)
+    swap = "UPDATE app.tags SET note_id = CASE rowid WHEN 'a' THEN 1 WHEN 'b' THEN 8 ELSE 9 END"
+    with pytest.raises(AppDatabaseError, match=r"1, the first with row id=2, note_id=8\..*id=1,"):
+        sqlite_db.migrate([*before, AppRevision(swap)])
+    repair = AppRevision("UPDATE app.tags SET note_id = 1 WHERE rowid = 'a'")
+    assert sqlite_db.migrate([*before, repair]) == (2,)
+
+
+def test_sqlite_says_which_columns_a_reference_named_before_and_after(
+    sqlite_db: AppDatabase,
+) -> None:
+    before = _damaged(sqlite_db, WITH_ROW_IDS)
+    other = AppRevision(
+        REBUILD.replace(
+            "note_id INTEGER REFERENCES notes (id)", "note_id INTEGER REFERENCES notes (code)"
+        )
+    )
+    with pytest.raises(AppDatabaseError) as refused:
+        sqlite_db.migrate([*before, other])
+    after, earlier = str(refused.value).split("Before it there were others")
+    assert "to notes (code): 3" in after
+    assert "to notes (id): 2" in earlier
+
+
+def test_sqlite_compares_as_its_own_check_does(sqlite_db: AppDatabase) -> None:
+    before = _damaged(sqlite_db, "")
+    # The parent's collation and type decide, not the child's, and any name may be a column's.
+    script = """CREATE TABLE app."or""der" (rowid TEXT, _rowid_ TEXT, oid TEXT, "a b" BLOB
+        REFERENCES notes (code), PRIMARY KEY (rowid, oid)) WITHOUT ROWID;
+    INSERT INTO app."or""der" VALUES ('x', NULL, 'y', 'A'), ('x', NULL, 'z', 'b');
+    CREATE TABLE app.plain (rowid TEXT, _rowid_ TEXT, oid TEXT, note_id TEXT REFERENCES notes);
+    INSERT INTO app.plain VALUES ('x', NULL, NULL, '1');
+    INSERT INTO app.notes VALUES (3, '01'), (4, '7');
+    CREATE TABLE app.number (id TEXT PRIMARY KEY, code INTEGER REFERENCES notes (code))
+        WITHOUT ROWID;
+    INSERT INTO app.number VALUES ('none', NULL), ('seven', 7);"""
+    assert sqlite_db.migrate([*before, AppRevision(script)]) == (2,)
+    for name, statement in {
+        'or"der': """INSERT INTO app."or""der" VALUES ('x', NULL, 'w', 'nowhere')""",
+        "number": "INSERT INTO app.number VALUES ('one', 1)",  # As text, '1' isn't '01'.
+        "plain": "INSERT INTO app.plain VALUES ('x', NULL, NULL, '5')",
+    }.items():
+        with pytest.raises(
+            AppDatabaseError, match=rf"{name}\..* to notes( \(code\))?: 1, the first with"
+        ):
+            sqlite_db.migrate([*before, AppRevision(script), AppRevision(statement)])
+
+
 def test_sqlite_keeps_nothing_from_a_cursor_left_unread(sqlite_db: AppDatabase) -> None:
     sqlite_db.migrate([NOTES])
     with sqlite_db.transaction() as connection:

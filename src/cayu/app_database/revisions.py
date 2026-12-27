@@ -9,6 +9,7 @@ from contextlib import AbstractContextManager
 from dataclasses import KW_ONLY, dataclass
 from typing import Any
 
+from cayu.app_database._foreign_keys import foreign_key_violations, refuse_new_violations
 from cayu.app_database._marker import check_still_marked
 from cayu.app_database._names import checked_name, quoted
 from cayu.app_database.errors import AppDatabaseError
@@ -142,7 +143,7 @@ def scalars(connection: Any, statement: str, parameters: tuple[Any, ...] = ()) -
 
 
 def _apply(connection: Any, step: RevisionStep, number: int, schema: str, on_sqlite: bool) -> None:
-    violations = foreign_key_violations(connection, schema) if on_sqlite else 0
+    violations = foreign_key_violations(connection, schema) if on_sqlite else None
     if not isinstance(step, str):
         step(connection)
     elif on_sqlite:
@@ -152,14 +153,8 @@ def _apply(connection: Any, step: RevisionStep, number: int, schema: str, on_sql
         connection.execute(step, prepare=False)  # Prepared, a script may hold one statement.
     # Before the history is written: the step may have left no transaction to write it in.
     check_still_marked(connection, f"Revision {number}")
-    if on_sqlite and foreign_key_violations(connection, schema) > violations:
-        raise AppDatabaseError(
-            f"Revision {number} leaves rows whose foreign key names no row. It was undone."
-        )
-
-
-def foreign_key_violations(connection: sqlite3.Connection, schema: str) -> int:
-    return len(connection.execute(f"PRAGMA {quoted(schema)}.foreign_key_check").fetchall())
+    if violations is not None:
+        refuse_new_violations(connection, schema, violations, f"Revision {number}")
 
 
 def _statements(script: str) -> Iterator[str]:

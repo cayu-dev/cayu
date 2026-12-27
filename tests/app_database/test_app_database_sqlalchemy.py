@@ -8,6 +8,7 @@ import gc
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1252,6 +1253,24 @@ def test_a_revision_may_not_leave_rows_pointing_nowhere(project: Config, url: st
         command.upgrade(project, "head")
     # Alembic itself made its table to write the first revision.
     assert set(_names(url)) == {"alembic_version"}
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+def test_a_repaired_reference_does_not_hide_a_broken_one(project: Config, url: str) -> None:
+    command.revision(project, "models", autogenerate=True, rev_id="one")
+    command.upgrade(project, "head")
+    with contextlib.closing(sqlite3.connect(url.removeprefix("sqlite://"))) as other:
+        other.execute("INSERT INTO tags (id, note_id) VALUES (1, 9)")
+        other.commit()
+    repair = 'op.execute("DELETE FROM app.tags WHERE id = 1")'
+    breaks = 'op.execute("INSERT INTO app.tags (id, note_id) VALUES (2, 9)")'
+    _by_hand(project, "two", "one", repair, breaks)
+    with pytest.raises(
+        AppDatabaseError, match=r"tags\.note_id to notes \(id\): 1, the first with id=2"
+    ):
+        command.upgrade(project, "head")
+    _by_hand(project, "two", "one", repair)
+    command.upgrade(project, "head")
 
 
 def _alembic(project: Config) -> subprocess.Popen[str]:

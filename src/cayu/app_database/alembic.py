@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from cayu.app_database._foreign_keys import foreign_key_violations, refuse_new_violations
 from cayu.app_database._marker import check_still_marked
 from cayu.app_database._names import DATA_MOVES
 from cayu.app_database.errors import AppDatabaseError
-from cayu.app_database.revisions import foreign_key_violations, prepare_schema, scalars
+from cayu.app_database.revisions import prepare_schema, scalars
 from cayu.storage.targets import SessionStoreBackend
 
 try:
@@ -121,7 +122,7 @@ def run_migrations(
         return
     with engine_on(database, migrating=True).connect() as connection, connection.begin():
         driver: Any = connection.connection.driver_connection
-        violations = 0
+        violations = None
         if on_sqlite:
             violations = foreign_key_violations(driver, schema)
         else:
@@ -144,10 +145,8 @@ def run_migrations(
         event.listen(connection, "before_execute", before_execute)
         with context.begin_transaction():
             context.run_migrations()
-        if on_sqlite and foreign_key_violations(driver, schema) > violations:
-            raise AppDatabaseError(
-                "The migrations leave rows whose foreign key names no row. They were undone."
-            )
+        if violations is not None:
+            refuse_new_violations(driver, schema, violations, "The migration")
 
 
 def _refuse_autocommit(context: Any) -> None:
