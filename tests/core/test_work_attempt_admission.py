@@ -3874,10 +3874,19 @@ def test_public_renewal_keeps_pending_admission_phase_owned(backend, phase, tmp_
             if backend == "memory"
             else SQLiteSessionStore(tmp_path / "renew-phase-sessions.sqlite")
         )
+        # Leases pass when the test says so: with real ones, a slow machine loses a claim
+        # before it can renew it.
+        now = [datetime.now(UTC)]
+
+        def clock():
+            return now[0]
+
         tasks = (
-            InMemoryTaskStore()
+            InMemoryTaskStore(clock=clock, ownership_clock=clock)
             if backend == "memory"
-            else SQLiteTaskStore(tmp_path / "renew-phase-tasks.sqlite")
+            else SQLiteTaskStore(
+                tmp_path / "renew-phase-tasks.sqlite", clock=clock, ownership_clock=clock
+            )
         )
         committed, release = asyncio.Event(), asyncio.Event()
         operation = None
@@ -3891,10 +3900,7 @@ def test_public_renewal_keeps_pending_admission_phase_owned(backend, phase, tmp_
             execution = execution.model_copy(update={"lease_seconds": 1})
             if phase == "recovering":
                 initial = await app.admit_work_attempt(run, execution=execution)
-                await asyncio.sleep(
-                    max(0, (initial.claim.lease_expires_at - datetime.now(UTC)).total_seconds())
-                    + 0.05
-                )
+                now[0] = initial.claim.lease_expires_at + timedelta(milliseconds=1)
                 selected = WorkAttemptRecoveryRequest(
                     admission_id=initial.admission_id,
                     claim_id=f"{phase}-claim",
@@ -3941,10 +3947,7 @@ def test_public_renewal_keeps_pending_admission_phase_owned(backend, phase, tmp_
                 assert renewed.claim.claimed_at == before.claim.claimed_at
                 assert renewed.claim.renewal is not None
                 assert renewed.claim.renewal.lease_seconds == 10
-                await asyncio.sleep(
-                    max(0, (before.claim.lease_expires_at - datetime.now(UTC)).total_seconds())
-                    + 0.05
-                )
+                now[0] = before.claim.lease_expires_at + timedelta(milliseconds=1)
                 assert not operation.done()
                 with pytest.raises(WorkAttemptExecutionClaimLost):
                     await tasks.claim_work_attempt_recovery(
@@ -3969,7 +3972,9 @@ def test_public_renewal_keeps_pending_admission_phase_owned(backend, phase, tmp_
                 assert active.claim.renewal is not None
             if backend == "sqlite":
                 await tasks.close()
-                tasks = SQLiteTaskStore(tmp_path / "renew-phase-tasks.sqlite")
+                tasks = SQLiteTaskStore(
+                    tmp_path / "renew-phase-tasks.sqlite", clock=clock, ownership_clock=clock
+                )
                 assert await tasks.load_work_attempt_admission(active.admission_id) == active
         finally:
             release.set()
