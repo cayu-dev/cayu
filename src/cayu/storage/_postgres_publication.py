@@ -125,12 +125,17 @@ async def load_receipt_record(
     *,
     connect: PostgresConnection,
     ensure_ready: Callable[[], Awaitable[None]],
+    read_only: bool = False,
 ) -> dict[str, Any] | None:
     await ensure_ready()
     async with connect() as conn, conn.cursor() as cur:
+        if read_only:
+            # Row locks are forbidden here. Read the receipt and all its material
+            # from the same snapshot, even if a writer commits between queries.
+            await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         await cur.execute(
             "SELECT record FROM cayu_session_operations "
-            "WHERE session_id = %s AND idempotency_key = %s FOR SHARE",
+            "WHERE session_id = %s AND idempotency_key = %s" + ("" if read_only else " FOR SHARE"),
             (session_id, storage_key),
         )
         row = await cur.fetchone()
@@ -142,7 +147,7 @@ async def load_receipt_record(
                 session_id=session_id,
                 publication_id=publication_id,
             )
-            await validate_material(cur, receipt)
+            await validate_material(cur, receipt, lock_events=not read_only)
             return record
         await cur.execute("SELECT 1 FROM cayu_sessions WHERE id = %s", (session_id,))
         if await cur.fetchone() is None:

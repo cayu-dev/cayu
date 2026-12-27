@@ -6108,6 +6108,7 @@ class PostgresSessionStore(
             publication_id,
             connect=self._connection,
             ensure_ready=self._ensure_ready,
+            read_only=self._read_only,
         )
 
     async def _load_model_completion_stage_records(
