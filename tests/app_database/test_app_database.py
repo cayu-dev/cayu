@@ -8,6 +8,7 @@ import contextlib
 import gc
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
@@ -1299,7 +1300,7 @@ print(status, shared() is parent, server() == before)
 
 
 FORKS = """
-import asyncio, signal, threading
+import asyncio, faulthandler, signal, threading
 from cayu.app_database import AppDatabaseError, SharedDatabase, try_lock
 shared = SharedDatabase(lambda: AppDatabase(sys.argv[1]))
 on_sqlite = shared().backend == "sqlite"
@@ -1310,7 +1311,9 @@ def child(work):
     reads, writes = os.pipe()
     pid = os.fork()
     if pid == 0:
-        signal.alarm(30)  # A lock that nobody gives back ends it, not the test's patience.
+        # A lock that nobody gives back ends it, not the test's patience, and it prints where
+        # its threads stand. Before the pool's 30 seconds, after which a call gives up.
+        faulthandler.dump_traceback_later(25, exit=True)
         try:
             said = work()
         except BaseException as error:
@@ -1321,7 +1324,9 @@ def child(work):
     def says():
         with os.fdopen(reads) as pipe:
             said = pipe.read()
-        os.waitpid(pid, 0)
+        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        if status:
+            raise SystemExit(f"The forked process ended with {status}.")
         return said
     return says
 
@@ -1440,7 +1445,12 @@ with plain.transaction() as connection:
 
 @NEEDS_FORK
 @ON_BOTH
-def test_a_fork_at_any_moment_of_other_threads_leaves_a_process_that_works(url: str) -> None:
+def test_a_forked_process_never_waits_for_a_lock_of_cayus_or_its_pools(url: str) -> None:
+    if url.startswith("postgresql:"):
+        # By address: a lock that the system's name lookup held at the fork stays held.
+        host = parse_qs(urlsplit(url).query).get("host", [""])[0]
+        if host and "/" not in host and ":" not in host:  # A socket's directory, or IPv6.
+            url += f"&hostaddr={socket.gethostbyname(host)}"
     process = _start(
         FORKS
         + """

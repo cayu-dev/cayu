@@ -204,6 +204,13 @@ The parent goes on as before, whatever the forked process does, and closing in o
 in the other. A process started by `spawn` or `forkserver` has none of this. A pool of your own is
 yours to open again after a fork.
 
+Fork before starting other threads, or start the process with `spawn` or `forkserver`.
+Cayu's own locks and its pool's never keep a forked process waiting. The system libraries under
+them have locks too, for looking up the server's name for example, and one that another thread
+held at the fork may stay held in the forked process. Then every call there fails with
+`psycopg_pool.PoolTimeout` after 30 seconds, while the parent goes on. Calling again doesn't
+help: end that process and start a new one.
+
 ## SQLAlchemy
 
 `cayu.app_database.sqlalchemy` puts SQLAlchemy on an `AppDatabase`. It needs `cayu[sqlalchemy]`,
