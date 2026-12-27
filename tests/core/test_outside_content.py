@@ -6,10 +6,12 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -54,6 +56,7 @@ from cayu.providers.operations import (
     ProviderOperationState,
     ProviderOperationStatus,
 )
+from cayu.runtime import _run_limits
 from cayu.runtime._model_completion_contracts import ModelCompletionManualRecoveryRequired
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
@@ -145,8 +148,8 @@ class Act(Tool):
         return ToolResult(content="Acted.")
 
 
-def _app(store: Any, model: Model, **agent: Any) -> CayuApp:
-    app = CayuApp(session_store=store, enable_logging=False)
+def _app(store: Any, model: Model, *, clock: Any = None, **agent: Any) -> CayuApp:
+    app = CayuApp(session_store=store, enable_logging=False, clock=clock)
     app.register_provider(model, default=True)
     app.register_agent(AgentSpec(name="desk", model="m"), **agent)
     return app
@@ -1191,12 +1194,17 @@ def test_a_cut_off_session_whose_own_deadline_has_passed_keeps_it() -> None:
 def test_a_time_limit_on_the_whole_session_is_not_a_turns(scope: Any, cut: str) -> None:
     async def scenario() -> None:
         model = Model()
-        app = _app(InMemorySessionStore(), model)
-        started = asyncio.get_running_loop().time()
+        # The limit is far longer than this test takes. It passes when these clocks move: the
+        # application's, which a limit on the session is counted on, and the run's own.
+        late = timedelta(0)
+        run_late = 0.0
+        run_clock = SimpleNamespace(monotonic=lambda: time.monotonic() + run_late)
+        app = _app(InMemorySessionStore(), model, clock=lambda: datetime.now(UTC) + late)
+        limits = RunLimits(max_elapsed_seconds=600, scope=scope)
         if cut == "cancelled":
-            await _cut(app, model, limits=RunLimits(max_elapsed_seconds=2, scope=scope))
+            await _cut(app, model, limits=limits)
             # The limit passes while nothing runs.
-            await asyncio.sleep(2.5 - (asyncio.get_running_loop().time() - started))
+            late = timedelta(seconds=601)
         else:
             model.turns[:] = [("act", {})]
             app.register_agent(AgentSpec(name="acts", model="m"), tools=[Act()])
@@ -1205,13 +1213,14 @@ def test_a_time_limit_on_the_whole_session_is_not_a_turns(scope: Any, cut: str) 
                 agent_name="acts",
                 session_id=SID,
                 messages=[Message.text("user", "Start.")],
-                limits=RunLimits(max_elapsed_seconds=2, scope=scope),
+                limits=limits,
             )
-            running = asyncio.create_task(run_to_completion(app, request))
-            await model.started.wait()
-            await asyncio.sleep(2.5)
-            model.go_on.set()
-            await running
+            with patch.object(_run_limits, "time", run_clock):
+                running = asyncio.create_task(run_to_completion(app, request))
+                await model.started.wait()
+                late, run_late = timedelta(seconds=601), 601.0
+                model.go_on.set()
+                await running
             assert (await _interruption(app))["limit"] == "elapsed_seconds"
         if scope == "session":
             await _held(app, model)
