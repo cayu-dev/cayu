@@ -1265,7 +1265,8 @@ Configure the vendor MCP client with `capability.mcp_url` and the bearer token.
 The endpoint supports initialize, ping, tools/list and tools/call over HTTP JSON-RPC.
 An approval can be resolved through Cayu's normal dashboard/API while the live
 SDK waits. Revocation joins in-flight calls; later approvals cannot execute a
-native tool once the external caller has left or the service has restarted.
+native tool once the run has ended, its access was revoked or the service has
+restarted.
 
 **How long a decision may take.** `authorize` may wait as long as the run's deadline allows,
 with both CLIs. Cayu tells Claude Code so, which would otherwise refuse a call after ten
@@ -1294,6 +1295,12 @@ mcp_servers = {
 # Codex: seconds, beside the server's other codex_config_overrides.
 timeout_override = f"mcp_servers.native.tool_timeout_sec={seconds}"
 ```
+
+When the CLI gives up on such a call, Cayu doesn't stop it: the approval stays open, and a yes
+that comes while the run goes on still runs the tool. A tool that is already running goes on to
+its end. The model was only told that the call timed out and may call the tool again, so deny an
+approval that comes too late. If the model calls go through the gateway, the run also stands
+still until someone decides, and after a yes until the tool has ended.
 
 ## CLI exit after the answer
 
