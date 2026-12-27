@@ -8,7 +8,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from cayu._workspace_mutation import WorkspaceMutationProcessFence
-from cayu.runtime._retained_environment_end import RetainedEnvironmentEndWatches
+from cayu.runtime._retained_environment_end import (
+    RetainedEnvironmentEndWatches,
+    release_is_retained,
+)
 
 
 class _Binding:
@@ -32,6 +35,7 @@ class _Owner:
     cleanup_release_safe: bool = True
     pending_finalize_failure_event: object = None
     pending_completion_marker_clear: object = None
+    unrecorded_copy_back: str | None = None
     cleanup_settlement_deferred: bool = True
     cleanup_requires_finalize_retry: bool = False
     environment_end_reason: str | None = None
@@ -48,6 +52,13 @@ def _owner(binding: _Binding) -> _Owner:
             workspace_mutation_fence=WorkspaceMutationProcessFence().child_fence(),
         )
     )
+
+
+def test_an_owner_with_a_copy_back_left_to_record_is_not_retired() -> None:
+    owner = _owner(_Binding())
+    assert release_is_retained(owner)
+    owner.unrecorded_copy_back = "binding"
+    assert not release_is_retained(owner)
 
 
 def test_a_watch_stopped_with_its_event_loop_starts_again_in_the_next() -> None:

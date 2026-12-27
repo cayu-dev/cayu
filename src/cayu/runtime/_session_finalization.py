@@ -240,11 +240,14 @@ from cayu.runtime.stop_policy import StopDecision, StopLimit
 from cayu.runtime.tool_completion import (
     ToolCompletionResult,
 )
+from cayu.sessions import _completion_finalization as completion_finalization
+from cayu.sessions import _interaction_receipts as interaction_receipts
 from cayu.sessions import _model_completion_publication as model_completion_publication
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
 from cayu.sessions._checkpoint_mutations import (
+    RuntimePublicationMutation,
     SessionRuntimePublicationConflict,
     runtime_publication_checkpoint_value_digest,
 )
@@ -2060,18 +2063,129 @@ class SessionFinalization:
             )
         return decision
 
+    async def finalization_a_closed_turn_left(
+        self, session: Session, closed_event_id: str
+    ) -> dict[str, Any] | None:
+        """The copy-back a stopped turn's close proposed and no worker completed.
+
+        Queued messages kept that close from installing its finalization marker, so only
+        its receipt has the marker. Whoever finalizes the binding records that before it
+        clears its own marker.
+        """
+
+        if session.environment_name is None:
+            return None
+        record = await self.session_store._load_historical_interaction_settlement_record(
+            session.id, closed_event_id
+        )
+        proposed = (
+            None
+            if record is None
+            else interaction_receipts._load_interaction_transition_receipt(
+                record
+            ).checkpoint_mutation
+        )
+        if proposed is None:
+            return None
+        key = completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+        marker = completion_finalization.pending_completion_finalization_from_checkpoint(
+            {
+                operation.key: operation.value
+                for operation in RuntimePublicationMutation.model_validate(proposed).operations
+                if operation.key == key
+            }
+        )
+        if marker is None:
+            return None
+        if await self.closed_turn_was_copied_back(session, closed_event_id, marker):
+            return None
+        return {**marker, "outcome": "interrupted", "task_id": None}
+
+    async def published_stop_owes_copy_back(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> bool | None:
+        """Whether a stop published after its turn closed still owes a workspace copy-back.
+
+        Whoever ends such a session without copying back asks this first. The store alone
+        tells: a marker left behind, or else the close's receipt and the copy-back's
+        completion event. ``None`` if there is no such stop, or this store reads no receipts.
+        """
+
+        stop = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
+        closed_event_id = None if stop is None else stop.predecessor_interaction_event_id
+        if closed_event_id is None:
+            return None
+        marker = completion_finalization.pending_completion_finalization_from_checkpoint(checkpoint)
+        if marker is not None:
+            return True
+        try:
+            return await self.finalization_a_closed_turn_left(session, closed_event_id) is not None
+        except NotImplementedError:
+            return None
+
+    async def closed_turn_was_copied_back(
+        self, session: Session, closed_event_id: str, marker: dict[str, Any]
+    ) -> bool:
+        """Whether the closed turn's binding has a durable successful copy-back.
+
+        It is recorded before its marker is cleared, so a marker alone does not say
+        that the copy-back is still owed.
+        """
+
+        [closed] = await self.session_store.query_events(
+            EventQuery(session_id=session.id, event_id=closed_event_id, limit=1)
+        )
+        # A static environment keeps its generation for the life of its process, so an
+        # earlier turn's completed copy-back can name it too. Only a later one is this turn's.
+        records = await self.session_store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_types=(
+                    EventType.ENVIRONMENT_BINDING_COMPLETED,
+                    EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED,
+                ),
+                after_sequence=closed.sequence,
+                order_by=EventOrder.SEQUENCE_DESC,
+                limit=5000,
+            )
+        )
+        # No turn followed the close, so whoever bound the workspace since was recovering
+        # this copy-back, in a process with a generation of its own.
+        bound, finalized = (
+            {
+                record.event.payload.get("binding_generation_id")
+                for record in records
+                if record.event.type is kind
+            }
+            for kind in (
+                EventType.ENVIRONMENT_BINDING_COMPLETED,
+                EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED,
+            )
+        )
+        return not (finalized - {None}).isdisjoint(bound | {marker["binding_generation_id"]})
+
     async def publish_closed_interaction_terminal_decision(
         self,
         *,
         session: Session,
         decision: InvocationTerminalDecision,
         terminal_event: Event,
+        recovery_claim_id: str | None = None,
     ) -> tuple[Session, Event]:
         """Publish a session terminal after its interaction already closed.
 
         The terminal event and winner settlement commit before terminal status
         becomes observable. A restart between those transactions replays the
         settled winner and completes only the remaining status transition.
+
+        The run that decided the stop publishes it under its own epoch. A recovery
+        replaced that epoch, so it publishes as the epoch and claim it holds, and
+        both writes refuse it once another recovery has taken either, or once its claim
+        has expired by the store's clock. A retried stop makes only the second write,
+        under the epoch that decided the stop, before any recovery claims it and unless
+        a workspace copy-back is still owed: recovery also does that, runs the hook and
+        releases the environment. Only for a store that reads no receipts, which recovery
+        refuses, does the retried stop go ahead without knowing whether one is owed.
         """
 
         if (
@@ -2082,14 +2196,34 @@ class SessionFinalization:
         ):
             raise ValueError("Closed-interaction publication has invalid decision authority.")
 
+        owner_epoch = decision.run_epoch if recovery_claim_id is None else session.run_epoch
+
+        def owns_publication(
+            current: Session, checkpoint: dict[str, Any] | None, store_now: datetime | None = None
+        ) -> bool:
+            if (
+                current.instance_id != decision.session_instance_id
+                or current.run_epoch != owner_epoch
+            ):
+                return False
+            if recovery_claim_id is None:
+                return True
+            claim = _incomplete_recovery_claim_from_checkpoint(checkpoint)
+            return (
+                claim is not None
+                and claim[0] == recovery_claim_id
+                # A read after a write has no store time; the write itself had it.
+                and (store_now is None or claim[1] > store_now)
+            )
+
         def settle_decision(
             current_session: Session,
             checkpoint: dict[str, Any] | None,
+            store_now: datetime | None = None,
         ) -> dict[str, Any] | None:
             active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
             if (
-                current_session.instance_id != decision.session_instance_id
-                or current_session.run_epoch != decision.run_epoch
+                not owns_publication(current_session, checkpoint, store_now)
                 or current_session.status is not SessionStatus.INTERRUPTING
                 or active_profile is None
                 or not invocation_terminal_decision_matches_recovery_profile(
@@ -2111,29 +2245,78 @@ class SessionFinalization:
 
         checkpoint = await self.session_store.load_checkpoint(session.id)
         settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
+        settled_before = settled is not None
+        event_is_ours = not settled_before
         if settled is None:
+            publication: dict[str, Any] = {
+                "events": [terminal_event],
+                "expected_statuses": {SessionStatus.INTERRUPTING},
+                "expected_run_epoch": owner_epoch,
+            }
+            fences_latest = (
+                self.session_store._fences_checkpoint_publication_on_latest_interaction()
+            )
+            if fences_latest:
+                publication["expected_latest_interaction_event_id"] = (
+                    decision.predecessor_interaction_event_id
+                )
+            elif recovery_claim_id is not None:
+                # An older store: the best it offers is a read before the write.
+                latest = await self.session_store.query_events(
+                    EventQuery(
+                        session_id=session.id,
+                        event_types=INTERACTION_LIFECYCLE_EVENT_TYPES,
+                        order_by=EventOrder.SEQUENCE_DESC,
+                        limit=1,
+                    )
+                )
+                if [record.event.id for record in latest] != [
+                    decision.predecessor_interaction_event_id
+                ]:
+                    raise SessionRunFenced("Session latest interaction changed before its stop.")
             with _invocation_lifecycle_authority_mutation_scope():
                 try:
-                    await self.session_store.publish_checkpoint_and_events(
-                        session.id,
-                        checkpoint_transform=settle_decision,
-                        events=[terminal_event],
-                        expected_statuses={SessionStatus.INTERRUPTING},
-                        expected_run_epoch=decision.run_epoch,
-                    )
+                    if recovery_claim_id is None:
+                        await self.session_store.publish_checkpoint_and_events(
+                            session.id, checkpoint_transform=settle_decision, **publication
+                        )
+                    elif fences_latest:
+                        await self.session_store.publish_checkpoint_and_events(
+                            session.id,
+                            store_time_checkpoint_transform=settle_decision,
+                            **publication,
+                        )
+                    else:
+                        await self.session_store.publish_checkpoint_and_events_with_store_time(
+                            session.id,
+                            idempotency_key=f"closed-interaction-stop:{terminal_event.id}",
+                            checkpoint_transform=settle_decision,
+                            commit_time_guard=lambda _store_now: None,
+                            **publication,
+                        )
                 except Exception:
                     checkpoint = await self.session_store.load_checkpoint(session.id)
                     if settled_invocation_terminal_decision_from_checkpoint(checkpoint) != decision:
                         raise
+                    event_is_ours = False
             settled = decision
         if settled != decision:
             raise SessionRunFenced(
                 "Closed-interaction terminal publication has a conflicting settled winner."
             )
-        durable_event = await self._terminal_event_publication.reconcile_persisted_terminal_event(
-            terminal_event
-        )
-        if durable_event is None:
+        if event_is_ours:
+            durable_event = (
+                await self._terminal_event_publication.reconcile_persisted_terminal_event(
+                    terminal_event
+                )
+            )
+        else:
+            # The stored event is the fact. It may name a cleanup failure that only its
+            # publisher saw, so an event rebuilt here can differ from it.
+            durable_event = await self._session_control.latest_interrupted_event(
+                session.id, interruption_request_id=decision.interruption_request_id
+            )
+        if durable_event is None or durable_event.id != decision.terminal_event_id:
             raise SessionRuntimePublicationConflict(
                 "Settled closed-interaction winner has no terminal event."
             )
@@ -2141,15 +2324,34 @@ class SessionFinalization:
         def retain_settled_decision(
             current_session: Session,
             current_checkpoint: dict[str, Any] | None,
+            store_now: datetime | None = None,
         ) -> dict[str, Any] | None:
             if (
-                current_session.instance_id != decision.session_instance_id
-                or current_session.run_epoch != decision.run_epoch
+                not owns_publication(current_session, current_checkpoint, store_now)
                 or settled_invocation_terminal_decision_from_checkpoint(current_checkpoint)
                 != decision
             ):
                 raise SessionRunFenced(
                     "Closed-interaction terminal status lost its settled winner."
+                )
+            if (
+                recovery_claim_id is None
+                and settled_before
+                and _incomplete_recovery_claim_from_checkpoint(current_checkpoint) is not None
+            ):
+                # A repeated stop: this recovery has not replaced the epoch yet. The run
+                # that decided the stop found it unsettled and may still finish it.
+                raise SessionRunFenced("A recovery that claimed this stop must finish it.")
+            if (
+                recovery_claim_id is None
+                and settled_before
+                and completion_finalization.pending_completion_finalization_from_checkpoint(
+                    current_checkpoint
+                )
+                is not None
+            ):
+                raise SessionRunFenced(
+                    "The stopped turn still owes a workspace copy-back; recovery must finish it."
                 )
             return current_checkpoint
 
@@ -2157,13 +2359,26 @@ class SessionFinalization:
         if current is None:
             raise KeyError(f"Session not found: {session.id}")
         if current.status is SessionStatus.INTERRUPTING:
+            if (
+                recovery_claim_id is None
+                and settled_before
+                and await self.published_stop_owes_copy_back(current, checkpoint)
+            ):
+                raise SessionRunFenced(
+                    "The stopped turn still owes a workspace copy-back; recovery must finish it."
+                )
             with _invocation_lifecycle_authority_mutation_scope():
                 try:
                     current = await self.session_store.transition_status_and_checkpoint(
                         session.id,
                         from_statuses={SessionStatus.INTERRUPTING},
                         to_status=SessionStatus.INTERRUPTED,
-                        checkpoint_transform=retain_settled_decision,
+                        checkpoint_transform=(
+                            retain_settled_decision if recovery_claim_id is None else None
+                        ),
+                        store_time_checkpoint_transform=(
+                            None if recovery_claim_id is None else retain_settled_decision
+                        ),
                         expected_latest_interaction_event_id=(
                             decision.predecessor_interaction_event_id
                         ),
@@ -2173,8 +2388,7 @@ class SessionFinalization:
                     reconciled_checkpoint = await self.session_store.load_checkpoint(session.id)
                     if (
                         reconciled is None
-                        or reconciled.instance_id != decision.session_instance_id
-                        or reconciled.run_epoch != decision.run_epoch
+                        or not owns_publication(reconciled, reconciled_checkpoint)
                         or reconciled.status is not SessionStatus.INTERRUPTED
                         or settled_invocation_terminal_decision_from_checkpoint(
                             reconciled_checkpoint
@@ -2183,6 +2397,10 @@ class SessionFinalization:
                     ):
                         raise
                     current = reconciled
+        elif recovery_claim_id is not None and not owns_publication(
+            current, await self.session_store.load_checkpoint(session.id)
+        ):
+            raise SessionRunFenced("Another owner published this stop before its recovery did.")
         elif current.status is not SessionStatus.INTERRUPTED:
             raise SessionRunFenced(
                 "Closed-interaction terminal publication found a conflicting session status."
@@ -4985,6 +5203,7 @@ class SessionFinalization:
                             session=loaded_interrupted,
                             decision=terminal_decision,
                             terminal_event=prepared_terminal_event,
+                            recovery_claim_id=recovery_claim_id,
                         ),
                         operation_name=(
                             "Live interruption closed-interaction terminal publication"

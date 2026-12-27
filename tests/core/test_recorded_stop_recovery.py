@@ -815,20 +815,17 @@ def test_a_stop_that_recovery_cannot_publish_alone_still_needs_the_profile(
     asyncio.run(asyncio.wait_for(scenario(), 60))
 
 
-@pytest.mark.parametrize("dropped", [False, True])
-def test_a_stop_decided_after_its_turn_closed_is_refused_before_any_claim(dropped) -> None:
+def test_a_stop_decided_after_its_turn_closed_is_refused_before_any_claim() -> None:
     async def scenario() -> None:
         sessions, tasks = InMemorySessionStore(), InMemoryTaskStore()
         session_id = _new_id()
         await _stop_during_model_call(sessions, tasks, session_id, stage="closed")
         before = (await sessions.load(session_id), await sessions.load_checkpoint(session_id))
-        app, _ = _app(sessions, tasks, point="work", dropped=dropped)
-        # An unchanged agent is refused as well, for want of an open interaction.
-        refused = ExecutionProfileMismatchError if dropped else RuntimeError
+        # Recovery publishes this stop only with the agent that decided it.
+        app, _ = _app(sessions, tasks, point="work", dropped=True)
         for _ in range(2):
-            with pytest.raises(refused) as raised:
+            with pytest.raises(ExecutionProfileMismatchError):
                 await _recover(app, session_id)
-            assert dropped or "no authoritative open interaction" in str(raised.value)
         after = await sessions.load(session_id)
         assert (after.status, after.run_epoch) == (before[0].status, before[0].run_epoch)
         assert await sessions.load_checkpoint(session_id) == before[1]

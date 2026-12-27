@@ -45,6 +45,11 @@ class EnvironmentExitOwnership:
         if not session_store_survives_restart(session_store):
             self.declare_process_local_session_store()
 
+    def owns_environment_setup(self, session_id: str) -> bool:
+        """Whether this application still holds ``session_id``'s environment, even to retry."""
+
+        return session_id in self._exit_setups
+
     @staticmethod
     def _preserved_allocation_key(
         session_id: str,

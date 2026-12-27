@@ -1279,7 +1279,7 @@ class SQLiteSessionStore(
     model_failover_stage_version: ClassVar[int] = 1
     supports_active_invocation_execution_profiles: ClassVar[bool] = True
     invocation_lifecycle_command_version: ClassVar[int | None] = 1
-    terminal_interaction_publication_version: ClassVar[int | None] = 1
+    terminal_interaction_publication_version: ClassVar[int | None] = 2
     durable_model_terminalization_version: ClassVar[int | None] = 1
     queued_interaction_profile_handoff_version: ClassVar[int | None] = 1
     session_message_lifecycle_version: ClassVar[int | None] = 1
@@ -3982,24 +3982,12 @@ class SQLiteSessionStore(
                     expected_latest_interaction_event_id = (
                         standing.grant.previous.completion_event_id
                     )
-                if expected_latest_interaction_event_id is not None:
-                    latest_interaction_row = self._connection.execute(
-                        "SELECT event.latest_event_sequence, retained.event_id "
-                        "FROM cayu_interaction_latest_events AS event "
-                        "JOIN cayu_events AS retained "
-                        "ON retained.sequence = event.latest_event_sequence "
-                        "WHERE event.session_id = ? "
-                        "ORDER BY event.latest_event_sequence DESC LIMIT 1",
-                        (session_id,),
-                    ).fetchone()
-                    if (
-                        latest_interaction_row is None
-                        or latest_interaction_row["event_id"]
-                        != expected_latest_interaction_event_id
-                    ):
-                        raise SessionRunFenced(
-                            "Session latest interaction changed before the status transition."
-                        )
+                publication_ops.require_latest_interaction(
+                    self._connection,
+                    session_id,
+                    expected_latest_interaction_event_id,
+                    write="status transition",
+                )
                 if require_no_active_model_completion_dispatch:
                     active_row = self._connection.execute(
                         "SELECT record_json FROM cayu_session_operations "
@@ -6217,15 +6205,18 @@ class SQLiteSessionStore(
         self,
         session_id: str,
         *,
-        checkpoint_transform: CheckpointTransform,
+        checkpoint_transform: CheckpointTransform | None = None,
+        store_time_checkpoint_transform: StoreTimeCheckpointTransform | None = None,
         events: list[Event],
         expected_statuses: set[SessionStatus] | None = None,
         expected_run_epoch: int | None = None,
         expected_transcript_cursor: int | None = None,
+        expected_latest_interaction_event_id: str | None = None,
     ) -> Session:
         return await self._publish_checkpoint_and_events(
             session_id,
             checkpoint_transform=checkpoint_transform,
+            store_time_checkpoint_transform=store_time_checkpoint_transform,
             operation_idempotency_key=None,
             operation_transform=None,
             store_time_operation_transform=None,
@@ -6235,6 +6226,7 @@ class SQLiteSessionStore(
             expected_statuses=expected_statuses,
             expected_run_epoch=expected_run_epoch,
             expected_transcript_cursor=expected_transcript_cursor,
+            expected_latest_interaction_event_id=expected_latest_interaction_event_id,
             preserve_completion_result_publications=True,
         )
 
@@ -6651,6 +6643,7 @@ class SQLiteSessionStore(
         expected_statuses: set[SessionStatus] | None,
         expected_run_epoch: int | None,
         expected_transcript_cursor: int | None,
+        expected_latest_interaction_event_id: str | None = None,
         context_view_compaction_cursor: int | None = None,
         preserve_completion_result_publications: bool = True,
     ) -> Session:
@@ -6667,6 +6660,7 @@ class SQLiteSessionStore(
             expected_statuses=expected_statuses,
             expected_run_epoch=expected_run_epoch,
             expected_transcript_cursor=expected_transcript_cursor,
+            expected_latest_interaction_event_id=expected_latest_interaction_event_id,
             context_view_compaction_cursor=context_view_compaction_cursor,
             preserve_completion_result_publications=preserve_completion_result_publications,
             run_write=self._run_write,

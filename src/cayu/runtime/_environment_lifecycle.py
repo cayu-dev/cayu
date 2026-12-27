@@ -144,6 +144,7 @@ from cayu.runtime import _environment_operation_boundary as environment_operatio
 from cayu.runtime import _fork_workspaces
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
+from cayu.runtime import _stopped_turn_copy_back as stopped_turn
 from cayu.runtime._allocation_fingerprints import (
     _checkpoint_allocation_fingerprint as _checkpoint_allocation_fingerprint,
 )
@@ -643,6 +644,8 @@ class _ActiveEnvironmentSetup:
     # Set once the binding proved the environment is gone for good.
     environment_end_reason: str | None = None
     pending_completion_marker_clear: dict[str, Any] | None = field(default=None, repr=False)
+    # The generation whose copy-back a retry finished and has not recorded yet.
+    unrecorded_copy_back: str | None = None
     cleanup_retry_outcome: str | None = None
     completed_turn: CompletedProducerTurn | None = field(default=None, repr=False)
     egress_parking: EgressAllocationParking | None = field(default=None, repr=False)
@@ -1415,10 +1418,11 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 current.instance_id != session.instance_id
                 or current.run_epoch != session.run_epoch
                 or current.status
-                is not (
-                    SessionStatus.INTERRUPTED
+                not in (
+                    # A stop of a closed turn copies back before it is published.
+                    {SessionStatus.INTERRUPTED, SessionStatus.INTERRUPTING}
                     if marker is not None and marker["outcome"] == "interrupted"
-                    else SessionStatus.FAILED
+                    else {SessionStatus.FAILED}
                 )
             ):
                 raise SessionRunFenced("Completion recovery lost its session epoch or status.")
@@ -7931,6 +7935,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 if (
                     setup_owner.cleanup_release_safe
                     and setup_owner.pending_completion_marker_clear is None
+                    and setup_owner.unrecorded_copy_back is None
                     and setup_owner.pending_disposal_retirement is None
                 ):
                     try:
@@ -7970,8 +7975,11 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             async def retry_binding_finalize() -> BaseException | None:
                 nonlocal settlement_error
                 cancellation: asyncio.CancelledError | None = None
+                required = True
                 try:
                     if setup_owner.cleanup_requires_finalize_retry:
+                        # Read before the copy: a failure here has nothing to repeat.
+                        required = await stopped_turn.is_stopping(self._session_store, session_id)
                         checkpoint = await self._session_store.load_checkpoint(session_id)
                         marker = (
                             completion_finalization.pending_completion_finalization_from_checkpoint(
@@ -7996,6 +8004,9 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                             # not redispatch finalize.
                             setup_owner.cleanup_requires_finalize_retry = False
                             setup_owner.pending_completion_marker_clear = marker
+                            setup_owner.unrecorded_copy_back = stopped_turn.owed_generation(
+                                setup_owner, marker
+                            )
                             return finalized
 
                         (
@@ -8007,6 +8018,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                             operation_name="Environment binding cleanup retry",
                             redactor=self._secret_redactor,
                         )
+                    # Before the clear: recovery must not repeat this copy-back.
+                    await stopped_turn.record_retried_copy_back(
+                        self._session_store, self._event_writer, session_id, setup_owner, required
+                    )
                     marker = setup_owner.pending_completion_marker_clear
                     if marker is not None:
                         await self.clear_completion_finalization(
@@ -8034,6 +8049,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 and (
                     setup_owner.cleanup_requires_finalize_retry
                     or setup_owner.pending_completion_marker_clear is not None
+                    or setup_owner.unrecorded_copy_back is not None
                 )
             ):
                 retry_error = await retry_binding_finalize()
@@ -8094,6 +8110,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             if (
                 setup_owner.cleanup_requires_finalize_retry
                 or setup_owner.pending_completion_marker_clear is not None
+                or setup_owner.unrecorded_copy_back is not None
             ):
                 retry_error = await retry_binding_finalize()
             if retry_error is None:
@@ -8230,6 +8247,9 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 ),
                 operation_name="Environment binding cleanup finalization",
                 redactor=self._secret_redactor,
+            )
+            await stopped_turn.record_aborted_setup_copy_back(
+                self._session_store, self._event_writer, session_id, setup_owner
             )
         except BaseException as exc:
             cleanup_error = exc

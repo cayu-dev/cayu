@@ -1553,7 +1553,7 @@ class SessionStore(ABC):
         store_type = type(self)
         mro = type.__getattribute__(store_type, "__mro__")
         concrete_declarations = type.__getattribute__(store_type, "__dict__")
-        if concrete_declarations.get("terminal_interaction_publication_version") != 1:
+        if concrete_declarations.get("terminal_interaction_publication_version") not in (1, 2):
             return False
 
         getattribute_owner = next(
@@ -1595,7 +1595,7 @@ class SessionStore(ABC):
             if type(implementation) is not FunctionType:
                 return False
             if owner is not SessionStore and (
-                declarations.get("terminal_interaction_publication_version") != 1
+                declarations.get("terminal_interaction_publication_version") not in (1, 2)
             ):
                 return False
             resolved = object.__getattribute__(self, method_name)
@@ -1606,6 +1606,14 @@ class SessionStore(ABC):
             ):
                 return False
         return True
+
+    def _fences_checkpoint_publication_on_latest_interaction(self) -> bool:
+        """Whether the class that publishes checkpoint events takes version 2's argument."""
+
+        owner = next(
+            owner for owner in type(self).__mro__ if "publish_checkpoint_and_events" in vars(owner)
+        )
+        return vars(owner).get("terminal_interaction_publication_version") == 2
 
     async def reject_execution_profile_resume(
         self,
@@ -2409,13 +2417,24 @@ class SessionStore(ABC):
         self,
         session_id: str,
         *,
-        checkpoint_transform: CheckpointTransform,
+        checkpoint_transform: CheckpointTransform | None = None,
+        store_time_checkpoint_transform: StoreTimeCheckpointTransform | None = None,
         events: list[Event],
         expected_statuses: set[SessionStatus] | None = None,
         expected_run_epoch: int | None = None,
         expected_transcript_cursor: int | None = None,
+        expected_latest_interaction_event_id: str | None = None,
     ) -> Session:
-        """Atomically transform a checkpoint and append its causal event batch."""
+        """Atomically transform a checkpoint and append its causal event batch.
+
+        Exactly one transform is given. The store-time one also receives the
+        transaction's authoritative time, for a lease comparison.
+        ``expected_latest_interaction_event_id`` names the session's latest
+        interaction lifecycle event. The store compares it inside the same
+        transaction and raises ``SessionRunFenced`` when another one followed. Only a
+        class that declares ``terminal_interaction_publication_version = 2`` receives
+        either of these two arguments.
+        """
 
     async def publish_checkpoint_and_events_with_store_time(
         self,

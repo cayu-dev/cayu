@@ -904,6 +904,25 @@ async def publish_runtime(
     )
 
 
+async def require_latest_interaction(
+    cur: Any, session_id: str, expected_event_id: str | None, *, write: str
+) -> None:
+    """Refuse a write once another interaction event followed the expected one."""
+
+    if expected_event_id is None:
+        return
+    await cur.execute(
+        "SELECT retained.event_id FROM cayu_interaction_latest_events AS event "
+        "JOIN cayu_events AS retained ON retained.sequence = event.latest_event_sequence "
+        "WHERE event.session_id = %s "
+        "ORDER BY event.latest_event_sequence DESC LIMIT 1 FOR UPDATE",
+        (session_id,),
+    )
+    row = await cur.fetchone()
+    if row is None or row[0] != expected_event_id:
+        raise SessionRunFenced(f"Session latest interaction changed before the {write}.")
+
+
 async def publish_checkpoint_events(
     session_id: str,
     *,
@@ -918,6 +937,7 @@ async def publish_checkpoint_events(
     expected_statuses: set[SessionStatus] | None,
     expected_run_epoch: int | None,
     expected_transcript_cursor: int | None,
+    expected_latest_interaction_event_id: str | None = None,
     context_view_compaction_cursor: int | None = None,
     preserve_completion_result_publications: bool = True,
     unique_violation: type[Exception],
@@ -1014,6 +1034,12 @@ async def publish_checkpoint_events(
                         "Session source transcript cursor is stale: expected "
                         f"{expected_transcript_cursor}, current {current_cursor}."
                     )
+                await require_latest_interaction(
+                    cur,
+                    session_id,
+                    expected_latest_interaction_event_id,
+                    write="checkpoint publication",
+                )
                 if context_view_compaction_cursor is not None:
                     await validate_compaction(cur, session_id, context_view_compaction_cursor)
                     current_checkpoint = await load_checkpoint(cur, session_id)

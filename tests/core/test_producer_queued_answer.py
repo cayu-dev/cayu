@@ -359,6 +359,83 @@ async def test_operator_stop_of_answer_with_queued_input(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("lost", ["before_the_save", "during_the_save", "half_published"])
+async def test_recovery_of_a_stopped_answer_ends_as_its_worker_would_have(
+    native_stores, monkeypatch, lost
+):
+    """An operator's stop after the answer takes it back, whoever publishes the stop."""
+    monkeypatch.setattr(
+        QualifiedPeerProvider,
+        "execution_profile_identity",
+        property(versioned_test_provider_identity),
+        raising=False,
+    )
+    sessions = native_stores[1]
+    lost_binding = WorkspaceSaveBinding()
+    lost_binding.saves = True
+    queue_behind_answer(monkeypatch)
+    app, _, session, _, command, execute = await answering_producer(
+        native_stores, monkeypatch, lost_binding
+    )
+    reached, never, stops = asyncio.Event(), asyncio.Event(), []
+
+    async def hang(*args, **kwargs):
+        reached.set()
+        await never.wait()
+
+    async def stop():
+        stops.append(asyncio.create_task(request_stop(app, session, "stop")))
+        async with asyncio.timeout(60):
+            while (await sessions.load(session.id)).status == "running":
+                await asyncio.sleep(0.01)
+
+    before_interruption(monkeypatch, stop)
+    if lost == "before_the_save":
+        monkeypatch.setattr(app._environment_lifecycle, "finalize_terminal_event", hang)
+    elif lost == "during_the_save":
+        lost_binding.before_finalize = hang
+    else:
+        transition = type(sessions).transition_status_and_checkpoint
+
+        async def write(store, session_id, *, to_status, **kwargs):
+            if to_status == "interrupted" and not reached.is_set():
+                await hang()
+            return await transition(store, session_id, to_status=to_status, **kwargs)
+
+        monkeypatch.setattr(type(sessions), "transition_status_and_checkpoint", write)
+    running = asyncio.create_task(execute())
+    try:
+        await asyncio.wait_for(reached.wait(), 120)
+        assert (await sessions.load(session.id)).status == "interrupting"
+        checkpoint = await sessions.load_checkpoint(session.id)
+        marker = checkpoint.get("pending_completion_finalization")
+        assert (marker is not None) is (lost == "during_the_save")
+        assert marker is None or completed_turn.TURN_COMPLETED_KEY not in marker
+        with pytest.raises(CollaborationUnavailable):
+            await disposition(app, command)
+        binding = WorkspaceSaveBinding()
+        binding.saves = True
+        worker, actions = await recovering_worker(
+            native_stores, monkeypatch, app, session, binding=binding
+        )
+        finalized = (IncompleteSessionRecoveryAction.FINALIZED_INTERRUPT,)
+        half = lost == "half_published"
+        assert actions == (finalized if half else (*finalized, *REPAIRED))
+        # The surviving worker of an operator's stop saves it as interrupted, too.
+        assert binding.outcomes == ([] if half else ["interrupted"])
+        assert not binding.copied_back and not lost_binding.copied_back
+        (ended,) = await interruptions(sessions, session)
+        assert ended["reason"] == "stop"
+        assert await disposition(worker, command) == "stopped"
+        await assert_still_queued(sessions, session)
+    finally:
+        never.set()
+        for stop_task in stops:
+            stop_task.cancel()
+        await asyncio.gather(running, *stops, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_microvm_of_answer_with_queued_input_is_suspended(
     native_stores, monkeypatch, tmp_path
 ):

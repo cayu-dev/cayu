@@ -727,7 +727,7 @@ class PostgresSessionStore(
     model_failover_stage_version: ClassVar[int] = 1
     supports_active_invocation_execution_profiles: ClassVar[bool] = True
     invocation_lifecycle_command_version: ClassVar[int | None] = 1
-    terminal_interaction_publication_version: ClassVar[int | None] = 1
+    terminal_interaction_publication_version: ClassVar[int | None] = 2
     durable_model_terminalization_version: ClassVar[int | None] = 1
     queued_interaction_profile_handoff_version: ClassVar[int | None] = 1
     session_message_lifecycle_version: ClassVar[int | None] = 1
@@ -3568,24 +3568,12 @@ class PostgresSessionStore(
                         expected_latest_interaction_event_id = (
                             standing.grant.previous.completion_event_id
                         )
-                    if expected_latest_interaction_event_id is not None:
-                        await cur.execute(
-                            "SELECT retained.event_id "
-                            "FROM cayu_interaction_latest_events AS event "
-                            "JOIN cayu_events AS retained "
-                            "ON retained.sequence = event.latest_event_sequence "
-                            "WHERE event.session_id = %s "
-                            "ORDER BY event.latest_event_sequence DESC LIMIT 1 FOR UPDATE",
-                            (session_id,),
-                        )
-                        latest_interaction_row = await cur.fetchone()
-                        if (
-                            latest_interaction_row is None
-                            or latest_interaction_row[0] != expected_latest_interaction_event_id
-                        ):
-                            raise SessionRunFenced(
-                                "Session latest interaction changed before the status transition."
-                            )
+                    await publication_ops.require_latest_interaction(
+                        cur,
+                        session_id,
+                        expected_latest_interaction_event_id,
+                        write="status transition",
+                    )
                     if require_no_active_model_completion_dispatch:
                         await cur.execute(
                             "SELECT record FROM cayu_session_operations "
@@ -6014,15 +6002,18 @@ class PostgresSessionStore(
         self,
         session_id: str,
         *,
-        checkpoint_transform: CheckpointTransform,
+        checkpoint_transform: CheckpointTransform | None = None,
+        store_time_checkpoint_transform: StoreTimeCheckpointTransform | None = None,
         events: list[Event],
         expected_statuses: set[SessionStatus] | None = None,
         expected_run_epoch: int | None = None,
         expected_transcript_cursor: int | None = None,
+        expected_latest_interaction_event_id: str | None = None,
     ) -> Session:
         return await self._publish_checkpoint_and_events(
             session_id,
             checkpoint_transform=checkpoint_transform,
+            store_time_checkpoint_transform=store_time_checkpoint_transform,
             operation_idempotency_key=None,
             operation_transform=None,
             store_time_operation_transform=None,
@@ -6032,6 +6023,7 @@ class PostgresSessionStore(
             expected_statuses=expected_statuses,
             expected_run_epoch=expected_run_epoch,
             expected_transcript_cursor=expected_transcript_cursor,
+            expected_latest_interaction_event_id=expected_latest_interaction_event_id,
             preserve_completion_result_publications=True,
         )
 
@@ -6426,6 +6418,7 @@ class PostgresSessionStore(
         expected_statuses: set[SessionStatus] | None,
         expected_run_epoch: int | None,
         expected_transcript_cursor: int | None,
+        expected_latest_interaction_event_id: str | None = None,
         context_view_compaction_cursor: int | None = None,
         preserve_completion_result_publications: bool = True,
     ) -> Session:
@@ -6442,6 +6435,7 @@ class PostgresSessionStore(
             expected_statuses=expected_statuses,
             expected_run_epoch=expected_run_epoch,
             expected_transcript_cursor=expected_transcript_cursor,
+            expected_latest_interaction_event_id=expected_latest_interaction_event_id,
             context_view_compaction_cursor=context_view_compaction_cursor,
             preserve_completion_result_publications=preserve_completion_result_publications,
             unique_violation=UniqueViolation,

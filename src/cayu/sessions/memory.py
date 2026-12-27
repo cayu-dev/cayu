@@ -828,7 +828,7 @@ class InMemorySessionStore(
     model_failover_stage_version: ClassVar[int] = 1
     supports_active_invocation_execution_profiles: ClassVar[bool] = True
     invocation_lifecycle_command_version: ClassVar[int | None] = 1
-    terminal_interaction_publication_version: ClassVar[int | None] = 1
+    terminal_interaction_publication_version: ClassVar[int | None] = 2
     durable_model_terminalization_version: ClassVar[int | None] = 1
     queued_interaction_profile_handoff_version: ClassVar[int | None] = 1
     session_message_lifecycle_version: ClassVar[int | None] = 1
@@ -3293,19 +3293,9 @@ class InMemorySessionStore(
                     ceiling=prepared_tool_capability_ceiling,
                 )
                 expected_latest_interaction_event_id = standing.grant.previous.completion_event_id
-            if expected_latest_interaction_event_id is not None:
-                latest_interactions = self._latest_interaction_event_records_by_sequence.get(
-                    session_id,
-                    [],
-                )
-                latest_interaction = latest_interactions[-1] if latest_interactions else None
-                if (
-                    latest_interaction is None
-                    or latest_interaction.event.id != expected_latest_interaction_event_id
-                ):
-                    raise SessionRunFenced(
-                        "Session latest interaction changed before the status transition."
-                    )
+            self._require_latest_interaction_unlocked(
+                session_id, expected_latest_interaction_event_id, write="status transition"
+            )
             if require_no_active_model_completion_dispatch:
                 operation_records = self._session_operation_records.get(session_id, {})
                 active_record = operation_records.get(MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY)
@@ -5328,19 +5318,23 @@ class InMemorySessionStore(
         self,
         session_id: str,
         *,
-        checkpoint_transform: CheckpointTransform,
+        checkpoint_transform: CheckpointTransform | None = None,
+        store_time_checkpoint_transform: StoreTimeCheckpointTransform | None = None,
         events: list[Event],
         expected_statuses: set[SessionStatus] | None = None,
         expected_run_epoch: int | None = None,
         expected_transcript_cursor: int | None = None,
+        expected_latest_interaction_event_id: str | None = None,
     ) -> Session:
         return await self._publish_checkpoint_and_events(
             session_id,
             checkpoint_transform=checkpoint_transform,
+            store_time_checkpoint_transform=store_time_checkpoint_transform,
             events=events,
             expected_statuses=expected_statuses,
             expected_run_epoch=expected_run_epoch,
             expected_transcript_cursor=expected_transcript_cursor,
+            expected_latest_interaction_event_id=expected_latest_interaction_event_id,
             preserve_completion_result_publications=True,
         )
 
@@ -5362,6 +5356,15 @@ class InMemorySessionStore(
             preserve_completion_result_publications=False,
         )
 
+    def _require_latest_interaction_unlocked(
+        self, session_id: str, expected_event_id: str | None, *, write: str
+    ) -> None:
+        if expected_event_id is None:
+            return
+        latest = self._latest_interaction_event_records_by_sequence.get(session_id, [])
+        if not latest or latest[-1].event.id != expected_event_id:
+            raise SessionRunFenced(f"Session latest interaction changed before the {write}.")
+
     async def _publish_checkpoint_and_events(
         self,
         session_id: str,
@@ -5372,6 +5375,7 @@ class InMemorySessionStore(
         expected_statuses: set[SessionStatus] | None,
         expected_run_epoch: int | None,
         expected_transcript_cursor: int | None,
+        expected_latest_interaction_event_id: str | None = None,
         preserve_completion_result_publications: bool,
     ) -> Session:
         session_id, copied_events = session_event_rules._copy_session_event_batch(
@@ -5410,6 +5414,9 @@ class InMemorySessionStore(
                     "Session source transcript cursor is stale: expected "
                     f"{expected_transcript_cursor}, current {current_cursor}."
                 )
+            self._require_latest_interaction_unlocked(
+                session_id, expected_latest_interaction_event_id, write="checkpoint publication"
+            )
             current = self._checkpoints.get(session_id)
             callback_session = session.model_copy(deep=True)
             callback_checkpoint = checkpoint_preservation._copy_checkpoint_for_transform(

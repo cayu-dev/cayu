@@ -2727,12 +2727,37 @@ Otherwise the mismatch is refused before any claim, with one profile-rejection e
 a stop decided while a model call was in flight, or whose completed answer was not yet
 published, still needs the original profile, and so does a stop that recorded only an
 interruption marker. A stop decided after the turn's interaction had closed, for example
-just before a queued on-idle message was delivered, is refused too. Only the run epoch
-that decided it can publish it, and a recovery claim replaces that epoch. Recovery
-refuses this stop with the original profile as well. `execution_environment` includes
-the Agent's own `execution_requirements` even without an environment: changing
-`required_executables` in the same deploy refuses the stop. `effect_authority` may differ. Dropping a tool
-changes it, and it also covers whether the environment has a vault or credential proxy
+just before a queued on-idle message was delivered, needs the original profile too. With
+that profile, recovery publishes it under its own claim and epoch, with no second
+interaction event, and the queued messages wait for the next continuation. While the
+session's linked task is open, `reconcile_orphaned_sessions` leaves the session alone;
+`recover_incomplete_session` and `recover_abandoned_sessions` still publish the stop. If
+the session's latest interaction event is not the close that the stop recorded, recovery
+is refused before any claim. If the closed turn's workspace binding still has to copy its
+work back, recovery does that first, under the same claim, and reports
+`repaired_workspace_finalization`. If the copy-back fails, recovery reports `failed` and
+publishes nothing: the session stays `interrupting`, `resume` is refused and the work stays
+in the bound workspace. Once the cause is gone, any later recovery in a new process
+finishes both, and `resume` runs that recovery itself. A copy-back whose completion event is
+already stored is never repeated, even if the worker died before it cleared its
+`pending_completion_finalization` marker: recovery only clears the marker. A process that
+finishes this copy-back in the retry it kept, in the cleanup of a failed worker or an
+aborted recovery, or by resuming a disposal stores
+`environment.binding.finalize_completed` too, before the marker is cleared. That event
+has only the binding generation and the outcomes. In a process where the session's
+environment is not registered, every recovery path refuses this stop before any claim,
+including the one for a task whose lease expired, an orphan sweep, `close_session` and
+`abandon_session`. One exception: once the stop's event is published, an orphan sweep and
+`close_session` still fail the session there if the store proves that no copy-back is
+owed. A repeated `interrupt_session` of a published stop is refused in every process
+while a copy-back is owed. With `source_conflict_policy="overwrite"`, the default, the
+copy-back replaces a file that a person changed in the source meanwhile, however long ago
+the worker died.
+
+`execution_environment` includes the Agent's own
+`execution_requirements` even without an environment: changing `required_executables` in
+the same deploy refuses the stop. `effect_authority` may differ. Dropping a tool changes
+it, and it also covers whether the environment has a vault or credential proxy
 and its runner authority, so a change there does not refuse the stop. The session's
 Agent, provider and environment must still be registered. Removing a deferred resource
 or a pending allocation needs no dropped tool: its factory request then carries the
@@ -4190,6 +4215,21 @@ guard is not safe.
 `publish_checkpoint_and_events_with_store_time(...)` applies that same boundary
 to lease-bearing checkpoint/event publications without creating a terminal
 operation record.
+`publish_checkpoint_and_events(...)` accepts an optional
+`expected_latest_interaction_event_id`. A custom store that declares
+`terminal_interaction_publication_version = 2` must compare it with the session's latest
+interaction event inside the same transaction, and raise `SessionRunFenced` before writing
+anything when they differ. It must also accept `store_time_checkpoint_transform` in place
+of `checkpoint_transform`, and pass that transform the transaction's own time. Recovery
+uses it to refuse the write once its claim has expired. A store on version 1 never
+receives either argument: recovery then reads the latest interaction event just before the
+write, which is not atomic, and checks its claim through
+`publish_checkpoint_and_events_with_store_time(...)`. Every
+store that publishes terminal interaction decisions must also return the stored receipt of
+an interaction's close, which recovery reads to find a workspace copy-back that a stopped
+turn still owes. Without that receipt, recovery refuses such a stop before it claims the
+session, if the session has an environment. A repeated `interrupt_session` still finishes a
+published one there, unless a `pending_completion_finalization` marker is left.
 
 Custom `SessionStore` implementations must also implement the interaction-admission transaction. `create(...)` and `transition_status_and_checkpoint(...)` accept optional interaction admission data and must persist the run-epoch claim, `interaction.started` side-effect handoff, and either attributed transcript messages or a private deferred source batch as one commit. First-interaction creation must persist the pending initial-authority marker in that same commit; when runtime-authenticated initial-transcript authority is present, its complete initial projection must be retained in the same private deferred record. The transition can instead name an existing open interaction when crash recovery must precede the admitted source batch. `replace_initial_transcript_messages(...)` materializes the ordered initial transcript and clears its authority marker without an externally visible intermediate form; its bounded `runtime_suffix_count` places runtime-owned acquisition markers after the exact admitted source segment while attributing both segments to the interaction, and a retained authenticated projection must match the complete replacement exactly. `materialize_deferred_interaction_input(...)` appends the source-only fallback used before terminalization while retaining that marker, and `load_deferred_interaction_input(...)` exposes a detached snapshot for complete export. These methods are required; a store that cannot provide their atomicity is not interaction-safe. Prerelease pending model/tool recovery state without an open interaction is rejected rather than migrated into the new lifecycle.
 
@@ -9630,10 +9670,23 @@ matching interaction terminal event and `session.failed` or `session.interrupted
 event, changes the session status, and atomically replaces the active decision
 with an immutable settled-winner receipt. If queued-input completion already
 closed the interaction, interruption instead commits the session event and
-settled winner before making terminal session status observable; restart recovery
+settled winner before making terminal session status observable. Both writes refuse the
+stop inside their transaction if another interaction event followed that close (the first
+one only in a store on publication version 2). Restart recovery
 finishes that remaining status transition without manufacturing a second
-interaction terminal. Provider-operation recovery may advance the session to the exact
-successor epoch, but the receipt continues to bind the source invocation epoch
+interaction terminal or session event. Only the run that decided the stop, or the
+recovery that holds the session's current claim, can publish the event. Both of a
+recovery's writes also refuse a claim that has expired by the store's clock, even if no
+other recovery has taken it yet. Once the event is
+durable, recovery makes the status transition with the stored event instead of building
+its own. A repeated `interrupt_session` can also make that transition, but only under the
+run epoch that decided the stop, while the session carries no recovery claim and while no
+workspace copy-back is owed; it does not run the after-interruption hooks or release a
+deferred environment, as recovery does. Once a
+recovery has claimed the session, the repeated call is refused until that recovery, or
+another one if it died, has finished the stop. A recovery that fails before it replaces the
+epoch removes its claim, and the call is allowed again. Provider-operation recovery may advance the
+session to the exact successor epoch, but the receipt continues to bind the source invocation epoch
 and profile. The receipt remains available for exact terminal replay until a
 typed successor admission atomically authenticates and retires it while binding
 the next invocation; an older settled winner can therefore never govern a later
@@ -9652,13 +9705,15 @@ terminal replay. A still-live task owner remains fenced and is not preempted.
 
 The paired terminal publication is a strengthened store boundary. A custom
 `SessionStore` participates only when its concrete class explicitly declares
-`terminal_interaction_publication_version = 1`, implements the atomic
+`terminal_interaction_publication_version` as 1 or 2, implements the atomic
 latest-interaction and provider-dispatch admission fences on its status/checkpoint
 transition, and commits the interaction event, session event, status change,
 active-to-settled decision transition, side-effect handoffs, and immutable
 transition receipt in one transaction. It also implements atomic checkpoint/event
 publication for the already-closed-interaction variant, where session event and
-winner settlement precede the separately fenced terminal status transition.
+winner settlement precede the separately fenced terminal status transition. Version 2,
+which the built-in stores declare, adds the latest-interaction check and the store-time
+transform to that publication.
 Merely accepting the optional publication arguments, inheriting a built-in
 implementation, or publishing the two events sequentially is not capability
 evidence. Because any task-linked invocation can reach this failure boundary,

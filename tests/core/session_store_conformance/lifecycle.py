@@ -1916,6 +1916,54 @@ def test_session_store_conformance_interrupt_transition_rejects_stale_latest_int
                     expected_latest_interaction_event_id=stale_event_id,
                 )
 
+            def published(_session, checkpoint):
+                return {**(checkpoint or {}), "published": True}
+
+            def note(event_id: str) -> Event:
+                return Event(
+                    id=f"{event_id}-{session_store_case[0]}",
+                    type=EventType.MODEL_STARTED,
+                    session_id=session_id,
+                )
+
+            with pytest.raises(SessionRunFenced, match="latest interaction changed"):
+                await store.publish_checkpoint_and_events(
+                    session_id,
+                    checkpoint_transform=published,
+                    events=[note("must-not-commit")],
+                    expected_latest_interaction_event_id=stale_event_id,
+                )
+            assert await store.load_checkpoint(session_id) == checkpoint_before
+            assert (await store.load_events(session_id))[-1].id == newer_event.id
+            await store.publish_checkpoint_and_events(
+                session_id,
+                checkpoint_transform=published,
+                events=[note("commits")],
+                expected_latest_interaction_event_id=newer_event.id,
+            )
+            store_times = []
+
+            def published_at(session, checkpoint, store_now):
+                store_times.append(store_now)
+                return published(session, checkpoint)
+
+            await store.publish_checkpoint_and_events(
+                session_id,
+                store_time_checkpoint_transform=published_at,
+                events=[note("commits-at")],
+                expected_latest_interaction_event_id=newer_event.id,
+            )
+            assert [type(store_time) for store_time in store_times] == [datetime]
+            with pytest.raises(TypeError):
+                await store.publish_checkpoint_and_events(
+                    session_id,
+                    checkpoint_transform=published,
+                    store_time_checkpoint_transform=published_at,
+                    events=[],
+                )
+            checkpoint_before = await store.load_checkpoint(session_id)
+            assert checkpoint_before is not None and checkpoint_before["published"] is True
+
             current = await store.load(session_id)
             assert current is not None
             assert current.instance_id == admitted.session.instance_id

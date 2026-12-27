@@ -32,8 +32,8 @@ def release_is_retained(owner: Any, *, claimed: bool = False) -> bool:
     The owner must have finished at least one cleanup attempt, have no other
     attempt running (``claimed`` means the caller's own attempt holds it), and
     have its failure evidence durable with no in-memory completion marker left
-    to clear: those are the runtime's own obligations, and retiring the owner
-    must not skip them.
+    to clear and no finished copy-back left to record: those are the runtime's
+    own obligations, and retiring the owner must not skip them.
     """
 
     if not (owner.cleanup_started and owner.cleanup_finished):
@@ -44,6 +44,7 @@ def release_is_retained(owner: Any, *, claimed: bool = False) -> bool:
         not owner.cleanup_release_safe
         or owner.pending_finalize_failure_event is not None
         or owner.pending_completion_marker_clear is not None
+        or owner.unrecorded_copy_back is not None
     ):
         return False
     registered = owner.registered_environment
