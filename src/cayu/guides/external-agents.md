@@ -492,6 +492,10 @@ run settles. A failed sandbox removal retains the live task and execution presen
 while cleanup retries. For an unleased run, the recovery helper can release that
 wait only after its supervisor callback proves quiescence. Deadline expiry fails the task; operator interruption stops the
 harness and cancels that task while its worker continues accepting other jobs.
+Only cancelling your own call raises `CancelledError` from `run_external_agent`: it is raised
+once, after the run has settled, also when the cleanup failed first. A run that its operator,
+its task, its access or a recovery stopped raises `ExternalAgentError`. The adapter and event
+sinks see the context variables of your call; what they set there stays inside the run.
 A run whose task was asked to stop (`cayu task cancel`) launches no CLI. If the CLI is
 already running, the gateway answers its next model call with a 403 and its next
 native-tool call isn't run. The run then ends `interrupted` and raises

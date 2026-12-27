@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
+from typing import Any, TypeVar
 from weakref import WeakKeyDictionary
 
 from cayu.budgets.base import BudgetLimit
+from cayu.deadlines import deadline_owned_through
 from cayu.external_agents.base import ExternalAgentContext, ExternalAgentError
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -20,18 +24,75 @@ class ExternalRunAuthority:
     quiesced: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass
+class RunTask:
+    """Who asked the task of one external run to stop.
+
+    A run has a task of its own, so its own stops never reach the task that called it: what
+    arrives there is the caller's.
+    """
+
+    #: The first stop that the run sent itself or its operator sent, by its message.
+    own_stop: str | None = None
+    caller_cancelled: bool = False
+    #: The run writes down how it ended. A stop is noted, and no longer interrupts it.
+    ending: bool = False
+
+
 _runs: WeakKeyDictionary = WeakKeyDictionary()
-_stop_requests: WeakKeyDictionary = WeakKeyDictionary()
+_own_tasks: WeakKeyDictionary[asyncio.Task, RunTask] = WeakKeyDictionary()
 
 
-def cancel_run_once(session, targets: Iterable[asyncio.Task], *, message: str) -> None:
-    """Deliver one run-owned stop to each target; caller cancellation stays separate."""
-    identity = (session.id, session.instance_id, session.run_epoch)
+def cancel_run_once(
+    targets: Iterable[asyncio.Task], *, message: str, stopped_too: bool = False
+) -> None:
+    """Stop external runs by their own tasks; only the first stop of a run is noted.
+
+    A run that already stops isn't cancelled again, which would cut its adapter's cleanup
+    short. With ``stopped_too`` it is, for a caller that knows its process is gone: the
+    cleanup may wait for that process. The first stop stays the reason it ended.
+    """
+
     for target in targets:
-        if _stop_requests.get(target) == identity:
+        run = _own_tasks.get(target)
+        if run is None or (run.own_stop is not None and not stopped_too):
             continue
-        _stop_requests[target] = identity
-        target.cancel(message)
+        run.own_stop = run.own_stop or message
+        if not run.ending and (stopped_too or not run.caller_cancelled):
+            target.cancel(message)
+
+
+async def in_a_task_of_its_own(operation: Callable[[RunTask], Coroutine[Any, Any, _T]]) -> _T:
+    """Run one external run to its end, and raise the caller's cancellation after it.
+
+    Whatever the run made of the cancellation, a failed cleanup included, the caller gets it
+    back once. Nothing else that stops the run cancels the caller.
+    """
+
+    async def owned(run: RunTask) -> _T:
+        with deadline_owned_through(caller):
+            return await operation(run)
+
+    run = RunTask()
+    caller = asyncio.current_task()
+    task = asyncio.create_task(owned(run))
+    _own_tasks[task] = run
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as exc:
+            cancellation = cancellation or exc
+            run.caller_cancelled = True
+            if not run.ending:
+                task.cancel()  # Each time: a cleanup that hangs may need the second one.
+    if cancellation is not None:
+        if not task.cancelled():
+            task.exception()  # The run stored it; the caller asked to leave.
+        raise cancellation
+    if task.cancelled():
+        raise ExternalAgentError("External run was cancelled, and not by its caller.")
+    return task.result()
 
 
 def register_run(app, session, context, budget_limits) -> ExternalRunAuthority:

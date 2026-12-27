@@ -8,7 +8,11 @@ import pytest
 from cayu import CayuApp, RunRequest
 from cayu.budgets import BudgetLimit, ModelPrice, PriceBook
 from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
-from cayu.external_agents.base import ExternalAgentBudgetExceeded, ExternalAgentEvent
+from cayu.external_agents.base import (
+    ExternalAgentBudgetExceeded,
+    ExternalAgentError,
+    ExternalAgentEvent,
+)
 from cayu.external_agents.recording import run_external_agent
 from cayu.external_agents.tools import CayuToolBridge, ExternalPermissionTool
 from cayu.sessions import InterruptSessionRequest
@@ -303,7 +307,7 @@ def test_external_stop_joins_adapter_cleanup_and_settles_task(operator):
         await asyncio.wait_for(cleaning.wait(), 5)
         assert not operation.done()
         release.set()
-        with pytest.raises(asyncio.CancelledError if operator else ExecutionDeadlineExceeded):
+        with pytest.raises(ExternalAgentError if operator else ExecutionDeadlineExceeded):
             await operation
         assert adapter.closed
         (task,) = await app.task_store.list_tasks(TaskQuery())
@@ -482,8 +486,6 @@ def test_external_bridge_preserves_native_mcp_manifest_policy(allow):
 
 
 def test_setup_failure_settles_implicitly_owned_task_and_protects_input(monkeypatch):
-    from cayu.external_agents import ExternalAgentError
-
     async def scenario():
         app = CayuApp(
             task_store=InMemoryTaskStore(),

@@ -202,14 +202,11 @@ def test_cancellation_during_cleanup_retries_settles_after_quiescence(
 
         async def retry():
             if deadline:
-                # Arm actual timer expiry only after cleanup owns the operation.
-                # A subsecond request deadline can expire during CI startup instead.
+                # The deadline passes only after cleanup owns the operation. No timer is left
+                # that could interrupt it, so the run has to look at its deadline.
+                assert not [timer for timer, _ in _TIMERS.get() if timer.when() is not None]
                 clock.wall += timedelta(seconds=3600)
                 clock.mono += 3600
-                timers = [timer for timer, _ in _TIMERS.get() if timer.when() is not None]
-                assert timers
-                for timer in timers:
-                    timer.reschedule(asyncio.get_running_loop().time())
             retrying.set()
             await release.wait()
 

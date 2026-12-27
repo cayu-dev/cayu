@@ -19,6 +19,7 @@ from cayu._resource_access_errors import ResourceAccessDenied
 from cayu._task_wait import (
     absorb_consumed_cancellation_delivery,
     consume_pending_task_cancellation,
+    join_tasks,
 )
 from cayu._validation import extract_durable_value_error
 from cayu.applications import CayuApp
@@ -44,7 +45,13 @@ from cayu.deadlines import (
     execution_deadline_scope,
 )
 from cayu.events import Event, EventType
-from cayu.external_agents._authority import cancel_run_once, register_run, release_run
+from cayu.external_agents._authority import (
+    RunTask,
+    cancel_run_once,
+    in_a_task_of_its_own,
+    register_run,
+    release_run,
+)
 from cayu.external_agents._cleanup import ExternalCleanupIncomplete, settle_external_cleanup
 from cayu.external_agents.base import (
     ExternalAgentAdapter,
@@ -80,6 +87,8 @@ from cayu.tasks.worker import complete_managed_task, fail_managed_task
 # the CLI starts, and a session's model doesn't change afterwards.
 CLI_DEFAULT_MODEL = "cli-default"
 _TASK_STOPPED = "External session ended because its task was asked to stop."
+_ACCESS_REVOKED = "External session access was revoked."
+_AUTHORITY_ENDED = "External session execution authority ended."
 
 
 class ExternalAgentRecorder:
@@ -321,10 +330,8 @@ class ExternalAgentRecorder:
                     },
                 )
                 self.pending_usage[observation.id] = event
-                await self.app.emit_event(event)
-                self.pending_usage.pop(observation.id)
+                await self._store_usage(observation.id, event)
                 self.seen[observation.id] = digest
-                self.usage_observed = True
             if check_after:
                 await self.check_budget()
         elif observation.kind == "text":
@@ -370,9 +377,19 @@ class ExternalAgentRecorder:
     async def settle_usage(self) -> None:
         async with self.usage_lock:
             for observation_id, event in tuple(self.pending_usage.items()):
-                await self.app.emit_event(event)
-                self.pending_usage.pop(observation_id)
-                self.usage_observed = True
+                await self._store_usage(observation_id, event)
+
+    async def _store_usage(self, observation_id: str, event: Event) -> None:
+        async def store() -> None:
+            await self.app.emit_event(event)
+            self.pending_usage.pop(observation_id)
+            self.usage_observed = True
+
+        # A stop that lands in the write must not leave the event both stored and pending.
+        # It is raised after the write and not sent again, so the adapter's cleanup runs whole.
+        write = asyncio.create_task(store())
+        await join_tasks((write,))
+        write.result()
 
     async def finish_text(self) -> None:
         safe = self.text_decoder.decode(self.text_stream.finish_complete(), final=True)
@@ -470,15 +487,17 @@ async def run_external_agent(
     if output_schema is not None:
         Draft202012Validator.check_schema(output_schema)
     try:
-        async with execution_deadline_scope(request.execution_deadline):
-            return await _run_external_agent(
+        return await in_a_task_of_its_own(
+            lambda run: _run_external_agent(
                 app,
                 request,
                 adapter,
+                run,
                 prompt=prompt,
                 output_schema=output_schema,
                 authorize=authorize,
             )
+        )
     except TimeoutError as exc:
         if "execution_deadline" in exc.__dict__:
             raise ExecutionDeadlineExceeded(request.execution_deadline, "external_agent") from exc
@@ -489,6 +508,7 @@ async def _run_external_agent(
     app: CayuApp,
     request: RunRequest,
     adapter: ExternalAgentAdapter,
+    run: RunTask,
     *,
     prompt: str,
     output_schema: dict[str, Any] | None,
@@ -508,12 +528,9 @@ async def _run_external_agent(
     access = AsyncExitStack()
     owner = asyncio.current_task()
     assert owner is not None
-    cancellations_before = owner.cancelling()
-    run_ended = stop_delivered = False
     context: ExternalAgentContext | None = None
 
     async def observe_interrupt() -> None:
-        nonlocal stop_delivered
         assert session is not None
         while True:
             await asyncio.sleep(0.1)
@@ -521,7 +538,7 @@ async def _run_external_agent(
                 if recorder is not None:
                     await recorder.require_access()
             except ResourceAccessDenied:
-                cancel_run_once(session, (owner,), message="External session access was revoked.")
+                cancel_run_once((owner,), message=_ACCESS_REVOKED)
                 return
             current = await app.session_store.load(session_id)
             if current is not None and current.status is SessionStatus.COMPLETED:
@@ -532,19 +549,14 @@ async def _run_external_agent(
                 or current.run_epoch != session.run_epoch
                 or current.status is not SessionStatus.RUNNING
             ):
-                cancel_run_once(
-                    session, (owner,), message="External session execution authority ended."
-                )
+                cancel_run_once((owner,), message=_AUTHORITY_ENDED)
                 return
             if _enclosing_task_cancellation_requested():
                 if context is not None and context.model_request_lock.locked():
                     # A model call or tool the gateway admitted finishes and is accounted.
                     continue
                 # Nobody can refuse the calls a CLI makes by itself, so its run ends.
-                if not run_ended:
-                    delivered = owner.cancelling()
-                    cancel_run_once(session, (owner,), message=_TASK_STOPPED)
-                    stop_delivered = owner.cancelling() > delivered
+                cancel_run_once((owner,), message=_TASK_STOPPED)
                 return
 
     async def stop_monitor() -> None:
@@ -555,126 +567,134 @@ async def _run_external_agent(
             monitor = None
 
     try:
-        request.execution_deadline.require_admission("external session setup")
-        if implicit_task:
-            await app.create_task(
-                TaskCreate(
-                    task_id=task_id,
-                    session_id=session_id,
-                    type="external_agent",
-                    input={"agent": adapter.name},
-                )
-            )
-        task = await app.task_store.load_task(task_id)
-        if task is not None and (task.retry_series is not None or task.work_contract is not None):
-            raise ValueError(
-                "External agents require an ordinary task without a retry series or work contract."
-            )
-        snapshot = await app.task_store.load_invocation_snapshot(task_id)
-        if snapshot is None:
-            raise ValueError("External task does not exist.")
-        request = run_request_with_task_invocation(request, snapshot)
-        request = request.model_copy(
-            update={"labels": request.labels or dict(snapshot.invocation.access_labels)}
-        )
-        if snapshot.invocation.resource_access is not None:
-            await access.enter_async_context(
-                execution_access(
-                    snapshot.invocation.resource_access,
-                    app.resource_access_policy,
-                    request.labels,
-                    store=app.session_store,
-                    session_id=session_id,
-                )
-            )
-        # Persist only protected input; the original prompt stays in the owned SDK call.
-        persisted = request.model_copy(
-            update={
-                "messages": [
-                    Message.model_validate(
-                        app._secret_redactor.redact_json(message.model_dump(mode="json"))
-                    )
-                    for message in (request.messages or [Message.text("user", prompt)])
-                ],
-                "metadata": app._secret_redactor.redact_json(request.metadata),
-            }
-        )
-        session = await app.session_store.create(
-            persisted,
-            identity=SessionIdentity(
-                provider_name=adapter.provider_name,
-                model=adapter.model or CLI_DEFAULT_MODEL,
-                runtime_name="external_agent",
-            ),
-        )
-        session = await app.session_store.transition_status(
-            session_id, from_statuses={SessionStatus.PENDING}, to_status=SessionStatus.RUNNING
-        )
-        _activate_owned_session_run_fence(session)
-        app._session_control.register_active_control_task(session_id, owner)
-        monitor = asyncio.create_task(observe_interrupt())
-        recorder = ExternalAgentRecorder(app, session, request)
-        attached = await app._session_tasks.start_task(
-            task_id=task_id,
-            session=session,
-            worker_id=request.task_worker_id,
-            lease_expires_at=request.task_lease_expires_at,
-        )
-        await app._session_control.execution_presence.ensure(session, task_id=attached.id)
-        await recorder.emit(EventType.SESSION_STARTED, {"external_agent": adapter.name})
-        await recorder.emit(EventType.TASK_STARTED, {"task_id": attached.id})
-        output: Any = None
-        completed = False
-        context = ExternalAgentContext(
-            session.id,
-            prompt,
-            request.execution_deadline,
-            output_schema,
-            authorize,
-            recorder.check_budget,
-            recorder.protect_secret,
-            lambda value: recorder.redactor.redact_json(value) != value,
-            recorder.record_model_usage,
-            recorder.claim_model_usage,
-        )
-        authority = register_run(app, session, context, request.budget_limits)
         async with execution_deadline_scope(request.execution_deadline):
-            request.execution_deadline.require_admission("external agent launch")
-            await recorder.check_budget()
-            await refuse_model_call_after_task_cancellation()
-            launched = True
-            async with aclosing(adapter.stream(context)) as stream:
-                async for observation in stream:
-                    # A raw event repeats what the CLI already did; it admits no work.
-                    if recorder.gateway_usage_authoritative and observation.kind != "raw":
-                        await recorder.check_budget()
-                        if (
-                            observation.kind == "usage"
-                            and observation.payload.get("cost_status") != "reported"
-                        ):
-                            continue
-                    already_recorded = observation.id in recorder.seen
-                    await recorder.record(observation)
-                    if observation.kind == "result" and not already_recorded:
-                        if completed:
-                            raise ExternalAgentError("External adapter returned multiple results.")
-                        completed = True
-                        output = recorder.redactor.redact_json(observation.payload.get("output"))
-            if not completed:
-                raise ExternalAgentError("External adapter exited without a result.")
-        await recorder.settle_usage()
-        if context.pending_model_usage:
-            raise ExternalAgentError("External run accounting requires reconciliation.")
-        if not recorder.usage_observed:
-            await recorder.record(ExternalAgentEvent("usage", {}, "runtime:missing-usage"))
-        await recorder.finish_text()
-        if output_schema is not None:
-            Draft202012Validator(output_schema).validate(output)
-        await join_cleanup(stop_monitor())
-        if _enclosing_task_cancellation_requested():
-            # The CLI may have made its result up after a refusal, and it can end before
-            # the observer looks. Either way the run ends as one that was stopped.
-            raise ExternalAgentError(_TASK_STOPPED)
+            request.execution_deadline.require_admission("external session setup")
+            if implicit_task:
+                await app.create_task(
+                    TaskCreate(
+                        task_id=task_id,
+                        session_id=session_id,
+                        type="external_agent",
+                        input={"agent": adapter.name},
+                    )
+                )
+            task = await app.task_store.load_task(task_id)
+            if task is not None and (
+                task.retry_series is not None or task.work_contract is not None
+            ):
+                raise ValueError(
+                    "External agents require an ordinary task without a retry series or work contract."
+                )
+            snapshot = await app.task_store.load_invocation_snapshot(task_id)
+            if snapshot is None:
+                raise ValueError("External task does not exist.")
+            request = run_request_with_task_invocation(request, snapshot)
+            request = request.model_copy(
+                update={"labels": request.labels or dict(snapshot.invocation.access_labels)}
+            )
+            if snapshot.invocation.resource_access is not None:
+                await access.enter_async_context(
+                    execution_access(
+                        snapshot.invocation.resource_access,
+                        app.resource_access_policy,
+                        request.labels,
+                        store=app.session_store,
+                        session_id=session_id,
+                    )
+                )
+            # Persist only protected input; the original prompt stays in the owned SDK call.
+            persisted = request.model_copy(
+                update={
+                    "messages": [
+                        Message.model_validate(
+                            app._secret_redactor.redact_json(message.model_dump(mode="json"))
+                        )
+                        for message in (request.messages or [Message.text("user", prompt)])
+                    ],
+                    "metadata": app._secret_redactor.redact_json(request.metadata),
+                }
+            )
+            session = await app.session_store.create(
+                persisted,
+                identity=SessionIdentity(
+                    provider_name=adapter.provider_name,
+                    model=adapter.model or CLI_DEFAULT_MODEL,
+                    runtime_name="external_agent",
+                ),
+            )
+            session = await app.session_store.transition_status(
+                session_id, from_statuses={SessionStatus.PENDING}, to_status=SessionStatus.RUNNING
+            )
+            _activate_owned_session_run_fence(session)
+            app._session_control.register_active_control_task(session_id, owner)
+            monitor = asyncio.create_task(observe_interrupt())
+            recorder = ExternalAgentRecorder(app, session, request)
+            attached = await app._session_tasks.start_task(
+                task_id=task_id,
+                session=session,
+                worker_id=request.task_worker_id,
+                lease_expires_at=request.task_lease_expires_at,
+            )
+            await app._session_control.execution_presence.ensure(session, task_id=attached.id)
+            await recorder.emit(EventType.SESSION_STARTED, {"external_agent": adapter.name})
+            await recorder.emit(EventType.TASK_STARTED, {"task_id": attached.id})
+            output: Any = None
+            completed = False
+            context = ExternalAgentContext(
+                session.id,
+                prompt,
+                request.execution_deadline,
+                output_schema,
+                authorize,
+                recorder.check_budget,
+                recorder.protect_secret,
+                lambda value: recorder.redactor.redact_json(value) != value,
+                recorder.record_model_usage,
+                recorder.claim_model_usage,
+            )
+            authority = register_run(app, session, context, request.budget_limits)
+            async with execution_deadline_scope(request.execution_deadline):
+                request.execution_deadline.require_admission("external agent launch")
+                await recorder.check_budget()
+                await refuse_model_call_after_task_cancellation()
+                launched = True
+                async with aclosing(adapter.stream(context)) as stream:
+                    async for observation in stream:
+                        # A raw event repeats what the CLI already did; it admits no work.
+                        if recorder.gateway_usage_authoritative and observation.kind != "raw":
+                            await recorder.check_budget()
+                            if (
+                                observation.kind == "usage"
+                                and observation.payload.get("cost_status") != "reported"
+                            ):
+                                continue
+                        already_recorded = observation.id in recorder.seen
+                        await recorder.record(observation)
+                        if observation.kind == "result" and not already_recorded:
+                            if completed:
+                                raise ExternalAgentError(
+                                    "External adapter returned multiple results."
+                                )
+                            completed = True
+                            output = recorder.redactor.redact_json(
+                                observation.payload.get("output")
+                            )
+                if not completed:
+                    raise ExternalAgentError("External adapter exited without a result.")
+            await recorder.settle_usage()
+            if context.pending_model_usage:
+                raise ExternalAgentError("External run accounting requires reconciliation.")
+            if not recorder.usage_observed:
+                await recorder.record(ExternalAgentEvent("usage", {}, "runtime:missing-usage"))
+            await recorder.finish_text()
+            if output_schema is not None:
+                Draft202012Validator(output_schema).validate(output)
+            await join_cleanup(stop_monitor())
+            if _enclosing_task_cancellation_requested():
+                # The CLI may have made its result up after a refusal, and it can end before
+                # the observer looks. Either way the run ends as one that was stopped.
+                raise ExternalAgentError(_TASK_STOPPED)
+        run.ending = True
         await app.session_store.append_transcript_messages(
             session.id, [Message.text("assistant", str(app._secret_redactor.redact_json(output)))]
         )
@@ -685,51 +705,35 @@ async def _run_external_agent(
         await _settle_task(app, attached, request, error=None)
         return ExternalAgentResult(session.id, attached.id, output)
     except BaseException as failure:
-        # From here on the observer's stop would only reach whoever awaits this run.
-        run_ended = True
-        stopped_by_observer = False
-        if stop_delivered and owner.cancelling() <= cancellations_before + 1:
-            # That stop was this run's own signal. Left pending, it would cancel the
-            # handler too, or its worker. A further request is the caller's.
-            stopped_by_observer = isinstance(failure, asyncio.CancelledError)
-            consume_pending_task_cancellation(preserve_requests=cancellations_before)
-            await absorb_consumed_cancellation_delivery()
-        if isinstance(failure, asyncio.CancelledError) and failure.args == (
-            "External session access was revoked.",
-        ):
-            failure = ResourceAccessDenied()
+        run.ending = True
+        # Joined cleanup leaves the request pending again. It has been heard, and this task
+        # has nobody above it who waits for it.
+        consume_pending_task_cancellation()
+        await absorb_consumed_cancellation_delivery()
         if isinstance(failure, ExternalCleanupIncomplete) and authority is not None:
-
-            async def retain_cleanup(cleanup_failure=failure) -> None:
-                if recorder is not None:
-                    with suppress(Exception):
-                        await recorder.emit(
-                            "custom.external_agent.cleanup_pending", {"external_agent": True}
-                        )
-                await settle_external_cleanup(cleanup_failure, authority.quiesced)
-
-            try:
-                await join_cleanup(retain_cleanup())
-            except asyncio.CancelledError as cancellation:
-                # Cleanup has joined before join_cleanup restores cancellation.
-                # Retain it through terminal settlement as for adapter cancellation.
-                failure = cancellation
-                stopped_by_observer = False
-                if cancellation.args == ("External session access was revoked.",):
-                    failure = ResourceAccessDenied()
+            if recorder is not None:
+                with suppress(Exception):
+                    await recorder.emit(
+                        "custom.external_agent.cleanup_pending", {"external_agent": True}
+                    )
+            await settle_external_cleanup(failure, authority.quiesced)
+            if request.execution_deadline.expired:
+                failure = ExecutionDeadlineExceeded(request.execution_deadline, "cleanup")
+                failure.__dict__["execution_deadline"] = request.execution_deadline.inspection()
+        # Whatever the adapter made of it, a stop that was sent by now is what ended the run.
+        own_stop = run.own_stop
+        stopped = own_stop is not None or isinstance(failure, asyncio.CancelledError)
+        if own_stop == _ACCESS_REVOKED:
+            failure = ResourceAccessDenied()
         operator_interrupted = False
         # The CLI may also have ended by itself after the gateway refused its call.
-        # A cancellation from the caller stays the caller's.
         task_stopped = (
             _enclosing_task_cancellation_requested()
             and not request.execution_deadline.expired
-            and (not isinstance(failure, asyncio.CancelledError) or stopped_by_observer)
+            and (not stopped or own_stop == _TASK_STOPPED)
+            and not run.caller_cancelled
         )
-        if (
-            recorder is not None
-            and recorder.budget_exhausted
-            and not isinstance(failure, asyncio.CancelledError)
-        ):
+        if recorder is not None and recorder.budget_exhausted and not stopped:
             failure = ExternalAgentBudgetExceeded("External agent budget cannot admit more work.")
 
         async def settle(exc: BaseException = failure) -> None:
@@ -766,7 +770,11 @@ async def _run_external_agent(
             cancelled = (
                 operator_interrupted
                 or task_stopped
-                or (isinstance(exc, asyncio.CancelledError) and not expired)
+                or (
+                    not expired
+                    and own_stop != _ACCESS_REVOKED
+                    and (stopped or run.caller_cancelled)
+                )
             )
             if current is not None:
                 await app.session_store.transition_status(
@@ -836,20 +844,26 @@ async def _run_external_agent(
                         await app.task_store.fail_task(task_id, error)
 
         try:
-            await join_cleanup(settle())
+            await settle()
         except BaseException as settlement_error:
-            if isinstance(failure, asyncio.CancelledError):
-                raise failure from None
-            raise ExternalAgentError(
-                f"External cleanup failed ({type(settlement_error).__name__})."
-            ) from None
-        if operator_interrupted and (
-            request.task_worker_id is not None or not isinstance(failure, asyncio.CancelledError)
-        ):
+            if not stopped:
+                raise ExternalAgentError(
+                    f"External cleanup failed ({type(settlement_error).__name__})."
+                ) from None
+        if stopped and own_stop is None:
+            raise failure from None
+        if operator_interrupted:
             raise ExternalAgentError("External session was interrupted by its operator.") from None
         if task_stopped:
             raise ExternalAgentError(_TASK_STOPPED) from None
-        if isinstance(failure, (asyncio.CancelledError, ExternalAgentError)):
+        if own_stop is not None and own_stop != _ACCESS_REVOKED:
+            raise ExternalAgentError(own_stop) from None
+        if type(failure) is ExecutionDeadlineExceeded:
+            cause = failure.__cause__
+            if cause is not None:
+                cause.__context__ = None  # What the adapter was handling may hold guest text.
+            raise failure from cause
+        if isinstance(failure, ExternalAgentError):
             raise failure from None
         raise ExternalAgentError(f"External harness failed ({type(failure).__name__}).") from None
     finally:

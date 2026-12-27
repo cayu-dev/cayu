@@ -886,6 +886,23 @@ _T = TypeVar("_T")
 
 
 @contextmanager
+def deadline_owned_through(waiter: asyncio.Task[Any] | None) -> Iterator[None]:
+    """Let the current task count as the deadline's owner when ``waiter`` is.
+
+    For a task whose waiter passes its own cancellation on. A scope in it then arms no
+    second timer for the waiter's boundary, which would cancel the same work twice.
+    """
+    if waiter is None or _OWNER.get() is not waiter:
+        yield
+        return
+    token = _OWNER.set(asyncio.current_task())
+    try:
+        yield
+    finally:
+        _OWNER.reset(token)
+
+
+@contextmanager
 def _retain_event_inner_deadline(deadline: ExecutionDeadline) -> Iterator[None]:
     """Retain an independent stream bound without changing timer ownership."""
     token = _TASK_EVENT_INNER.set(

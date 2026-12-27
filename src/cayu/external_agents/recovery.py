@@ -8,7 +8,7 @@ from hashlib import sha256
 
 from cayu.applications import CayuApp
 from cayu.events import Event, EventType
-from cayu.external_agents._authority import confirm_quiescence
+from cayu.external_agents._authority import cancel_run_once, confirm_quiescence
 from cayu.external_agents.environment import join_cleanup
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.event_queries import EventQuery
@@ -94,8 +94,9 @@ async def recover_external_agent_run(
         await quiesce(session)
         confirm_quiescence(app, session)
         targets = tuple(app._session_control._interrupt_targets(session_id))
-        for target in targets:
-            target.cancel("External harness quiesced for recovery.")
+        cancel_run_once(
+            targets, message="External harness quiesced for recovery.", stopped_too=True
+        )
         await asyncio.gather(*targets, return_exceptions=True)
         current = await app.session_store.load(session_id)
         if current is None or (current.instance_id, current.run_epoch) != (
@@ -117,7 +118,20 @@ async def recover_external_agent_run(
                 ),
             )
         )
-        if current.status in {
+        # A run that lived until now wrote its own last event, and its usage before that.
+        interrupted_id = f"external-crash-interrupt-{session.instance_id}-{session.run_epoch}"
+        ended = [
+            record
+            for record in await app.session_store.query_events(
+                EventQuery(
+                    session_id=session_id,
+                    event_types=(EventType.SESSION_INTERRUPTED, EventType.SESSION_FAILED),
+                    limit=2,
+                )
+            )
+            if record.event.id != interrupted_id
+        ]
+        if not ended and current.status in {
             SessionStatus.PENDING,
             SessionStatus.RUNNING,
             SessionStatus.INTERRUPTING,
@@ -145,18 +159,19 @@ async def recover_external_agent_run(
             SessionStatus.INTERRUPTING,
             SessionStatus.INTERRUPTED,
         }:
-            await publish(
-                Event(
-                    id=f"external-crash-interrupt-{session.instance_id}-{session.run_epoch}",
-                    type=EventType.SESSION_INTERRUPTED,
-                    session_id=session_id,
-                    agent_name=session.agent_name,
-                    payload={
-                        "external_agent": True,
-                        "reason": "supervisor_recovered_external_harness",
-                    },
+            if not ended:
+                await publish(
+                    Event(
+                        id=interrupted_id,
+                        type=EventType.SESSION_INTERRUPTED,
+                        session_id=session_id,
+                        agent_name=session.agent_name,
+                        payload={
+                            "external_agent": True,
+                            "reason": "supervisor_recovered_external_harness",
+                        },
+                    )
                 )
-            )
             if current.status is not SessionStatus.INTERRUPTED:
                 current = await app.session_store.transition_status(
                     session_id, from_statuses={current.status}, to_status=SessionStatus.INTERRUPTED

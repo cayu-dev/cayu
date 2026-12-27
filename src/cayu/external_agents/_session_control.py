@@ -52,7 +52,6 @@ async def interrupt(
         from cayu.external_agents._authority import cancel_run_once
 
         cancel_run_once(
-            stored,
             app._session_control._interrupt_targets(stored.id),
             message="External session interruption requested.",
         )
