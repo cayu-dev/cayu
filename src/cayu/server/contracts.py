@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -19,6 +20,7 @@ from pydantic import (
     StrictInt,
     StrictStr,
     StringConstraints,
+    ValidatorFunctionWrapHandler,
     field_validator,
     model_validator,
 )
@@ -4081,6 +4083,27 @@ class PruneExpiredKnowledgeResponse(ApiBaseModel):
 ADD_KNOWLEDGE_TEXT_MAX_BYTES = 512 * 1024
 
 
+#: Why each knowledge date refuses a number; the server answers these messages as they are.
+KNOWLEDGE_DATE_ERRORS = {
+    name: f"{name} must be an ISO 8601 time with a timezone."
+    for name in ("valid_until", "observed_at")
+}
+
+
+def _written_time(
+    value: object, read: ValidatorFunctionWrapHandler, field_name: str
+) -> datetime | None:
+    """``value`` as Pydantic reads it, unless it read a number as seconds since 1970."""
+
+    parsed = read(value)
+    # Pydantic reads text as a date only when it starts like one, and else as a number.
+    if isinstance(value, int | float) or (
+        isinstance(value, str) and re.match(r"[0-9]{4}-[0-9]{2}-", value) is None
+    ):
+        raise ValueError(KNOWLEDGE_DATE_ERRORS[field_name])
+    return parsed
+
+
 class ApiKnowledgeBasisItem(ApiBaseModel):
     """One thing a knowledge entry rests on, as it was when observed."""
 
@@ -4102,6 +4125,13 @@ class ApiKnowledgeBasisItem(ApiBaseModel):
             "it is added."
         ),
     )
+
+    @field_validator("observed_at", mode="wrap")
+    @classmethod
+    def refuse_number_as_observed_at(
+        cls, value: object, read: ValidatorFunctionWrapHandler
+    ) -> datetime | None:
+        return _written_time(value, read, "observed_at")
 
     @field_validator("observed_at")
     @classmethod
@@ -4149,6 +4179,13 @@ class AddKnowledgeRequest(ApiBaseModel):
         if len(value.encode("utf-8")) > ADD_KNOWLEDGE_TEXT_MAX_BYTES:
             raise ValueError(f"text must be at most {ADD_KNOWLEDGE_TEXT_MAX_BYTES} UTF-8 bytes")
         return value
+
+    @field_validator("valid_until", mode="wrap")
+    @classmethod
+    def refuse_number_as_valid_until(
+        cls, value: object, read: ValidatorFunctionWrapHandler
+    ) -> datetime | None:
+        return _written_time(value, read, "valid_until")
 
 
 class AddKnowledgeResponse(ApiKnowledgeEntryBase):

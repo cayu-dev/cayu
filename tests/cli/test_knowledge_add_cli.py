@@ -15,7 +15,7 @@ from cayu import CayuApp
 from cayu.cli import main
 from cayu.knowledge.records import KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessScope
-from cayu.knowledge.search import KnowledgeQuery
+from cayu.knowledge.search import KnowledgeListQuery, KnowledgeQuery
 from cayu.server import ServerConfig, create_server
 from cayu.storage.memory import InMemoryKnowledgeStore
 
@@ -290,3 +290,67 @@ def test_add_refuses_a_malformed_basis_or_end_date(extra, message):
     )
     with pytest.raises(ValueError, match=message):
         knowledge_addition_body(args)
+
+
+def _add_until(agent, capsys, until: str) -> tuple[int, dict, list]:
+    """What adding a fact with that end date answered, and what the agent then holds."""
+
+    code, answered = _run(
+        capsys, "add", "Overflow fact.", "--label", "organization=acme", "--valid-until", until
+    )
+    listed = asyncio.run(
+        agent.list_entries(KnowledgeListQuery(), access_scope=KnowledgeAccessScope.privileged())
+    )
+    return code, answered, [item.entry.valid_until for item in listed.entries]
+
+
+@pytest.mark.parametrize(
+    "until",
+    ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"],
+    ids=["last", "first"],
+)
+def test_add_refuses_an_end_date_past_the_calendar(agent, capsys, until):
+    code, refused, held = _add_until(agent, capsys, until)
+    assert (code, held) == (1, [])
+    assert "`valid_until` is out of range" in refused["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "until",
+    [
+        "20260630120000Z",
+        "20260630101500Z",
+        "202606301200Z",
+        "20260630120000+0000",
+        "2026-06-30120000Z",
+        "2026-06-30T00:00:00Z\x00junk",
+        "20260630T13000Z",
+        "20260630T100Z",
+        "20260630T1015305Z",
+    ],
+    ids=["seconds", "quarter", "minutes", "offset", "extended", "nul", "five", "three", "seven"],
+)
+def test_add_refuses_an_end_date_it_would_misread(agent, capsys, until):
+    code, refused, held = _add_until(agent, capsys, until)
+    assert (code, held) == (1, [])
+    assert refused["error"]["message"] == "--valid-until must be an ISO 8601 time."
+
+
+@pytest.mark.parametrize(
+    ("until", "stored"),
+    [
+        ("20270630T130000Z", "2027-06-30T13:00:00+00:00"),
+        ("20270630T1300Z", "2027-06-30T13:00:00+00:00"),
+        ("2027-06-30T12:00:00+02", "2027-06-30T10:00:00+00:00"),
+        ("20270630", None),
+    ],
+    ids=["compact", "compact_minutes", "hour_offset", "digits"],
+)
+def test_add_still_reads_every_other_end_date_as_before(agent, capsys, until, stored):
+    code, answered, held = _add_until(agent, capsys, until)
+    if stored is None:
+        assert (code, held) == (1, [])
+        assert "--valid-until must include a timezone" in answered["error"]["message"]
+        return
+    assert code == 0, answered
+    assert [at.isoformat() for at in held] == [stored]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -23,9 +23,11 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeConfirmer,
     KnowledgeEntry,
+    KnowledgeStatus,
     current_knowledge_validity,
     knowledge_entry_payload_bytes,
 )
+from cayu.knowledge.search import KnowledgeListQuery
 from cayu.messages import Message, ToolResultPart
 from cayu.providers import ModelStreamEvent
 from cayu.sessions.outcomes import run_to_completion
@@ -165,6 +167,84 @@ def test_remember_knowledge_records_basis_and_valid_until() -> None:
     # The tool dates every item itself: when the note was written.
     assert [item.observed_at for item in entry.basis] == [entry.updated_at] * 2
     assert entry.valid_until == datetime(2026, 12, 31, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("field", ["expires_at", "valid_until", "last_confirmed_at"])
+def test_a_date_past_the_calendar_in_utc_is_refused(field) -> None:
+    hours = timedelta(hours=5)
+    for edge in (
+        datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(-hours)),
+        datetime(1, 1, 1, tzinfo=timezone(hours)),
+    ):
+        with pytest.raises(ValueError, match=f"`{field}` is out of range"):
+            KnowledgeIndexRequest(text="t", **{field: edge})
+        with pytest.raises(ValueError, match=f"`{field}` is out of range"):
+            KnowledgeEntry(id="e", text="t", **{field: edge})
+
+
+def _remember_until(until: object):
+    """The result of remembering a fact with that end date, and the dates then stored."""
+
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+        result = await RememberKnowledgeTool().run(
+            _context(store), {"text": "Overflow fact.", "valid_until": until}
+        )
+        listed = await store.list_entries(KnowledgeListQuery(statuses=list(KnowledgeStatus)))
+        return result, [item.entry.valid_until for item in listed.entries]
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "until",
+    ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"],
+    ids=["last", "first"],
+)
+def test_remember_knowledge_refuses_a_date_past_the_calendar(until) -> None:
+    refused, held = _remember_until(until)
+    assert (refused.is_error, held) == (True, [])
+    assert "Tool argument `valid_until` is out of range" in refused.content
+
+
+@pytest.mark.parametrize(
+    "until",
+    [
+        "20260630120000Z",
+        "20260630101500Z",
+        "202606301200Z",
+        "20260630120000+0000",
+        "2026-06-30120000Z",
+        "2026-06-30T00:00:00Z\x00junk",
+        "20260630T13000Z",
+        "20260630T100Z",
+        "20260630T1015305Z",
+    ],
+    ids=["seconds", "quarter", "minutes", "offset", "extended", "nul", "five", "three", "seven"],
+)
+def test_remember_knowledge_refuses_a_date_it_would_misread(until) -> None:
+    refused, held = _remember_until(until)
+    assert (refused.is_error, held) == (True, [])
+    assert "Tool argument `valid_until` must be an ISO 8601 date-time." in refused.content
+
+
+def test_remember_knowledge_still_reads_every_other_date_as_before() -> None:
+    for until, stored in {
+        "20270630T130000Z": datetime(2027, 6, 30, 13, tzinfo=UTC),
+        "20270630T1300Z": datetime(2027, 6, 30, 13, tzinfo=UTC),
+        "20270630T130000125Z": datetime(2027, 6, 30, 13, 0, 0, 125000, tzinfo=UTC),
+        "2027-06-30T12:00:00+02": datetime(2027, 6, 30, 10, tzinfo=UTC),
+    }.items():
+        result, held = _remember_until(until)
+        assert not result.is_error, result.content
+        assert held == [stored]
+    for until, said in (
+        ("20270630", "must include a timezone"),
+        (20270630, "must be a date-time string"),
+    ):
+        refused, held = _remember_until(until)
+        assert (refused.is_error, held) == (True, [])
+        assert f"Tool argument `valid_until` {said}" in refused.content
 
 
 def test_remember_knowledge_can_require_a_basis() -> None:

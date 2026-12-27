@@ -17,6 +17,7 @@ from cayu._validation import (
     canonical_durable_json_bytes,
     copy_json_value,
     copy_label_map,
+    parse_iso_time,
     require_clean_nonblank,
     require_durable_clean_nonblank,
     require_finite,
@@ -4471,12 +4472,17 @@ def _optional_datetime_arg(args: dict, key: str) -> datetime | None:
     if type(value) is not str:
         raise ValueError(f"Tool argument `{key}` must be a date-time string.")
     try:
-        parsed = datetime.fromisoformat(value.strip())
+        parsed = parse_iso_time(value)
     except ValueError:
         raise ValueError(f"Tool argument `{key}` must be an ISO 8601 date-time.") from None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"Tool argument `{key}` must include a timezone.")
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        raise ValueError(
+            f"Tool argument `{key}` is out of range: in UTC it must be in years 1 to 9999."
+        ) from None
 
 
 def _optional_basis_args(args: dict, key: str) -> list[dict[str, Any]]:

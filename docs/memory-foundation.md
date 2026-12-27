@@ -1617,8 +1617,11 @@ another store's `read_confirmation` returns `None` and its `confirm_entry` raise
 item itself, when the note is written or the confirmation recorded.
 `cayu knowledge add` takes `--basis KIND REFERENCE [FINGERPRINT]` (repeatable) and
 `--valid-until`, and `POST /api/knowledge` takes `basis` and `valid_until`; an item added
-without `observed_at` was observed when it is added. A `LearningCandidate` takes `basis`
-and `valid_until` too, and the curator writes them on the entry it proposes (see
+without `observed_at` was observed when it is added. Each of these dates is an ISO 8601 time
+with a timezone, such as `2027-06-30T00:00:00Z`; the server answers 422 to a finite number,
+text that is only a number, a time without a timezone, or one that falls outside the years 1
+to 9999 in UTC. A `LearningCandidate` takes `basis` and `valid_until` too, and the curator
+writes them on the entry it proposes (see
 [Explicit reviewed knowledge curation](#explicit-reviewed-knowledge-curation)).
 
 When `remember_knowledge` is given text the store already knows, with a basis:

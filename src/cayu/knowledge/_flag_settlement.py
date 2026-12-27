@@ -378,7 +378,7 @@ async def revise_knowledge_entry(
     if dated:
         try:
             revised = replace(revised, valid_until=_aware_utc(valid_until, "valid_until"))
-        except (ValueError, OverflowError) as exc:
+        except ValueError as exc:
             raise KnowledgeSettlementRefused("invalid", str(exc)) from None
     if _is_replay(
         entry,

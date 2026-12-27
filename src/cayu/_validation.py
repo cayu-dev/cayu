@@ -648,11 +648,33 @@ def require_durable_clean_nonblank(value: str, field_name: str) -> str:
     return require_clean_nonblank(require_durable_text(value, field_name), field_name)
 
 
+#: The ISO 8601 date forms `datetime.fromisoformat` reads, and what may follow one: nothing, or
+#: a time, but not one of 3, 5 or 7 digits without colons, whose last digit it would drop.
+_ISO_DATE = re.compile(
+    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}|[0-9]{4}-W[0-9]{2}(?:-[0-9])?|[0-9]{4}W[0-9]{2,3})"
+    r"(?:[Tt _](?!(?:[0-9]{3}|[0-9]{5}|[0-9]{7})(?![0-9:]))|\Z)"
+)
+
+
+def parse_iso_time(value: str) -> datetime:
+    """``value`` read by `datetime.fromisoformat`, or ``ValueError`` where that misreads it.
+
+    It takes any character for the one between date and time, so `20260630120000Z` loses a
+    digit and becomes 20:00. It drops the last digit of `T13000Z`, and ignores what follows a
+    NUL.
+    """
+
+    value = value.strip()
+    if _ISO_DATE.match(value) is None or "\x00" in value:
+        raise ValueError("Not an ISO 8601 time.")
+    return datetime.fromisoformat(value)
+
+
 def require_zoned_time(value: str, field_name: str) -> datetime:
     """``value``, an ISO 8601 time with a timezone, as a person or a client writes one."""
 
     try:
-        parsed = datetime.fromisoformat(value.strip())
+        parsed = parse_iso_time(value)
     except ValueError:
         raise ValueError(f"{field_name} must be an ISO 8601 time.") from None
     if parsed.tzinfo is None or parsed.utcoffset() is None:

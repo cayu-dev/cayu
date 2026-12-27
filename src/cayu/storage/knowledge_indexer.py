@@ -28,6 +28,7 @@ from cayu.knowledge.records import (
     KnowledgeEntry,
     KnowledgeStatus,
     KnowledgeVisibility,
+    _aware_utc,
     _next_knowledge_revision,
     _require_validity_not_future,
     copy_knowledge_basis,
@@ -170,11 +171,7 @@ class KnowledgeIndexRequest(BaseModel):
     @field_validator("expires_at", "valid_until", "last_confirmed_at")
     @classmethod
     def validate_expires_at(cls, value: datetime | None, info) -> datetime | None:
-        if value is None:
-            return None
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError(f"`{info.field_name}` must be timezone-aware.")
-        return value.astimezone(UTC)
+        return _aware_utc(value, info.field_name)
 
     @field_validator(
         "entry_text_max_bytes",

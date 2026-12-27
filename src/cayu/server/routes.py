@@ -288,6 +288,7 @@ from cayu.server.contracts import (
     BOUNDED_STREAMING_ENDPOINT_RESPONSES,
     CAUSAL_BUDGET_SUMMARY_ENDPOINT_RESPONSES,
     HUMAN_ATTENTION_ENDPOINT_RESPONSES,
+    KNOWLEDGE_DATE_ERRORS,
     MAX_CAPTURED_EVALUATION_REQUEST_BYTES,
     MAX_CONTROL_PLANE_METADATA_BYTES,
     MAX_CONTROL_PLANE_METADATA_MEMBERS,
@@ -738,9 +739,9 @@ class _BoundedPrivateJsonBodyRoute(_ControlPlaneRoute):
             try:
                 response = await route_handler(bounded_request)
             except RequestValidationError as exc:
-                size_detail = _authored_size_error(exc)
-                if size_detail is not None:
-                    return _private_no_store_error_response(422, size_detail)
+                authored = _authored_error(exc)
+                if authored is not None:
+                    return _private_no_store_error_response(422, authored)
                 named = invalid_parameters_response(exc)
                 if named is not None:
                     return named
@@ -909,8 +910,8 @@ _AUTHORED_SIZE_ERROR_PREFIXES = (
 )
 
 
-def _authored_size_error(error: RequestValidationError) -> str | None:
-    """Return a server-authored size message; never echoes the rejected value."""
+def _authored_error(error: RequestValidationError) -> str | None:
+    """Return a server-authored size or date message; never echoes the rejected value."""
 
     for item in error.errors():
         message = item.get("msg")
@@ -918,6 +919,8 @@ def _authored_size_error(error: RequestValidationError) -> str | None:
             continue
         message = message.removeprefix("Value error, ")
         if message.startswith(_AUTHORED_SIZE_ERROR_PREFIXES) and message.endswith(" bytes."):
+            return message
+        if message in KNOWLEDGE_DATE_ERRORS.values():
             return message
     return None
 

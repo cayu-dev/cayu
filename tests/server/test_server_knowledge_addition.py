@@ -382,3 +382,96 @@ def test_a_store_that_requires_a_basis_refuses_additions_without_one_and_edits_o
         )
         assert edited.status_code == 200, edited.text
         assert edited.json()["revision"] == 2
+
+
+def _dated(field: str, given: object) -> dict:
+    """An addition whose ``field`` is ``given``."""
+
+    if field == "valid_until":
+        return {"text": "Rate fact 0.", "valid_until": given}
+    source = {"kind": "file", "reference": "rates.md", "observed_at": given}
+    return {"text": "Rate fact 0.", "basis": [source]}
+
+
+def _add_dated(field: str, given: object) -> tuple[int, object, str | None]:
+    """The status and ``detail`` of that addition, and the date it stored."""
+
+    scope = KnowledgeAccessScope.privileged()
+    store = InMemoryKnowledgeStore(access_scope=scope)
+    with _client(store, scope) as client:
+        answered = client.post("/api/knowledge", json=_dated(field, given))
+        if answered.status_code != 200:
+            assert client.get("/api/knowledge").json()["entries"] == []
+            return answered.status_code, answered.json()["detail"], None
+        entry = asyncio.run(store.get_entry(answered.json()["entry_id"]))
+    assert entry is not None
+    stored = entry.valid_until if field == "valid_until" else entry.basis[0].observed_at
+    assert stored is not None
+    return 200, None, stored.isoformat()
+
+
+@pytest.mark.parametrize(
+    ("field", "given"),
+    [
+        ("valid_until", "9999-12-31T23:59:59-05:00"),
+        ("valid_until", "0001-01-01T00:00:00+05:00"),
+        ("observed_at", "0001-01-01T00:00:00+05:00"),
+    ],
+    ids=["valid_until-last", "valid_until-first", "observed_at-first"],
+)
+def test_an_added_entry_refuses_a_date_past_the_calendar(field, given):
+    status, detail, _ = _add_dated(field, given)
+    assert status == 422
+    assert f"`{field}` is out of range" in str(detail)
+
+
+@pytest.mark.parametrize("field", ["valid_until", "observed_at"])
+@pytest.mark.parametrize(
+    "given",
+    [
+        "20270630",
+        20270630,
+        "20260630",
+        20260630,
+        "-1782777600.5",
+        1782777600.5,
+        "1.5e-3",
+        0,
+        "4102444800",
+        4102444800,
+    ],
+    ids=[
+        "exact",
+        "exact_number",
+        "day",
+        "day_number",
+        "fraction",
+        "float",
+        "exponent",
+        "zero",
+        "future",
+        "future_number",
+    ],
+)
+def test_an_added_entry_refuses_a_number_as_a_date(field, given):
+    status, detail, _ = _add_dated(field, given)
+    assert (status, detail) == (422, f"{field} must be an ISO 8601 time with a timezone.")
+
+
+@pytest.mark.parametrize("field", ["valid_until", "observed_at"])
+def test_an_added_entry_still_reads_every_other_date_as_before(field):
+    for given, stored in {
+        "2026-06-30T00:00:00Z": "2026-06-30T00:00:00+00:00",
+        "2026-06-30t00:00:00z": "2026-06-30T00:00:00+00:00",
+        "2026-06-30T02:00:00+02:00": "2026-06-30T00:00:00+00:00",
+        "2026-06-29 19:00:00.5\u22120500": "2026-06-30T00:00:00.500000+00:00",
+        "0001-01-01T00:00:00Z": "0001-01-01T00:00:00+00:00",
+    }.items():
+        assert _add_dated(field, given) == (200, None, stored), given
+
+    status, detail, _ = _add_dated(field, "2026-06-30T00:00:00")
+    assert status == 422
+    assert f"`{field}` must be timezone-aware" in str(detail)
+    for given in ("20260630T000000Z", "20260630120000Z", "2026-06-30T10Z", "soon", True, 10**20):
+        status, detail, _ = _add_dated(field, given)
+        assert (status, detail) == (422, "Invalid control-plane request."), given

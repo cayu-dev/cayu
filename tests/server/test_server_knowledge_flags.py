@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -945,6 +946,93 @@ def test_a_date_is_read_as_the_command_reads_it(given, said):
     with pytest.raises(ValueError) as refused:
         knowledge_valid_until(str(given))
     assert str(refused.value) == said.replace("valid_until", "--valid-until")
+
+
+def _edit(edit: dict) -> tuple[int, str, dict]:
+    """The status and body of one edit, and the entry after it."""
+
+    with _client(InMemoryNoticeStore()) as client:
+        entry = _add(client, "Returns within 30 days.", "Returns policy")
+        answered = client.post(
+            f"/api/knowledge/{entry}/revise", json={"expected_revision": 1, **edit}
+        )
+        shown = client.get(f"/api/knowledge/kept/{entry}").json()
+    return answered.status_code, answered.text, shown
+
+
+def _observed(at: object) -> dict:
+    return {"basis": [{"kind": "file", "reference": "returns.md", "observed_at": at}]}
+
+
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        ("0001-01-01T00:00:00+05:00", "`observed_at` is out of range"),
+        ("20260630", "observed_at must be an ISO 8601 time with a timezone."),
+        (20260630, "observed_at must be an ISO 8601 time with a timezone."),
+        (1782777600.5, "observed_at must be an ISO 8601 time with a timezone."),
+        (4102444800, "observed_at must be an ISO 8601 time with a timezone."),
+    ],
+    ids=["first", "digits", "number", "float", "future_number"],
+)
+def test_an_edit_refuses_an_observation_past_the_calendar_or_a_number(given, said):
+    status, body, shown = _edit(_observed(given))
+    assert status == 422, body
+    assert said in body
+    assert (shown["revision"], shown["basis"]) == (1, [])
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "20260630120000Z",
+        "20260630101500Z",
+        "202606301200Z",
+        "20260630120000+0000",
+        "2026-06-30120000Z",
+        "2026-06-30T00:00:00Z\x00junk",
+        "20260630T13000Z",
+        "20260630T100Z",
+        "20260630T1015305Z",
+    ],
+    ids=["seconds", "quarter", "minutes", "offset", "extended", "nul", "five", "three", "seven"],
+)
+def test_an_edit_refuses_a_date_it_would_misread(given):
+    status, body, shown = _edit({"valid_until": given})
+    assert status == 422, body
+    assert _NO_TIME in body
+    assert (shown["revision"], shown["valid_until"]) == (1, None)
+
+
+def test_an_edit_still_reads_every_other_date_as_before():
+    for given, stored in {
+        "20260630T130000Z": "2026-06-30T13:00:00+00:00",
+        "20260630T1300Z": "2026-06-30T13:00:00+00:00",
+        "20260630 1200Z": "2026-06-30T12:00:00+00:00",
+        "2026-W27-2T12:00:00Z": "2026-06-30T12:00:00+00:00",
+        "2026-06-30T12:00:00+02": "2026-06-30T10:00:00+00:00",
+    }.items():
+        status, body, shown = _edit({"valid_until": given})
+        assert status == 200, body
+        assert shown["valid_until"] == stored
+    status, body, shown = _edit(_observed("2026-06-30T02:00:00+02:00"))
+    assert status == 200, body
+    observed = shown["basis"][0]["observed_at"].replace("Z", "+00:00")
+    assert observed == "2026-06-30T00:00:00+00:00"
+    status, body, shown = _edit(_observed("9999-12-31T23:59:59-05:00"))
+    assert (status, shown["revision"]) == (422, 1), body
+
+
+@pytest.mark.parametrize(
+    "given",
+    ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"],
+    ids=["last", "first"],
+)
+def test_an_edit_says_a_date_is_past_the_calendar(given):
+    status, body, shown = _edit({"valid_until": given})
+    said = "`valid_until` is out of range: in UTC it must be in years 1 to 9999."
+    assert (status, json.loads(body)["detail"]) == (422, said)
+    assert (shown["revision"], shown["valid_until"]) == (1, None)
 
 
 def test_null_in_every_optional_field_leaves_it_as_it_is():

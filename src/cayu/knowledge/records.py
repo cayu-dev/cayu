@@ -177,7 +177,12 @@ def _aware_utc(value: datetime | None, field_name: str) -> datetime | None:
         return None
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"`{field_name}` must be timezone-aware.")
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError:
+        raise ValueError(
+            f"`{field_name}` is out of range: in UTC it must be in years 1 to 9999."
+        ) from None
 
 
 def _require_not_future(value: datetime | None, field_name: str) -> None:
@@ -422,9 +427,16 @@ class KnowledgeEntry(BaseModel):
     def copy_basis(cls, value) -> list[KnowledgeBasisItem]:
         return copy_knowledge_basis(value)
 
-    @field_validator("valid_until", "last_confirmed_at")
+    @field_validator(
+        "created_at",
+        "updated_at",
+        "last_used_at",
+        "expires_at",
+        "valid_until",
+        "last_confirmed_at",
+    )
     @classmethod
-    def validate_validity_datetime(cls, value: datetime | None, info) -> datetime | None:
+    def validate_timezone_aware_datetime(cls, value: datetime | None, info) -> datetime | None:
         return _aware_utc(value, info.field_name)
 
     @field_validator("id")
@@ -493,15 +505,6 @@ class KnowledgeEntry(BaseModel):
         if value < 0.0 or value > 1.0:
             raise ValueError(f"`{info.field_name}` must be between 0.0 and 1.0.")
         return value
-
-    @field_validator("created_at", "updated_at", "last_used_at", "expires_at")
-    @classmethod
-    def validate_timezone_aware_datetime(cls, value: datetime | None, info) -> datetime | None:
-        if value is None:
-            return None
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError(f"`{info.field_name}` must be timezone-aware.")
-        return value.astimezone(UTC)
 
     @model_validator(mode="after")
     def validate_timestamp_order(self) -> KnowledgeEntry:
