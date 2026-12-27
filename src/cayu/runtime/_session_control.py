@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import time
 import weakref
+from collections import Counter, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
@@ -74,6 +75,56 @@ async def interrupt_run_of_stopped_task(session_id: str) -> None:
         await refuse_model_call_after_task_cancellation()
     except TaskCancellationRequested:
         raise TaskStoppedBeforeModelCall(session_id) from None
+
+
+@dataclass(eq=False)
+class ForwardedStream:
+    """A session's open event stream, between its run and its consumer."""
+
+    # The session's run, or an approved call, runs in this stream and in none nested in it.
+    carries_run: bool = False
+    # The run that registered inside this stream.
+    run: ActiveSessionRun[Any] | None = None
+    # The task that is running the stream now; none while its consumer has an event.
+    advanced_by: asyncio.Task[Any] | None = None
+    # The incarnation and epoch of the run it was admitted for, once that is known.
+    run_identity: tuple[str, int] | None = None
+    # The runs whose stop was found stored; None for one that its reader did not name.
+    stopped_runs: set[tuple[str, int] | None] = field(default_factory=set)
+    # The run has published its stop, or has ended.
+    released: bool = False
+    # What the consumer gets next: each of the run's events with those queued behind it, and
+    # whether a run was registered to take what the consumer emits.
+    waiting: deque[tuple[deque[Event], bool]] = field(default_factory=deque)
+    taken_ids: set[str] = field(default_factory=set)
+    # What the consumer emits on receiving a held event, when its run may have ended.
+    emitted: deque[Event] | None = None
+
+    @property
+    def stopping(self) -> bool:
+        """A stop of its run is stored: the run must end by publishing it."""
+
+        return bool(self.stopped_runs)
+
+    def note_stop(self, run_identity: tuple[str, int] | None) -> None:
+        if run_identity is None or self.run_identity in (None, run_identity):
+            self.stopped_runs.add(run_identity)
+
+    def name_run(self, run_identity: tuple[str, int]) -> None:
+        """Say which run this is, and forget what was noted of another run's stop."""
+
+        self.run_identity = run_identity
+        self.stopped_runs &= {None, run_identity}
+
+
+@dataclass(eq=False)
+class RequestedStop:
+    """A stop that this application was asked for, until its caller has the answer."""
+
+    session_id: str
+    stored: bool = False
+    # Its publication has begun, so there is nothing left to cancel for it.
+    taken_up: bool = False
 
 
 @dataclass
@@ -190,8 +241,14 @@ class SessionControl(Generic[UsageTrackerT]):
         )
         self._active_runs: dict[str, dict[asyncio.Task[Any], ActiveSessionRun[UsageTrackerT]]] = {}
         self._active_control_tasks: dict[str, set[asyncio.Task[Any]]] = {}
-        self._sessions_emitting_interrupted: dict[str, set[asyncio.Task[Any] | None]] = {}
+        # Outermost first: a resolver's stream carries the one of the run it continues.
+        self._forwarded_streams: dict[str, list[ForwardedStream]] = {}
+        # Per task, how many: it may start one with the stream of an earlier one still open.
+        self._sessions_emitting_interrupted: dict[str, Counter[asyncio.Task[Any] | None]] = {}
         self._sessions_requesting_interruption: set[str] = set()
+        # By request id, from before the stop's store write.
+        self._requested_stops: dict[str, RequestedStop] = {}
+        self._cancelling_for: RequestedStop | None = None
         self._interrupt_signals: dict[str, asyncio.Event] = {}
         self._terminal_finalization_claim_handoffs: dict[str, TerminalFinalizationClaimHandoff] = {}
         # Heartbeats of handoffs no task accepted, stopped but possibly still
@@ -207,7 +264,27 @@ class SessionControl(Generic[UsageTrackerT]):
         state = await self._session_store.load_state(session_id)
         if state is None:
             raise KeyError(f"Session not found: {session_id}")
+        self.note_stored_status(session_id, state.status)
         return state.status
+
+    def note_stored_status(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        *,
+        run_identity: tuple[str, int] | None = None,
+    ) -> None:
+        """Hold the run's events if ``status``, as just read from the store, is a stop's.
+
+        Another process may have made the stop, so nothing here marked the stream yet.
+        Whoever reads the status itself, and then cancels the run or waits for it, reports
+        it here first: the run can still emit an event before its own next check. It names
+        the run it read, because a slow read can return once that run is over and the
+        session's next one is under way. A run's own check cannot outlive the run.
+        """
+
+        if status is SessionStatus.INTERRUPTING:
+            self.hold_events_until_stopped(session_id, run_identity=run_identity)
 
     async def raise_if_interrupted(self, session_id: str) -> None:
         if await self._durable_status(session_id) in INTERRUPT_REQUESTED_SESSION_STATUSES:
@@ -329,13 +406,40 @@ class SessionControl(Generic[UsageTrackerT]):
             run_identity=run_identity,
         )
         self._active_runs.setdefault(session_id, {})[task] = active_run
+        streams = self._forwarded_streams.get(session_id, ())
+        advanced = [forwarded for forwarded in streams if forwarded.advanced_by is task]
+        for forwarded in advanced:
+            forwarded.carries_run = forwarded is advanced[-1]
+            forwarded.run = active_run if forwarded.carries_run else None
+            if run_identity is not None:
+                forwarded.name_run(run_identity)
         if self._session_store.supports_session_execution:
             self.execution_presence.bind(session_id)
         return active_run
 
-    def unregister_active_task(self, session_id: str, task: asyncio.Task[Any]) -> None:
+    def note_admitted_run(self, session_id: str, run_identity: tuple[str, int]) -> None:
+        """Name the run that the current task was just admitted to continue the session with.
+
+        An approved call works in its stream before any run registers there. Until this,
+        a late read of the session's previous run can mark the stream as stopping.
+        """
+
+        task = asyncio.current_task()
+        for forwarded in self._forwarded_streams.get(session_id, ()):
+            if forwarded.advanced_by is task:
+                forwarded.name_run(run_identity)
+
+    def unregister_active_task(
+        self,
+        session_id: str,
+        task: asyncio.Task[Any],
+        *,
+        only: ActiveSessionRun[Any] | None = None,
+    ) -> None:
+        """Remove what ``task`` runs; with ``only``, unless it has begun another run since."""
+
         active_runs = self._active_runs.get(session_id)
-        if active_runs is None:
+        if active_runs is None or (only is not None and active_runs.get(task) is not only):
             return
         active_runs.pop(task, None)
         if not active_runs:
@@ -572,26 +676,88 @@ class SessionControl(Generic[UsageTrackerT]):
         handoff.heartbeat_stop.set()
         return handoff.heartbeat_task
 
+    def hold_events_until_stopped(
+        self, session_id: str, *, run_identity: tuple[str, int] | None = None
+    ) -> None:
+        """Deliver the run's next events only after its stored stop is published.
+
+        Another caller's stream may be open too, while its request is checked. It
+        carries no run, so it is not held. Nor is one whose run is known not to be
+        ``run_identity``, if that is given.
+        """
+
+        for forwarded in self._forwarded_streams.get(session_id, ()):
+            if forwarded.carries_run:
+                forwarded.note_stop(run_identity)
+        for stop in self._requested_stops.values():
+            stop.stored = stop.stored or stop.session_id == session_id
+
+    def has_only_events_left(self, session_id: str, run_identity: tuple[str, int] | None) -> bool:
+        """Whether that run was stopped and its open stream only hands over what is left."""
+
+        return run_identity is not None and any(
+            forwarded.stopping
+            and forwarded.released
+            and forwarded.run is not None
+            and forwarded.run.run_identity == run_identity
+            for forwarded in self._forwarded_streams.get(session_id, ())
+        )
+
+    def record_stop(self, session_id: str, request_id: str) -> None:
+        self._requested_stops[request_id] = RequestedStop(session_id)
+
+    def forget_stop(self, request_id: str) -> None:
+        self._requested_stops.pop(request_id, None)
+
+    def take_up_stop(self, request_id: str) -> None:
+        """Note that this stop is being published, also when no status check has found it."""
+
+        if (stop := self._requested_stops.get(request_id)) is not None:
+            stop.taken_up = True
+
+    def cancel_for_stop(self, session_id: str, request_id: str) -> bool:
+        """Cancel the session's runs for a recorded stop; none once it is being published.
+
+        From then on, whichever task the run is registered under may be doing only its
+        consumer's work, or waiting for the task that publishes.
+        """
+
+        self._cancelling_for = self._requested_stops.get(request_id)
+        try:
+            return self.cancel_active_runs(session_id)
+        finally:
+            self._cancelling_for = None
+
     def cancel_active_runs(self, session_id: str) -> bool:
         signalled = False
+        taken_up = self._cancelling_for is not None and self._cancelling_for.taken_up
         for task in self._interrupt_targets(session_id):
             # Cancellation or cooperative status observation may already own
             # interruption publication. Keep that run as a finalization target,
             # but do not cancel it again while its shielded child publishes.
-            if not task.cancelling() and not self.is_emitting_interrupted(session_id, task=task):
+            if (
+                not taken_up
+                and not task.cancelling()
+                and not self.is_emitting_interrupted(session_id, task=task)
+            ):
                 task.cancel()
             signalled = True
         return signalled
 
     def begin_emitting_interrupted(self, session_id: str) -> None:
-        self._sessions_emitting_interrupted.setdefault(session_id, set()).add(
-            asyncio.current_task()
-        )
+        owners = self._sessions_emitting_interrupted.setdefault(session_id, Counter())
+        owners[asyncio.current_task()] += 1
+        for stop in self._requested_stops.values():
+            if stop.stored and stop.session_id == session_id:
+                stop.taken_up = True
 
-    def end_emitting_interrupted(self, session_id: str) -> None:
+    def end_emitting_interrupted(
+        self, session_id: str, *, task: asyncio.Task[Any] | None = None
+    ) -> None:
+        """End one that ``task`` began, or the current task if none is given."""
         owners = self._sessions_emitting_interrupted.get(session_id)
         if owners is not None:
-            owners.discard(asyncio.current_task())
+            owners -= Counter((task or asyncio.current_task(),))
             if not owners:
                 self._sessions_emitting_interrupted.pop(session_id, None)
 
@@ -615,21 +781,113 @@ class SessionControl(Generic[UsageTrackerT]):
         self,
         session_id: str,
         stream: AsyncIterator[Event],
+        *,
+        carries_run: bool = False,
     ) -> AsyncGenerator[Event, None]:
+        """Forward a run's events, but none of a stopping run's until its stop is published.
+
+        A run suspended at a yield cannot publish the stop, and its consumer may be
+        waiting for that stop. So a stopping run is advanced past its events until it
+        has published, ended or failed. They then follow in order, each one once: a
+        round that stays open delivers its uncertain effects again when it is closed.
+
+        A run that registers inside the stream is found by itself. ``carries_run``
+        declares work that can be stopped and is registered outside the stream.
+        """
+        forwarded = ForwardedStream(carries_run=carries_run)
+        self._forwarded_streams.setdefault(session_id, []).append(forwarded)
         try:
-            async for event in stream:
-                yield event
-                async for queued_event in self.drain_out_of_band_events(session_id):
-                    yield queued_event
-            async for queued_event in self.drain_out_of_band_events(session_id):
-                yield queued_event
-        except asyncio.CancelledError:
-            with contextlib.suppress(BaseException):
-                await _close_async_iterator(stream)
-            raise
+            while (event := await self._advance(forwarded, stream)) is not None:
+                self._take(session_id, forwarded, event)
+                for delivered in self._deliver(session_id, forwarded):
+                    yield delivered
+            forwarded.waiting.append((self._take_out_of_band_events(session_id, forwarded), False))
+            forwarded.released = True
+            for delivered in self._deliver(session_id, forwarded):
+                yield delivered
         except GeneratorExit:
             await _close_async_iterator(stream)
             raise
+        except BaseException as failure:
+            if isinstance(failure, asyncio.CancelledError):
+                with contextlib.suppress(BaseException):
+                    await _close_async_iterator(stream)
+            forwarded.released = True
+            for delivered in self._deliver(session_id, forwarded):
+                yield delivered
+            raise
+        finally:
+            streams = self._forwarded_streams[session_id]
+            streams.remove(forwarded)
+            if not streams:
+                del self._forwarded_streams[session_id]
+
+    @staticmethod
+    async def _advance(forwarded: ForwardedStream, stream: AsyncIterator[Event]) -> Event | None:
+        forwarded.advanced_by = asyncio.current_task()
+        try:
+            return await anext(stream)
+        except StopAsyncIteration:
+            return None
+        finally:
+            forwarded.advanced_by = None
+
+    def _take(self, session_id: str, forwarded: ForwardedStream, event: Event) -> None:
+        """Queue a run's event for its consumer; of a stopping run, each one once."""
+
+        registered = bool(self.active_runs(session_id))
+        if not forwarded.stopping:
+            forwarded.waiting.append((deque((event,)), registered))
+            return
+        repeated = event.id in forwarded.taken_ids
+        forwarded.taken_ids.add(event.id)
+        waiting = self._take_out_of_band_events(session_id, forwarded)
+        if not repeated:
+            waiting.appendleft(event)
+        forwarded.waiting.append((waiting, registered))
+        if event.type is EventType.SESSION_INTERRUPTED:
+            forwarded.released = True
+
+    def _deliver(self, session_id: str, forwarded: ForwardedStream) -> Iterator[Event]:
+        """Give the consumer what waits for it, and nothing while a stop is owed.
+
+        Every event reaches the consumer through here, whoever published it, and each
+        is checked: the stop can be stored while the consumer has the one before.
+        """
+
+        while forwarded.waiting:
+            events, registered = forwarded.waiting[0]
+            if not forwarded.released:
+                # What the consumer emitted on receiving the last event.
+                events.extend(self._take_out_of_band_events(session_id, forwarded))
+                if forwarded.stopping:
+                    return
+            if events:
+                event = events.popleft()
+                # The run may have ended, so its queue no longer takes them.
+                forwarded.emitted = events if forwarded.stopping and registered else None
+                yield event
+            else:
+                forwarded.waiting.popleft()
+        forwarded.emitted = None
+
+    def _take_out_of_band_events(self, session_id: str, forwarded: ForwardedStream) -> deque[Event]:
+        """Empty the queue of a run unless it registered inside another open stream.
+
+        Only that stream has the run's earlier events and knows of its stop, so one
+        around it, or one beside it, would deliver what is queued too early.
+        """
+
+        elsewhere = [
+            other.run for other in self._forwarded_streams[session_id] if other is not forwarded
+        ]
+        taken: deque[Event] = deque()
+        for active_run in self.active_runs(session_id):
+            if any(run is active_run for run in elsewhere):
+                continue
+            while not active_run.out_of_band_events.empty():
+                taken.append(active_run.out_of_band_events.get_nowait())
+        return taken
 
     async def drain_out_of_band_events(self, session_id: str) -> AsyncIterator[Event]:
         for active_run in self.active_runs(session_id):
@@ -637,8 +895,14 @@ class SessionControl(Generic[UsageTrackerT]):
                 yield active_run.out_of_band_events.get_nowait()
 
     def queue_out_of_band_event(self, event: Event) -> None:
+        delivered: list[ActiveSessionRun[Any] | None] = []
+        for forwarded in self._forwarded_streams.get(event.session_id, ()):
+            if forwarded.emitted is not None:
+                forwarded.emitted.append(copy_event(event))
+                delivered.append(forwarded.run)
         for active_run in self.active_runs(event.session_id):
-            if active_run.runtime_task.done():
+            # A stopped stream that is still open does not take a later run's events.
+            if active_run.runtime_task.done() or any(run is active_run for run in delivered):
                 continue
             active_run.out_of_band_events.put_nowait(copy_event(event))
 

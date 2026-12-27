@@ -600,6 +600,9 @@ class RecoveryAdmission:
                 raise RuntimeError("Continuation recovery transition completed without a session.")
             raise transition_failure
 
+        self._session_control.note_admitted_run(
+            session.id, (session.instance_id, session.run_epoch)
+        )
         if on_admitted is not None:
             on_admitted(session)
 

@@ -10,8 +10,8 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from functools import partial
-from typing import Any, NoReturn, TypeVar
+from functools import partial, wraps
+from typing import Any, NoReturn, ParamSpec, TypeVar
 from uuid import uuid4
 
 from pydantic import (
@@ -1331,6 +1331,40 @@ def _first_input_end(session_started: Event) -> int:
         return 0
     evidence = parse_session_input_contract_evidence(contract)
     return evidence.message_start_index + evidence.message_count
+
+
+_Publication = ParamSpec("_Publication")
+
+
+def _yielded_once_published(
+    publish: Callable[_Publication, AsyncGenerator[Event, None]],
+) -> Callable[_Publication, AsyncGenerator[Event, None]]:
+    """Publish a stop before yielding any of its events.
+
+    The consumer of the first event may be waiting for the stop, and a publication
+    suspended at a yield cannot finish it. What follows the published stop is not
+    held: a hook may wait for what the consumer does on receiving that stop.
+    """
+
+    @wraps(publish)
+    async def published(
+        *args: _Publication.args, **kwargs: _Publication.kwargs
+    ) -> AsyncGenerator[Event, None]:
+        async with contextlib.aclosing(publish(*args, **kwargs)) as stream:
+            held: list[Event] = []
+            try:
+                async for event in stream:
+                    held.append(event)
+                    if event.type is EventType.SESSION_INTERRUPTED:
+                        break
+            finally:
+                # A publication that fails still stored these.
+                for event in held:
+                    yield event
+            async for event in stream:
+                yield event
+
+    return published
 
 
 class SessionFinalization:
@@ -4936,6 +4970,7 @@ class SessionFinalization:
             raise RuntimeError("Terminal event side-effect delivery returned no exact event.")
         return delivered[0]
 
+    @_yielded_once_published
     async def handle_session_interrupted(
         self,
         *,
@@ -5005,6 +5040,7 @@ class SessionFinalization:
                 raise SessionRuntimePublicationConflict(
                     "Pending session interruption has no request identity."
                 )
+            self._session_control.take_up_stop(interruption_request_id)
             prepared_finalization = await finalization.prepare(
                 session=loaded_interrupted,
                 payload=payload,
@@ -5473,7 +5509,8 @@ class SessionFinalization:
             try:
                 await finalization.release(sys.exception())
             finally:
-                self._session_control.end_emitting_interrupted(session.id)
+                # Another task than the one that read the stream may close it.
+                self._session_control.end_emitting_interrupted(session.id, task=current_task)
 
     async def prepare_terminal_event_for_atomic_transition(
         self,

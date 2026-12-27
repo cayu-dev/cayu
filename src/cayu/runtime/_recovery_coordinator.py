@@ -2214,7 +2214,12 @@ class RecoveryCoordinator:
             )
             async with _close_delegated_event_stream(
                 await self._on_fork_workspace(
-                    request.session_id, owned, f"approval-close:{request.approval_id}"
+                    request.session_id,
+                    # An approved call runs in this stream, before the run it continues.
+                    self._session_control.stream_with_out_of_band_events(
+                        request.session_id, owned, carries_run=True
+                    ),
+                    f"approval-close:{request.approval_id}",
                 )
             ) as stream:
                 async for event in stream:
@@ -3614,8 +3619,9 @@ class RecoveryCoordinator:
         # check and registration are await-free, so another local recovery cannot
         # advance the run epoch while this claimant is waiting on storage.
         current_task = asyncio.current_task()
+        reserved = None
         if current_task is not None:
-            self._session_control.register_active_task(
+            reserved = self._session_control.register_active_task(
                 loaded_session.id,
                 current_task,
                 task_id=None,
@@ -3670,9 +3676,9 @@ class RecoveryCoordinator:
                 if interaction_id is not None:
                     _deactivate_session_interaction(loaded_session.id)
                 if current_task is not None:
+                    # The consumer may have resumed the session with this stream still open.
                     self._session_control.unregister_active_task(
-                        loaded_session.id,
-                        current_task,
+                        loaded_session.id, current_task, only=reserved
                     )
 
     async def _admit_user_input_resolution_execution(
@@ -3898,7 +3904,7 @@ class RecoveryCoordinator:
         Callers commit their typed closure and propagate its cancellation before
         entering here. They retain ownership of the returned stream and fence.
         """
-        session_stream = self._engine.continue_run(
+        return self._engine.continue_run(
             RecoverySessionRunRequest(
                 session=session,
                 transcript=transcript,
@@ -3941,7 +3947,6 @@ class RecoveryCoordinator:
                 ),
             )
         )
-        return self._session_control.stream_with_out_of_band_events(session.id, session_stream)
 
     async def continue_user_input_resolution(
         self,
@@ -8135,12 +8140,14 @@ class RecoveryCoordinator:
                 stop=stop_heartbeat,
             )
         )
+        run_identity = (claim.session.instance_id, claim.session.run_epoch)
         stop_interruption_watch = asyncio.Event()
         interruption_watch_task = asyncio.create_task(
             self._recovery_ownership.watch_manual_recovery_interruption(
                 session_id=claim.session.id,
                 interrupted_baseline_id=interrupted_baseline_id,
                 stop=stop_interruption_watch,
+                run_identity=run_identity,
             )
         )
         recover_claimed = (
@@ -8165,10 +8172,11 @@ class RecoveryCoordinator:
             invocation_context=invocation_context,
         )
         deliveries: asyncio.Queue[_ManualRecoveryEventDelivery | _ManualRecoveryStreamOutcome] = (
-            asyncio.Queue(maxsize=2)
+            asyncio.Queue()
         )
         consumer_stopped = asyncio.Event()
         supervisor_started = asyncio.Event()
+        worker_ended = asyncio.Event()
         consumer_stop_failure: BaseException | None = None
         forwarded_interrupted_event_ids: set[str] = set()
 
@@ -8213,17 +8221,22 @@ class RecoveryCoordinator:
             await interruption_watch_task
 
         async def forward_recovery_events() -> None:
-            async for event in recovery_stream:
-                delivery = _ManualRecoveryEventDelivery(
-                    event=event,
-                    consumed=asyncio.Event(),
-                )
-                await deliveries.put(delivery)
-                if event.type == EventType.SESSION_INTERRUPTED:
-                    forwarded_interrupted_event_ids.add(event.id)
-                await delivery.consumed.wait()
-                if consumer_stopped.is_set():
-                    raise asyncio.CancelledError
+            only_events_left = partial(
+                self._session_control.has_only_events_left, claim.session.id, run_identity
+            )
+            try:
+                async for event in recovery_stream:
+                    delivery = _ManualRecoveryEventDelivery(event=event, consumed=asyncio.Event())
+                    await deliveries.put(delivery)
+                    if event.type == EventType.SESSION_INTERRUPTED:
+                        forwarded_interrupted_event_ids.add(event.id)
+                    # What a stopped run leaves is finite: its claim need not wait for a reader.
+                    if not only_events_left():
+                        await delivery.consumed.wait()
+                    if consumer_stopped.is_set():
+                        raise asyncio.CancelledError
+            finally:
+                worker_ended.set()
 
         async def supervise_recovery() -> _ManualRecoverySupervisorResult:
             recovery_task = asyncio.create_task(forward_recovery_events())
@@ -8424,9 +8437,11 @@ class RecoveryCoordinator:
             consumer_stopped.set()
             if pending_delivery is not None:
                 pending_delivery.consumed.set()
-            if not supervisor_task.done():
+            # Once the worker has ended, only the claim's cleanup is left: join it, and do
+            # not cancel it. Cancelling this wait must not reach it either.
+            if not supervisor_task.done() and not worker_ended.is_set():
                 supervisor_task.cancel()
-            await asyncio.gather(supervisor_task, return_exceptions=True)
+            await asyncio.gather(asyncio.shield(supervisor_task), return_exceptions=True)
             if isinstance(consumer_stop_failure, GeneratorExit):
                 supervisor_result = supervisor_task.result()
                 if supervisor_result.cleanup_failure is not None:

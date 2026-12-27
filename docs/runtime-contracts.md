@@ -6490,6 +6490,50 @@ the durable status or receives the runtime's cancellation signal first. A separa
 caller cancellation during interruption publication still propagates after owned
 terminal publication finishes.
 
+Once an interrupt request is stored, the runtime publishes the interruption before
+it delivers the next events of a run in the same `CayuApp`. The stream then yields
+the closed tool calls, the terminal events and `session.interrupted` in their usual
+order. A consumer that receives any of these events can stop reading without
+delaying the request, and the request does not cancel the task that reads them. If
+the request cancels the run while it is already closing the round, the stream can miss
+a stored `tool.call.failed` or end with an error; the session's stored events are
+complete.
+
+Stopping a paused approval or a run whose environment is still being made delivers
+`session.interrupted` before the after-interruption hooks run, so a hook may wait for what
+the consumer does on receiving it. If the consumer closes the stream there, those hooks
+never run. A run stopped in a tool round, or in an approved call, finishes the hooks before
+it delivers the events of its stop, so a hook that waits for the consumer would hold them
+back.
+
+An event that the consumer emits with `emit_event(...)` when it receives one of these
+events is stored after `session.interrupted`. In a run's own stream, an event emitted on a
+closed tool call or on `tool.effect.outcome_unknown` still follows the event it answers.
+The streams of `recover_tool_round(...)` and `reconcile_tool_effect(...)` are the exception:
+an event emitted on one of these events is stored but usually does not reach them.
+One emitted on a later event of the stop, such as `session.interrupted`, is stored but
+usually does not reach the stream.
+
+A run advances only while its stream is read, so a consumer can still delay the
+request by holding an earlier event: one it received before the request, or that of a
+call that finished while the request was being stored. A run learns of a request made
+through another `CayuApp` or process at its next status check, so a call that finishes or
+model text that arrives before that check counts as earlier too. So do the events of a
+run that is still being admitted or whose environment is still being made: they are
+delivered as they happen. The request then raises
+`TimeoutError` and the session stays `interrupting` until the stream is read on or closed.
+
+The request can also time out when publishing the interruption fails. If the session
+is left `interrupting`, repeating the request does not finish it;
+`recover_incomplete_session(...)` and `reconcile_orphaned_sessions(...)` do.
+`resume(...)` is refused until the interrupted stream has been closed or read to its
+end. The streams of `recover_tool_round(...)` and `reconcile_tool_effect(...)` are the
+exception: soon after the interruption is published, the session can be resumed while they
+still hold unread events, which are all stored.
+
+Approving the same call again with `resolve_tool_approval(...)` is also accepted before
+the interrupted stream has ended.
+
 If an interrupt wins the durable model-preparation fence, the refused preparation
 joins that interrupt's terminal publication. It does not publish a competing
 failure or dispatch the provider. The interruption probe and pre-dispatch

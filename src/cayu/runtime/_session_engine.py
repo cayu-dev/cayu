@@ -5858,6 +5858,8 @@ class SessionEngine(BeforeStopPolicies):
         stream = self._continue_admitted_run(request)
         stream = await self._resource_session_stream.restore(stream, request.session.id)
         stream = admitted_continuation_deadline_outcome(stream, self.session_store, request.session)
+        # Here, not in the callers: each hands these events to a consumer that may stop the run.
+        stream = self._session_control.stream_with_out_of_band_events(request.session.id, stream)
         async with _close_delegated_event_stream(stream) as owned_stream:
             async for item in owned_stream:
                 yield item

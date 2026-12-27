@@ -317,6 +317,56 @@ def test_repeated_interruption_preserves_active_owner_cleanup(control_owner: boo
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("known_by", "cancelled"),
+    [
+        ("nothing", 1),
+        ("a_publication_before_it_was_stored", 1),
+        ("a_publication_once_stored", 0),
+        ("its_own_name", 0),
+        ("another_stops_name", 1),
+    ],
+)
+def test_a_stop_cancels_a_run_until_its_publication_begins(known_by: str, cancelled: int) -> None:
+    control = SessionControl[object](session_store=InMemorySessionStore())
+
+    async def scenario() -> None:
+        async def publish(session_id: str) -> None:
+            control.begin_emitting_interrupted(session_id)
+            control.end_emitting_interrupted(session_id)
+
+        # The run is registered under a task that lets another one publish.
+        task = asyncio.create_task(asyncio.Event().wait())
+        control.register_active_task(
+            "sess_late", task, task_id=None, task_started=True, task_finished=False
+        )
+        control.record_stop("sess_late", "late")
+        control.record_stop("sess_other", "other")
+        try:
+            if known_by == "a_publication_before_it_was_stored":
+                await asyncio.create_task(publish("sess_late"))
+            control.hold_events_until_stopped("sess_late")
+            await asyncio.create_task(publish("sess_other"))
+            if known_by == "a_publication_once_stored":
+                await asyncio.create_task(publish("sess_late"))
+            elif known_by == "its_own_name":
+                control.take_up_stop("late")
+            elif known_by == "another_stops_name":
+                control.take_up_stop("other")
+            # It stays a target: the caller waits for the publication either way.
+            assert control.cancel_for_stop("sess_late", "late") is True
+            assert task.cancelling() == cancelled
+            control.forget_stop("late")
+            control.forget_stop("other")
+            assert not control._requested_stops and control._cancelling_for is None
+        finally:
+            control.unregister_active_task("sess_late", task)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_active_run_cancellation_precedes_control_supervisor_cancellation() -> None:
     control = SessionControl[object](session_store=InMemorySessionStore())
 
@@ -359,6 +409,25 @@ def test_active_run_cancellation_precedes_control_supervisor_cancellation() -> N
                 await supervisor_task
 
         assert control.has_active_tasks("sess_hierarchical_cancellation") is False
+
+    asyncio.run(scenario())
+
+
+def test_ending_one_interruption_of_a_task_leaves_its_other_one() -> None:
+    control = SessionControl[object](session_store=_CountingSessionStore())
+
+    async def scenario() -> None:
+        task = asyncio.current_task()
+
+        async def end_one() -> None:
+            control.end_emitting_interrupted("sess_twice", task=task)
+
+        control.begin_emitting_interrupted("sess_twice")
+        control.begin_emitting_interrupted("sess_twice")
+        await asyncio.create_task(end_one())
+        assert control.is_emitting_interrupted("sess_twice", task=task)
+        await asyncio.create_task(end_one())
+        assert not control.is_emitting_interrupted("sess_twice")
 
     asyncio.run(scenario())
 

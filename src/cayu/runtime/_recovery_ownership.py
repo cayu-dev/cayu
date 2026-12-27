@@ -1942,18 +1942,27 @@ class RecoveryOwnership:
         session_id: str,
         interrupted_baseline_id: str | None,
         stop: asyncio.Event,
+        run_identity: tuple[str, int] | None = None,
     ) -> bool:
         """Observe another worker's durable stop request while delivery is paused."""
         while not stop.is_set():
             session = await self.require_session(session_id)
-            local_run_handles_interrupt = self._session_control.is_emitting_interrupted(
-                session_id
-            ) or (
-                bool(self._session_control.active_runs(session_id))
-                and (
-                    self._session_control.is_interruption_request_active(session_id)
-                    or self._session_control.interrupt_signalled(session_id)
+            self._session_control.note_stored_status(
+                session_id,
+                session.status,
+                run_identity=(session.instance_id, session.run_epoch),
+            )
+            local_run_handles_interrupt = (
+                self._session_control.is_emitting_interrupted(session_id)
+                or (
+                    bool(self._session_control.active_runs(session_id))
+                    and (
+                        self._session_control.is_interruption_request_active(session_id)
+                        or self._session_control.interrupt_signalled(session_id)
+                    )
                 )
+                # The recovery takes what is left at once, whatever its consumer does.
+                or self._session_control.has_only_events_left(session_id, run_identity)
             )
             # Local operator dispatch owns cancellation of the active run. The
             # durable watcher must not race it with a second cancellation while

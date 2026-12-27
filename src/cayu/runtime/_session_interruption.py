@@ -237,6 +237,11 @@ class SessionInterruption:
         loaded_session = await self.session_store.load(request.session_id)
         if loaded_session is None:
             raise KeyError(f"Session not found: {request.session_id}")
+        self._session_control.note_stored_status(
+            loaded_session.id,
+            loaded_session.status,
+            run_identity=(loaded_session.instance_id, loaded_session.run_epoch),
+        )
         for field_name in (
             "agent_name",
             "provider_name",
@@ -721,7 +726,7 @@ class SessionInterruption:
         interrupt_terminal_decision: InvocationTerminalDecision | None = None
         interrupt_latest_interaction_event_id: str | None = None
         cascade_suppressed = interruption_cascade_suppressed()
-        finalization.begin_request()
+        finalization.begin_request(interruption_request_id)
 
         async def clear_locally_claimed_adopted_interrupt(
             event: Event,
@@ -880,11 +885,17 @@ class SessionInterruption:
                         )
                     yield repaired_event
                     return
+            # The stop is stored. Until the run is cancelled below, a call can still finish.
+            self._session_control.hold_events_until_stopped(
+                session.id, run_identity=(session.instance_id, session.run_epoch)
+            )
             session = await finalization.prepare_dispatch(
                 session=session, interruption_request_id=interruption_request_id
             )
             self._session_control.signal_interrupt(session.id)
-            active_work_signalled = self._session_control.cancel_active_runs(session.id)
+            active_work_signalled = self._session_control.cancel_for_stop(
+                session.id, interruption_request_id
+            )
             if finalization.handed_to_active_run and not active_work_signalled:
                 raise RuntimeError(
                     "Terminal finalization handoff lost its live interruption target."
@@ -959,6 +970,11 @@ class SessionInterruption:
                 reloaded_session = await self.session_store.load(loaded_session.id)
                 if reloaded_session is None:
                     raise KeyError(f"Session not found: {loaded_session.id}") from None
+                self._session_control.note_stored_status(
+                    reloaded_session.id,
+                    reloaded_session.status,
+                    run_identity=(reloaded_session.instance_id, reloaded_session.run_epoch),
+                )
                 if reloaded_session.status in INTERRUPT_REQUESTED_SESSION_STATUSES:
                     self._session_control.signal_interrupt(reloaded_session.id)
                     persisted_interrupt_payload = await self._background_interruption_coordinator.load_pending_session_interrupt_payload(

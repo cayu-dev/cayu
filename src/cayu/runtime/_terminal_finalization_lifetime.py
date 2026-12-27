@@ -129,6 +129,7 @@ class InterruptionFinalization:
         self._handed_to_active_run = False
         self._preparation_cleaned = False
         self._request_marker_active = False
+        self._request_id: str | None = None
 
     @property
     def claim_id(self) -> str | None:
@@ -142,14 +143,18 @@ class InterruptionFinalization:
     def handed_to_active_run(self) -> bool:
         return self._handed_to_active_run
 
-    def begin_request(self) -> None:
+    def begin_request(self, interruption_request_id: str) -> None:
         self._control.begin_interruption_request(self._session_id)
+        self._control.record_stop(self._session_id, interruption_request_id)
+        self._request_id = interruption_request_id
         self._request_marker_active = True
 
     def end_request(self) -> None:
         if self._request_marker_active:
             self._request_marker_active = False
             self._control.end_interruption_request(self._session_id)
+        if self._request_id is not None:
+            self._control.forget_stop(self._request_id)
 
     async def claim_or_join(
         self, *, session: Session, expected_payload: dict[str, Any]
@@ -331,9 +336,7 @@ class InterruptionFinalization:
                     ),
                 )
         finally:
-            if self._request_marker_active:
-                self._request_marker_active = False
-                self._control.end_interruption_request(self._session_id)
+            self.end_request()
             self._preparation_cleaned = True
 
     async def finish_preparation(
