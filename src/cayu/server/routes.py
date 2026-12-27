@@ -9705,7 +9705,9 @@ def create_router(
                 ),
             )
 
-    async def _apply_knowledge_review_action(action, entry_id: str):
+    async def _apply_knowledge_review_action(
+        action, entry_id: str, auth_context: AuthContext | None
+    ):
         try:
             result = await action(entry_id)
         except KeyError as exc:
@@ -9718,6 +9720,11 @@ def create_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        decided = isinstance(result, KnowledgeReviewApproval | KnowledgeReviewRejection)
+        if result.receipt.replayed if decided else result.replayed:
+            # A repeat answers with the revision decided then, which can be another than
+            # the current one that the rule was asked about.
+            await inbox_gate.require_knowledge(auth_context, result.entry)
         await settle_kept_correction(cayu_app, result)
         cayu_app._knowledge_decided()
         kept_correction = None
@@ -9858,6 +9865,7 @@ def create_router(
                 annotations=reviewer_annotations,
             ),
             entry_id,
+            auth_context,
         )
 
     @router.post(
@@ -9892,7 +9900,7 @@ def create_router(
                 annotations=reviewer_annotations,
             )
 
-        return await _apply_knowledge_review_action(drop, entry_id)
+        return await _apply_knowledge_review_action(drop, entry_id, auth_context)
 
     register_kept_knowledge(
         bounded_control_plane_router,

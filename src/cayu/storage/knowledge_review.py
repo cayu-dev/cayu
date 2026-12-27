@@ -723,13 +723,17 @@ class KnowledgeReviewWorkflow:
     ) -> tuple[KnowledgeRevisionRef, KnowledgeEntry | None, KnowledgeEntry | None] | None:
         """For a proposed correction: the revision it corrects, that revision when it is
         still the entry's current, kept one (else ``None``), and the entry's current
-        revision. ``None`` when ``proposal`` is no proposed correction."""
+        revision (``None`` alike when it is gone or not this reviewer's to read any more).
+        ``None`` when ``proposal`` is no proposed correction."""
 
         target = knowledge_correction_target(proposal)
         if target is None:
             return None
         ref = target[0]
-        current = await self.get_review_entry(ref.entry_id)
+        try:
+            current = await self.get_review_entry(ref.entry_id)
+        except PermissionError:
+            current = None
         still = (
             current
             if current is not None
@@ -756,6 +760,12 @@ class KnowledgeReviewWorkflow:
             return
         if corrected[1] is None:
             ref = corrected[0]
+            if corrected[2] is None:
+                # Moved, narrowed or deleted: which one isn't for this reviewer to learn.
+                raise ValueError(
+                    f"{ref.entry_id!r}, which {proposal.id!r} corrects, isn't among the notes "
+                    "you review any more, so nothing was corrected; drop the proposal."
+                )
             raise ValueError(
                 f"Knowledge entry {proposal.id!r} corrects revision {ref.revision} of "
                 f"{ref.entry_id!r}, which is no longer its current, kept revision; drop the "
@@ -799,7 +809,7 @@ class KnowledgeReviewWorkflow:
         corrected = await self._corrected_revision(kept)
         if corrected is None:
             return
-        ref, still, current = corrected
+        ref, still, _ = corrected
         if still is not None:
             try:
                 await revise_knowledge_entry(
@@ -819,11 +829,16 @@ class KnowledgeReviewWorkflow:
                     ),
                 )
             except KnowledgeSettlementRefused as exc:
-                if exc.kind != "conflict":
+                if exc.kind == "forbidden":
+                    # Moved between the read and the write, or refused for good.
+                    again = await self._corrected_revision(kept)
+                    if again is not None and again[1] is not None:
+                        raise
+                elif exc.kind != "conflict":
                     raise
                 _LOG.warning(_CORRECTED_MEANWHILE, kept.id, ref.entry_id)
                 return
-        elif not _applies(current, ref, kept.id):
+        elif not await self._was_applied(kept, ref):
             _LOG.warning(_CORRECTED_MEANWHILE, kept.id, ref.entry_id)
             return
         latest = await self.get_review_entry(kept.id)
@@ -841,6 +856,21 @@ class KnowledgeReviewWorkflow:
                 APPLIED_REVISION_ANNOTATION: ref.revision + 1,
             },
         )
+
+    async def _was_applied(self, kept: KnowledgeEntry, ref: KnowledgeRevisionRef) -> bool:
+        """Whether the revision after ``ref`` applied ``kept``, also when the entry was
+        edited since or moved to other labels: only the answer leaves this method."""
+
+        for scope in (self.access_scope, self.review_access_scope):
+            try:
+                applied = await self.store.get_entry(
+                    ref.entry_id, revision=ref.revision + 1, access_scope=scope
+                )
+            except PermissionError:
+                continue
+            if _applies(applied, ref, kept.id):
+                return True
+        return False
 
     async def keep(
         self,
@@ -906,7 +936,8 @@ class KnowledgeReviewWorkflow:
             return approval
         kept = await self.kept_correction(approval.entry.id)
         if kept is None:
-            # Not applied: the entry changed meanwhile, and the kept proposal stands alone.
+            # The entry changed meanwhile, and the kept proposal stands alone; or it was
+            # applied, and the entry moved out of this reviewer's labels since.
             return approval
         return replace(kept, replayed=approval.receipt.replayed)
 
@@ -914,8 +945,8 @@ class KnowledgeReviewWorkflow:
         """How a proposed correction was kept, once it was applied: read from the revision
         it became, which records the keep. The proposal itself (archived as applied) is read
         only for where it was applied, through the review read. ``None`` for anything else:
-        a proposal that waits, was dropped, or is being applied. A retirement is read from
-        the revision it archived."""
+        a proposal that waits, was dropped, or is being applied, and one whose entry this
+        reviewer can't read any more. A retirement is read from the revision it archived."""
 
         proposal = await self.get_review_entry(require_clean_nonblank(entry_id, "entry_id"))
         if (
@@ -935,7 +966,10 @@ class KnowledgeReviewWorkflow:
         revision = recorded.get(APPLIED_REVISION_ANNOTATION)
         if type(corrected_id) is not str or type(revision) is not int:
             return None
-        entry = await self.get_review_entry(corrected_id, revision=revision)
+        try:
+            entry = await self.get_review_entry(corrected_id, revision=revision)
+        except PermissionError:
+            return None
         edit = None if entry is None else entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
         keep = edit.get("correction") if isinstance(edit, dict) else None
         reviewer = edit.get("edited_by") if isinstance(edit, dict) else None

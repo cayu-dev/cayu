@@ -390,33 +390,30 @@ class InboxAccessGate:
     async def require_corrected(
         self, person: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry_id: str
     ) -> None:
-        """Refuse keeping a proposed correction of an entry the rule hides from ``person``."""
+        """Refuse keeping a proposed correction of an entry the rule hides from ``person``,
+        as it is now or in the revision the keep became, which a repeated keep answers with."""
 
-        from cayu.knowledge.corrections import (
-            knowledge_correction_target,
-            proposes_retirement,
-        )
+        from cayu.knowledge.corrections import knowledge_correction_target
 
         if not self.applies(person):
             return
-        retires, corrected = False, None
         try:
             proposal = await workflow.get_review_entry(entry_id)
-            target = None if proposal is None else knowledge_correction_target(proposal)
-            if proposal is not None and target is not None:
-                retires = proposes_retirement(proposal)
-                corrected = await workflow.get_review_entry(target[0].entry_id)
         except PermissionError as exc:
-            if not retires:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if retires and corrected is None:
-            # The review can't read that entry either, so it retires nothing, and says so.
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        target = None if proposal is None else knowledge_correction_target(proposal)
+        if target is None:
             return
-        if target is not None and corrected is None:
-            # The entry it corrects is out of the review scope or gone: nothing to edit.
-            raise HTTPException(status_code=404, detail="Knowledge entry not found.")
-        if corrected is not None:
-            await self.require_knowledge(person, corrected)
+        ref, asked = target[0], None
+        for revision in (None, ref.revision + 1):
+            try:
+                corrected = await workflow.get_review_entry(ref.entry_id, revision=revision)
+            except PermissionError:
+                # The review can't read it either: it changes nothing there, and says so.
+                continue
+            if corrected is not None and corrected.revision != asked:
+                await self.require_knowledge(person, corrected)
+                asked = corrected.revision
 
     # ── Listing ──────────────────────────────────────────────────────────────
 

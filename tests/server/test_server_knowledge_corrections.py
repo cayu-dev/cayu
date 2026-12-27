@@ -37,6 +37,7 @@ from cayu.knowledge.records import (
 from cayu.knowledge.scopes import knowledge_review_scope
 from cayu.notices import InMemoryNoticeStore
 from cayu.server import ServerConfig, create_server
+from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope
 
 _PRIVILEGED = KnowledgeAccessScope.privileged()
@@ -462,10 +463,11 @@ async def _sees_every_item(person, scope) -> bool:
 @pytest.mark.parametrize("rule", [None, _sees_every_item])
 @pytest.mark.parametrize("path", ["route", "inbox"])
 @pytest.mark.parametrize("scope", KEEPING)
-def test_a_proposed_retirement_of_an_entry_that_moved_away_can_only_be_dropped(
-    agent_for, scope, path, rule
+@pytest.mark.parametrize("retires", [True, False])
+def test_a_change_of_an_entry_that_moved_away_can_only_be_dropped(
+    agent_for, scope, path, rule, retires
 ) -> None:
-    agent = agent_for(scope, retires=True, team="a", rule=rule)
+    agent = agent_for(scope, retires=retires, team="a", rule=rule)
     with agent:
         agent.move_to("secret-b")
         item = agent.item(agent.first)
@@ -491,10 +493,11 @@ def test_a_proposed_retirement_of_an_entry_that_moved_away_can_only_be_dropped(
 
 @pytest.mark.parametrize("rule", [None, _sees_every_item])
 @pytest.mark.parametrize("scope", KEEPING)
-def test_a_kept_retirement_still_reads_as_kept_once_its_entry_moved_away(
-    agent_for, scope, rule
+@pytest.mark.parametrize("retires", [True, False])
+def test_a_kept_change_still_reads_as_kept_once_its_entry_moved_away(
+    agent_for, scope, rule, retires
 ) -> None:
-    agent = agent_for(scope, retires=True, team="a", rule=rule)
+    agent = agent_for(scope, retires=retires, team="a", rule=rule)
     with agent:
         item = agent.item(agent.first)
         assert agent.settle(agent.first, item, "keep", reason="Agreed.").status_code == 200
@@ -504,3 +507,92 @@ def test_a_kept_retirement_still_reads_as_kept_once_its_entry_moved_away(
         settlement = dropped.json()["detail"]["item"]["settlement"]
         assert settlement["decision"] == "keep"
         assert "secret-b" not in dropped.text
+
+
+class _Hides:
+    """An inbox rule that hides nothing until told what to hide."""
+
+    def __init__(self) -> None:
+        self.entry_id: str | None = None
+        self.kind: str | None = None
+
+    async def __call__(self, person, scope) -> bool:
+        note = scope.knowledge
+        return note is None or (note.entry_id != self.entry_id and note.kind != self.kind)
+
+
+@pytest.mark.parametrize("path", ["route", "inbox"])
+@pytest.mark.parametrize("scope", KEEPING)
+@pytest.mark.parametrize("retires", [True, False])
+def test_a_repeated_keep_asks_the_rule_about_the_revision_it_answers_with(
+    agent_for, scope, path, retires
+) -> None:
+    rule = _Hides()
+    agent = agent_for(scope, retires=retires, team="a", rule=rule)
+    with agent:
+        item = agent.item(agent.first)
+
+        def keep():
+            if path == "inbox":
+                return agent.settle(agent.first, item, "keep", reason="Agreed.")
+            return agent.approve(agent.first, "keep-1", reason="Agreed.")
+
+        assert keep().status_code == 200
+        agent.move_to("secret-b")
+        assert keep().status_code == 200
+        rule.entry_id = agent.entry_id
+        hidden = keep()
+        assert hidden.status_code == 404, hidden.text
+        assert NEW not in hidden.text and OLD not in hidden.text
+
+
+@pytest.mark.parametrize("path", ["route", "inbox"])
+def test_a_keep_cut_short_is_not_finished_for_someone_the_note_is_hidden_from(
+    agent_for, path, monkeypatch
+) -> None:
+    rule = _Hides()
+    agent = agent_for("active+pending+archived", team="a", rule=rule)
+    with agent:
+        item = agent.item(agent.first)
+
+        def keep():
+            if path == "inbox":
+                return agent.settle(agent.first, item, "keep")
+            return agent.approve(agent.first, "keep-1")
+
+        async def stops(*args, **kwargs):
+            raise ConnectionError("The process stopped.")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(KnowledgeReviewWorkflow, "archive_reviewed", stops)
+            with pytest.raises(ConnectionError):
+                keep()
+        assert agent.read(agent.entry_id).text == NEW
+        agent.move_to("secret-b")
+        rule.entry_id = agent.entry_id
+        hidden = keep()
+        assert hidden.status_code in {404, 409}, hidden.text
+        assert NEW not in hidden.text or path == "inbox"
+        assert agent.read(agent.proposal).status is _ACTIVE
+
+
+def test_a_repeated_drop_asks_the_rule_about_the_revision_it_answers_with(agent_for) -> None:
+    rule = _Hides()
+    agent = agent_for("active+pending+archived", rule=rule)
+    with agent:
+        assert agent.reject(agent.first, "drop-1").status_code == 200
+        kind = agent.read(agent.proposal).kind
+
+        async def propose_again(store, scope):
+            entry = await store.get_entry(agent.proposal, access_scope=scope)
+            await store.append_entry_revision(
+                entry.model_copy(update={"revision": 3, "status": _PENDING, "kind": "other"}),
+                expected_revision=2,
+                access_scope=scope,
+            )
+
+        asyncio.run(agent._privileged(propose_again))
+        assert agent.reject(agent.first, "drop-1").status_code == 200
+        rule.kind = kind
+        hidden = agent.reject(agent.first, "drop-1")
+        assert hidden.status_code == 404, hidden.text

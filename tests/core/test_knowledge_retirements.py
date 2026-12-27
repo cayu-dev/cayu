@@ -378,9 +378,8 @@ def _team_a(knowledge, *, narrow: bool) -> KnowledgeReviewWorkflow:
     )
 
 
-@pytest.fixture
-async def proposed_to_a(stores):
-    """A store with a note of team A and its proposed retirement."""
+async def _proposed_for_team_a(stores, change: str):
+    """A store with a note of team A and a proposed ``change`` of it."""
 
     knowledge, notices = stores
     await _delete_for_good(knowledge)
@@ -395,13 +394,18 @@ async def proposed_to_a(stores):
         access_scope=_ALL,
     )
     script = Script()
-    app = _app(knowledge, notices, script, _tools()["retire"])
+    app = _app(knowledge, notices, script, _tools()[change])
     try:
-        _, made = await _session(app, script, "told", [_SEARCH, _call("retire")])
+        _, made = await _session(app, script, "told", [_SEARCH, _call(change)])
         assert made.structured["outcome"] == "proposed", made.content
     finally:
         await app.aclose()
     return knowledge
+
+
+@pytest.fixture
+async def proposed_to_a(stores):
+    return await _proposed_for_team_a(stores, "retire")
 
 
 def _decide(review: KnowledgeReviewWorkflow, decision: str, operation_id: str):
