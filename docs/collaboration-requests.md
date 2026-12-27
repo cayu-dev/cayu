@@ -934,7 +934,9 @@ The session then ends `interrupted`, and its `session.interrupted` event has the
 `RunOutcome.interruption` carry the same reason. It means that the turn completed
 and its output was retained, not that work was cut off. If the run has also used its
 last model step, the type is `limit_reached` with the `limit` `model_steps` instead.
-An operator interruption keeps its own type and reason. Events written before this
+An operator interruption keeps its own type and reason.
+One that lands after the turn completed doesn't take the answer back either.
+Events written before this
 reason existed don't have it. The event that recovery writes after a lost worker has
 it only if recovery saved the workspace of that completed turn. So decide what a producer did by its retained output, not by its
 session status.

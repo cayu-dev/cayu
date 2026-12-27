@@ -24,6 +24,9 @@ from cayu.sessions.authority import SessionRunFenced
 PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY = "pending_completion_finalization"
 #: Set for a completed producer turn, so that recovery copies its edits back.
 TURN_COMPLETED_KEY = "turn_completed"
+#: Set once nothing is left to copy (``saved``, or ``lost`` with its environment), while the
+#: failed session's linked task still has to fail. ``task_id`` names that task.
+COPY_BACK_ENDED_KEY = "copy_back_ended"
 _MAX_COMPLETION_FINALIZATION_CHECKPOINT_BYTES = 4 * 1024 * 1024
 
 
@@ -65,6 +68,8 @@ def pending_completion_finalization_from_checkpoint(
         require_clean_nonblank(task_id, "task_id")
     if type(marker.get(TURN_COMPLETED_KEY, False)) is not bool:
         raise ValueError("Pending completion finalization turn_completed must be a boolean.")
+    if marker.get(COPY_BACK_ENDED_KEY, "saved") not in ("saved", "lost"):
+        raise ValueError("Pending completion finalization copy_back_ended is not supported.")
     if type(marker.get("binding_state")) is not dict:
         raise ValueError("Pending completion finalization binding state must be an object.")
     if (
@@ -78,6 +83,24 @@ def pending_completion_finalization_from_checkpoint(
     ):
         raise ValueError("Pending completion finalization checkpoint exceeds its byte limit.")
     return marker
+
+
+def completion_finalization_statuses(
+    marker: dict[str, Any],
+) -> frozenset[sessions.SessionStatus]:
+    """The statuses besides ``running`` that a session can have while it owes this copy-back.
+
+    A marker keeps the outcome of its turn, which decides what is copied back. A stop can
+    win over a completed turn, and recovery ends one whose worker was lost as failed. A
+    failure is decided before its copy-back begins, so no stop follows it.
+    """
+
+    status = sessions.SessionStatus
+    return {
+        "completed": frozenset({status.INTERRUPTING, status.INTERRUPTED, status.FAILED}),
+        "failed": frozenset({status.FAILED}),
+        "interrupted": frozenset({status.INTERRUPTING, status.INTERRUPTED}),
+    }[marker["outcome"]]
 
 
 def same_completion_marker(left: dict[str, Any] | None, right: dict[str, Any]) -> bool:

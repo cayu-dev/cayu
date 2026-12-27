@@ -208,6 +208,7 @@ from cayu.runtime._session_control import (
     SessionInterruptedByRequest,
     clear_current_task_cancellation,
 )
+from cayu.runtime._stopped_turn_copy_back import copy_back_is_done
 from cayu.runtime._stored_approval import closed_with_grant
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import (
@@ -2113,15 +2114,16 @@ class SessionFinalization:
         record = await self.session_store._load_historical_interaction_settlement_record(
             session.id, closed_event_id
         )
-        proposed = (
+        receipt = (
             None
             if record is None
-            else interaction_receipts._load_interaction_transition_receipt(
-                record
-            ).checkpoint_mutation
+            else interaction_receipts._load_interaction_transition_receipt(record)
         )
-        if proposed is None:
+        # A close that no message held back installed its marker. The checkpoint has it
+        # for as long as the copy-back is owed.
+        if receipt is None or receipt.status_changed or receipt.checkpoint_mutation is None:
             return None
+        proposed = receipt.checkpoint_mutation
         key = completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
         marker = completion_finalization.pending_completion_finalization_from_checkpoint(
             {
@@ -2132,9 +2134,13 @@ class SessionFinalization:
         )
         if marker is None:
             return None
-        if await self.closed_turn_was_copied_back(session, closed_event_id, marker):
-            return None
-        return {**marker, "outcome": "interrupted", "task_id": None}
+        marker |= {
+            "outcome": "interrupted",
+            "task_id": None,
+            # Only a turn that completed proposes one, and a stop does not take that back.
+            completion_finalization.TURN_COMPLETED_KEY: True,
+        }
+        return None if await copy_back_is_done(self.session_store, session.id, marker) else marker
 
     async def published_stop_owes_copy_back(
         self, session: Session, checkpoint: dict[str, Any] | None
@@ -2157,47 +2163,6 @@ class SessionFinalization:
             return await self.finalization_a_closed_turn_left(session, closed_event_id) is not None
         except NotImplementedError:
             return None
-
-    async def closed_turn_was_copied_back(
-        self, session: Session, closed_event_id: str, marker: dict[str, Any]
-    ) -> bool:
-        """Whether the closed turn's binding has a durable successful copy-back.
-
-        It is recorded before its marker is cleared, so a marker alone does not say
-        that the copy-back is still owed.
-        """
-
-        [closed] = await self.session_store.query_events(
-            EventQuery(session_id=session.id, event_id=closed_event_id, limit=1)
-        )
-        # A static environment keeps its generation for the life of its process, so an
-        # earlier turn's completed copy-back can name it too. Only a later one is this turn's.
-        records = await self.session_store.query_events(
-            EventQuery(
-                session_id=session.id,
-                event_types=(
-                    EventType.ENVIRONMENT_BINDING_COMPLETED,
-                    EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED,
-                ),
-                after_sequence=closed.sequence,
-                order_by=EventOrder.SEQUENCE_DESC,
-                limit=5000,
-            )
-        )
-        # No turn followed the close, so whoever bound the workspace since was recovering
-        # this copy-back, in a process with a generation of its own.
-        bound, finalized = (
-            {
-                record.event.payload.get("binding_generation_id")
-                for record in records
-                if record.event.type is kind
-            }
-            for kind in (
-                EventType.ENVIRONMENT_BINDING_COMPLETED,
-                EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED,
-            )
-        )
-        return not (finalized - {None}).isdisjoint(bound | {marker["binding_generation_id"]})
 
     async def publish_closed_interaction_terminal_decision(
         self,
@@ -3742,6 +3707,7 @@ class SessionFinalization:
         prepared_turn_completed: Event | None = None,
         settle_interaction: bool = True,
         exact_replay: bool = False,
+        deliver: bool = True,
     ) -> tuple[Event, ...]:
         registered_environment = None
         execution_profile = None
@@ -3788,6 +3754,8 @@ class SessionFinalization:
             or turn_completed.payload.get("status") != status.value
         ):
             raise RuntimeError("Prepared turn completion conflicts with its invocation.")
+        if not deliver:
+            return (await self._event_writer.persist_exact_replay(turn_completed),)
         turn_completed_event = await (
             self._event_writer.emit_exact_replay(turn_completed)
             if exact_replay
@@ -3811,7 +3779,12 @@ class SessionFinalization:
         prepared_turn_completed: Event | None = None,
         settle_interaction: bool = True,
         exact_replay: bool = False,
+        deliver: bool = True,
     ) -> tuple[Event, ...]:
+        """Emit it, or with ``deliver=False`` only store it, for a turn already settled."""
+
+        if not deliver and settle_interaction:
+            raise ValueError("Storing a turn completion alone cannot settle its interaction.")
         if active_run is None:
             return await self._emit_turn_completed(
                 session=session,
@@ -3824,6 +3797,7 @@ class SessionFinalization:
                 prepared_turn_completed=prepared_turn_completed,
                 settle_interaction=settle_interaction,
                 exact_replay=exact_replay,
+                deliver=deliver,
             )
         async with active_run.turn_completed_lock:
             if active_run.turn_completed_event is not None:
@@ -3839,6 +3813,7 @@ class SessionFinalization:
                 prepared_turn_completed=prepared_turn_completed,
                 settle_interaction=settle_interaction,
                 exact_replay=exact_replay,
+                deliver=deliver,
             )
             active_run.turn_completed_event = events[-1]
             return events

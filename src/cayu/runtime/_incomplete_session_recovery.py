@@ -201,7 +201,11 @@ from cayu.runtime._session_finalization import (
     _recovery_task_event,
 )
 from cayu.runtime._session_task_lifecycle import SessionTaskLifecycle
-from cayu.runtime._stopped_turn_copy_back import record_stopped_turn_copy_back
+from cayu.runtime._stopped_turn_copy_back import (
+    copied_back_outcome,
+    copy_back_is_done,
+    record_stopped_turn_copy_back,
+)
 from cayu.runtime._structured_output_tool_round import has_recoverable_structured_output_round
 from cayu.runtime._task_store_operation_boundary import (
     task_store_interrupted_handoff_capability_is_complete,
@@ -566,9 +570,18 @@ def _require_undecided_orphan(
     """
 
     settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
-    if invocation_terminal_decision_from_checkpoint(checkpoint) is not None or (
-        _stop_followed_its_close(session, checkpoint)
-        and (settled is None or settled.terminal_event_id != owes_nothing)
+    if (
+        invocation_terminal_decision_from_checkpoint(checkpoint) is not None
+        or (
+            _stop_followed_its_close(session, checkpoint)
+            and (settled is None or settled.terminal_event_id != owes_nothing)
+        )
+        or (
+            # A stop that waits for a copy-back, which its environment has to make.
+            session.status is SessionStatus.INTERRUPTING
+            and completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+            in (checkpoint or {})
+        )
     ):
         raise SessionStatusConflict(
             "A terminal outcome has already been elected; recover the session with its "
@@ -2263,13 +2276,17 @@ class IncompleteSessionRecovery:
             )
         pending_provider_interrupt = _provider_cancellation_interrupt_payload(checkpoint)
         active_invocation_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
-        if (
+        stop_owes_copy_back = (
             pending_completion_finalization is not None
-            and pending_completion_finalization["outcome"] == "interrupted"
-            and _closed_interaction_of_stop(session, checkpoint, active_invocation_profile)
-        ):
-            # The lost worker or an earlier recovery failed at it. It goes with the stop,
-            # whose own checks apply.
+            and session.status is SessionStatus.INTERRUPTING
+            and session.status
+            in completion_finalization.completion_finalization_statuses(
+                pending_completion_finalization
+            )
+        )
+        if stop_owes_copy_back:
+            # The lost worker or an earlier recovery did not finish it. It goes with the
+            # stop, whose own checks apply.
             pending_completion_finalization = None
         if active_invocation_profile is None and invocation_lifecycle_receipt_history_present(
             checkpoint
@@ -2735,6 +2752,7 @@ class IncompleteSessionRecovery:
                 )
                 and pending_provider_disposition is None
                 and pending_completion_finalization is None
+                and not stop_owes_copy_back
                 # A stop that followed its turn's close may still owe a workspace copy-back,
                 # which needs the environment and comes before the stop.
                 and not _stop_followed_its_close(session, checkpoint)
@@ -3162,12 +3180,13 @@ class IncompleteSessionRecovery:
                         message="Session recovery authority changed during profile inspection.",
                     )
             if pending_completion_finalization is not None:
-                expected_terminal_status = (
-                    SessionStatus.INTERRUPTED
-                    if pending_completion_finalization["outcome"] == "interrupted"
-                    else SessionStatus.FAILED
-                )
-                if session.status not in {SessionStatus.RUNNING, expected_terminal_status}:
+                if (
+                    session.status is not SessionStatus.RUNNING
+                    and session.status
+                    not in completion_finalization.completion_finalization_statuses(
+                        pending_completion_finalization
+                    )
+                ):
                     raise RuntimeError(
                         "Pending finalization conflicts with the original terminal outcome."
                     )
@@ -4390,23 +4409,37 @@ class IncompleteSessionRecovery:
                 "Completion finalization task was published before workspace output committed."
             )
 
+        output_committed = marker.get(completion_finalization.COPY_BACK_ENDED_KEY) != "lost"
         failure_payload = task_failure_payload_from_diagnostic(
             ExceptionDiagnostic(
                 message=(
                     "Workspace output committed during recovery after the original "
                     "completion owner became unavailable."
+                    if output_committed
+                    else "The environment ended before its workspace output was committed."
                 ),
-                error_type="WorkspaceCompletionFinalizationRecovered",
+                error_type=(
+                    "WorkspaceCompletionFinalizationRecovered"
+                    if output_committed
+                    else "WorkspaceCompletionFinalizationLost"
+                ),
             ),
             session_id=session.id,
             additional_fields={
                 "phase": "workspace_finalize_recovery",
-                "workspace_output_committed": True,
+                "workspace_output_committed": output_committed,
             },
         )
+        failure_phase = "workspace_finalize_recovery"
         if task.status is TaskStatus.FAILED:
-            if task.error != failure_payload:
-                return None
+            error = task.error
+            if error != failure_payload:
+                if error is None or not await self._lost_completion_failure_event(
+                    session, task.id, error
+                ):
+                    return None
+                failure_phase = "workspace_finalize"
+                output_committed = error.get("workspace_output_committed") is True
         elif task.status is not TaskStatus.RUNNING:
             raise RuntimeError(
                 "Completion finalization task is not running or terminal during recovery."
@@ -4486,8 +4519,8 @@ class IncompleteSessionRecovery:
                     "timestamp": task.completed_at,
                     "payload": {
                         **event_template.payload,
-                        "failure_phase": "workspace_finalize_recovery",
-                        "workspace_output_committed": True,
+                        "failure_phase": failure_phase,
+                        "workspace_output_committed": output_committed,
                     },
                 },
                 deep=True,
@@ -4495,6 +4528,22 @@ class IncompleteSessionRecovery:
         )
         persisted = await self._event_writer.persist_exact_replay(intended)
         return (await self._event_writer.fan_out_persisted([persisted]))[0]
+
+    async def _lost_completion_failure_event(
+        self, session: Session, task_id: str, error: dict[str, Any]
+    ) -> bool:
+        """Whether this session's run failed the task over its copy-back and died untold."""
+
+        if error.get("session_id") != session.id or error.get("phase") != "workspace_finalize":
+            return False
+        failures = await self._session_store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_type=EventType.TASK_FAILED,
+                order_by=EventOrder.SEQUENCE_DESC,
+            )
+        )
+        return all(record.event.payload.get("task_id") != task_id for record in failures)
 
     async def _retire_settled_finalization(
         self, *, session: Session, claim_id: str, marker: dict[str, Any]
@@ -4541,10 +4590,13 @@ class IncompleteSessionRecovery:
     ) -> IncompleteSessionRecoveryResult:
         """Reconnect and retry finalization without changing its terminal outcome."""
 
-        completing = marker["outcome"] == "completed"
+        stopping = session.status is SessionStatus.INTERRUPTING
+        # A stop that won over the completion ends the session, not the linked task.
+        stopped = stopping or session.status is SessionStatus.INTERRUPTED
+        completing = marker["outcome"] == "completed" and not stopped
         terminal_status = (
             SessionStatus.INTERRUPTED
-            if marker["outcome"] == "interrupted"
+            if stopped or marker["outcome"] == "interrupted"
             else SessionStatus.FAILED
         )
         terminal_event_type = {
@@ -4558,7 +4610,6 @@ class IncompleteSessionRecovery:
             )
             await self._record_governed_completion_stop(invocation_context)
 
-        stopping = session.status is SessionStatus.INTERRUPTING
         if session.status is SessionStatus.RUNNING or stopping:
             recovery_claim_id = invocation_context.recovery_claim_id
             if recovery_claim_id is None:
@@ -4620,16 +4671,22 @@ class IncompleteSessionRecovery:
         authoritative_error: BaseException | None = None
         finalized: EnvironmentBindingFinalizeResult | None = None
         try:
-            disposal_recovered = await self._environment_lifecycle.recover_completion_disposal(
-                session=session,
-                registered_agent=registered_agent,
-                registered_environment=resolved_environment,
-                execution_profile=execution_profile,
-                marker=marker,
-                completion_recovery=completion_recovery,
-                invocation_context=resolved_context,
+            # A marker that is kept only for its task has no environment left to dispose of.
+            disposal_recovered = (
+                completion_finalization.COPY_BACK_ENDED_KEY not in marker
+                and await self._environment_lifecycle.recover_completion_disposal(
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=resolved_environment,
+                    execution_profile=execution_profile,
+                    marker=marker,
+                    completion_recovery=completion_recovery,
+                    invocation_context=resolved_context,
+                )
             )
-            if not disposal_recovered:
+            if not disposal_recovered and not await copy_back_is_done(
+                self._session_store, session.id, marker
+            ):
                 factory_started = await self._environment_lifecycle.emit_factory_started(
                     session=session,
                     registered_agent=registered_agent,
@@ -4769,8 +4826,7 @@ class IncompleteSessionRecovery:
                     session_id=session.id,
                     binding_generation_id=marker["binding_generation_id"],
                     execution_profile=execution_profile,
-                    saved_completed_turn=marker.get(completion_finalization.TURN_COMPLETED_KEY)
-                    is True,
+                    outcome=copied_back_outcome(marker),
                 )
             await self._environment_lifecycle.clear_completion_finalization(
                 session_id=session.id,
@@ -4816,6 +4872,8 @@ class IncompleteSessionRecovery:
             pending_user_input_id=pending_user_input_id,
             message=(
                 "Recovered committed workspace output without re-running model or tool effects."
+                if marker.get(completion_finalization.COPY_BACK_ENDED_KEY) != "lost"
+                else "Finished the failure of a session whose workspace output was lost."
             ),
         )
 
@@ -4925,7 +4983,10 @@ class IncompleteSessionRecovery:
             session, checkpoint, active_invocation_execution_profile_from_checkpoint(checkpoint)
         )
 
-        if pending_completion_finalization is not None and closed_event_id is None:
+        if (
+            pending_completion_finalization is not None
+            and session.status is not SessionStatus.INTERRUPTING
+        ):
             if (
                 registered_environment is None
                 or execution_profile_snapshot is None
@@ -4965,14 +5026,19 @@ class IncompleteSessionRecovery:
             )
 
         copied_back: tuple[IncompleteSessionRecoveryAction, ...] = ()
-        if closed_event_id is not None and session.environment_name is not None:
+        if (
+            session.status is SessionStatus.INTERRUPTING
+            and session.environment_name is not None
+            and (closed_event_id is not None or pending_completion_finalization is not None)
+        ):
             # As the lost worker would have: copy the work back, then publish the stop.
             # Until the copy-back succeeds, the session stays interrupting, so no turn
             # binds the workspace again and deletes the work.
             if registered_environment is None or invocation_context is None:
-                raise RuntimeError("Closed-turn stop recovery lost its workspace authority.")
+                raise RuntimeError("Stop recovery lost its workspace authority.")
             owed_finalization = pending_completion_finalization
             if owed_finalization is None:
+                assert closed_event_id is not None
                 owed_finalization = (
                     await self._session_finalization.finalization_a_closed_turn_left(
                         session, closed_event_id
@@ -4982,9 +5048,7 @@ class IncompleteSessionRecovery:
                 # Both of these are finished below, which does not copy again either.
                 owed_finalization.get("disposal_state") is None
                 and not self._environment_lifecycle.owns_environment_setup(session.id)
-                and await self._session_finalization.closed_turn_was_copied_back(
-                    session, closed_event_id, owed_finalization
-                )
+                and await copy_back_is_done(self._session_store, session.id, owed_finalization)
             ):
                 # Its owner died between recording the success and clearing this. Copying
                 # again could replace what a person changed in the source since.
@@ -5009,6 +5073,7 @@ class IncompleteSessionRecovery:
                     return copied
                 events.extend(copied.events)
                 copied_back = (IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,)
+            checkpoint = await self._session_store.load_checkpoint(session.id)
 
         if interrupt_for_manual_tool_recovery:
             if (
@@ -6723,6 +6788,18 @@ class IncompleteSessionRecovery:
             )
             raise
 
+    @staticmethod
+    def _require_no_owed_copy_back(checkpoint: dict[str, Any] | None) -> None:
+        """Refuse a close as failed, after which no recovery accepts the copy-back."""
+
+        if completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in (
+            checkpoint or {}
+        ):
+            raise SessionStatusConflict(
+                "Session still has to copy its workspace back; recover it first "
+                "(recover_incomplete_session), then close it."
+            )
+
     async def close_waiting_session(
         self,
         session_id: str,
@@ -6792,6 +6869,7 @@ class IncompleteSessionRecovery:
             raise SessionStatusConflict("Session was already abandoned.")
         if PENDING_WAKE_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict("A sleeping session is interrupted, not closed.")
+        self._require_no_owed_copy_back(checkpoint)
         pending_user_input, _intent = user_input_lifecycle_authority_from_checkpoint(
             checkpoint,
             redactor=self._secret_redactor,
@@ -6884,6 +6962,7 @@ class IncompleteSessionRecovery:
                 copied, durable_round = copy_durable_record(current or {}, "checkpoint"), {}
             if ABANDONED_SESSION_CHECKPOINT_KEY in copied:
                 raise SessionStatusConflict("Session was already abandoned.")
+            self._require_no_owed_copy_back(copied)
             # Its children are closed next; nothing will deliver to this wait.
             copied.pop(foreground_child_checkpoint.FOREGROUND_CHILD_WAIT_KEY, None)
             copied[ABANDONED_SESSION_CHECKPOINT_KEY] = abandoned_session_record(

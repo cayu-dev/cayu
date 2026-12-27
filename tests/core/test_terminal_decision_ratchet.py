@@ -55,8 +55,6 @@ _ALLOWED_UNDECIDED: dict[str, dict[str, int]] = {
         "SessionFinalization.stop_session_for_limit_reached": 2,
     },
     "runtime/_session_outcome_publication.py": {
-        # A workspace finalization failure after the completion committed.
-        "SessionOutcomePublication.complete_session": 1,
         # A linked task's failure keeps its earlier election or the event
         # identities its task carries; an ambiguous provider start is interrupted
         # without a turn of its own.
@@ -103,6 +101,11 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
     # finalization marker owes the rest, and recovery finishes it.
     "runtime/_environment_lifecycle.py": {
         "EnvironmentLifecycle.complete_completion_finalization": 1,
+    },
+    # The same completion when that finalization failed. Its interaction is closed, so
+    # only the status decides between the failure and a stop; the marker owes the rest.
+    "runtime/_session_outcome_publication.py": {
+        "SessionOutcomePublication._publish_failed_completion.fail_unless_stopped": 1,
     },
     "runtime/_incomplete_session_recovery.py": {
         "IncompleteSessionRecovery._recover_pending_completion_finalization": 1,

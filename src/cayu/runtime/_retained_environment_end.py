@@ -122,6 +122,11 @@ class RetainedEnvironmentEndWatches:
 
         return session_id in self._attempts
 
+    def open_attempt(self, session_id: str) -> asyncio.Future[None] | None:
+        """The open settlement attempt of ``session_id``'s owner, done when it returns."""
+
+        return self._attempts.get(session_id)
+
     def settling(self) -> tuple[asyncio.Future[None], ...]:
         """One future per open settlement attempt, done when it returns."""
 

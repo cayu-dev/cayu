@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,10 @@ from cayu.execution_profiles import (
     ExecutionProfilePolicyAction,
     ExecutionProfilePolicyResult,
 )
-from cayu.sessions import InMemorySessionStore, ResumeRequest
+from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
+from cayu.sessions import InMemorySessionStore, InterruptSessionRequest, ResumeRequest
+from cayu.sessions.messaging import EnqueueSessionMessageRequest, SessionMessageDeliveryMode
+from cayu.sessions.records import SessionStatus
 from cayu.workspaces import LocalWorkspace
 
 _SESSION = "parked-copy-back"
@@ -122,6 +126,83 @@ def test_completed_session_copies_back_before_parking(tmp_path: Path, sync_back:
             assert payload["factory_allocation_action"] == "park"
             assert "cayu_egress_authority_parked" not in str(payload)
             assert (setup.source / "edit.txt").exists() is (sync_back != "never")
+        finally:
+            assert await app.drain_environment_cleanups(timeout_s=5.0)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_stop_after_the_turn_copies_back_before_parking(
+    tmp_path: Path, monkeypatch, queued: bool
+) -> None:
+    """The stop is stored between the end of the turn and the start of its copy-back."""
+
+    async def exercise() -> None:
+        setup = _Setup(tmp_path, sync_back="on_success")
+        app = setup.app(1, on_model_call=setup.edit)
+        finalize = EnvironmentLifecycle.finalize_terminal_event
+        deliver = InMemorySessionStore.deliver_queued_session_messages
+        stops: list[asyncio.Task] = []
+
+        async def stop() -> None:
+            if stops:
+                return
+            # An operator's stop comes from outside the run and never holds its run fence.
+            stops.append(
+                asyncio.get_running_loop().create_task(
+                    _collect(app.interrupt_session(InterruptSessionRequest(session_id=_SESSION))),
+                    context=contextvars.Context(),
+                )
+            )
+            async with asyncio.timeout(30):
+                while (await setup.store.load(_SESSION)).status is SessionStatus.RUNNING:
+                    await asyncio.sleep(0.01)
+
+        async def stop_before_finalizing(self, **kwargs):
+            await stop()
+            return await finalize(self, **kwargs)
+
+        async def stop_before_delivery(self, *args, **kwargs):
+            kinds = {event.type for event in await self.load_events(_SESSION)}
+            if EventType.INTERACTION_COMPLETED in kinds:
+                await stop()
+                return await deliver(self, *args, **kwargs)
+            delivered = await deliver(self, *args, **kwargs)
+            if EventType.SESSION_MESSAGE_QUEUED not in kinds:
+                await app.enqueue_session_message(
+                    EnqueueSessionMessageRequest(
+                        session_id=_SESSION,
+                        idempotency_key="behind-the-turn",
+                        content="Read this in your next turn.",
+                        delivery_mode=SessionMessageDeliveryMode.ON_IDLE,
+                    )
+                )
+            return delivered
+
+        if queued:
+            monkeypatch.setattr(
+                InMemorySessionStore, "deliver_queued_session_messages", stop_before_delivery
+            )
+        else:
+            monkeypatch.setattr(
+                EnvironmentLifecycle, "finalize_terminal_event", stop_before_finalizing
+            )
+        try:
+            await _run(app)
+            await asyncio.gather(*stops)
+            assert stops
+            assert (await setup.store.load(_SESSION)).status is SessionStatus.INTERRUPTED
+            events = await setup.store.load_events(_SESSION)
+            [payload] = [
+                event.payload
+                for event in events
+                if event.type == EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED
+            ]
+            assert payload["outcome"] == "completed"
+            assert payload["terminal_outcome"] == "interrupted"
+            assert payload["factory_allocation_action"] == "park"
+            assert (setup.source / "edit.txt").read_text() == "edited"
         finally:
             assert await app.drain_environment_cleanups(timeout_s=5.0)
 

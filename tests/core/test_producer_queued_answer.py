@@ -348,13 +348,11 @@ async def test_operator_stop_of_answer_with_queued_input(
     (ended,) = await interruptions(native_stores[1], session)
     if requested == "before_the_save":
         assert ended["reason"] == reason
-        assert binding.outcomes == ["interrupted"] and not binding.copied_back
-        assert await disposition(app, command) == "stopped"
     else:
         # The session was interrupted before the request, which found nothing to stop.
         assert ended["reason"] == QUEUED
-        assert binding.outcomes == ["interrupted"] and binding.copied_back
-        assert await disposition(app, command) == "answer"
+    assert binding.outcomes == ["interrupted"] and binding.copied_back
+    assert await disposition(app, command) == "answer"
     await assert_still_queued(native_stores[1], session)
 
 
@@ -363,7 +361,7 @@ async def test_operator_stop_of_answer_with_queued_input(
 async def test_recovery_of_a_stopped_answer_ends_as_its_worker_would_have(
     native_stores, monkeypatch, lost
 ):
-    """An operator's stop after the answer takes it back, whoever publishes the stop."""
+    """An operator's stop after the answer keeps it, whoever publishes the stop."""
     monkeypatch.setattr(
         QualifiedPeerProvider,
         "execution_profile_identity",
@@ -410,9 +408,13 @@ async def test_recovery_of_a_stopped_answer_ends_as_its_worker_would_have(
         checkpoint = await sessions.load_checkpoint(session.id)
         marker = checkpoint.get("pending_completion_finalization")
         assert (marker is not None) is (lost == "during_the_save")
-        assert marker is None or completed_turn.TURN_COMPLETED_KEY not in marker
-        with pytest.raises(CollaborationUnavailable):
-            await disposition(app, command)
+        assert marker is None or marker[completed_turn.TURN_COMPLETED_KEY] is True
+        if lost == "half_published":
+            # The lost worker had recorded that the workspace was saved.
+            assert await disposition(app, command) == "answer"
+        else:
+            with pytest.raises(CollaborationUnavailable):
+                await disposition(app, command)
         binding = WorkspaceSaveBinding()
         binding.saves = True
         worker, actions = await recovering_worker(
@@ -423,10 +425,10 @@ async def test_recovery_of_a_stopped_answer_ends_as_its_worker_would_have(
         assert actions == (finalized if half else (*finalized, *REPAIRED))
         # The surviving worker of an operator's stop saves it as interrupted, too.
         assert binding.outcomes == ([] if half else ["interrupted"])
-        assert not binding.copied_back and not lost_binding.copied_back
+        assert (binding.copied_back, lost_binding.copied_back) == (not half, half)
         (ended,) = await interruptions(sessions, session)
         assert ended["reason"] == "stop"
-        assert await disposition(worker, command) == "stopped"
+        assert await disposition(worker, command) == "answer"
         await assert_still_queued(sessions, session)
     finally:
         never.set()

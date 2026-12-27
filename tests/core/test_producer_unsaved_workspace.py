@@ -26,11 +26,14 @@ from cayu.environments._completed_turn_copy_back import copy_back_outcome, note_
 from cayu.environments.bindings import BoundWorkspace, WorkspaceBinding
 from cayu.events import EventType
 from cayu.providers.base import ModelStreamEvent
+from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._session_outcome_publication import SessionOutcomePublication
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions import InterruptSessionRequest
 from cayu.sessions._producer_checkpoint import attachment_operation_key, workspace_owed_key
 from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.records import SessionStatus
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
@@ -129,13 +132,8 @@ async def answering_producer(
     return app, resolver, session, initialized, command, execute
 
 
-async def recovering_worker(
-    native_stores, monkeypatch, lost, session, *, saves=False, binding=None
-):
-    """Recover the session in another worker over the same stores."""
-    if binding is None:
-        binding = WorkspaceSaveBinding()
-        binding.saves = saves
+async def another_worker(native_stores, monkeypatch, lost, binding):
+    """Another worker over the same stores, and its provider."""
     worker = make_app(
         native_stores[2](),
         lost._participant_coordinator._registration,
@@ -152,6 +150,17 @@ async def recovering_worker(
     worker.register_agent(AgentSpec(name="reviewer", model="model", system_prompt="system"))
     await worker.initialize_collaboration()
     monkeypatch.setattr(worker._request_coordinator._owners, "observation_timeout", 60)
+    return worker, provider
+
+
+async def recovering_worker(
+    native_stores, monkeypatch, lost, session, *, saves=False, binding=None
+):
+    """Recover the session in another worker over the same stores."""
+    if binding is None:
+        binding = WorkspaceSaveBinding()
+        binding.saves = saves
+    worker, provider = await another_worker(native_stores, monkeypatch, lost, binding)
     result = await worker.recover_incomplete_session(
         IncompleteSessionRecoveryRequest(session_id=session.id), context=CONTEXT
     )
@@ -330,6 +339,71 @@ async def test_interrupted_workspace_save_settles_as_stopped(native_stores, monk
     await app.publish_producer_outcome(command, context=disclosure)
     await app.settle_producer_output(command, context=CONTEXT)
     assert await obligations(app, command) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event", ["stored", "lost"])
+async def test_a_stop_from_another_process_during_the_save_keeps_the_answer(
+    native_stores, monkeypatch, event
+):
+    sessions, binding = native_stores[1], WorkspaceSaveBinding()
+    binding.saves = True
+    app, _, session, _, command, execute = await answering_producer(
+        native_stores, monkeypatch, binding
+    )
+    other, _ = await another_worker(native_stores, monkeypatch, app, WorkspaceSaveBinding())
+    stops, unresolved = [], []
+
+    async def stop():
+        async for _ in other.interrupt_session(
+            InterruptSessionRequest(session_id=session.id, reason="stop")
+        ):
+            pass
+
+    async def stop_during_the_save():
+        stops.append(asyncio.create_task(stop()))
+        async with asyncio.timeout(60):
+            while (await sessions.load(session.id)).status == "running":
+                await asyncio.sleep(0.01)
+
+    binding.before_finalize = stop_during_the_save
+    emit, publish = (
+        RuntimeEventWriter.emit,
+        SessionOutcomePublication._publish_stop_over_completion,
+    )
+
+    async def lose(writer, stored, *args, **kwargs):
+        if event == "lost" and stored.type is EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED:
+            raise OSError("the event could not be stored")
+        return await emit(writer, stored, *args, **kwargs)
+
+    async def publish_stop(publication, *args):
+        # The save alone decides nothing, also not once the status says ``interrupted``: only
+        # the stop's own event ends the session.
+        load = type(sessions).load
+
+        async def load_interrupted(store, session_id):
+            return (await load(store, session_id)).model_copy(
+                update={"status": SessionStatus.INTERRUPTED}
+            )
+
+        for read in (load, load_interrupted):
+            with monkeypatch.context() as patch, pytest.raises(CollaborationUnavailable):
+                patch.setattr(type(sessions), "load", read)
+                await app.retain_producer_completion(command, context=CONTEXT)
+        unresolved.append(True)
+        async for published in publish(publication, *args):
+            yield published
+
+    monkeypatch.setattr(RuntimeEventWriter, "emit", lose)
+    monkeypatch.setattr(SessionOutcomePublication, "_publish_stop_over_completion", publish_stop)
+    await execute()
+    await asyncio.gather(*stops)
+    assert unresolved == [True]
+    assert (await sessions.load(session.id)).status == "interrupted"
+    assert binding.outcomes == ["completed"] and binding.copied_back
+    completion = await app.retain_producer_completion(command, context=CONTEXT)
+    assert completion.output.disposition == "answer"
 
 
 @pytest.mark.anyio

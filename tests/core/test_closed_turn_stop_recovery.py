@@ -37,7 +37,11 @@ from cayu.environments.bindings import BoundWorkspace, SyncBinding, WorkspaceBin
 from cayu.environments.factory import EnvironmentFactoryResult
 from cayu.providers import ModelStreamEvent
 from cayu.runners import LocalRunner
-from cayu.runtime import _incomplete_session_recovery, _stopped_turn_copy_back
+from cayu.runtime import (
+    _incomplete_session_recovery,
+    _session_finalization,
+    _stopped_turn_copy_back,
+)
 from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._incomplete_session_recovery import _closed_interaction_of_stop
@@ -829,16 +833,17 @@ def test_a_recovery_whose_claim_expired_leaves_the_copy_back_alone(done, tmp_pat
             _kill_before_copy_back(tmp_path)
             _work_in(tmp_path)()
         before = await _state(world, [], session_id)
-        read = SessionFinalization.closed_turn_was_copied_back
+        read = _stopped_turn_copy_back.copy_back_is_done
 
-        async def expire(self, *args):
+        async def expire(*args):
             world.hours += 1
-            return await read(self, *args)
+            return await read(*args)
 
         with _another_process():
             app, hook = world.app(_syncing(tmp_path))
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(SessionFinalization, "closed_turn_was_copied_back", expire)
+                for reader in (_incomplete_session_recovery, _session_finalization):
+                    patch.setattr(reader, "copy_back_is_done", expire)
                 with pytest.raises(SessionRunFenced):
                     await _recover(app, session_id)
             after = await _state(world, [hook], session_id)
@@ -1628,9 +1633,14 @@ def test_recovery_copies_back_the_work_of_the_closed_turn(
 def _another_process():
     """It has none of the earlier one's reservations of the two directories."""
 
+    before = asyncio.all_tasks()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(bindings, "_SYNC_RESOURCE_OWNERS", {})
         yield
+    # Closing an application starts a last retry, which must not outlive this process.
+    for task in asyncio.all_tasks() - before:
+        if task.get_name().startswith("cayu-environment-cleanup-"):
+            task.cancel()
 
 
 @contextlib.contextmanager
@@ -1997,6 +2007,52 @@ def test_a_copy_back_of_an_aborted_recovery_is_not_repeated(make, tmp_path) -> N
             await app.aclose()
 
     asyncio.run(asyncio.wait_for(scenario(), 300))
+
+
+@pytest.mark.parametrize("make", [_syncing, _SyncingFactory])
+@pytest.mark.parametrize("fault", ["cancelled", "fails"])
+def test_an_aborted_recovery_that_cannot_read_its_turn_keeps_the_work(
+    fault, make, tmp_path
+) -> None:
+    """Nothing is finalized without that read, and nothing holds the workspace after it."""
+
+    async def die(self, **kwargs):
+        raise RuntimeError("the recovery failed after it bound the workspace")
+
+    async def scenario() -> None:
+        world = _World("memory", tmp_path / "world")
+        world.during_turn = _work_in(tmp_path)
+        session_id, _ = await _lose_worker(world, factory=make(tmp_path))
+        world.during_turn = lambda: None
+        _kill_before_copy_back(tmp_path)
+
+        async def unread(*args):
+            if fault == "fails":
+                raise OSError("the store is away")
+            asyncio.current_task().cancel()
+            await asyncio.Event().wait()
+
+        with _another_process():
+            app, _ = world.app(make(tmp_path))
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(EnvironmentLifecycle, "finalize_terminal_event", die)
+                patch.setattr(_stopped_turn_copy_back, "close_before_stop", unread)
+                with pytest.raises((RuntimeError, asyncio.CancelledError, BaseExceptionGroup)):
+                    await _recover(app, session_id)
+            assert session_id not in app._environment_lifecycle._active_environment_setups
+            left = await _state(world, [], session_id)
+            assert left["status"] is SessionStatus.INTERRUPTING
+            assert "pending_completion_finalization" in left["checkpoint"]
+            assert _count(left, EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED) == 0
+            world.hours += 1
+            await _recover(app, session_id)
+            ending = await _state(world, [], session_id)
+            assert ending["status"] is SessionStatus.INTERRUPTED
+            assert "pending_completion_finalization" not in ending["checkpoint"]
+            assert _copied_back(tmp_path)
+            await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 120))
 
 
 @pytest.mark.usefixtures("overwriting")

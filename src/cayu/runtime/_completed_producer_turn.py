@@ -1,7 +1,8 @@
-"""A producer whose turn completed while input was queued behind it.
+"""A turn that completed although its session ends ``interrupted``.
 
-Its session can only end ``interrupted``, because the queued input still waits, and its
-environment follows that outcome. The turn itself completed, so its edits are copied
+A producer's session can only end so while input is queued behind its answer, and an
+operator can stop any session after its turn. The environment follows that outcome.
+The turn itself completed, so its edits are copied
 back as for a completed session. Once a binding has done that, the finalization event
 names both: ``outcome`` is ``completed`` and ``terminal_outcome`` is ``interrupted``.
 """
@@ -25,10 +26,13 @@ from cayu.sessions._completion_finalization import (
 )
 from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_LIMIT_REACHED,
+    _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
     INTERRUPTION_REASON_PRODUCER_COMPLETED,
 )
-from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.event_queries import EventOrder, EventQuery
+from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES
+from cayu.sessions.records import EventRecord
 from cayu.sessions.store import SessionStore
 
 #: What can first tell how the save of a completed turn's workspace ended. Recovery
@@ -62,9 +66,12 @@ class CompletedProducerTurn:
         return self._completed
 
     async def _read(self) -> bool:
-        if self._event.type != EventType.SESSION_INTERRUPTED or not (
-            self._recovering or _only_queued_input_interrupts(self._event.payload)
-        ):
+        if self._event.type != EventType.SESSION_INTERRUPTED:
+            return False
+        if not self._recovering and _stopped_by_an_operator(self._event.payload):
+            # A stop does not take back a turn that had completed, a producer's or any other.
+            return await _latest_turn_completed(self._store, self._event.session_id)
+        if not (self._recovering or _only_queued_input_interrupts(self._event.payload)):
             return False
         with _invocation_lifecycle_authority_read_scope():
             checkpoint = await self._store.load_checkpoint(self._event.session_id)
@@ -118,6 +125,22 @@ def _only_queued_input_interrupts(payload: dict[str, Any]) -> bool:
     )
 
 
+def _stopped_by_an_operator(payload: dict[str, Any]) -> bool:
+    return payload.get("interruption_type") == _INTERRUPTION_TYPE_OPERATOR_REQUESTED
+
+
+async def _latest_turn_completed(store: SessionStore, session_id: str) -> bool:
+    latest = await store.query_events(
+        EventQuery(
+            session_id=session_id,
+            event_types=INTERACTION_LIFECYCLE_EVENT_TYPES,
+            order_by=EventOrder.SEQUENCE_DESC,
+            limit=1,
+        )
+    )
+    return bool(latest) and latest[0].event.type is EventType.INTERACTION_COMPLETED
+
+
 async def _producer_turn_completed(
     store: SessionStore, session_id: str, checkpoint: dict[str, Any] | None
 ) -> bool:
@@ -160,9 +183,47 @@ def saved_completed_turn(event: Event) -> bool:
     if "binding_finalize_error" in payload:
         return False
     if "binding_finalize_publication_error" in payload:
-        return _only_queued_input_interrupts(payload) and _saved_without_event(payload)
+        return (
+            _only_queued_input_interrupts(payload) or _stopped_by_an_operator(payload)
+        ) and _saved_without_event(payload)
     # Recovery gives this reason only once it has settled the completed turn's workspace.
     return _names_queued_input(payload) and payload.get("terminal_evidence_repaired") is True
+
+
+async def stopped_after_save(store: SessionStore, record: EventRecord) -> bool | None:
+    """Whether ``record`` is a completed turn's save that only an operator's stop followed.
+
+    ``None`` means that it is such a save and the session's end is not published yet.
+
+    The save ran for a completion, so its event names no stop. One that another process
+    stored meanwhile can still have won, and it does not take the answer back. Without that
+    stop's event the save proves nothing here: the session can run on, or have failed.
+    """
+
+    payload = record.event.payload
+    if (
+        record.event.type != EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED
+        or payload.get("outcome") != "completed"
+        or payload.get("terminal_outcome", "completed") != "completed"
+    ):
+        return False
+    ended = await store.query_events(
+        EventQuery(
+            session_id=record.event.session_id,
+            event_types=(
+                EventType.SESSION_COMPLETED,
+                EventType.SESSION_FAILED,
+                EventType.SESSION_INTERRUPTED,
+            ),
+            after_sequence=record.sequence,
+            limit=1,
+        )
+    )
+    if not ended:
+        return None
+    return ended[0].event.type == EventType.SESSION_INTERRUPTED and _stopped_by_an_operator(
+        ended[0].event.payload
+    )
 
 
 def _names_saved_turn(event: Event) -> bool:

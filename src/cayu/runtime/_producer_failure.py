@@ -11,6 +11,7 @@ from cayu.execution_profiles import (
 from cayu.runtime._completed_producer_turn import (
     WORKSPACE_SAVE_EVENT_TYPES,
     saved_completed_turn,
+    stopped_after_save,
 )
 from cayu.runtime._producer_lineage import require_producer_epoch
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
@@ -261,8 +262,12 @@ async def read_output_after_workspace(store, session, output, profile, attachmen
     )
     if ended and saved_completed_turn(ended[0].event):
         return output
-    if session.status is SessionStatus.INTERRUPTED and not ended:
-        # The session is marked interrupted before its workspace is saved.
+    stopped = await stopped_after_save(store, ended[0]) if ended else None
+    if stopped:
+        return output
+    if session.status is SessionStatus.INTERRUPTED and stopped is None:
+        # The session is marked interrupted before its workspace is saved, or its stop
+        # before that is published.
         return None
     if session.status not in (SessionStatus.FAILED, SessionStatus.INTERRUPTED):
         return None

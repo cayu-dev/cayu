@@ -253,8 +253,7 @@ def test_operator_interrupt_during_copyback_settles(tmp_path, monkeypatch, backe
             if interrupt:
                 assert interruption_error is None
                 assert any(event.type is EventType.SESSION_INTERRUPTED for event in interruption)
-            else:
-                assert (source / "answer.txt").read_text() == "saved answer"
+            assert (source / "answer.txt").read_text() == "saved answer"
         finally:
             if competing_transfer is not None:
                 competing_transfer.release()
@@ -344,12 +343,12 @@ def test_copyback_owed_by_interruption_survives_worker_loss(tmp_path, backend):
             assert any(event.type is EventType.SESSION_INTERRUPTED for event in interruption)
             await asyncio.wait_for(asyncio.gather(owner, return_exceptions=True), 10)
             assert (await store.load("copyback-recovery")).status is SessionStatus.INTERRUPTED
-            # The interruption now owes the retained copy-back; recovery after a
-            # worker loss accepts that pairing instead of rejecting it.
+            # The interrupted session owes the completed turn's copy-back; recovery
+            # after a worker loss accepts that pairing instead of rejecting it.
             marker = (await store.load_checkpoint("copyback-recovery"))[
                 "pending_completion_finalization"
             ]
-            assert marker["outcome"] == "interrupted"
+            assert marker["outcome"] == "completed"
             # The worker shuts down while staging is still saturated, so its
             # process-local retry cannot finish the copy-back.
             await app.aclose(timeout_s=1)

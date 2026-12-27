@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -13,6 +15,7 @@ from cayu._exception_groups import (
     iter_exception_tree,
     set_exception_cause,
 )
+from cayu._task_wait import await_shielded_task_outcome, capture_awaitable_outcome
 from cayu._validation import (
     copy_json_value,
 )
@@ -36,6 +39,7 @@ from cayu.events import (
     Event,
     EventType,
     copy_event,
+    event_with_runtime_envelope_authority,
     event_with_runtime_generated_id,
     event_with_runtime_payload_authority,
 )
@@ -103,6 +107,7 @@ from cayu.runtime._outcome_decision_settlement import (
     owed_turn_event,
     prepared_outcome,
 )
+from cayu.runtime._owed_copy_back import clear_ended_marker, refresh_failed_copy_back
 from cayu.runtime._provider_operation_start_owner import is_ambiguous_provider_operation_start_error
 from cayu.runtime._run_limits import (
     ModelCompletionBudgetSettlementPending,
@@ -160,6 +165,8 @@ from cayu.sessions._execution_profile_checkpoint import (
 )
 from cayu.sessions._invocation_scope import (
     _current_session_interaction_id,
+    _mark_session_invocation_terminal_event,
+    attribute_event_to_current_interaction,
 )
 from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalDecision,
@@ -193,6 +200,12 @@ from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.store import TaskStore
 from cayu.tasks.terminalization import TaskTerminalizationConflict
 from cayu.vaults.redaction import SecretRedactor
+from cayu.workspaces.observation_recovery import (
+    restore_workspace_observation_cancellation_requests,
+    retain_workspace_observation_pending_cancellation_requests,
+)
+
+logger = logging.getLogger(__name__)
 
 _ResultT = TypeVar("_ResultT")
 
@@ -216,6 +229,8 @@ class SessionOutcomeState:
     """The decision this invocation's terminal transition carried."""
     completion_publication_started: bool = False
     completion_finalization_started: bool = False
+    copy_back_failed: bool = False
+    """Whether a retry of the copy-back can have left its marker for the linked task."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,13 +357,12 @@ class SessionOutcomePublication:
                 # failure so a restarted worker resumes at the exact
                 # revision boundary. A stale pre-attempt marker remains
                 # replay-safe if this refresh itself cannot be acknowledged.
-                completion_marker = (
-                    await self._environment_lifecycle.checkpoint_completion_finalization(
-                        session=state.session,
-                        registered_environment=registered_environment,
-                        execution_profile=execution_profile,
-                        task_id=task_id,
-                    )
+                await refresh_failed_copy_back(
+                    self._environment_lifecycle,
+                    state.session,
+                    registered_environment,
+                    execution_profile,
+                    task_id,
                 )
                 error_message = finalize_error.get("error")
                 error_type = finalize_error.get("error_type")
@@ -361,102 +375,17 @@ class SessionOutcomePublication:
                 workspace_output_committed = (
                     finalize_error.get("workspace_output_committed") is True
                 )
-                if task_id is not None and invocation_context.work_attempt is None:
-                    task = await self._session_finalization.fail_task(
-                        task_id=task_id,
-                        task_worker_id=task_worker_id,
-                        task_handoff_id=task_handoff_id,
-                        session=state.session,
-                        error=task_failure_payload_from_diagnostic(
-                            ExceptionDiagnostic(
-                                message=error_message,
-                                error_type=error_type,
-                            ),
-                            session_id=state.session.id,
-                            additional_fields={
-                                "phase": "workspace_finalize",
-                                "workspace_output_committed": workspace_output_committed,
-                            },
-                        ),
-                    )
-                    state.task_finished = True
-                    if active_run is not None:
-                        active_run.task_finished = True
-                    yield await self._event_writer.emit(
-                        _task_event(
-                            event_type=EventType.TASK_FAILED,
-                            task=task,
-                            session=state.session,
-                            registered_agent=registered_agent,
-                            registered_environment=registered_environment,
-                        )
-                    )
-                (
-                    state.session,
-                    interaction_failed_event,
-                    _,
-                ) = await self._session_finalization.publish_sibling_interaction_transition(
-                    session=state.session,
-                    invocation_context=invocation_context,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    environment_name=environment_name,
-                    to_status=SessionStatus.FAILED,
-                    execution_profile=execution_profile,
+                failure_diagnostic = ExceptionDiagnostic(
+                    message=error_message, error_type=error_type
                 )
-                if interaction_failed_event is not None:
-                    yield interaction_failed_event
-                for failed_turn_event in await self._session_finalization.emit_turn_completed_once(
-                    session=state.session,
-                    registered_agent=registered_agent,
-                    environment_name=environment_name,
-                    status=SessionStatus.FAILED,
-                    run_started_at=run_started_at,
-                    usage_tracker=turn_usage_tracker,
-                    active_run=active_run,
-                    invocation_context=invocation_context,
+
+                async for event in self._publish_failed_completion(
+                    context,
+                    prefinalized_completion,
+                    failure_diagnostic,
+                    workspace_output_committed=workspace_output_committed,
                 ):
-                    yield failed_turn_event
-                failed_payload = copy_json_value(
-                    prefinalized_completion.event.payload,
-                    "payload",
-                )
-                failed_payload.update(
-                    {
-                        "error": error_message,
-                        "error_type": error_type,
-                        "failure_phase": "workspace_finalize",
-                        "workspace_output_committed": workspace_output_committed,
-                    }
-                )
-                failed_terminal = copy_event(prefinalized_completion.event).model_copy(
-                    update={
-                        "type": EventType.SESSION_FAILED,
-                        "payload": failed_payload,
-                    },
-                    deep=True,
-                )
-                failed_finalize_result = EnvironmentBindingFinalizeResult(
-                    event=failed_terminal,
-                    events=prefinalized_completion.events,
-                    cancellation=prefinalized_completion.cancellation,
-                    cancellation_requests_consumed=(
-                        prefinalized_completion.cancellation_requests_consumed
-                    ),
-                )
-                terminal_stream = self._terminal_event_publication.emit(
-                    event=failed_terminal,
-                    phase=RuntimeHookPhase.AFTER_SESSION_FAILED,
-                    session=state.session,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    execution_profile=execution_profile,
-                    invocation_context=invocation_context,
-                    environment_finalize_result=failed_finalize_result,
-                )
-                async with contextlib.aclosing(terminal_stream) as owned_terminal_stream:
-                    async for failed_terminal_event in owned_terminal_stream:
-                        yield failed_terminal_event
+                    yield event
                 return
             transition = await self.session_store.load_invocation_settlement_transition(
                 state.session.id,
@@ -485,11 +414,20 @@ class SessionOutcomePublication:
                 )
                 completion_decision = state.outcome_decision
                 assert completion_decision is not None
-            state.session = await self._environment_lifecycle.complete_completion_finalization(
-                session=state.session,
-                expected_marker=completion_marker,
-                completion_decision=completion_decision,
-            )
+            try:
+                state.session = await self._environment_lifecycle.complete_completion_finalization(
+                    session=state.session,
+                    expected_marker=completion_marker,
+                    completion_decision=completion_decision,
+                )
+            except SessionStatusConflict:
+                if not await self._session_control.is_interrupting(state.session.id):
+                    raise
+                async for event in self._publish_stop_over_completion(
+                    context, prefinalized_completion
+                ):
+                    yield event
+                return
             if completion_decision is not None:
                 prefinalized_completion = replace(
                     prefinalized_completion,
@@ -596,6 +534,201 @@ class SessionOutcomePublication:
         async with contextlib.aclosing(terminal_stream) as owned_terminal_stream:
             async for event in owned_terminal_stream:
                 yield event
+
+    async def _publish_failed_completion(
+        self,
+        context: SessionOutcomeContext,
+        finalized: EnvironmentBindingFinalizeResult,
+        diagnostic: ExceptionDiagnostic,
+        *,
+        workspace_output_committed: bool,
+    ) -> AsyncGenerator[Event, None]:
+        """Fail a completed turn whose copy-back failed, unless a stop was stored first.
+
+        Everything the failure writes is stored before a cancellation is raised and
+        before the consumer gets the first event: no decision is stored from which a
+        later settlement could write the rest. The events are delivered after that, where
+        the caller can cancel a sink that hangs. Their stored handoffs then deliver them.
+        """
+
+        state = context.state
+        active_run = context.active_run
+        stored: list[Event] = []
+
+        async def store(event: Event) -> Event:
+            event = attribute_event_to_current_interaction(event)
+            stored.append(await self._event_writer.persist_exact_replay(event))
+            return stored[-1]
+
+        state.copy_back_failed = True
+
+        async def fail_unless_stopped() -> None:
+            # The interaction is closed, so only the status decides between this
+            # failure and a stop. The task fails after it, once no stop can win.
+            state.session = await self.session_store.transition_status(
+                state.session.id,
+                from_statuses={SessionStatus.RUNNING},
+                to_status=SessionStatus.FAILED,
+            )
+            if context.task_id is not None and context.invocation_context.work_attempt is None:
+                task = await self._session_finalization.fail_task(
+                    task_id=context.task_id,
+                    task_worker_id=context.task_worker_id,
+                    task_handoff_id=context.task_handoff_id,
+                    session=state.session,
+                    error=task_failure_payload_from_diagnostic(
+                        diagnostic,
+                        session_id=state.session.id,
+                        additional_fields={
+                            "phase": "workspace_finalize",
+                            "workspace_output_committed": workspace_output_committed,
+                        },
+                    ),
+                )
+                state.task_finished = True
+                if active_run is not None:
+                    active_run.task_finished = True
+                await store(
+                    _task_event(
+                        event_type=EventType.TASK_FAILED,
+                        task=task,
+                        session=state.session,
+                        registered_agent=context.registered_agent,
+                        registered_environment=context.registered_environment,
+                    )
+                )
+            stored.extend(
+                await self._session_finalization.emit_turn_completed_once(
+                    session=state.session,
+                    registered_agent=context.registered_agent,
+                    environment_name=context.environment_name,
+                    status=SessionStatus.FAILED,
+                    run_started_at=context.run_started_at,
+                    usage_tracker=context.turn_usage_tracker,
+                    active_run=active_run,
+                    invocation_context=context.invocation_context,
+                    settle_interaction=False,
+                    deliver=False,
+                )
+            )
+            failed_payload = copy_json_value(finalized.event.payload, "payload")
+            failed_payload.update(
+                {
+                    "error": diagnostic.message,
+                    "error_type": diagnostic.error_type,
+                    "failure_phase": "workspace_finalize",
+                    "workspace_output_committed": workspace_output_committed,
+                }
+            )
+            failed_event = copy_event(finalized.event).model_copy(
+                update={"type": EventType.SESSION_FAILED, "payload": failed_payload},
+                deep=True,
+            )
+            terminal = await store(
+                event_with_runtime_envelope_authority(failed_event, "session_id")
+            )
+            await self._terminal_event_publication.clear_run_operation_after_terminal_event(
+                session=state.session, terminal_event=terminal
+            )
+            await clear_ended_marker(self._environment_lifecycle, state.session.id)
+
+        failing = await await_shielded_task_outcome(
+            asyncio.create_task(capture_awaitable_outcome(fail_unless_stopped))
+        )
+        error = failing.error if failing.result is None else failing.result.error
+        if isinstance(error, SessionStatusConflict) and (
+            await self._session_control.is_interrupting(state.session.id)
+        ):
+            # The stop was stored first. The copy-back stays owed by its marker.
+            async for event in self._publish_stop_over_completion(context, finalized):
+                yield event
+            return
+        if stored and stored[-1].type is EventType.SESSION_FAILED:
+            # The child marked it for itself. This task releases the run's fence.
+            _mark_session_invocation_terminal_event(stored[-1])
+        restore_workspace_observation_cancellation_requests(failing.cancellation_requests_consumed)
+        if error is not None:
+            raise error
+        if failing.cancellation is not None:
+            raise failing.cancellation
+        cancellation = finalized.cancellation
+        try:
+            try:
+                delivered = await self._event_writer.fan_out_atomically_persisted(stored)
+            except Exception as delivery_failure:
+                delivered = stored
+                logger.warning(
+                    "A failed completion is durable but its side-effect delivery remains "
+                    "pending: session_id=%s error_type=%s",
+                    state.session.id,
+                    type(delivery_failure).__name__,
+                )
+            for event in (*delivered[:-1], *finalized.events, delivered[-1]):
+                yield event
+            # A hook is the application's code, so the caller may still cancel it.
+            async with contextlib.aclosing(
+                self._terminal_event_publication.replay(
+                    event=stored[-1],
+                    phase=RuntimeHookPhase.AFTER_SESSION_FAILED,
+                    session=state.session,
+                    registered_agent=context.registered_agent,
+                    registered_environment=context.registered_environment,
+                    execution_profile=context.execution_profile,
+                    invocation_context=context.invocation_context,
+                    yield_terminal_event=False,
+                )
+            ) as hook_events:
+                async for event in hook_events:
+                    yield event
+        except Exception as hook_failure:
+            if cancellation is None:
+                raise
+            retain_workspace_observation_pending_cancellation_requests(
+                cancellation, finalized.cancellation_requests_consumed
+            )
+            raise cancellation from hook_failure
+        if cancellation is not None:
+            retain_workspace_observation_pending_cancellation_requests(
+                cancellation, finalized.cancellation_requests_consumed
+            )
+            raise cancellation
+
+    async def _publish_stop_over_completion(
+        self,
+        context: SessionOutcomeContext,
+        finalized: EnvironmentBindingFinalizeResult,
+    ) -> AsyncGenerator[Event, None]:
+        """Publish the stop that was stored while a completed turn copied its work back.
+
+        Everything the stop writes is written before the consumer gets the first event.
+        """
+
+        state = context.state
+        # The completion lost, so nothing may finish its decision.
+        state.outcome_decision = None
+        stopped = await self.session_store.load(state.session.id)
+        if (
+            stopped is None
+            or stopped.instance_id != state.session.instance_id
+            or stopped.run_epoch != state.session.run_epoch
+        ):
+            raise SessionRunFenced("A stopped completion lost its exact session authority.")
+        events = [
+            event
+            async for event in self._session_finalization.handle_session_interrupted(
+                session=stopped,
+                registered_agent=context.registered_agent,
+                registered_environment=context.registered_environment,
+                environment_name=context.environment_name,
+                execution_profile=context.execution_profile,
+                invocation_context=context.invocation_context,
+                run_started_at=context.run_started_at,
+                turn_usage_tracker=context.turn_usage_tracker,
+                active_run=context.active_run,
+            )
+        ]
+        for event in (*finalized.events, *events):
+            yield event
 
     async def publish_stop_interruption(
         self,
@@ -1518,6 +1651,8 @@ class SessionOutcomePublication:
                         )
                     )
                 yield await self._event_writer.emit(task_failed_event)
+                if state.copy_back_failed:
+                    await clear_ended_marker(self._environment_lifecycle, state.session.id)
             except Exception as task_exc:
                 task_failure_error = task_exc
         if (

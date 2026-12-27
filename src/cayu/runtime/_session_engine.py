@@ -106,6 +106,7 @@ from cayu.runtime._model_completion_contracts import (
 )
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery, _FutureModelStage
 from cayu.runtime._outcome_decision_settlement import completed_outcome
+from cayu.runtime._owed_copy_back import settled_stop_followed_closed_turn
 from cayu.runtime._peer_content_qualification import require_portable_peer_content
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._policy_wire import decode as decode_policy_evidence
@@ -5766,7 +5767,10 @@ class SessionEngine(BeforeStopPolicies):
                 messages_already_persisted=not continuing_recovery_boundary,
                 messages_deferred=continuing_recovery_boundary,
                 new_terminal_invocation=(
-                    loaded_session.status in {SessionStatus.COMPLETED, SessionStatus.FAILED}
+                    (
+                        loaded_session.status in {SessionStatus.COMPLETED, SessionStatus.FAILED}
+                        or settled_stop_followed_closed_turn(checkpoint)
+                    )
                     and not continuing_recovery_boundary
                 ),
                 deliver_queued_input_before_first_step=not continuing_recovery_boundary,

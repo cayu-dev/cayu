@@ -3064,6 +3064,52 @@ evidence that cannot be published. The process-local gap baseline is discarded
 at that boundary so a later public window cannot republish quarantined state as
 an external gap.
 
+### A stop during a workspace copy-back
+
+A stop does not cancel a copy-back that is owed. When it lands after a turn completed and
+before the session did, whichever process asked for it, the session ends `interrupted`, the
+turn keeps its `interaction.completed`, and a linked task stays `running`. The binding still
+gets the outcome `completed`, so the files are copied back as for a completed session, also
+with `sync_back="on_success"`, and an environment that a completed session disposes of is
+disposed of. The next `resume` then makes a new one, as after a completed session.
+
+- A stop from another process waits for the copy-back that is running. If its wait ends
+  first, it raises `TimeoutError` and the run still publishes the stop.
+- A stop from the worker's own process interrupts the copy-back and is published at once. The
+  worker then starts the copy-back again; until it is done, it is owed.
+- If the worker's copy-back fails, `session.interrupted` carries `binding_finalize_error` and
+  the copy-back stays owed.
+- If the worker is lost, recovery does the copy-back and then publishes the stop, for a turn
+  that completed and for one the stop cut off alike. If that copy-back fails, recovery
+  reports `failed` and the session stays `interrupting`; a later recovery in a new process
+  finishes both.
+
+If messages were queued behind the completed turn, the environment stays for them: the binding
+gets the outcome `interrupted`. The files are copied back as for a completed session all the
+same, also with `sync_back="on_success"`, by the run or by recovery. The
+`environment.binding.finalize_completed` event then has the `outcome` `completed` and the
+`terminal_outcome` `interrupted`.
+
+Recovery does not repeat a copy-back whose `environment.binding.finalize_completed` event is
+stored, so a change made in the source since then is kept. When a retry, or a recovery that
+resumes a disposal, finishes a copy-back that also disposes of the environment, it stores a
+`released` environment transition as well, so that nothing reconnects what is gone.
+
+A stop that lands while a retry stores what it has copied back does not report the failure
+which that retry repaired.
+
+A completed turn whose copy-back fails fails its session first, which a stop can no longer
+win over, and then its linked task. If the task's failure could not be stored, the
+`pending_completion_finalization` marker stays for it after the copy-back is done, or after
+the environment has ended without it, with `copy_back_ended` set to `saved` or `lost`.
+`recover_incomplete_session` then fails the task, copies nothing and clears the marker.
+
+In a process where the session's environment is not registered, `close_session`,
+`abandon_session` and an orphan sweep leave a stop that owes a copy-back as it is.
+
+`close_session` refuses an interrupted session that still owes a copy-back, because a session
+closed as `failed` could no longer make it. Recover the session, then close it.
+
 ### Bounded local workspace branches
 
 `Workspace.create_branch(WorkspaceBranchRequest(...))` is an optional capability whose compatibility default returns a typed `unsupported` result. The exact built-in `LocalWorkspace` and explicitly enabled `RunnerWorkspace` over an adapter advertising `RemoteWorkspaceBranchCapability` are the supported implementations. A successful request must carry one complete, supported revision observation for that same workspace. Creation takes exclusive cooperative ownership of the source, streams a bounded private baseline, recomputes the deterministic workspace manifest revision, and returns `conflicted` rather than opening a branch when the source no longer matches. Native remote wrappers, Git workspaces, invocation facades, arbitrary runner adapters, and unproven subclasses remain unsupported.
