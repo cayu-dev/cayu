@@ -44,12 +44,10 @@ operation set before mutation.
 
 `GitHubRestTransport` implements only connector-owned ref observation, exact PR
 find/get/create/update, labels, reviewer requests, one fixed draft-to-ready
-GraphQL mutation, and bounded check/review reads. It rejects redirects, bounds
-response bytes and time, classifies malformed JSON, rate, permission, timeout,
-transport, and provider failures, and resolves its token from the configured
-vault only at the HTTP boundary. Enterprise REST origins ending in `/api/v3`
-derive the corresponding `/api/graphql` endpoint; origins must be explicitly
-configured as one credential-free HTTPS origin/path.
+GraphQL mutation, and bounded check/review reads. It sends each call once,
+rejects redirects, bounds response bytes and time, and classifies malformed
+JSON, rate, permission, timeout, transport, and provider failures itself: it
+doesn't use `GitHubClient`'s waits, resends or error types.
 Ready-to-draft conversion is unsupported: a request requiring draft state for
 an already-ready PR is denied before any metadata mutation.
 
@@ -57,6 +55,42 @@ an already-ready PR is denied before any metadata mutation.
 implement it with a hardened `gh` process broker instead of REST, but it must
 preserve the same fixed methods, authority, redaction, bounds, and recovery
 contract. A raw `gh` argv or generic API-call tool is not equivalent.
+
+## The GitHub credential
+
+`GitHubRepositoryConfig.credentials` takes one of two forms:
+
+- `GitHubSlotCredentials(profile_id, connections, slot="github")` sends every
+  call through a [connection slot](connector-toolkits.md). On Cayu Cloud the
+  broker holds the GitHub App and the Agent has no GitHub secret; elsewhere
+  `connections_from_environment(permissions=...)` answers a local token or App.
+  Pull requests need the scopes `contents:read`, `pull_requests:write`,
+  `checks:read` and `statuses:read`, and `issues:write` for labels.
+- `GitHubCredentials(profile_id, token, resolver)` resolves a `SecretRef` for
+  each call and calls `api_base_url` directly. `GitHubRestTransport(transport=...)`
+  takes an `httpx` transport for those calls, such as one with a proxy.
+
+With a slot, the connection picks GitHub's host and the App installation, so
+`api_base_url`, `installation_id` and `account_id` are recorded as declared, not
+verified. A local token is redacted from what delivery keeps, as a `SecretRef` is; through a
+broker there is no secret in the process to redact. A delivery stays with
+the credential form and slot it started with; changing either is refused, so
+change it for new deliveries. Local tokens, Apps and `SecretRef`s work with a
+GitHub Enterprise Server: a base ending in `/api/v3` sends GraphQL to
+`/api/graphql`.
+
+A connection answers at most 5 MiB, and Cayu Cloud's broker ends a call at 25
+seconds. One `run` shares a single `timeout_seconds` (30 by default) between its
+calls, and each takes longer through the broker, so allow a slot more.
+
+A failed write is ambiguous unless the connection says it never sent the call:
+
+| The connection's refusal | Delivery's code | Next call |
+| --- | --- | --- |
+| `too_many_calls` | `rate_limited` | sends the write |
+| `credential_unavailable` | `provider_unavailable` | sends the write |
+| any other refusal before sending | `connection_refused` | none: the delivery failed |
+| no answer, an oversized answer, or an unknown code | as for a direct call | looks for the effect |
 
 ## One durable observation per call
 

@@ -42,6 +42,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "GitHubReviewPolicy": ("cayu.delivery.github", "GitHubReviewPolicy"),
     "GitHubReviewState": ("cayu.delivery.github", "GitHubReviewState"),
     "GitHubSecurityAuthority": ("cayu.delivery.github", "GitHubSecurityAuthority"),
+    "GitHubSlotCredentials": ("cayu.delivery.github", "GitHubSlotCredentials"),
     "GitHubSourceAuthority": ("cayu.delivery.github", "GitHubSourceAuthority"),
     "REMOTE_GIT_DELIVERY_RESULT_KIND": ("cayu.delivery.git", "REMOTE_GIT_DELIVERY_RESULT_KIND"),
     "REMOTE_GIT_DELIVERY_SCHEMA_VERSION": (
@@ -127,6 +128,7 @@ PUBLIC_NAMES = [
     "GitHubReviewPolicy",
     "GitHubReviewState",
     "GitHubSecurityAuthority",
+    "GitHubSlotCredentials",
     "GitHubSourceAuthority",
     "REMOTE_GIT_DELIVERY_RESULT_KIND",
     "REMOTE_GIT_DELIVERY_SCHEMA_VERSION",

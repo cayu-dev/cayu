@@ -669,8 +669,8 @@ token, such as GitHub Actions' `GITHUB_TOKEN`, is no user's: name its login,
   `GraphQLAnswer.accepted` beside the `data`. `forbidden_under("statusCheckRollup")` reads a
   pull whose one check run the credential can't see; `errors_under(*path, types=...)` accepts
   by path. A null `repository` raises `GitHubNotFound`, unless `accept` took its
-  `NOT_FOUND`. GitHub Enterprise Server's GraphQL API (`/api/graphql`) isn't reachable through
-  a slot rooted at `/api/v3` yet.
+  `NOT_FOUND`. A local slot rooted at a GitHub Enterprise Server's `/api/v3` sends GraphQL to
+  its `/api/graphql`.
 - **Narrower permissions.** `gh.with_permissions({"checks": "write", "metadata": "read"})` is a
   view of the client whose calls each ask for a token with only those permissions, named in
   the `x-cayu-github-permissions` header (`PERMISSIONS_HEADER`), so a permission the
@@ -1223,8 +1223,9 @@ assert not fake.unanswered
   Symlinks' contents, a directory's but by GitHub's `object` media type, submodules, refs other than branches, a protected branch's ref update,
   commit signatures and an author date other than the committer's aren't modelled.
 - **Routes.** The repository itself, pulls (open from a branch, list, read, edit, files, merge,
-  update-branch, reviews), compare, commits (a branch's, one with its files, its git object, its pull
-  requests, its check runs and combined status), branches, a branch's ref and its deletion,
+  update-branch, reviews and review requests, review comments), compare, commits (a branch's, one
+  with its files, its git object, its pull requests, its check runs, statuses and combined status),
+  branches, a branch's ref and its deletion,
   tags, file contents, a commit's archive (a 302 to a download the fake serves, so
   `checkout_commit` runs against it; give the commit a full sha, as `add_commit` does by itself),
   the Git Data API (blobs, trees, commits, a branch's ref created or
@@ -1299,7 +1300,8 @@ assert not fake.unanswered
   answers `read_pull`'s `PullRequestCompare` query itself, counted as the REST compare,
   resolving a branch but not a pull request's `refs/pull/N/head`, as GitHub's
   GraphQL doesn't; `read_pull` reads the rest from the fake's routes, and `list_pulls` reads its
-  `PullRequestFacts` query's answer.
+  `PullRequestFacts` query's answer. It also answers the mutation with which
+  [pull-request delivery](github-delivery.md) marks a draft ready.
 
 ## GitHub tools
 

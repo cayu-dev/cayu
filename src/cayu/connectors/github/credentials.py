@@ -27,6 +27,7 @@ from cayu.connections import (
     LocalSlot,
     Query,
 )
+from cayu.connectors.github._api import GitHubApiConnections
 from cayu.connectors.github._errors import GitHubAppNotInstalled, error_text, github_words
 from cayu.connectors.github.client import (
     _ALWAYS_HELD,
@@ -45,6 +46,7 @@ from cayu.connectors.github.client import (
     _parsed_permissions,
     _rate_limit,
 )
+from cayu.vaults import SecretRedactor
 
 TOKEN_ENVIRONMENT = "GITHUB_TOKEN"
 APP_ID_ENVIRONMENT = "GITHUB_APP_ID"
@@ -56,6 +58,7 @@ MAX_CACHED_REPOSITORIES = 256
 #: An App's sign-in token is issued a minute in the past, for clock drift, and lasts ten.
 _JWT_BACKDATE_SECONDS = 60
 _JWT_LIFETIME_SECONDS = 540
+
 if TYPE_CHECKING:
     import httpx
 
@@ -85,6 +88,7 @@ def token_connections(
         raise ValueError("login, when given, is the token's GitHub login.")
     return _TokenConnections(
         {slot: LocalSlot(api_url, {"authorization": f"Bearer {token.strip()}"})},
+        redactor=SecretRedactor(token.strip()),
         login=None if login is None else login.strip(),
         transport=transport,
     )
@@ -153,7 +157,7 @@ def connections_from_environment(
     return app_connections(app_id, private_key, permissions=permissions, slot=slot)
 
 
-class _TokenConnections(LocalConnections):
+class _TokenConnections(GitHubApiConnections):
     """A token's slot, dropping the repository and permissions headers: GitHub never sees
     them, and a token can't be narrowed. ``login`` is the token's login, when its caller named
     it."""
@@ -162,10 +166,12 @@ class _TokenConnections(LocalConnections):
         self,
         slots: Mapping[str, LocalSlot],
         *,
+        redactor: SecretRedactor,
         login: str | None,
         transport: httpx.AsyncBaseTransport | None,
     ) -> None:
         super().__init__(slots, transport=transport)
+        self.redactor = redactor
         self.login = login
 
     async def request(
@@ -259,7 +265,7 @@ class GitHubAppConnections:
         )
         self._slot = slot
         self._api_url = api_url
-        self._github = LocalConnections({slot: LocalSlot(api_url)}, transport=transport)
+        self._github = GitHubApiConnections({slot: LocalSlot(api_url)}, transport=transport)
         self._entries: OrderedDict[str, _Repository] = OrderedDict()
         self._login: str | None = None
 

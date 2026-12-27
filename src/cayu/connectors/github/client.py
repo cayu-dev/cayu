@@ -53,7 +53,7 @@ from cayu.connectors.github._signed_links import SignedURL, open_signed
 
 DEFAULT_SLOT = "github"
 #: GitHub's REST API on github.com; a GitHub Enterprise Server's is ``https://HOST/api/v3``
-#: (its GraphQL API, at ``/api/graphql``, isn't reachable through such a slot yet).
+#: (a local slot sends GraphQL to its ``/api/graphql``).
 API_URL = "https://api.github.com"
 #: The repository (``owner/name``) a call is about: the slot's host picks the credential for
 #: it and drops the header, so GitHub never sees it. ``app_connections`` and

@@ -27,7 +27,7 @@ Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
 
 
 def rest_transport(handler: Handler) -> GitHubRestTransport:
-    return GitHubRestTransport(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return GitHubRestTransport(transport=httpx.MockTransport(handler))
 
 
 def _pull(request, **changes: Any) -> dict[str, Any]:

@@ -833,9 +833,9 @@ def test_rest_cleanup_failure_does_not_expose_response_credentials(tmp_path, cap
         return httpx.Response(200, stream=BrokenClose())
 
     async def exercise():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with httpx.MockTransport(handler) as transport:
             with pytest.raises(GitHubProviderError) as captured:
-                await GitHubRestTransport(client).observe_ref(
+                await GitHubRestTransport(transport=transport).observe_ref(
                     config, request.repository.base_ref, request.limits
                 )
             assert token not in "".join(traceback.format_exception(captured.value))
@@ -862,9 +862,11 @@ def test_rest_pr_must_prove_the_configured_head_repository(tmp_path, repository)
         )
 
     async def exercise():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with httpx.MockTransport(handler) as transport:
             with pytest.raises(GitHubProviderError, match="repository_mismatch"):
-                await GitHubRestTransport(client).get_pull_request(config, 7, request.limits)
+                await GitHubRestTransport(transport=transport).get_pull_request(
+                    config, 7, request.limits
+                )
 
     asyncio.run(exercise())
 
@@ -1744,7 +1746,7 @@ def test_rest_transport_uses_vault_token_only_in_fixed_authorization_header(tmp_
     request = _request()
     fake = FakeTransport(request)
     _, config = _connector(tmp_path, request, fake, token=token)
-    transport = GitHubRestTransport(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    transport = GitHubRestTransport(transport=httpx.MockTransport(handler))
     observed = asyncio.run(
         transport.observe_ref(config, request.repository.base_ref, request.limits)
     )
@@ -1767,11 +1769,7 @@ def test_rest_transport_never_forwards_credentials_across_redirects(tmp_path):
     request = _request()
     fake = FakeTransport(request)
     _, config = _connector(tmp_path, request, fake, token=token)
-    client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        follow_redirects=True,
-    )
-    transport = GitHubRestTransport(client)
+    transport = GitHubRestTransport(transport=httpx.MockTransport(handler))
 
     with pytest.raises(GitHubProviderError, match="provider_redirect_forbidden"):
         asyncio.run(transport.observe_ref(config, request.repository.base_ref, request.limits))
@@ -1804,9 +1802,9 @@ def test_rest_cleanup_preserves_active_signal(
                 raise RuntimeError(secret)
 
         class Client(httpx.AsyncClient):
-            async def aclose(self):
+            async def __aexit__(self, *error):
                 closed.append("client")
-                await super().aclose()
+                await super().__aexit__(*error)
                 if client_failure:
                     raise RuntimeError(secret)
 
@@ -1888,7 +1886,7 @@ def test_rest_transport_retains_latest_commit_status_without_false_truncation(tm
 
     fake = FakeTransport(request)
     _, config = _connector(tmp_path, request, fake)
-    transport = GitHubRestTransport(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    transport = GitHubRestTransport(transport=httpx.MockTransport(handler))
 
     observed = asyncio.run(
         transport.observe_checks(
@@ -1975,8 +1973,8 @@ def test_rest_connector_requires_both_same_named_signal_families(tmp_path, statu
         return httpx.Response(200, json=[])
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            transport = GitHubRestTransport(client)
+        async with httpx.MockTransport(handler) as provider:
+            transport = GitHubRestTransport(transport=provider)
             connector, _ = _connector(tmp_path, request, transport)
             outcome = await connector.run(request, object(), object())
             assert outcome.result.checks_state is expected
@@ -2035,7 +2033,7 @@ def test_rest_transport_marks_ready_through_one_fixed_graphql_mutation(tmp_path)
 
     fake = FakeTransport(request)
     _, config = _connector(tmp_path, request, fake, token=token)
-    transport = GitHubRestTransport(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    transport = GitHubRestTransport(transport=httpx.MockTransport(handler))
 
     request_id = asyncio.run(transport.mark_ready(config, 7, request.limits))
 

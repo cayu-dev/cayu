@@ -373,6 +373,9 @@ class LocalSlot:
 class LocalConnections:
     """Each slot straight to its own host, for local runs and tests."""
 
+    #: The largest answer read. A connector's own client may read less.
+    _max_answer_bytes = MAX_BODY_BYTES
+
     def __init__(
         self,
         slots: Mapping[str, LocalSlot],
@@ -433,7 +436,7 @@ class LocalConnections:
                     follow_redirects=False,
                 ) as response,
             ):
-                answered = await _bounded_body(response)
+                answered = await _bounded_body(response, self._max_answer_bytes)
         except httpx.HTTPError as exc:
             raise ConnectionCallError(
                 f"The slot {slot}'s host is unreachable ({type(exc).__name__}).",
@@ -446,16 +449,16 @@ class LocalConnections:
         )
 
 
-async def _bounded_body(response: httpx.Response) -> bytes:
+async def _bounded_body(response: httpx.Response, limit: int) -> bytes:
     """The answer's body, refused (``upstream_response_too_large``) once it passes
-    ``MAX_BODY_BYTES``, as Cayu Cloud's broker refuses it: the connector has answered, so a
+    ``limit``, as Cayu Cloud's broker refuses it: the connector has answered, so a
     write it carried out is ambiguous."""
 
     received = bytearray()
     async for chunk in response.aiter_bytes():
-        if len(received) + len(chunk) > MAX_BODY_BYTES:
+        if len(received) + len(chunk) > limit:
             raise ConnectionCallError(
-                f"The app's answer is over {MAX_BODY_BYTES} bytes.",
+                f"The app's answer is over {limit} bytes.",
                 code="upstream_response_too_large",
             )
         received.extend(chunk)

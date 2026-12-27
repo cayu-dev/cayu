@@ -925,11 +925,11 @@ def test_two_public_deliveries_update_one_pr_through_rest_transport(tmp_path: Pa
                 ),
             )
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        async with httpx.MockTransport(provider) as provider_transport:
             connector = GitHubPullRequestConnector(
                 profile,
                 repository=GitHubDeliveryRepository(store),
-                transport=GitHubRestTransport(client),
+                transport=GitHubRestTransport(transport=provider_transport),
                 clock=lambda: datetime(2026, 8, 30, 12, 1, tzinfo=UTC),
             )
             first_request = github_request(product, delivered, update=False)

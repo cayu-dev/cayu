@@ -6,8 +6,8 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
@@ -43,6 +43,21 @@ from cayu.coding_products import (
     CodingProductReconstructionRequiredError,
     CodingProductState,
 )
+from cayu.connections import (
+    ConnectionCallError,
+    ConnectionClient,
+    ConnectionResponse,
+    LocalSlot,
+)
+from cayu.connectors.github._api import GitHubApiConnections
+from cayu.connectors.github._errors import GitHubAppNotInstalled
+from cayu.connectors.github.client import (
+    API_VERSION,
+    DEFAULT_SLOT,
+    GRAPHQL_PATH,
+    JSON_MEDIA_TYPE,
+    REPOSITORY_HEADER,
+)
 from cayu.delivery.git import (
     RemoteGitDeliveryPublication,
     RemoteGitDeliveryResult,
@@ -61,6 +76,7 @@ _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _REF_RE = re.compile(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,240}\Z")
 _LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 _REPOSITORY_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
+_NEXT_PAGE_RE = re.compile(r';\s*rel="?next"?\s*(?:[,;]|\Z)', re.IGNORECASE)
 _CHECK_STATUSES = frozenset(
     {"queued", "in_progress", "completed", "waiting", "requested", "pending"}
 )
@@ -146,6 +162,7 @@ def _safe_github_failure(error: BaseException, *, ambiguous: bool = False) -> Ba
         "provider_acknowledgement_ambiguous",
         "provider_extension_failure",
         "provider_failure_graph_bounded",
+        "connection_refused",
     }
 
     def copy(current: BaseException, depth: int = 0) -> BaseException:
@@ -1194,6 +1211,22 @@ class GitHubCredentials:
 
 
 @dataclass(frozen=True)
+class GitHubSlotCredentials:
+    """A connection slot that holds the GitHub credential, so this process has none: Cayu
+    Cloud's broker, or a local token or GitHub App (``cayu.connectors.github``)."""
+
+    credential_profile_id: str
+    connections: ConnectionClient = dataclass_field(repr=False)
+    slot: str = DEFAULT_SLOT
+
+    def __post_init__(self) -> None:
+        _identifier(self.credential_profile_id, "credential_profile_id")
+        _identifier(self.slot, "slot", maximum=63)
+        if not callable(getattr(self.connections, "request", None)):
+            raise TypeError("connections must be a ConnectionClient.")
+
+
+@dataclass(frozen=True)
 class GitHubRepositoryConfig:
     alias: str
     repository_id: str
@@ -1204,7 +1237,7 @@ class GitHubRepositoryConfig:
     name: str
     credential_profile_id: str
     egress_profile_id: str
-    credentials: GitHubCredentials
+    credentials: GitHubCredentials | GitHubSlotCredentials
 
     def __post_init__(self) -> None:
         for field, value in (
@@ -1218,8 +1251,8 @@ class GitHubRepositoryConfig:
             ("egress_profile_id", self.egress_profile_id),
         ):
             _identifier(value, field)
-        if type(self.credentials) is not GitHubCredentials:
-            raise TypeError("credentials must be GitHubCredentials.")
+        if type(self.credentials) not in {GitHubCredentials, GitHubSlotCredentials}:
+            raise TypeError("credentials must be GitHubCredentials or GitHubSlotCredentials.")
         api_base_url = _identifier(self.api_base_url, "api_base_url", maximum=4096).rstrip("/")
         parsed = urlsplit(api_base_url)
         try:
@@ -1325,52 +1358,84 @@ class GitHubConnectorTransport(Protocol):
     ) -> GitHubReviewBundle: ...
 
 
-@asynccontextmanager
-async def _github_response(client, *, close_client: bool, method: str, url: str, **kwargs):
-    """Keep the active operation signal authoritative across both close phases."""
-    manager = None
-    entered = False
-    primary = None
-    failures = []
-    try:
-        manager = client.stream(method, url, **kwargs)
-        response = await manager.__aenter__()
-        entered = True
-        yield response
-    except BaseException as error:
-        primary = error
-        failures.append(error)
-    if entered and manager is not None:
-        try:
-            await manager.__aexit__(
-                None if primary is None else type(primary),
-                primary,
-                None if primary is None else primary.__traceback__,
+def _credential_reference(credentials: GitHubCredentials | GitHubSlotCredentials) -> bytes:
+    """Which credential a delivery uses, never its value. A slot's is told apart from every
+    ``SecretRef``'s, so a delivery that started with one form can't go on with the other."""
+
+    if type(credentials) is GitHubSlotCredentials:
+        reference = {"connection_slot": credentials.slot}
+        return canonical_durable_json_bytes(reference, "github_credential_reference")
+    assert type(credentials) is GitHubCredentials
+    return _model_bytes(credentials.token, "github_credential_reference")
+
+
+async def _credential_redactor(config: GitHubRepositoryConfig) -> tuple[SecretRedactor, str | None]:
+    """What to redact, and the token itself, which a slot never gives. A slot's credential is
+    in this process only when it is a local token, whose connection redacts it."""
+
+    credentials = config.credentials
+    if type(credentials) is GitHubSlotCredentials:
+        connections = credentials.connections
+        held = isinstance(connections, GitHubApiConnections)
+        return connections.redactor if held else SecretRedactor(), None
+    assert type(credentials) is GitHubCredentials
+    resolved = await credentials.resolver.resolve(
+        credentials.token, scope={"repository_id": config.repository_id}
+    )
+    return SecretRedactor(resolved), resolved.value.get_secret_value()
+
+
+def _connection_failure(error: ConnectionCallError, *, write: bool) -> GitHubProviderError:
+    """A call the connection got no answer to. Only one it says it never sent fails cleanly."""
+
+    if not error.ambiguous:
+        if error.code == "too_many_calls":
+            return GitHubProviderError("rate_limited", retryable=True)
+        if error.code == "credential_unavailable":
+            return GitHubProviderError("provider_unavailable", retryable=True)
+        return GitHubProviderError("connection_refused")
+    if error.code == "upstream_response_too_large":
+        return GitHubProviderError("provider_response_truncated", ambiguous=write)
+    timed_out = isinstance(exception_cause(error), httpx.TimeoutException)
+    return GitHubProviderError(
+        "provider_timeout" if timed_out else "provider_transport_failure",
+        retryable=True,
+        ambiguous=write,
+    )
+
+
+def _hidden_signal(error: BaseException) -> BaseException | None:
+    """The cancellation or process signal that ``error``, a failed cleanup, took the place of,
+    with the cleanup's failures as its evidence."""
+
+    hidden: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and len(hidden) < 16:
+        if type(current) in {asyncio.CancelledError, SystemExit, KeyboardInterrupt, GeneratorExit}:
+            task = asyncio.current_task()
+            ours = type(current) is not asyncio.CancelledError or (
+                task is not None and task.cancelling() > 0
             )
-        except BaseException as error:
-            if all(error is not prior for prior in failures):
-                failures.append(error)
-    if close_client:
-        try:
-            await client.aclose()
-        except BaseException as error:
-            if all(error is not prior for prior in failures):
-                failures.append(error)
-    if failures:
-        failure = _safe_github_failure(
-            failures[0]
-            if len(failures) == 1
-            else BaseExceptionGroup("GitHub operation and cleanup failures", failures),
-            ambiguous=method != "GET",
-        )
-        raise failure from failure.__cause__
+            if not hidden or not ours:
+                return None
+            hidden.reverse()
+            return _safe_github_failure(
+                BaseExceptionGroup("GitHub operation and cleanup failures", [current, *hidden])
+            )
+        hidden.append(current)
+        current = exception_context(current)
+    return None
 
 
 class GitHubRestTransport:
-    """Fixed-operation, bounded GitHub REST transport with vault-backed auth."""
+    """The fixed GitHub operations, each call sent once through the configured connection.
 
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
-        self._client = client
+    A repository with ``GitHubSlotCredentials`` is called through that slot. One with
+    ``GitHubCredentials`` is called directly, with its token resolved for each call;
+    ``transport`` carries those direct calls (a proxy, a private certificate authority)."""
+
+    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._transport = transport
 
     async def _request(self, config, method, path, limits, **kwargs):
         failure = None
@@ -1401,120 +1466,99 @@ class GitHubRestTransport:
         *,
         params: Mapping[str, str] | None = None,
         payload: Mapping[str, Any] | None = None,
-        absolute_url: str | None = None,
     ) -> tuple[Any, str, bool]:
-        resolved = await config.credentials.resolver.resolve(
-            config.credentials.token, scope={"repository_id": config.repository_id}
-        )
-        token = resolved.value.get_secret_value()
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        client = self._client or httpx.AsyncClient(follow_redirects=False)
-        url = absolute_url or config.api_base_url.rstrip("/") + path
+        write = method != "GET"
+        headers = {"accept": JSON_MEDIA_TYPE, "x-github-api-version": API_VERSION}
+        body = b""
+        if payload is not None:
+            headers["content-type"] = "application/json"
+            body = json.dumps(payload).encode()
+        redactor, token = await _credential_redactor(config)
+        connections: ConnectionClient
+        if type(config.credentials) is GitHubSlotCredentials:
+            connections, slot = config.credentials.connections, config.credentials.slot
+            headers[REPOSITORY_HEADER] = f"{config.owner}/{config.name}"
+        else:
+            slot = DEFAULT_SLOT
+            connections = GitHubApiConnections(
+                {slot: LocalSlot(config.api_base_url, {"authorization": f"Bearer {token}"})},
+                transport=self._transport,
+                timeout_seconds=limits.timeout_seconds,
+                max_answer_bytes=limits.max_response_bytes,
+            )
         try:
-            async with _github_response(
-                client,
-                close_client=self._client is None,
-                method=method,
-                url=url,
-                headers=headers,
-                params=params,
-                json=payload,
-                timeout=limits.timeout_seconds,
-                follow_redirects=False,
-            ) as response:
-                request_id = SecretRedactor(resolved).redact_text_bounded(
-                    response.headers.get(
-                        "x-github-request-id",
-                        "github-request-unavailable",
-                    ),
-                    max_bytes=1024,
-                )
-                try:
-                    request_id = _identifier(request_id, "request_id", maximum=1024)
-                except ValueError:
-                    request_id = "github-request-unavailable"
-                content = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(chunk) > limits.max_response_bytes - len(content):
-                        raise GitHubProviderError(
-                            "provider_response_truncated",
-                            request_id=request_id,
-                        )
-                    content.extend(chunk)
-                if 300 <= response.status_code < 400:
-                    raise GitHubProviderError(
-                        "provider_redirect_forbidden",
-                        status_code=response.status_code,
-                        request_id=request_id,
-                    )
-                if response.status_code in {401, 403}:
-                    rate = (
-                        response.headers.get("x-ratelimit-remaining") == "0"
-                        or "retry-after" in response.headers
-                    )
-                    raise GitHubProviderError(
-                        "rate_limited" if rate else "permission_denied",
-                        status_code=response.status_code,
-                        retryable=rate,
-                        request_id=request_id,
-                    )
-                if response.status_code == 429:
-                    raise GitHubProviderError(
-                        "rate_limited",
-                        status_code=429,
-                        retryable=True,
-                        request_id=request_id,
-                    )
-                if response.status_code == 404:
-                    raise GitHubProviderError(
-                        "not_found",
-                        status_code=404,
-                        request_id=request_id,
-                    )
-                if response.status_code >= 500:
-                    raise GitHubProviderError(
-                        "provider_unavailable",
-                        status_code=response.status_code,
-                        retryable=True,
-                        ambiguous=method != "GET",
-                        request_id=request_id,
-                    )
-                if response.status_code >= 400:
-                    raise GitHubProviderError(
-                        "provider_rejected",
-                        status_code=response.status_code,
-                        request_id=request_id,
-                    )
-                try:
-                    parsed = json.loads(content) if content else None
-                    parsed = SecretRedactor(resolved).redact_json_values(parsed)
-                except (UnicodeDecodeError, ValueError, RecursionError):
-                    raise GitHubProviderError(
-                        "malformed_provider_json",
-                        ambiguous=method != "GET",
-                        request_id=request_id,
-                    ) from None
-                try:
-                    has_next_page = "next" in response.links
-                except (KeyError, TypeError, ValueError):
-                    raise GitHubProviderError(
-                        "malformed_provider_pagination",
-                        ambiguous=method != "GET",
-                        request_id=request_id,
-                    ) from None
-                return parsed, request_id, has_next_page
-        except httpx.TimeoutException:
-            raise GitHubProviderError(
-                "provider_timeout", retryable=True, ambiguous=method != "GET"
-            ) from None
-        except httpx.TransportError:
-            raise GitHubProviderError(
-                "provider_transport_failure", retryable=True, ambiguous=method != "GET"
-            ) from None
+            answer = await connections.request(
+                slot, method, path, query=params, headers=headers, body=body
+            )
+        except ConnectionCallError as error:
+            signal = _hidden_signal(error)
+            if signal is not None:
+                raise signal from signal.__cause__
+            raise _connection_failure(error, write=write) from None
+        except GitHubAppNotInstalled:
+            # Raised while the App's token is minted, before the call is sent.
+            raise GitHubProviderError("connection_refused") from None
+        except BaseException as error:
+            signal = _hidden_signal(error)
+            if signal is None:
+                raise
+            raise signal from signal.__cause__
+        return self._read_answer(answer, redactor, limits, write=write)
+
+    @staticmethod
+    def _read_answer(
+        answer: ConnectionResponse,
+        redactor: SecretRedactor,
+        limits: GitHubDeliveryLimits,
+        *,
+        write: bool,
+    ) -> tuple[Any, str, bool]:
+        """GitHub's JSON, request id and whether a next page follows. Any failed answer to a
+        write is ambiguous: delivery never infers that the write had no effect."""
+
+        request_id = redactor.redact_text_bounded(
+            answer.header("x-github-request-id") or "github-request-unavailable", max_bytes=1024
+        )
+        try:
+            request_id = _identifier(request_id, "request_id", maximum=1024)
+        except ValueError:
+            request_id = "github-request-unavailable"
+        status = answer.status
+
+        def failed(code: str, *, retryable: bool = False) -> GitHubProviderError:
+            return GitHubProviderError(
+                code,
+                status_code=status,
+                retryable=retryable,
+                ambiguous=write,
+                request_id=request_id,
+            )
+
+        if len(answer.body) > limits.max_response_bytes:
+            raise failed("provider_response_truncated")
+        if 300 <= status < 400:
+            raise failed("provider_redirect_forbidden")
+        if status in {401, 403}:
+            limited = (
+                answer.header("x-ratelimit-remaining") == "0"
+                or answer.header("retry-after") is not None
+                or b"secondary rate limit" in answer.body.lower()
+            )
+            raise failed("rate_limited" if limited else "permission_denied", retryable=limited)
+        if status == 429:
+            raise failed("rate_limited", retryable=True)
+        if status == 404:
+            raise failed("not_found")
+        if status >= 500:
+            raise failed("provider_unavailable", retryable=True)
+        if status >= 400:
+            raise failed("provider_rejected")
+        try:
+            parsed = redactor.redact_json_values(json.loads(answer.body) if answer.body else None)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise failed("malformed_provider_json") from None
+        links = ", ".join(value for name, value in answer.headers if name == "link")
+        return parsed, request_id, _NEXT_PAGE_RE.search(links) is not None
 
     @staticmethod
     def _pr(data: Mapping[str, Any], config: GitHubRepositoryConfig) -> GitHubPullRequestSnapshot:
@@ -1715,19 +1759,11 @@ class GitHubRestTransport:
         pull_request = self._pr(current, config)
         if pull_request.number != number:
             raise GitHubProviderError("pull_request_identity_mismatch")
-        parsed = urlsplit(config.api_base_url)
-        graphql_path = (
-            parsed.path.rstrip("/").removesuffix("/api/v3") + "/api/graphql"
-            if parsed.path.rstrip("/").endswith("/api/v3")
-            else parsed.path.rstrip("/") + "/graphql"
-        )
-        graphql_url = f"{parsed.scheme}://{parsed.netloc}{graphql_path}"
         data, request_id, _ = await self._request(
             config,
             "POST",
-            "",
+            GRAPHQL_PATH,
             limits,
-            absolute_url=graphql_url,
             payload={
                 "query": (
                     "mutation MarkPullRequestReadyForReview($pullRequestId: ID!) { "
@@ -2700,10 +2736,8 @@ class GitHubPullRequestConnector:
             )
 
     async def _redactor(self, config):
-        resolved = await config.credentials.resolver.resolve(
-            config.credentials.token, scope={"repository_id": config.repository_id}
-        )
-        return SecretRedactor(resolved)
+        redactor, _ = await _credential_redactor(config)
+        return redactor
 
     async def _publish_preserving_signal(self, request, result, signal: BaseException):
         failure = None
@@ -3101,9 +3135,7 @@ class GitHubPullRequestConnector:
             owner=config.owner,
             name=config.name,
             credential_reference_sha256="sha256:"
-            + sha256(
-                _model_bytes(config.credentials.token, "github_credential_reference")
-            ).hexdigest(),
+            + sha256(_credential_reference(config.credentials)).hexdigest(),
         )
         self._require_secret_free_model(binding, redactor, "GitHub configuration")
         await self.repository._ensure(

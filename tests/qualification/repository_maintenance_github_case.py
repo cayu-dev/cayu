@@ -174,11 +174,13 @@ async def exercise_github_delivery(
             return httpx.Response(200, json=[])
         raise AssertionError(f"Unexpected fixed endpoint: {path}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+    async with httpx.MockTransport(provider) as transport:
 
         def build_connector():
             with patch.object(
-                integration, "GitHubRestTransport", lambda: GitHubRestTransport(client)
+                integration,
+                "GitHubRestTransport",
+                lambda: GitHubRestTransport(transport=transport),
             ):
                 return integration.build_github_connector(
                     artifact_store=application.artifact_store,

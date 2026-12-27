@@ -72,6 +72,7 @@ from cayu.delivery.github import GitHubReviewBundle as GitHubReviewBundle
 from cayu.delivery.github import GitHubReviewPolicy as GitHubReviewPolicy
 from cayu.delivery.github import GitHubReviewState as GitHubReviewState
 from cayu.delivery.github import GitHubSecurityAuthority as GitHubSecurityAuthority
+from cayu.delivery.github import GitHubSlotCredentials as GitHubSlotCredentials
 from cayu.delivery.github import GitHubSourceAuthority as GitHubSourceAuthority
 from cayu.delivery.github import approve_github_delivery as approve_github_delivery
 from cayu.delivery.github import (
