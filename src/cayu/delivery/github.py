@@ -1585,6 +1585,16 @@ class GitHubRestTransport:
         except (TypeError, ValueError):
             raise GitHubProviderError("malformed_pull_request") from None
 
+    @classmethod
+    def _written_pr(cls, data, config: GitHubRepositoryConfig) -> GitHubPullRequestSnapshot:
+        """The pull request GitHub answered a write with. GitHub accepted the write, so an answer
+        that doesn't describe the expected pull request leaves its effect unknown."""
+
+        try:
+            return cls._pr(data, config)
+        except GitHubProviderError as error:
+            raise GitHubProviderError(error.code, ambiguous=True) from None
+
     async def observe_ref(self, config, ref, limits):
         try:
             data, _, _ = await self._request(
@@ -1656,7 +1666,7 @@ class GitHubRestTransport:
         )
         if not isinstance(data, Mapping):
             raise GitHubProviderError("malformed_pull_request", ambiguous=True)
-        return self._pr(data, config), request_id
+        return self._written_pr(data, config), request_id
 
     async def update_pull_request(self, config, request, number):
         data, request_id, _ = await self._request(
@@ -1668,7 +1678,7 @@ class GitHubRestTransport:
         )
         if not isinstance(data, Mapping):
             raise GitHubProviderError("malformed_pull_request", ambiguous=True)
-        result = self._pr(data, config)
+        result = self._written_pr(data, config)
         if result.number != number:
             raise GitHubProviderError("pull_request_identity_mismatch", ambiguous=True)
         return result, request_id
@@ -3543,12 +3553,21 @@ class GitHubPullRequestConnector:
                             )
                         raise
                     try:
-                        matches = await self.transport.find_pull_requests(
-                            config,
-                            base_ref=request.repository.base_ref,
-                            head_ref=request.repository.head_ref,
-                            limits=request.limits,
-                        )
+                        # Other pull requests of the same branches don't matter to an update.
+                        number = request.existing_pull_request_number
+                        if number is not None:
+                            matches = (
+                                await self.transport.get_pull_request(
+                                    config, number, request.limits
+                                ),
+                            )
+                        else:
+                            matches = await self.transport.find_pull_requests(
+                                config,
+                                base_ref=request.repository.base_ref,
+                                head_ref=request.repository.head_ref,
+                                limits=request.limits,
+                            )
                         matches = self._redacted_prs(matches, redactor)
                     except GitHubProviderError:
                         if active_operation is not None:
@@ -3574,11 +3593,10 @@ class GitHubPullRequestConnector:
                             ),
                         )
                     candidate = matches[0] if len(matches) == 1 else None
-                    reconciled = (
-                        candidate is not None
-                        and self._pr_matches(request, candidate)
-                        and exc.code != "provider_extension_failure"
-                    )
+                    if candidate is not None and not self._pr_matches(request, candidate):
+                        # Its commits have moved on: a result can't name it as this delivery's.
+                        candidate = None
+                    reconciled = candidate is not None and exc.code != "provider_extension_failure"
                     if active_operation is GitHubOperation.UPDATE_PULL_REQUEST:
                         reconciled = bool(
                             reconciled
