@@ -681,10 +681,13 @@ def test_event_cancellation_does_not_interrupt_delayed_access_cleanup(monkeypatc
     monkeypatch.setattr(access, "execution_access", delayed)
 
     async def scenario():
-        store = InMemoryTaskStore()
+        # The store's clock stands still, and the worker counts real time only from its
+        # budget read, so a slow claim can't spend the budget before the handler starts.
+        now = datetime.now(UTC)
+        store = InMemoryTaskStore(clock=lambda: now)
         app = CayuApp(task_store=store, enable_logging=False)
         task = await app.create_task(
-            TaskCreate(type="job", retry_budget=TaskRetryBudget(max_elapsed_seconds=0.15))
+            TaskCreate(type="job", retry_budget=TaskRetryBudget(max_elapsed_seconds=2.0))
         )
         cleaned = False
 
@@ -698,7 +701,7 @@ def test_event_cancellation_does_not_interrupt_delayed_access_cleanup(monkeypatc
 
         try:
             await asyncio.wait_for(
-                run_task_worker(app, store, handler, worker_id="owner", max_tasks=1), 5
+                run_task_worker(app, store, handler, worker_id="owner", max_tasks=1), 10
             )
             assert cleaned
             assert (await store.load_task(task.id)).status in {

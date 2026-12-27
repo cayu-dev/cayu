@@ -68,6 +68,25 @@ def _store_for_kind(store_kind: str, path: Path, clock: _MutableClock):
     )
 
 
+@pytest.fixture
+def deadline_drain(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Set once the worker has seen the deadline and waits for its running handler."""
+
+    import cayu.tasks.worker as task_worker
+
+    draining = asyncio.Event()
+    original_quiesce = task_worker._quiesce_task_retry_handler_before_terminalization
+
+    async def observe_drain(*args, **kwargs):
+        draining.set()
+        return await original_quiesce(*args, **kwargs)
+
+    monkeypatch.setattr(
+        task_worker, "_quiesce_task_retry_handler_before_terminalization", observe_drain
+    )
+    return draining
+
+
 def _retry_causal_budget_id(task) -> str:
     assert task.retry_series is not None
     return task.retry_series.causal_budget_id
@@ -1598,10 +1617,8 @@ def test_task_retry_reconciler_cannot_replace_worker_cancellation_receipt(
 def test_task_retry_deadline_drain_honors_late_operator_cancellation(
     store_kind: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    deadline_drain: asyncio.Event,
 ) -> None:
-    import cayu.tasks.worker as task_worker
-
     async def run() -> None:
         clock = _MutableClock(datetime.now(UTC))
         store = _store_for_kind(store_kind, tmp_path / "deadline-cancellation-race.sqlite", clock)
@@ -1616,17 +1633,7 @@ def test_task_retry_deadline_drain_honors_late_operator_cancellation(
             )
         )
         started = asyncio.Event()
-        draining = asyncio.Event()
         release = asyncio.Event()
-        original_quiesce = task_worker._quiesce_task_retry_handler_before_terminalization
-
-        async def observe_drain(*args, **kwargs):
-            draining.set()
-            return await original_quiesce(*args, **kwargs)
-
-        monkeypatch.setattr(
-            task_worker, "_quiesce_task_retry_handler_before_terminalization", observe_drain
-        )
 
         async def handler(_app, _task, _worker_id):
             started.set()
@@ -1656,7 +1663,7 @@ def test_task_retry_deadline_drain_honors_late_operator_cancellation(
             # turn this into a pre-dispatch expiry test.
             await asyncio.wait_for(started.wait(), timeout=10)
             clock.value += timedelta(seconds=2)
-            await asyncio.wait_for(draining.wait(), timeout=10)
+            await asyncio.wait_for(deadline_drain.wait(), timeout=10)
             assert not worker.done()
             requested = await store.cancel_task(
                 "deadline-cancellation-race",
@@ -2818,9 +2825,44 @@ def test_task_worker_does_not_dispatch_after_delayed_claim_crosses_retry_deadlin
     asyncio.run(run())
 
 
-def test_task_worker_bounds_noncooperative_deadline_cancellation() -> None:
+# The five tests below hold the store's clock still until their handler runs. A series
+# deadline counts from the task's creation, and a worker that claims the task after it
+# correctly fails the task without starting the handler, so with real time a slow claim
+# would test something else.
+
+
+async def _pass_series_deadline(
+    clock: _MutableClock, started: asyncio.Event, deadline_drain: asyncio.Event
+) -> None:
+    await asyncio.wait_for(started.wait(), timeout=10)
+    clock.value += timedelta(seconds=1)
+    await asyncio.wait_for(deadline_drain.wait(), timeout=10)
+
+
+async def _outlive_claim_through_renewal(
+    store: InMemoryTaskStore, clock: _MutableClock, task_id: str
+) -> None:
+    """Move past the claim's present expiry, once a renewal has extended it."""
+
+    async def expiry() -> datetime:
+        task = await store.load_task(task_id)
+        assert task is not None and task.lease_expires_at is not None
+        return task.lease_expires_at
+
+    held_until = await expiry()
+    clock.value += timedelta(seconds=1)
+    async with asyncio.timeout(10):
+        while await expiry() <= held_until:
+            await asyncio.sleep(0.01)
+    clock.value = held_until + timedelta(milliseconds=1)
+
+
+def test_task_worker_bounds_noncooperative_deadline_cancellation(
+    deadline_drain: asyncio.Event,
+) -> None:
     async def run() -> None:
-        store = InMemoryTaskStore()
+        clock = _MutableClock(datetime.now(UTC))
+        store = InMemoryTaskStore(clock=clock, ownership_clock=clock)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -2835,9 +2877,11 @@ def test_task_worker_bounds_noncooperative_deadline_cancellation() -> None:
                 ),
             )
         )
+        started = asyncio.Event()
         release = asyncio.Event()
 
         async def handler(_app, _task, _worker_id):
+            started.set()
             await release.wait()
             return TaskRetryAttemptReport(
                 idempotency_key="deadline-handler-accounting",
@@ -2853,14 +2897,14 @@ def test_task_worker_bounds_noncooperative_deadline_cancellation() -> None:
                 store,
                 handler,
                 worker_id="noncooperative-worker",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
         )
         try:
-            await asyncio.sleep(0.2)
-            await asyncio.sleep(1.1)
+            await _pass_series_deadline(clock, started, deadline_drain)
+            await _outlive_claim_through_renewal(store, clock, "noncooperative-deadline-handler")
             assert not worker.done()
             draining = await store.load_task("noncooperative-deadline-handler")
             assert draining is not None
@@ -2890,9 +2934,12 @@ def test_task_worker_bounds_noncooperative_deadline_cancellation() -> None:
     asyncio.run(run())
 
 
-def test_task_worker_cancellation_during_deadline_drain_preserves_claim_until_quiescent() -> None:
+def test_task_worker_cancellation_during_deadline_drain_preserves_claim_until_quiescent(
+    deadline_drain: asyncio.Event,
+) -> None:
     async def run() -> None:
-        store = InMemoryTaskStore()
+        clock = _MutableClock(datetime.now(UTC))
+        store = InMemoryTaskStore(clock=clock, ownership_clock=clock)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -2905,9 +2952,11 @@ def test_task_worker_cancellation_during_deadline_drain_preserves_claim_until_qu
                 ),
             )
         )
+        started = asyncio.Event()
         release = asyncio.Event()
 
         async def handler(_app, _task, _worker_id):
+            started.set()
             await release.wait()
 
         worker = asyncio.create_task(
@@ -2916,14 +2965,14 @@ def test_task_worker_cancellation_during_deadline_drain_preserves_claim_until_qu
                 store,
                 handler,
                 worker_id="deadline-owner",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
         )
-        await asyncio.sleep(0.2)
+        await _pass_series_deadline(clock, started, deadline_drain)
         worker.cancel()
-        await asyncio.sleep(1.1)
+        await _outlive_claim_through_renewal(store, clock, "cancelled-deadline-drain")
 
         assert worker.cancelling() == 1
         draining = await store.load_task("cancelled-deadline-drain")
@@ -2946,12 +2995,14 @@ def test_task_worker_cancellation_during_deadline_drain_preserves_claim_until_qu
     asyncio.run(run())
 
 
-def test_task_worker_defers_cancellation_during_deadline_terminalization() -> None:
+def test_task_worker_defers_cancellation_during_deadline_terminalization(
+    deadline_drain: asyncio.Event,
+) -> None:
     class BlockingDeadlineStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
 
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, clock: _MutableClock) -> None:
+            super().__init__(clock=clock)
             self.terminalization_started = asyncio.Event()
             self.allow_terminalization = asyncio.Event()
 
@@ -2961,7 +3012,8 @@ def test_task_worker_defers_cancellation_during_deadline_terminalization() -> No
             return await super().enforce_task_retry_deadline(task_id, worker_id, **kwargs)
 
     async def run() -> None:
-        store = BlockingDeadlineStore()
+        clock = _MutableClock(datetime.now(UTC))
+        store = BlockingDeadlineStore(clock)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -2974,9 +3026,11 @@ def test_task_worker_defers_cancellation_during_deadline_terminalization() -> No
                 ),
             )
         )
+        started = asyncio.Event()
         release_handler = asyncio.Event()
 
         async def handler(_app, _task, _worker_id):
+            started.set()
             await release_handler.wait()
 
         worker = asyncio.create_task(
@@ -2985,12 +3039,14 @@ def test_task_worker_defers_cancellation_during_deadline_terminalization() -> No
                 store,
                 handler,
                 worker_id="deadline-owner",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
         )
-        await asyncio.sleep(0.75)
+        await _pass_series_deadline(clock, started, deadline_drain)
+        # Terminalization must not start while the handler still runs.
+        await asyncio.sleep(0.1)
         assert store.terminalization_started.is_set() is False
         release_handler.set()
         await asyncio.wait_for(store.terminalization_started.wait(), timeout=10)
@@ -3017,12 +3073,14 @@ def test_task_worker_defers_cancellation_during_deadline_terminalization() -> No
     asyncio.run(run())
 
 
-def test_task_worker_reconciles_lost_deadline_enforcement_acknowledgement() -> None:
+def test_task_worker_reconciles_lost_deadline_enforcement_acknowledgement(
+    deadline_drain: asyncio.Event,
+) -> None:
     class _AckLostDeadlineStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
 
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, clock: _MutableClock) -> None:
+            super().__init__(clock=clock)
             self.lost = False
 
         async def enforce_task_retry_deadline(self, task_id, worker_id, **kwargs):
@@ -3033,7 +3091,8 @@ def test_task_worker_reconciles_lost_deadline_enforcement_acknowledgement() -> N
             return receipt
 
     async def run() -> None:
-        store = _AckLostDeadlineStore()
+        clock = _MutableClock(datetime.now(UTC))
+        store = _AckLostDeadlineStore(clock)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -3049,7 +3108,9 @@ def test_task_worker_reconciles_lost_deadline_enforcement_acknowledgement() -> N
         naturally_settled = asyncio.Event()
 
         async def handler(_app, _task, _worker_id):
-            await asyncio.sleep(0.5)
+            # The deadline passes, and the worker sees it, while this handler runs.
+            clock.value += timedelta(seconds=1)
+            await asyncio.wait_for(deadline_drain.wait(), timeout=10)
             naturally_settled.set()
             return TaskRetryAttemptReport(
                 idempotency_key="deadline-ack-lost-accounting",
@@ -3065,7 +3126,7 @@ def test_task_worker_reconciles_lost_deadline_enforcement_acknowledgement() -> N
                 store,
                 handler,
                 worker_id="deadline-ack-worker",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -3084,12 +3145,14 @@ def test_task_worker_reconciles_lost_deadline_enforcement_acknowledgement() -> N
     asyncio.run(run())
 
 
-def test_task_worker_retries_indeterminate_deadline_enforcement() -> None:
+def test_task_worker_retries_indeterminate_deadline_enforcement(
+    deadline_drain: asyncio.Event,
+) -> None:
     class _TransientDeadlineStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
 
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, clock: _MutableClock) -> None:
+            super().__init__(clock=clock)
             self.enforcement_calls = 0
 
         async def enforce_task_retry_deadline(self, task_id, worker_id, **kwargs):
@@ -3099,7 +3162,8 @@ def test_task_worker_retries_indeterminate_deadline_enforcement() -> None:
             return await super().enforce_task_retry_deadline(task_id, worker_id, **kwargs)
 
     async def run() -> None:
-        store = _TransientDeadlineStore()
+        clock = _MutableClock(datetime.now(UTC))
+        store = _TransientDeadlineStore(clock)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -3115,7 +3179,9 @@ def test_task_worker_retries_indeterminate_deadline_enforcement() -> None:
         naturally_settled = asyncio.Event()
 
         async def handler(_app, _task, _worker_id):
-            await asyncio.sleep(0.5)
+            # The deadline passes, and the worker sees it, while this handler runs.
+            clock.value += timedelta(seconds=1)
+            await asyncio.wait_for(deadline_drain.wait(), timeout=10)
             naturally_settled.set()
 
         assert (
@@ -3124,7 +3190,7 @@ def test_task_worker_retries_indeterminate_deadline_enforcement() -> None:
                 store,
                 handler,
                 worker_id="deadline-transient-worker",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
