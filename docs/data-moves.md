@@ -244,11 +244,34 @@ A server on the same tables needs no setting and asks nothing. The database's ow
 | Reads while a move runs, whether it started before or during the move | The rows from before, until the move is kept; then all of the new ones |
 | Writes to a listed table while a move runs | On PostgreSQL the write waits for the end of the move. On SQLite any write to the file waits as long as SQLite's busy timeout, then raises `database is locked`: send it again |
 | Has a write open when a move begins | The move waits for it, and calls `waiting` first |
+| Has read before the move and writes afterwards what it worked out from that | On PostgreSQL both happen, without an error: an old value is on top of the new rows. On SQLite too, when it read in an earlier transaction; in the same one its write raises `database is locked`. See below |
 | Starts after a move with an unknown outcome | All of the move or nothing of it. It can serve; `settle_whole_data_move` tells which |
 
+Stop the server for the move when it writes from what it read earlier. That is the only way that
+also covers a server that reads in one transaction and writes in a later one.
+
+When it reads and writes in the same transaction, the database can stop it:
+
+- On PostgreSQL, begin `copy` with the lock that also keeps readers out:
+
+  ```python
+  connection.execute("LOCK TABLE app.authors, app.books")  # all of the move's tables
+  ```
+
+  It waits for every transaction that has read these tables. From then on readers wait for the
+  end of the move, not only writers, also in a dry run. When a transaction that has read them
+  wants to write, each waits for the other, and PostgreSQL ends one with `deadlock detected`: the
+  server's transaction, which it can send again, or the move, which is then undone and can run
+  again.
+
+  Don't take this lock when `source` reads the move's own tables through another connection: the
+  move would wait for its own source, without an end and without an error. Stop the server instead.
+- On SQLite nothing is needed. A transaction that has read before the move can't write after it:
+  SQLite refuses with `database is locked`. The move waits for an `AppDatabase.transaction()`,
+  because that takes the file's write lock at its start, also for a block that only reads.
+
 What a server keeps in memory, such as a cache of these tables, is its own to refresh after a
-move. On SQLite, `AppDatabase.transaction()` takes the file's write lock, also for a block that
-only reads.
+move.
 
 ### With the command
 
