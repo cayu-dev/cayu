@@ -120,6 +120,8 @@ forwards those three values.
 Each generation gets a fresh provider that starts at the first turn the earlier
 ones did not use. `harness.model_requests` holds every request across
 generations and `harness.remaining_model_turns` counts what is left.
+The class itself, for a test without the harness, is
+`from cayu.testing import ScriptedModelProvider`; `cayu.evals` has it too.
 
 ## What each call does
 

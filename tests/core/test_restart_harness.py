@@ -24,7 +24,7 @@ from cayu import (
 from cayu.providers import ModelStreamEvent
 from cayu.runtime import ExecutionProfileBehaviorIdentity, ExecutionProfileMismatchError
 from cayu.sessions import InMemorySessionStore
-from cayu.testing import RestartHarness, RestartStep
+from cayu.testing import RestartHarness, RestartStep, ScriptedModelProvider
 from cayu.tools import (
     ToolPolicy,
     ToolPolicyDecision,
@@ -477,3 +477,9 @@ def test_restart_step_is_exported_with_the_harness() -> None:
 
     assert testing.RestartHarness is restart.RestartHarness
     assert testing.RestartStep is restart.RestartStep is RestartStep
+
+
+def test_the_scripted_model_is_the_one_the_harness_builds() -> None:
+    from cayu import evals
+
+    assert ScriptedModelProvider is evals.ScriptedModelProvider
