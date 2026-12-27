@@ -539,7 +539,9 @@ async def _reconcile_observed_abandoned_task_cancellation(
 
 class _TaskHandedBack(Exception):
     """The worker process is stopping, so a restartable task's handler was stopped and its
-    claim settled: the task is back in the queue, or ended as its handler or someone left it."""
+    claim settled: the task is back in the queue, or ended as its handler or someone left it.
+
+    Also raised when a lost renewal turns out to follow the handler's own settlement."""
 
 
 class _TaskRetryElapsed(Exception):
@@ -2941,6 +2943,20 @@ async def _await_task_handler(
                 finally:
                     if interrupt_handle is not None:
                         interrupt_handle.cancel()
+                if task.retry_series is None and await _own_claim_ended_task(
+                    task_store, lease_authority, lease_seconds
+                ):
+                    # The handler settled the task while a renewal still waited for the
+                    # store; the refusal that followed says nothing was lost.
+                    cleanup_failure = exception_cause(heartbeat_failure)
+                    if cleanup_failure is not None:
+                        logger.warning(
+                            "Task %s had already ended under this worker's claim when its "
+                            "handler or its cleanup failed (%s).",
+                            app.redact_json(task.id),
+                            type(cleanup_failure).__name__,
+                        )
+                    raise _TaskHandedBack from None
                 raise
         if handler_task in completed and heartbeat_result not in {
             _TaskHeartbeatOutcome.ELAPSED,
@@ -4866,6 +4882,30 @@ async def _handoff_interrupted_session(
 _MIN_TASK_DISPOSITION_DEADLINE_S = 300.0
 
 
+async def _own_claim_ended_task(
+    task_store: TaskStore, lease_authority: _TaskLeaseAuthority, lease_seconds: int
+) -> bool:
+    """Whether the task completed or failed under the claim this worker holds.
+
+    Every later claim advances the generation, so an outcome under another one is
+    someone else's. A cancellation isn't counted: it also ends a claim that was lost.
+    A read that fails or takes too long proves nothing, and the claim counts as lost.
+    """
+
+    assert lease_authority.task_id is not None
+    deadline_s = max(float(lease_seconds), _MIN_TASK_DISPOSITION_DEADLINE_S)
+    try:
+        async with asyncio.timeout(deadline_s):
+            task = await task_store.load_task(lease_authority.task_id)
+    except Exception:
+        return False
+    return (
+        task is not None
+        and task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}
+        and task.claim_generation == lease_authority.claim_generation
+    )
+
+
 async def _dispose_within_deadline(
     app: CayuApp,
     task: Task,
@@ -6354,6 +6394,9 @@ async def _heartbeat_until(
             elapsed_receipt = await _load_elapsed_task_retry_receipt(task_store, task)
             if elapsed_receipt is not None:
                 return _TaskHeartbeatOutcome.ELAPSED
+            if task.claim_generation != lease_authority.claim_generation:
+                # Someone else claimed the task since, and settled it.
+                raise heartbeat_error
             return _TaskHeartbeatOutcome.TERMINAL
         if (
             task is not None
