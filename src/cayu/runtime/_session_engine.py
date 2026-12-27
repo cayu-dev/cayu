@@ -6183,7 +6183,7 @@ class SessionEngine(BeforeStopPolicies):
             if failure is None and observation is not None:
                 store = self.task_store
                 assert store is not None
-                # This acknowledgement owns its bounded observation and retry
+                # This acknowledgement owns its store call and retry
                 # handle. Do not put admission of that owner behind the general
                 # cleanup supervisor, which may itself have exhausted capacity.
                 await observe_owner_return(

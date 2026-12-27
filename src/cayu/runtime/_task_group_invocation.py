@@ -8,6 +8,7 @@ own execution obligations and are never acknowledged by this bridge.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from cayu._exception_groups import exception_cause, set_exception_cause
 from cayu.runtime._invocation_lifecycle import (
@@ -32,6 +33,8 @@ from cayu.sessions.store import SessionStore
 from cayu.tasks.groups import TaskGroupInvocationObligation, TaskGroupUnavailable
 from cayu.tasks.store import TaskStore
 from cayu.vaults.redaction import SecretRedactor
+
+logger = logging.getLogger(__name__)
 
 
 class TaskGroupInvocationSettlementPending(RuntimeError):
@@ -106,6 +109,27 @@ class _InvocationSettlement:
                     raise_task_store_operation_failure(outcome.failure)
                 raise pending from outcome.failure
             self._settled = True
+
+    async def settle(self) -> None:
+        """Wait for a store that is slow; raise only when it failed.
+
+        The run waits here as it waits for its other store writes. A cancellation
+        ends the wait and carries the retry handle in its cause.
+        """
+        warned = False
+        while True:
+            try:
+                return await self.retry()
+            except TaskGroupInvocationSettlementPending:
+                if self._operation is None:
+                    raise
+            if not warned:
+                logger.warning(
+                    "The task store is slow to record that the run of session %s returned; "
+                    "waiting for the in-flight call. Its task group stays open until then.",
+                    self._redactor.redact_text(self._observation.session_id),
+                )
+                warned = True
 
 
 def invocation_obligation(
@@ -255,4 +279,4 @@ async def observe_owner_return(
     is still draining. Recovery must retain that invocation's obligation until
     this exact owner acknowledges return; a release receipt alone cannot do so.
     """
-    await _InvocationSettlement(store, session_store, observation, redactor).retry()
+    await _InvocationSettlement(store, session_store, observation, redactor).settle()

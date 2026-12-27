@@ -2550,9 +2550,23 @@ async def test_ownerless_session_release_advances_group_only_after_runtime_clean
         if publication == "normal":
             await asyncio.wait_for(asyncio.gather(running, stopping), 20)
         else:
-            with pytest.raises(TaskGroupInvocationSettlementPending) as pending:
-                await asyncio.wait_for(running, 20)
-            settlement = pending.value.settlement
+            if publication == "blocked":
+                # A slow store is waited for. Only a cancellation ends that wait.
+                async with asyncio.timeout(20):
+                    while not observations:
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(1.5)
+                assert not running.done()
+                running.cancel()
+                with pytest.raises(asyncio.CancelledError) as stopped:
+                    await asyncio.wait_for(running, 20)
+                retained = stopped.value.__cause__
+                assert isinstance(retained, TaskGroupInvocationSettlementPending)
+                settlement = retained.settlement
+            else:
+                with pytest.raises(TaskGroupInvocationSettlementPending) as pending:
+                    await asyncio.wait_for(running, 20)
+                settlement = pending.value.settlement
             await asyncio.wait_for(stopping, 20)
             before_retry = await app.reconcile_task_group("race")
             assert before_retry.quiescence.status is (
@@ -2565,11 +2579,11 @@ async def test_ownerless_session_release_advances_group_only_after_runtime_clean
             if publication == "blocked":
                 # A real cancellation of an acknowledgement observer must not
                 # cancel or duplicate the already-dispatched store operation.
-                retrying = asyncio.create_task(pending.value.settlement.retry())
+                retrying = asyncio.create_task(settlement.retry())
                 await asyncio.sleep(0)
                 with pytest.raises(TaskGroupInvocationSettlementPending) as concurrent:
-                    await pending.value.settlement.retry()
-                assert concurrent.value.settlement is pending.value.settlement
+                    await settlement.retry()
+                assert concurrent.value.settlement is settlement
                 retrying.cancel()
                 with pytest.raises(asyncio.CancelledError) as cancellation:
                     await retrying
@@ -2577,7 +2591,7 @@ async def test_ownerless_session_release_advances_group_only_after_runtime_clean
                 assert isinstance(
                     cancellation.value.__cause__, TaskGroupInvocationSettlementPending
                 )
-                assert cancellation.value.__cause__.settlement is pending.value.settlement
+                assert cancellation.value.__cause__.settlement is settlement
                 assert len(observations) == 1
             repaired = True
             publication_release.set()
@@ -2593,9 +2607,9 @@ async def test_ownerless_session_release_advances_group_only_after_runtime_clean
                 )
                 retained = await app.load_task_group("race")
                 retained_events = await app.list_task_group_events("race")
-            await pending.value.settlement.retry()
+            await settlement.retry()
             count = len(observations)
-            await pending.value.settlement.retry()
+            await settlement.retry()
             assert len(observations) == count == (1 if publication == "blocked" else 2)
             assert all(item == observations[0] for item in observations)
         snapshot = await app.reconcile_task_group("race")

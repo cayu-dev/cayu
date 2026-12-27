@@ -177,8 +177,9 @@ If publishing owner return fails, the invocation raises
 `TaskGroupInvocationSettlementPending`. Retain the exception's `settlement`
 handle and await `settlement.retry()` after storage recovers. Retry publishes
 only the exact acknowledgement; it does not rerun model, tool, or cleanup work.
-Observation is bounded, and retries join a still-running publication rather
-than dispatching another. Cancellation preserves the retry handle in its cause
+A store that is only slow is waited for, with a warning in the log, so the
+invocation still ends as it did. Each retry observes for a bounded time and
+joins a still-running publication rather than dispatching another. Cancellation preserves the retry handle in its cause
 chain. A lost acknowledgement after a successful commit does not prevent
 ordinary group reconciliation from using that durable proof. Process loss
 before owner return is durably recorded still leaves the barrier fenced; a
