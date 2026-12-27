@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import StringConstraints, ValidationError
 
+from cayu.approvals.actors import ResolutionActorSource
+from cayu.knowledge._access_rules import _knowledge_scope_allows_entry
 from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
 from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
 from cayu.knowledge._flag_views import knowledge_check_standing
@@ -43,7 +46,7 @@ from cayu.knowledge.search import (
     KnowledgeListQuery,
     encode_knowledge_list_cursor,
 )
-from cayu.server._inbox_access import InboxAccessGate
+from cayu.server._inbox_access import InboxAccessGate, has_full_access
 from cayu.server._inbox_cursor import InboxCursorSeal
 from cayu.server._knowledge_list_text import (
     TEXT_QUERY,
@@ -64,6 +67,7 @@ from cayu.server.contracts import (
     RetireKnowledgeRequest,
     RetireKnowledgeResponse,
 )
+from cayu.server.inbox import InboxDecider
 from cayu.sessions.event_queries import EventQueryResultTooLarge
 from cayu.sessions.inspection import SessionInspectionIdentity
 from cayu.sessions.knowledge_usage import retained_knowledge_usage
@@ -71,6 +75,7 @@ from cayu.storage._knowledge_rejection import (
     DROP_OPERATION_ANNOTATION,
     KnowledgeReviewMaterialTooLarge,
     KnowledgeReviewRejection,
+    earlier_rejection_json,
 )
 from cayu.storage.knowledge_review import DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES, KnowledgeCorrectionKept
 
@@ -490,6 +495,10 @@ def register_kept_knowledge(
         namespace: str | None = None,
         kind: Annotated[list[str] | None, Query()] = None,
         label: Annotated[list[str] | None, Query()] = None,
+        decision: Annotated[
+            Literal["drop"] | None,
+            Query(description="`drop` lists only the proposals a reviewer dropped."),
+        ] = None,
         text: bool = Query(default=False, description=TEXT_QUERY),
         auth_context: AuthContext | None = auth_default,
     ):
@@ -508,10 +517,12 @@ def register_kept_knowledge(
             "labels": listed_labels,
             "kinds": kinds,
             "scope": owner.review_access_scope.model_dump(mode="json"),
+            **({} if decision is None else {"decision": decision}),
         }
         position = None if cursor is None else seal.open("archived-knowledge", cursor, binding)
         try:
             listed = await owner.list_archived(
+                dropped=decision == "drop",
                 namespace=listed_namespace,
                 labels=listed_labels,
                 kinds=kinds,
@@ -682,6 +693,7 @@ def register_kept_knowledge(
             row["text"] = text
             chunks.append(row)
         detail = serialize_detail(entry)
+        detail["metadata"] = await owner.own_review_metadata(entry)
         try:
             confirmation = await store.read_confirmation(
                 entry.id, revision=entry.revision, access_scope=scope
@@ -701,6 +713,8 @@ def register_kept_knowledge(
             )
         except (NotImplementedError, PermissionError):
             detail["evidence"] = None
+        if status is KnowledgeStatus.PENDING:
+            detail["dropped_before"] = await earlier_drop(owner, entry, gate, auth_context, roles)
         if status is KnowledgeStatus.ACTIVE:
             # Checks judge kept entries only; the registry decides, as when they run.
             detail["checks"] = knowledge_check_standing(
@@ -887,6 +901,58 @@ def serialize_knowledge_validity(
 
     validity = current_knowledge_validity(entry, confirmation)
     return {**knowledge_validity_json(validity), **knowledge_confirmer_json(validity)}
+
+
+def knowledge_decider(annotations: dict[str, Any], identity: str) -> InboxDecider:
+    """Recover the reviewer that the protected HTTP attribution recorded for a keep."""
+
+    subject = identity
+    if annotations.get("subject_encoding") == "base64-utf8":
+        subject = base64.b64decode(str(annotations["subject_b64"])).decode("utf-8")
+    tenant = annotations.get("tenant")
+    if annotations.get("tenant_encoding") == "base64-utf8":
+        tenant = base64.b64decode(str(annotations["tenant_b64"])).decode("utf-8")
+    return InboxDecider(
+        subject=subject,
+        tenant=tenant if type(tenant) is str else None,
+        source=(
+            ResolutionActorSource.HTTP_AUTH
+            if annotations.get("identity_source") == "http_auth"
+            else None
+        ),
+    )
+
+
+async def earlier_drop(
+    owner: KnowledgeReviewWorkflow,
+    entry: KnowledgeEntry,
+    gate: InboxAccessGate,
+    auth_context: AuthContext | None,
+    roles: ControlPlaneRoles | None,
+) -> dict[str, Any] | None:
+    """Who dropped pending ``entry`` before it was proposed again, and why, unredacted;
+    ``None`` when no one did or the inbox access rule hides that revision from this caller.
+
+    Where the knowledge scope can't read the drop (an agent's recall scope), who dropped it
+    and why go only to that person or a full-access caller, as when a drop is repeated.
+    """
+
+    from cayu.server.routes import _knowledge_reviewer_attribution
+
+    dropped = await owner.earlier_rejection(entry)
+    if dropped is None or not await gate.permits(auth_context, gate.knowledge_scope(dropped.entry)):
+        return None
+    shown = earlier_rejection_json(dropped)
+    identity, annotations = _knowledge_reviewer_attribution(auth_context)
+    decision = dropped.decision
+    if not (
+        _knowledge_scope_allows_entry(owner.access_scope, dropped.entry)
+        or has_full_access(auth_context, roles)
+        or knowledge_decider(decision.annotations, decision.reviewer_identity)
+        == knowledge_decider(annotations, identity)
+    ):
+        shown.update(decided_by=None, reason=None)
+    return shown
 
 
 async def reviewed_decision_entry(

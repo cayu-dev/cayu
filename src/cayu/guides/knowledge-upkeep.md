@@ -207,8 +207,10 @@ To keep repeats and floods out of the review queue, set `refuse_similar=SimilarN
 word_threshold=...)` and `pending_caps=(PendingNoteCap(labels=(...), most=...),)` on the same
 policy (both from `cayu.knowledge.note_rules`); the numbers are yours to choose. The store
 checks them as it writes, and the model is told which entry it repeated or that the queue is
-full. For a rule of your own, give `RememberKnowledgeTool` a `note_refusal` function that
-returns the reason to refuse a note, or `None`.
+full. Add `rejected=True` to the similar rule to refuse what a reviewer already dropped as
+well; dropped notes are never trimmed, so name `scope_labels` to keep that check small. For
+a rule of your own, give `RememberKnowledgeTool` a `note_refusal` function that returns the
+reason to refuse a note, or `None`.
 
 To check a note with your own code before it is kept, such as whether its quote is in the
 source, still let the model use `remember_knowledge`. Give `RememberKnowledgeTool` a

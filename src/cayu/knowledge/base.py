@@ -297,6 +297,21 @@ class KnowledgeStore(ABC):
     ) -> KnowledgeEntry | None:
         """Load one revision, optionally refusing its content before copying it."""
 
+    async def load_revision_before_proposal(
+        self,
+        proposal: KnowledgeEntry,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeEntry | None:
+        """The newest revision before ``proposal`` that wasn't pending: what the entry was
+        when this proposal of it began, however often the proposal changed since.
+
+        None when every earlier revision was pending, or it is out of scope. Read as
+        ``get_entry`` reads an exact revision. Unsupported stores raise NotImplementedError.
+        """
+
+        raise NotImplementedError("This KnowledgeStore does not look up a proposal's origin.")
+
     async def search_revisions(
         self,
         query: KnowledgeQuery,

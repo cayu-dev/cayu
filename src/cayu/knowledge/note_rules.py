@@ -1,14 +1,16 @@
 """What an application may refuse of the notes a model proposes, checked as a note is written.
 
-``KnowledgeNoteRules`` says when a new note is too close to one already kept or pending
-(``SimilarNoteRule``) and how many notes may wait for review (``PendingNoteCap``).
+``KnowledgeNoteRules`` says when a new note is too close to one already kept or pending, or
+turned down by a reviewer if the application asks for that too (``SimilarNoteRule``), and how many notes may wait for review (``PendingNoteCap``).
 ``KnowledgeStore.publish_entry_revision(note_rules=...)`` checks them in the transaction
 that writes the note, so of two notes written at once the second sees the first. A refused
 note raises ``KnowledgeNoteRefused`` and nothing is written. ``RememberKnowledgePolicy``
 is where an application sets them for ``remember_knowledge``.
 
 A note is measured only against entries its writer may read. An entry outside that scope
-neither refuses a note, nor counts toward a cap, nor is mentioned.
+neither refuses a note, nor counts toward a cap, nor is mentioned. ``SimilarNoteRule(
+rejected=True)`` adds one thing to that scope: the proposals a reviewer turned down, among
+the entries it admits in every other respect.
 """
 
 from __future__ import annotations
@@ -21,10 +23,12 @@ from hashlib import sha256
 from itertools import zip_longest
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, field_validator
 
 from cayu._validation import canonical_durable_json_bytes, require_clean_nonblank
+from cayu.knowledge._revision_rules import _records_a_rejection
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus, KnowledgeVisibility
+from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_review_scope
 from cayu.knowledge.similarity import (
     KnowledgeComparable,
     _jaccard,
@@ -36,9 +40,14 @@ _LIVE = (KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING)
 _ANY_WORD = re.compile(r"\w+")
 
 
-#: How one entry matched a note: least is closest, and of equals a kept one comes first.
-#: ``(-score, whether it is pending, its id, its status)``
-_Match = tuple[float, bool, str, str]
+#: How one entry matched a note: least is closest, and of equals a kept one comes first, then
+#: a pending one. ``(-score, its place in _STANDING, its id, its status)``
+_Match = tuple[float, int, str, str]
+_STANDING = (*_LIVE, KnowledgeStatus.ARCHIVED)
+
+
+def _match(score: float, entry_id: str, status: str) -> _Match:
+    return (score, _STANDING.index(KnowledgeStatus(status)), entry_id, status)
 
 
 def _same_words(words: list[str], text: str) -> bool:
@@ -77,6 +86,10 @@ class SimilarNoteRule(BaseModel):
     #: Compare only with entries of these kinds, or with ``"same"`` only with entries of the
     #: kind the note is written with; ``None`` compares with every kind.
     kinds: tuple[str, ...] | Literal["same"] | None = None
+    #: Compare with the proposals a reviewer turned down as well, so one doesn't come back in
+    #: other words. They are never trimmed, so what a check reads grows with them;
+    #: ``scope_labels`` narrows it. An entry archived after it was kept doesn't count.
+    rejected: StrictBool = False
 
     @field_validator("word_threshold", mode="before")
     @classmethod
@@ -112,8 +125,7 @@ class SimilarNoteRule(BaseModel):
                 if _same_words(words, text)
                 else _jaccard(subject, knowledge_words(KnowledgeComparable(text=text, title=title)))
             )
-            pending = status != KnowledgeStatus.ACTIVE
-            yield None if score < self.word_threshold else (-score, pending, entry_id, status)
+            yield None if score < self.word_threshold else _match(-score, entry_id, status)
 
 
 class PendingNoteCap(BaseModel):
@@ -193,6 +205,19 @@ class _NoteCheck:
     statuses: tuple[KnowledgeStatus, ...]
     similar: SimilarNoteRule | None = None
     cap: PendingNoteCap | None = None
+    #: Whether the note's own entry is compared too, if its current revision was turned down.
+    own_entry: bool = False
+
+    @property
+    def rejected(self) -> bool:
+        """Whether archived entries count, those a reviewer turned down and no others."""
+
+        return KnowledgeStatus.ARCHIVED in self.statuses
+
+    def reads_through(self, scope: KnowledgeAccessScope) -> KnowledgeAccessScope:
+        """The scope the entries are read with, for a writer who reads through ``scope``."""
+
+        return knowledge_review_scope(scope) if self.rejected else scope
 
     @property
     def visibilities(self) -> list[KnowledgeVisibility] | None:
@@ -220,11 +245,13 @@ class _NoteCheck:
         return sha256(canonical_durable_json_bytes(material, "knowledge note group")).hexdigest()
 
     def holds(self, entry: KnowledgeEntry, now: datetime) -> bool:
-        """Whether ``entry`` is live in the note's group, whatever its kind."""
+        """Whether ``entry`` counts in the note's group, whatever its kind. An archived one
+        counts only if its store finds too that a reviewer turned it down."""
 
         return (
             entry.namespace == self.note.namespace
             and entry.status in self.statuses
+            and (entry.status is not KnowledgeStatus.ARCHIVED or _records_a_rejection(entry))
             and (entry.expires_at is None or entry.expires_at > now)
             and (self.visibilities is None or entry.visibility in self.visibilities)
             and all(entry.labels.get(key) == value for key, value in self.labels)
@@ -254,6 +281,18 @@ class _NoteCheck:
             raise KnowledgeNoteRefused("pending_cap", cap=self.cap)
 
 
+def proposes_rejected_again(rules: KnowledgeNoteRules, previous: KnowledgeEntry) -> bool:
+    """Whether a note over ``previous`` brings back what a reviewer turned down, which
+    ``rules`` compare.
+
+    The writer often may not change that entry any more: an agent's scope rarely admits
+    archived ones. The stores check the rules before they say so, since the refusal tells
+    the writer what happened and the denial doesn't.
+    """
+
+    return rules.similar is not None and rules.similar.rejected and _records_a_rejection(previous)
+
+
 def note_checks(
     rules: KnowledgeNoteRules,
     note: KnowledgeEntry,
@@ -265,7 +304,8 @@ def note_checks(
 
     Only what the write adds is checked: a note that is already live with this text is not
     compared again, and one that already waits in a cap's group takes no further place in
-    it. An archived, deleted or expired entry proposed again is a new note to both.
+    it. An archived, deleted or expired entry proposed again is a new note to both; with
+    ``SimilarNoteRule(rejected=True)`` one a reviewer turned down is compared with itself.
     """
 
     def check(keys: tuple[str, ...], statuses: tuple[KnowledgeStatus, ...], **rule: Any):
@@ -274,9 +314,16 @@ def note_checks(
 
     checks: list[_NoteCheck] = []
     if rules.similar is not None and note.status in _LIVE:
-        similar = check(rules.similar.scope_labels, _LIVE, similar=rules.similar)
+        again = previous is not None and proposes_rejected_again(rules, previous)
+        similar = check(
+            rules.similar.scope_labels,
+            _STANDING if rules.similar.rejected else _LIVE,
+            similar=rules.similar,
+            own_entry=again,
+        )
         if (
             previous is None
+            or again
             or previous.text != note.text
             or (rules.similar.kinds == "same" and previous.kind != note.kind)
             or not similar.holds(previous, now)

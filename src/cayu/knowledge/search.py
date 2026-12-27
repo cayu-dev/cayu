@@ -276,6 +276,9 @@ class KnowledgeListQuery(BaseModel):
     #: kind and reference (``KnowledgeBasisItem``). Give both or neither.
     basis_kind: str | None = None
     basis_reference: str | None = None
+    #: Only proposals a reviewer turned down: archived entries whose current revision records
+    #: the rejection, not entries archived after they were kept.
+    rejected: StrictBool = False
     include_expired: bool = False
     group_by: KnowledgeListGroup | None = None
     cursor: str | None = None
@@ -348,6 +351,12 @@ class KnowledgeListQuery(BaseModel):
         if not value:
             raise ValueError(f"`{info.field_name}` cannot be empty.")
         return list(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def validate_rejected(self) -> KnowledgeListQuery:
+        if self.rejected and KnowledgeStatus.ARCHIVED not in self.statuses:
+            raise ValueError("`rejected` lists archived entries; name that status.")
+        return self
 
     @model_validator(mode="after")
     def validate_basis(self) -> KnowledgeListQuery:
@@ -740,6 +749,7 @@ def copy_knowledge_list_query(query: KnowledgeListQuery) -> KnowledgeListQuery:
         source_id=query.source_id,
         basis_kind=query.basis_kind,
         basis_reference=query.basis_reference,
+        rejected=query.rejected,
         include_expired=query.include_expired,
         group_by=query.group_by,
         cursor=query.cursor,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import pytest
 
@@ -52,11 +53,12 @@ def _propose(store, entry_id: str, **fields) -> None:
     )
 
 
-def _client(store, config=None, **app_options) -> TestClient:
+def _client(store, config=None, inbox_access=None, **app_options) -> TestClient:
     app = CayuApp(
         knowledge_store=store, knowledge_access_scope=_SCOPE, enable_logging=False, **app_options
     )
-    return TestClient(create_server(app, config=config or ServerConfig.local_development()))
+    config = config or ServerConfig.local_development()
+    return TestClient(create_server(app, config=config, inbox_access=inbox_access))
 
 
 def _current(store, entry_id: str) -> KnowledgeEntry:
@@ -955,3 +957,182 @@ def test_a_repeated_inbox_drop_on_a_recall_scope_replays_as_on_cayu_cloud(store_
         close = getattr(bound, "close", None)
         if close is not None:
             asyncio.run(close())
+
+
+def _propose_again(store, entry_id: str, **update) -> None:
+    before = _current(store, entry_id)
+    fields = {
+        **before.model_dump(),
+        "revision": before.revision + 1,
+        "status": KnowledgeStatus.PENDING,
+        "metadata": {},
+        **update,
+    }
+    asyncio.run(
+        store.append_entry_revision(
+            KnowledgeEntry.model_validate(fields),
+            None,
+            expected_revision=before.revision,
+            access_scope=_SCOPE,
+        )
+    )
+
+
+def test_a_dropped_entry_proposed_again_says_who_dropped_it_and_why(store):
+    for entry_id in ("again", "fresh"):
+        _propose(store, entry_id)
+    with _client(store) as client:
+        reason = "We never retry here."
+        client.post("/api/knowledge/again/reject", json={"reason": reason})
+        _propose_again(store, "again")
+
+        detail = client.get("/api/knowledge/pending/again").json()
+        dropped = detail["dropped_before"]
+        assert dropped["decided_by"] == "cayu:trusted-local-development"
+        assert (dropped["reason"], dropped["revision"]) == (reason, 2)
+        assert client.get("/api/knowledge/pending/fresh").json()["dropped_before"] is None
+
+        listed = client.get("/api/inbox", params={"kind": "knowledge"}).json()["items"]
+        items = {item["knowledge"]["entry_id"]: item for item in listed}
+        assert items["fresh"]["knowledge"]["dropped_before"] is None
+        item = items["again"]
+        assert item["knowledge"]["dropped_before"]["reason"] == reason
+        assert item["detail"].startswith(
+            f"Dropped before by cayu:trusted-local-development: {reason}\n\nMade-up knowledge"
+        )
+        # Read on its own, it says the same.
+        assert client.get(f"/api/inbox/{item['id']}").json()["item"] == item
+
+
+def test_an_access_rule_that_hides_the_dropped_revision_hides_the_drop(store):
+    from cayu.server import AuthContext
+
+    async def rule(person, scope) -> bool:
+        return scope.knowledge is not None and scope.knowledge.kind != "secret"
+
+    _propose(store, "again", kind="secret")
+    with _client(store) as client:
+        client.post("/api/knowledge/again/reject", json={"reason": "Private."})
+    _propose_again(store, "again", kind="fact")
+    config = ServerConfig.protected(lambda _request: AuthContext(subject="lin"))
+    with _client(store, config, inbox_access=rule) as client:
+        response = client.get("/api/knowledge/pending/again")
+        assert response.status_code == 200, response.text
+        assert response.json()["dropped_before"] is None
+        (item,) = client.get("/api/inbox", params={"kind": "knowledge"}).json()["items"]
+        assert item["knowledge"]["dropped_before"] is None and "Private" not in item["detail"]
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["fresh", "copied"])
+@pytest.mark.parametrize("readable", [False, True], ids=["recall", "full"])
+def test_who_dropped_a_proposal_before_goes_only_to_them_where_recall_hides_it(readable, copied):
+    """As when a drop is repeated: a member learns that it was dropped, not by whom or why,
+    unless the knowledge scope reads archived entries anyway. The decision's copy in the
+    metadata of an entry brought back tells them no more."""
+
+    from cayu.server import AuthContext, ControlPlaneRoles
+
+    recall = KnowledgeAccessScope(
+        allowed_namespaces=["default"],
+        allowed_statuses=[
+            KnowledgeStatus.ACTIVE,
+            KnowledgeStatus.PENDING,
+            *([KnowledgeStatus.ARCHIVED] if readable else []),
+        ],
+    )
+    store = InMemoryKnowledgeStore()
+    _propose(store, "again")
+
+    async def allow(person, scope) -> bool:
+        return True
+
+    def signed_in(request) -> AuthContext:
+        return AuthContext(
+            subject=request.headers["X-Subject"], claims={"role": request.headers["X-Role"]}
+        )
+
+    signed_in.control_plane_roles = ControlPlaneRoles()
+    config = ServerConfig.protected(signed_in)
+    ada, lin, admin = (
+        {"X-Subject": subject, "X-Role": role}
+        for subject, role in (("ada", "member"), ("lin", "member"), ("root", "admin"))
+    )
+    app = CayuApp(knowledge_store=store, knowledge_access_scope=recall, enable_logging=False)
+    with TestClient(create_server(app, config=config, inbox_access=allow)) as client:
+
+        def items(headers):
+            answer = client.get("/api/inbox", params={"kind": "knowledge"}, headers=headers)
+            assert answer.status_code == 200, answer.text
+            return answer.json()["items"]
+
+        (item,) = items(ada)
+        settled = client.post(
+            f"/api/inbox/{item['id']}/settle",
+            json={"decision": "drop", "reason": "Private why."},
+            headers=ada,
+        )
+        assert settled.status_code == 200, settled.text
+        if copied:
+            recorded = _current(store, "again").metadata
+            assert "Private why." in str(recorded)
+            _propose_again(store, "again", metadata=recorded)
+        else:
+            _propose_again(store, "again")
+        for headers, told in ((ada, True), (lin, readable), (admin, True)):
+            (item,) = items(headers)
+            single = client.get(f"/api/inbox/{item['id']}", headers=headers)
+            assert single.json()["item"] == item
+            dropped = item["knowledge"]["dropped_before"]
+            assert dropped["revision"] == 2 and dropped["decided_at"]
+            assert (dropped["decided_by"], dropped["reason"]) == (
+                ("ada", "Private why.") if told else (None, None)
+            )
+            start = "Dropped before by ada: Private why.\n\n" if told else "Dropped before\n\n"
+            assert item["detail"].startswith(start)
+            detail = client.get("/api/knowledge/pending/again", headers=headers)
+            before = detail.json()["dropped_before"]
+            when = datetime.fromisoformat(before.pop("decided_at"))
+            assert when == datetime.fromisoformat(dropped.pop("decided_at"))
+            assert before == dropped
+            assert detail.json()["metadata"] == {}
+            pages = [
+                client.get(path, headers=headers)
+                for path in ("/api/knowledge/pending", "/api/knowledge/pending/clusters")
+            ]
+            for answer in (single, detail, *pages):
+                assert answer.status_code == 200, answer.text
+                if not told:
+                    assert "Private why." not in answer.text and '"ada"' not in answer.text
+
+        # Kept in the end, its detail has no earlier drop's reviewer or reason either.
+        kept = client.post("/api/knowledge/again/approve", headers=lin)
+        assert kept.status_code == 200, kept.text
+        for path in ("/api/knowledge/kept/again", "/api/knowledge"):
+            answer = client.get(path, headers=lin)
+            assert answer.status_code == 200, answer.text
+            assert "Private why." not in answer.text
+
+
+def test_the_archived_list_can_show_dropped_proposals_only(store):
+    for number in range(3):
+        _propose(store, f"dropped-{number}")
+        _propose(store, f"kept-{number}")
+    with _client(store) as client:
+        for number in range(3):
+            client.post(f"/api/knowledge/dropped-{number}/reject", json={"reason": "No."})
+            client.post(f"/api/knowledge/kept-{number}/approve")
+            client.post(f"/api/knowledge/kept-{number}/retire", json={"reason": "Stale."})
+        params = {"decision": "drop", "limit": 2}
+        first = client.get("/api/knowledge/archived", params=params).json()
+        assert len(first["entries"]) == 2
+        cursor = first["next_cursor"]
+        second = client.get("/api/knowledge/archived", params={**params, "cursor": cursor}).json()
+        rows = [*first["entries"], *second["entries"]]
+        assert {row["entry_id"] for row in rows} == {f"dropped-{n}" for n in range(3)}
+        assert {row["decision"] for row in rows} == {"drop"} and second["next_cursor"] is None
+        # A cursor belongs to the filter it was given for.
+        other = client.get("/api/knowledge/archived", params={"cursor": cursor})
+        assert other.status_code in {400, 409, 422}
+        assert client.get("/api/knowledge/archived").json()["entries"][5:]
+        params = {"decision": "archive"}
+        assert client.get("/api/knowledge/archived", params=params).status_code == 422

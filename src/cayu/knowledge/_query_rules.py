@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from cayu._validation import require_durable_nonblank as require_nonblank
+from cayu.knowledge._revision_rules import _records_a_rejection
 from cayu.knowledge.changes import _validate_knowledge_change_sequence
 from cayu.knowledge.indexing import _validate_knowledge_index_sequence
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus, KnowledgeVisibility
@@ -33,6 +34,8 @@ def _entry_matches_list_query(entry: KnowledgeEntry, query: KnowledgeListQuery) 
         item.kind == query.basis_kind and item.reference == query.basis_reference
         for item in entry.basis
     ):
+        return False
+    if query.rejected and not _records_a_rejection(entry):
         return False
     return _entry_matches_metadata(
         entry,

@@ -3644,6 +3644,54 @@
       "title": "ApiKnowledgeConfirmer",
       "type": "object"
     },
+    "ApiKnowledgeEarlierDrop": {
+      "additionalProperties": false,
+      "description": "The reviewed drop of an entry that was proposed again since.",
+      "properties": {
+        "decided_at": {
+          "title": "Decided At",
+          "type": "string"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null where only that reviewer or a full-access caller may know.",
+          "title": "Decided By"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reviewer's reason, redacted; null for none or where it's withheld.",
+          "title": "Reason"
+        },
+        "revision": {
+          "description": "The archived revision that records it.",
+          "minimum": 1.0,
+          "title": "Revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revision",
+        "decided_by",
+        "decided_at",
+        "reason"
+      ],
+      "title": "ApiKnowledgeEarlierDrop",
+      "type": "object"
+    },
     "ApiKnowledgeEvidence": {
       "additionalProperties": false,
       "description": "One record of what speaks for or against a knowledge revision.",
@@ -9504,6 +9552,17 @@
         "created_by_type": {
           "title": "Created By Type",
           "type": "string"
+        },
+        "dropped_before": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/ApiKnowledgeEarlierDrop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a pending entry: set when a reviewer dropped the same entry and it was proposed again."
         },
         "entry_id": {
           "title": "Entry Id",
@@ -20942,7 +21001,7 @@
         "knowledge": {
           "anyOf": [
             {
-              "$ref": "#/components/schemas/InboxKnowledgeEntry"
+              "$ref": "#/components/schemas/InboxKnowledgeProposal"
             },
             {
               "type": "null"
@@ -21190,10 +21249,68 @@
       "title": "InboxItemState",
       "type": "object"
     },
-    "InboxKnowledgeEntry": {
+    "InboxKnowledgeEarlierDrop": {
       "additionalProperties": false,
-      "description": "The exact knowledge revision a knowledge proposal asks a person to keep or drop.",
+      "description": "The reviewed drop of an entry that was proposed again since.",
       "properties": {
+        "decided_at": {
+          "format": "date-time",
+          "title": "Decided At",
+          "type": "string"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null where only that reviewer or a full-access caller may know.",
+          "title": "Decided By"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reviewer's reason, redacted; withheld as decided_by is.",
+          "title": "Reason"
+        },
+        "revision": {
+          "description": "The archived revision that records it.",
+          "minimum": 1.0,
+          "title": "Revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revision",
+        "decided_at"
+      ],
+      "title": "InboxKnowledgeEarlierDrop",
+      "type": "object"
+    },
+    "InboxKnowledgeProposal": {
+      "additionalProperties": false,
+      "description": "A knowledge proposal's revision, and who dropped the same entry before.",
+      "properties": {
+        "dropped_before": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/InboxKnowledgeEarlierDrop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when a reviewer dropped this entry and it was proposed again. The item's detail starts with it too."
+        },
         "entry_id": {
           "title": "Entry Id",
           "type": "string"
@@ -21213,7 +21330,7 @@
         "revision",
         "kind"
       ],
-      "title": "InboxKnowledgeEntry",
+      "title": "InboxKnowledgeProposal",
       "type": "object"
     },
     "InboxKnowledgeReliance": {
@@ -22161,6 +22278,17 @@
         "created_by_type": {
           "title": "Created By Type",
           "type": "string"
+        },
+        "dropped_before": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/ApiKnowledgeEarlierDrop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a pending entry: set when a reviewer dropped the same entry and it was proposed again."
         },
         "entry_id": {
           "title": "Entry Id",
@@ -25222,6 +25350,17 @@
         "created_by_type": {
           "title": "Created By Type",
           "type": "string"
+        },
+        "dropped_before": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/ApiKnowledgeEarlierDrop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a pending entry: set when a reviewer dropped the same entry and it was proposed again."
         },
         "entry_id": {
           "title": "Entry Id",
@@ -43833,6 +43972,24 @@
                 }
               ],
               "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "decision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "const": "drop",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`drop` lists only the proposals a reviewer dropped.",
+              "title": "Decision"
             }
           },
           {

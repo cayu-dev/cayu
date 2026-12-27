@@ -116,7 +116,14 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
-from cayu.knowledge.note_rules import KnowledgeNoteRules, _Match, _NoteCheck, note_checks
+from cayu.knowledge.note_rules import (
+    KnowledgeNoteRules,
+    _Match,
+    _match,
+    _NoteCheck,
+    note_checks,
+    proposes_rejected_again,
+)
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
     KnowledgePublicationReceipt,
@@ -486,6 +493,23 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             change_kind=KnowledgeChangeKind.REVISION_APPENDED,
             inherit_evidence=False,
         )
+
+    @runtime_knowledge_operation("read")
+    async def load_revision_before_proposal(
+        self,
+        proposal: KnowledgeEntry,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeEntry | None:
+        entry_id = _knowledge_entry_id(proposal.id)
+        _validate_knowledge_revision(proposal.revision, "revision")
+        for revision in range(proposal.revision - 1, 0, -1):
+            entry = self._entry_revision(entry_id, revision)
+            if entry is None:
+                return None
+            if entry.status is not KnowledgeStatus.PENDING:
+                return await self.get_entry(entry_id, revision=revision, access_scope=access_scope)
+        return None
 
     @runtime_knowledge_operation("read")
     async def get_entry(
@@ -860,6 +884,16 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             raise KnowledgePublicationConflict("operation_occupied")
         existing_entry = self._current_entry(copied_entry.id)
         actual_revision = None if existing_entry is None else existing_entry.revision
+        if (
+            note_rules is not None
+            and read_scope is not None
+            and existing_entry is not None
+            and proposes_rejected_again(note_rules, existing_entry)
+            and not _knowledge_scope_allows_entry(scope, existing_entry)
+        ):
+            self._require_note_rules(
+                note_rules, copied_entry, existing_entry, read_scope, scored, checked_at
+            )
         # The current revision, or the new entry in full when there is none.
         _require_knowledge_entry_access(
             scope,
@@ -959,14 +993,37 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         )
         return copy_knowledge_publication_receipt(receipt)
 
+    def _turned_down(self) -> frozenset[str]:
+        """The entries whose current revision is a proposal a reviewer turned down, as
+        ``_knowledge_note_rules.rejected_sql`` finds them."""
+
+        found: set[str] = set()
+        for receipt in self._publication_receipts.values():
+            entry = self._current_entry(receipt.entry_id)
+            if (
+                entry is not None
+                and _revision_rules._records_a_rejection(entry)
+                and receipt.entry_revision == entry.revision
+                and receipt.entry_created_at == entry.created_at
+                and receipt.entry_updated_at == entry.updated_at
+            ):
+                proposed = self._entry_revision(entry.id, entry.revision - 1)
+                if proposed is not None and proposed.status is KnowledgeStatus.PENDING:
+                    found.add(entry.id)
+        return frozenset(found)
+
     def _note_check_entries(
         self, check: _NoteCheck, scope: KnowledgeAccessScope, now: datetime
     ) -> Iterator[KnowledgeEntry]:
+        scope = check.reads_through(scope)
+        turned_down = self._turned_down() if check.rejected else frozenset()
         for entry_id in self._entries:
-            entry = None if entry_id == check.note.id else self._current_entry(entry_id)
+            skipped = entry_id == check.note.id and not check.own_entry
+            entry = None if skipped else self._current_entry(entry_id)
             if (
                 entry is not None
                 and check.holds(entry, now)
+                and (entry.status is not KnowledgeStatus.ARCHIVED or entry.id in turned_down)
                 and (check.kinds is None or entry.kind in check.kinds)
                 and _knowledge_scope_allows_entry(scope, entry, now=now)
             ):
@@ -1020,8 +1077,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             for entry in entries:
                 score = scored[entry.id][2]
                 if score is not None:
-                    pending = entry.status is not KnowledgeStatus.ACTIVE
-                    match = (score, pending, entry.id, entry.status)
+                    match = _match(score, entry.id, entry.status)
                     best = match if best is None else min(best, match)
             check.require_none(best)
 
@@ -3697,12 +3753,14 @@ class InMemoryKnowledgeStore(KnowledgeStore):
     ) -> KnowledgeListResult:
         scope = self._review_read_access_scope(access_scope)
         knowledge_query = copy_knowledge_list_query(query)
+        turned_down = self._turned_down() if knowledge_query.rejected else None
         entries = [
             entry
             for entry_id in self._entries
             if (entry := self._current_entry(entry_id)) is not None
             if _knowledge_scope_allows_entry(scope, entry)
             if _query_rules._entry_matches_list_query(entry, knowledge_query)
+            if turned_down is None or entry_id in turned_down
         ]
         entries.sort(
             key=lambda entry: (

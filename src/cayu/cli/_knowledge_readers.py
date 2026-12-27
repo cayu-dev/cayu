@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from cayu.knowledge.records import KnowledgeChunk, KnowledgeEntry
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.notices import NoticeStore
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
@@ -61,6 +62,8 @@ class KnowledgeListRequest:
     labels: Mapping[str, str] = field(default_factory=dict)
     limit: int = 50
     cursor: str | None = None
+    #: Only archived entries that are proposals a reviewer dropped.
+    dropped: bool = False
     #: Each row's whole text (redacted) and what it rests on, as `show` gives them; the
     #: page ends before the row whose text would pass ``max_bytes``.
     text: bool = False
@@ -138,6 +141,7 @@ class StoreKnowledgeReader:
                 labels=dict(request.labels),
                 kinds=list(request.kinds) or None,
                 statuses=[request.status],
+                rejected=request.dropped,
                 cursor=request.cursor,
                 limit=request.limit,
                 max_bytes=_LIST_MAX_BYTES,
@@ -220,11 +224,9 @@ class StoreKnowledgeReader:
     async def list_clusters(self, request: KnowledgeListRequest) -> dict[str, Any]:
         from cayu.knowledge._sources import knowledge_source_count
         from cayu.knowledge.similarity import LexicalKnowledgeSimilarity
-        from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
-        workflow = KnowledgeReviewWorkflow(self._store, access_scope=self._scope)
         # A local store has no application, so it groups with the default part.
-        grouped = await workflow.list_pending_clusters(
+        grouped = await self._workflow().list_pending_clusters(
             similarity=LexicalKnowledgeSimilarity(),
             namespace=request.namespace,
             labels=dict(request.labels),
@@ -257,10 +259,12 @@ class StoreKnowledgeReader:
         """The verified reviewed decision that published an archived entry, as the server's
         archived list returns it."""
 
+        return await self._workflow().archived_decision(entry)
+
+    def _workflow(self) -> KnowledgeReviewWorkflow:
         from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
-        workflow = KnowledgeReviewWorkflow(self._store, access_scope=self._scope)
-        return await workflow.archived_decision(entry)
+        return KnowledgeReviewWorkflow(self._store, access_scope=self._scope)
 
     async def load_entry(self, entry_id: str) -> dict[str, Any] | None:
         from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
@@ -269,10 +273,12 @@ class StoreKnowledgeReader:
             knowledge_confirmer_json,
             knowledge_validity_json,
         )
+        from cayu.storage._knowledge_rejection import earlier_rejection_json
 
         entry = await self._store.get_entry(entry_id, access_scope=self._scope)
         if entry is None:
             return None
+        dropped = await self._workflow().earlier_rejection(entry)
         chunks = await self._store.read_chunks(
             entry.id,
             revision=entry.revision,
@@ -289,7 +295,7 @@ class StoreKnowledgeReader:
         return {
             **entry_projection(entry),
             "text": entry.text,
-            "metadata": entry.metadata,
+            "metadata": await self._workflow().own_review_metadata(entry),
             "expires_at": None if entry.expires_at is None else entry.expires_at.isoformat(),
             **knowledge_validity_json(validity),
             # Who confirmed it, for the person reading; the model is never shown it.
@@ -303,6 +309,7 @@ class StoreKnowledgeReader:
                 ),
                 sessions=True,
             ),
+            "dropped_before": None if dropped is None else earlier_rejection_json(dropped),
             "chunks": _redacted_chunks(chunks),
             "chunk_limit": _DETAIL_MAX_CHUNKS,
             "chunk_max_bytes": _DETAIL_MAX_BYTES,
@@ -355,6 +362,8 @@ class ApiKnowledgeReader:
             query["label"] = [f"{key}={value}" for key, value in request.labels.items()]
         if request.cursor is not None:
             query["cursor"] = request.cursor
+        if request.dropped:
+            query["decision"] = "drop"
         if request.text:
             query["text"] = "true"
             query["max_bytes"] = str(request.max_bytes)
@@ -704,6 +713,9 @@ def _matches(row: dict[str, Any], request: KnowledgeListRequest) -> bool:
     if request.namespace is not None and row.get("namespace") != request.namespace:
         return False
     if request.kinds and row.get("kind") not in request.kinds:
+        return False
+    if request.dropped and row.get("decision") != "drop":
+        # A Cayu older than `decision=drop` ignores it and lists every archived entry.
         return False
     labels = row.get("labels")
     labels = labels if isinstance(labels, dict) else {}

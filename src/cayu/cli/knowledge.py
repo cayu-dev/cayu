@@ -241,6 +241,11 @@ def add_knowledge_parser(subparsers: Any) -> None:
             "entries archived and proposals dropped; from an Agent, with full access)."
         ),
     )
+    list_parser.add_argument(
+        "--dropped",
+        action="store_true",
+        help="With --status archived: only the proposals a reviewer dropped.",
+    )
     list_parser.add_argument("--namespace", help="Only entries in this namespace.")
     list_parser.add_argument(
         "--kind",
@@ -478,6 +483,7 @@ def _list_request(args: argparse.Namespace, **page: Any) -> KnowledgeListRequest
         namespace=namespace,
         kinds=tuple(dict.fromkeys(kind.strip() for kind in args.kind if kind.strip())),
         labels=_parse_labels(args.label),
+        dropped=getattr(args, "dropped", False),
         **page,
     )
 
@@ -485,6 +491,8 @@ def _list_request(args: argparse.Namespace, **page: Any) -> KnowledgeListRequest
 async def _list_entries(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     from cayu.cli.session import _redact_sensitive
 
+    if args.dropped and args.status != KnowledgeStatus.ARCHIVED.value:
+        raise ValueError("--dropped lists archived entries; add --status archived.")
     if args.group:
         if args.full:
             raise ValueError("--group lists previews; it takes no --full.")
@@ -712,6 +720,13 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     )
     rows.extend(_evidence_rows(entry))
     rows.extend(_review_rows(entry.get("metadata")))
+    dropped = entry.get("dropped_before")
+    if isinstance(dropped, dict):
+        rows.extend(
+            {"field": f"dropped_before_{name}", "value": _display(dropped.get(field))}
+            for name, field in (("by", "decided_by"), ("at", "decided_at"), ("reason", "reason"))
+            if isinstance(dropped.get(field), str)
+        )
     rows.extend(_correction_rows(entry.get("metadata")))
     rows.extend(_applied_correction_rows(entry.get("metadata"), entry.get("revision")))
     flags = payload["open_flags"]

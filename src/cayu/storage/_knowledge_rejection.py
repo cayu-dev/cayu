@@ -20,7 +20,12 @@ from cayu._validation import (
     require_durable_clean_nonblank,
     require_durable_nonblank,
 )
-from cayu.knowledge._revision_rules import _copy_chunks_for_revision, _copy_evidence_for_revision
+from cayu.knowledge._revision_rules import (
+    ARCHIVE_METADATA_KEY,
+    REJECTION_METADATA_KEY,
+    _copy_chunks_for_revision,
+    _copy_evidence_for_revision,
+)
 from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
@@ -44,8 +49,6 @@ from cayu.knowledge.scopes import KnowledgeAccessDenied
 if TYPE_CHECKING:
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
-REJECTION_METADATA_KEY = "cayu:review_rejection"
-ARCHIVE_METADATA_KEY = "cayu:review_archive"
 #: The reviewer annotation in which a drop through ``/knowledge/{id}/reject`` names its
 #: operation, for stores that find a receipt only by operation ID.
 DROP_OPERATION_ANNOTATION = "operation_id"
@@ -418,6 +421,79 @@ async def verified_rejection(
     except (NotImplementedError, KnowledgePublicationConflict, PermissionError, ValueError):
         return None
     return verified if verified is not None and verified.entry == entry else None
+
+
+async def own_review_metadata(
+    workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry
+) -> dict[str, Any]:
+    """``entry``'s metadata without a reviewer's decision copied from an earlier revision.
+
+    Later revisions copy the metadata whole, so an entry brought back still names who dropped
+    or archived it and why, which not everyone who may read the entry may know. Only an
+    archived revision records a decision of its own: a verified one, or one that the revision
+    before it doesn't carry.
+    """
+
+    own = dict(entry.metadata)
+    for kind in (_ARCHIVE, _REJECTION):
+        if own.get(kind.metadata_key) is not None and not await _records_its_own(
+            workflow, entry, kind
+        ):
+            del own[kind.metadata_key]
+    return own
+
+
+async def _records_its_own(
+    workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry, kind: _ReviewedKind
+) -> bool:
+    if entry.status is not KnowledgeStatus.ARCHIVED:
+        return False
+    if entry.revision == 1 or await _verified_decision(workflow, entry, kind) is not None:
+        return True
+    try:
+        before = await workflow.get_review_entry(entry.id, revision=entry.revision - 1)
+    except (PermissionError, ValueError):
+        return False
+    return before is not None and before.metadata.get(kind.metadata_key) != entry.metadata.get(
+        kind.metadata_key
+    )
+
+
+async def earlier_rejection(
+    workflow: KnowledgeReviewWorkflow, proposal: KnowledgeEntry
+) -> KnowledgeReviewRejection | None:
+    """The drop pending ``proposal`` brings back: that of the last revision before it that
+    wasn't pending, when a reviewer turned that one down.
+
+    A proposal that was edited or found another source while it waited has pending revisions
+    of its own in between, which are passed over. Nothing is read for a first revision, and a
+    store that can't find that revision names no drop.
+    """
+
+    load = getattr(workflow.store, "load_revision_before_proposal", None)
+    if proposal.status is not KnowledgeStatus.PENDING or proposal.revision <= 1:
+        return None
+    if not callable(load):
+        return None
+    try:
+        before = await load(proposal, access_scope=workflow.review_access_scope)
+        if before is None or before.created_at != proposal.created_at:
+            return None
+        workflow._require_entry_in_scope(before)
+    except (NotImplementedError, PermissionError, ValueError):
+        return None
+    return await verified_rejection(workflow, before)
+
+
+def earlier_rejection_json(dropped: KnowledgeReviewRejection) -> dict[str, Any]:
+    """``earlier_rejection``'s drop as a reviewer is shown it (``dropped_before``)."""
+
+    return {
+        "revision": dropped.entry.revision,
+        "decided_by": dropped.decision.reviewer_identity,
+        "decided_at": dropped.entry.updated_at.isoformat(),
+        "reason": dropped.decision.reason,
+    }
 
 
 async def _verified_decision(

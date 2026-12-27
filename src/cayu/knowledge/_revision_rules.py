@@ -9,8 +9,29 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeEvidence,
+    KnowledgeStatus,
     _copy_entry_evidence,
 )
+
+#: Where an archived revision records the reviewer who turned the proposal down, and the one
+#: who took a kept entry out of use.
+REJECTION_METADATA_KEY = "cayu:review_rejection"
+ARCHIVE_METADATA_KEY = "cayu:review_archive"
+
+
+def _records_a_rejection(entry: KnowledgeEntry) -> bool:
+    """Whether this archived revision carries a reviewer's rejection, its own or a copied one.
+
+    Later revisions copy the metadata, so this only narrows the entries down. A proposal was
+    turned down in this very revision when it was published over a pending one: the durable
+    stores ask that in ``_knowledge_note_rules.rejected_sql``, the in-memory one in
+    ``_turned_down``.
+    """
+
+    return (
+        entry.status is KnowledgeStatus.ARCHIVED
+        and entry.metadata.get(REJECTION_METADATA_KEY) is not None
+    )
 
 
 def _validate_revision_successor(

@@ -121,11 +121,13 @@ def _knowledge_embedding_backfill_fingerprint(
         # Leave out the list-only fields so existing backfill cursors stay valid.
         # Backfill continues by chunk, rather than by entry, and whether a list
         # page counts its total doesn't change which entries match.
-        # The basis filter is named only when set, so cursors from before it stay valid.
+        # The basis and rejected filters are named only when set, so cursors from before
+        # them stay valid.
         "query": query.model_dump(
             mode="json",
             exclude={"cursor", "count_total"}
-            | (set() if query.basis_kind is not None else {"basis_kind", "basis_reference"}),
+            | (set() if query.basis_kind is not None else {"basis_kind", "basis_reference"})
+            | (set() if query.rejected else {"rejected"}),
         ),
         "access_scope_sha256": _knowledge_access_scope_sha256(access_scope),
         "refresh_existing": refresh_existing,

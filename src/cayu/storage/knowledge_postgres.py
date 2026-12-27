@@ -176,7 +176,11 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
-from cayu.knowledge.note_rules import KnowledgeNoteRules, note_checks
+from cayu.knowledge.note_rules import (
+    KnowledgeNoteRules,
+    note_checks,
+    proposes_rejected_again,
+)
 from cayu.knowledge.publication_contracts import (
     MAX_REVISION_PUBLICATION_RECEIPTS,
     KnowledgePublicationConflict,
@@ -273,7 +277,7 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
-from cayu.storage._knowledge_note_rules import note_check_sql
+from cayu.storage._knowledge_note_rules import note_check_sql, rejected_sql
 from cayu.storage._knowledge_rejection import records_only_a_rejection
 from cayu.storage.knowledge_indexer import DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES
 
@@ -648,6 +652,27 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 await conn.rollback()
                 raise
         return copy_knowledge_entry(entry)
+
+    @runtime_knowledge_operation("read")
+    async def load_revision_before_proposal(
+        self,
+        proposal: KnowledgeEntry,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeEntry | None:
+        entry_id = _knowledge_entry_id(proposal.id)
+        _validate_knowledge_revision(proposal.revision, "revision")
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT MAX(revision) FROM cayu_knowledge_revisions "
+                "WHERE entry_id = %s AND revision < %s AND status <> 'pending'",
+                (entry_id, proposal.revision),
+            )
+            [revision] = await cur.fetchone()
+        if revision is None:
+            return None
+        return await self.get_entry(entry_id, revision=revision, access_scope=access_scope)
 
     @runtime_knowledge_operation("read")
     async def get_entry(
@@ -1133,6 +1158,16 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                     if existing_activation is not None:
                         raise KnowledgePublicationConflict("operation_occupied")
                     existing_entry = await self._load_entry(cur, copied_entry.id)
+                    if (
+                        note_rules is not None
+                        and read_scope is not None
+                        and existing_entry is not None
+                        and proposes_rejected_again(note_rules, existing_entry)
+                        and not _knowledge_scope_allows_entry(scope, existing_entry)
+                    ):
+                        await self._require_note_rules(
+                            conn, cur, note_rules, copied_entry, existing_entry, read_scope
+                        )
                     # The current revision, or the new entry in full when there is none.
                     _require_knowledge_entry_access(
                         scope,
@@ -4406,7 +4441,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 scope,
                 metadata_filter=_postgres_knowledge_metadata_filter_sql,
                 access_filter=_postgres_knowledge_access_scope_filter_sql,
-                placeholder="%s",
+                postgres=True,
             )
             if check.cap is not None:
                 await cur.execute(cast("LiteralString", sql), params)
@@ -7457,6 +7492,8 @@ def _postgres_knowledge_list_filter_sql(
             )
         """
         params.append(json.dumps([{"kind": query.basis_kind, "reference": query.basis_reference}]))
+    if query.rejected:
+        where_sql += f" AND {rejected_sql(postgres=True)}"
     if query.cursor is not None:
         importance, updated_at, entry_id = decode_knowledge_list_cursor(query.cursor)
         where_sql += """

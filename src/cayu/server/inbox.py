@@ -151,6 +151,31 @@ class InboxKnowledgeEntry(_InboxModel):
     kind: str
 
 
+class InboxKnowledgeEarlierDrop(_InboxModel):
+    """The reviewed drop of an entry that was proposed again since."""
+
+    revision: int = Field(ge=1, description="The archived revision that records it.")
+    decided_by: str | None = Field(
+        default=None, description="Null where only that reviewer or a full-access caller may know."
+    )
+    decided_at: datetime
+    reason: str | None = Field(
+        default=None, description="The reviewer's reason, redacted; withheld as decided_by is."
+    )
+
+
+class InboxKnowledgeProposal(InboxKnowledgeEntry):
+    """A knowledge proposal's revision, and who dropped the same entry before."""
+
+    dropped_before: InboxKnowledgeEarlierDrop | None = Field(
+        default=None,
+        description=(
+            "Set when a reviewer dropped this entry and it was proposed again. The item's "
+            "detail starts with it too."
+        ),
+    )
+
+
 class InboxNotice(_InboxModel):
     """The occurrence of an application notice an item names (``cayu.notices``)."""
 
@@ -371,7 +396,7 @@ class InboxItem(_InboxModel):
     )
     question: str | None = None
     options: list[str] = Field(default_factory=list)
-    knowledge: InboxKnowledgeEntry | None = None
+    knowledge: InboxKnowledgeProposal | None = None
     notice: InboxNotice | None = None
     decisions: list[InboxDecision] = Field(
         description="What this item accepts; empty when it is settled elsewhere."
@@ -831,7 +856,9 @@ __all__ = [
     "InboxItemKind",
     "InboxItemScope",
     "InboxItemState",
+    "InboxKnowledgeEarlierDrop",
     "InboxKnowledgeEntry",
+    "InboxKnowledgeProposal",
     "InboxNotice",
     "InboxPage",
     "InboxProfileAdoption",

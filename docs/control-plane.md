@@ -1301,7 +1301,8 @@ the exemption, and leave out `at_use` where the registry never runs the check th
 proposals dropped), with the same filters, `limit`, `max_bytes` and sealed `cursor`;
 each row adds the reviewed `decision` that published its archived revision (`archive`
 or `drop`, null for one archived by revision alone), `decided_by` and the redacted
-`reason`. `GET /api/knowledge/archived/{entry_id}` returns one archived entry shaped
+`reason`. `decision=drop` lists only the proposals a reviewer dropped.
+`GET /api/knowledge/archived/{entry_id}` returns one archived entry shaped
 like the kept detail, its `metadata` holding the decision. Both need full access, as
 retiring does, so members get 403, and both read through the review scope: the
 application's knowledge scope plus the archived revisions of the entries it admits
@@ -1404,6 +1405,15 @@ receipt. Without authentication the reviewer is `cayu:trusted-local-development`
 names the server's mode and no person. A store without `publish_entry_revision` can't
 record a Drop and answers 501. Both responses carry the recorded `reason`, or null.
 
+When a dropped entry is proposed again, the pending detail and the inbox item's `knowledge`
+say so in `dropped_before`: `decided_by`, `decided_at`, the redacted `reason` and the
+`revision` that records the drop. The inbox item's `detail` starts with it. It is null when
+the caller's inbox access rule hides that revision. Where the knowledge scope can't read the
+dropped revision (an agent's recall scope), `decided_by` and `reason` are null except for that
+reviewer and full-access callers, as when a drop is repeated. A detail's `metadata` has a
+reviewer's decision only on the archived revision it wrote, never the copy a later revision
+carries.
+
 Full-access callers add an entry with `POST /api/knowledge` and
 `{"text": "...", "kind": "policy", "title": "...", "labels": {"organization": "acme"}}`
 (also `namespace`, `source_uri`, and `status`: `active`, the default, or `pending`). The
@@ -1436,6 +1446,7 @@ Cloud Agent through these routes (`--application NAME`, see
 ```bash
 cayu knowledge list --kind denial --label agent=reviewer
 cayu knowledge list --status pending --namespace reviews --json
+cayu knowledge list --status archived --dropped
 cayu knowledge show ENTRY_ID
 cayu knowledge list --full --limit 20 --json
 cayu knowledge export --application acme-agent --output knowledge.jsonl

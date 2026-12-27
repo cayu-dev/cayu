@@ -1200,3 +1200,101 @@ def test_local_full_listing_and_export_carry_text_over_the_page_bound(
     assert lines["document"]["text"] == document
     assert lines["note"]["text"] == "A note."
     assert "Exported 2 knowledge entries." in captured.err
+
+
+def test_list_dropped_shows_only_proposals_a_reviewer_dropped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+    path = tmp_path / "cayu.db"
+
+    async def seed() -> None:
+        store = SQLiteKnowledgeStore(path, access_scope=SCOPE)
+        workflow = KnowledgeReviewWorkflow(store, access_scope=SCOPE)
+        reviewer = {"reviewer_identity": "ada", "reviewer_version": "1"}
+        try:
+            for entry_id, status in (("no", "pending"), ("again", "pending"), ("old", "active")):
+                await store.create_entry(
+                    KnowledgeEntry(id=entry_id, text=entry_id, status=KnowledgeStatus(status)),
+                    access_scope=SCOPE,
+                )
+            for entry_id in ("no", "again"):
+                await workflow.reject(
+                    entry_id,
+                    expected_revision=1,
+                    operation_id=f"drop-{entry_id}",
+                    reason="Not ours.",
+                    **reviewer,
+                )
+            await workflow.archive_reviewed(
+                "old", expected_revision=1, operation_id="archive-old", **reviewer
+            )
+            before = await store.get_entry("again", access_scope=SCOPE)
+            await store.append_entry_revision(
+                before.model_copy(
+                    update={"revision": 3, "status": KnowledgeStatus.PENDING, "metadata": {}}
+                ),
+                None,
+                expected_revision=2,
+                access_scope=SCOPE,
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    target = ("--sqlite", str(path), "--json")
+    assert _ids(_run(capsys, "list", "--status", "archived", *target)[1]) == ["no", "old"]
+    code, dropped = _run(capsys, "list", "--status", "archived", "--dropped", *target)
+    assert code == 0 and _ids(dropped) == ["no"]
+    assert _run(capsys, "list", "--dropped", *target)[0] == 1
+
+    # A proposal made again after a drop says who dropped it.
+    before = _run(capsys, "show", "again", *target)[1]["entry"]["dropped_before"]
+    assert (before["decided_by"], before["reason"]) == ("ada", "Not ours.")
+    assert main(["knowledge", "show", "again", "--sqlite", str(path)]) == 0
+    assert "dropped_before_reason" in capsys.readouterr().out
+
+    dropped = _run(capsys, "show", "no", *target)[1]["entry"]["metadata"]
+    assert dropped["cayu:review_rejection"]["reason"] == "Not ours."
+
+    # Brought back and archived by revision alone, an entry isn't shown as dropped by the
+    # copy of the decision its metadata still holds; the one that was dropped is.
+    async def restore() -> None:
+        store = SQLiteKnowledgeStore(path, access_scope=SCOPE)
+        try:
+            for revision, status in enumerate(("active", "archived"), start=2):
+                entry = await store.get_entry("no", access_scope=SCOPE)
+                await store.transition_entry_status(
+                    "no",
+                    expected_revision=revision,
+                    from_status=entry.status,
+                    to_status=KnowledgeStatus(status),
+                    access_scope=SCOPE,
+                )
+        finally:
+            await store.close()
+
+    asyncio.run(restore())
+    assert _run(capsys, "list", "--status", "archived", "--dropped", *target)[1]["entries"] == []
+    assert _run(capsys, "show", "no", *target)[1]["entry"]["metadata"] == {}
+    assert main(["knowledge", "show", "no", "--sqlite", str(path)]) == 0
+    assert "Not ours." not in capsys.readouterr().out
+
+
+def test_application_dropped_listing_filters_an_older_servers_rows(
+    agent: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [
+        _api_entry(name, status="archived", decision=decision, decided_by="ada", reason=None)
+        for name, decision in (("no", "drop"), ("old", "archive"), ("unsaid", None))
+    ]
+    agent["routes"]["/cayu/api/knowledge/archived"] = (200, {"entries": rows, "next_cursor": None})
+    code, listed = _run(
+        capsys,
+        *("list", "--status", "archived", "--dropped"),
+        *("--application", "bug-hunter", "--json"),
+    )
+    assert code == 0 and _ids(listed) == ["no"]
+    _, query = agent["requests"][-1]
+    assert query["decision"] == ["drop"]

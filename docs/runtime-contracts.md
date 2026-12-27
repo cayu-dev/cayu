@@ -20877,10 +20877,20 @@ RememberKnowledgePolicy(
 - **Cap.** Pending, unexpired entries with the same value, or the same absence, for each of
   the cap's `labels` are counted, whatever their kind or author. A note stored as active takes
   no place.
-- **Not counted.** Archived (a rejected proposal), deleted and expired entries and earlier
-  revisions. A pending entry written again with the same text is neither compared nor counted
-  again; an archived or deleted one proposed again is a new note.
-- **Access.** Only entries the calling session may read are compared or counted. When a
+- **Turned down before.** With `SimilarNoteRule(rejected=True)`, off by default, the note is
+  also compared with the proposals a reviewer dropped: archived entries whose current revision
+  that decision published. Without it a dropped fact comes back to the queue as soon as it is put
+  in other words. The refusal names the entry with the status `archived` and tells the model
+  that a reviewer turned it down and to propose only what is new; the reviewer's reason was
+  written for people and isn't passed on (`cayu knowledge show` has it). An entry that was
+  kept and archived later doesn't count, also when its metadata still carries an earlier
+  rejection. To take a drop back, a person adds the note
+  themselves: rules check only writes that carry them.
+- **Not counted.** Archived (unless turned down, with the option above), deleted and expired
+  entries and earlier revisions. A pending entry written again with the same text is neither
+  compared nor counted again; an archived or deleted one proposed again is a new note.
+- **Access.** Only entries the calling session may read are compared or counted; `rejected`
+  adds the archived status to that, for dropped proposals alone and for this check alone. When a
   similar entry is outside its scope, the note is written and the answer is the one it
   would get if that entry didn't exist.
 - **Two calls at once.** The store checks in the transaction that writes, so only one passes.
@@ -20894,7 +20904,9 @@ RememberKnowledgePolicy(
   similarity rule reads and scores the text of every entry it compares with, so its time
   grows with how many those are and how long: `scope_labels` and `kinds` narrow them, and a
   rule with neither reads every live entry the session may read in the namespace and
-  visibility, indexed documents included. The texts are streamed, not gathered, and scored
+  visibility, indexed documents included. With `rejected=True` it reads every dropped
+  proposal among them too, which nothing trims, so that part only grows. The texts are
+  streamed, not gathered, and scored
   in a worker thread. Meanwhile a PostgreSQL writer of the same group waits; on SQLite
   everything that uses the same store object does, and every writer of the file, which in
   another process gives up at SQLite's busy timeout; in memory nobody waits, and texts
@@ -21003,6 +21015,14 @@ publication as `load_review_archive` or `load_review_rejection` would, so it att
 the decision an archived revision's metadata records only to the revision that decision
 itself published; a later revision written another way copies the metadata unchanged and
 gets none.
+
+`list_archived(dropped=True)` (`KnowledgeListQuery(statuses=[KnowledgeStatus.ARCHIVED],
+rejected=True)`) lists only the entries whose archived revision a rejection published, over a
+pending one. The store filters, so its pages are full. When a dropped entry is proposed
+again under the same id, `earlier_rejection(entry)` returns the drop: who, why and the
+revision that records it. It looks past the pending revisions an edit or another source added
+since, in one read (`KnowledgeStore.load_revision_before_proposal`); a store without that
+read names no drop. The pending detail and the inbox item carry it as `dropped_before`.
 
 The packaged server/dashboard uses the same workflow when `CayuApp` is
 constructed with `knowledge_store=...`; `knowledge_review_namespace` and

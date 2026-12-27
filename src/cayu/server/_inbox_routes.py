@@ -104,7 +104,12 @@ from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
 from cayu.server._inbox_reliance import inbox_knowledge_reliance, with_approver_access
 from cayu.server._inbox_review_lines import review_context, with_review
-from cayu.server._kept_knowledge import KNOWLEDGE_REVIEWER_VERSION, settle_kept_correction
+from cayu.server._kept_knowledge import (
+    KNOWLEDGE_REVIEWER_VERSION,
+    earlier_drop,
+    knowledge_decider,
+    settle_kept_correction,
+)
 from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 from cayu.server.contracts import ApiErrorResponse
 from cayu.server.inbox import (
@@ -124,7 +129,8 @@ from cayu.server.inbox import (
     InboxItemKind,
     InboxItemState,
     InboxItemStatus,
-    InboxKnowledgeEntry,
+    InboxKnowledgeEarlierDrop,
+    InboxKnowledgeProposal,
     InboxNotice,
     InboxPage,
     InboxProfileAdoption,
@@ -458,26 +464,6 @@ def _receipt_evidence(value: object) -> InboxSettlementEvidence | None:
         return None
 
 
-def _knowledge_decider(annotations: dict[str, Any], identity: str) -> InboxDecider:
-    """Recover the reviewer that the protected HTTP attribution recorded for a keep."""
-
-    subject = identity
-    if annotations.get("subject_encoding") == "base64-utf8":
-        subject = base64.b64decode(str(annotations["subject_b64"])).decode("utf-8")
-    tenant = annotations.get("tenant")
-    if annotations.get("tenant_encoding") == "base64-utf8":
-        tenant = base64.b64decode(str(annotations["tenant_b64"])).decode("utf-8")
-    return InboxDecider(
-        subject=subject,
-        tenant=tenant if type(tenant) is str else None,
-        source=(
-            ResolutionActorSource.HTTP_AUTH
-            if annotations.get("identity_source") == "http_auth"
-            else None
-        ),
-    )
-
-
 def _inbox_actor(auth_context: AuthContext | None) -> ResolutionActor | None:
     """The verified caller without claims, so a refreshed token repeats the same request."""
 
@@ -610,7 +596,11 @@ def _state_conflict(state: InboxItemState) -> HTTPException:
     )
 
 
-def _knowledge_item(entry: KnowledgeEntry, cayu_app: Any) -> InboxItem:
+def _knowledge_item(
+    entry: KnowledgeEntry, cayu_app: Any, dropped: dict[str, Any] | None = None
+) -> InboxItem:
+    """The item of pending ``entry``; ``dropped`` is what ``earlier_drop`` found."""
+
     redacted = cayu_app.redact_json(entry.text)
     detail = redacted
     edit = proposed_edit_record(entry)
@@ -620,6 +610,13 @@ def _knowledge_item(entry: KnowledgeEntry, cayu_app: Any) -> InboxItem:
             f"Edit of {edit['entry_id']} proposed by {edit['proposer']}: {edit['reason']}"
         )
         detail = f"{why}\n\n{redacted}"
+    before = None
+    if dropped is not None:
+        before = InboxKnowledgeEarlierDrop(**cayu_app.redact_json(dropped))
+        # First, for whoever is shown only the detail. The whole reason is in the field.
+        by = "" if before.decided_by is None else f" by {before.decided_by}"
+        reason = "" if before.reason is None else f": {knowledge_excerpt(before.reason)}"
+        detail = f"Dropped before{by}{reason}\n\n{detail}"
     preview = knowledge_excerpt(detail, INBOX_DETAIL_CHARS)
     title = cayu_app.redact_json(entry.title) or knowledge_excerpt(redacted)
     return InboxItem(
@@ -628,7 +625,9 @@ def _knowledge_item(entry: KnowledgeEntry, cayu_app: Any) -> InboxItem:
         created_at=entry.updated_at,
         title=title or "Knowledge proposal",
         detail=preview or None,
-        knowledge=InboxKnowledgeEntry(entry_id=entry.id, revision=entry.revision, kind=entry.kind),
+        knowledge=InboxKnowledgeProposal(
+            entry_id=entry.id, revision=entry.revision, kind=entry.kind, dropped_before=before
+        ),
         decisions=list(INBOX_DECISIONS["knowledge"]),
     )
 
@@ -2225,7 +2224,7 @@ def inbox_operations(
         return InboxSettlement(
             decision="drop",
             decided_at=reviewed.receipt.committed_at,
-            decided_by=_knowledge_decider(
+            decided_by=knowledge_decider(
                 reviewed.decision.annotations, reviewed.decision.reviewer_identity
             ),
             reason=cayu_app.redact_json(reviewed.decision.reason),
@@ -2277,7 +2276,7 @@ def inbox_operations(
             reason = kept.annotations.get("reason")
             settlement = InboxSettlement(
                 decision="keep",
-                decided_by=_knowledge_decider(kept.annotations, kept.reviewer_identity),
+                decided_by=knowledge_decider(kept.annotations, kept.reviewer_identity),
                 decided_at=kept.kept_at,
                 reason=cayu_app.redact_json(reason) if type(reason) is str else None,
             )
@@ -2294,7 +2293,7 @@ def inbox_operations(
                 decided_by=(
                     None
                     if decision is None
-                    else _knowledge_decider(decision.annotations, decision.policy_identity)
+                    else knowledge_decider(decision.annotations, decision.policy_identity)
                 ),
                 decided_at=successor.updated_at,
                 reason=None
@@ -2584,7 +2583,10 @@ def inbox_operations(
                 entry = listed_entry.entry
                 position = encode_knowledge_list_cursor(entry)
                 if await inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(entry)):
-                    item = _knowledge_item(entry, cayu_app)
+                    dropped = await earlier_drop(
+                        workflow, entry, inbox_gate, auth_context, control_plane_roles
+                    )
+                    item = _knowledge_item(entry, cayu_app, dropped)
                     if _inbox_item_matches_query(item, q):
                         items.append(item)
                 if len(items) == limit:
@@ -2741,7 +2743,15 @@ def inbox_operations(
             if known is not None and await inbox_gate.permits(
                 auth_context, inbox_gate.knowledge_scope(known[1])
             ):
-                return known[0], (workflow, locator)
+                state, proposal = known
+                if state.item is not None:
+                    dropped = await earlier_drop(
+                        workflow, proposal, inbox_gate, auth_context, control_plane_roles
+                    )
+                    if dropped is not None:
+                        item = _knowledge_item(proposal, cayu_app, dropped)
+                        state = state.model_copy(update={"item": item})
+                return state, (workflow, locator)
         elif isinstance(locator, _NoticeLocator) and notice_store is not None:
             notice = await notice_store.get_notice(locator.key)
             state = _notice_state(notice, locator, cayu_app)
@@ -3036,7 +3046,7 @@ def inbox_operations(
                 status_code=422, detail="A knowledge proposal accepts keep or drop."
             )
         identity, annotations = _knowledge_reviewer_attribution(auth_context)
-        mine = settled.decided_by == _knowledge_decider(annotations, identity)
+        mine = settled.decided_by == knowledge_decider(annotations, identity)
         shown = (
             state
             if mine or has_full_access(auth_context, control_plane_roles)

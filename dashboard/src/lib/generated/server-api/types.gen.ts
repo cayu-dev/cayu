@@ -1994,6 +1994,36 @@ export type ApiKnowledgeConfirmer = {
 };
 
 /**
+ * ApiKnowledgeEarlierDrop
+ *
+ * The reviewed drop of an entry that was proposed again since.
+ */
+export type ApiKnowledgeEarlierDrop = {
+    /**
+     * Decided At
+     */
+    decided_at: string;
+    /**
+     * Decided By
+     *
+     * Null where only that reviewer or a full-access caller may know.
+     */
+    decided_by: string | null;
+    /**
+     * Reason
+     *
+     * The reviewer's reason, redacted; null for none or where it's withheld.
+     */
+    reason: string | null;
+    /**
+     * Revision
+     *
+     * The archived revision that records it.
+     */
+    revision: number;
+};
+
+/**
  * ApiKnowledgeEvidence
  *
  * One record of what speaks for or against a knowledge revision.
@@ -4916,6 +4946,10 @@ export type ArchivedKnowledgeDetailResponse = {
      * Created By Type
      */
     created_by_type: string;
+    /**
+     * For a pending entry: set when a reviewer dropped the same entry and it was proposed again.
+     */
+    dropped_before?: ApiKnowledgeEarlierDrop | null;
     /**
      * Entry Id
      */
@@ -15263,7 +15297,7 @@ export type InboxItem = {
      * Kind
      */
     kind: 'approval' | 'question' | 'recovery' | 'knowledge' | 'notice';
-    knowledge?: InboxKnowledgeEntry | null;
+    knowledge?: InboxKnowledgeProposal | null;
     notice?: InboxNotice | null;
     /**
      * Options
@@ -15366,11 +15400,45 @@ export type InboxItemState = {
 };
 
 /**
- * InboxKnowledgeEntry
+ * InboxKnowledgeEarlierDrop
  *
- * The exact knowledge revision a knowledge proposal asks a person to keep or drop.
+ * The reviewed drop of an entry that was proposed again since.
  */
-export type InboxKnowledgeEntry = {
+export type InboxKnowledgeEarlierDrop = {
+    /**
+     * Decided At
+     */
+    decided_at: string;
+    /**
+     * Decided By
+     *
+     * Null where only that reviewer or a full-access caller may know.
+     */
+    decided_by?: string | null;
+    /**
+     * Reason
+     *
+     * The reviewer's reason, redacted; withheld as decided_by is.
+     */
+    reason?: string | null;
+    /**
+     * Revision
+     *
+     * The archived revision that records it.
+     */
+    revision: number;
+};
+
+/**
+ * InboxKnowledgeProposal
+ *
+ * A knowledge proposal's revision, and who dropped the same entry before.
+ */
+export type InboxKnowledgeProposal = {
+    /**
+     * Set when a reviewer dropped this entry and it was proposed again. The item's detail starts with it too.
+     */
+    dropped_before?: InboxKnowledgeEarlierDrop | null;
     /**
      * Entry Id
      */
@@ -15955,6 +16023,10 @@ export type KeptKnowledgeDetailResponse = {
      * Created By Type
      */
     created_by_type: string;
+    /**
+     * For a pending entry: set when a reviewer dropped the same entry and it was proposed again.
+     */
+    dropped_before?: ApiKnowledgeEarlierDrop | null;
     /**
      * Entry Id
      */
@@ -19494,6 +19566,10 @@ export type PendingKnowledgeDetailResponse = {
      * Created By Type
      */
     created_by_type: string;
+    /**
+     * For a pending entry: set when a reviewer dropped the same entry and it was proposed again.
+     */
+    dropped_before?: ApiKnowledgeEarlierDrop | null;
     /**
      * Entry Id
      */
@@ -33517,6 +33593,12 @@ export type ArchivedKnowledgeApiKnowledgeArchivedGetData = {
          * Label
          */
         label?: Array<string> | null;
+        /**
+         * Decision
+         *
+         * `drop` lists only the proposals a reviewer dropped.
+         */
+        decision?: 'drop' | null;
         /**
          * Text
          *

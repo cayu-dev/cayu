@@ -2296,6 +2296,15 @@ def _remember_note_rule_refused_result(
             pending_cap={"labels": list(refused.cap.labels), "most": refused.cap.most},
         )
     assert refused.entry_id is not None and refused.status is not None
+    if refused.status is KnowledgeStatus.ARCHIVED:
+        # The reviewer's reason was written for people and isn't passed on.
+        return _remember_note_refused_result(
+            "similar",
+            f"Not stored: a reviewer already turned down much the same note (entry "
+            f"{refused.entry_id}). Don't propose it again in other words. If you found "
+            "something that note didn't say, propose only that.",
+            similar_to={"entry_id": refused.entry_id, "status": refused.status.value},
+        )
     # Whether that entry takes another source is the call's to say, as it is written: its
     # sources, the session's grant and a review in progress decide. Only what this policy
     # never allows is left out.

@@ -161,7 +161,11 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
-from cayu.knowledge.note_rules import KnowledgeNoteRules, note_checks
+from cayu.knowledge.note_rules import (
+    KnowledgeNoteRules,
+    note_checks,
+    proposes_rejected_again,
+)
 from cayu.knowledge.publication_contracts import (
     MAX_REVISION_PUBLICATION_RECEIPTS,
     KnowledgePublicationConflict,
@@ -264,7 +268,7 @@ from cayu.storage._knowledge_evidence_schema import (
     SQLITE_ALL_EVIDENCE,
     evidence_by_table,
 )
-from cayu.storage._knowledge_note_rules import note_check_sql
+from cayu.storage._knowledge_note_rules import note_check_sql, rejected_sql
 from cayu.storage._knowledge_rejection import records_only_a_rejection
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
@@ -453,6 +457,25 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     inherit_evidence=False,
                 )
         return copy_knowledge_entry(entry)
+
+    @runtime_knowledge_operation("read")
+    async def load_revision_before_proposal(
+        self,
+        proposal: KnowledgeEntry,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeEntry | None:
+        entry_id = _knowledge_entry_id(proposal.id)
+        _validate_knowledge_revision(proposal.revision, "revision")
+        async with self._lock:
+            revision = self._connection.execute(
+                "SELECT MAX(revision) FROM cayu_knowledge_revisions "
+                "WHERE entry_id = ? AND revision < ? AND status <> 'pending'",
+                (entry_id, proposal.revision),
+            ).fetchone()[0]
+        if revision is None:
+            return None
+        return await self.get_entry(entry_id, revision=revision, access_scope=access_scope)
 
     @runtime_knowledge_operation("read")
     async def get_entry(
@@ -868,6 +891,16 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     raise KnowledgePublicationConflict("operation_occupied")
                 existing_entry = self._load_entry_unlocked(copied_entry.id)
                 actual_revision = None if existing_entry is None else existing_entry.revision
+                if (
+                    note_rules is not None
+                    and read_scope is not None
+                    and existing_entry is not None
+                    and proposes_rejected_again(note_rules, existing_entry)
+                    and not _knowledge_scope_allows_entry(scope, existing_entry)
+                ):
+                    self._require_note_rules_unlocked(
+                        note_rules, copied_entry, existing_entry, read_scope
+                    )
                 # The current revision, or the new entry in full when there is none.
                 _require_knowledge_entry_access(
                     scope,
@@ -4026,7 +4059,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 scope,
                 metadata_filter=_knowledge_metadata_filter_sql,
                 access_filter=_knowledge_access_scope_filter_sql,
-                placeholder="?",
+                postgres=False,
             )
             rows = self._connection.execute(sql, params)
             if check.cap is not None:
@@ -6358,6 +6391,8 @@ def _knowledge_list_filter_sql(query: KnowledgeListQuery) -> tuple[str, list[obj
             )
         """
         params.extend([query.basis_kind, query.basis_reference])
+    if query.rejected:
+        where_sql += f" AND {rejected_sql(postgres=False)}"
     if query.cursor is not None:
         importance, updated_at, entry_id = decode_knowledge_list_cursor(query.cursor)
         timestamp = sqlite_records.format_datetime(updated_at)

@@ -40,7 +40,13 @@ from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
 from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.storage.knowledge_sqlite import SQLiteKnowledgeStore
 from cayu.tools.base import ToolContext
-from cayu.tools.knowledge import ListKnowledgeTool, RememberKnowledgePolicy, RememberKnowledgeTool
+from cayu.tools.knowledge import (
+    ListKnowledgeTool,
+    ReadKnowledgeTool,
+    RememberKnowledgePolicy,
+    RememberKnowledgeTool,
+    SearchKnowledgeTool,
+)
 
 _SCOPE = KnowledgeAccessScope.privileged()
 _BACKENDS = ["memory", "sqlite", "postgres"]
@@ -1199,3 +1205,282 @@ def test_the_read_is_bounded_by_the_rules_labels(tmp_path: Path) -> None:
 def test_the_refusal_error_carries_no_text() -> None:
     error = KnowledgeNoteRefused("similar", entry_id="a", status=KnowledgeStatus.PENDING, score=1.0)
     assert str(error) == "The note repeats knowledge entry 'a'."
+
+
+_REMEMBERED = _SIMILAR.model_copy(update={"rejected": True})
+_AGENT = KnowledgeAccessScope.for_namespace(
+    "default", allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING]
+)
+
+
+async def _turn_down(store: Any, entry_id: str, reason: str = "We never retry here.") -> None:
+    entry = await store.get_entry(entry_id, access_scope=_SCOPE)
+    await KnowledgeReviewWorkflow(store, access_scope=_SCOPE).reject(
+        entry_id,
+        expected_revision=entry.revision,
+        operation_id=f"drop-{entry_id}-{entry.revision}",
+        reviewer_identity="ada",
+        reviewer_version="1",
+        reason=reason,
+    )
+
+
+@pytest.mark.store_semantics
+@pytest.mark.parametrize("scope", [_AGENT, _SCOPE], ids=["agent", "privileged"])
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_a_note_a_reviewer_turned_down_is_refused_when_the_rule_asks_for_it(
+    backend: str, scope: KnowledgeAccessScope, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario(store: Any) -> None:
+        tool = _tool(refuse_similar=_REMEMBERED)
+        first = _written(await _note(store, tool, scope=scope, key="first"))
+        await _turn_down(store, first)
+
+        # In other words, and in the very same ones, which name the archived entry itself.
+        for text in (_REWORDED, _FACT):
+            result = await _note(store, tool, text, session="session_b", scope=scope)
+            refused = _refused(result, "similar")
+            assert refused["similar_to"] == {"entry_id": first, "status": "archived"}
+            assert "a reviewer already turned down" in result.content
+            # Neither a way to add to it, nor what the reviewer wrote for people.
+            assert "same_as" not in result.content and "never retry" not in str(result)
+        entry = await store.get_entry(first, access_scope=_SCOPE)
+        assert entry.status is KnowledgeStatus.ARCHIVED and entry.revision == 2
+        assert await _live_ids(store) == set()
+
+        # A late delivery of the call that wrote it still answers with its own note.
+        replayed = await _note(store, tool, scope=scope, key="first")
+        assert "refused" not in replayed.structured, replayed.structured
+
+        # Something else is written, and without the option it may come back.
+        _written(await _note(store, tool, _OTHER, scope=scope))
+        _written(await _note(store, _tool(refuse_similar=_SIMILAR), _REWORDED, scope=scope))
+
+    _run(backend, tmp_path, request, scenario)
+
+
+@pytest.mark.store_semantics
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_only_rejected_proposals_of_the_notes_own_group_and_scope_count(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario(store: Any) -> None:
+        workflow = KnowledgeReviewWorkflow(store, access_scope=_SCOPE)
+        tool = _tool(refuse_similar=_REMEMBERED)
+
+        # Kept once and archived later, by a reviewer or by revision alone: other reasons.
+        await _seed(store, "kept", status=KnowledgeStatus.ACTIVE)
+        await workflow.archive_reviewed(
+            "kept",
+            expected_revision=1,
+            operation_id="archive-kept",
+            reviewer_identity="ada",
+            reviewer_version="1",
+        )
+        await _seed(store, "plain", status=KnowledgeStatus.ACTIVE)
+        await _drop(store, "plain")
+        # Kept in the end although it was turned down before, then archived.
+        rejection = {"cayu:review_rejection": {"reviewer_identity": "ada"}}
+        await _seed(store, "both", status=KnowledgeStatus.ACTIVE, metadata=rejection)
+        await workflow.archive_reviewed(
+            "both",
+            expected_revision=1,
+            operation_id="archive-both",
+            reviewer_identity="ada",
+            reviewer_version="1",
+        )
+        # Turned down, but for another module, for other readers, or in another namespace.
+        await _seed(store, "module", labels={**_LABELS, "module": "billing"})
+        await _seed(store, "private", visibility=KnowledgeVisibility.USER)
+        await _seed(store, "elsewhere", namespace="other")
+        for entry_id in ("module", "private", "elsewhere"):
+            await _turn_down(store, entry_id)
+        written = _written(await _note(store, tool, scope=_AGENT))
+        await _drop(store, written, KnowledgeStatus.DELETED)
+
+        # One outside what the session may read isn't mentioned.
+        await _seed(store, "tenant", labels={**_LABELS, "tenant": "one"})
+        await _turn_down(store, "tenant")
+        other = KnowledgeAccessScope.for_namespace(
+            "default",
+            required_labels={"repository": "app", "tenant": "two"},
+            allowed_statuses=list(_AGENT.allowed_statuses),
+        )
+        labelled = RememberKnowledgeTool(
+            policy=RememberKnowledgePolicy(
+                copy_session_labels=("module", "repository", "tenant"), refuse_similar=_REMEMBERED
+            )
+        )
+        labels = {**_LABELS, "tenant": "two"}
+        _written(await _note(store, labelled, _REWORDED, labels=labels, scope=other))
+
+        listed = await workflow.list_archived(dropped=True)
+        assert {item.entry.id for item in listed.entries} == {
+            "module",
+            "private",
+            "elsewhere",
+            "tenant",
+        }
+        assert listed.total_entries_known == 4
+        # Pages stay full: the filter is the store's.
+        page = await workflow.list_archived(dropped=True, limit=2)
+        assert len(page.entries) == 2 and page.truncated
+        assert len((await workflow.list_archived()).entries) == 7
+
+    _run(backend, tmp_path, request, scenario)
+
+
+@pytest.mark.store_semantics
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_only_the_decision_that_archived_the_current_revision_counts(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario(store: Any) -> None:
+        workflow = KnowledgeReviewWorkflow(store, access_scope=_SCOPE)
+
+        async def move(entry_id: str, status: KnowledgeStatus) -> None:
+            entry = await store.get_entry(entry_id, access_scope=_SCOPE)
+            await store.transition_entry_status(
+                entry_id,
+                from_status=entry.status,
+                to_status=status,
+                expected_revision=entry.revision,
+                access_scope=_SCOPE,
+            )
+
+        # Later revisions copy the metadata. Dropped, brought back and archived by revision
+        # alone, from active or from pending: the copied rejection is history.
+        for entry_id, back in (
+            ("active", KnowledgeStatus.ACTIVE),
+            ("pending", KnowledgeStatus.PENDING),
+        ):
+            await _seed(store, entry_id)
+            await _turn_down(store, entry_id)
+            await move(entry_id, back)
+            await move(entry_id, KnowledgeStatus.ARCHIVED)
+        assert (await workflow.list_archived(dropped=True)).entries == []
+        tool = _tool(refuse_similar=_REMEMBERED)
+        written = _written(await _note(store, tool, _REWORDED, scope=_AGENT))
+        await _drop(store, written, KnowledgeStatus.DELETED)
+
+        # Archived by a reviewer, proposed again and then dropped: the copied archive is.
+        await _seed(store, "dropped", status=KnowledgeStatus.ACTIVE)
+        await workflow.archive_reviewed(
+            "dropped",
+            expected_revision=1,
+            operation_id="archive-dropped",
+            reviewer_identity="ada",
+            reviewer_version="1",
+        )
+        await move("dropped", KnowledgeStatus.PENDING)
+        await _turn_down(store, "dropped")
+
+        listed = await workflow.list_archived(dropped=True)
+        assert [item.entry.id for item in listed.entries] == ["dropped"]
+        for item in (await workflow.list_archived()).entries:
+            decision = (await workflow.archived_decision(item.entry))["decision"]
+            assert (decision == "drop") == (item.entry.id == "dropped")
+            shown = set(await workflow.own_review_metadata(item.entry))
+            assert shown == ({"cayu:review_rejection"} if decision == "drop" else set())
+        refused = _refused(await _note(store, tool, scope=_AGENT), "similar")
+        assert refused["similar_to"] == {"entry_id": "dropped", "status": "archived"}
+
+    _run(backend, tmp_path, request, scenario)
+
+
+@pytest.mark.store_semantics
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_a_live_entry_is_named_before_an_equal_one_that_was_turned_down(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario(store: Any) -> None:
+        await _seed(store, "a_dropped")
+        await _turn_down(store, "a_dropped")
+        await _seed(store, "b_pending")
+        refused = _refused(await _note(store, _tool(refuse_similar=_REMEMBERED)), "similar")
+        assert refused["similar_to"] == {"entry_id": "b_pending", "status": "pending"}
+
+    _run(backend, tmp_path, request, scenario)
+
+
+@pytest.mark.store_semantics
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_a_reviewer_is_told_who_dropped_a_proposal_before(
+    backend: str,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario(store: Any) -> None:
+        workflow = KnowledgeReviewWorkflow(store, access_scope=_AGENT)
+        tool = _tool()
+        first = _written(await _note(store, tool))
+        entry = await store.get_entry(first, access_scope=_SCOPE)
+        assert await workflow.earlier_rejection(entry) is None
+        await _turn_down(store, first)
+        dropped = await store.get_entry(first, access_scope=_SCOPE)
+        assert await workflow.earlier_rejection(dropped) is None
+
+        assert _written(await _note(store, tool, session="session_b")) == first
+        again = await store.get_entry(first, access_scope=_SCOPE)
+        # Another source gives it one more pending revision, which hides nothing.
+        await _note(store, tool, session="session_c", same_as=first)
+        sourced = await store.get_entry(first, access_scope=_SCOPE)
+        assert (again.revision, sourced.revision) == (3, 4)
+        reads: list[int | None] = []
+        read = type(store).get_entry
+
+        async def counted(self: Any, entry_id: str, **kwargs: Any) -> Any:
+            reads.append(kwargs.get("revision"))
+            return await read(self, entry_id, **kwargs)
+
+        for proposal in (again, sourced):
+            reads.clear()
+            with monkeypatch.context() as patched:
+                patched.setattr(type(store), "get_entry", counted)
+                before = await workflow.earlier_rejection(proposal)
+            # The pending revisions in between aren't read; 1 and 2 verify the drop.
+            assert reads and set(reads) <= {1, 2}
+            assert before is not None and before.entry == dropped
+            assert before.decision.reviewer_identity == "ada"
+            assert before.decision.reason == "We never retry here."
+
+        # Once kept, an earlier drop is history.
+        await _keep(store, first)
+        kept = await store.get_entry(first, access_scope=_SCOPE)
+        assert await workflow.earlier_rejection(kept) is None
+
+    _run(backend, tmp_path, request, scenario)
+
+
+def test_the_models_tools_never_show_who_dropped_an_entry_or_why() -> None:
+    async def scenario() -> None:
+        store = InMemoryKnowledgeStore()
+        await _seed(store, "again")
+        await _turn_down(store, "again")
+        # Brought back by status, so its metadata still holds the whole decision.
+        await _drop(store, "again", KnowledgeStatus.ACTIVE)
+        entry = await store.get_entry("again", access_scope=_SCOPE)
+        assert "never retry" in str(entry.metadata)
+        ctx = ToolContext(
+            session_id="session_b",
+            agent_name="assistant",
+            knowledge_store=store,
+            knowledge_access_scope=_AGENT,
+            session_labels=_LABELS,
+        )
+        for tool, args in (
+            (SearchKnowledgeTool(), {"query": entry.text}),
+            (ListKnowledgeTool(), {}),
+            (ReadKnowledgeTool(), {"entry_id": "again"}),
+        ):
+            result = await tool.run(ctx, args)
+            assert not result.is_error and "again" in str(result), result
+            assert "never retry" not in str(result) and "'ada'" not in str(result)
+
+    asyncio.run(scenario())
+
+
+def test_the_rejected_filter_needs_the_archived_status() -> None:
+    with pytest.raises(ValidationError, match="archived"):
+        KnowledgeListQuery(rejected=True)

@@ -88,8 +88,10 @@ from cayu.storage._knowledge_rejection import (
     KnowledgeRejectionDecision,
     KnowledgeReviewRejection,
     archive_reviewed,
+    earlier_rejection,
     load_review_archive,
     load_review_rejection,
+    own_review_metadata,
     reject,
     verified_review_decision,
 )
@@ -525,9 +527,23 @@ class KnowledgeReviewWorkflow:
 
         return await verified_review_decision(self, entry)
 
+    async def earlier_rejection(self, entry: KnowledgeEntry) -> KnowledgeReviewRejection | None:
+        """The drop pending ``entry`` brings back, or ``None``: who turned the same entry
+        down before (``decision``) and when (``entry.updated_at`` of the revision that did)."""
+
+        return await earlier_rejection(self, entry)
+
+    async def own_review_metadata(self, entry: KnowledgeEntry) -> dict[str, Any]:
+        """``entry.metadata`` to show a person, without a reviewer's decision that a later
+        revision copied: it says who dropped or archived the entry only on the revision that
+        did, and ``earlier_rejection`` says who dropped a proposal before."""
+
+        return await own_review_metadata(self, entry)
+
     async def list_archived(
         self,
         *,
+        dropped: bool = False,
         namespace: str | None = None,
         labels: dict[str, str] | None = None,
         kinds: Iterable[str] | None = None,
@@ -536,13 +552,14 @@ class KnowledgeReviewWorkflow:
         max_bytes: int | None = None,
     ) -> KnowledgeListResult:
         """List archived entries (archived kept entries and dropped proposals) in the review
-        scope."""
+        scope; with ``dropped`` only the proposals a reviewer dropped."""
 
         query = KnowledgeListQuery(
             namespace=self._scoped_namespace(namespace),
             labels=self._scoped_labels(labels),
             kinds=_string_list(kinds, "kinds") if kinds is not None else None,
             statuses=[KnowledgeStatus.ARCHIVED],
+            rejected=dropped,
             cursor=cursor,
             limit=self.default_limit if limit is None else limit,
             max_bytes=self.default_max_bytes if max_bytes is None else max_bytes,

@@ -4247,6 +4247,19 @@ class ApiKnowledgeEvidence(ApiBaseModel):
     created_at: StrictStr
 
 
+class ApiKnowledgeEarlierDrop(ApiBaseModel):
+    """The reviewed drop of an entry that was proposed again since."""
+
+    revision: StrictInt = Field(ge=1, description="The archived revision that records it.")
+    decided_by: str | None = Field(
+        description="Null where only that reviewer or a full-access caller may know."
+    )
+    decided_at: str
+    reason: str | None = Field(
+        description="The reviewer's reason, redacted; null for none or where it's withheld."
+    )
+
+
 class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
     content_redacted: Literal[True]
     text: str
@@ -4276,6 +4289,13 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
         description=(
             "The revision's evidence the caller may see, what contradicts it first; null when "
             "the store can't say."
+        ),
+    )
+    dropped_before: ApiKnowledgeEarlierDrop | None = Field(
+        default=None,
+        description=(
+            "For a pending entry: set when a reviewer dropped the same entry and it was "
+            "proposed again."
         ),
     )
     chunks: list[ApiKnowledgeChunk]
