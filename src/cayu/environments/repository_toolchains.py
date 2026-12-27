@@ -10,22 +10,31 @@ writes, chosen by what the lock or ``package.json`` names.
 It reads the commit rather than the working tree, so the same clone gives the
 same profile after a session published its changes there. That is what lets a
 settled coding-product run be recovered.
+
+A manifest or lock that can't be parsed, such as one with merge conflict markers,
+is an error unless the application names a commit to read that file from instead.
+The checks then come from there, and the session starts for the agent to resolve
+the file.
 """
 
 from __future__ import annotations
 
-import json
+import contextlib
 import os
 import re
 import subprocess
-import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from cayu._host_git import host_git_read_environment
-from cayu.environments._dependency_install import package_has_dependencies, package_scripts
+from cayu.environments._dependency_install import (
+    holds_conflict_markers,
+    package_has_dependencies,
+    package_scripts,
+    parse_dependency_file,
+)
 from cayu.environments.coding_toolchains import (
     _REPOSITORY_LOCKS_CAPABILITIES,
     PACKAGE_REGISTRY_HOSTS,
@@ -69,6 +78,7 @@ _SAMPLE_DIRECTORIES = frozenset(
     {"docs", "example", "examples", "fixture", "fixtures", "samples", "template", "templates"}
     | {"test", "testdata", "tests", "third_party", "vendor"}
 )
+_NESTED_MANIFESTS = frozenset({"package.json", "pyproject.toml", "uv.toml"})
 _DEVELOPMENT_NAMES = frozenset({"dev", "lint", "test", "testing", "tests"})
 #: The package.json scripts offered as checks, besides ``check:*``. Scripts that
 #: serve, watch, publish or rewrite files are not.
@@ -164,6 +174,7 @@ class CodingRepository:
 def inspect_coding_repository(
     root: str | os.PathLike[str],
     *,
+    fallback_revision: str | None = None,
     uv_executable: str = UV_EXECUTABLE,
     npm_executable: str = NPM_EXECUTABLE,
     node_executable: str = NODE_EXECUTABLE,
@@ -174,6 +185,14 @@ def inspect_coding_repository(
     Projects are the directories, up to two levels down, whose commit has a
     ``uv.lock`` or a ``package.json``; samples and test fixtures are left out.
     A repository with neither still gets a profile, with only Git's own check.
+
+    A manifest or lock that can't be parsed raises a ``ValueError`` that names it.
+    ``fallback_revision``, the full ID of a commit in the clone that the
+    application trusts to define checks, such as the base of a merge, is read
+    instead for each such file, and for no other. The file is then in the
+    profile's ``unreadable_dependency_paths``: a session starts, and no check
+    passes before the file is resolved and its dependencies are installed.
+
     The ``*_executable`` paths are where the sandbox image keeps its tools; the
     sandbox proves each one it needs before anything is copied in.
     """
@@ -191,11 +210,42 @@ def inspect_coding_repository(
     )
     files = frozenset(tracked)
 
-    def read(path: str) -> bytes:
-        content = _git(resolved, "cat-file", "blob", f"{head}:{path}")
+    def read(path: str, revision: str = head) -> bytes:
+        content = _git(resolved, "cat-file", "blob", f"{revision}:{path}")
         if len(content) > _MAX_FILE_BYTES:
             raise ValueError(f"{path} is larger than {_MAX_FILE_BYTES} bytes.")
         return content
+
+    changed = (
+        frozenset()
+        if fallback_revision is None
+        else _changed_since(resolved, fallback_revision, head)
+    )
+    unreadable: set[str] = set()
+
+    def manifest(path: str) -> tuple[bytes, dict[str, Any]]:
+        """A manifest or lock and its document, from the fallback when HEAD's can't be parsed."""
+
+        content = read(path)
+        try:
+            return content, parse_dependency_file(path, content)
+        except ValueError as error:
+            if fallback_revision is None:
+                raise _UnreadableFile(
+                    f"{error} To start from this commit all the same, name one with a readable "
+                    "version of it as fallback_revision."
+                ) from None
+            if path not in changed:
+                raise _UnreadableFile(
+                    f"{error} The fallback revision has no other version of it."
+                ) from None
+            content = read(path, fallback_revision)
+            try:
+                document = parse_dependency_file(path, content)
+            except ValueError:
+                raise _UnreadableFile(f"{error} Nor is the fallback revision's.") from None
+        unreadable.add(path)
+        return content, document
 
     authorities: list[CodingCommandAuthority] = _git_authorities(git_executable)
     probes = [
@@ -218,29 +268,33 @@ def inspect_coding_repository(
         prefix = "" if directory == "." else directory + "/"
         label = _directory_label(directory)
         if prefix + "uv.lock" in files and prefix + "pyproject.toml" in files:
-            lock, pyproject = read(prefix + "uv.lock"), read(prefix + "pyproject.toml")
-            projects.append(_uv_project(directory, pyproject, uv_executable))
-            found = _uv_authorities(directory, label, lock, pyproject, uv_executable)
+            lock, locked = manifest(prefix + "uv.lock")
+            pyproject, project_table = manifest(prefix + "pyproject.toml")
+            projects.append(_uv_project(directory, project_table, uv_executable))
+            found = _uv_authorities(directory, label, locked, project_table, uv_executable)
             contents = {"uv.lock": lock, "pyproject.toml": pyproject}
         else:
             found, contents = [], {}
-        package = read(prefix + "package.json") if prefix + "package.json" in files else None
+        package = manifest(prefix + "package.json")[0] if prefix + "package.json" in files else None
         if package is not None and (
             # Without npm's own lock, what it needs can't be installed as committed.
             prefix + "package-lock.json" in files or not package_has_dependencies(package)
         ):
             contents["package.json"] = package
+            members: tuple[str, ...] = ()
             if prefix + "package-lock.json" in files:
-                contents["package-lock.json"] = read(prefix + "package-lock.json")
+                contents["package-lock.json"], locked = manifest(prefix + "package-lock.json")
+                members = tuple(prefix + member for member in _lock_members(locked))
             npmrc = ".npmrc" not in patterns
-            project = _npm_project(directory, tracked, read, npm_executable, npmrc=npmrc)
+            project = _npm_project(
+                directory, tracked, read, manifest, members, npm_executable, npmrc=npmrc
+            )
             projects.append(project)
             found.extend(
                 _npm_authorities(directory, label, package_scripts(package), npm_executable)
             )
             # Workspace members' scripts run on what this lock installs for them.
-            for member in _lock_members(contents.get("package-lock.json", b"{}")):
-                member = prefix + member
+            for member in members:
                 if (
                     f"{member}/package.json" in files
                     and member not in directories_with_projects
@@ -250,14 +304,24 @@ def inspect_coding_repository(
                         _npm_authorities(
                             member,
                             _directory_label(member),
-                            package_scripts(read(f"{member}/package.json")),
+                            package_scripts(manifest(f"{member}/package.json")[0]),
                             npm_executable,
                             member=True,
                         )
                     )
         add(found)
         for name, content in contents.items():
-            inputs[prefix + name] = CodingDependencyInput.from_content(prefix + name, content)
+            path = prefix + name
+            # The sandbox gets HEAD's file, so that is the one an install compares.
+            admitted = read(path) if path in unreadable else content
+            inputs[path] = CodingDependencyInput.from_content(path, admitted)
+    # An install can read any other manifest: a workspace member's, or one of a
+    # package built from its directory. One a merge broke makes it wait, wherever
+    # it is; one broken in another way, such as a test's, does not.
+    for path in sorted(changed & files) if projects else ():
+        if PurePosixPath(path).name in _NESTED_MANIFESTS and holds_conflict_markers(read(path)):
+            with contextlib.suppress(_UnreadableFile):
+                manifest(path)
     # Very many projects keep every structured command, such as each lock's, and
     # the first of their checks. Workspace members' checks take what is left.
     if len(authorities) > _MAX_AUTHORITIES:
@@ -303,6 +367,7 @@ def inspect_coding_repository(
         dependency_mode="repository_locks",
         registry_hosts=PACKAGE_REGISTRY_HOSTS,
         dependency_projects=tuple(sorted(projects, key=lambda item: (item.path, item.manager))),
+        unreadable_dependency_paths=tuple(sorted(unreadable)),
         admission_probes=tuple(sorted(probes, key=lambda item: item.probe_id)),
         prohibited_capabilities=tuple(
             sorted(REQUIRED_PROHIBITED_CAPABILITIES - _REPOSITORY_LOCKS_CAPABILITIES)
@@ -357,6 +422,29 @@ def _git(root: Path, *arguments: str) -> bytes:
     return completed.stdout
 
 
+class _UnreadableFile(ValueError):
+    """A manifest or lock that can't be parsed, with no readable version to use instead."""
+
+
+def _changed_since(root: Path, revision: str, head: str) -> frozenset[str]:
+    """The files of ``revision`` that ``head`` has another version of."""
+
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is None:
+        raise ValueError("fallback_revision must be a full commit ID.")
+    try:
+        _git(root, "cat-file", "-e", f"{revision}^{{commit}}")
+    except RuntimeError:
+        raise ValueError("fallback_revision is not a commit of this clone.") from None
+    listed = _git(
+        root,
+        *("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=M"),
+        *(revision, head),
+    )
+    return frozenset(
+        path.decode("utf-8", "surrogateescape") for path in listed.split(b"\0") if path
+    )
+
+
 def _project_directories(files: frozenset[str]) -> tuple[str, ...]:
     found: set[str] = set()
     for path in files:
@@ -383,13 +471,6 @@ def _project_directories(files: frozenset[str]) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def _toml(content: bytes, path: str) -> dict[str, Any]:
-    try:
-        return tomllib.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-        raise ValueError(f"{path} is not valid TOML.") from None
-
-
 def _table(document: Mapping[str, Any], *names: str) -> Mapping[str, Any]:
     for name in names:
         value = document.get(name)
@@ -397,8 +478,9 @@ def _table(document: Mapping[str, Any], *names: str) -> Mapping[str, Any]:
     return document
 
 
-def _uv_project(directory: str, pyproject: bytes, executable: str) -> CodingDependencyProject:
-    parsed = _toml(pyproject, "pyproject.toml")
+def _uv_project(
+    directory: str, parsed: Mapping[str, Any], executable: str
+) -> CodingDependencyProject:
     return CodingDependencyProject(
         path=directory,
         manager="uv",
@@ -414,9 +496,13 @@ def _uv_project(directory: str, pyproject: bytes, executable: str) -> CodingDepe
 
 
 def _uv_authorities(
-    directory: str, label: str, lock: bytes, pyproject: bytes, executable: str
+    directory: str,
+    label: str,
+    lock: Mapping[str, Any],
+    pyproject: Mapping[str, Any],
+    executable: str,
 ) -> list[CodingCommandAuthority]:
-    packages = _toml(lock, "uv.lock").get("package")
+    packages = lock.get("package")
     locked = {
         item.get("name")
         for item in (packages if isinstance(packages, list) else [])
@@ -426,9 +512,7 @@ def _uv_authorities(
     # Never syncs: what is installed is decided before the command, from the lock. The
     # tools are named in the environment, so an image's own never stands in for one.
     run = ("--directory", directory, "run", "--no-sync")
-    cayu_application = "cayu" in locked and bool(
-        _table(_toml(pyproject, "pyproject.toml"), "tool", "cayu")
-    )
+    cayu_application = "cayu" in locked and bool(_table(pyproject, "tool", "cayu"))
     command = executable
     if cayu_application:
         command, run = ENV_EXECUTABLE, (*_CHECK_ONLY_CAYU_ENVIRONMENT, executable, *run)
@@ -498,7 +582,14 @@ def _uv_authorities(
 
 
 def _npm_project(
-    directory: str, tracked: tuple[str, ...], read: Any, executable: str, *, npmrc: bool
+    directory: str,
+    tracked: tuple[str, ...],
+    read: Any,
+    manifest: Any,
+    members: tuple[str, ...],
+    executable: str,
+    *,
+    npmrc: bool,
 ) -> CodingDependencyProject:
     """The project with every file that decides what its scripts run, members' included."""
 
@@ -514,12 +605,17 @@ def _npm_project(
         if parsed.name == ".npmrc" and npmrc:
             npmrcs.append(CodingDependencyInput.from_content(path, read(path)))
         elif parsed.name == "package.json":
-            content = read(path)
+            required = path == prefix + "package.json" or str(parsed.parent) in members
+            content = manifest(path)[0] if required else read(path)
+            if not required and holds_conflict_markers(content):
+                # An admitted script can run its scripts, so they are admitted too.
+                with contextlib.suppress(_UnreadableFile):
+                    content = manifest(path)[0]
             try:
                 scripts = package_scripts(content)
             except ValueError:
-                if path == prefix + "package.json":
-                    raise
+                if required:
+                    raise ValueError(f"{path} has no usable scripts.") from None
                 continue  # A fixture; npm can't run it either.
             packages.append(
                 CodingDependencyPackage(
@@ -540,10 +636,10 @@ def _npm_project(
     )
 
 
-def _lock_members(lock: bytes) -> tuple[str, ...]:
+def _lock_members(lock: Mapping[str, Any]) -> tuple[str, ...]:
     """The directories of the local packages a package-lock.json installs for."""
 
-    packages = json.loads(lock).get("packages")
+    packages = lock.get("packages")
     return tuple(
         path
         for path in sorted(packages if isinstance(packages, dict) else ())

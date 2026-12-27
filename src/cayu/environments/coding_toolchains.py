@@ -812,7 +812,7 @@ class CodingToolchainProfile(BaseModel):
         pattern=r"^sha256:[0-9a-f]{64}$",
     )
     application_dependency_identity: str | None = Field(default=None, max_length=256)
-    # These three are left out of dumps at their defaults, so an image profile
+    # These four are left out of dumps at their defaults, so an image profile
     # keeps the form and fingerprint it always had.
     dependency_mode: CodingDependencyMode = Field(
         default="image", exclude_if=lambda value: value == "image"
@@ -820,6 +820,13 @@ class CodingToolchainProfile(BaseModel):
     registry_hosts: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     dependency_projects: tuple[CodingDependencyProject, ...] = Field(
         default=(), max_length=32, exclude_if=lambda value: not value
+    )
+    #: Manifests and locks nothing can parse in the admitted commit, such as ones
+    #: with merge conflict markers. A session then starts with nothing installed, and
+    #: no check or dependency-sensitive command runs until each can be parsed and
+    #: every project is installed.
+    unreadable_dependency_paths: tuple[str, ...] = Field(
+        default=(), max_length=256, exclude_if=lambda value: not value
     )
     #: The command a stale-dependency error tells the operator to run, for
     #: example ``uv run --no-sync python build_coding_image.py``. It is guidance,
@@ -912,6 +919,19 @@ class CodingToolchainProfile(BaseModel):
         )
         return value
 
+    @field_validator("unreadable_dependency_paths")
+    @classmethod
+    def validate_unreadable_dependency_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        owned = tuple(
+            _workspace_relative_path(
+                item, field_name="unreadable_dependency_paths", allow_root=False
+            )
+            for item in value
+        )
+        if tuple(sorted(set(owned))) != owned:
+            raise ValueError("unreadable_dependency_paths must be unique and sorted.")
+        return owned
+
     @field_validator("admission_probes")
     @classmethod
     def validate_admission_probes(
@@ -956,9 +976,10 @@ class CodingToolchainProfile(BaseModel):
 
     def _validate_dependency_mode(self) -> None:
         if self.dependency_mode == "image":
-            if self.registry_hosts or self.dependency_projects:
+            if self.registry_hosts or self.dependency_projects or self.unreadable_dependency_paths:
                 raise ValueError(
-                    "registry_hosts and dependency_projects need dependency_mode='repository_locks'."
+                    "registry_hosts, dependency_projects and unreadable_dependency_paths need "
+                    "dependency_mode='repository_locks'."
                 )
             return
         if type(self) is not CodingToolchainProfile:

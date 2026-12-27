@@ -232,6 +232,42 @@ installed. A project the patch itself adds isn't installed or checked in that
 run. A path only Git ignores blocks publication, as in every mode: one a patch
 adds to `.gitignore`, or a rule that also covers a tracked file.
 
+### A clone with a merge conflict in a manifest or lock
+
+A `uv.lock`, `pyproject.toml`, `package.json` or `package-lock.json` that can't be
+parsed, usually because it holds merge conflict markers, can't say what to install
+or check. `inspect_coding_repository` raises a `ValueError` that names the file.
+
+To have a run resolve the conflict, name a commit to read such a file from:
+
+```python
+product = build_coding_product_application(
+    workspace_root=clone, repository=True, fallback_revision=base_commit
+)
+```
+
+`fallback_revision` is the full ID of a commit in the clone. Name one you trust to
+define checks, such as the head of the base branch: for a file that can't be
+parsed, its version decides the check names, the extras and groups to install, and
+the `package.json` scripts the run is admitted with. Every other file is still read
+from `HEAD`. Without a readable version there, inspection fails as before.
+
+A nested manifest with conflict markers counts too, such as a workspace member's,
+when the fallback revision has a readable version of it. One that is malformed
+without them, such as a test fixture, is left alone.
+
+The profile lists these files in `unreadable_dependency_paths`, and the task's
+instruction tells the agent to resolve them. The session starts without
+installing anything. Until every one can be parsed, each check,
+and each command that needs the dependencies, is refused as
+`dependency_install_failed` with the file named. The first check after that
+installs every project, and only then runs. Cayu parses the files itself,
+because `npm ci` accepts a lock with markers in it.
+
+The scripts stay the admitted ones: if the resolved `package.json` keeps another
+version of one than the fallback revision has, no check runs. To recover a run,
+build the application with the same `fallback_revision`.
+
 ## `patch_ready_for_delivery`
 
 This state is accepted only when all of the following are true:

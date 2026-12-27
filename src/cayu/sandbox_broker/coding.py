@@ -613,7 +613,10 @@ class BrokeredSandboxCodingBinding(SyncBinding):
             if installer is not None:
                 with environment_phase_step("dependency_install"):
                     await installer.ensure(
-                        target, bound.runner, require_admitted=authority is not None
+                        target,
+                        bound.runner,
+                        require_admitted=authority is not None,
+                        defer_unreadable=True,
                     )
         except BaseException:
             self.abandon(bound)

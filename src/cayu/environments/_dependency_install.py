@@ -1,6 +1,7 @@
 """Install a repository's locked dependencies in its sandbox, and again when a lock changes.
 
-The coding binding installs once when a session starts. ``run_check`` and
+The coding binding installs once when a session starts, except what a manifest or
+lock that can't be parsed decides (``unreadable_dependency_paths``). ``run_check`` and
 ``run_command`` then ask before each command that depends on the installed
 packages, so a command never runs against another lock than the workspace holds.
 What is installed is remembered here, in the application's process, for one
@@ -12,13 +13,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Any
 
 from cayu.environments._setup_commands import setup_command_failure_message
 from cayu.environments.coding_toolchains import (
     _LOCK_NAMES,
+    MAX_CODING_DEPENDENCY_INPUT_BYTES,
     CodingDependencyInput,
     CodingDependencyPackage,
     CodingDependencyProject,
@@ -29,6 +33,7 @@ from cayu.environments.coding_toolchains import (
     verify_coding_toolchain_dependencies,
 )
 from cayu.runners.base import ExecCommand, Runner
+from cayu.workspaces._whole_files import read_whole_file
 from cayu.workspaces.base import Workspace
 from cayu.workspaces.revisions import (
     WorkspaceRevisionObservation,
@@ -171,6 +176,8 @@ class CodingDependencyInstaller:
         self._before_install: dict[str, _PathState] | None = None
         #: Every lock this session has seen: a project never stops needing its own.
         self._locked: set[str] = set()
+        #: The digest at which each file the profile names as unreadable was parsed.
+        self._parsed: dict[str, str] = {}
 
     async def ensure(
         self,
@@ -178,6 +185,7 @@ class CodingDependencyInstaller:
         runner: Runner,
         *,
         require_admitted: bool = False,
+        defer_unreadable: bool = False,
     ) -> str:
         """Install every project that isn't installed as its files say; return their identity.
 
@@ -185,6 +193,10 @@ class CodingDependencyInstaller:
         when something changed the installed packages themselves.
         ``require_admitted`` also requires the locks to be the profile's own
         ``dependency_inputs``, as they are before a session changed anything.
+        While a file the profile names as unreadable still can't be parsed this
+        raises; with ``defer_unreadable``, for a session's start, it installs
+        nothing yet instead. Another project can build a package from the broken
+        one's directory, and no check runs before a later call installs them all.
         """
 
         async with self._lock:
@@ -202,6 +214,16 @@ class CodingDependencyInstaller:
                 raise CodingToolchainError(
                     "dependency_inputs_changed",
                     "The repository's locks are not the ones the toolchain profile was made from.",
+                )
+            unreadable = await self._unreadable(workspace, files)
+            if unreadable:
+                if defer_unreadable:
+                    return self.identity(files)
+                raise CodingToolchainError(
+                    DEPENDENCY_INSTALL_FAILED,
+                    " ".join(unreadable.values())
+                    + " Nothing can be installed from it, so no check runs until it is resolved.",
+                    paths=tuple(unreadable),
                 )
             for project in self._profile.dependency_projects:
                 if project.manager == "npm":
@@ -222,6 +244,37 @@ class CodingDependencyInstaller:
                         self._record_leaks(_states(await self._observe(workspace)))
                 await self._require_no_leaks(workspace)
             return self.identity(files)
+
+    async def _unreadable(self, workspace: Workspace, files: Mapping[str, str]) -> dict[str, str]:
+        """Why each file that admission couldn't parse still can't be, by path.
+
+        Cayu decides, not the install: ``npm ci`` accepts a lock with conflict
+        markers in it and picks a side.
+        """
+
+        found: dict[str, str] = {}
+        for path in self._profile.unreadable_dependency_paths:
+            digest = files.get(path)
+            if digest is None or self._parsed.get(path) == digest:
+                continue  # What a removed file means is decided below, as for any other.
+            try:
+                # One read of a sandbox's file returns less than a large lock holds.
+                whole = await read_whole_file(
+                    workspace, path, max_bytes=MAX_CODING_DEPENDENCY_INPUT_BYTES
+                )
+                if whole is None:
+                    raise ValueError(f"{path} is too large to read.")
+                content, _ = whole
+                if "sha256:" + sha256(content).hexdigest() != digest:
+                    raise ValueError(f"{path} changed while it was read.")
+                await asyncio.to_thread(parse_dependency_file, path, content)
+            except ValueError as error:
+                found[path] = str(error)
+            except Exception as error:
+                found[path] = f"{path} could not be read ({type(error).__name__})."
+            else:
+                self._parsed[path] = digest
+        return found
 
     async def require_restored(self, workspace: Workspace) -> None:
         """Raise when the repository still holds what an install changed in it.
@@ -513,6 +566,24 @@ def observed_files(observation: WorkspaceRevisionObservation) -> dict[str, str]:
         for entry in observation.paths
         if entry.kind == "file" and entry.content_sha256 is not None
     }
+
+
+def holds_conflict_markers(content: bytes) -> bool:
+    return {line[:8] for line in content.splitlines()} >= {b"<<<<<<< ", b">>>>>>> "}
+
+
+def parse_dependency_file(path: str, content: bytes) -> dict[str, Any]:
+    """A manifest or lock as its document; the ValueError it raises names the file."""
+
+    kind = "JSON" if path.endswith(".json") else "TOML"
+    try:
+        document = json.loads(content) if kind == "JSON" else tomllib.loads(content.decode("utf-8"))
+    except (RecursionError, ValueError):
+        reason = ": it holds merge conflict markers." if holds_conflict_markers(content) else "."
+        raise ValueError(f"{path} is not valid {kind}{reason}") from None
+    if not isinstance(document, dict):
+        raise ValueError(f"{path} is not a JSON object.")
+    return document
 
 
 def package_scripts(content: bytes) -> dict[str, str]:

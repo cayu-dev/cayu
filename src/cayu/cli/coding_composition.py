@@ -2400,6 +2400,15 @@ class CodingProductApplication:
                 + ", ".join(task.settlement.required_checks)
                 + "."
             )
+            if unreadable := self.toolchain_profile.unreadable_dependency_paths:
+                instruction += (
+                    "\\n\\nThese files can't be parsed, usually because of merge conflict "
+                    "markers: "
+                    + ", ".join(unreadable)
+                    + ". Resolve them first: until then "
+                    "nothing is installed from them and no check runs. A lock can also be "
+                    "deleted and made again with its lock command, once its manifest is right."
+                )
         messages = [Message.text("user", instruction)]
         return RunRequest(
             agent_name=self.agent_name,
@@ -2800,6 +2809,7 @@ def build_coding_product_application(
     task_store: TaskStore | None = None,
     workspace_root=None,
     repository: bool = False,
+    fallback_revision: str | None = None,
     artifact_store=None,
     knowledge_store=None,
     budget_policy=None,
@@ -2809,7 +2819,8 @@ def build_coding_product_application(
 
     With ``repository=True``, ``workspace_root`` is a clone of any repository. Its
     locked dependencies are installed in a Cayu Cloud sandbox, and each task names
-    its required checks from the application's ``check_names``.
+    its required checks from the application's ``check_names``. A manifest or lock
+    with merge conflict markers is read from the commit ``fallback_revision`` instead.
     """
 
     composition = build_coding_composition(
@@ -2822,6 +2833,7 @@ def build_coding_product_application(
         task_store=task_store,
         workspace_root=workspace_root,
         repository=repository,
+        fallback_revision=fallback_revision,
         artifact_store=artifact_store,
         knowledge_store=knowledge_store,
         budget_policy=budget_policy,
@@ -4372,6 +4384,7 @@ def build_coding_composition(
     task_store: TaskStore | None = None,
     workspace_root: str | os.PathLike[str] | None = None,
     repository: bool = False,
+    fallback_revision: str | None = None,
     artifact_store: ArtifactStore | None = None,
     knowledge_store: KnowledgeStore | None = None,
     budget_policy: BudgetPolicy | None = None,
@@ -4381,6 +4394,8 @@ def build_coding_composition(
 
     With ``repository=True``, ``workspace_root`` is a clone of any repository: its
     toolchain comes from its own committed files, not from this project's image.
+    ``fallback_revision`` is a commit of it that the application trusts to define the
+    checks where a manifest or lock can't be parsed, such as the base of a merge.
     """
 
     if not __CODING_ARTIFACTS_ENABLED__ and artifact_store is not None:
@@ -4388,12 +4403,16 @@ def build_coding_composition(
     LocalWorkspace.require_path_operations_supported()
     receipt: CodingImageReceipt | None = None
     clone: CodingRepository | None = None
+    if fallback_revision is not None and not repository:
+        raise ValueError("fallback_revision needs repository=True")
     if repository:
         if workspace_root is None:
             raise ValueError(
                 "repository=True needs the clone to work on as workspace_root"
             )
-        clone = inspect_coding_repository(configured_source_root(workspace_root))
+        clone = inspect_coding_repository(
+            configured_source_root(workspace_root), fallback_revision=fallback_revision
+        )
         toolchain_profile = clone.toolchain_profile
         backend = _repository_backend(toolchain_profile)
     else:
@@ -4828,7 +4847,17 @@ result = await product.run(
 
 Each task names its required checks from `check_names`; there is no default. The
 agent gets a selector per project (`uv-lock`, `npm-lock`) to update a lock after
-it changed a manifest. An install that fails ends the run as
+it changed a manifest.
+
+A `uv.lock`, `pyproject.toml`, `package.json` or `package-lock.json` with merge
+conflict markers can't say what to install or check, so building the application
+fails and names the file. Pass `fallback_revision`, the full ID of a commit in the
+clone that you trust to define the checks, such as the merge's base branch, to
+start all the same: only the files that can't be parsed are read from it, the
+agent is told to resolve them, and no check runs until they are resolved and
+installed. Pass the same one when you build the application again to recover a run.
+
+An install that fails ends the run as
 `dependency_install_failed`, and a patch that rewrites an `.npmrc` or a
 `package.json` script the run was admitted with stops every check.
 
@@ -6653,13 +6682,14 @@ def test_public_coding_product_path_works_on_a_clone_of_another_repository(
     (source / "state.json").write_text("{}", encoding="utf-8")
     provider = _CloneProvider()
 
-    def build():
+    def build(fallback_revision=None):
         return build_coding_product_application(
             provider=provider,
             session_store=session_store,
             task_store=task_store,
             workspace_root=source,
             repository=True,
+            fallback_revision=fallback_revision,
             artifact_store=LocalArtifactStore(tmp_path / "artifacts", store_id="clone"),
         )
 
@@ -6712,6 +6742,27 @@ def test_public_coding_product_path_works_on_a_clone_of_another_repository(
     with pytest.raises(RuntimeError, match="build the application again"):
         asyncio.run(product.run(moved))
     asyncio.run(product.app.aclose())
+
+    # A merge left its conflict markers in the lock.
+    trusted = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    lock = (source / "uv.lock").read_text(encoding="utf-8")
+    (source / "uv.lock").write_text(
+        f"<<<<<<< ours\n{lock}=======\n{lock}>>>>>>> theirs\n", encoding="utf-8"
+    )
+    _commit_repository(source, "a conflict")
+    with pytest.raises(ValueError, match="uv.lock is not valid TOML"):
+        build()
+    conflicted = build(fallback_revision=trusted)
+    assert conflicted.check_names == ("git-diff-check", "pytest")
+    instruction = conflicted._build_run_request(task).model_dump_json()
+    assert "conflict markers: uv.lock. Resolve them first" in instruction
+    asyncio.run(conflicted.app.aclose())
 
 
 async def _collect(events):

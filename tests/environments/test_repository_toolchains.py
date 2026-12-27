@@ -200,10 +200,15 @@ def _authority(clone: CodingRepository) -> dict[str, Any]:
 
 
 def _run(
-    tmp_path: Path, root: Path, provider: _Scripted, *checks: str, uv: str = _UV
+    tmp_path: Path,
+    root: Path,
+    provider: _Scripted,
+    *checks: str,
+    uv: str = _UV,
+    fallback: str | None = None,
 ) -> tuple[CodingProductPublication, FakeSandboxBroker, str]:
     broker = _broker(tmp_path, uv=uv)
-    clone = inspect_coding_repository(root)
+    clone = inspect_coding_repository(root, fallback_revision=fallback)
     publication, recovered, diff = asyncio.run(
         _run_product(
             _backend(broker, clone.toolchain_profile),
@@ -217,7 +222,7 @@ def _run(
     assert recovered == publication
     assert broker.live() == []
     # A published change doesn't alter what the clone is admitted as.
-    assert inspect_coding_repository(root) == clone
+    assert inspect_coding_repository(root, fallback_revision=fallback) == clone
     return publication, broker, diff.decode()
 
 
@@ -988,3 +993,249 @@ def test_no_copy_back_publishes_what_an_install_changed(
     asyncio.run(scenario())
 
     assert _git(root, "status", "--porcelain") == b""
+
+
+def _conflict(ours: str, theirs: str) -> str:
+    return f"<<<<<<< ours\n{ours}\n=======\n{theirs}\n>>>>>>> theirs\n"
+
+
+def _conflicted(root: Path, *paths: str) -> str:
+    """Commit each file as an unresolved merge left it; return the commit before."""
+
+    base = _git(root, "rev-parse", "HEAD").decode().strip()
+    for path in paths:
+        content = (root / path).read_text()
+        (root / path).write_text(_conflict(content, content + " "))
+    _git(root, "commit", "--quiet", "--all", "--message", "merge")
+    return base
+
+
+def _resolve(root: Path, path: str, resolved: str) -> tuple[tuple[str, dict[str, Any]], ...]:
+    broken = (root / path).read_text()
+    return _read(path), _edit(path, broken, broken, resolved)
+
+
+_FILES = ("uv.lock", "pyproject.toml", "web/package.json", "web/package-lock.json")
+
+
+def _mixed_clone(tmp_path: Path) -> Path:
+    """Everything the four files need, with a dependency-free fix left to make."""
+
+    return _python_clone(
+        tmp_path,
+        **{
+            "web/package.json": json.dumps(_PACKAGE),
+            "web/package-lock.json": json.dumps({"dependencies": _PACKAGE["dependencies"]}),
+        },
+    )
+
+
+@pytest.mark.parametrize("path", _FILES)
+def test_a_file_nothing_can_parse_is_named(tmp_path: Path, path: str) -> None:
+    root = _mixed_clone(tmp_path)
+    base = _conflicted(root, path)
+
+    with pytest.raises(ValueError, match=f"^{path} is not valid .* merge conflict markers"):
+        inspect_coding_repository(root)
+    # A fallback that is broken too is no help.
+    broken = _git(root, "rev-parse", "HEAD").decode().strip()
+    (root / path).write_text((root / path).read_text() + "\n")
+    _git(root, "commit", "--quiet", "--all", "--message", "still broken")
+    with pytest.raises(ValueError, match=f"^{path} .* Nor is the fallback revision's"):
+        inspect_coding_repository(root, fallback_revision=broken)
+    with pytest.raises(ValueError, match="full commit ID"):
+        inspect_coding_repository(root, fallback_revision="main")
+    with pytest.raises(ValueError, match="not a commit of this clone"):
+        inspect_coding_repository(root, fallback_revision="0" * 40)
+    assert inspect_coding_repository(
+        root, fallback_revision=base
+    ).toolchain_profile.unreadable_dependency_paths == (path,)
+
+
+@pytest.mark.parametrize("path", _FILES)
+def test_a_run_resolves_a_conflicted_manifest_or_lock(tmp_path: Path, path: str) -> None:
+    root = _mixed_clone(tmp_path)
+    resolved = (root / path).read_text() + "\n"
+    base = _conflicted(root, path)
+    checks = ("pytest", "web-npm-lint")
+
+    publication, broker, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(
+            *_FIX,
+            # Both are refused, and nothing is installed.
+            *map(_check, checks),
+            *_resolve(root, path, resolved),
+            *map(_check, checks),
+        ),
+        *checks,
+        fallback=base,
+    )
+
+    candidate = publication.candidate
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
+    # Once each, after the file was resolved: the refusals above were Cayu's.
+    assert (_installs(broker, "sync"), _installs(broker, "ci")) == (1, 1)
+    assert _installs(broker, "run") == len(checks)
+    assert (root / path).read_text() == resolved
+
+
+def test_a_conflicted_lock_can_be_made_again(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+    base = _conflicted(root, "uv.lock", "pyproject.toml")
+    broken = (root / "uv.lock").read_text()
+
+    publication, _, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(
+            *_FIX,
+            *_resolve(root, "pyproject.toml", _PYPROJECT),
+            _check("pytest"),
+            _read("uv.lock"),
+            _delete("uv.lock", broken),
+            ("run_command", {"selector": "uv-lock"}),
+            _check("pytest"),
+        ),
+        "pytest",
+        fallback=base,
+    )
+
+    assert _state(publication) is CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert (root / "uv.lock").read_text() == _LOCK
+
+
+@pytest.mark.parametrize("path", _FILES)
+def test_no_check_passes_while_a_file_is_unresolved(tmp_path: Path, path: str) -> None:
+    root = _mixed_clone(tmp_path)
+    base = _conflicted(root, path)
+
+    publication, broker, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(*_FIX, _check("git-diff-check")),
+        "git-diff-check",
+        fallback=base,
+    )
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+    assert [check.settled_pass for check in publication.candidate.checks] == [False]
+    assert _installs(broker, "sync") == _installs(broker, "ci") == 0
+
+
+def test_a_conflict_does_not_let_a_patch_choose_an_npm_script(tmp_path: Path) -> None:
+    root = _web_clone(tmp_path)
+    member = json.dumps({"scripts": {"test": "vitest"}})
+    (root / "web" / "ui").mkdir()
+    (root / "web/ui/package.json").write_text(member)
+    # npm can't run it, and no merge broke it.
+    (root / "web" / "fixture").mkdir()
+    (root / "web/fixture/package.json").write_text("{")
+    _git(root, "add", "--all")
+    _git(root, "commit", "--quiet", "--message", "member")
+    paths = ("web/package.json", "web/ui/package.json")
+    clean = inspect_coding_repository(root).toolchain_profile
+    base = _conflicted(root, *paths)
+
+    profile = inspect_coding_repository(root, fallback_revision=base).toolchain_profile
+    # Admitted with the same scripts and checks as without the conflict.
+    assert profile.dependency_projects == clean.dependency_projects
+    assert profile.command_authorities == clean.command_authorities
+    assert profile.unreadable_dependency_paths == paths
+
+    publication, broker, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(
+            *_resolve(root, paths[0], json.dumps(_PACKAGE)),
+            *_resolve(root, paths[1], member.replace("vitest", "true")),
+            _check("web-npm-lint"),
+        ),
+        "web-npm-lint",
+        fallback=base,
+    )
+
+    assert _state(publication) is CodingProductState.CHECKS_FAILED
+    assert _installs(broker, "run") == 0
+
+
+def test_only_a_broken_file_comes_from_the_fallback(tmp_path: Path) -> None:
+    root = _clone(
+        tmp_path,
+        {
+            "app/pyproject.toml": _PYPROJECT,
+            "app/uv.lock": _LOCK,
+            "app/member/pyproject.toml": _PYPROJECT,
+            "app/tests/data/pyproject.toml": _PYPROJECT,
+            "lib/pyproject.toml": _PYPROJECT,
+        },
+    )
+    (root / "app/pyproject.toml").write_text(_PYPROJECT + "[dependency-groups]\ndev = []\n")
+    (root / "app/tests/data/pyproject.toml").write_text("broken on purpose")
+    conflicted = ("app/member/pyproject.toml", "app/uv.lock", "lib/pyproject.toml")
+    base = _conflicted(root, *conflicted)
+
+    profile = inspect_coding_repository(root, fallback_revision=base).toolchain_profile
+
+    assert profile.dependency_projects[0].groups == ("dev",)
+    # The lock names neither the member nor lib, as one from before they were added
+    # would not, but uv reads both. It never reads the test data.
+    assert profile.unreadable_dependency_paths == conflicted
+    # The locks the run is admitted with are HEAD's, which the sandbox gets.
+    assert {item.path: item.content_sha256 for item in profile.dependency_inputs} == {
+        name: "sha256:" + hashlib.sha256((root / name).read_bytes()).hexdigest()
+        for name in ("app/pyproject.toml", "app/uv.lock")
+    }
+
+
+def test_a_fixture_broken_on_purpose_needs_no_repair(tmp_path: Path) -> None:
+    root = _web_clone(tmp_path)
+    fixture = root / "web/tests/package.json"
+    fixture.parent.mkdir()
+    fixture.write_text("{}")
+    _git(root, "add", "--all")
+    _git(root, "commit", "--quiet", "--message", "fixture")
+    base = _git(root, "rev-parse", "HEAD").decode().strip()
+    fixture.write_text("{")
+    _git(root, "commit", "--quiet", "--all", "--message", "test malformed input")
+
+    profile = inspect_coding_repository(root, fallback_revision=base).toolchain_profile
+
+    assert profile.unreadable_dependency_paths == ()
+    assert profile == inspect_coding_repository(root).toolchain_profile
+
+
+def test_a_resolved_lock_larger_than_one_read_is_installed(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+    base = _conflicted(root, "uv.lock")
+    # The sandbox returns at most about 1.5 MiB of a file at once.
+    large = _LOCK + "# padding\n" * 200_000
+    clone = inspect_coding_repository(root, fallback_revision=base)
+    backend = _backend(_broker(tmp_path), clone.toolchain_profile)
+
+    async def scenario() -> None:
+        factory = backend.build_factory(clone.source_workspace())
+        created = await factory.create(
+            EnvironmentFactoryRequest(
+                session_id="s", agent_name="coding", environment_name="coding"
+            )
+        )
+        environment = created.environment
+        bound = await environment.binding.bind(
+            environment.workspace,
+            environment.runner,
+            session_id="s",
+            agent_name="coding",
+            environment_name="coding",
+        )
+        workspace, runner = bound.workspace, bound.runner
+        with pytest.raises(CodingToolchainError, match=r"uv.lock .* merge conflict markers"):
+            await prepare_toolchain_dependencies(clone.toolchain_profile, workspace, runner)
+        await workspace.write_bytes("uv.lock", large.encode())
+        assert await prepare_toolchain_dependencies(clone.toolchain_profile, workspace, runner)
+        await created.release(EnvironmentFactoryReleaseAction.DISCARD)
+
+    asyncio.run(scenario())

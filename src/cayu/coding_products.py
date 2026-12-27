@@ -3398,7 +3398,8 @@ def _lacks_dependency_evidence(
 def _dependency_install_failed(events: Sequence[Event]) -> bool:
     """Whether the run's last evidence about its dependencies is a failed install.
 
-    A session whose first install fails never starts. A later failure stops
+    A session whose first install fails never starts, unless it waits for the
+    agent to resolve a file nothing can parse. A later failure stops
     counting once a check ran with dependencies that were installed.
     """
 
