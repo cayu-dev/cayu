@@ -1090,6 +1090,52 @@ its number, from any repository of the same owner. An issue has one parent: one 
 raises `GitHubConflict` unless `replace_parent=True` moves it. A write whose answer was lost is
 looked for, never resent. An issue's link and label need `issues: write`.
 
+### A checkout of a commit
+
+`checkout_commit(gh, repository, commit, destination)` makes a Git checkout through the client's
+slot. A slot carries GitHub's REST API and no Git transport, so there is no `git clone` and no
+token in the process; it is the same code on Cayu Cloud and with a local token or App key. It
+needs `contents: read`, and `git` on the host:
+
+```python
+checkout = await github.checkout_commit(gh, "acme/widgets", head_sha, "work/widgets")
+merge = await github.merge_base_into_checkout(
+    gh, "acme/widgets", checkout.root, head=head_sha, base=newer_main_sha
+)
+for conflict in merge.conflicts:
+    print(conflict.path, conflict.reason)
+```
+
+- **What it makes.** `commit` is a full sha, and `destination` a new or empty directory. The
+  checkout holds the commit's files byte for byte as Git stores them, so without the line
+  endings, encoding or filters `.gitattributes` asks for in a working tree, in one local commit on `main`. It has no history, and its `HEAD`
+  isn't GitHub's commit id; the answer's `commit` and `tree` are GitHub's. It is a clean Git
+  checkout, as [a coding run on any repository](coding-product.md#a-clone-of-any-repository)
+  needs.
+- **How it is proved.** The files come from GitHub's archive of the commit, and the Git tree they
+  make must have the id GitHub gives for the commit's tree. What `.gitattributes` changed in the
+  archive (`eol`, `ident`, `working-tree-encoding`) is undone first. A repository whose archive differs is
+  refused: one that uses `export-ignore` or `export-subst` in `.gitattributes`, has a submodule,
+  or puts Git LFS files in its archives. For those, and for history, use a Git remote with
+  credentials of its own.
+- **What it bounds.** The archive is untrusted. It is downloaded only from
+  `codeload.github.com`, without a credential and without following another redirect, so the
+  host needs to reach that name; GitHub Enterprise Server isn't supported. `CheckoutLimits` caps
+  the download (512 MiB, 10 minutes), its unpacked size (2 GiB) and its files, links and
+  directories (200,000). A path or symlink that leaves the checkout or leads into `.git`, a
+  hard link and a device are refused.
+- **A newer base.** `merge_base_into_checkout(gh, repository, root, head=, base=)` merges `base`
+  into the checkout of `head`, from the files of the two and of the merge base GitHub names. The
+  files at `root` must be exactly `head`'s, ignored ones included. `root` is replaced by a clean
+  checkout of the result, again one commit. A conflict isn't an error: the files hold Git's
+  markers and are listed in `conflicts`, each with Git's `reason`. After a merge, `head_tree` and
+  `base_tree` can be compared with `HEAD` in the checkout; a `merge_base` equal to `base` says
+  there was nothing to merge, and `root` wasn't touched. It needs Git 2.38 or later.
+- **Failures.** `GitHubCheckoutRefused` says why the commit can't be a checkout, or the merge
+  can't start; trying again doesn't help. `GitHubUnavailable` is a download that failed. Either
+  way nothing is left at `destination`, and `root` is as it was. The link GitHub signs for a
+  download is a credential: no error or log record holds it.
+
 ### Testing with a fake GitHub
 
 `cayu.connectors.github.testing.FakeGitHub` is a connection client that answers from data, so an
@@ -1157,7 +1203,7 @@ assert not fake.unanswered
   tag's name reads as the commit it is at. Tags list newest added first. A file is read from
   the tree of the commit its ref names, raw with `RAW_MEDIA_TYPE` or as base64 JSON, as a blob
   is (`add_blob` answers git's sha).
-- **Trees.** `Repository.trees` holds each tree by its sha (the fake's own, not git's). Every
+- **Trees.** `Repository.trees` holds each tree by its sha, which is git's. Every
   commit has a tree: a Git Data API commit's or a merge's own (`Commit.tree`; a merge's is the
   base's files now with each path the head changed since their merge base set to the head's or
   removed, the head winning where both changed it; an update-branch's the same tree), any other's its first parent's, with the files `set_file` gave at the
@@ -1179,7 +1225,9 @@ assert not fake.unanswered
 - **Routes.** The repository itself, pulls (open from a branch, list, read, edit, files, merge,
   update-branch, reviews), compare, commits (a branch's, one with its files, its git object, its pull
   requests, its check runs and combined status), branches, a branch's ref and its deletion,
-  tags, file contents, the Git Data API (blobs, trees, commits, a branch's ref created or
+  tags, file contents, a commit's archive (a 302 to a download the fake serves, so
+  `checkout_commit` runs against it; give the commit a full sha, as `add_commit` does by itself),
+  the Git Data API (blobs, trees, commits, a branch's ref created or
   moved), check runs (created by the fake's App), workflow runs (listed or
   read one by one) and their reruns, a job's log (a 302 to a download the fake serves through
   `download_transport`, which `GitHubClient` takes from it), issues (list, create, read, edit,

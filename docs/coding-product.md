@@ -152,6 +152,10 @@ loop, so bounded subprocess timeouts cannot stall unrelated async work.
 on a repository the application has never seen, with no image and no setup for
 it. It needs the `cayu-cloud` backend.
 
+An application that reaches GitHub only through a connection slot, and so has no token to
+clone with, makes the clone with
+[`checkout_commit`](connector-toolkits.md#a-checkout-of-a-commit).
+
 `inspect_coding_repository(clone)` (in `cayu.environments`) reads the clone's
 `HEAD` commit and returns its toolchain profile, whose `dependency_mode` is
 `repository_locks`:

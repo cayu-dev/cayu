@@ -929,6 +929,7 @@
       "defined_in": {
         "cayu.connectors.github._errors": [
           "GitHubAppNotInstalled",
+          "GitHubCheckoutRefused",
           "GitHubConflict",
           "GitHubConnectionRefused",
           "GitHubError",
@@ -947,6 +948,14 @@
           "errors_under",
           "forbidden_under",
           "is_mutation"
+        ],
+        "cayu.connectors.github.checkouts": [
+          "BaseMerge",
+          "Checkout",
+          "CheckoutLimits",
+          "MergeConflict",
+          "checkout_commit",
+          "merge_base_into_checkout"
         ],
         "cayu.connectors.github.client": [
           "GitHubClient",
@@ -1014,6 +1023,7 @@
       "identities": {},
       "present": [
         "API_URL",
+        "DEFAULT_CHECKOUT_LIMITS",
         "DEFAULT_MAX_PAGES",
         "DEFAULT_SLOT",
         "ErrorFilter",

@@ -130,6 +130,11 @@ class GitHubLookupIncomplete(GitHubError):
     was written, as the marker may be on a page not read."""
 
 
+class GitHubCheckoutRefused(GitHubError):
+    """A commit that can't be made into a checkout, or a checkout a merge can't start from,
+    however often it is tried."""
+
+
 def response_error(
     response: ConnectionResponse, method: str, path: str, *, ambiguous: bool = False
 ) -> GitHubError:

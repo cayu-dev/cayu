@@ -11,7 +11,7 @@ recorded in ``requests``.
 It answers the REST routes agents use (a repository, pulls (opened, read, edited) and their
 files, merges, branch updates, compares, commits and their files and pull requests, branches,
 tags, refs (created, moved, deleted), file contents, the Git Data API's blobs, trees and commits,
-check runs, workflow runs and their reruns and logs, issues, their events, assignees,
+a commit's archive, check runs, workflow runs and their reruns and logs, issues, their events, assignees,
 sub-issues and parent, comments, an issue's labels and the repository's, releases and
 collaborator permissions). Any other route, query filter or body field raises
 ``NotImplementedError`` rather than being guessed or ignored, and is kept in ``unanswered``, which
@@ -31,9 +31,11 @@ import base64
 import contextlib
 import fnmatch
 import hashlib
+import io
 import itertools
 import json
 import re
+import tarfile
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -46,6 +48,7 @@ import httpx
 from cayu.connections import ConnectionCallError, ConnectionResponse, Query
 from cayu.connections.client import checked_headers
 from cayu.connectors.github._graphql import is_mutation
+from cayu.connectors.github.checkouts import ARCHIVE_HOST
 from cayu.connectors.github.client import (
     API_URL,
     DEFAULT_SLOT,
@@ -65,6 +68,8 @@ MAX_PER_PAGE = 100
 #: Where a job's log is redirected: a host ``GitHubClient.text()`` follows.
 LOG_URL = "https://pipelines.actions.githubusercontent.com/fake-logs/"
 _LOG_PATH = "/fake-logs/"
+#: Where an archive read is redirected: the host ``checkout_commit`` downloads from.
+ARCHIVE_URL = f"https://{ARCHIVE_HOST}/"
 #: Where the fake's error bodies point, as GitHub's point at the call's documentation.
 DOCUMENTATION_URL = "https://docs.github.com/rest"
 _Item = TypeVar("_Item", bound="Issue")
@@ -545,8 +550,8 @@ class FakeGitHub:
         #: GraphQL operation), also raised as ``NotImplementedError``. An application may catch
         #: that, so a test asserts this is empty.
         self.unanswered: list[Call] = []
-        #: Serves the job logs a log read is redirected to; ``GitHubClient`` takes it from its
-        #: connection client, so a log download never leaves the test.
+        #: Serves the job logs and archives a read is redirected to; ``GitHubClient`` takes it
+        #: from its connection client, so a download never leaves the test.
         self.download_transport = self._download_transport()
         self._ids = itertools.count(1001)
         #: Every id given out, by the fake or a test, so none is given twice.
@@ -987,6 +992,11 @@ class FakeGitHub:
 
     def _download_transport(self) -> httpx.MockTransport:
         def serve(request: httpx.Request) -> httpx.Response:
+            if request.url.host == ARCHIVE_HOST:
+                owner, name, _, sha = request.url.path.strip("/").split("/")
+                return httpx.Response(
+                    200, content=_archive(self.repository(f"{owner}/{name}"), sha)
+                )
             repository_id, _, job = request.url.path.removeprefix(_LOG_PATH).partition("/")
             logs = next(
                 (
@@ -2500,6 +2510,41 @@ def _job_log(r: _Served) -> ConnectionResponse:
     return reply(302, None, {"location": location})
 
 
+def _tarball(r: _Served) -> ConnectionResponse:
+    """An archive read answers 302 to a signed download, as GitHub's does, which the fake's
+    ``download_transport`` serves."""
+
+    sha = _resolve(r.repository, r.groups[0])
+    if sha is None:
+        return _not_found()
+    location = f"{ARCHIVE_URL}{r.repository.full_name}/legacy.tar.gz/{sha}?token=fake"
+    return reply(302, None, {"location": location})
+
+
+def _archive(repository: Repository, sha: str) -> bytes:
+    """A commit's files as GitHub archives them: in one directory, with git's modes. What
+    ``.gitattributes`` would leave out or change isn't modelled."""
+
+    top = f"{repository.full_name.replace('/', '-')}-{sha[:7]}"
+    entries = _entries(repository, sha)
+    written = io.BytesIO()
+    with tarfile.open(fileobj=written, mode="w:gz") as archive:
+        for path in ("", *sorted(_directories(entries))):
+            directory = tarfile.TarInfo(f"{top}/{path}".rstrip("/"))
+            directory.type, directory.mode = tarfile.DIRTYPE, 0o775
+            archive.addfile(directory)
+        for path, (mode, blob) in sorted(entries.items()):
+            content = repository.blobs[blob]
+            file = tarfile.TarInfo(f"{top}/{path}")
+            if mode == "120000":
+                file.type, file.linkname = tarfile.SYMTYPE, content.decode()
+                archive.addfile(file)
+                continue
+            file.size, file.mode = len(content), 0o775 if mode == "100755" else 0o664
+            archive.addfile(file, io.BytesIO(content))
+    return written.getvalue()
+
+
 def _list_issues(r: _Served) -> ConnectionResponse:
     query = r.filters("state", "labels", "since", "creator", "sort", "direction")
     state = query.get("state", "open")
@@ -3045,10 +3090,26 @@ def _create_blob(r: _Served) -> ConnectionResponse:
 
 
 def _tree_sha(entries: Mapping[str, tuple[str, str]]) -> str:
-    """A tree's sha: the same for the same files, modes and blobs (not git's)."""
+    """Git's sha of a tree of these files."""
 
-    canonical = "\n".join(f"{mode} {blob} {path}" for path, (mode, blob) in sorted(entries.items()))
-    return hashlib.sha1(f"tree\n{canonical}".encode()).hexdigest()
+    items: list[tuple[bytes, str, str]] = []
+    directories: dict[str, dict[str, tuple[str, str]]] = {}
+    for path, (mode, blob) in entries.items():
+        name, _, rest = path.partition("/")
+        if rest:
+            directories.setdefault(name, {})[rest] = (mode, blob)
+        else:
+            items.append((name.encode(), mode, blob))
+    # Git sorts a directory's name as if it ended in "/", and writes its mode without the zero.
+    items += [
+        (f"{name}/".encode(), _DIRECTORY.lstrip("0"), _tree_sha(under))
+        for name, under in directories.items()
+    ]
+    content = b"".join(
+        mode.encode() + b" " + name.rstrip(b"/") + b"\0" + bytes.fromhex(sha)
+        for name, mode, sha in sorted(items)
+    )
+    return hashlib.sha1(b"tree %d\0" % len(content) + content).hexdigest()
 
 
 def _directories(entries: Mapping[str, tuple[str, str]]) -> set[str]:
@@ -3399,6 +3460,7 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionRespons
         ("DELETE", r"git/refs/heads/(.+)", _delete_ref),
         ("GET", r"branches/(.+)", _get_branch),
         ("GET", r"tags", _list_tags),
+        ("GET", r"tarball/(.+)", _tarball),
         ("GET", r"contents(?:/|$)(.*)", _get_contents),
         ("GET", r"commits", _list_commits),
         ("GET", r"commits/(.+)/check-runs", _list_checks),
