@@ -16,6 +16,7 @@ from cayu.knowledge.changes import (
     KnowledgeChangeBatch,
     KnowledgeChangeClaim,
     KnowledgeChangeConsumerState,
+    KnowledgeRemoval,
 )
 from cayu.knowledge.indexing import (
     DEFAULT_KNOWLEDGE_EMBEDDING_WORK_RECORD_LIMIT,
@@ -104,6 +105,10 @@ def _entry_existence_hidden() -> bool:
 
 class KnowledgeStore(ABC):
     """Searchable knowledge contract."""
+
+    #: Whether the bytes of a hard-deleted entry can outlive it outside the store's rows: in
+    #: freed space of a database file, or in its log.
+    leaves_erased_bytes: ClassVar[bool] = True
 
     async def inspect_closure_sources(self, query: KnowledgeClosureQuery) -> dict[str, object]:
         """Inventory retained evidence and projections for exact source identities.
@@ -385,13 +390,38 @@ class KnowledgeStore(ABC):
         expected_revision: int,
         access_scope: KnowledgeAccessScope | None = None,
         hard: bool = False,
+        erased_by: str | None = None,
+        reason: str | None = None,
+        merge_index: bool = True,
     ) -> KnowledgeEntry | None:
         """Append a tombstone by default, or physically erase after a CAS check.
 
         Hard deletion also erases governed activation history retained after
         expiration pruning. In that case the canonical entry is already absent,
         so a successful, idempotent audit purge returns ``None``.
+
+        ``erased_by`` and ``reason``, allowed with ``hard`` only, are kept for
+        ``read_removals``; the change feed doesn't carry them. Flags about the entry are in
+        the notice store: ``cayu.knowledge.erasure.erase_knowledge_entry`` erases both.
+
+        On SQLite a hard deletion also overwrites the text in the file and merges the
+        full-text index, which would otherwise keep it. The merge rewrites the index while
+        other writers wait, seconds for a large one. When erasing several entries, pass
+        ``merge_index=False`` for all but the last: that merge covers them all, and until
+        then the index still holds their text. Other stores have nothing to merge.
         """
+
+    async def read_removals(
+        self, entry_id: str, *, access_scope: KnowledgeAccessScope | None = None
+    ) -> list[KnowledgeRemoval]:
+        """When the entry was hard deleted or pruned as expired, oldest first, with who
+        erased it and why. An id can be used again, so there may be several.
+
+        ``access_scope`` sees the removals its change feed shows. The feed leaves out who and
+        why, so a caller that shows these to people decides who may read them.
+        """
+
+        raise NotImplementedError("This KnowledgeStore does not record removals.")
 
     async def publish_entry_revision(
         self,

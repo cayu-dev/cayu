@@ -37,6 +37,7 @@ from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
+from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION
 from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._knowledge_validity_schema import (
@@ -944,6 +945,17 @@ REVISIONS: tuple[Revision, ...] = (
     # at revision 161's. Notice stores require it.
     Revision(
         revision=EARLIER_NOTICES_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_knowledge_erasures keeps who erased a knowledge entry for good, and why, by the
+    # change that records it. A table of its own, because older binaries check the change
+    # table's exact shape; they never read it and keep working, and an entry they erase has
+    # nobody named. cayu_notice_erasures holds one number, the highest occurrence of any
+    # erased notice; an older binary starts a new notice at 1, as it always did. The floor
+    # stays at revision 161's. Knowledge and notice stores require it.
+    Revision(
+        revision=KNOWLEDGE_ERASURE_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

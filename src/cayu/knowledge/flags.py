@@ -55,6 +55,7 @@ from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import (
     MAX_NOTICE_KEY_PREFIXES,
     NOTICE_RECORD_MAX_BYTES,
+    NOTICE_STATUSES,
     NOTICE_TEXT_AUDIENCE_UNKNOWN,
     Notice,
     NoticeSeverity,
@@ -606,6 +607,12 @@ class StoreFlags:
     ) -> list[KnowledgeFlag]:
         listed = await list_knowledge_flags(self.notices, entry_ids=entry_ids, statuses=statuses)
         return [flag for flag in listed if self.owns(flag)]
+
+    async def erase(self, entry_id: str) -> int:
+        """Erase every flag about the entry, settled ones too, and say how many there were."""
+
+        found = await self.listed(entry_ids=[entry_id], statuses=NOTICE_STATUSES)
+        return sum([await self.notices.delete_notice(flag.notice.key) for flag in found])
 
     async def notices_for(self, ref: KnowledgeRevisionRef, reason: str) -> list[Notice]:
         """The notices for ``ref`` and ``reason`` under the unnamed key and this store's,

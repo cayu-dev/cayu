@@ -484,6 +484,10 @@ is gone.
 
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between workers,
 `InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works.
+Resolving a notice keeps its text; `notice_store.delete_notice(key)` erases it for
+good, with its earlier occurrences. After that the store keeps one number, the highest
+occurrence it ever erased, and a key it doesn't hold starts above it: a late answer to an
+erased question can't settle a new one.
 
 A notice is never refused for being long. A stored notice is one durable record, bounded
 by Runtime's durable record limit (`DURABLE_EVENT_LIMITS`, as `NOTICE_RECORD_MAX_BYTES`):

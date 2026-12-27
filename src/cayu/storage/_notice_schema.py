@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION
+
 NOTICES_TABLE = "cayu_notices"
 NOTICE_REVISION = 163
 
@@ -112,17 +114,32 @@ def keep_replaced_notice_sql(occurrence: str, mark: str) -> str:
     )
 
 
+#: The storage revision that adds ``cayu_notice_erasures``, with the record of who erased a
+#: knowledge entry. Its one row holds the highest occurrence of any notice the store erased,
+#: and no key: a notice raised for the first time starts above it.
+NOTICE_ERASURE_REVISION = KNOWLEDGE_ERASURE_REVISION
+
+NOTICE_ERASURE_DDL = """CREATE TABLE IF NOT EXISTS cayu_notice_erasures (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        highest_occurrence INTEGER NOT NULL CHECK (highest_occurrence >= 1)
+    )"""
+SELECT_HIGHEST_ERASED = "SELECT highest_occurrence FROM cayu_notice_erasures"
+
+
 __all__ = [
     "EARLIER_NOTICES_REVISION",
     "EARLIER_NOTICES_TABLE",
     "NOTICES_TABLE",
     "NOTICE_DETAILS_REVISION",
+    "NOTICE_ERASURE_DDL",
+    "NOTICE_ERASURE_REVISION",
     "NOTICE_REVISION",
     "NOTICE_TEXT_AUDIENCE_REVISION",
     "POSTGRES_EARLIER_NOTICES_DDL",
     "POSTGRES_NOTICE_DDL",
     "POSTGRES_NOTICE_DETAILS_DDL",
     "POSTGRES_NOTICE_TEXT_AUDIENCE_DDL",
+    "SELECT_HIGHEST_ERASED",
     "SQLITE_EARLIER_NOTICES_DDL",
     "SQLITE_NOTICE_DDL",
     "SQLITE_NOTICE_DETAILS_ADDED_COLUMNS",

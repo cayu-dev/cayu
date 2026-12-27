@@ -70,6 +70,8 @@ from cayu.knowledge.changes import (
     KnowledgeChangeConsumerConflict,
     KnowledgeChangeConsumerState,
     KnowledgeChangeKind,
+    KnowledgeRemoval,
+    _erasure_note,
     _initialize_knowledge_change_consumer_state,
     _knowledge_change_claim_sha256,
     _knowledge_change_identity,
@@ -242,6 +244,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
     """In-memory knowledge store for tests, demos, and single-process apps."""
 
     resource_knowledge_access_version = 1
+    leaves_erased_bytes = False
     enforces_note_rules = True
 
     async def inspect_closure_sources(self, query: KnowledgeClosureQuery) -> dict[str, object]:
@@ -379,6 +382,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         self._semantic_watch_receipts: dict[str, KnowledgeSemanticWatchReceipt] = {}
         self._semantic_watch_receipt_access: dict[str, KnowledgeAccessScope] = {}
         self._changes: list[KnowledgeChange] = []
+        self._erasures: dict[int, tuple[str | None, str | None]] = {}
         self._changes_by_sequence: dict[int, KnowledgeChange] = {}
         self._change_access: dict[int, tuple[_KnowledgeChangeAudience, ...]] = {}
         self._revision_change_expiration_access: dict[tuple[str, int], bool] = {}
@@ -623,12 +627,16 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         expected_revision: int,
         access_scope: KnowledgeAccessScope | None = None,
         hard: bool = False,
+        erased_by: str | None = None,
+        reason: str | None = None,
+        merge_index: bool = True,
     ) -> KnowledgeEntry | None:
         scope = self._operation_access_scope(access_scope)
         clean_id = _knowledge_entry_id(entry_id)
         _validate_knowledge_revision(expected_revision, "expected_revision")
         if type(hard) is not bool:
             raise ValueError("`hard` must be a boolean.")
+        note = _erasure_note(hard=hard, erased_by=erased_by, reason=reason)
         entry = self._current_entry(clean_id)
         if entry is None:
             if not hard:
@@ -659,6 +667,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._activation_access.pop(operation_id, None)
             self._activation_entry_ids.discard(clean_id)
             self._activation_retirements.pop(clean_id)
+            self._keep_erasure(clean_id, note)
             return None
         if clean_id in self._activation_retirements:
             raise KnowledgeActivationConflict("malformed_retirement")
@@ -695,6 +704,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             for key in [key for key in self._check_renewals if key[0] == clean_id]:
                 self._check_renewals.pop(key, None)
             self._record_change(change, before_entry=entry, after_entry=None)
+            self._keep_erasure(clean_id, note)
             return copy_knowledge_entry(entry)
         # The nested operation narrows the presented scope itself; handing it the narrowed
         # one would read as an override of the store's bound scope.
@@ -1464,6 +1474,15 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             )
         if occupied_entry_ids:
             raise KnowledgeEvidenceConflict(operation)
+
+    def _keep_erasure(self, entry_id: str, note: tuple[str | None, str | None] | None) -> None:
+        """Keep who erased the entry and why with its latest change, the one that removed it."""
+
+        if note is None:
+            return
+        change = next((c for c in reversed(self._changes) if c.entry_id == entry_id), None)
+        if change is not None:
+            self._erasures[change.sequence] = note
 
     def _prepare_change(
         self,
@@ -3195,6 +3214,36 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             truncated=truncated,
             limit=limit,
         )
+
+    @runtime_knowledge_operation("read")
+    async def read_removals(
+        self, entry_id: str, *, access_scope: KnowledgeAccessScope | None = None
+    ) -> list[KnowledgeRemoval]:
+        scope = self._operation_access_scope(access_scope)
+        entry_id = _knowledge_entry_id(entry_id)
+        removals = []
+        for change in self._changes:
+            if (
+                change.entry_id != entry_id
+                or change.kind
+                not in (KnowledgeChangeKind.HARD_DELETED, KnowledgeChangeKind.EXPIRED)
+                or not _knowledge_scope_allows_change(
+                    scope, change, self._change_access.get(change.sequence, ())
+                )
+            ):
+                continue
+            erased_by, reason = self._erasures.get(change.sequence, (None, None))
+            removals.append(
+                KnowledgeRemoval(
+                    entry_id=entry_id,
+                    entry_revision=change.entry_revision,
+                    kind=change.kind,
+                    removed_at=change.committed_at,
+                    erased_by=erased_by,
+                    reason=reason,
+                )
+            )
+        return removals
 
     @runtime_knowledge_operation("modify")
     async def claim_change(

@@ -43,6 +43,10 @@ from cayu.storage._external_content_schema import (
     SQLITE_EXTERNAL_CONTENT_DDL,
 )
 from cayu.storage._external_wait_schema import SQLITE_EXTERNAL_WAIT_DDL
+from cayu.storage._knowledge_erasure_schema import (
+    KNOWLEDGE_ERASURE_REVISION,
+    SQLITE_KNOWLEDGE_ERASURE_DDL,
+)
 from cayu.storage._knowledge_evidence_schema import (
     CONTRADICTING_EVIDENCE_REVISION,
     SQLITE_CONTRADICTING_EVIDENCE_DDL,
@@ -64,6 +68,7 @@ from cayu.storage._model_policy_schema import SQLITE_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import (
     EARLIER_NOTICES_REVISION,
     NOTICE_DETAILS_REVISION,
+    NOTICE_ERASURE_DDL,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
     SQLITE_EARLIER_NOTICES_DDL,
@@ -944,6 +949,9 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     EVENT_WATCHER_QUERY_REVISION: "",
     # Each occurrence of a notice that a later one replaced.
     EARLIER_NOTICES_REVISION: SQLITE_EARLIER_NOTICES_DDL,
+    # Who erased a knowledge entry for good, and why, and the highest occurrence of any
+    # erased notice.
+    KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

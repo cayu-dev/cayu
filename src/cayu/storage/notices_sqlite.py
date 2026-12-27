@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
@@ -12,6 +13,7 @@ from cayu._notice_details import only_settled, settled_details
 from cayu._notice_questions import STORED_DEADLINE
 from cayu.notices import (
     Notice,
+    NoticeChange,
     NoticeStatus,
     NoticeStore,
     notice_key,
@@ -22,9 +24,10 @@ from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._notice_schema import (
-    EARLIER_NOTICES_REVISION,
     EARLIER_NOTICES_TABLE,
+    NOTICE_ERASURE_REVISION,
     NOTICES_TABLE,
+    SELECT_HIGHEST_ERASED,
     keep_replaced_notice_sql,
 )
 from cayu.storage._phase_timing import TimedStoreLock
@@ -96,8 +99,12 @@ class SQLiteNoticeStore(NoticeStore):
             self._connection = sqlite_connection.connect(db_path, read_only=True)
         try:
             sqlite_support.reconcile_schema(
-                self._connection, schema_mode, app_min_supported=EARLIER_NOTICES_REVISION
+                self._connection, schema_mode, app_min_supported=NOTICE_ERASURE_REVISION
             )
+            if not read_only:
+                # So that a deleted notice leaves no text in the file, neither its own nor
+                # what earlier writes replaced: SQLite otherwise only marks the space free.
+                self._connection.execute("PRAGMA secure_delete = 1")
         except BaseException:
             self._connection.close()
             raise
@@ -219,9 +226,7 @@ class SQLiteNoticeStore(NoticeStore):
 
         return await self._run(load)
 
-    async def _change(
-        self, key: str, change: Callable[[Notice | None], Notice | None]
-    ) -> Notice | None:
+    async def _change(self, key: str, change: NoticeChange) -> Notice | None:
         def write(connection: sqlite3.Connection) -> Notice | None:
             with sqlite_connection._transaction(connection):
                 row = connection.execute(
@@ -229,7 +234,10 @@ class SQLiteNoticeStore(NoticeStore):
                     (key,),
                 ).fetchone()
                 current = None if row is None else _notice(row)
-                changed = change(current)
+                erased = None
+                if current is None:
+                    erased = connection.execute(SELECT_HIGHEST_ERASED).fetchone()
+                changed = change(current, 1 if erased is None else erased[0] + 1)
                 if changed is None:
                     return current
                 if current is not None and changed.occurrence > current.occurrence:
@@ -258,6 +266,28 @@ class SQLiteNoticeStore(NoticeStore):
             return changed
 
         return await self._run(write)
+
+    async def delete_notice(self, key: str) -> bool:
+        key = notice_key(key)
+
+        def delete(connection: sqlite3.Connection) -> bool:
+            with sqlite_connection._transaction(connection):
+                row = connection.execute(
+                    f"SELECT notice_json FROM {NOTICES_TABLE} WHERE notice_key = ?", (key,)
+                ).fetchone()
+                if row is None:
+                    return False
+                connection.execute(
+                    "INSERT INTO cayu_notice_erasures (id, highest_occurrence) VALUES (1, ?) "
+                    "ON CONFLICT (id) DO UPDATE SET highest_occurrence = "
+                    "max(highest_occurrence, excluded.highest_occurrence)",
+                    (json.loads(row[0])["occurrence"],),
+                )
+                for table in (NOTICES_TABLE, EARLIER_NOTICES_TABLE):
+                    connection.execute(f"DELETE FROM {table} WHERE notice_key = ?", (key,))
+                return True
+
+        return await self._run(delete)
 
 
 __all__ = ["SQLiteNoticeStore"]

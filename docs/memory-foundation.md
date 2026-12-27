@@ -840,6 +840,61 @@ may have changed, never what. The cursor check above already reveals that
 sequence to any scope. A store that doesn't override it reads its newest
 accessible change through `read_changes`.
 
+### Erasing an entry for good
+
+`delete_entry` keeps the text unless it is given `hard=True`, and flags about an entry quote it
+from another store. `erase_knowledge_entry` (`cayu.knowledge.erasure`) removes both:
+
+```python
+from cayu.knowledge.erasure import erase_knowledge_entry
+
+result = await erase_knowledge_entry(
+    store,
+    "customer-note",
+    expected_revision=3,  # the revision whoever decided this saw
+    notices=app.notice_store,
+    erased_by="ana",
+    reason="The customer asked for it.",
+)
+```
+
+The entry goes first with every revision, chunk, evidence record and relation, then every flag
+about it, settled ones included. The two stores share no transaction: if the call is cut short
+in between, calling it again with the same arguments removes the flags that are left. An entry
+that changed since `expected_revision` stays, with its flags, and raises
+`KnowledgeRevisionConflict`. The replacement entry of a maintenance proposal is refused.
+
+`read_removals(entry_id)` says when an entry was erased or pruned as expired, and who erased it
+and why. The change feed says only that it went, because it reaches every reader whose scope
+could see the entry. Decide yourself who may read the rest, and don't repeat in `reason` what
+you erase. An entry erased by a release from before this record has nobody named.
+
+What stays:
+
+- the sessions that wrote the entry or read it, which hold its text; delete those too if it must
+  be gone, and a session that is running keeps it in its context;
+- flags about other entries, and maintenance proposals, that quote it;
+- receipts and the change line. They hold no text, but they can hold hashes made from it, and
+  someone who can guess a short text can confirm the guess with one;
+- exports, backups, logs, and what the model provider keeps.
+
+A model that still has the text may propose it again, since the memory of a rejected entry is
+erased with it.
+
+**Old bytes in the database's files.** `result.old_copies_may_remain` is true for SQLite and
+PostgreSQL. On SQLite the erasure overwrites what it deletes and merges the full-text index, but
+copies that earlier edits freed stay in the file until it is rewritten (`VACUUM`), and the
+write-ahead log holds old pages until it is checkpointed and written over. On PostgreSQL the
+bytes stay in the table's files, also after a plain `VACUUM`, and in the write-ahead log, its
+archives and replicas. `VACUUM FULL` rewrites the files; it locks each table while it runs, so it
+is the database administrator's step.
+
+**The merge on SQLite** rewrites the whole index in one transaction. Other writers to the same
+file wait for it, and fail with `database is locked` once they have waited 5 seconds; readers
+don't wait. A large index takes seconds, so on a busy Agent erase when little is written. To
+erase several entries, pass `merge_index=False` for all but the last, whose merge covers them
+all; until then the index still holds their text.
+
 ## Revision-bound cross-entry relations
 
 Four kinds of lineage remain deliberately separate:

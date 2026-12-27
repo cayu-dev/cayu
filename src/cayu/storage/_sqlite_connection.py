@@ -301,6 +301,22 @@ def connect_read_only_inspection(path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
+def _overwriting_deleted(connection: sqlite3.Connection) -> Iterator[None]:
+    """Have SQLite overwrite what the block deletes with zeros, not only free its space.
+
+    Wrap the transaction with it. It covers what the block itself deletes: earlier edits
+    left copies of their own, and the write-ahead log holds old pages until a checkpoint.
+    """
+
+    before = int(connection.execute("PRAGMA secure_delete").fetchone()[0])
+    connection.execute("PRAGMA secure_delete = 1")
+    try:
+        yield
+    finally:
+        connection.execute(f"PRAGMA secure_delete = {before}")
+
+
+@contextmanager
 def _transaction(
     connection: sqlite3.Connection,
     *,

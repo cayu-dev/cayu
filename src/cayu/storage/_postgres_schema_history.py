@@ -48,6 +48,10 @@ from cayu.storage._external_content_schema import (
     POSTGRES_EXTERNAL_CONTENT_DDL,
 )
 from cayu.storage._external_wait_schema import POSTGRES_EXTERNAL_WAIT_DDL
+from cayu.storage._knowledge_erasure_schema import (
+    KNOWLEDGE_ERASURE_REVISION,
+    POSTGRES_KNOWLEDGE_ERASURE_DDL,
+)
 from cayu.storage._knowledge_evidence_schema import (
     CONTRADICTING_EVIDENCE_REVISION,
     POSTGRES_CONTRADICTING_EVIDENCE_DDL,
@@ -69,6 +73,7 @@ from cayu.storage._model_policy_schema import POSTGRES_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import (
     EARLIER_NOTICES_REVISION,
     NOTICE_DETAILS_REVISION,
+    NOTICE_ERASURE_DDL,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
     POSTGRES_EARLIER_NOTICES_DDL,
@@ -1161,6 +1166,9 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     EVENT_WATCHER_QUERY_REVISION: POSTGRES_EVENT_WATCHER_QUERY_DDL,
     # Each occurrence of a notice that a later one replaced.
     EARLIER_NOTICES_REVISION: POSTGRES_EARLIER_NOTICES_DDL,
+    # Who erased a knowledge entry for good, and why, and the highest occurrence of any
+    # erased notice.
+    KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

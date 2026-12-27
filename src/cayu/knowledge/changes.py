@@ -111,6 +111,39 @@ class KnowledgeChange(BaseModel):
         return self
 
 
+class KnowledgeRemoval(BaseModel):
+    """One time an entry left the store for good, and who erased it and why when said.
+
+    An ``expired`` removal has them when somebody erased what the store still kept of the
+    entry after it expired.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    entry_id: str
+    entry_revision: int
+    #: ``hard_deleted`` or ``expired``.
+    kind: KnowledgeChangeKind
+    removed_at: datetime
+    erased_by: str | None = None
+    reason: str | None = None
+
+
+def _erasure_note(
+    *, hard: bool, erased_by: str | None, reason: str | None
+) -> tuple[str | None, str | None] | None:
+    """Who erases an entry and why, or ``None`` when neither is said."""
+
+    if erased_by is None and reason is None:
+        return None
+    if not hard:
+        raise ValueError("`erased_by` and `reason` are kept only with `hard=True`.")
+    return (
+        None if erased_by is None else require_clean_nonblank(erased_by, "erased_by"),
+        None if reason is None else require_clean_nonblank(reason, "reason"),
+    )
+
+
 class KnowledgeChangeBatch(BaseModel):
     """One bounded ordered change page and its captured accessible high-water mark."""
 

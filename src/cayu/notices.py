@@ -17,7 +17,7 @@ takes it out of the inbox until the application resolves it and raises it again.
 
 So the notice is itself the record that something was already raised: an application needs
 no "already told them" flag. The store keeps one record per key, with who acknowledged it,
-when and why, and never deletes it; read it with ``app.notice_store.get_notice(key)``. An
+when and why, until ``delete_notice`` erases it; read it with ``app.notice_store.get_notice(key)``. An
 occurrence that a later one replaced stays readable as it stood, with its text, who
 acknowledged or answered it and how it ended::
 
@@ -140,7 +140,8 @@ class Notice(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     key: str
-    #: Counts the times the notice opened; a new occurrence is a new inbox item.
+    #: Goes up each time the notice opens; a new occurrence is a new inbox item. The first is
+    #: 1, or above every occurrence the store has erased (``NoticeStore.delete_notice``).
     occurrence: int = Field(ge=1)
     status: NoticeStatus
     severity: NoticeSeverity
@@ -359,6 +360,10 @@ def _statuses(statuses: Collection[NoticeStatus]) -> tuple[NoticeStatus, ...]:
     return chosen
 
 
+#: What :meth:`NoticeStore._change` applies to a stored notice.
+NoticeChange = Callable[["Notice | None", int], "Notice | None"]
+
+
 class NoticeStore(ABC):
     """Storage contract for notices, keyed by the application's ``key``."""
 
@@ -371,6 +376,9 @@ class NoticeStore(ABC):
     #: that copies the stored notice in the transaction that writes a higher ``occurrence``,
     #: and implements ``_earlier``, sets it.
     keeps_earlier: ClassVar[bool] = False
+    #: Whether the bytes of a deleted notice can outlive it outside the store's rows: in
+    #: freed space of a database file, or in its log.
+    leaves_erased_bytes: ClassVar[bool] = True
 
     @abstractmethod
     async def get_notice(self, key: str) -> Notice | None:
@@ -434,13 +442,24 @@ class NoticeStore(ABC):
         """How many notices are in ``statuses``."""
 
     @abstractmethod
-    async def _change(
-        self, key: str, change: Callable[[Notice | None], Notice | None]
-    ) -> Notice | None:
+    async def _change(self, key: str, change: NoticeChange) -> Notice | None:
         """Apply ``change`` to the stored notice in one transaction.
 
-        ``change`` returns the notice to store, or ``None`` to leave it as it is; the
-        result is the stored notice afterwards.
+        ``change`` gets the stored notice and the occurrence a first one starts at
+        (``delete_notice``). It returns the notice to store, or ``None`` to leave it as it
+        is; the result is the stored notice afterwards.
+        """
+
+    @abstractmethod
+    async def delete_notice(self, key: str) -> bool:
+        """Erase the notice, whatever its status, and every earlier occurrence of it;
+        ``False`` when there is none.
+
+        Unlike ``resolve_notice`` this keeps nothing: neither its text nor what a person
+        answered. The store remembers one number for all of them, the highest occurrence it
+        erased, in the same transaction and for good, and a key raised for the first time
+        starts above it. So an answer still on its way for an erased notice never settles
+        one raised later under the same key.
         """
 
     async def list_notices(
@@ -652,7 +671,7 @@ class NoticeStore(ABC):
                 return None
             return updated.model_copy(update={"updated_at": now})
 
-        def change(current: Notice | None) -> Notice | None:
+        def change(current: Notice | None, first: int) -> Notice | None:
             now = _now()
             state = None if current is None else question_state(current, now)
             asked_again = (
@@ -675,7 +694,7 @@ class NoticeStore(ABC):
                     return updated_occurrence(current, now)
             fresh = Notice(
                 key=key,
-                occurrence=1 if current is None else current.occurrence + 1,
+                occurrence=first if current is None else current.occurrence + 1,
                 status="open",
                 severity=severity,
                 title=title,
@@ -713,7 +732,7 @@ class NoticeStore(ABC):
             )
         changed_since = False
 
-        def change(current: Notice | None) -> Notice | None:
+        def change(current: Notice | None, first: int) -> Notice | None:
             nonlocal changed_since
             changed_since = seen is not None and current != seen
             if current is None or current.status == "resolved" or changed_since:
@@ -750,7 +769,7 @@ class NoticeStore(ABC):
         by = None if by is None else _text(by, "by")
         reason = None if reason is None else _text(reason, "reason")
 
-        def change(current: Notice | None) -> Notice | None:
+        def change(current: Notice | None, first: int) -> Notice | None:
             if current is None or current.occurrence != occurrence:
                 return None
             if current.question is not None and (
@@ -798,7 +817,7 @@ class NoticeStore(ABC):
         text = _text(text, "text")
         by = None if by is None else _text(by, "by")
 
-        def change(current: Notice | None) -> Notice | None:
+        def change(current: Notice | None, first: int) -> Notice | None:
             now = _now()
             if current is None or current.occurrence != occurrence:
                 raise NoticeConflict("This notice occurrence is no longer open.", current)
@@ -853,9 +872,11 @@ class InMemoryNoticeStore(NoticeStore):
 
     keeps_details = True
     keeps_earlier = True
+    leaves_erased_bytes = False
 
     def __init__(self) -> None:
         self._notices: dict[str, Notice] = {}
+        self._highest_erased = 0
         self._replaced: dict[str, list[Notice]] = {}
 
     async def get_notice(self, key: str) -> Notice | None:
@@ -875,11 +896,9 @@ class InMemoryNoticeStore(NoticeStore):
     async def _count(self, statuses: tuple[NoticeStatus, ...]) -> int:
         return sum(notice.status in statuses for notice in self._notices.values())
 
-    async def _change(
-        self, key: str, change: Callable[[Notice | None], Notice | None]
-    ) -> Notice | None:
+    async def _change(self, key: str, change: NoticeChange) -> Notice | None:
         current = self._notices.get(key)
-        changed = change(current)
+        changed = change(current, self._highest_erased + 1)
         if changed is not None:
             if current is not None and changed.occurrence > current.occurrence:
                 replaced = current.model_copy(update={"replaced_at": changed.raised_at})
@@ -890,6 +909,14 @@ class InMemoryNoticeStore(NoticeStore):
     async def _earlier(self, key: str, before: int | None, limit: int) -> list[Notice]:
         kept = reversed(self._replaced.get(key, []))
         return [n for n in kept if before is None or n.occurrence < before][:limit]
+
+    async def delete_notice(self, key: str) -> bool:
+        erased = self._notices.pop(notice_key(key), None)
+        if erased is None:
+            return False
+        self._replaced.pop(erased.key, None)
+        self._highest_erased = max(self._highest_erased, erased.occurrence)
+        return True
 
 
 __all__ = [

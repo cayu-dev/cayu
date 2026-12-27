@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
 from datetime import datetime
 
 from psycopg.rows import tuple_row
@@ -11,6 +11,7 @@ from cayu._notice_details import only_settled, settled_details
 from cayu._notice_questions import STORED_DEADLINE
 from cayu.notices import (
     Notice,
+    NoticeChange,
     NoticeStatus,
     NoticeStore,
     notice_key,
@@ -18,9 +19,10 @@ from cayu.notices import (
     with_notice_details,
 )
 from cayu.storage._notice_schema import (
-    EARLIER_NOTICES_REVISION,
     EARLIER_NOTICES_TABLE,
+    NOTICE_ERASURE_REVISION,
     NOTICES_TABLE,
+    SELECT_HIGHEST_ERASED,
     keep_replaced_notice_sql,
 )
 from cayu.storage._postgres_base import _PostgresStoreBase
@@ -30,6 +32,8 @@ _SELECT_EARLIER = (
     f"SELECT notice_json, text_audience, details_json, replaced_at FROM {EARLIER_NOTICES_TABLE}"
 )
 _KEEP_REPLACED = keep_replaced_notice_sql("(notice_json::json ->> 'occurrence')::bigint", "%s")
+#: One change of a key at a time, also of one not written yet.
+_LOCK_KEY = "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))"
 
 
 def _notice(row: tuple) -> Notice:
@@ -52,7 +56,7 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
 
     keeps_details = True
     keeps_earlier = True
-    _min_required_revision = EARLIER_NOTICES_REVISION
+    _min_required_revision = NOTICE_ERASURE_REVISION
     # Read-only runs each operation in a READ ONLY transaction, so a write fails there.
     _supports_read_only = True
 
@@ -140,21 +144,20 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
             await conn.commit()
         return [_earlier_notice(row) for row in rows]
 
-    async def _change(
-        self, key: str, change: Callable[[Notice | None], Notice | None]
-    ) -> Notice | None:
+    async def _change(self, key: str, change: NoticeChange) -> Notice | None:
         async with self._ready_connection() as conn:
             try:
                 async with conn.cursor(row_factory=tuple_row) as cur:
                     # Lock the row, or the key of one not written yet, for this change.
-                    await cur.execute(
-                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                        (f"{NOTICES_TABLE}:{key}",),
-                    )
+                    await cur.execute(_LOCK_KEY, (f"{NOTICES_TABLE}:{key}",))
                     await cur.execute(f"{_SELECT} WHERE notice_key = %s", (key,))
                     row = await cur.fetchone()
                     current = None if row is None else _notice(row)
-                    changed = change(current)
+                    erased = None
+                    if current is None:
+                        await cur.execute(SELECT_HIGHEST_ERASED)
+                        erased = await cur.fetchone()
+                    changed = change(current, 1 if erased is None else erased[0] + 1)
                     if changed is not None:
                         if current is not None and changed.occurrence > current.occurrence:
                             await cur.execute(_KEEP_REPLACED, (changed.raised_at.isoformat(), key))
@@ -184,6 +187,28 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
                 await conn.rollback()
                 raise
         return current if changed is None else changed
+
+    async def delete_notice(self, key: str) -> bool:
+        key = notice_key(key)
+        async with self._ready_connection() as conn, conn.cursor() as cur:
+            # A change that has read the notice would write it back after the deletion.
+            await cur.execute(_LOCK_KEY, (f"{NOTICES_TABLE}:{key}",))
+            await cur.execute(
+                f"DELETE FROM {NOTICES_TABLE} WHERE notice_key = %s RETURNING notice_json", (key,)
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                await cur.execute(
+                    f"DELETE FROM {EARLIER_NOTICES_TABLE} WHERE notice_key = %s", (key,)
+                )
+                await cur.execute(
+                    "INSERT INTO cayu_notice_erasures (id, highest_occurrence) VALUES (1, %s) "
+                    "ON CONFLICT (id) DO UPDATE SET highest_occurrence = GREATEST("
+                    "cayu_notice_erasures.highest_occurrence, EXCLUDED.highest_occurrence)",
+                    (json.loads(row[0])["occurrence"],),
+                )
+            await conn.commit()
+        return row is not None
 
 
 __all__ = ["PostgresNoticeStore"]

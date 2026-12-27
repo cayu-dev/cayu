@@ -23,8 +23,8 @@ from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.storage import _knowledge_order_schema as knowledge_order_schema
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
+from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION, REMOVALS_SQL
 from cayu.storage._knowledge_evidence_schema import (
-    CONTRADICTING_EVIDENCE_REVISION,
     POSTGRES_ALL_EVIDENCE,
     evidence_by_table,
 )
@@ -132,6 +132,8 @@ from cayu.knowledge.changes import (
     KnowledgeChangeConsumerConflict,
     KnowledgeChangeConsumerState,
     KnowledgeChangeKind,
+    KnowledgeRemoval,
+    _erasure_note,
     _initialize_knowledge_change_consumer_state,
     _knowledge_change_claim_sha256,
     _knowledge_change_identity,
@@ -494,7 +496,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
     # Lists drive from cayu_knowledge_entry_order.
     # What revisions rest on, and their confirmations, live in revision-166 tables.
     # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
-    _min_required_revision = CONTRADICTING_EVIDENCE_REVISION
+    _min_required_revision = KNOWLEDGE_ERASURE_REVISION
     # Inspection (`cayu knowledge`) reads through a store whose every transaction is read-only.
     _supports_read_only = True
 
@@ -834,12 +836,16 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         expected_revision: int,
         access_scope: KnowledgeAccessScope | None = None,
         hard: bool = False,
+        erased_by: str | None = None,
+        reason: str | None = None,
+        merge_index: bool = True,
     ) -> KnowledgeEntry | None:
         scope = self._operation_access_scope(access_scope)
         entry_id = _knowledge_entry_id(entry_id)
         _validate_knowledge_revision(expected_revision, "expected_revision")
         if type(hard) is not bool:
             raise ValueError("`hard` must be a boolean.")
+        note = _erasure_note(hard=hard, erased_by=erased_by, reason=reason)
         await self._ensure_ready()
         async with self._connection() as conn:
             try:
@@ -881,6 +887,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             "DELETE FROM cayu_knowledge_activation_retirements WHERE entry_id = %s",
                             (entry_id,),
                         )
+                        await self._insert_erasure(cur, entry_id, note)
                         await conn.commit()
                         return None
                     if await self._load_activation_retirement(cur, entry_id) is not None:
@@ -905,6 +912,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             after_entry=None,
                             kind=KnowledgeChangeKind.HARD_DELETED,
                         )
+                        await self._insert_erasure(cur, entry_id, note)
                         await cur.execute(
                             "DELETE FROM cayu_knowledge_activation_receipts WHERE entry_id = %s",
                             (entry_id,),
@@ -3508,6 +3516,37 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             limit=limit,
         )
 
+    @runtime_knowledge_operation("read")
+    async def read_removals(
+        self, entry_id: str, *, access_scope: KnowledgeAccessScope | None = None
+    ) -> list[KnowledgeRemoval]:
+        scope = self._operation_access_scope(access_scope)
+        entry_id = _knowledge_entry_id(entry_id)
+        access_sql, access_params = _postgres_knowledge_change_access_scope_filter_sql(scope)
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                cast(
+                    "LiteralString",
+                    f"{REMOVALS_SQL} change_record.entry_id = %s {access_sql} "
+                    "ORDER BY change_record.sequence",
+                ),
+                (entry_id, *access_params),
+            )
+            rows = await cur.fetchall()
+            await conn.commit()
+        return [
+            KnowledgeRemoval(
+                entry_id=row[0],
+                entry_revision=row[1],
+                kind=KnowledgeChangeKind(row[2]),
+                removed_at=row[3],
+                erased_by=row[4],
+                reason=row[5],
+            )
+            for row in rows
+        ]
+
     @runtime_knowledge_operation("modify")
     async def claim_change(
         self,
@@ -5294,6 +5333,19 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             raise KnowledgeAccessDenied(operation)
         if occupied:
             raise KnowledgeEvidenceConflict(operation)
+
+    async def _insert_erasure(
+        self, cur: Any, entry_id: str, note: tuple[str | None, str | None] | None
+    ) -> None:
+        """Keep who erased the entry and why with its latest change, the one that removed it."""
+
+        if note is not None:
+            await cur.execute(
+                "INSERT INTO cayu_knowledge_erasures (change_sequence, erased_by, reason) "
+                "SELECT MAX(sequence), %s::text, %s::text FROM cayu_knowledge_changes "
+                "WHERE entry_id = %s HAVING MAX(sequence) IS NOT NULL",
+                (*note, entry_id),
+            )
 
     async def _insert_change(
         self,
