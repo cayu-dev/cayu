@@ -183,6 +183,7 @@ from cayu.sessions.interactions import (
     InteractionStatus,
 )
 from cayu.sessions.records import (
+    PendingActionKind,
     Session,
     SessionStatus,
     SessionStatusConflict,
@@ -710,6 +711,16 @@ class SessionOutcomePublication:
                     yield event
                 return
         decision = _decided_by(state, interaction_event)
+        # A due timer can hand the wake over to user input while we yield.
+        # Its new checkpoint cannot reclassify the pause we already committed.
+        wake_decided = (
+            decision is not None
+            and interaction_event is not None
+            and interaction_event.type is EventType.INTERACTION_PAUSED
+            and interaction_event.payload.get("pending_action_kind") == PendingActionKind.WAKE
+            and decision.terminal_payload.get("interruption_type")
+            == WAKE_SCHEDULED_INTERRUPTION_TYPE
+        )
         # A transition installing its own decision already retained the publisher.
         if decision is None and context.on_outcome_decided is not None:
             context.on_outcome_decided()
@@ -724,6 +735,7 @@ class SessionOutcomePublication:
             usage_tracker=context.turn_usage_tracker,
             active_run=context.active_run,
             invocation_context=context.invocation_context,
+            settle_interaction=not wake_decided,
             prepared_turn_completed=(
                 None if decision is None else owed_turn_event(decision, state.session)
             ),

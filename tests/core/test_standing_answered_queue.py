@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import pytest
 from tests.core.test_answered_delivery import _Clock
+from tests.core.test_standing import _Clock as _StandingClock
+from tests.core.test_standing import _stores
 from tests.core.test_standing_deployment import _approved, _Registry, _Tool
 
 from cayu import AgentSpec, CayuApp, EventType
@@ -17,8 +19,14 @@ from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.environments.bindings import SyncBinding
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
+from cayu.runtime import _session_outcome_publication as publication
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
-from cayu.sessions import InMemorySessionStore, PendingActionKind
+from cayu.sessions import InMemorySessionStore, PendingActionKind, SessionRunFenced, SessionStatus
+from cayu.sessions._invocation_scope import _activate_session_run_fence
+from cayu.sessions._invocation_terminal_decision import (
+    invocation_terminal_decision_from_checkpoint,
+    owed_decision_event_id,
+)
 from cayu.standing import StandingEventStatus, StandingScope, register_standing_agent
 from cayu.tasks import (
     InMemoryTaskStepStore,
@@ -27,7 +35,12 @@ from cayu.tasks import (
     TaskStatus,
     run_task_worker,
 )
-from cayu.tasks.session_wakes import SESSION_WAKE_TASK_TYPE
+from cayu.tasks.session_wakes import (
+    SESSION_WAKE_TASK_TYPE,
+    SessionWakeNotContinued,
+    SessionWakeOutcome,
+    deliver_session_wake,
+)
 from cayu.tools import SleepUntilTool, UserInputTool
 from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
 from cayu.workspaces.local import LocalWorkspace
@@ -87,6 +100,161 @@ async def _resolve(app, action, clock, work):
 )
 def test_answered_queue(pauses, settled):
     asyncio.run(_scenario(pauses, settled))
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("settled", [False, True], ids=["first", "settled"])
+def test_wake_closes_before_turn_publication(tmp_path, backend, settled):
+    asyncio.run(_early_wake(tmp_path, backend, settled))
+
+
+@pytest.mark.parametrize("conflict", ["decision", "epoch"])
+def test_wake_handover_keeps_publication_fences(tmp_path, conflict):
+    asyncio.run(_early_wake(tmp_path, "memory", False, conflict=conflict))
+
+
+async def _early_wake(tmp_path, backend, settled, *, conflict=None):
+    clock = _StandingClock()
+    sessions, tasks, steps = _stores(backend, tmp_path, clock)
+    outcomes = []
+    done = [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed()]
+    script = ([done] if settled else []) + [_call("sleep_until", duration_seconds=_DELAY), done]
+    async with CayuApp(
+        session_store=sessions,
+        task_store=tasks,
+        task_step_store=steps,
+        owned_resources=(sessions, tasks, steps) if backend == "sqlite" else (),
+        clock=lambda: clock.now,
+        enable_logging=False,
+    ) as app:
+        app.register_provider(_Script(script), default=True)
+        app.register_agent(AgentSpec(name="plain", model="local"), tools=[SleepUntilTool()])
+        agent = register_standing_agent(
+            app,
+            "plain",
+            scope=StandingScope("tasks", "sessions", "operator", "local"),
+            defer_seconds=_DELAY,
+            on_outcome=outcomes.append,
+        )
+        sid = agent.session_id("thread")
+
+        async def work():
+            return await run_task_worker(
+                app, tasks, agent.handler, worker_id="worker", query=agent.query, max_tasks=1
+            )
+
+        if settled:
+            await agent.enqueue(app, thread_key="thread", event_id="seed", text="seed")
+            assert await work() == 1 and outcomes.pop().status == StandingEventStatus.COMPLETED
+        original = await agent.enqueue(app, thread_key="thread", event_id="sleep", text="sleep")
+        paused = asyncio.get_running_loop().create_future()
+        closed = asyncio.Event()
+        emit = app._session_finalization.emit_turn_completed_once
+        resolve = app._resolve_user_input_private
+        decided_by = publication._decided_by
+
+        def match_decision(state, event):
+            if conflict == "decision" and event and event.type == EventType.INTERACTION_PAUSED:
+                # Only the decision lookup sees a different event. Keep the
+                # real event intact for durable projection to the caller.
+                event = event.model_copy(update={"id": "unrelated"})
+            return decided_by(state, event)
+
+        async def before_turn(**kwargs):
+            if kwargs["status"] == SessionStatus.INTERRUPTED and not paused.done():
+                paused.set_result(None)
+                await closed.wait()
+                if conflict == "epoch":
+                    # Use a different invocation's fence in an isolated context.
+                    async def stale_append():
+                        session = kwargs["session"]
+                        _activate_session_run_fence(
+                            session.model_copy(update={"run_epoch": session.run_epoch + 1})
+                        )
+                        return await emit(**kwargs)
+
+                    with pytest.raises(SessionRunFenced, match="run epoch"):
+                        await asyncio.create_task(stale_append())
+                    # Inspect before the real publisher can finish the decision.
+                    events = await sessions.load_events(sid)
+                    assert not any(event.type == EventType.TURN_COMPLETED for event in events)
+            return await emit(**kwargs)
+
+        async def after_close(response, **kwargs):
+            # The independent timer has handed over the checkpoint. Keep its
+            # continuation out of admission until the original publisher exits.
+            assert kwargs["wake_delivery"]
+            closed.set()
+            assert await producer == 1
+            row = await tasks.load_task(original.id)
+            if conflict == "decision":
+                assert row and row.status == TaskStatus.FAILED and row.error
+                assert row.error["error"] == "SessionRunFenced", row.error
+                assert "another terminal decision" in row.error["message"]
+                assert not outcomes
+                return
+            assert row and row.status == TaskStatus.PENDING, row.error if row else None
+            [admitted] = outcomes
+            assert decision is not None
+            assert admitted.status == StandingEventStatus.ADMITTED
+            assert admitted.kind == ("settled" if settled else "first")
+            assert admitted.interaction_id == decision.interaction_id
+            released = await sessions.load(sid)
+            assert released and released.status == SessionStatus.INTERRUPTED
+            assert released.run_epoch == decision.run_epoch + 1
+            async for event in resolve(response, **kwargs):
+                yield event
+
+        with (
+            patch.object(publication, "_decided_by", match_decision),
+            patch.object(app._session_finalization, "emit_turn_completed_once", before_turn),
+            patch.object(app, "_resolve_user_input_private", after_close),
+        ):
+            producer = asyncio.create_task(work())
+            try:
+                await asyncio.wait({paused, producer}, return_when=asyncio.FIRST_COMPLETED)
+                assert paused.done()
+                decision = invocation_terminal_decision_from_checkpoint(
+                    await sessions.load_checkpoint(sid)
+                )
+                assert decision is not None
+                [wake] = await tasks.list_tasks(TaskQuery(type=SESSION_WAKE_TASK_TYPE))
+                assert wake.available_at and wake.input["session_id"] == sid
+                clock.now = wake.available_at
+                wake_id = wake.input["wake_id"]
+                assert wake_id == decision.terminal_payload["wake_id"]
+                delivery = deliver_session_wake(app, session_id=sid, wake_id=wake_id)
+                if conflict == "decision":
+                    with pytest.raises(SessionWakeNotContinued):
+                        await delivery
+                else:
+                    assert await delivery == SessionWakeOutcome.CONTINUED
+            finally:
+                closed.set()
+                await producer
+        handover = await sessions.load_runtime_publication_receipt(sid, f"wake-close:{wake_id}")
+        assert handover and handover.source_run_epoch == decision.run_epoch
+        events = await sessions.load_events(sid)
+        [pause] = [event for event in events if event.type == EventType.INTERACTION_PAUSED]
+        assert pause.id == decision.interaction_event_id
+        assert pause.payload["pending_action_kind"] == "wake"
+        ids = [event.id for event in events]
+        if conflict == "decision":
+            assert owed_decision_event_id(decision, "turn_completed") not in ids
+            assert decision.terminal_event_id not in ids
+            assert not any(event.type == EventType.INTERACTION_RESUMED for event in events)
+            return
+        assert (
+            ids.index(pause.id)
+            < ids.index(handover.appended_event_ids[0])
+            < ids.index(owed_decision_event_id(decision, "turn_completed"))
+            < ids.index(decision.terminal_event_id)
+        )
+        [resumed] = [event for event in events if event.type == EventType.INTERACTION_RESUMED]
+        assert resumed.interaction_id == pause.interaction_id
+        completed = await sessions.load(sid)
+        assert completed and completed.status == SessionStatus.COMPLETED
+        assert completed.run_epoch == decision.run_epoch + 3
 
 
 def test_expired_approval_releases_the_next_event():
