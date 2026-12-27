@@ -440,6 +440,17 @@ def test_connections_over_the_limit_are_closed_unanswered(
 ) -> None:
     caplog.set_level(logging.WARNING, logger="cayu.egress.proxy_server")
 
+    async def open_connections(server: Any, count: int) -> None:
+        # The slot, not the set of connections: a closing connection leaves the set before it
+        # gives its slot back, and until then the next one is over the limit. The time limit
+        # only ends a hang.
+        async with asyncio.timeout(60):
+            while True:
+                with server._slots_lock:
+                    if server._open_connections == count:
+                        return
+                await asyncio.sleep(0.01)
+
     async def run() -> tuple[bytes, bool]:
         async with FakeOrigin() as origin:
             server = await _listener(_broker(origin), max_workers=4 if lowered else 1)
@@ -450,11 +461,7 @@ def test_connections_over_the_limit_are_closed_unanswered(
             try:
                 held = socket.create_connection(("127.0.0.1", server.port), timeout=5)
                 try:
-                    for _ in range(200):
-                        with server._connections_lock:
-                            if server._connections:
-                                break
-                        await asyncio.sleep(0.01)
+                    await open_connections(server, 1)
 
                     def over() -> bytes:
                         with socket.create_connection(
@@ -465,11 +472,7 @@ def test_connections_over_the_limit_are_closed_unanswered(
                     answer = await asyncio.to_thread(over)
                 finally:
                     held.close()
-                for _ in range(200):
-                    with server._connections_lock:
-                        if not server._connections:
-                            break
-                    await asyncio.sleep(0.01)
+                await open_connections(server, 0)
                 served = await probe(
                     "127.0.0.1",
                     server.port,

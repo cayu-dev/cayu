@@ -61,6 +61,20 @@ def _cooperative_upstream_operation(factory: Any) -> EgressUpstreamOperation:
     return EgressUpstreamOperation(factory, cancel_and_wait=cancel_and_wait)
 
 
+async def _every_slot_given_back(server: TransparentEgressProxyServer) -> None:
+    """Wait until a new connection can have a worker.
+
+    A closing connection leaves ``_connections`` before it gives its slot back, and until then
+    the next one is over the limit. The time limit only ends a hang.
+    """
+    async with asyncio.timeout(60):
+        while True:
+            with server._slots_lock:
+                if server._open_connections == 0:
+                    return
+            await asyncio.sleep(0.01)
+
+
 @pytest.mark.parametrize(
     ("status_code", "reason"),
     [(504, "Gateway Timeout"), (599, "Unknown Status")],
@@ -221,13 +235,7 @@ def test_live_proxy_slowloris_deadline_releases_worker_capacity(
 
         try:
             timed_out = await asyncio.to_thread(slow_request)
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError("Slow request retained the only proxy worker.")
+            await _every_slot_given_back(server)
             replacement = await asyncio.to_thread(ordinary_request)
             return timed_out, replacement
         finally:
@@ -734,13 +742,7 @@ def test_client_disconnect_cancels_stalled_upstream_and_releases_worker() -> Non
             disconnect_now.set()
             await client_task
             await asyncio.wait_for(settled.wait(), timeout=2.0)
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError("Disconnected client retained the proxy worker.")
+            await _every_slot_given_back(server)
             for _ in range(100):
                 if not registry._active_counts:
                     break
@@ -820,13 +822,7 @@ def test_response_overflow_releases_proxy_and_broker_capacity() -> None:
                 timeout=5.0,
             ) as client:
                 overflow = await client.get("https://docs.example.com/")
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError("Overflow response retained the proxy worker.")
+            await _every_slot_given_back(server)
 
             def replacement() -> bytes:
                 with socket.create_connection(("127.0.0.1", port), timeout=2.0) as conn:
@@ -835,11 +831,7 @@ def test_response_overflow_releases_proxy_and_broker_capacity() -> None:
 
             replacement_response = await asyncio.to_thread(replacement)
             # The worker discards the connection only after the client has read its reply.
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
+            await _every_slot_given_back(server)
             return (
                 overflow,
                 replacement_response,
@@ -940,13 +932,7 @@ def test_opaque_upstream_remains_capacity_counted_until_positive_settlement() ->
         close_task: asyncio.Task[None] | None = None
         try:
             await asyncio.to_thread(disconnect_after_dispatch)
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError("Disconnected client retained the proxy worker.")
+            await _every_slot_given_back(server)
 
             exhausted = await asyncio.to_thread(request_while_capacity_is_held)
             close_task = asyncio.create_task(server.close())
@@ -1052,13 +1038,7 @@ def test_disconnected_client_retains_opaque_credential_resolution_until_settleme
         close_task: asyncio.Task[None] | None = None
         try:
             await asyncio.to_thread(send_request, disconnect=True)
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError("Disconnected client retained the proxy worker.")
+            await _every_slot_given_back(server)
 
             exhausted = await asyncio.to_thread(send_request, disconnect=False)
             close_task = asyncio.create_task(server.close())
@@ -1623,13 +1603,7 @@ def test_proxy_connection_capacity_rejects_without_executor_queue_and_recovers()
 
             exhausted = await asyncio.to_thread(rejected)
             held.close()
-            for _ in range(100):
-                with server._connections_lock:
-                    if not server._connections:
-                        break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError("Proxy did not release its connection slot.")
+            await _every_slot_given_back(server)
             recovered = await asyncio.to_thread(rejected)
             return exhausted, recovered
         finally:
