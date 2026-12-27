@@ -46,6 +46,7 @@ from cayu.sessions._external_content import (
     closure_row,
     require_content_read,
 )
+from cayu.sessions._fork_evidence import FORK_EVIDENCE_EVENT_SUFFIXES
 from cayu.sessions._unreturned_claims import give_back_unreturned_claims
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
@@ -1107,6 +1108,24 @@ _SESSION_MESSAGE_EVENT_RETENTION_SQL = """
             WHERE queued.session_id = cayu_events.session_id
               AND queued.queue_id = json_extract(cayu_events.payload_json, '$.queue_id')
         )
+    )
+"""
+
+
+# A repeated fork request replays the fork from its evidence, so that evidence stays with it.
+_FORK_EVENT_ID_SQL = f"""json_extract(fork.metadata_json, '$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".fork_event_id')"""
+_FORK_EVIDENCE_RETENTION_SQL = f"""
+    AND NOT EXISTS (
+        SELECT 1 FROM cayu_sessions AS fork
+        WHERE fork.id = cayu_events.session_id
+          AND cayu_events.event_id IN (
+              json_extract(
+                  fork.metadata_json,
+                  '$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".decision.event_id'
+              ),
+              {_FORK_EVENT_ID_SQL},
+              {", ".join(f"{_FORK_EVENT_ID_SQL} || '{x}'" for x in FORK_EVIDENCE_EVENT_SUFFIXES)}
+          )
     )
 """
 
@@ -7440,9 +7459,9 @@ class SQLiteSessionStore(
         model-completion stage, pending tool round, or immutable
         runtime-publication receipt, or unacknowledged queued-dispatch terminal
         receipt are retained because deleting their evidence would make exact
-        recovery or receipt replay impossible. Immutable profiled-fork decision
-        and fork events are likewise retained while their child relationship
-        exists. Targeted-grant issuance, accepted-consumption, revocation, and
+        recovery or receipt replay impossible. The events that prove a profiled fork
+        (``sessions._fork_evidence``) are likewise retained while their child
+        relationship exists. Targeted-grant issuance, accepted-consumption, revocation, and
         fork-reset evidence is retained because the durable grant state uses it
         to validate exact retry and negative inheritance authority.
         A resume's idempotency key outlives its pruned start event as a session
@@ -7470,6 +7489,7 @@ class SQLiteSessionStore(
                         WHERE timestamp < ?
                           AND event_type NOT IN (?, ?, ?, ?)
                           {_SESSION_MESSAGE_EVENT_RETENTION_SQL}
+                          {_FORK_EVIDENCE_RETENTION_SQL}
                           AND NOT EXISTS (
                               SELECT 1
                               FROM cayu_persisted_event_side_effects AS delivery
@@ -7518,21 +7538,6 @@ class SQLiteSessionStore(
                                             '$.terminal_event_id'
                                         ) = cayu_events.event_id
                                     )
-                                )
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM cayu_sessions AS profiled_fork
-                              WHERE profiled_fork.id = cayu_events.session_id
-                                AND (
-                                    json_extract(
-                                        profiled_fork.metadata_json,
-                                        ?
-                                    ) = cayu_events.event_id
-                                    OR json_extract(
-                                        profiled_fork.metadata_json,
-                                        ?
-                                    ) = cayu_events.event_id
                                 )
                           )
                           AND NOT EXISTS (
@@ -7571,8 +7576,6 @@ class SQLiteSessionStore(
                             str(EventType.TARGETED_TOOL_GRANT_FORK_RESET),
                             publication_key_pattern,
                             MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY,
-                            f'$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".fork_event_id',
-                            f'$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".decision.event_id',
                         ),
                     )
                 else:
@@ -7582,6 +7585,7 @@ class SQLiteSessionStore(
                         WHERE session_id = ? AND timestamp < ?
                           AND event_type NOT IN (?, ?, ?, ?)
                           {_SESSION_MESSAGE_EVENT_RETENTION_SQL}
+                          {_FORK_EVIDENCE_RETENTION_SQL}
                           AND NOT EXISTS (
                               SELECT 1
                               FROM cayu_persisted_event_side_effects AS delivery
@@ -7630,21 +7634,6 @@ class SQLiteSessionStore(
                                             '$.terminal_event_id'
                                         ) = cayu_events.event_id
                                     )
-                                )
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM cayu_sessions AS profiled_fork
-                              WHERE profiled_fork.id = cayu_events.session_id
-                                AND (
-                                    json_extract(
-                                        profiled_fork.metadata_json,
-                                        ?
-                                    ) = cayu_events.event_id
-                                    OR json_extract(
-                                        profiled_fork.metadata_json,
-                                        ?
-                                    ) = cayu_events.event_id
                                 )
                           )
                           AND NOT EXISTS (
@@ -7684,8 +7673,6 @@ class SQLiteSessionStore(
                             str(EventType.TARGETED_TOOL_GRANT_FORK_RESET),
                             publication_key_pattern,
                             MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY,
-                            f'$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".fork_event_id',
-                            f'$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".decision.event_id',
                         ),
                     )
                 # A pruned event's chain hash becomes the start of what is kept.

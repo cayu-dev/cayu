@@ -53,12 +53,14 @@ from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_baseline_from_session_metadata,
     execution_profile_from_session_metadata,
 )
+from cayu.sessions._fork_evidence import fork_evidence_event_ids
 from cayu.sessions._fork_simulation import (
     fork_simulated_tools,
     fork_simulation_effect_authority,
     fork_stand_in_tools,
 )
 from cayu.sessions._model_failover import MODEL_FAILOVER_CHECKPOINT_KEY, ModelFailoverSelection
+from cayu.sessions._successor_seed import is_successor_seed, split_successor_seed_evidence
 from cayu.sessions.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION_KEY,
     CURRENT_CHECKPOINT_SCHEMA_VERSION,
@@ -580,8 +582,8 @@ class ProfiledSessionForkResult(BaseModel):
         if type(value) not in {list, tuple}:
             raise TypeError("Profiled fork events must be a list or tuple.")
         events = cast("list[Event] | tuple[Event, ...]", value)
-        if not 2 <= len(events) <= 3:
-            raise ValueError("Profiled fork evidence must contain two or three events.")
+        if not 2 <= len(events) <= 4:
+            raise ValueError("Profiled fork evidence must contain two to four events.")
         return tuple(copy_event(event) for event in events)
 
 
@@ -597,7 +599,7 @@ def copy_profiled_session_fork_result(
         raise TypeError("Profiled fork publication returned malformed result state.")
     session = state["session"]
     events = state["events"]
-    if type(session) is not Session or type(events) is not tuple or not 2 <= len(events) <= 3:
+    if type(session) is not Session or type(events) is not tuple or not 2 <= len(events) <= 4:
         raise TypeError("Profiled fork publication returned malformed result fields.")
     return ProfiledSessionForkResult(
         session=copy_session(session),
@@ -1230,7 +1232,16 @@ def _prepare_profiled_fork_checkpoint_result(
 
     if not relationship.copy_checkpoint:
         if copied_checkpoint is not None:
-            raise ValueError("Fork copied checkpoint state contrary to its profile relationship.")
+            # The one state such a fork may start with is a rollover's seed, which
+            # its metadata names by digest.
+            if not is_successor_seed(fork, copied_checkpoint):
+                raise ValueError(
+                    "Fork copied checkpoint state contrary to its profile relationship."
+                )
+            copied_checkpoint = {
+                CHECKPOINT_SCHEMA_VERSION_KEY: CURRENT_CHECKPOINT_SCHEMA_VERSION,
+                **copied_checkpoint,
+            }
     elif source_checkpoint_present and copied_checkpoint is None:
         raise ValueError("Fork discarded checkpoint state contrary to its profile relationship.")
     checkpoint = (
@@ -1387,6 +1398,15 @@ def validate_profiled_fork_evidence(
         )
     ):
         raise ValueError("Fork execution-profile relationship conflicts with child metadata.")
+    if tuple(event.id for event in events) != fork_evidence_event_ids(
+        relationship.fork_event_id,
+        decision_event_id=(
+            None if relationship.decision is None else relationship.decision.event_id
+        ),
+        seeded=bool(events) and events[-1].type == EventType.SESSION_CHECKPOINTED,
+    ):
+        raise ValueError("Fork evidence is not the events its relationship names.")
+    events = split_successor_seed_evidence(fork, relationship, tuple(events))
     if relationship.selection is ForkExecutionProfileSelection.CURRENT_CHILD:
         if len(events) != 3 or relationship.decision is None:
             raise ValueError(

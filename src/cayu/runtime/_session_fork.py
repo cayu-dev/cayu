@@ -158,6 +158,7 @@ from cayu.sessions._execution_profile_rules import (
     _session_metadata_with_model_projection,
     session_model_projection_cursor,
 )
+from cayu.sessions._fork_evidence import GRANT_RESET_EVENT_SUFFIX, fork_evidence_event_ids
 from cayu.sessions._fork_simulation import (
     FORK_SIMULATED_TOOLS_METADATA_KEY,
     fork_simulated_tools,
@@ -224,6 +225,7 @@ from cayu.sessions.requests import (
     _fork_initial_invocation_request_sha256,
     copy_fork_session_request,
     runtime_inbox_ask,
+    runtime_successor_seed,
 )
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_input import system_prompt_messages_sha256
@@ -1140,6 +1142,7 @@ class SessionFork:
         fork_controller: VerifiedForkController | None = None,
     ) -> AsyncGenerator[Event, None]:
         request = copy_fork_session_request(request)
+        seed = runtime_successor_seed(request)
         overlay = request.overlay
         verified_controller: VerifiedForkController | None = None
         if overlay is not None:
@@ -1256,12 +1259,13 @@ class SessionFork:
                     raise ForkRequestConflict(
                         "Existing fork destination conflicts with the exact profiled request."
                     ) from None
-                evidence_ids = (
-                    [relationship.decision.event_id] if relationship.decision is not None else []
-                ) + [
+                evidence_ids = fork_evidence_event_ids(
                     relationship.fork_event_id,
-                    f"{relationship.fork_event_id}:targeted-tool-grants-reset",
-                ]
+                    decision_event_id=(
+                        None if relationship.decision is None else relationship.decision.event_id
+                    ),
+                    seeded=seed is not None,
+                )
                 persisted_events: list[Event] = []
                 for evidence_id in evidence_ids:
                     records = await self.session_store.query_events(
@@ -1391,6 +1395,8 @@ class SessionFork:
         except ValueError:
             del source_session
             raise
+        if seed is not None:
+            seed.require_source(source_session)
         fork_deadline = effective_deadline(
             current_execution_deadline(), source_session.execution_deadline
         )
@@ -2251,6 +2257,9 @@ class SessionFork:
             source_checkpoint = validate_source_checkpoint(current_source, source_checkpoint)
             if require_prepared_intent:
                 prompt_workflow.require_prepared_intent(source_checkpoint)
+            if seed is not None:
+                seed.require_source(current_source)
+                return seed.checkpoint()
             if not request.copy_checkpoint:
                 # Nothing is copied, so a pending approval stays with the source.
                 return None
@@ -2283,6 +2292,7 @@ class SessionFork:
         ) -> bool:
             return (
                 (expected_fork_transcript is None or messages == expected_fork_transcript)
+                and (seed is None or source_snapshot.cursor == seed.source_transcript_cursor)
                 and (
                     expected_source_snapshot is None
                     or (
@@ -2662,7 +2672,7 @@ class SessionFork:
         raw_grant_reset_event = event_with_runtime_envelope_authority(
             event_with_runtime_generated_id(
                 Event(
-                    id=f"{fork_event.id}:targeted-tool-grants-reset",
+                    id=f"{fork_event.id}{GRANT_RESET_EVENT_SUFFIX}",
                     type=EventType.TARGETED_TOOL_GRANT_FORK_RESET,
                     session_id=fork_session.id,
                     timestamp=fork_session.created_at,
@@ -2766,6 +2776,10 @@ class SessionFork:
         )
         prepared_events.append(fork_event)
         prepared_events.append(grant_reset_event)
+        if seed is not None:
+            prepared_events.append(
+                self._event_writer.prepare(seed.event(fork_session, fork_event_id=fork_event.id))
+            )
         tool_discovery_initializer = _tool_discovery_operation_initializer(
             registered_agent,
             effective_tool_capability_ceiling,

@@ -121,6 +121,15 @@ the source's direct children (`session_lineage`) list it.
   Rolling over again from the same position returns the same successor; once the source
   has moved on, a rollover starts a new one. A `successor_session_id` already used from
   another position is refused with `ForkRequestConflict`.
+  The position also names the source's own instance, so a session deleted and created
+  again under the same id gets a successor of its own.
+- The successor, its seed and the `session.checkpointed` event are written in one
+  transaction. A rollover that is cut off leaves either no successor or a complete one, and
+  running it again returns the complete one.
+- Earlier releases wrote the seed after the fork, so a successor they started may lack it.
+  Rolling the source over again with that successor's id is refused with
+  `ForkRequestConflict` and leaves the successor as it is. Read it to decide whether to use
+  it, or roll the source over under another id.
 
 The result is a `SessionRollover` (`cayu.sessions`) with both session ids, how many source
 messages the successor kept, where the source's summary ended, how many later messages were

@@ -79,6 +79,7 @@ from cayu.sessions._run_identity import (
     RUN_LINEAGE_METADATA_KEY,
     TASK_METADATA_KEY,
 )
+from cayu.sessions._successor_seed import SuccessorSeed
 from cayu.sessions._tool_call_proposal_record import (
     TOOL_CALL_PROPOSAL_METADATA_KEY,
     held_tool_call_proposal,
@@ -340,6 +341,19 @@ def runtime_inbox_ask(request: ForkSessionRequest) -> dict[str, Any] | None:
 
     holder = request._runtime_inbox_ask
     return json.loads(holder.record) if type(holder) is _RuntimeInboxAsk else None
+
+
+def bind_successor_seed(request: ForkSessionRequest, seed: SuccessorSeed) -> None:
+    """Make the fork a rollover's successor, created together with its context."""
+
+    request._runtime_successor_seed = seed
+
+
+def runtime_successor_seed(request: ForkSessionRequest) -> SuccessorSeed | None:
+    """The seed ``bind_successor_seed`` put on ``request``; None for anything else."""
+
+    holder = request._runtime_successor_seed
+    return holder if type(holder) is SuccessorSeed else None
 
 
 def runtime_model_slot(request: RunRequest) -> dict[str, str] | None:
@@ -971,6 +985,8 @@ class ForkSessionRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     # Set by ``bind_inbox_ask``; never a field, so no caller can send it.
     _runtime_inbox_ask: object | None = PrivateAttr(default=None)
+    # Set by ``bind_successor_seed``; its digest is in the request's metadata.
+    _runtime_successor_seed: object | None = PrivateAttr(default=None)
 
     @field_validator("session_id")
     @classmethod
@@ -1522,6 +1538,7 @@ def copy_fork_session_request(request: ForkSessionRequest) -> ForkSessionRequest
         metadata=copy_durable_metadata(request.metadata),
     )
     copied._runtime_inbox_ask = request._runtime_inbox_ask
+    copied._runtime_successor_seed = request._runtime_successor_seed
     return copied
 
 

@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from cayu._validation import (
-    canonical_durable_json_bytes,
-    copy_durable_record,
-    require_clean_nonblank,
-)
+from cayu._validation import require_clean_nonblank
 from cayu.context._rollover_seed import (
     SuccessorContextFit,
     SuccessorContextSeed,
     successor_context_fit,
     successor_context_seed,
 )
-from cayu.context.base import _COMPACTION_CHECKPOINT_KEY, ContextBuildError
-from cayu.events import Event, EventType
+from cayu.context.base import ContextBuildError
+from cayu.events import EventType
 from cayu.messages import Message
 from cayu.providers.base import ModelRequest
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
@@ -25,9 +20,14 @@ from cayu.runtime._context_request import agent_request_options, runtime_context
 from cayu.runtime._model_execution_selection import _session_agent_spec
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions._checkpoint_secret_validation import require_secret_free_durable_object
-from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions._successor_seed import SuccessorSeed, started_by_an_earlier_release
+from cayu.sessions.forks import ForkRequestConflict
 from cayu.sessions.records import Session, SessionStatus
-from cayu.sessions.requests import CompactSessionRequest, ForkSessionRequest
+from cayu.sessions.requests import (
+    CompactSessionRequest,
+    ForkSessionRequest,
+    bind_successor_seed,
+)
 from cayu.sessions.rollover import (
     SESSION_ROLLOVER_CHECKPOINT_REASON,
     SESSION_ROLLOVER_METADATA_KEY,
@@ -72,7 +72,8 @@ class SessionRolloverEntrances:
         result's ``context_bound_tokens`` is then ``None``.
 
         Apart from that compaction the source is left as it was. A successor belongs
-        to the source's exact position (run epoch, transcript length and summary):
+        to the source's exact position (its instance, run epoch, transcript length and
+        summary) and is created together with its context, so it never exists without it:
         calling again from the same position returns the same successor, while a
         rollover after the source moved on starts a new one. Reusing a
         ``successor_session_id`` from another position is refused as a fork conflict.
@@ -134,46 +135,42 @@ class SessionRolloverEntrances:
         )
         # The fork request, and so a generated successor id, names the source's
         # position and the exact seed, so a successor never stands for another one.
-        position = {
-            "source_run_epoch": source.run_epoch,
-            "source_transcript_cursor": transcript.cursor,
-            "seed_sha256": sha256(
-                canonical_durable_json_bytes(seed.checkpoint, "seed")
-            ).hexdigest(),
-        }
-        forked: Event | None = None
-        async for event in self.fork_session(
-            ForkSessionRequest(
-                source_session_id=public_source_id,
-                session_id=successor_session_id,
-                transcript_cursor=seed.transcript_cursor,
-                copy_checkpoint=False,
-                metadata={SESSION_ROLLOVER_METADATA_KEY: position},
-            )
-        ):
-            if event.type == EventType.SESSION_FORKED:
-                forked = event
-        if forked is None:
-            raise RuntimeError("The successor fork ended without a session.forked event.")
-        successor_id = await self._resolve_public_session_id(forked.session_id)
-        current = await self.session_store.load(source_id)
-        if (
-            current is None
-            or current.run_epoch != source.run_epoch
-            or current.status is not SessionStatus.COMPLETED
-            or await self.session_store.load_transcript_cursor(source_id) != transcript.cursor
-        ):
-            raise SessionRunFenced(
-                "The source session changed while it was rolled over; its successor "
-                f"{forked.session_id} was not seeded. Roll it over again from where it is now."
-            )
-        successor, successor_checkpoint = await load_runtime_session_checkpoint_snapshot(
-            self._runtime_session_store, successor_id
+        bound_seed = SuccessorSeed.build(
+            source, seed.checkpoint, transcript_cursor=transcript.cursor
         )
-        if successor_checkpoint is None or _COMPACTION_CHECKPOINT_KEY not in successor_checkpoint:
-            await self._seed_successor(
-                successor, seed.checkpoint, transcript_cursor=transcript.cursor
+        request = ForkSessionRequest(
+            source_session_id=public_source_id,
+            session_id=successor_session_id,
+            transcript_cursor=seed.transcript_cursor,
+            copy_checkpoint=False,
+            metadata={SESSION_ROLLOVER_METADATA_KEY: bound_seed.position()},
+        )
+        bind_successor_seed(request, bound_seed)
+        successor_id = None
+        try:
+            async for event in self.fork_session(request):
+                if event.type == EventType.SESSION_FORKED:
+                    successor_id = await self._resolve_public_session_id(event.session_id)
+        except ForkRequestConflict as conflict:
+            taken = (
+                None
+                if successor_session_id is None
+                else await self.session_store.load(successor_session_id)
             )
+            if (
+                taken is None
+                or taken.parent_session_id != source_id
+                or not started_by_an_earlier_release(taken)
+            ):
+                raise
+            raise ForkRequestConflict(
+                f"Session {successor_session_id} was started from this source by a rollover of "
+                "an earlier release, which may have ended before it wrote the summary there. "
+                "It was left as it is. Read it to decide whether to use it, or roll the source "
+                "over again with another successor id."
+            ) from conflict
+        if successor_id is None:
+            raise RuntimeError("The successor fork ended without a session.forked event.")
         return SessionRollover(
             source_session_id=source_id,
             successor_session_id=successor_id,
@@ -264,43 +261,3 @@ class SessionRolloverEntrances:
             seed,
         )
         return source, transcript, seed, fit
-
-    async def _seed_successor(
-        self: CayuApp,
-        successor: Session,
-        seed: dict[str, Any],
-        *,
-        transcript_cursor: int,
-    ) -> None:
-        compaction = seed[_COMPACTION_CHECKPOINT_KEY]
-
-        def install_seed(
-            _session: Session,
-            current: dict[str, Any] | None,
-        ) -> dict[str, Any]:
-            updated = {} if current is None else copy_durable_record(current, "checkpoint")
-            updated[_COMPACTION_CHECKPOINT_KEY] = copy_durable_record(compaction, "seed")
-            return updated
-
-        event = Event(
-            type=EventType.SESSION_CHECKPOINTED,
-            session_id=successor.id,
-            agent_name=successor.agent_name,
-            environment_name=successor.environment_name,
-            payload={
-                "checkpoint": _COMPACTION_CHECKPOINT_KEY,
-                "reason": SESSION_ROLLOVER_CHECKPOINT_REASON,
-                "compacted_transcript_cursor": compaction["compacted_transcript_cursor"],
-                "source_transcript_cursor": transcript_cursor,
-            },
-        )
-        events = self._event_writer.prepare_many([event])
-        await self._runtime_session_store.publish_checkpoint_and_events(
-            successor.id,
-            checkpoint_transform=install_seed,
-            events=events,
-            expected_statuses={SessionStatus.COMPLETED},
-            expected_run_epoch=successor.run_epoch,
-            expected_transcript_cursor=compaction["compacted_transcript_cursor"],
-        )
-        await self._event_writer.fan_out_persisted(events)
