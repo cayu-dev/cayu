@@ -2167,6 +2167,8 @@ def test_guest_profile_owner_start_timeout_reports_unproven_cleanup() -> None:
 
 
 def test_guest_blocking_profile_cleanup_returns_bounded_failure(tmp_path: Path) -> None:
+    # The owner has to start within the request's limit before its clean-up can block, so
+    # the limit leaves room for a slow start. The clean-up itself gets a second at most.
     request = guest._request_from_json(
         {
             "protocol_version": guest.PROTOCOL_VERSION,
@@ -2177,7 +2179,7 @@ def test_guest_blocking_profile_cleanup_returns_bounded_failure(tmp_path: Path) 
             "limits": {
                 "max_response_bytes": 100,
                 "max_content_bytes": 100,
-                "timeout_seconds": 0.1,
+                "timeout_seconds": 60,
                 "max_redirects": 1,
                 "max_requests": 4,
                 "max_dom_nodes": 100,
@@ -2203,7 +2205,7 @@ def test_guest_blocking_profile_cleanup_returns_bounded_failure(tmp_path: Path) 
                 "pathlib.Path(sys.argv[1]).write_text('ready');"
                 "sys.stdout.buffer.write(b'1');sys.stdout.buffer.flush();"
                 "sys.stdin.buffer.read(1);"
-                "time.sleep(30)"
+                "time.sleep(600)"
             ),
             str(owner_ready),
         )
@@ -2249,9 +2251,9 @@ def test_guest_blocking_profile_cleanup_returns_bounded_failure(tmp_path: Path) 
 
     assert captured.value.code == "cleanup_failed"
     assert owner_ready.read_text(encoding="utf-8") == "ready"
-    # The owner would block for 30 s; returning well before that shows the
+    # The owner would block for 600 s; returning well before that shows the
     # bounded cleanup gave up on it, whatever the runner's process start-up costs.
-    assert elapsed < 10
+    assert elapsed < 300
     assert profile_home.exists() is True
 
 

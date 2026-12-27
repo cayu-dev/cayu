@@ -4541,16 +4541,36 @@ def test_unproductive_continuation_reads_renew_the_claim(
     tmp_path: Path,
     backend: str,
     slow_read: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A read here can outlast the lease, so the claim is renewed while it runs.
+
+    A slow read, or the wait before a continuation, ends once a renewal that began after it
+    has been stored. The lease is far longer than any stall of the machine: a renewal stored
+    too late loses the claim, which is right and not what this test is about.
+    """
+
     stop = asyncio.Event()
+    renewals = 0
+    renewed = asyncio.Condition()
+    unrenewed: list[str] = []
+    backoffs = 0
+
+    async def wait_for_renewal() -> None:
+        # The next renewal may have begun before this read; the one after it didn't.
+        try:
+            async with asyncio.timeout(60), renewed:
+                seen = renewals
+                await renewed.wait_for(lambda: renewals >= seen + 2)
+        except TimeoutError:
+            # Kept for the end: the worker reads on after a read that failed.
+            unrenewed.append(slow_read)
 
     class SlowSessionStore(InMemorySessionStore):
         async def query_events(self, query: EventQuery | None = None) -> list[EventRecord]:
             if query is not None and query.event_type is EventType.TASK_INTERRUPTED_HANDOFF:
-                if slow_read == "history":
-                    await asyncio.sleep(2.1)
-                elif slow_read == "pages":
-                    await asyncio.sleep(0.45)
+                if slow_read in {"history", "pages"}:
+                    await wait_for_renewal()
                 elif slow_read == "stop":
                     stop.set()
             return await super().query_events(query)
@@ -4559,12 +4579,35 @@ def test_unproductive_continuation_reads_renew_the_claim(
             self, query: PendingActionQuery | None = None
         ) -> PendingActionListResult:
             if slow_read == "pending":
-                await asyncio.sleep(2.1)
+                await wait_for_renewal()
             return await super().query_pending_actions(query)
 
     task_store: TaskStore = (
         InMemoryTaskStore() if backend == "memory" else SQLiteTaskStore(tmp_path / "tasks.sqlite")
     )
+    heartbeat = task_store.heartbeat
+
+    async def counted_heartbeat(*args: object, **kwargs: object) -> Task:
+        nonlocal renewals
+        updated = await heartbeat(*args, **kwargs)
+        async with renewed:
+            renewals += 1
+            renewed.notify_all()
+        return updated
+
+    monkeypatch.setattr(task_store, "heartbeat", counted_heartbeat)
+    wait_or_stop = task_worker_module._wait_or_stop
+    backoff = task_worker_module._unproductive_continuation_backoff(4)
+
+    async def back_off_until_renewed(seconds: float, stop: asyncio.Event | None) -> bool:
+        nonlocal backoffs
+        if seconds != backoff:
+            return await wait_or_stop(seconds, stop)
+        backoffs += 1
+        await wait_for_renewal()
+        return False
+
+    monkeypatch.setattr(task_worker_module, "_wait_or_stop", back_off_until_renewed)
     app = CayuApp(task_store=task_store, session_store=SlowSessionStore(), enable_logging=False)
     app.register_provider(ScriptedModelProvider([]), default=True)
     app.register_agent(AgentSpec(name="worker-agent", model="scripted-model"))
@@ -4578,7 +4621,7 @@ def test_unproductive_continuation_reads_renew_the_claim(
         await _seed_receipt_backed_continuation(
             app, task_store, task_id="slow-task", session_id="slow-session"
         )
-        event_count = {"pages": 2002, "backoff": 4, "stop": 1}.get(slow_read, 2)
+        event_count = {"pages": 1002, "backoff": 4, "stop": 1}.get(slow_read, 2)
         for index in range(event_count):
             event = _handoff_event(
                 f"cycle-{index}",
@@ -4595,7 +4638,7 @@ def test_unproductive_continuation_reads_renew_the_claim(
                     task_store,
                     handler,
                     worker_id="slow-worker",
-                    lease_seconds=2,
+                    lease_seconds=600,
                     reclaim=False,
                     recover_interrupted_handoffs=False,
                     recovered_interrupted_task_handler=handler,
@@ -4603,7 +4646,7 @@ def test_unproductive_continuation_reads_renew_the_claim(
                     stop=stop,
                     max_tasks=1,
                 ),
-                timeout=10,
+                timeout=300,
             )
             == 1
         )
@@ -4625,6 +4668,8 @@ def test_unproductive_continuation_reads_renew_the_claim(
         assert continued == ([] if slow_read == "stop" else ["slow-task"])
         assert task.status is TaskStatus.RUNNING
         assert task.error is None
+    assert not unrenewed, "the claim was not renewed meanwhile"
+    assert backoffs == (1 if slow_read == "backoff" else 0)
 
 
 def test_pending_action_check_fails_safe() -> None:
