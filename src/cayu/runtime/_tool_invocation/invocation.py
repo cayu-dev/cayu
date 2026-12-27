@@ -1927,6 +1927,7 @@ class ToolInvocation:
                             else await _finalize_captured_stage(
                                 staged_event,
                                 workspace_capture_payload,
+                                staged_digest=staged_lifecycle.tool_outcome_event_digest,
                                 recorder=deferred_terminal_capture_recorder,
                             )
                         )
@@ -2018,6 +2019,7 @@ class ToolInvocation:
                         else await _finalize_captured_stage(
                             staged_event,
                             workspace_capture_payload,
+                            staged_digest=staged_lifecycle.tool_outcome_event_digest,
                             recorder=deferred_terminal_capture_recorder,
                         )
                     )

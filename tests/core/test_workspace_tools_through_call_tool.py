@@ -130,20 +130,12 @@ class Disk(LocalWorkspace):
 
     done: asyncio.Event | None = None
 
-    async def _done(self, result: Any) -> Any:
+    async def create_bytes(self, *args: Any, **options: Any) -> Any:
+        result = await super().create_bytes(*args, **options)
         if self.done is not None:
             self.done.set()
             await asyncio.sleep(60)
         return result
-
-    async def create_bytes(self, *args: Any, **options: Any) -> Any:
-        return await self._done(await super().create_bytes(*args, **options))
-
-    async def replace_bytes(self, *args: Any, **options: Any) -> Any:
-        return await self._done(await super().replace_bytes(*args, **options))
-
-    async def delete_if_revision(self, *args: Any, **options: Any) -> Any:
-        return await self._done(await super().delete_if_revision(*args, **options))
 
 
 class Commands(LocalRunner):

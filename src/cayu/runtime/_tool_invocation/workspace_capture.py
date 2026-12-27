@@ -852,6 +852,7 @@ async def _finalize_captured_stage(
     staged: Event,
     capture_payload: dict[str, Any],
     *,
+    staged_digest: str | None,
     recorder: Callable[[Event], Awaitable[Event]],
 ) -> Event:
     """Record how the capture ended on the staged outcome, and nothing else.
@@ -864,9 +865,7 @@ async def _finalize_captured_stage(
     finalized = await recorder(
         staged.model_copy(update={"payload": {**staged.payload, **capture_payload}}, deep=True)
     )
-    if finalized.id != staged.id or workspace_observation_event_digest(
-        finalized
-    ) != workspace_observation_event_digest(staged):
+    if finalized.id != staged.id or workspace_observation_event_digest(finalized) != staged_digest:
         raise RuntimeError("Workspace capture changed the authoritative tool outcome.")
     return finalized
 
