@@ -41,6 +41,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._signed_links import open_signed, signed
 from cayu._task_wait import run_thread_to_completion
 from cayu._version import __version__
 from cayu.releases import RELEASE_ID_ENV
@@ -2031,20 +2032,26 @@ class SandboxBrokerClient:
                 source.seek(start)
             try:
                 async with self._connection() as http:
-                    response = await http.request(
+                    request = http.build_request(
                         "PUT",
                         url,
                         content=_read_chunks(source, size),
                         headers={**transfer.headers, "Content-Length": str(size)},
                         timeout=self.settings.request_timeout_s,
                     )
+                    response = await http.send(signed(request))
             except httpx.TransportError as exc:
+                failure = type(exc).__name__
+            else:
+                failure = None
+            # Raised outside the handler: the error's context would hold the signed request.
+            if failure is not None:
                 if attempt + 1 < attempts:
                     await asyncio.sleep(_RETRY_DELAYS_SECONDS[attempt])
                     continue
                 raise SandboxBrokerUnavailableError(
-                    f"Staged upload failed: {type(exc).__name__}.", outcome_unknown=True
-                ) from None
+                    f"Staged upload failed: {failure}.", outcome_unknown=True
+                )
             if response.status_code < 300:
                 return
             raise SandboxBrokerError(
@@ -2082,11 +2089,13 @@ class SandboxBrokerClient:
         try:
             async with (
                 self._connection() as http,
-                http.stream(
-                    "GET",
-                    _staged_url(transfer.url),
-                    headers=transfer.headers,
-                    timeout=self.settings.request_timeout_s,
+                contextlib.aclosing(
+                    await open_signed(
+                        http,
+                        _staged_url(transfer.url),
+                        headers=transfer.headers,
+                        timeout=self.settings.request_timeout_s,
+                    )
                 ) as response,
             ):
                 if response.status_code >= 300:
@@ -2101,9 +2110,12 @@ class SandboxBrokerClient:
                     digest.update(chunk)
                     sink.write(chunk)
         except httpx.TransportError as exc:
-            raise SandboxBrokerUnavailableError(
-                f"Staged download failed: {type(exc).__name__}."
-            ) from None
+            failure = type(exc).__name__
+        else:
+            failure = None
+        # Raised outside the handler: the error's context would hold the signed request.
+        if failure is not None:
+            raise SandboxBrokerUnavailableError(f"Staged download failed: {failure}.")
         if received != size or digest.hexdigest() != sha256:
             raise SandboxBrokerError("The staged copy doesn't match its size and digest.")
 

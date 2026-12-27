@@ -63,7 +63,7 @@ def test_a_refused_download_is_asked_for_again_on_a_fresh_url(tmp_path: Path, si
         copy = await runner.copy_out(out, paths=["result.txt"], copy_id="result")
         assert copy.copy_id == "result" and broker.copy_outs == 1
         assert _result(out.data if isinstance(out, _Pipe) else out.getvalue()) == b"built\n"
-        assert len({str(request.url) for request in broker.storage_requests}) == 7
+        assert len({request.url.raw_path for request in broker.storage_requests}) == 7
 
     asyncio.run(scenario())
 
@@ -78,7 +78,7 @@ def test_a_download_that_breaks_off_starts_again_where_the_sink_stood(tmp_path: 
         await runner.copy_out(out, paths=["result.txt"])
         assert out.getvalue()[:6] == b"before" and _result(out.getvalue()[6:]) == b"built\n"
         assert broker.copy_outs == 1
-        assert len({str(request.url) for request in broker.storage_requests}) == 5
+        assert len({request.url.raw_path for request in broker.storage_requests}) == 5
         broker.break_downloads = 1
         with pytest.raises(SandboxBrokerError, match="Staged download failed"):
             await runner.copy_out(_Pipe(), paths=["result.txt"])

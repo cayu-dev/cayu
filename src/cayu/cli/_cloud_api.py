@@ -19,6 +19,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from cayu._signed_links import signed
 from cayu.cli._cloud_diagnostics import safe_text
 
 _SAFE_OBJECT_STORE_ERROR_CODES = frozenset(
@@ -1407,21 +1408,27 @@ class CloudApiClient:
                 "source_upload_invalid",
                 "Source upload URL must use HTTPS outside loopback.",
             )
+        response = None
         try:
             with httpx.Client(
                 follow_redirects=False,
                 timeout=max(self.timeout_seconds, 120.0),
             ) as client:
-                response = client.put(
+                request = client.build_request(
+                    "PUT",
                     upload_url,
                     content=content,
                     headers={"Content-Type": content_type},
                 )
+                response = client.send(signed(request))
         except httpx.RequestError:
+            pass
+        # Raised outside the handler: the error's context would hold the signed request.
+        if response is None:
             raise CloudApiError(
                 "source_upload_failed",
                 "Local source bundle upload failed.",
-            ) from None
+            )
         if not 200 <= response.status_code < 300:
             detail = _object_store_error(response.content)
             suffix = f": {detail.rstrip('.')}" if detail else ""

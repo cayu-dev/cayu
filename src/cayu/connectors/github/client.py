@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 
+from cayu._signed_links import SignedURL, open_signed
 from cayu.connections import (
     DEFAULT_TIMEOUT_SECONDS,
     MAX_BODY_BYTES,
@@ -49,7 +50,6 @@ from cayu.connectors.github._graphql import (
     is_mutation,
     repository_missing,
 )
-from cayu.connectors.github._signed_links import SignedURL, open_signed
 
 DEFAULT_SLOT = "github"
 #: GitHub's REST API on github.com; a GitHub Enterprise Server's is ``https://HOST/api/v3``

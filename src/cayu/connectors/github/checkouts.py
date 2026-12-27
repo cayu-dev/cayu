@@ -34,6 +34,7 @@ from typing import IO, Any, cast
 
 import httpx
 
+from cayu._signed_links import SignedURL, open_signed
 from cayu._task_wait import run_thread_to_completion
 from cayu.connections import DEFAULT_TIMEOUT_SECONDS
 from cayu.connectors.github._errors import (
@@ -41,7 +42,6 @@ from cayu.connectors.github._errors import (
     GitHubError,
     GitHubUnavailable,
 )
-from cayu.connectors.github._signed_links import SignedURL, open_signed
 from cayu.connectors.github.client import GitHubClient
 from cayu.connectors.github.pulls import _FULL_SHA
 
