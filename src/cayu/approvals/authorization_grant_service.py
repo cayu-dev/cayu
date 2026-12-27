@@ -179,7 +179,32 @@ class ToolAuthorizationGrantService:
 
         The caller submits ``approval_request`` through any public resolution
         path, then calls :meth:`reconcile`. Calling ``prepare`` again for the
-        same approval and terms returns the same grant.
+        same approval and terms returns the same grant. An approval that is decided gets
+        no new one: the decision doesn't say how long its grant was to last.
+        """
+
+        prepared = await self._prepare(approval, grant, context=context)
+        if prepared is None:
+            raise ToolAuthorizationGrantUnavailable(
+                "The approval was decided already and its grant is gone. approve_and_grant, "
+                "or the approval without a grant, finishes the approved call."
+            )
+        return prepared
+
+    async def _prepare(
+        self,
+        approval: ToolApprovalRequest,
+        grant: ToolAuthorizationGrantRequest,
+        *,
+        context: CollaborationAccessContext | None = None,
+    ) -> PreparedToolAuthorizationGrant | None:
+        """What a request to approve and grant gets, whoever asks and however often.
+
+        - A grant: a new one for an open approval, the same one for a repeat.
+        - ``None``: this repeats an approval that was decided with a grant of this scope,
+          and the grant is gone. The approval without a grant finishes the call. The
+          decision doesn't hold the grant's other terms, and none are given.
+        - A refusal, which is raised. A revoked or abandoned grant is returned as it is.
         """
 
         if type(approval) is not ToolApprovalRequest:
@@ -211,7 +236,17 @@ class ToolAuthorizationGrantService:
         if session is None:
             raise KeyError(f"Session not found: {approval.session_id}")
         await self._app._require_participant_execution(session, context)
-        pending = await self._pending_snapshot(approval)
+        pending, decided = await self._pending_snapshot(approval)
+        if existing is None and (decided or pending is None):
+            # It was staged before its decision, maybe just now.
+            existing = await self._store.get(grant_id)
+            if existing is None and await self._repeats(approval, grant_id, grant):
+                return None
+            if existing is None and decided:
+                raise ToolAuthorizationGrantConflict(
+                    "The approval was decided without this grant. A repeat of that approval "
+                    "finishes the approved call."
+                )
         if existing is not None and (
             pending is None or existing.status is not ToolAuthorizationGrantStatus.STAGED
         ):
@@ -324,10 +359,20 @@ class ToolAuthorizationGrantService:
         Idempotent by approval identity. A failed grant write raises before the
         approval is touched. A retry after a partial attempt reuses the staged
         grant and the runtime's exactly-once approval resolution, so it cannot
-        create a second grant or execute the approved call twice.
+        create a second grant or execute the approved call twice. When the grant is gone,
+        a retry of a stored approval finishes the call without one.
         """
 
-        prepared = await self.prepare(approval, grant, context=context)
+        from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
+
+        prepared = await self._prepare(approval, grant, context=context)
+        if prepared is None:
+            async with _close_delegated_event_stream(
+                self._app.resolve_tool_approval(approval, context=context)
+            ) as resolution:
+                async for event in resolution:
+                    yield event
+            return
         grant_id = prepared.grant.grant_id
         if prepared.grant.status in {
             ToolAuthorizationGrantStatus.ABANDONED,
@@ -336,8 +381,6 @@ class ToolAuthorizationGrantService:
             raise ToolAuthorizationGrantConflict(
                 f"The grant for this approval is {prepared.grant.status.value}."
             )
-        from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
-
         settled = prepared.grant.status is not ToolAuthorizationGrantStatus.STAGED
         try:
             # Own the runtime stream: every exit, including closing this stream or a
@@ -497,13 +540,34 @@ class ToolAuthorizationGrantService:
             )
         return copy_tool_approval_request(approval).model_copy(update=updates)
 
-    async def _pending_snapshot(self, approval: ToolApprovalRequest) -> PendingToolApproval | None:
+    async def _repeats(
+        self, approval: ToolApprovalRequest, grant_id: str, grant: ToolAuthorizationGrantRequest
+    ) -> bool:
+        """Whether the decision was made by this approval with a grant of this scope."""
+
+        from cayu.runtime._stored_approval import as_decided
+
+        decided, _ = await as_decided(self._app, approval)
+        marker = decided.metadata.get(TOOL_AUTHORIZATION_GRANT_METADATA_KEY) or {}
+        asked = (marker.get("grant_id"), marker.get("scope_kind"))
+        return asked == (grant_id, grant.scope.value)
+
+    async def _pending_snapshot(
+        self, approval: ToolApprovalRequest
+    ) -> tuple[PendingToolApproval | None, bool]:
+        """The approval while it is pending, and whether a decision on it is stored."""
+
+        from cayu.runtime._approval_support import decided_too_late
+        from cayu.sessions._pending_approval_reader import (
+            approval_resolution_intent_from_checkpoint,
+        )
+
         store = self._app.session_store
         receipt = await store.load_runtime_publication_receipt(
             approval.session_id, f"approval-close:{approval.approval_id}"
         )
         if receipt is not None:
-            return None
+            return None, False
         checkpoint = await store.load_checkpoint(approval.session_id)
         pending = self._app._pending_tool_approval_from_checkpoint(checkpoint)
         if (
@@ -512,10 +576,11 @@ class ToolAuthorizationGrantService:
             or pending.tool_round_id != approval.tool_round_id
             or pending.tool_call_id != approval.tool_call_id
         ):
-            return None
-        if pending.expires_at is not None and self._clock() >= pending.expires_at:
+            return None, False
+        intent = approval_resolution_intent_from_checkpoint(checkpoint)
+        if decided_too_late(pending, intent, self._clock()):
             raise ToolAuthorizationGrantUnavailable("The pending approval has expired.")
-        return pending
+        return pending, intent is not None
 
     async def _approval_outcome(
         self, grant: ToolAuthorizationGrant

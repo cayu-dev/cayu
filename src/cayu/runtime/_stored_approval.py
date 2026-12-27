@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict
 
+from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_METADATA_KEY
 from cayu.approvals.tools import (
     PendingToolApproval,
     ToolApprovalDecision,
@@ -92,6 +93,9 @@ FIELDS_FOUND_ELSEWHERE = {
     "_knowledge_withheld": "the resolution intent, which keeps the doubts it covers",
     "_knowledge_as_seen": "nothing: it is checked only before the claim",
 }
+
+
+_CLOSED_WITH_GRANT = "authorization_grant"
 
 
 class _Record(BaseModel):
@@ -334,6 +338,67 @@ class StoredApproval:
             raise SessionStatusConflict("Tool approval was finished by another caller.")
         self._require_current(checkpoint, coordinator._secret_redactor)
         self._require_unexpired(coordinator._clock())
+
+
+def _grant_marker(record: _Record) -> dict[str, Any] | None:
+    return (record.request.get("metadata") or {}).get(TOOL_AUTHORIZATION_GRANT_METADATA_KEY)
+
+
+def closed_with_grant(checkpoint: dict[str, Any] | None, approval_id: str) -> dict[str, Any]:
+    """What the close of a decided approval keeps, so that a repeat is still recognised.
+
+    The close takes the stored request away, and the approval's event is for people: its
+    metadata is cut to a budget, and left out where secrets can be resolved.
+    """
+
+    value = (checkpoint or {}).get(APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY)
+    record = None if value is None else _Record.model_validate(value)
+    if record is None or record.approval_id != approval_id:
+        return {}
+    marker = _grant_marker(record)
+    return {} if marker is None else {_CLOSED_WITH_GRANT: marker}
+
+
+async def as_decided(
+    app: CayuApp, request: ToolApprovalRequest
+) -> tuple[ToolApprovalRequest, dict[str, Any] | None]:
+    """``request`` with the grant's marker, when it repeats an approval that came with one.
+
+    The marker counts toward which requests are equal, and only the grant service sets it.
+    So this is where a repeat without it is recognised, open or closed: it finishes the
+    approved call, and whether a grant exists is not changed by it. The marker comes from
+    the stored request, or after the close from what the close kept of it, and holds only if
+    the request then has the digest that was accepted. The checkpoint that was read comes along.
+    """
+
+    if (
+        request.decision is not ToolApprovalDecision.APPROVE
+        or request.arguments is not None
+        or TOOL_AUTHORIZATION_GRANT_METADATA_KEY in request.metadata
+    ):
+        return request, None
+    store = app._runtime_session_store
+    checkpoint = await store.load_checkpoint(request.session_id) or {}
+    pending = checkpoint.get(pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY) or {}
+    if pending.get("approval_id") == request.approval_id:
+        value = checkpoint.get(APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY)
+        record = None if value is None else _Record.model_validate(value)
+        if record is None or record.approval_id != request.approval_id:
+            return request, checkpoint
+        accepted = record.resolution_request_digest
+        marker = _grant_marker(record)
+    else:
+        closing = f"approval-close:{request.approval_id}"
+        close = await store.load_runtime_publication_receipt(request.session_id, closing)
+        if close is None:
+            return request, checkpoint
+        accepted = close.intent.get("resolution_request_digest")
+        marker = close.intent.get(_CLOSED_WITH_GRANT)
+    if marker is None:
+        return request, checkpoint
+    metadata = {**request.metadata, TOOL_AUTHORIZATION_GRANT_METADATA_KEY: marker}
+    decided = request.model_copy(update={"metadata": metadata})
+    return (decided if resolution_digest(decided) == accepted else request), checkpoint
 
 
 async def require_continuable(

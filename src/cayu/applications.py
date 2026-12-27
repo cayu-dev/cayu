@@ -375,6 +375,7 @@ from cayu.resource_access import (
 )
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
+from cayu.runtime import _stored_approval as stored_approvals
 from cayu.runtime import _stranded_approval_denial as stranded
 from cayu.runtime._application_run_defaults import (
     with_resolved_retry_policy,
@@ -503,7 +504,7 @@ from cayu.runtime._session_run.checkpoint_replacement import (
     _replace_checkpoint_preserving_runtime_state,
 )
 from cayu.runtime._session_task_lifecycle import SessionTaskLifecycle
-from cayu.runtime._stored_approval import StoredApproval, failure_identity, require_continuable
+from cayu.runtime._stored_approval import StoredApproval
 from cayu.runtime._task_execution_admission import verifier_aware_task_execution_outcome
 from cayu.runtime._task_store_operation_boundary import (
     raise_task_store_operation_failure,
@@ -9437,11 +9438,12 @@ class CayuApp(
         session = await self.session_store.load(request.session_id)
         if session is not None:
             await self._require_participant_execution(session, participant_context)
+            request, read = await stored_approvals.as_decided(self, request)
         if replayed := await stranded.replay_stranded_denial(self, session, request, stored):
             for event in replayed:
                 yield event
             return
-        approval_failure_identity = failure_identity(request, stored)
+        approval_failure_identity = stored_approvals.failure_identity(request, stored)
         (
             task_id,
             task_session_instance_id,
@@ -9465,13 +9467,13 @@ class CayuApp(
                 session, participant_context=participant_context
             ):
                 yield event
-        await require_continuable(self, request, stored)
+        await stored_approvals.require_continuable(self, request, stored)
         try:
             deadline_plan = (
                 None
                 if session is None
                 else await plan_continuation_deadline(
-                    self, session, request, participant_context=participant_context
+                    self, session, request, participant_context=participant_context, read=read
                 )
             )
         except ExecutionDeadlineExceeded as refusal:

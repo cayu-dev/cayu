@@ -208,6 +208,7 @@ from cayu.runtime._session_control import (
     SessionInterruptedByRequest,
     clear_current_task_cancellation,
 )
+from cayu.runtime._stored_approval import closed_with_grant
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import (
     TerminalEvidenceFinalization,
@@ -4818,6 +4819,7 @@ class SessionFinalization:
                 "decision": "limit_reached",
                 "requested_decision": requested_approval_decision.value,
                 "resolution_request_digest": approval_resolution_request_digest,
+                **closed_with_grant(source_checkpoint, pending_approval_to_clear.approval_id),
                 "tool_call_ids": [call.tool_call_id for call in pending_round.tool_calls],
                 "approval_digest": runtime_publication_checkpoint_value_digest(
                     pending_approval_to_clear.model_dump(mode="json")

@@ -36,6 +36,7 @@ from cayu.tools.policy import (
     ToolPolicyRequest,
     ToolPolicyResult,
 )
+from cayu.vaults import Vault
 from cayu.workspaces.local import LocalWorkspace
 
 OWNER = ResolutionActor(subject="owner", tenant="acme", source=ResolutionActorSource.HTTP_AUTH)
@@ -136,6 +137,7 @@ class Harness:
         sessions: InMemorySessionStore | None = None,
         human_review_policy=None,
         app_clock: bool = False,
+        vault: Vault | None = None,
     ) -> None:
         self.clock = Clock()
         self.sessions = sessions or InMemorySessionStore()
@@ -159,6 +161,7 @@ class Harness:
                         if explicit_workspace
                         else LocalWorkspace(root)
                     ),
+                    vault=vault,
                 ),
                 default=True,
             )
@@ -184,7 +187,7 @@ class Harness:
             clock=self.clock,
         )
 
-    async def run(self, session_id: str, *, labels: dict[str, str] | None = None):
+    async def run(self, session_id: str, *, labels: dict[str, str] | None = None, **fields):
         if await self.sessions.load(session_id) is not None:
             return [
                 event
@@ -200,6 +203,7 @@ class Harness:
                     session_id=session_id,
                     messages=[Message.text("user", "run it")],
                     labels=labels or {},
+                    **fields,
                 )
             )
         ]

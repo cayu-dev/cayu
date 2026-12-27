@@ -226,7 +226,8 @@ class ToolAuthorizationGrantServer:
         async def approve_with_grant(body: ToolAuthorizationGrantApproveBody, principal: Principal):
             """Remember and approve: idempotent by approval identity; streams the resolution.
 
-            The accepted response names the grant in ``GRANT_ID_HEADER``.
+            The accepted response names the grant in ``GRANT_ID_HEADER``. It names none when
+            this repeats an approval whose grant is gone: the call is finished without one.
             """
 
             reference = body.review_reference
@@ -285,10 +286,10 @@ class ToolAuthorizationGrantServer:
                 )
                 # Authorize and stage before any approval state is touched, so
                 # a refusal is an ordinary HTTP error with nothing changed.
-                prepared = await service.prepare(approval, body.grant)
+                prepared = await service._prepare(approval, body.grant)
             except (ToolAuthorizationGrantError, KeyError, ValueError) as exc:
                 raise _http_error(exc) from None
-            if prepared.grant.status in {
+            if prepared is not None and prepared.grant.status in {
                 ToolAuthorizationGrantStatus.ABANDONED,
                 ToolAuthorizationGrantStatus.REVOKED,
             }:
@@ -299,7 +300,7 @@ class ToolAuthorizationGrantServer:
             response = await _accepted_event_stream_response(
                 service.approve_and_grant(approval, body.grant),
                 cayu_app=service.app,
-                session_id=prepared.approval_request.session_id,
+                session_id=await service.app._resolve_public_session_id(body.session_id),
                 conflict_error_types=(
                     RuntimeError,
                     TimeoutError,
@@ -308,7 +309,8 @@ class ToolAuthorizationGrantServer:
                 ),
             )
             # The events needn't name the grant, so the answer does.
-            response.headers[GRANT_ID_HEADER] = prepared.grant.grant_id
+            if prepared is not None:
+                response.headers[GRANT_ID_HEADER] = prepared.grant.grant_id
             return response
 
         @router.get("", response_model=ToolAuthorizationGrantListResponse)

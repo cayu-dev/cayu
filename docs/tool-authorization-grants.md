@@ -333,7 +333,24 @@ cannot run twice.
 When the process stops after the approval is stored and before the call starts,
 `app.finish_tool_approval` finishes that one call and creates no grant. A grant that is
 still `staged` is settled as above. Once the approval has expired, `finish_tool_approval`
-runs nothing, and repeating `approve_and_grant` is refused, as step 1 says.
+runs nothing.
+
+Repeating the request also finishes that call, after the approval's expiry too, since the
+approval was given in time. It never gives more than the first request did:
+
+| The grant | `approve_and_grant` and `POST .../approve` again | The approval again, without a grant |
+| --- | --- | --- |
+| still there | Finish the call. The grant keeps the end it was given. | Finishes the call. Reconciliation settles the grant. |
+| gone from its store | Finish the call and create no grant, because the decision doesn't say how long it was to last. The response names none. | Finishes the call. |
+| revoked | Refused with `ToolAuthorizationGrantConflict` (HTTP `409`). | Finishes the call. The grant stays revoked. |
+
+A repeat has to equal the first request: the same person, reason and metadata, and a grant
+of the same scope. When the grant is gone, a repeat with another length or other terms is
+accepted too, because they can't be compared: it finishes the call and creates no grant,
+whatever length it asked for. A grant that the approval didn't ask for is refused with
+`ToolAuthorizationGrantConflict` (HTTP `409`). A repeat after the call was finished returns
+the event that closed the approval.
+`prepare` refuses when the approval is decided and its grant is gone.
 
 `prepare(approval, grant)` does steps 1 to 3 and returns the staged grant and
 the exact `approval_request` to submit with `app.resolve_tool_approval` in the
@@ -414,7 +431,7 @@ access:
 
 | Route | Purpose |
 | --- | --- |
-| `POST /api/tool-authorization-grants/approve` | Remember and approve; streams the resolution like `/api/tool-approvals/resolve`, and names the grant in the `X-Cayu-Tool-Authorization-Grant-Id` response header |
+| `POST /api/tool-authorization-grants/approve` | Remember and approve; streams the resolution like `/api/tool-approvals/resolve`, and names the grant in the `X-Cayu-Tool-Authorization-Grant-Id` response header, if there is one |
 | `GET /api/tool-authorization-grants` | List grants the caller may read |
 | `GET /api/tool-authorization-grants/{grant_id}` | One grant with its expiry-aware status |
 | `GET /api/tool-authorization-grants/{grant_id}/uses` | Use evidence |

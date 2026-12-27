@@ -532,6 +532,7 @@ async def plan_continuation_deadline(
     *,
     participant_context: CollaborationAccessContext | None,
     standing_turn: bool = False,
+    read: dict[str, Any] | None = None,
 ) -> ContinuationDeadlinePlan | None:
     """Plan the execution deadline for a resume, approval, or user-input continuation.
 
@@ -543,7 +544,8 @@ async def plan_continuation_deadline(
     separate write in place. Approvals and answers keep committing after
     decision admission on stores with
     ``replaces_execution_deadline_in_admitted_run`` and before admission on
-    other adapters.
+    other adapters. ``read`` is the checkpoint that the caller read after ``session``;
+    it is used while that run is still the session's latest.
     """
 
     if isinstance(request, ResumeRequest):
@@ -557,9 +559,16 @@ async def plan_continuation_deadline(
     current = await app.session_store.load(session.id)
     if current is None:
         return None
+    unmoved = (current.instance_id, current.run_epoch, current.status) == (
+        session.instance_id,
+        session.run_epoch,
+        session.status,
+    )
     checkpoint = (
         None
         if current.status in RUN_IN_PROGRESS_STATUSES
+        else read
+        if read is not None and unmoved
         else (await app.session_store.load_checkpoint(current.id) or {})
     )
     replacement = await continuation_deadline_replacement(

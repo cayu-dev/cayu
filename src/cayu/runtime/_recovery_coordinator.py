@@ -319,7 +319,7 @@ from cayu.runtime._session_finalization import (
     _recovery_task_event,
 )
 from cayu.runtime._session_preparation import _require_native_structured_output_support
-from cayu.runtime._stored_approval import StoredApproval, resolution_digest
+from cayu.runtime._stored_approval import StoredApproval, closed_with_grant, resolution_digest
 from cayu.runtime._stranded_approval_denial import require_stranded_approval_review
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import (
@@ -5846,6 +5846,7 @@ class RecoveryCoordinator:
                     "decision": request.decision.value,
                     "requested_decision": original_resolution_decision.value,
                     "resolution_request_digest": resolution_request_digest,
+                    **closed_with_grant(source_checkpoint, pending_approval.approval_id),
                     **(
                         {"foreground_parent_continuation": gate_continuation}
                         if gate_continuation is not None
