@@ -40,7 +40,8 @@ class _Losing(FakeSlack):
 
 
 def _setup(fake: FakeSlack | None = None) -> tuple[FakeSlack, str, slack.SlackClient]:
-    fake = fake or FakeSlack()
+    # Time stands still but for the waits, so no deadline passes on a slow machine.
+    fake = fake or FakeSlack(clock=lambda: 1_800_000_000.0)
     channel = fake.add_channel("digests", "C0DIGESTS").id
     return fake, channel, fake.client()
 
