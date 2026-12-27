@@ -240,6 +240,11 @@ and historical terminal services. It verifies the immutable ticket, indexed
 service commitment and exact native readback before returning status and recovery
 selectors. It does not disclose peer content or private admission material.
 
+A side session keeps its responsibility until the waiting session acknowledges the
+result, and can't be deleted before that. Reconciling the service gives the
+acknowledgement when the worker died before it did. If the service is no longer
+pending, take its selector from `inspect_clarification_services`.
+
 An administrator can explicitly call `exclude_clarification_service(selection,
 context=...)` for unadmitted preparation. The existing receiving owner atomically
 arbitrates exclusion against admission and then settles the existing permit

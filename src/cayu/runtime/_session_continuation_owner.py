@@ -977,6 +977,11 @@ class SessionContinuationOwner:
             if retained is None or retained.settlement is None:
                 authenticated = await self.temporary_permits.authenticate(expected)
                 retained = await self.store._reconcile_temporary_continuation_service(authenticated)
+            elif intent.mode == "side_session":
+                # The source holds the result, but a worker can die before the side session
+                # is told, which then stays responsible and can't be deleted. Tell it before
+                # the permit settles, since pending services no longer list a settled one.
+                retained = await self.store._reconcile_temporary_continuation_service(expected)
             if retained.settlement is not None:
                 await self.temporary_permits.settle(
                     expected,
