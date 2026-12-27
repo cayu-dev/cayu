@@ -21,7 +21,7 @@ from tests.core.test_knowledge_flag_tool import (
 )
 
 from cayu.cli.knowledge import _correction_rows
-from cayu.knowledge._flag_settlement import confirm_knowledge_entry
+from cayu.knowledge._flag_settlement import confirm_knowledge_entry, revise_knowledge_entry
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationDecision,
     KnowledgeActivationDisposition,
@@ -267,6 +267,35 @@ async def test_a_revision_a_person_confirmed_is_only_proposed(stores, change, wh
         assert len(rule.requests) == (0 if when == "before" else 1)
         entry = await _current(knowledge)
         assert (entry.revision, entry.status) == (1, KnowledgeStatus.ACTIVE)
+    finally:
+        await app.aclose()
+
+
+@pytest.mark.parametrize("change", ["revise", "retire"])
+async def test_a_retitled_revision_a_person_confirmed_is_still_only_proposed(
+    stores, change
+) -> None:
+    knowledge, notices = stores
+    await _confirm(knowledge, notices)
+    await revise_knowledge_entry(
+        knowledge,
+        await _current(knowledge),
+        title="Our returns window",
+        expected_revision=1,
+        by="editor",
+        access_scope=SCOPE,
+        notices=notices,
+    )
+    rule = Policy()
+    script = Script()
+    app = _app(knowledge, notices, script, _tools(rule)[change])
+    try:
+        _, result = await _session(app, script, "told", [_SEARCH, _call(change, revision=2)])
+        assert _structured(result)["outcome"] == "proposed"
+        assert _structured(result)["person_confirmed"] is True
+        assert rule.requests == []
+        entry = await _current(knowledge)
+        assert (entry.revision, entry.status) == (2, KnowledgeStatus.ACTIVE)
     finally:
         await app.aclose()
 

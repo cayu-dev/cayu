@@ -466,7 +466,9 @@ changes, also when the edit gives the text the entry already has) is
 refused while the revision has an open flag, since it would settle the flag without anyone
 checking the text: confirm or edit the text first, then change the rest. The one exception is
 the flag `valid_until_passed`, which a new date, or removing the date, settles; the same edit
-can change the rest. Moving an entry to a kind your store
+can change the rest. Text that differs only in line endings, in spaces or tabs at the end
+of lines, or in empty lines or a newline at the end is the text the entry already has: the
+stored text stays as it is. Moving an entry to a kind your store
 requires a basis for (`KnowledgeBasisRequirement`) is refused when the entry records none:
 give one in the same edit with `--basis KIND REFERENCE [FINGERPRINT]`.
 
@@ -686,7 +688,9 @@ is made at once. `request.candidate_retirement` is set for a retirement, with th
 reason, and `request.expected_revision` names the revision that would be replaced. Write the rule for that
 question: one that keeps whatever a model writes lets the model change any entry the policy
 covers. A revision a person confirmed with `cayu knowledge confirm` is only ever proposed,
-even after a check confirms it again.
+even after a check confirms it again, and after a person's edit that keeps its text (a new
+title, kind, metadata, date or basis). After new text or a kept correction, confirm the new
+revision to protect it. That protection spares no check.
 
 Check it worked: after the model revises an entry, `cayu knowledge show PROPOSAL_ID` prints
 which entry it corrects (or `retires`) and why.

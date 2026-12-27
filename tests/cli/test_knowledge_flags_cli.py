@@ -946,3 +946,38 @@ def test_a_local_edit_resolves_the_question_on_the_revision_it_leaves(
     assert code == 0, edited
     # Resolved in the store, which a worker's reconcile reads; the other reason's stays.
     assert asyncio.run(statuses(False)) == ["resolved", "open"]
+
+
+def test_a_file_that_adds_only_a_final_newline_is_no_new_text(
+    tmp_path: Path, database: Path, agent, capsys
+) -> None:
+    text = tmp_path / "entry.md"
+    text.write_bytes(b"Returns within 30 days.\r\n")
+
+    def steps(entry: str, *target: str) -> list[tuple]:
+        given = ("--file", str(text), *target)
+        code, alone = _edit(capsys, entry, 1, *given)
+        answered = [("alone", code, alone["result"]["changed"], alone["result"]["revision"])]
+        code, refused = _edit(capsys, entry, 1, *given, "--title", "Returns")
+        answered.append(("flagged", code, "has an open flag" in refused["error"]["message"]))
+        code, _ = _json(capsys, "confirm", entry, "--revision", "1", *target)
+        assert code == 0
+        code, titled = _edit(capsys, entry, 1, *given, "--title", "Returns")
+        answered.append(("titled", code, titled["result"]["revision"]))
+        code, shown = _json(capsys, "show", entry, *target)
+        answered.append(("show", shown["entry"]["text"], shown["entry"]["last_confirmed_by"]))
+        return answered
+
+    local = steps("returns", "--sqlite", str(database))
+    code, added = _json(capsys, "add", "Returns within 30 days.", "--title", "Returns policy")
+    assert code == 0
+    entry = added["result"]["entry_id"]
+    asyncio.run(raise_knowledge_flag(agent, _ref(entry), "sku_discontinued", "Retired"))
+    served = steps(entry, "--server-url", "http://localhost")
+    assert local == served
+    assert local == [
+        ("alone", 0, False, 1),
+        ("flagged", 1, True),
+        ("titled", 0, 2),
+        ("show", "Returns within 30 days.", None),
+    ]

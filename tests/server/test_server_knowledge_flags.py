@@ -1094,3 +1094,50 @@ def test_a_secret_in_a_basis_is_redacted_in_the_receipt():
             assert answered.json()["changed"] is changed
             assert len(answered.json()["basis"]) == 1
             assert secret not in answered.text
+
+
+def test_an_edit_that_keeps_the_text_keeps_that_a_person_confirmed_it():
+    from cayu.knowledge.flags import StoreFlags
+    from cayu.tools._knowledge_change import confirmed_by_person
+
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        entry = _add(client, "Ships in blue.\nShips weekly.", "Colour")
+        sent = "Ships in blue. \r\nShips weekly.\r\n"
+
+        def revise(revision: int, **change):
+            return client.post(
+                f"/api/knowledge/{entry}/revise", json={"expected_revision": revision, **change}
+            )
+
+        async def confirmed(revision: int) -> bool:
+            ref = KnowledgeRevisionRef(entry_id=entry, revision=revision)
+            return await confirmed_by_person([await StoreFlags.of(notices, store)], store, ref)
+
+        _flag(notices, entry, 1, "sku_discontinued", "Names a retired product")
+        # Only line endings and trailing whitespace: the flag questions the same text.
+        refused = revise(1, text=sent, title="Colours")
+        assert refused.status_code == 409, refused.text
+        same = revise(1, text=sent)
+        assert (same.status_code, same.json()["changed"]) == (200, False)
+
+        answered = client.post(f"/api/knowledge/{entry}/confirm", json={"expected_revision": 1})
+        assert answered.status_code == 200, answered.text
+        titled = revise(1, text=sent, title="Colours")
+        assert (titled.status_code, titled.json()["revision"]) == (200, 2), titled.text
+        assert client.portal.call(confirmed, 2)
+        kept = client.get(f"/api/knowledge/kept/{entry}").json()
+        assert kept["text"] == "Ships in blue.\nShips weekly."
+        assert (kept["last_confirmed_at"], kept["last_confirmed_by"]) == (None, None)
+        # The mark asks nobody anything and isn't listed as a flag.
+        assert _states(client) == []
+
+        assert revise(2, text="Ships in red.").json()["revision"] == 3
+        assert not client.portal.call(confirmed, 3)

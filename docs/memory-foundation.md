@@ -1669,10 +1669,21 @@ history, no confirmation of its own yet, and the editor recorded.
   once more. For an agent's recheck that is a model run. Only a `last_confirmed_at` your own
   code wrote with the entry, if it is recent enough for a check, spares that check on the new
   revision, as it did on the first.
-- Who confirmed the old revision isn't carried over by any edit, one of the date included:
-  the new revision isn't one a person confirmed. An application that lets the model change or
-  archive entries directly (`ReviseKnowledgeTool` or `RetireKnowledgeTool` with an
-  `activation_policy`) should have a person confirm the new revision to protect it again.
+- That a person confirmed the old revision is carried over by a person's edit that keeps the
+  text (of the title, kind, metadata, date or basis), so the model still can't change or
+  archive the new revision directly (`ReviseKnowledgeTool` or `RetireKnowledgeTool` with an
+  `activation_policy`). Only that is: an acknowledged `person_confirmed` mark in the
+  application's notice store, naming a person who confirmed it (the latest one the records
+  still name), not the editor, with the revision it came from as its reason. The
+  confirmation itself stays with the old revision, so `cayu knowledge show` displays no new
+  `last_confirmed_at` or `last_confirmed_by`, and the mark spares no check: only a
+  `last_confirmed_at` your own code wrote with the entry can, as above. The mark is written
+  just after the revision. If that fails, the process stops in between, or another edit
+  lands first, a revision is left without it, and neither sending the edit again nor a
+  later edit adds it. New text, a correction (also one a person kept) and an edit without a
+  notice store carry nothing. In each case, have a person confirm the new revision to
+  protect it.
+  The correction in a generated app's Knowledge area always counts as new text.
 
 No agent tool changes the date of a kept entry: a correction the model gives has no date.
 
@@ -2395,8 +2406,21 @@ checks = KnowledgeChecks(
   text the entry already has, keeps the revision's chunks and evidence as they are. An edit that changes something but not the text,
   also one that gives the text the entry already has, is refused while the revision has an
   open flag: settle the flag first (change the text, or confirm it is still correct). The
-  text is compared exactly as sent, so one that differs only by a final newline (which editors
-  often add to a `--file`), other spacing or its Unicode form is a changed text. An edit
+  text counts as the one the entry has when it differs only in line endings (CRLF or CR for
+  LF), in spaces and tabs at the end of lines, or in empty lines or a newline at the end of
+  the text, which editors often add to a `--file`. Such an edit is one without text in every
+  respect: the entry keeps its text as stored and, unless the edit gives a new basis, its
+  fingerprints and a `last_confirmed_at` written with it, so a check that date still
+  satisfies doesn't run again. An edit
+  therefore can't change only those: not add or remove a Markdown line break written as two
+  spaces, or spaces that end a line of a code block. Any other difference is a changed text: leading
+  whitespace, spaces inside a line, empty lines between others, other whitespace characters
+  (a no-break space, say), case or Unicode form. An entry that holds only the start of a
+  longer document is compared with the whole document exactly as sent, by its source hash.
+  An entry whose `source_hash` your application wrote itself, so that its text doesn't hash
+  to it, is compared by that hash alone: even its own text, sent with another field, is new
+  text there, so leave the text out. This is about a
+  person's edit: indexing, adding, proposing and correcting compare text exactly. An edit
   that changes or removes the date is not refused for the flag `valid_until_passed`, which it settles;
   any other open flag, one from `valid_until_check(reason=...)` with a reason of your own
   included, still refuses it. Moving an entry to a kind the store requires a basis for is
@@ -3671,7 +3695,9 @@ the model rewrite or retire any entry the policy covers. Give these tools a poli
 Whether a person confirmed the revision is asked before the rule and again just before the
 write. An acknowledged flag counts, in the application's notice store, and so does a
 confirmation; `cayu knowledge confirm` leaves a mark that a check's later confirmation doesn't
-replace. A confirmation that lands between that last read and the write still loses, as a
+replace, and a person's edit that keeps the text carries it to the new revision (see
+[Writing them from tools, the CLI and the server](#writing-them-from-tools-the-cli-and-the-server)).
+A confirmation that lands between that last read and the write still loses, as a
 person's edit racing any other writer does.
 
 ## Bounded maintenance planning and independent evaluation

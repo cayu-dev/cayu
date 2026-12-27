@@ -22,9 +22,10 @@ from cayu.knowledge.records import (
     KnowledgeRevisionRef,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope
-from cayu.notices import InMemoryNoticeStore
+from cayu.notices import InMemoryNoticeStore, NoticeConflict
 from cayu.storage import SQLiteKnowledgeStore
 from cayu.storage.memory import InMemoryKnowledgeStore
+from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
 SCOPE = KnowledgeAccessScope.privileged()
 REF = KnowledgeRevisionRef(entry_id="returns", revision=1)
@@ -1046,25 +1047,126 @@ def test_a_correction_that_keeps_the_text_keeps_the_validity(hashed):
     asyncio.run(scenario())
 
 
+_LINES = "Returns:\n\n  - within 30 days"
+
+
 @pytest.mark.parametrize("hashed", [True, False], ids=["with a hash", "without"])
-@pytest.mark.parametrize("sent", ["{}\n", " {}", "{}\r\n"], ids=["newline", "space", "crlf"])
-def test_the_text_is_compared_exactly_as_sent(hashed, sent):
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "Returns:\r\n\r\n  - within 30 days",
+        "Returns:\r\r  - within 30 days",
+        "Returns: \t\n \n  - within 30 days  ",
+        "Returns:\n\n  - within 30 days\n",
+        "Returns:\n\n  - within 30 days\r\n \r\n\n",
+    ],
+    ids=["crlf", "cr", "line ends", "newline", "empty lines at the end"],
+)
+def test_line_endings_and_trailing_whitespace_are_no_new_text(hashed, sent):
     from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
     async def scenario() -> None:
-        text = "Returns within 30 days."
+        at = datetime.now(UTC) - timedelta(days=9)
+        fields: dict[str, Any] = {"basis": [_source("1", at)], "last_confirmed_at": at}
         entry = (
-            KnowledgeIndexer().build(KnowledgeIndexRequest(entry_id="returns", text=text)).entry
+            KnowledgeIndexer()
+            .build(KnowledgeIndexRequest(entry_id="returns", text=_LINES, **fields))
+            .entry
             if hashed
-            else KnowledgeEntry(id="returns", text=text)
+            else KnowledgeEntry(id="returns", text=_LINES, **fields)
         )
         store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
         await store.create_entry(entry)
         await raise_knowledge_flag(notices, REF, "user_report", "Someone says it is wrong")
-        with pytest.raises(KnowledgeSettlementRefused):
-            await _revise(store, 1, text=text, title="T", notices=notices)
-        edited = await _revise(store, 1, text=sent.format(text), title="T", notices=notices)
+
+        # Alone it is no edit; with another field it waits for the flag, as without text.
+        alone = await _revise(store, 1, text=sent, notices=notices)
+        assert (alone["changed"], alone["revision"]) == (False, 1)
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await _revise(store, 1, text=sent, title="T", notices=notices)
+        assert refused.value.kind == "conflict"
+
+        # The flag settled, the entry keeps its text, hash and fingerprints as they were.
+        await notices.resolve_notice(knowledge_flag_key(REF, "user_report"))
+        titled = await _revise(store, 1, text=sent, title="T", notices=notices)
+        assert (titled["changed"], titled["revision"]) == (True, 2)
+        current = await store.get_entry("returns", access_scope=SCOPE)
+        assert (current.text, current.source_hash) == (entry.text, entry.source_hash)
+        assert (current.basis, current.last_confirmed_at) == (fields["basis"], at)
+        # Sent again with other line endings it is still the same edit.
+        again = await _revise(store, 1, text=_LINES, title="T", notices=notices)
+        assert (again["replayed"], again["revision"]) == (True, 2)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("hashed", [True, False], ids=["with a hash", "without"])
+@pytest.mark.parametrize(
+    "sent",
+    [
+        " Returns:\n\n  - within 30 days",
+        "Returns:\n\n  - within  30 days",
+        "Returns:\n  - within 30 days",
+        "Returns:\n\n  - within 30 days\u00a0",
+        "returns:\n\n  - within 30 days",
+    ],
+    ids=["leading space", "inner space", "inner empty line", "no-break space", "case"],
+)
+def test_any_other_difference_is_new_text(hashed, sent):
+    from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
+
+    async def scenario() -> None:
+        entry = (
+            KnowledgeIndexer().build(KnowledgeIndexRequest(entry_id="returns", text=_LINES)).entry
+            if hashed
+            else KnowledgeEntry(id="returns", text=_LINES)
+        )
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        await store.create_entry(entry)
+        await raise_knowledge_flag(notices, REF, "user_report", "Someone says it is wrong")
+        edited = await _revise(store, 1, text=sent, title="T", notices=notices)
         assert (edited["changed"], edited["revision"]) == (True, 2)
+        current = await store.get_entry("returns", access_scope=SCOPE)
+        assert current.text == sent
+
+    asyncio.run(scenario())
+
+
+def test_an_entry_holding_part_of_its_document_compares_the_whole_exactly():
+    from cayu.storage.knowledge_indexer import (
+        MIN_KNOWLEDGE_TEXT_BYTES,
+        KnowledgeIndexer,
+        KnowledgeIndexRequest,
+    )
+
+    async def scenario() -> None:
+        text = "Returns within 30 days of delivery, with the receipt."
+        store = InMemoryKnowledgeStore(access_scope=SCOPE)
+        await KnowledgeIndexer(store, access_scope=SCOPE).index_text(
+            KnowledgeIndexRequest(
+                text=text, entry_id="returns", entry_text_max_bytes=MIN_KNOWLEDGE_TEXT_BYTES
+            )
+        )
+        held = (await store.get_entry("returns", access_scope=SCOPE)).text
+        assert held != text
+        assert (await _revise(store, 1, text=text))["changed"] is False
+        # Its own start, whatever the whitespace, is another text than the document.
+        assert (await _revise(store, 1, text=f"{held}\n"))["changed"] is True
+
+    asyncio.run(scenario())
+
+
+def test_a_correction_compares_the_text_exactly():
+    async def scenario() -> None:
+        store = InMemoryKnowledgeStore(access_scope=SCOPE)
+        at = datetime.now(UTC)
+        await store.create_entry(
+            KnowledgeEntry(id="returns", text=_LINES, basis=[_source("1", at)])
+        )
+        await _revise(store, 1, text=f"{_LINES}\n", correction={"entry_id": "proposal"})
+        current = await store.get_entry("returns", access_scope=SCOPE)
+        assert current.text == f"{_LINES}\n"
+        assert [item.fingerprint for item in current.basis] == [None]
 
     asyncio.run(scenario())
 
@@ -1134,3 +1236,352 @@ async def test_a_correction_that_keeps_the_text_is_rebuilt(any_store):
     # A correction is published as the rule for corrections read it: rebuilt from its text.
     await _revise(any_store, 2, text=text, title="T", correction={"entry_id": "proposal"})
     assert await material(3) == (True, [text], 0)
+
+
+NEXT = KnowledgeRevisionRef(entry_id="returns", revision=2)
+
+
+async def _protected(store, notices, ref: KnowledgeRevisionRef = NEXT) -> bool:
+    from cayu.knowledge.flags import StoreFlags
+    from cayu.tools._knowledge_change import confirmed_by_person
+
+    return await confirmed_by_person([await StoreFlags.of(notices, store)], store, ref)
+
+
+async def _marks(notices, store) -> list:
+    from cayu.knowledge.flags import StoreFlags
+
+    flags = await StoreFlags.of(notices, store)
+    return await flags.notices_for(NEXT, "person_confirmed")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"valid_until": datetime(2099, 1, 1, tzinfo=UTC)},
+        {"title": "Returns"},
+        {"title": "Returns", "text": "Returns within 30 days.\r\n"},
+    ],
+    ids=["date", "title", "title and a final newline"],
+)
+async def test_an_edit_that_keeps_the_text_carries_only_that_a_person_confirmed_it(
+    any_store, tmp_path, change
+):
+    from cayu.knowledge.checks import (
+        UNTIL_CHANGED,
+        KnowledgeCheck,
+        KnowledgeChecks,
+        KnowledgeCheckVerdict,
+        knowledge_check_producer,
+    )
+    from cayu.knowledge.records import current_knowledge_validity
+
+    looked: list[int] = []
+
+    async def look(subject):
+        looked.append(subject.entry.revision)
+        return KnowledgeCheckVerdict.still_correct()
+
+    check = KnowledgeCheck(
+        id="look",
+        reasons=frozenset({"wrong"}),
+        run=look,
+        basis_kinds=frozenset({"file"}),
+        fresh_for=UNTIL_CHANGED,
+    )
+    written, _ = await _confirmed_at_other_versions(any_store)
+    sqlite = isinstance(any_store, SQLiteKnowledgeStore)
+    notices = SQLiteNoticeStore(tmp_path / "notices.db") if sqlite else InMemoryNoticeStore()
+    try:
+        entry = await any_store.get_entry("returns", access_scope=SCOPE)
+        await confirm_knowledge_entry(
+            any_store,
+            notices,
+            notices,
+            entry,
+            by="local:grace",
+            expected_revision=1,
+            access_scope=SCOPE,
+        )
+
+        async def scan() -> None:
+            await knowledge_check_producer(
+                KnowledgeChecks([check]),
+                any_store,
+                notices,
+                namespace=entry.namespace,
+                access_scope=SCOPE,
+            ).scan()
+
+        # The person's confirmation spares the check on the revision it was made on.
+        await scan()
+        assert looked == []
+
+        assert (await _revise(any_store, **change, notices=notices))["revision"] == 2
+        assert await _protected(any_store, notices)
+        (mark,) = await _marks(notices, any_store)
+        assert (mark.status, mark.acknowledged_by) == ("acknowledged", "local:grace")
+        assert "Carried from revision 1" in mark.acknowledged_reason
+
+        # What is shown of the new revision is what it was written with.
+        current = await any_store.get_entry("returns", access_scope=SCOPE)
+        confirmation = await any_store.read_confirmation("returns", access_scope=SCOPE)
+        assert confirmation is None
+        shown = current_knowledge_validity(current, confirmation)
+        assert (shown.basis, shown.last_confirmed_at, shown.last_confirmed_by) == (
+            [_source("1", written)],
+            written,
+            None,
+        )
+        await scan()
+        assert looked == [2]
+
+        # The next such edit carries it on, still in the name of who confirmed it.
+        assert (await _revise(any_store, 2, kind="policy", notices=notices))["revision"] == 3
+        assert await _protected(
+            any_store, notices, KnowledgeRevisionRef(entry_id="returns", revision=3)
+        )
+    finally:
+        await notices.close()
+
+
+@pytest.mark.parametrize(
+    "case", ["new text", "correction", "nobody confirmed", "a check confirmed", "no edit"]
+)
+def test_nothing_else_carries_a_persons_confirmation(case):
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        text = "Returns within 30 days."
+        entry = await store.create_entry(KnowledgeEntry(id="returns", title="T", text=text))
+        if case == "a check confirmed":
+            await store.confirm_entry("returns", expected_revision=1, access_scope=SCOPE)
+        elif case != "nobody confirmed":
+            await _confirm(store, notices, entry)
+        change: dict[str, Any] = {"title": "Returns"}
+        if case == "new text":
+            change["text"] = "Returns within 60 days."
+        elif case == "correction":
+            change |= {"text": text, "correction": {"entry_id": "proposal"}}
+        elif case == "no edit":
+            change = {"title": "T", "text": f"{text}\n"}
+        edited = await _revise(store, 1, **change, notices=notices)
+        assert edited["changed"] is (case != "no edit")
+        assert await _marks(notices, store) == []
+        assert not await _protected(store, notices)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("said", "named"),
+    [
+        (["mark"], "local:ada"),
+        (["flag"], "local:carol"),
+        (["unnamed flag"], None),
+        (["record"], "local:grace"),
+        (["mark", "record"], "local:grace"),
+        (["record", "unnamed flag"], "local:grace"),
+        (["mark", "flag"], "local:carol"),
+        (["mark", "grace confirms"], "local:grace"),
+        # Her confirmation left ada's mark as it was, and the check's record replaced hers.
+        (["mark", "grace confirms", "a check confirms"], "local:ada"),
+    ],
+    ids=lambda value: "+".join(value) if isinstance(value, list) else str(value),
+)
+def test_the_carried_mark_names_a_person_the_records_still_name(said, named):
+    from cayu.knowledge.records import KnowledgeActorType, KnowledgeConfirmer
+
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        entry = await store.create_entry(KnowledgeEntry(id="returns", text="Returns in 30 days."))
+        for how in said:
+            if how == "mark":
+                await _confirm(store, notices, entry)
+            elif how == "grace confirms":
+                await confirm_knowledge_entry(
+                    store,
+                    notices,
+                    notices,
+                    entry,
+                    by="local:grace",
+                    expected_revision=1,
+                    access_scope=SCOPE,
+                )
+            elif how == "a check confirms":
+                await store.confirm_entry("returns", expected_revision=1, access_scope=SCOPE)
+            elif how == "record":
+                await store.confirm_entry(
+                    "returns",
+                    expected_revision=1,
+                    access_scope=SCOPE,
+                    confirmed_by=KnowledgeConfirmer(
+                        type=KnowledgeActorType.USER, identity="local:grace"
+                    ),
+                )
+            else:
+                flag = await raise_knowledge_flag(notices, REF, "user_report", "Wrong?")
+                by = "local:carol" if how == "flag" else None
+                await notices.acknowledge_notice(flag.notice.key, 1, by=by)
+        assert await _protected(store, notices, REF)
+        await _revise(store, 1, title="Returns", notices=notices)
+        (mark,) = await _marks(notices, store)
+        assert (mark.status, mark.acknowledged_by) == ("acknowledged", named)
+        assert await _protected(store, notices)
+
+    asyncio.run(scenario())
+
+
+def test_an_answered_question_the_edit_resolves_still_counts_as_confirmed():
+    from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
+    from cayu.knowledge.checks import RECHECK_CANNOT_TELL_REASON
+
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        await store.create_entry(KnowledgeEntry(id="returns", text="Returns in 30 days."))
+        asked = await raise_knowledge_flag(notices, REF, RECHECK_CANNOT_TELL_REASON, "Right?")
+        await notices.acknowledge_notice(asked.notice.key, 1, by="local:carol")
+        await _revise(
+            store, 1, title="Returns", notices=notices, settle=cannot_tell_settlement(notices)
+        )
+        assert (await notices.get_notice(asked.notice.key)).status == "resolved"
+        assert await _protected(store, notices)
+
+    asyncio.run(scenario())
+
+
+def test_a_confirmation_that_lands_just_before_the_edit_is_carried():
+    class ConfirmedMeanwhile(InMemoryKnowledgeStore):
+        async def append_entry_revision(self, *args, **kwargs):
+            await _confirm(self, notices, await self.get_entry("returns", access_scope=SCOPE))
+            return await super().append_entry_revision(*args, **kwargs)
+
+    notices = InMemoryNoticeStore()
+
+    async def scenario() -> None:
+        store = ConfirmedMeanwhile(access_scope=SCOPE)
+        await store.create_entry(KnowledgeEntry(id="returns", text="Returns in 30 days."))
+        await _revise(store, 1, title="Returns", notices=notices)
+        assert await _protected(store, notices)
+
+    asyncio.run(scenario())
+
+
+class _FailingNotices(InMemoryNoticeStore):
+    """Fails one step of leaving the mark on revision 2, before or after it is stored."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__()
+        self.step = step
+        self.reached = asyncio.Event()
+
+    async def raise_notice(self, key, title, **kwargs):
+        if "@2:" in key and self.step == "raise":
+            self.reached.set()
+            raise RuntimeError("no notices now")
+        notice = await super().raise_notice(key, title, **kwargs)
+        if "@2:" in key and self.step == "raise, once stored":
+            self.reached.set()
+            raise RuntimeError("no answer")
+        return notice
+
+    async def acknowledge_notice(self, key, occurrence, **kwargs):
+        if "@2:" in key:
+            self.reached.set()
+            if self.step == "acknowledge":
+                raise RuntimeError("no notices now")
+            if self.step == "conflict":
+                raise NoticeConflict("This notice occurrence is no longer open.", None)
+            await asyncio.sleep(0.01)
+        return await super().acknowledge_notice(key, occurrence, **kwargs)
+
+    async def list_notices_with_prefixes(self, prefixes, *, statuses=("open",), **kwargs):
+        if statuses == ("acknowledged",) and self.step == "read":
+            self.reached.set()
+            raise RuntimeError("no notices now")
+        return await super().list_notices_with_prefixes(prefixes, statuses=statuses, **kwargs)
+
+
+@pytest.mark.parametrize("step", ["read", "raise", "raise, once stored", "acknowledge", "conflict"])
+def test_an_edit_stands_without_the_mark_when_it_cannot_be_carried(step):
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), _FailingNotices(step)
+        entry = await store.create_entry(KnowledgeEntry(id="returns", text="Returns in 30 days."))
+        await _confirm(store, notices, entry)
+        edited = await _revise(store, 1, title="Returns", notices=notices)
+        assert (edited["changed"], edited["revision"]) == (True, 2)
+        assert notices.reached.is_set()  # The step that fails was tried.
+        notices.step = "none"
+        assert not await _protected(store, notices)
+        assert all(mark.status == "resolved" for mark in await _marks(notices, store))
+
+    asyncio.run(scenario())
+
+
+def test_a_cancelled_edit_leaves_no_mark_open():
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), _FailingNotices("none")
+        entry = await store.create_entry(KnowledgeEntry(id="returns", text="Returns in 30 days."))
+        await _confirm(store, notices, entry)
+        edit = asyncio.create_task(_revise(store, 1, title="Returns", notices=notices))
+        async with asyncio.timeout(10):
+            await notices.reached.wait()
+        edit.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await edit
+        (mark,) = await _marks(notices, store)
+        assert mark.status == "acknowledged"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        "nothing",
+        "a person's record",
+        "a real flag",
+        "a passed date",
+        "a passed date, given a new one",
+    ],
+)
+def test_a_mark_left_open_refuses_no_edit_and_is_no_confirmation(beside):
+    from cayu.knowledge.flags import StoreFlags
+    from cayu.knowledge.records import KnowledgeActorType, KnowledgeConfirmer
+
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        await store.create_entry(KnowledgeEntry(id="returns", text="Returns in 30 days."))
+        flags = await StoreFlags.of(notices, store)
+        left = await flags.raise_flag(REF, "person_confirmed", "A person confirmed this")
+        refused = {
+            "a real flag": ("user_report", "has an open flag"),
+            "a passed date": ("valid_until_passed", "its date has passed"),
+        }
+        if beside == "a person's record":
+            grace = KnowledgeConfirmer(type=KnowledgeActorType.USER, identity="local:grace")
+            await store.confirm_entry(
+                "returns", expected_revision=1, access_scope=SCOPE, confirmed_by=grace
+            )
+        elif beside in refused:
+            reason, said = refused[beside]
+            await flags.raise_flag(REF, reason, "Wrong?")
+            with pytest.raises(KnowledgeSettlementRefused) as error:
+                await _revise(store, 1, title="Returns", notices=notices)
+            assert said in str(error.value)
+            return
+
+        change: dict[str, Any] = {"title": "Returns"}
+        if beside == "a passed date, given a new one":
+            await flags.raise_flag(REF, "valid_until_passed", "Its date has passed")
+            change = {"valid_until": datetime(2099, 1, 1, tzinfo=UTC)}
+        assert not (await flags.current([REF], statuses=("acknowledged",)))
+        assert (await _revise(store, 1, **change, notices=notices))["revision"] == 2
+        marks = [(mark.status, mark.acknowledged_by) for mark in await _marks(notices, store)]
+        carried = beside == "a person's record"
+        assert marks == ([("acknowledged", "local:grace")] if carried else [])
+        assert await _protected(store, notices) is carried
+        # An edit settles no notice of the revision it leaves, this one included.
+        assert (await notices.get_notice(left.notice.key)).status == "open"
+
+    asyncio.run(scenario())

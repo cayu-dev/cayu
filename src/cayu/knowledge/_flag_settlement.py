@@ -10,10 +10,14 @@ Confirming records a confirmation of the exact revision the person saw
 open flags in that person's name. A person hasn't re-read the sources, so the confirmation
 refreshes no fingerprint: the basis keeps its last confirmed values. An entry with no open
 flag can be confirmed too; that records the confirmation only.
+
+An edit that keeps the text of a revision a person confirmed leaves the mark that says
+so on the new revision, and nothing else of the confirmation: the mark spares no check.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -22,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import ValidationError
 
+from cayu._task_wait import await_shielded_task_outcome, redeliver_task_cancellation
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.knowledge._flag_views import (
     PERSON_CONFIRMED_REASON,
@@ -75,6 +80,8 @@ RUNTIME_KNOWLEDGE_METADATA_KEYS = frozenset(
 # a revision a person vouched for (``flag_knowledge``). It is confirmed from the start, so
 # it asks no one anything, and the flag views leave it out.
 PERSON_CONFIRMED_TITLE = "A person confirmed this is still correct"
+# How long a cancelled edit still waits for the mark it carries over to be settled.
+_CARRY_AFTER_CANCEL_SECONDS = 2.0
 
 KnowledgeSettlementRefusal = Literal[
     "not_found", "conflict", "invalid", "too_large", "forbidden", "unsupported"
@@ -204,7 +211,7 @@ async def _remember_person_confirmed(
     acknowledger: NoticeAcknowledger,
     ref: KnowledgeRevisionRef,
     *,
-    by: str,
+    by: str | None,
     reason: str | None,
 ) -> None:
     """Leave the acknowledged ``PERSON_CONFIRMED_REASON`` flag on ``ref`` in the store's
@@ -237,6 +244,118 @@ async def _resolve_mark(notices: NoticeStore, key: str) -> None:
     except Exception as error:
         _LOG.warning(
             "A person's confirmation mark couldn't be acknowledged or resolved: %s",
+            type(error).__name__,
+        )
+
+
+async def _carry_person_confirmed(
+    notices: NoticeStore,
+    knowledge: KnowledgeStore,
+    entry: KnowledgeEntry,
+    access_scope: KnowledgeAccessScope | None,
+) -> None:
+    """Leave the mark of a person's confirmation on the revision after ``entry``'s, just
+    published with the same text, when a person confirmed ``entry``'s: in the name of a
+    person who confirmed it (the latest one the records still name), not of the editor.
+    Only the mark, which spares no check: the confirmation, its time and its fingerprints
+    stay with the old revision.
+
+    Read after the new revision is stored, so a confirmation of the old one that landed
+    before it counts. The edit stands whatever happens here: a mark that can't be written
+    is missing, and the new revision then isn't one a person confirmed. Cancelled, it
+    first settles the mark, so that none is left open half way."""
+
+    task = asyncio.create_task(_carry_mark(notices, knowledge, entry, access_scope))
+    outcome = await await_shielded_task_outcome(
+        task, timeout_after_cancellation_s=_CARRY_AFTER_CANCEL_SECONDS
+    )
+    if outcome.cancellation is not None:
+        await redeliver_task_cancellation(
+            outcome.cancellation_requests_consumed, cancellation=outcome.cancellation
+        )
+        raise outcome.cancellation
+    if outcome.error is not None:  # A signal to the process: a failure is logged there.
+        raise outcome.error
+
+
+async def _carry_mark(
+    notices: NoticeStore,
+    knowledge: KnowledgeStore,
+    entry: KnowledgeEntry,
+    access_scope: KnowledgeAccessScope | None,
+) -> None:
+    after = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision + 1)
+    store_flags: StoreFlags | None = None
+    try:
+        store_flags = await StoreFlags.of(notices, knowledge)
+        said = await _people_who_confirmed(
+            store_flags,
+            knowledge,
+            KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision),
+            access_scope,
+        )
+        if not said:
+            return
+        named = [(at, by) for at, by in said if at is not None and by is not None]
+        await _remember_person_confirmed(
+            store_flags,
+            notices,
+            after,
+            by=max(named)[1] if named else None,
+            reason=f"Carried from revision {entry.revision}, which a person confirmed: the "
+            "edit after it kept the text.",
+        )
+    except (Exception, asyncio.CancelledError) as error:
+        # The caller never cancels this task, so a cancellation here is a store's failure.
+        _LOG.warning(
+            "A person's confirmation of revision %d wasn't carried to the next one: %s",
+            entry.revision,
+            type(error).__name__,
+        )
+        if store_flags is not None:
+            await _drop_open_mark(store_flags, after)
+
+
+async def _people_who_confirmed(
+    store_flags: StoreFlags,
+    knowledge: KnowledgeStore,
+    ref: KnowledgeRevisionRef,
+    access_scope: KnowledgeAccessScope | None,
+) -> list[tuple[datetime | None, str | None]]:
+    """When and by whom ``ref`` was confirmed by people, by the rule that keeps a model from
+    changing it (``cayu.tools._knowledge_change.confirmed_by_person``): each acknowledged
+    flag, the mark among them, and the latest confirmation when a person made it."""
+
+    flags = await store_flags.current([ref], statuses=("acknowledged",))
+    said = [
+        (flag.notice.acknowledged_at, flag.notice.acknowledged_by) for flag in flags.get(ref, [])
+    ]
+    try:
+        confirmation = await knowledge.read_confirmation(
+            ref.entry_id, revision=ref.revision, access_scope=access_scope
+        )
+    except (KeyError, PermissionError, NotImplementedError):
+        return said
+    if confirmation is not None:
+        confirmer = confirmation.confirmed_by
+        if confirmer is not None and confirmer.type is KnowledgeActorType.USER:
+            said.append((confirmation.confirmed_at, confirmer.identity))
+    return said
+
+
+async def _drop_open_mark(store_flags: StoreFlags, ref: KnowledgeRevisionRef) -> None:
+    """Resolve a mark whose write failed after it was stored, unless someone's confirmation
+    acknowledged it since."""
+
+    try:
+        for notice in await store_flags.notices_for(ref, PERSON_CONFIRMED_REASON):
+            if notice.status == "open":
+                await store_flags.notices.resolve_notice(notice.key, seen=notice)
+    except NoticeConflict:
+        return
+    except Exception as error:
+        _LOG.warning(
+            "A person's confirmation mark may be left open: %s",
             type(error).__name__,
         )
 
@@ -322,11 +441,15 @@ async def revise_knowledge_entry(
     ``correction`` records the keep of the correction the edit applies (the proposal's
     ``entry_id``, the operation id, the decision's annotations), beside who edited.
 
-    An edit without text keeps the current revision's text, chunks and evidence. With
+    An edit without text keeps the current revision's text, chunks and evidence, and so
+    does a person's edit whose text differs only in what :func:`_compared_text` ignores
+    (line endings, whitespace that ends a line or the text). With
     ``notices`` it is refused while the current revision has an open flag: it would settle
     the flag as edited though the text the flag questions is unchanged. The flag for a passed
     date (``VALID_UNTIL_PASSED_REASON``) questions the date alone, so it doesn't refuse an
-    edit that changes the date.
+    edit that changes the date. With ``notices`` too, a person's edit that keeps the text
+    of a revision a person confirmed leaves the mark of that on the new revision
+    (``_carry_person_confirmed``); a correction never does.
 
     ``settle`` (``cannot_tell_settlement``) resolves the question asked about the revision
     the edit leaves once the new one is stored, a replay's too; a failure there is logged
@@ -371,7 +494,7 @@ async def revise_knowledge_entry(
         if text is None
         else _build_revision(entry, text, title, kind)
     )
-    if correction is None and _holds_text(entry, revised.text, revised.source_hash):
+    if correction is None and _gives_same_text(entry, revised.text, revised.source_hash):
         # Giving the text the entry already has is the same edit as leaving it out. A
         # correction is published as its rule read it (``_text_successor``), rebuilt.
         revised = replace(revised, text=entry.text, source_hash=entry.source_hash, chunks=None)
@@ -418,7 +541,10 @@ async def revise_knowledge_entry(
             basis=None if basis is None else in_force,
             changed=False,
         )
-    if notices is not None and _holds_text(entry, revised.text, revised.source_hash):
+    # One comparison decides that an open flag refuses the edit and that the mark of a
+    # person's confirmation is carried over.
+    keeps_text = _holds_text(entry, revised.text, revised.source_hash)
+    if notices is not None and keeps_text:
         await _require_no_open_flag(
             await StoreFlags.of(notices, knowledge),
             entry,
@@ -474,6 +600,10 @@ async def revise_knowledge_entry(
         ) from None
     except ValueError as exc:
         raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
+    if notices is not None and keeps_text and correction is None:
+        # Before ``settle``, which resolves an answered question on the old revision: that
+        # answer can be all that says a person confirmed it.
+        await _carry_person_confirmed(notices, knowledge, entry, access_scope)
     if settle is not None:
         await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision), knowledge)
     return _revision_response(
@@ -614,12 +744,14 @@ async def _require_no_open_flag(
 ) -> None:
     """Refuse an edit that keeps the text while the current revision has an open flag: the
     new revision would settle the flag as edited, though nothing it questioned changed.
-    ``answered`` are the reasons whose question the edit does answer."""
+    ``answered`` are the reasons whose question the edit does answer. A person's
+    confirmation mark that was left open asks nothing, and no list of flags shows it, so it
+    refuses nothing."""
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     # This store's open flags, the same ones a confirmation here answers.
     found = (await store_flags.current([ref], statuses=("open",))).get(ref, [])
-    reasons = {flag.reason for flag in found}
+    reasons = {flag.reason for flag in found if flag.reason != PERSON_CONFIRMED_REASON}
     if reasons == {VALID_UNTIL_PASSED_REASON} and not answered:
         raise KnowledgeSettlementRefused(
             "conflict",
@@ -788,6 +920,31 @@ def _holds_text(entry: KnowledgeEntry, text: str, source_hash: str | None) -> bo
     if entry.source_hash is not None:
         return source_hash == entry.source_hash
     return text == entry.text
+
+
+def _gives_same_text(entry: KnowledgeEntry, text: str, source_hash: str | None) -> bool:
+    """Whether a person who gives ``text`` gives the text ``entry`` already has, compared as
+    :func:`_compared_text` reads both. An entry whose text doesn't hash to its source hash
+    holds only part of its document, so there only the hash can tell (:func:`_holds_text`)."""
+
+    from cayu.storage.knowledge_indexer import knowledge_source_hash
+
+    if _holds_text(entry, text, source_hash):
+        return True
+    if entry.source_hash is not None and knowledge_source_hash(entry.text) != entry.source_hash:
+        return False
+    return _compared_text(text) == _compared_text(entry.text)
+
+
+def _compared_text(text: str) -> str:
+    """``text`` without what a person's edit ignores when it is compared with the entry's:
+    CRLF and CR count as LF, spaces and tabs that end a line are dropped, and so are the
+    empty lines and the newline that end the text. Everything else counts: leading
+    whitespace, spaces inside a line, empty lines between others, any other whitespace
+    character, case and Unicode form."""
+
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(line.rstrip(" \t") for line in lines).rstrip("\n")
 
 
 def _metadata_matches(entry: KnowledgeEntry, patch: dict[str, Any] | None) -> bool:
