@@ -99,21 +99,24 @@ def question_state(notice: Notice, now: datetime) -> NoticeQuestionState | None:
     if notice.status == "acknowledged":
         # Only a release without questions acknowledges one.
         return "acknowledged"
-    ended = notice.resolved_at if notice.status == "resolved" else now
+    ended = notice.resolved_at if notice.status == "resolved" else notice.replaced_at or now
     answer_by = notice.question.answer_by
     if answer_by is not None and ended is not None and ended >= answer_by:
         return "expired"
-    return "open" if notice.status == "open" else "withdrawn"
+    return "open" if notice.status == "open" and notice.replaced_at is None else "withdrawn"
 
 
 def waits_on_person(notice: Notice, now: datetime) -> bool:
     """Whether anyone can still do something about ``notice``.
 
     The one place that decides it. ``status`` alone can't: nothing is written when a
-    question's deadline passes, so an expired question is still stored as open.
+    question's deadline passes, so an expired question is still stored as open, and so is
+    an occurrence that a later one replaced while it was open.
     """
 
-    return notice.status == "open" and question_state(notice, now) != "expired"
+    if notice.status != "open" or notice.replaced_at is not None:
+        return False
+    return question_state(notice, now) != "expired"
 
 
 def _written_for(notice: Notice) -> str:

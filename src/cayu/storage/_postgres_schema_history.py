@@ -67,9 +67,11 @@ from cayu.storage._knowledge_validity_schema import (
 )
 from cayu.storage._model_policy_schema import POSTGRES_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import (
+    EARLIER_NOTICES_REVISION,
     NOTICE_DETAILS_REVISION,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
+    POSTGRES_EARLIER_NOTICES_DDL,
     POSTGRES_NOTICE_DDL,
     POSTGRES_NOTICE_DETAILS_DDL,
     POSTGRES_NOTICE_TEXT_AUDIENCE_DDL,
@@ -1157,6 +1159,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     CONTRADICTING_EVIDENCE_REVISION: POSTGRES_CONTRADICTING_EVIDENCE_DDL,
     # What an event watcher waits for.
     EVENT_WATCHER_QUERY_REVISION: POSTGRES_EVENT_WATCHER_QUERY_DDL,
+    # Each occurrence of a notice that a later one replaced.
+    EARLIER_NOTICES_REVISION: POSTGRES_EARLIER_NOTICES_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

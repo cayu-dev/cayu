@@ -17,9 +17,11 @@ takes it out of the inbox until the application resolves it and raises it again.
 
 So the notice is itself the record that something was already raised: an application needs
 no "already told them" flag. The store keeps one record per key, with who acknowledged it,
-when and why, and never deletes it; read it with ``app.notice_store.get_notice(key)``. It
-keeps the current occurrence only: raising a resolved notice again replaces the previous
-occurrence's text and acknowledgement, so keep a history yourself if you need one.
+when and why, and never deletes it; read it with ``app.notice_store.get_notice(key)``. An
+occurrence that a later one replaced stays readable as it stood, with its text, who
+acknowledged or answered it and how it ended::
+
+    earlier = await app.notice_store.list_earlier_notices("nightly-scan", limit=20)
 
 A notice can also name the ``role`` it is for and the ``agent`` it is about, carry a
 ``link`` to the application's own page, and hold a few typed ``fields``::
@@ -173,11 +175,13 @@ class Notice(BaseModel):
     question_identity: str | None = Field(default=None, exclude=True)
     #: Why the application resolved it, when it said so.
     resolved_reason: str | None = Field(default=None, exclude=True)
+    #: When a later occurrence replaced this one; ``None`` for the current one.
+    replaced_at: datetime | None = Field(default=None, exclude=True)
 
     @property
     def question_state(self) -> NoticeQuestionState | None:
-        """``open``, ``answered``, ``withdrawn`` (resolved without an answer), ``expired``
-        or ``acknowledged`` (by a release without questions); ``None`` when the notice
+        """``open``, ``answered``, ``withdrawn`` (resolved or replaced without an answer),
+        ``expired`` or ``acknowledged`` (by a release without questions); ``None`` when the notice
         asks nothing. A question expires by the clock: nothing writes that down, and
         nothing announces it."""
 
@@ -363,10 +367,61 @@ class NoticeStore(ABC):
     #: that writes ``stored_notice_details`` and reads ``with_notice_details`` sets it; one
     #: that doesn't say so refuses to raise a notice with any of them, rather than lose them.
     keeps_details: ClassVar[bool] = False
+    #: Whether the store keeps an occurrence that a later one replaced. A store of your own
+    #: that copies the stored notice in the transaction that writes a higher ``occurrence``,
+    #: and implements ``_earlier``, sets it.
+    keeps_earlier: ClassVar[bool] = False
 
     @abstractmethod
     async def get_notice(self, key: str) -> Notice | None:
         """The notice's current occurrence, or ``None`` when it was never raised."""
+
+    async def get_notice_occurrence(self, key: str, occurrence: int) -> Notice | None:
+        """One occurrence of the notice, the current one or an earlier one.
+
+        ``None`` when it was never raised, or isn't kept: one replaced before its store kept
+        them, or by a process on a release that doesn't. It checks no access: an earlier
+        occurrence has its own ``role`` and :func:`notice_text_audience`.
+        """
+
+        if type(occurrence) is not int or occurrence < 1:
+            raise ValueError("occurrence must be a whole number of at least 1.")
+        current = await self.get_notice(key)
+        if current is None or current.occurrence < occurrence:
+            return None
+        if current.occurrence == occurrence:
+            return current
+        if not self.keeps_earlier:
+            return None
+        found = await self._earlier(current.key, occurrence + 1, 1)
+        return found[0] if found and found[0].occurrence == occurrence else None
+
+    async def list_earlier_notices(
+        self, key: str, *, limit: int, before: int | None = None
+    ) -> list[Notice]:
+        """One page of the occurrences that later ones replaced, newest first.
+
+        Each reads as it stood when it was replaced, with ``replaced_at``. Page with
+        ``before``, the last ``occurrence`` you have, until a page is short. Seeing
+        the current occurrence gives no access to an earlier one: check its own ``role`` and
+        :func:`notice_text_audience`.
+        """
+
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive whole number.")
+        if before is not None and (type(before) is not int or before < 1):
+            raise ValueError("before must name an occurrence: a whole number of at least 1.")
+        if not self.keeps_earlier:
+            raise NotImplementedError(
+                f"{type(self).__name__} doesn't keep earlier occurrences "
+                "(NoticeStore.keeps_earlier)."
+            )
+        return await self._earlier(notice_key(key), before, limit)
+
+    async def _earlier(self, key: str, before: int | None, limit: int) -> list[Notice]:
+        """The kept occurrences of ``key`` below ``before``, newest first."""
+
+        raise NotImplementedError
 
     @abstractmethod
     async def _list(
@@ -797,9 +852,11 @@ class InMemoryNoticeStore(NoticeStore):
     """Process-local store for tests, with the same rules as the durable stores."""
 
     keeps_details = True
+    keeps_earlier = True
 
     def __init__(self) -> None:
         self._notices: dict[str, Notice] = {}
+        self._replaced: dict[str, list[Notice]] = {}
 
     async def get_notice(self, key: str) -> Notice | None:
         return self._notices.get(notice_key(key))
@@ -821,10 +878,18 @@ class InMemoryNoticeStore(NoticeStore):
     async def _change(
         self, key: str, change: Callable[[Notice | None], Notice | None]
     ) -> Notice | None:
-        changed = change(self._notices.get(key))
+        current = self._notices.get(key)
+        changed = change(current)
         if changed is not None:
+            if current is not None and changed.occurrence > current.occurrence:
+                replaced = current.model_copy(update={"replaced_at": changed.raised_at})
+                self._replaced.setdefault(key, []).append(replaced)
             self._notices[key] = changed
         return self._notices.get(key)
+
+    async def _earlier(self, key: str, before: int | None, limit: int) -> list[Notice]:
+        kept = reversed(self._replaced.get(key, []))
+        return [n for n in kept if before is None or n.occurrence < before][:limit]
 
 
 __all__ = [

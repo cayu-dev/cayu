@@ -472,6 +472,16 @@ is a new item with a new `id`. To ask again about something a person acknowledge
 pass `reopen=` with the acknowledged occurrence: while the notice is still that occurrence,
 raising opens the next one, in the same transaction, so callers that decided at once open
 one. Resolving a resolved or unknown notice changes nothing.
+
+An occurrence that a later one replaced is kept as it stood, with its text, who acknowledged
+or answered it and why it ended. `await app.notice_store.list_earlier_notices(key, limit=20)`
+returns them newest first, and `get_notice_occurrence(key, occurrence)` reads one. Neither
+checks access, and seeing the current occurrence gives none to an earlier one. Before you show
+one, check its own `role`, and `notice_text_audience(notice)` for who may see its text: the
+evidence behind a knowledge flag can differ each time it is raised. An occurrence that was
+replaced before the database was upgraded, or by a process on a release that doesn't keep them,
+is gone.
+
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between workers,
 `InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works.
 

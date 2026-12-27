@@ -45,6 +45,7 @@ from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_VALIDITY_REVISION,
 )
 from cayu.storage._notice_schema import (
+    EARLIER_NOTICES_REVISION,
     NOTICE_DETAILS_REVISION,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
@@ -934,6 +935,15 @@ REVISIONS: tuple[Revision, ...] = (
     # revision 161's. Session stores and event watcher stores require it.
     Revision(
         revision=EVENT_WATCHER_QUERY_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_notice_occurrences keeps each occurrence of a notice that a later one replaced.
+    # A table of its own: older binaries never read it and keep working. One that raises a
+    # notice again replaces the occurrence without keeping it, as before. The floor stays
+    # at revision 161's. Notice stores require it.
+    Revision(
+        revision=EARLIER_NOTICES_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

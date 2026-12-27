@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 
 from psycopg.rows import tuple_row
 
@@ -16,10 +17,19 @@ from cayu.notices import (
     stored_notice_details,
     with_notice_details,
 )
-from cayu.storage._notice_schema import NOTICE_DETAILS_REVISION, NOTICES_TABLE
+from cayu.storage._notice_schema import (
+    EARLIER_NOTICES_REVISION,
+    EARLIER_NOTICES_TABLE,
+    NOTICES_TABLE,
+    keep_replaced_notice_sql,
+)
 from cayu.storage._postgres_base import _PostgresStoreBase
 
 _SELECT = f"SELECT notice_json, text_audience, details_json FROM {NOTICES_TABLE}"
+_SELECT_EARLIER = (
+    f"SELECT notice_json, text_audience, details_json, replaced_at FROM {EARLIER_NOTICES_TABLE}"
+)
+_KEEP_REPLACED = keep_replaced_notice_sql("(notice_json::json ->> 'occurrence')::bigint", "%s")
 
 
 def _notice(row: tuple) -> Notice:
@@ -27,6 +37,10 @@ def _notice(row: tuple) -> Notice:
 
     notice = with_notice_details(Notice.model_validate_json(row[0]), row[2])
     return notice if row[1] is None else notice.model_copy(update={"text_audience": row[1]})
+
+
+def _earlier_notice(row: tuple) -> Notice:
+    return _notice(row).model_copy(update={"replaced_at": datetime.fromisoformat(row[3])})
 
 
 class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
@@ -37,7 +51,8 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
     """
 
     keeps_details = True
-    _min_required_revision = NOTICE_DETAILS_REVISION
+    keeps_earlier = True
+    _min_required_revision = EARLIER_NOTICES_REVISION
     # Read-only runs each operation in a READ ONLY transaction, so a write fails there.
     _supports_read_only = True
 
@@ -113,6 +128,18 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
             await conn.commit()
         return [_notice(row) for row in rows]
 
+    async def _earlier(self, key: str, before: int | None, limit: int) -> list[Notice]:
+        async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                f"{_SELECT_EARLIER} WHERE notice_key = %s "
+                "AND (%s::bigint IS NULL OR occurrence < %s::bigint) "
+                "ORDER BY occurrence DESC LIMIT %s",
+                (key, before, before, limit),
+            )
+            rows = await cur.fetchall()
+            await conn.commit()
+        return [_earlier_notice(row) for row in rows]
+
     async def _change(
         self, key: str, change: Callable[[Notice | None], Notice | None]
     ) -> Notice | None:
@@ -129,6 +156,8 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
                     current = None if row is None else _notice(row)
                     changed = change(current)
                     if changed is not None:
+                        if current is not None and changed.occurrence > current.occurrence:
+                            await cur.execute(_KEEP_REPLACED, (changed.raised_at.isoformat(), key))
                         settled = only_settled(current, changed)
                         await cur.execute(
                             f"INSERT INTO {NOTICES_TABLE} "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
@@ -20,13 +21,22 @@ from cayu.notices import (
 from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
-from cayu.storage._notice_schema import NOTICE_DETAILS_REVISION, NOTICES_TABLE
+from cayu.storage._notice_schema import (
+    EARLIER_NOTICES_REVISION,
+    EARLIER_NOTICES_TABLE,
+    NOTICES_TABLE,
+    keep_replaced_notice_sql,
+)
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
 from cayu.storage.targets import require_sqlite_store_allowed
 
 _T = TypeVar("_T")
 _SELECT = f"SELECT notice_json, text_audience, details_json FROM {NOTICES_TABLE}"
+_SELECT_EARLIER = (
+    f"SELECT notice_json, text_audience, details_json, replaced_at FROM {EARLIER_NOTICES_TABLE}"
+)
+_KEEP_REPLACED = keep_replaced_notice_sql("json_extract(notice_json, '$.occurrence')", "?")
 
 
 def _notice(row: tuple) -> Notice:
@@ -34,6 +44,10 @@ def _notice(row: tuple) -> Notice:
 
     notice = with_notice_details(Notice.model_validate_json(row[0]), row[2])
     return notice if row[1] is None else notice.model_copy(update={"text_audience": row[1]})
+
+
+def _earlier_notice(row: tuple) -> Notice:
+    return _notice(row).model_copy(update={"replaced_at": datetime.fromisoformat(row[3])})
 
 
 class SQLiteNoticeStore(NoticeStore):
@@ -45,6 +59,7 @@ class SQLiteNoticeStore(NoticeStore):
     """
 
     keeps_details = True
+    keeps_earlier = True
 
     def __init__(
         self,
@@ -81,7 +96,7 @@ class SQLiteNoticeStore(NoticeStore):
             self._connection = sqlite_connection.connect(db_path, read_only=True)
         try:
             sqlite_support.reconcile_schema(
-                self._connection, schema_mode, app_min_supported=NOTICE_DETAILS_REVISION
+                self._connection, schema_mode, app_min_supported=EARLIER_NOTICES_REVISION
             )
         except BaseException:
             self._connection.close()
@@ -192,6 +207,18 @@ class SQLiteNoticeStore(NoticeStore):
 
         return await self._run(load)
 
+    async def _earlier(self, key: str, before: int | None, limit: int) -> list[Notice]:
+        def load(connection: sqlite3.Connection) -> list[Notice]:
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                rows = connection.execute(
+                    f"{_SELECT_EARLIER} WHERE notice_key = ? AND (? IS NULL OR occurrence < ?) "
+                    "ORDER BY occurrence DESC LIMIT ?",
+                    (key, before, before, limit),
+                ).fetchall()
+            return [_earlier_notice(row) for row in rows]
+
+        return await self._run(load)
+
     async def _change(
         self, key: str, change: Callable[[Notice | None], Notice | None]
     ) -> Notice | None:
@@ -205,6 +232,8 @@ class SQLiteNoticeStore(NoticeStore):
                 changed = change(current)
                 if changed is None:
                     return current
+                if current is not None and changed.occurrence > current.occurrence:
+                    connection.execute(_KEEP_REPLACED, (changed.raised_at.isoformat(), key))
                 settled = only_settled(current, changed)
                 connection.execute(
                     f"INSERT INTO {NOTICES_TABLE} "

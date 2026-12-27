@@ -62,9 +62,11 @@ from cayu.storage._knowledge_validity_schema import (
 )
 from cayu.storage._model_policy_schema import SQLITE_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import (
+    EARLIER_NOTICES_REVISION,
     NOTICE_DETAILS_REVISION,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
+    SQLITE_EARLIER_NOTICES_DDL,
     SQLITE_NOTICE_DDL,
     SQLITE_NOTICE_DETAILS_ADDED_COLUMNS,
     SQLITE_NOTICE_DETAILS_DDL,
@@ -940,6 +942,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     CONTRADICTING_EVIDENCE_REVISION: SQLITE_CONTRADICTING_EVIDENCE_DDL,
     # What an event watcher waits for; its column is added by _MIGRATION_ADD_COLUMNS.
     EVENT_WATCHER_QUERY_REVISION: "",
+    # Each occurrence of a notice that a later one replaced.
+    EARLIER_NOTICES_REVISION: SQLITE_EARLIER_NOTICES_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

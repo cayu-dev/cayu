@@ -31,7 +31,8 @@ the reason, and the store the entry is in (``store_id``, the identity
 The notice store keeps each flag, with who acknowledged it and their reason, so an
 application needs no table of stale entries or of the notes on them. Read them with
 :func:`list_knowledge_flags` or, for exact revisions, :func:`current_knowledge_flags`. The
-limit is a notice's: raising a resolved flag again replaces its text and acknowledgement.
+limit is a notice's: raising a resolved flag again opens a new occurrence, and the one
+before it stays readable (``NoticeStore.list_earlier_notices``).
 
 A flag never changes the entry. Its title and text are shown to everyone who sees the
 inbox, so they should say what changed without copying private content.
