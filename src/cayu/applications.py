@@ -373,7 +373,6 @@ from cayu.resource_access import (
     ResourceSessionStream,
     runtime_stream_entrance,
 )
-from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime import _stranded_approval_denial as stranded
@@ -504,6 +503,7 @@ from cayu.runtime._session_run.checkpoint_replacement import (
     _replace_checkpoint_preserving_runtime_state,
 )
 from cayu.runtime._session_task_lifecycle import SessionTaskLifecycle
+from cayu.runtime._stored_approval import StoredApproval, failure_identity, require_continuable
 from cayu.runtime._task_execution_admission import verifier_aware_task_execution_outcome
 from cayu.runtime._task_store_operation_boundary import (
     raise_task_store_operation_failure,
@@ -9429,6 +9429,7 @@ class CayuApp(
         request: ToolApprovalRequest,
         *,
         participant_context: CollaborationAccessContext | None = None,
+        stored: StoredApproval | None = None,
     ) -> AsyncGenerator[Event, None]:
         if type(request) is not ToolApprovalRequest:
             raise TypeError("Runtime approval resolution requires a ToolApprovalRequest.")
@@ -9436,18 +9437,11 @@ class CayuApp(
         session = await self.session_store.load(request.session_id)
         if session is not None:
             await self._require_participant_execution(session, participant_context)
-        if replayed := await stranded.replay_stranded_denial(self, session, request):
+        if replayed := await stranded.replay_stranded_denial(self, session, request, stored):
             for event in replayed:
                 yield event
             return
-        approval_failure_identity = ApprovalTaskFailureIdentity(
-            approval_id=request.approval_id,
-            tool_round_id=request.tool_round_id,
-            tool_call_id=request.tool_call_id,
-            resolution_request_digest=(
-                approval_support.approval_resolution_request_digest(request)
-            ),
-        )
+        approval_failure_identity = failure_identity(request, stored)
         (
             task_id,
             task_session_instance_id,
@@ -9471,6 +9465,7 @@ class CayuApp(
                 session, participant_context=participant_context
             ):
                 yield event
+        await require_continuable(self, request, stored)
         try:
             deadline_plan = (
                 None
@@ -9480,7 +9475,7 @@ class CayuApp(
                 )
             )
         except ExecutionDeadlineExceeded as refusal:
-            if task_id is not None or request.decision is not ToolApprovalDecision.DENY:
+            if stored or task_id is not None or request.decision is not ToolApprovalDecision.DENY:
                 raise
             for event in await self._incomplete_recovery.deny_stranded_approval(
                 request,
@@ -9497,6 +9492,7 @@ class CayuApp(
         stream = self._recovery_coordinator.resolve_tool_approval(
             on_admitted=admission.observe,
             request=request,
+            stored=stored,
             participant_context=participant_context,
             task_id=task_id,
             before_mutation=lambda: self._require_continuation_recovery_execution(
@@ -9525,7 +9521,7 @@ class CayuApp(
                 ),
             ),
         )
-        denial = request if task_id is None else None  # see deny_when_stranded below
+        denial = None if stored or task_id else request  # see deny_when_stranded below
         del request
         stream = await self._resource_session_stream.restore(stream, session_id)
         # Time the continuation under the planned deadline; it is stored at admission.

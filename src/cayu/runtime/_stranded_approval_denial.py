@@ -26,6 +26,7 @@ from cayu.sessions.records import Session, SessionStatus
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.runtime._recovery_coordinator import RecoveryCoordinator
+    from cayu.runtime._stored_approval import StoredApproval
 
 
 def require_stranded_approval_review(
@@ -47,12 +48,19 @@ def require_stranded_approval_review(
 
 
 async def replay_stranded_denial(
-    app: CayuApp, session: Session | None, request: ToolApprovalRequest
+    app: CayuApp,
+    session: Session | None,
+    request: ToolApprovalRequest,
+    stored: StoredApproval | None,
 ) -> tuple[Event, ...] | None:
-    """Replay a denial that already ended its session, or ``None`` if it didn't."""
+    """Replay a denial that already ended its session, or ``None`` if it didn't.
+
+    A ``stored`` decision is still to be carried out, so it ended nothing.
+    """
 
     if (
-        session is None
+        stored is not None
+        or session is None
         or session.status is not SessionStatus.FAILED
         or request.decision is not ToolApprovalDecision.DENY
         or stranded_approval_denial(

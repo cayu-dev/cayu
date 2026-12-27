@@ -36,6 +36,7 @@ GATED_ENTRANCES = frozenset(
         "execute_participant_session_to_wait",
         "execute_producer_output",
         "execute_recovery",
+        "finish_tool_approval",
         "fork_session",
         "propose_tool_call",
         "propose_tool_call_once",

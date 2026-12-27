@@ -330,6 +330,11 @@ classified again rather than lost. A retry
 reuses the runtime's exactly-once approval resolution, so the protected call
 cannot run twice.
 
+When the process stops after the approval is stored and before the call starts,
+`app.finish_tool_approval` finishes that one call and creates no grant. A grant that is
+still `staged` is settled as above. Once the approval has expired, `finish_tool_approval`
+runs nothing, and repeating `approve_and_grant` is refused, as step 1 says.
+
 `prepare(approval, grant)` does steps 1 to 3 and returns the staged grant and
 the exact `approval_request` to submit with `app.resolve_tool_approval` in the
 same process; call `reconcile` afterward. The public resolution entrances refuse

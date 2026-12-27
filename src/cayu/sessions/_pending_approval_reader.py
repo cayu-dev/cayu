@@ -28,6 +28,9 @@ from cayu.vaults.redaction import SecretRedactor
 
 PENDING_TOOL_APPROVAL_CHECKPOINT_KEY = "pending_tool_approval"
 APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY = "approval_resolution_intent"
+# The redacted request of that decision, for finishing it after its process was lost. It is
+# outside the intent because a release that doesn't know it refuses a changed intent.
+APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY = "approval_resolution_request"
 
 
 def tool_round_secret_resolution_scope(

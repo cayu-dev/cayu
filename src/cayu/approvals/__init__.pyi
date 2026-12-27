@@ -193,6 +193,8 @@ from cayu.approvals.tools import (
 )
 from cayu.approvals.tools import ToolApprovalArgumentsRefused as ToolApprovalArgumentsRefused
 from cayu.approvals.tools import ToolApprovalDecision as ToolApprovalDecision
+from cayu.approvals.tools import ToolApprovalFinishRefusal as ToolApprovalFinishRefusal
+from cayu.approvals.tools import ToolApprovalFinishRefused as ToolApprovalFinishRefused
 from cayu.approvals.tools import (
     ToolApprovalProfileAdoptionRefused as ToolApprovalProfileAdoptionRefused,
 )

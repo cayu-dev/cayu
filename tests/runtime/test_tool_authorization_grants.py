@@ -425,6 +425,46 @@ def test_crash_after_approval_activates_on_reconcile(tmp_path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("decided", [True, False])
+def test_reconciling_after_the_expiry_keeps_the_grant_of_an_approval_decided_in_time(
+    tmp_path, decided
+) -> None:
+    class ForAMinute(GatedPolicy):
+        async def authorize(self, request):
+            asked = await super().authorize(request)
+            return asked.model_copy(update={"approval_expires_in_seconds": 60})
+
+    harness = Harness(
+        tmp_path, turns=_command_turn("call_1", ["ls"]), then=ForAMinute(), app_clock=True
+    )
+
+    async def scenario() -> None:
+        await harness.run("s1")
+        approval = await harness.approval("s1")
+        prepared = await harness.service.prepare(approval, _session_grant(expires_in_seconds=3600))
+        if decided:  # The caller leaves once its decision is stored, before the call starts.
+            stream = harness.app.resolve_tool_approval(prepared.approval_request)
+            async for event in stream:
+                if event.type == EventType.SESSION_RESUMED:
+                    break
+            await stream.aclose()
+        harness.clock.now += timedelta(minutes=2)
+
+        (grant,) = await harness.service.reconcile_staged()
+        if not decided:
+            assert grant.status is ToolAuthorizationGrantStatus.ABANDONED
+            return
+        assert grant.status is ToolAuthorizationGrantStatus.STAGED
+        async for _ in harness.app.resolve_tool_approval(prepared.approval_request):
+            pass
+        assert harness.tool.calls == [{"argv": ["ls"]}]
+        (grant,) = await harness.service.reconcile_staged()
+        assert grant.status is ToolAuthorizationGrantStatus.ACTIVE
+        assert grant.expires_at == prepared.grant.expires_at
+
+    asyncio.run(scenario())
+
+
 def test_policy_mandatory_controls_refuse_creation_and_default_sampled_rate(tmp_path) -> None:
     refused = Harness(
         tmp_path,

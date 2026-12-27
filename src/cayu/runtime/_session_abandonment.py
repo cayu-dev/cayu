@@ -493,6 +493,7 @@ _AT_REST_CHECKPOINT_KEYS = frozenset(
         # approval's own keys are the work.
         "pending_tool_approval_knowledge",
         "approval_resolution_knowledge",
+        "approval_resolution_request",
         # Its environments. A sandbox may be kept for a resume, but these keys can't say:
         # they stay when it is removed. Who ends a session for good frees it, or reads in the
         # events that it is gone (``_own_ending``). The rest is for recovery, which cleans up

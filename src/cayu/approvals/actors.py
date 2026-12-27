@@ -18,6 +18,7 @@ RESOLUTION_ACTOR_RESERVED_SUBJECT_PREFIX = "cayu:"
 
 
 EXPIRY_RESOLUTION_ACTOR_SUBJECT = "cayu:approval-expiry"
+RECOVERY_RESOLUTION_ACTOR_SUBJECT = "cayu:approval-recovery"
 
 #: A recovered call's terminal-event field naming who recovered it and why, as a digest.
 #: It is internal: public views never show it, so it binds the reason the secret-scope
@@ -100,6 +101,15 @@ def expiry_resolution_actor() -> ResolutionActor:
 
     return ResolutionActor(
         subject=EXPIRY_RESOLUTION_ACTOR_SUBJECT,
+        source=ResolutionActorSource.SYSTEM,
+    )
+
+
+def recovery_resolution_actor() -> ResolutionActor:
+    """The system actor that finishes a decision whose process was lost."""
+
+    return ResolutionActor(
+        subject=RECOVERY_RESOLUTION_ACTOR_SUBJECT,
         source=ResolutionActorSource.SYSTEM,
     )
 

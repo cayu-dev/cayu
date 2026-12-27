@@ -54,10 +54,29 @@ when the call's environment has a static secret scope: not with a vault, a crede
 proxy, or an environment factory that doesn't declare one. A denied call's event doesn't
 have its arguments. Keep your own copy of either if you must show it later.
 
-Also keep the `ToolApprovalRequest` until `app.resolve_tool_approval(...)` yields a
-`session.checkpointed` event whose payload has `cleared` true. If work stops after the
-decision is stored and before the tool starts, only an equal request finishes the call.
-The stream can end with `session.interrupted` in that state.
+A process can also die after the decision is stored and before the tool starts. Then the
+call waits, decided and not run, until you finish it. You don't need the request again:
+
+```python
+from cayu.approvals import ToolApprovalFinishRefused
+
+
+async def finish_approval(app, session_id, approval_id):
+    try:
+        async for event in app.finish_tool_approval(session_id, approval_id=approval_id):
+            ...
+    except ToolApprovalFinishRefused as refused:
+        return refused.refusal
+```
+
+It yields nothing when there is no stored decision to finish, and it never runs a call that
+may have started. It also refuses after a person stopped the session, and when the approval
+has expired by now, even though the person decided in time. An approval without an expiry
+can be finished however old the decision is, so decide yourself which ones still make sense.
+
+If the request holds a secret, or you close the stream early, only an equal
+`ToolApprovalRequest` finishes the call. Keep it then, until `app.resolve_tool_approval(...)`
+yields a `session.checkpointed` event whose payload has `cleared` true.
 
 ## Approval without a model turn
 

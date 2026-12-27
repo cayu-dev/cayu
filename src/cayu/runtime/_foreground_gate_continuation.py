@@ -203,9 +203,12 @@ def validate_gate_restoration_request(record, request, *, redactor) -> None:
 def _gate_request_projection(request, redactor):
     # A replacement deadline is applied before the decision; it is not part of it.
     projection = request.model_dump(mode="json", exclude={"review_reference", "execution_deadline"})
-    for field in ("metadata", "reason", "answer", "structured", "artifacts"):
+    for field in ("metadata", "reason", "answer", "structured", "artifacts", "resolved_by"):
         if field in projection:
             projection[field] = redactor.redact_json_values(projection[field])
+    if projection.get("resolved_by") is not None:
+        # Authorization state for in-process use; nothing after the claim reads it.
+        projection["resolved_by"]["claims"] = {}
     return projection
 
 
@@ -253,8 +256,13 @@ async def retain_gate_request(
     request: ToolApprovalRequest | UserInputResponse,
     redactor,
     policy_owner: ForegroundGatePolicyOwner,
+    finishing: bool = False,
 ) -> None:
-    """Retain accepted semantics before a child can be dispatched or paused."""
+    """Retain accepted semantics before a child can be dispatched or paused.
+
+    ``finishing`` continues a stored decision, under its own worker: what the first
+    resolution retained stays.
+    """
     kind = "approval" if isinstance(request, ToolApprovalRequest) else "input"
     action_id = (
         request.approval_id if isinstance(request, ToolApprovalRequest) else request.input_id
@@ -292,9 +300,12 @@ async def retain_gate_request(
             or current_profile.profile != profile.profile
         ):
             raise SessionRunFenced("Accepted resolution changed before retention.")
-        if existing is not None and existing != record:
+        kept = record
+        if finishing and existing is not None:
+            kept = {**record, "request": existing.get("request")}
+        if existing is not None and existing != kept:
             raise SessionRunFenced("Accepted delegated resolution has conflicting semantics.")
-        return SessionOperationPublication(checkpoint=source, operation_records={key: record})
+        return SessionOperationPublication(checkpoint=source, operation_records={key: kept})
 
     # Retain before the publication await: acknowledgement loss must not leave a
     # committed request without its live execution owner.

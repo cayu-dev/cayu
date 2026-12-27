@@ -421,12 +421,18 @@ def pending_action_checkpoint_metrics(
     # A wake, asleep or handed over to the shared pause, sets only its own bit:
     # it never counts as input a person is waited on for.
     wake = checkpoint.get("pending_wake") is not None or _checkpoint_wake_id(checkpoint) is not None
+    decided = (
+        checkpoint.get(pending_approval_reader.APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY)
+        is not None
+    )
     flags = (
         (1 if checkpoint.get("pending_tool_approval") is not None else 0)
         | (2 if checkpoint.get("pending_user_input") is not None and not wake else 0)
         | (4 if checkpoint.get("pending_tool_round") is not None else 0)
         | (8 if checkpoint.get("foreground_child_wait") is not None else 0)
         | (16 if wake else 0)
+        # An approval whose decision is stored: a process that starts looks for these.
+        | (32 if checkpoint.get("pending_tool_approval") is not None and decided else 0)
     )
     projected = {
         key: checkpoint[key]

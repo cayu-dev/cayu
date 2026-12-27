@@ -9,7 +9,7 @@ run keeps (``cayu.runtime._shared_allocation_operations``).
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -25,11 +25,14 @@ from cayu.runtime.application_lifecycle import _admitted_entrance, _tracked_entr
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.approvals.proposals import ToolCallPreview, ToolCallProposalOutcome
+    from cayu.collaboration.access import CollaborationAccessContext
     from cayu.environments.shared_allocations import (
         SharedAllocationPage,
         SharedAllocationRelease,
         SharedAllocationReleaseMode,
     )
+    from cayu.events import Event
+    from cayu.runtime.loop_policies import LoopPolicy
     from cayu.sessions.invocation import InvocationOriginClaim
     from cayu.tools.exposure import ToolCapabilityCeiling
 
@@ -286,6 +289,57 @@ class WorkflowEntrances:
         from cayu.runtime._tool_call_proposal_reader import read_tool_call_proposal
 
         return await read_tool_call_proposal(self, session_id)
+
+    @_admitted_entrance
+    async def finish_tool_approval(
+        self: CayuApp,
+        session_id: str,
+        *,
+        approval_id: str,
+        task_worker_id: str | None = None,
+        task_handoff_id: str | None = None,
+        loop_policies: Iterable[LoopPolicy] = (),
+        context: CollaborationAccessContext | None = None,
+    ) -> AsyncIterator[Event]:
+        """Carry out a stored decision whose process was lost before the call started.
+
+        ``resolve_tool_approval`` stores its request beside the decision, without the
+        actor's claims and without fields that hold a secret, until the approval closes.
+        This continues it from there as an equal request would, so the application doesn't
+        have to keep the request. It recovers the session first when its owner is lost,
+        except for a session attached to a task: recover that one, then pass its
+        ``task_worker_id`` and ``task_handoff_id`` as for ``resolve_tool_approval``.
+
+        It yields nothing when the approval has no stored decision or already closed.
+        ``SessionExecutionInProgress`` says that its owner may still be working.
+        ``ToolApprovalFinishRefused`` leaves everything as it is, and its ``refusal``
+        says why: something other than recovery stopped the session, a call may have
+        started, the approval has expired by now although the person approved in time,
+        the request held a secret, or the request had ``loop_policies``, which only the
+        caller can pass again. A changed tool or policy is refused as for any resolution.
+
+        The age of an approval without an expiry isn't checked; when to call is the
+        application's choice. ``resolved_by`` on the events stays the person who
+        decided, and ``session.resumed`` names ``cayu:approval-recovery`` in
+        ``finished_by``.
+        """
+        from cayu.runtime._stored_approval import finish_tool_approval
+
+        private_session_id = await self._resolve_public_session_id(session_id)
+        stream = finish_tool_approval(
+            self,
+            private_session_id,
+            approval_id=await self._resolve_public_action_linkage(
+                session_id=private_session_id, value=approval_id, field_name="approval_id"
+            ),
+            task_worker_id=task_worker_id,
+            task_handoff_id=task_handoff_id,
+            loop_policies=tuple(loop_policies),
+            context=context,
+        )
+        async with aclosing(stream) as events:
+            async for event in events:
+                yield await self._project_emitted_event_for_public_api(event)
 
     @_tracked_entrance
     async def preview_tool_call(

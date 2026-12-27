@@ -107,6 +107,8 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "TieredApprovalPolicy": ("cayu.approvals.business", "TieredApprovalPolicy"),
     "ToolApprovalArgumentsRefused": ("cayu.approvals.tools", "ToolApprovalArgumentsRefused"),
     "ToolApprovalDecision": ("cayu.approvals.tools", "ToolApprovalDecision"),
+    "ToolApprovalFinishRefusal": ("cayu.approvals.tools", "ToolApprovalFinishRefusal"),
+    "ToolApprovalFinishRefused": ("cayu.approvals.tools", "ToolApprovalFinishRefused"),
     "ToolApprovalProfileAdoptionRefused": (
         "cayu.approvals.tools",
         "ToolApprovalProfileAdoptionRefused",
@@ -309,6 +311,8 @@ PUBLIC_NAMES = [
     "TieredApprovalPolicy",
     "ToolApprovalArgumentsRefused",
     "ToolApprovalDecision",
+    "ToolApprovalFinishRefusal",
+    "ToolApprovalFinishRefused",
     "ToolApprovalProfileAdoptionRefused",
     "ToolApprovalRecoveryOutcome",
     "ToolApprovalRecoveryRequest",

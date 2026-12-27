@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 import cayu.runtime._execution_profile_continuation as execution_profile_continuation
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
+from cayu.approvals import TOOL_APPROVAL_GATE_METADATA_KEY
 from cayu.approvals.tools import (
     ResolutionActor,
     ResolutionActorSource,
@@ -17,10 +19,12 @@ from cayu.approvals.tools import (
     ToolApprovalProfileAdoptionRefused,
     ToolApprovalRequest,
 )
+from cayu.context.base import ContextPolicy, MessageWindowContextPolicy
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.providers.base import ModelRequest, ModelStreamEvent
+from cayu.runtime._approval_refusal import approval_refusal
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
     EXECUTION_PROFILE_METADATA_KEY,
@@ -39,6 +43,8 @@ from cayu.sessions.requests import RunRequest
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
+
+NOW = datetime(2026, 3, 2, 12, tzinfo=UTC)
 
 
 class _FileBug(Tool):
@@ -131,9 +137,14 @@ def _app(
     tool: _FileBug | None = None,
     tool_policy: ToolPolicy | None = None,
     profile_policy: ExecutionProfilePolicy | None = None,
+    context_policy: ContextPolicy | None = None,
+    **options,
 ) -> CayuApp:
     app = CayuApp(
-        session_store=store, execution_profile_policy=profile_policy, enable_logging=False
+        session_store=store,
+        execution_profile_policy=profile_policy,
+        enable_logging=False,
+        **options,
     )
     app.register_provider(
         _Reporter(),
@@ -143,6 +154,7 @@ def _app(
         AgentSpec(name="reporter", model="fake-model", system_prompt="File bugs."),
         tools=[tool or _FileBug()],
         tool_policy=tool_policy or _AskFirst(),
+        context_policy=context_policy,
     )
     return app
 
@@ -506,12 +518,13 @@ class _StopBeforeDispatch(InMemorySessionStore):
 
     invocation_lifecycle_command_version = 1
 
-    def __init__(self) -> None:
+    def __init__(self, before: EventType = EventType.TOOL_CALL_STARTED) -> None:
         super().__init__()
         self.stopped = False
+        self.before = before
 
     async def append_events(self, session_id, events):
-        if not self.stopped and any(e.type == EventType.TOOL_CALL_STARTED for e in events):
+        if not self.stopped and any(e.type == self.before for e in events):
             self.stopped = True
             raise ConnectionError("the process stopped before the approved call was dispatched")
         await super().append_events(session_id, events)
@@ -555,6 +568,126 @@ def test_a_retried_edit_is_checked_with_the_arguments_its_claim_pinned(monkeypat
             )
         )
     assert tool.calls == []
+
+
+class _AskForAMinute(_AskFirst):
+    def __init__(self, decision=ToolPolicyDecision.REQUIRE_APPROVAL, gate: str = "bugs") -> None:
+        super().__init__(decision)
+        self._gate = gate
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name=f"tests:ask-for-a-minute:{self._gate}",
+            behavior_version=self._decision.value,
+            implementation_version="1",
+        )
+
+    async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
+        if self._decision is not ToolPolicyDecision.REQUIRE_APPROVAL:
+            return ToolPolicyResult(decision=self._decision)
+        return ToolPolicyResult(
+            decision=self._decision,
+            approval_expires_in_seconds=60,
+            metadata={TOOL_APPROVAL_GATE_METADATA_KEY: self._gate},
+        )
+
+
+# What the next version's policy says of the paused call, and whether that lets it run.
+_NEXT_POLICIES = {
+    "denies": (_AskForAMinute(ToolPolicyDecision.DENY), False),
+    "allows": (_AskForAMinute(ToolPolicyDecision.ALLOW), True),
+    "asks for the same approval": (_AskForAMinute(gate="bugs"), True),
+    "asks for another approval": (_AskForAMinute(gate="releases"), False),
+}
+
+
+@pytest.mark.parametrize("policy", _NEXT_POLICIES)
+@pytest.mark.parametrize(
+    ("decided", "decided_late", "asked_late"),
+    [
+        ("approve", False, False),
+        ("approve", False, True),
+        ("approve", True, True),
+        ("deny", False, False),
+        ("deny", False, True),
+        ("deny", True, True),
+    ],
+)
+def test_a_stored_decision_is_adopted_the_same_before_and_after_its_expiry(
+    monkeypatch, decided, decided_late, asked_late, policy
+) -> None:
+    now = [NOW]
+    store = _StopBeforeDispatch(before=EventType.SESSION_RESUMED)
+    _use_cayu(monkeypatch, "0.15.0")
+    original = _app(store, tool_policy=_AskForAMinute(), clock=lambda: now[0])
+    decision = _approve(asyncio.run(_pause(original))).model_copy(
+        update={"decision": ToolApprovalDecision(decided)}
+    )
+    now[0] += timedelta(minutes=2 * decided_late)
+    asyncio.run(_collect(original.resolve_tool_approval(decision)))
+    assert store.stopped
+    asyncio.run(original.drain_background_interruptions())
+    now[0] = NOW + timedelta(minutes=3 * asked_late)
+    runs = decided == "approve" and not decided_late
+
+    # A change that running the call never reads doesn't refuse it, as long as it would run.
+    shorter = _app(
+        store,
+        tool_policy=_AskForAMinute(),
+        clock=lambda: now[0],
+        context_policy=MessageWindowContextPolicy(max_messages=80),
+    )
+    refusal = asyncio.run(approval_refusal(shorter, asyncio.run(store.load("bug-report"))))
+    assert (refusal is None) is not decided_late
+
+    _use_cayu(monkeypatch, "0.16.0")
+    next_policy, covered = _NEXT_POLICIES[policy]
+    tool = _FileBug()
+    upgraded = _app(
+        store,
+        tool=tool,
+        tool_policy=next_policy,
+        profile_policy=_AdoptExplicitRequests(),
+        clock=lambda: now[0],
+    )
+    again = upgraded.resolve_tool_approval(
+        decision.model_copy(update={"profile_adoption": _intent()})
+    )
+    if runs and not covered:
+        with pytest.raises(ToolApprovalProfileAdoptionRefused):
+            asyncio.run(_collect(again))
+        assert tool.calls == [] and _still_pending(store)
+        return
+    events = asyncio.run(_collect(again))
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    assert tool.calls == ([{"title": "Crash on save"}] if runs else [])
+
+
+def test_a_decision_that_came_late_stays_late_when_the_clock_is_set_back(monkeypatch) -> None:
+    now = [NOW]
+    store = InMemorySessionStore()
+    _use_cayu(monkeypatch, "0.15.0")
+    original = _app(store, tool_policy=_AskForAMinute(), clock=lambda: now[0])
+    approval = _approve(asyncio.run(_pause(original)), profile_adoption=_intent())
+    now[0] += timedelta(minutes=2)
+
+    class SetsTheClockBack(_AdoptExplicitRequests):
+        async def decide(self, request):
+            now[0] = NOW
+            return await super().decide(request)
+
+    _use_cayu(monkeypatch, "0.16.0")
+    tool = _FileBug()
+    upgraded = _app(
+        store,
+        tool=tool,
+        tool_policy=_AskForAMinute(ToolPolicyDecision.DENY),
+        profile_policy=SetsTheClockBack(),
+        clock=lambda: now[0],
+    )
+    asyncio.run(_collect(upgraded.resolve_tool_approval(approval)))
+    assert now[0] == NOW and tool.calls == []
 
 
 @pytest.mark.parametrize("claimed_before_upgrade", [False, True])

@@ -17,14 +17,17 @@ from cayu.execution_profiles import (
     changed_execution_profile_components,
     execution_profile_egress_authority_change,
 )
-from cayu.runtime._approval_support import pending_approval_expired
+from cayu.runtime._approval_support import decided_too_late
 from cayu.runtime._execution_profile_comparison import (
     ComparedSessionNotFound,
     SessionExecutionProfileUnavailable,
     SessionRegistrationMissing,
 )
 from cayu.runtime._pending_profile_adoption import approval_deferred_component_classes
-from cayu.sessions._pending_approval_reader import pending_approval_from_checkpoint
+from cayu.sessions._pending_approval_reader import (
+    approval_resolution_intent_from_checkpoint,
+    pending_approval_from_checkpoint,
+)
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -66,9 +69,8 @@ async def approval_refusal(app: CayuApp, session: Session) -> str | None:
     )
     if not changed:
         return None
-    approval = pending_approval_from_checkpoint(
-        await app.session_store.load_checkpoint(session_id), redactor=app._secret_redactor
-    )
+    checkpoint = await app.session_store.load_checkpoint(session_id)
+    approval = pending_approval_from_checkpoint(checkpoint, redactor=app._secret_redactor)
     if approval is None:
         # It was settled after the caller read that it waits.
         return None
@@ -85,7 +87,8 @@ async def approval_refusal(app: CayuApp, session: Session) -> str | None:
         return None
     agent = app._get_registered_agent(compared.session.agent_name)
     # Approving an expired approval denies it, and a denial defers no class.
-    if not pending_approval_expired(approval, app._clock()) and approval_deferred_component_classes(
+    intent = approval_resolution_intent_from_checkpoint(checkpoint, redactor=app._secret_redactor)
+    if not decided_too_late(approval, intent, app._clock()) and approval_deferred_component_classes(
         approval, agent
     ).issuperset(changed):
         return None

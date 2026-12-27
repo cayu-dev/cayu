@@ -168,8 +168,14 @@ async def _lost_its_owner(app: CayuApp, session: Session) -> bool:
 
     if session.status in {SessionStatus.PENDING, SessionStatus.RUNNING}:
         return True
+    return await recovery_stop_type(app, session) == _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
+
+
+async def recovery_stop_type(app: CayuApp, session: Session) -> str | None:
+    """How recovery stopped the session, or None when something else did, or nothing."""
+
     if session.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}:
-        return False
+        return None
     # The checkpoint holds the stop until its event is published.
     checkpoint = await app.session_store.load_checkpoint(session.id) or {}
     stop = checkpoint.get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
@@ -181,11 +187,9 @@ async def _lost_its_owner(app: CayuApp, session: Session) -> bool:
             )
         if session.id in latest:
             stop = latest[session.id].event.payload
-    return (
-        type(stop) is dict
-        and stop.get("recovered") is True
-        and stop.get("interruption_type") == _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
-    )
+    if type(stop) is not dict or stop.get("recovered") is not True:
+        return None
+    return stop.get("interruption_type")
 
 
 async def _takeover_claimed(app: CayuApp, session_id: str) -> bool:

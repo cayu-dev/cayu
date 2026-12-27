@@ -35,7 +35,6 @@ from cayu._task_wait import (
 )
 from cayu._validation import (
     canonical_durable_json_bytes,
-    copy_durable_metadata,
     copy_durable_record,
     copy_json_value,
 )
@@ -55,7 +54,6 @@ from cayu.approvals.review import (
     require_current_review,
     require_review_authority,
 )
-from cayu.approvals.revisions import APPROVAL_REVISION_METADATA_KEY
 from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
@@ -65,7 +63,6 @@ from cayu.approvals.tools import (
     ToolApprovalRecoveryRequest,
     ToolApprovalRequest,
     ToolPolicyEvidence,
-    expiry_resolution_actor,
     resolution_actor_payload,
 )
 from cayu.approvals.user_input import (
@@ -322,6 +319,7 @@ from cayu.runtime._session_finalization import (
     _recovery_task_event,
 )
 from cayu.runtime._session_preparation import _require_native_structured_output_support
+from cayu.runtime._stored_approval import StoredApproval, resolution_digest
 from cayu.runtime._stranded_approval_denial import require_stranded_approval_review
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import (
@@ -2202,10 +2200,12 @@ class RecoveryCoordinator:
         after_admission: SettleAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
         participant_context: CollaborationAccessContext | None = None,
+        stored: StoredApproval | None = None,
     ) -> AsyncGenerator[Event, None]:
         with self._session_control.active_control_ownership(request.session_id):
             owned = self._resolve_tool_approval_owned(
                 request,
+                stored=stored,
                 participant_context=participant_context,
                 task_id=task_id,
                 before_mutation=before_mutation,
@@ -2230,6 +2230,7 @@ class RecoveryCoordinator:
         on_admitted: Callable[[Session], None] | None = None,
         foreground_gate: GateReplay | None = None,
         participant_context: CollaborationAccessContext | None = None,
+        stored: StoredApproval | None = None,
     ) -> AsyncGenerator[Event, None]:
         loaded_session = await self._session_store.load(request.session_id)
         if loaded_session is None:
@@ -2245,9 +2246,7 @@ class RecoveryCoordinator:
                 "tool_call_id": request.tool_call_id,
                 "tool_round_id": request.tool_round_id,
                 "requested_decision": request.decision.value,
-                "resolution_request_digest": (
-                    approval_support.approval_resolution_request_digest(request)
-                ),
+                "resolution_request_digest": resolution_digest(request, foreground_gate, stored),
             }
             if close_receipt.kind != "approval-close" or any(
                 close_receipt.intent.get(key) != value for key, value in expected_identity.items()
@@ -2318,13 +2317,9 @@ class RecoveryCoordinator:
             checkpoint,
             redactor=self._secret_redactor,
         )
-        resolution_request_digest = (
-            approval_support.approval_resolution_request_digest(request)
-            if foreground_gate is None
-            else foreground_gate.resolution_digest
-        )
+        resolution_request_digest = resolution_digest(request, foreground_gate, stored)
         can_create_resolution_intent = True
-        candidate_decision = request.decision
+        candidate_decision, received_at = request.decision, self._clock()
         candidate_requested_at: datetime | None = None
         candidate_outcomes: dict[str, runtime_records.ToolCallOutcome] = {}
         try:
@@ -2343,10 +2338,7 @@ class RecoveryCoordinator:
                 approval=candidate_approval,
             )
             if (
-                approval_support.pending_approval_expired(
-                    candidate_approval,
-                    self._clock(),
-                )
+                approval_support.decided_too_late(candidate_approval, candidate_intent, received_at)
                 and not candidate_history.has_granted_activity
             ):
                 candidate_decision = ToolApprovalDecision.DENY
@@ -2499,13 +2491,16 @@ class RecoveryCoordinator:
                 and self._human_review_policy is not None
             ):
                 raise HumanReviewConflict()
-            self._require_human_review_decision(
-                request.review_reference,
-                _current_session,
-                checkpoint,
-                denying=request.decision is ToolApprovalDecision.DENY,
-                accepted_request=accepted_request,
-            )
+            if stored is not None:
+                stored.require_claimable(loaded_session, checkpoint, self)
+            else:
+                self._require_human_review_decision(
+                    request.review_reference,
+                    _current_session,
+                    checkpoint,
+                    denying=request.decision is ToolApprovalDecision.DENY,
+                    accepted_request=accepted_request,
+                )
             claimed_checkpoint = _checkpoint_with_legacy_approval_round(
                 checkpoint,
                 approval=pending_approval,
@@ -2547,6 +2542,8 @@ class RecoveryCoordinator:
             if current_intent is not None:
                 claimed_intent = current_intent
                 decision_admitted = accepted_request
+                if accepted_request and stored is None and foreground_gate is None:
+                    claimed_checkpoint = StoredApproval.keep(claimed_checkpoint, request, self)
                 if foreground_gate is not None:
                     claimed_checkpoint = foreground_gate.select(
                         _current_session, claimed_checkpoint
@@ -2560,7 +2557,8 @@ class RecoveryCoordinator:
                 claimed_checkpoint,
                 approval=pending_approval,
                 decision=intent_decision,
-                pause_resolved_at=self._clock(),
+                # Never before the time it was checked at, should the clock be set back.
+                pause_resolved_at=max(received_at, self._clock()),
                 resolution_request_digest=resolution_request_digest,
                 redactor=self._secret_redactor,
                 reviewed_approval_digest=(
@@ -2574,6 +2572,7 @@ class RecoveryCoordinator:
                 approved_arguments=approved_arguments,
                 knowledge_coverage=covered,
             )
+            claimed_checkpoint = StoredApproval.keep(claimed_checkpoint, request, self)
             claimed_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
                 claimed_checkpoint,
                 redactor=self._secret_redactor,
@@ -2650,6 +2649,7 @@ class RecoveryCoordinator:
             approval_retry_conflict=claimed_intent is not None and not decision_admitted,
             invocation_context=invocation_context,
             foreground_gate=foreground_gate,
+            stored=stored,
             model_continuation_check=model_continuation_check,
             tool_completion=(
                 None if profile_adoption is None else profile_adoption.configuration.tool_completion
@@ -4956,6 +4956,7 @@ class RecoveryCoordinator:
         recovery_closure_only: bool = False,
         invocation_context: InvocationContext | None = None,
         foreground_gate: GateReplay | None = None,
+        stored: StoredApproval | None = None,
         participant_context: CollaborationAccessContext | None = None,
         model_continuation_check: Callable[[str], Awaitable[None]] | None = None,
         tool_completion: ToolCompletionPolicy | None = None,
@@ -4984,11 +4985,7 @@ class RecoveryCoordinator:
         round_owner: DurableToolRound | None = None
         expired = False
         original_resolution_decision = request.decision
-        resolution_request_digest = (
-            approval_support.approval_resolution_request_digest(request)
-            if foreground_gate is None
-            else foreground_gate.resolution_digest
-        )
+        resolution_request_digest = resolution_digest(request, foreground_gate, stored)
         deferred_messages = (
             []
             if deferred_messages is None
@@ -5076,38 +5073,11 @@ class RecoveryCoordinator:
             # already has granted or executed activity was authorized
             # in-window before a crash, so coercing it to a denial would
             # contradict the recorded grant (and trip validate_retry_decision).
-            if (
-                enforce_expiry
-                and approval_support.pending_approval_expired(pending_approval, self._clock())
-                and not history.has_granted_activity
-            ):
-                expired = True
-                # Captured before the coercion below replaces them on the request.
-                requested_decision = request.decision
-                triggered_by = request.resolved_by
-                assert pending_approval.expires_at is not None
-                expired_at_iso = pending_approval.expires_at.isoformat()
-                # The revision belongs to the original request, not the expiry denial.
-                denial_metadata = copy_durable_metadata(request.metadata)
-                denial_metadata.pop(APPROVAL_REVISION_METADATA_KEY, None)
-                request = ToolApprovalRequest(
-                    session_id=request.session_id,
-                    task_worker_id=request.task_worker_id,
-                    task_handoff_id=request.task_handoff_id,
-                    approval_id=request.approval_id,
-                    tool_round_id=request.tool_round_id,
-                    tool_call_id=request.tool_call_id,
-                    decision=ToolApprovalDecision.DENY,
-                    reason=f"Tool approval expired at {expired_at_iso}.",
-                    metadata=denial_metadata,
-                    resolved_by=expiry_resolution_actor(),
-                    max_steps=request.max_steps,
-                    limits=request.limits,
-                    budget_limits=request.budget_limits,
-                    retry_policy=request.retry_policy,
-                    structured_output=request.structured_output,
-                    thinking=request.thinking,
-                    loop_policies=request.loop_policies,
+            if enforce_expiry and not history.has_granted_activity:
+                # Captured before the expiry's denial replaces them on the request.
+                requested_decision, triggered_by = request.decision, request.resolved_by
+                request, expired = approval_support.accepted_resolution(
+                    request, pending_approval, claimed_resolution_intent, self._clock()
                 )
             approval_support.validate_retry_decision(
                 history=history,
@@ -5207,6 +5177,7 @@ class RecoveryCoordinator:
                     request=request,
                     redactor=self._secret_redactor,
                     policy_owner=self._foreground_gate_policy_owner,
+                    finishing=stored is not None,
                 )
             # Recovered terminals run hooks and projection against the materialized
             # environment, including any artifact store supplied by its factory.
@@ -5259,6 +5230,7 @@ class RecoveryCoordinator:
                         approval=pending_approval,
                         decision=request.decision,
                         resolved_by=request.resolved_by,
+                        finishing=stored is not None,
                         expired=expired,
                         reason=public_resolution_audit_fields(
                             secret_resolution_scope=invocation_secrets.continuation_secret_resolution_scope(
@@ -5294,7 +5266,9 @@ class RecoveryCoordinator:
                                     if pending_approval.execution_profile_fingerprint is not None
                                     else {}
                                 ),
-                                "expires_at": expired_at_iso,
+                                "expires_at": cast(
+                                    "datetime", pending_approval.expires_at
+                                ).isoformat(),
                                 "requested_decision": requested_decision.value,
                                 "resolved_by": resolved_by_payload,
                                 "triggered_by": resolution_actor_payload(triggered_by),
@@ -5482,9 +5456,7 @@ class RecoveryCoordinator:
             restarted_staged_ids = await round_owner.fence_restarted_continuation(
                 recorded_ids=set(recorded_outcomes),
                 planned_calls=pending_round_tool_calls,
-                resume_undispatched_siblings=(
-                    foreground_gate is not None and pause_secret_resolution_scope == "static"
-                ),
+                resume_undispatched_siblings=pause_secret_resolution_scope == "static",
             )
 
             # The fork's tool-call limit as it is now, for calls planned before the pause.

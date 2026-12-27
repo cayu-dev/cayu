@@ -527,6 +527,7 @@ class ToolAuthorizationGrantService:
         approval was being published concurrently and the grant stays staged.
         """
 
+        from cayu.runtime._approval_support import decided_too_late
         from cayu.runtime._session_queries import query_all_event_records
         from cayu.sessions import _pending_approval_reader as pending_approval_reader
 
@@ -583,7 +584,8 @@ class ToolAuthorizationGrantService:
         if pending is None or pending.approval_id != origin.approval_id:
             # The approval left the checkpoint without a durable grant decision.
             return "approval_unavailable", None
-        if pending.expires_at is not None and self._clock() >= pending.expires_at:
+        intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(checkpoint)
+        if decided_too_late(pending, intent, self._clock()):
             return "approval_expired", None
         return "pending", None
 

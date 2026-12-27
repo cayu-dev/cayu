@@ -11,7 +11,11 @@ from cayu._validation import (
     copy_durable_metadata,
     copy_durable_record,
 )
-from cayu.approvals.revisions import validate_approval_revision_metadata
+from cayu.approvals.actors import expiry_resolution_actor, recovery_resolution_actor
+from cayu.approvals.revisions import (
+    APPROVAL_REVISION_METADATA_KEY,
+    validate_approval_revision_metadata,
+)
 from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
@@ -188,6 +192,13 @@ def approved_arguments_for_call(
     return copy_durable_json_value(intent.approved_arguments.arguments, "approved_arguments")
 
 
+# Two requests that agree in these are equal: the second one is accepted as a retry of the
+# first, whatever its other fields say. ``_stored_approval`` has a rule for each of those.
+RESOLUTION_DIGEST_FIELDS = frozenset(
+    {"review_reference", "decision", "arguments", "reason", "metadata", "resolved_by"}
+)
+
+
 def approval_resolution_request_digest(request: ToolApprovalRequest) -> str:
     """Bind retry-visible audit input without copying it into checkpoint state."""
 
@@ -197,14 +208,7 @@ def approval_resolution_request_digest(request: ToolApprovalRequest) -> str:
         request.model_dump(
             mode="json",
             # Absent approved arguments are excluded, so earlier digests hold.
-            include={
-                "review_reference",
-                "decision",
-                "arguments",
-                "reason",
-                "metadata",
-                "resolved_by",
-            },
+            include=set(RESOLUTION_DIGEST_FIELDS),
         )
     )
 
@@ -579,6 +583,7 @@ async def checkpoint_without_pending_approval(
     copied = {} if checkpoint is None else copy_durable_json_value(checkpoint, "checkpoint")
     copied.pop(pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY, None)
     copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY, None)
+    copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY, None)
     return copied
 
 
@@ -635,6 +640,7 @@ def checkpoint_without_exact_pending_approval(
     )
     copied.pop(pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
     copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY, None)
+    copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY, None)
     return copied
 
 
@@ -655,6 +661,7 @@ def checkpoint_without_exact_pending_approval_round(
     )
     copied.pop(pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
     copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY, None)
+    copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY, None)
     copied.pop(pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY)
     return copied
 
@@ -730,6 +737,7 @@ def resumed_event(
     resolved_by: ResolutionActor | None = None,
     expired: bool = False,
     reason: str | None = None,
+    finishing: bool = False,
 ) -> Event:
     event = Event(
         type=EventType.SESSION_RESUMED,
@@ -751,6 +759,11 @@ def resumed_event(
                 else {}
             ),
             "resolved_by": resolution_actor_payload(resolved_by),
+            **(
+                {"finished_by": resolution_actor_payload(recovery_resolution_actor())}
+                if finishing
+                else {}
+            ),
             "expired": expired,
             "reason": reason,
             **release_event_fields(release_identity),
@@ -1066,6 +1079,60 @@ def _validated_staged_terminal_ids(
                 )
         staged_ids.add(staged.tool_call_id)
     return staged_ids
+
+
+def decided_too_late(
+    approval: PendingToolApproval,
+    intent: pending_approval_reader.ApprovalResolutionIntent | None,
+    now: datetime,
+) -> bool:
+    """Whether a decision on ``approval`` is the expiry's denial.
+
+    A stored decision is judged at its own time, never at the clock of whoever asks again.
+    ``now`` is for one that isn't stored yet, or was stored without its time.
+    """
+
+    decided_at = None if intent is None else intent.pause_resolved_at
+    return pending_approval_expired(approval, decided_at or now)
+
+
+def accepted_resolution(
+    request: ToolApprovalRequest,
+    approval: PendingToolApproval,
+    intent: pending_approval_reader.ApprovalResolutionIntent | None,
+    now: datetime,
+) -> tuple[ToolApprovalRequest, bool]:
+    """What the round carries out for ``request``, and whether that is the expiry's denial.
+
+    Every repeat gets the answer of the first one (``decided_too_late``).
+    """
+
+    if not decided_too_late(approval, intent, now):
+        return request, False
+    assert approval.expires_at is not None
+    # The revision belongs to the original request, not the expiry denial.
+    metadata = copy_durable_metadata(request.metadata)
+    metadata.pop(APPROVAL_REVISION_METADATA_KEY, None)
+    denial = ToolApprovalRequest(
+        session_id=request.session_id,
+        task_worker_id=request.task_worker_id,
+        task_handoff_id=request.task_handoff_id,
+        approval_id=request.approval_id,
+        tool_round_id=request.tool_round_id,
+        tool_call_id=request.tool_call_id,
+        decision=ToolApprovalDecision.DENY,
+        reason=f"Tool approval expired at {approval.expires_at.isoformat()}.",
+        metadata=metadata,
+        resolved_by=expiry_resolution_actor(),
+        max_steps=request.max_steps,
+        limits=request.limits,
+        budget_limits=request.budget_limits,
+        retry_policy=request.retry_policy,
+        structured_output=request.structured_output,
+        thinking=request.thinking,
+        loop_policies=request.loop_policies,
+    )
+    return denial, True
 
 
 def approval_resolution_history(

@@ -8,6 +8,8 @@ from functools import partial
 
 import pytest
 import tests.core.test_tool_approval_profile_adoption as profile_adoption_tests
+from tests.core.test_finish_tool_approval import _Factory
+from tests.core.test_foreground_subagent_recovery import _identity
 from tests.core.test_tool_approval_profile_adoption import (
     _AdoptExplicitRequests,
     _app,
@@ -22,7 +24,9 @@ from tests.core.test_tool_approval_profile_adoption import (
 )
 
 from cayu.applications import CayuApp
+from cayu.approvals import ToolApprovalProfileAdoptionRefused
 from cayu.approvals.tools import ToolApprovalDecision
+from cayu.environments import EnvironmentSpec
 from cayu.events import EventType
 from cayu.execution_profiles import (
     EXECUTION_PROFILE_FINGERPRINT_FIELD,
@@ -31,9 +35,11 @@ from cayu.execution_profiles import (
 from cayu.providers.base import ModelStreamEvent
 from cayu.runtime._tool_round_staging import _ToolRoundPublicationCoordinator
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
+from cayu.sessions import PendingActionQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
 from cayu.storage.sqlite import SQLiteSessionStore
+from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
 
 FINGERPRINT = EXECUTION_PROFILE_FINGERPRINT_FIELD
 NOW = datetime(2026, 10, 1, tzinfo=UTC)
@@ -230,38 +236,129 @@ def test_a_refused_adoption_in_between_breaks_no_link(monkeypatch, tmp_path, ref
     asyncio.run(scenario())
 
 
-def _two_calls(request):
+def _two_calls(request, calls=("a", "b")):
     if any(message.role == "tool" for message in request.messages):
         return [ModelStreamEvent.text_delta("Filed."), ModelStreamEvent.completed()]
     return [
         *(
             ModelStreamEvent.tool_call(id=f"call-{n}", name="file_bug", arguments={"title": n})
-            for n in ("a", "b")
+            for n in calls
         ),
         ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
     ]
 
 
-@pytest.mark.parametrize("version", ["0.15.0", "0.15.1"])
-@pytest.mark.parametrize("lost_again", [False, True])
-def test_a_round_that_was_half_run_is_finished_by_a_repeat(
-    monkeypatch, tmp_path, version, lost_again
+_ENDED = (EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED, EventType.TOOL_CALL_BLOCKED)
+
+
+async def _half_run(monkeypatch, app, request) -> None:
+    with monkeypatch.context() as patched:
+        staged = _ToolRoundPublicationCoordinator._record_durable_stage
+
+        def lose(self, stored):
+            staged(self, stored)
+            raise ConnectionError("the process stopped after the first call was staged")
+
+        patched.setattr(_ToolRoundPublicationCoordinator, "_record_durable_stage", lose)
+        await _collect(app.resolve_tool_approval(request))
+
+
+class _ByTitle(_AskFirst):
+    """Asks about every call, except for the titles that have an answer of their own."""
+
+    def __init__(self, **answers) -> None:
+        super().__init__()
+        self._answers = answers
+
+    @property
+    def execution_profile_identity(self):
+        named = super().execution_profile_identity
+        return named.model_copy(update={"behavior_version": repr(self._answers)})
+
+    async def authorize(self, request):
+        return self._answers.get(request.arguments["title"]) or await super().authorize(request)
+
+
+REFUSED = ToolPolicyResult(decision=ToolPolicyDecision.DENY, reason="Not this one.")
+ASKS_ANOTHER = ToolPolicyResult(
+    decision=ToolPolicyDecision.REQUIRE_APPROVAL, metadata={"desk": "treasury"}
+)
+
+
+def test_a_repeat_starts_only_the_calls_that_the_approval_was_about(monkeypatch, tmp_path) -> None:
+    store, tool = _store("sqlite", tmp_path), _FileBug()
+
+    async def scenario():
+        three = staticmethod(partial(_two_calls, calls=("a", "b", "c")))
+        monkeypatch.setattr(_Reporter, "_respond", three)
+        app = _app(store, tool=tool, tool_policy=_ByTitle(b=REFUSED))
+        request = _approve(await _pause(app))
+        page = await store.query_pending_actions(PendingActionQuery(session_id="bug-report"))
+        shown = [call.on_grant for call in page.actions[0].approval_calls]
+        assert shown == ["eligible", "denied", "eligible"]
+        await _half_run(monkeypatch, app, request)
+        assert tool.calls == [{"title": "a"}]
+
+        app = _app(store, tool=tool, tool_policy=_ByTitle(b=REFUSED))
+        events = await _collect(app.resolve_tool_approval(request))
+        assert events[-1].type is EventType.SESSION_COMPLETED, events[-1].payload.get("error")
+        assert tool.calls == [{"title": "a"}, {"title": "c"}]
+        ended = {
+            e.payload["tool_call_id"]: e.type
+            for e in await store.load_events("bug-report")
+            if e.type in _ENDED
+        }
+        assert ended["call-b"] is EventType.TOOL_CALL_BLOCKED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("now", [REFUSED, ASKS_ANOTHER], ids=["refused", "another approval"])
+def test_a_repeat_runs_no_call_that_the_policy_now_answers_differently(
+    monkeypatch, tmp_path, now
 ) -> None:
+    store, tool = _store("sqlite", tmp_path), _FileBug()
+
     async def scenario():
         monkeypatch.setattr(_Reporter, "_respond", staticmethod(_two_calls))
-        store, tool = _store("sqlite", tmp_path), _FileBug()
+        app = _app(store, tool=tool, tool_policy=_ByTitle())
+        request = _approve(await _pause(app))
+        await _half_run(monkeypatch, app, request)
+
+        changed = {"tool_policy": _ByTitle(b=now)}
+        with pytest.raises(ExecutionProfileMismatchError):
+            app = _app(store, tool=tool, **changed)
+            await _collect(app.resolve_tool_approval(request))
+        # Asked to adopt the new policy, it checks what is left of the round first.
+        app = _app(store, tool=tool, profile_policy=_AdoptExplicitRequests(), **changed)
+        asks = request.model_copy(update={"profile_adoption": _intent()})
+        with pytest.raises(ToolApprovalProfileAdoptionRefused):
+            await _collect(app.resolve_tool_approval(asks))
+        assert tool.calls == [{"title": "a"}]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("version", ["0.15.0", "0.15.1"])
+@pytest.mark.parametrize("lost_again", [False, True])
+@pytest.mark.parametrize("scope", ["static", "dynamic"])
+def test_a_round_that_was_half_run_is_finished_by_a_repeat(
+    monkeypatch, tmp_path, version, lost_again, scope
+) -> None:
+    def app():
+        made = _app(store, tool=tool)
+        spec = EnvironmentSpec(name=scope, execution_profile_identity=_identity(scope))
+        made.register_environment_factory(spec, _Factory(scope), default=True)
+        return made
+
+    store, tool = _store("sqlite", tmp_path), _FileBug()
+
+    async def scenario():
+        monkeypatch.setattr(_Reporter, "_respond", staticmethod(_two_calls))
         _use_cayu(monkeypatch, "0.15.0")
-        original = _app(store, tool=tool)
+        original = app()
         request = _approve(await _pause(original))
-        with monkeypatch.context() as patched:
-            staged = _ToolRoundPublicationCoordinator._record_durable_stage
-
-            def lose(self, stored):
-                staged(self, stored)
-                raise ConnectionError("the process stopped after the first call was staged")
-
-            patched.setattr(_ToolRoundPublicationCoordinator, "_record_durable_stage", lose)
-            await _collect(original.resolve_tool_approval(request))
+        await _half_run(monkeypatch, original, request)
         assert tool.calls == [{"title": "a"}]
         pending = (await store.load_checkpoint("bug-report"))["pending_tool_round"]
         stage = pending["staged_terminals"][0]["event"]
@@ -280,19 +377,24 @@ def test_a_round_that_was_half_run_is_finished_by_a_repeat(
                 patched.setattr(
                     _ToolRoundPublicationCoordinator, "terminal_published", lose_the_second
                 )
-                await _collect(_app(store, tool=tool).resolve_tool_approval(request))
+                await _collect(app().resolve_tool_approval(request))
             assert len(ids) == 2
-        events = await _collect(_app(store, tool=tool).resolve_tool_approval(request))
+        events = await _collect(app().resolve_tool_approval(request))
         assert events[-1].type is EventType.SESSION_COMPLETED, events[-1].payload.get("error")
         await _published(store, stage)
-        # Recovery withholds what it can't redact and runs no sibling, update or not.
         ended = {
-            e.type: e.payload[FINGERPRINT]
+            e.payload["tool_call_id"]: (e.type, e.payload[FINGERPRINT])
             for e in await store.load_events("bug-report")
-            if e.type in (EventType.TOOL_CALL_FAILED, EventType.TOOL_CALL_BLOCKED)
+            if e.type in _ENDED
         }
-        assert len(ended) == 2 and len(tool.calls) == 1
-        assert (len({*ended.values()}) == 2) is (version == "0.15.1")
+        kinds = [ended["call-a"][0], ended["call-b"][0]]
+        if scope == "static":  # The second call never started, so it runs now, once.
+            assert kinds == [EventType.TOOL_CALL_COMPLETED] * 2
+            assert tool.calls == [{"title": "a"}, {"title": "b"}]
+        else:  # What the first one's secrets were is lost: nothing more is shown or run.
+            assert kinds == [EventType.TOOL_CALL_FAILED, EventType.TOOL_CALL_BLOCKED]
+            assert tool.calls == [{"title": "a"}]
+        assert (ended["call-a"][1] != ended["call-b"][1]) is (version == "0.15.1")
 
     asyncio.run(scenario())
 

@@ -135,6 +135,7 @@ class Harness:
         grants: InMemoryToolAuthorizationGrantStore | None = None,
         sessions: InMemorySessionStore | None = None,
         human_review_policy=None,
+        app_clock: bool = False,
     ) -> None:
         self.clock = Clock()
         self.sessions = sessions or InMemorySessionStore()
@@ -144,6 +145,7 @@ class Harness:
             session_store=self.sessions,
             enable_logging=False,
             human_review_policy=human_review_policy,
+            clock=self.clock if app_clock else None,
         )
         self.app.register_provider(FakeProvider(turns), default=True)
         if workspace_id is not None:

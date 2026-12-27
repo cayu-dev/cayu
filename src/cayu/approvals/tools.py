@@ -100,6 +100,28 @@ class ToolApprovalArgumentsRefused(ValueError):
     """
 
 
+class ToolApprovalFinishRefusal(StrEnum):
+    """Why ``CayuApp.finish_tool_approval`` didn't finish a decided approval."""
+
+    REQUEST_NOT_STORED = "request_not_stored"
+    REQUEST_HELD_SECRET = "request_held_secret"
+    LOOP_POLICIES_REQUIRED = "loop_policies_required"
+    NOT_STOPPED_BY_RECOVERY = "not_stopped_by_recovery"
+    ALREADY_STARTED = "already_started"
+    EXPIRED = "expired"
+
+
+class ToolApprovalFinishRefused(RuntimeError):
+    """A decided approval was left as it was; ``refusal`` says why.
+
+    No tool ran and the decision is still stored. The message says what to do.
+    """
+
+    def __init__(self, refusal: ToolApprovalFinishRefusal, message: str) -> None:
+        super().__init__(message)
+        self.refusal = refusal
+
+
 class ToolApprovalProfileAdoptionRefused(ValueError):
     """A pending approval can't move to the application's changed execution profile.
 
@@ -150,12 +172,13 @@ class ToolApprovalRequest(BaseModel):
 
     Sending an equal request again after the call settled runs nothing, and a different
     one is refused. The limit: when work stops after the decision is stored but
-    before the tool starts, only an equal request (decision, ``arguments``, ``reason``,
-    ``metadata``, ``resolved_by`` with its claims, ``review_reference``) finishes the call.
-    Cayu keeps a digest of the request, not a copy to send again. Unless whoever sent it can
-    repeat it, keep the request until ``resolve_tool_approval`` yields a
-    ``session.checkpointed`` event with ``cleared`` true. The stream can end with
-    ``session.interrupted`` before that, and the same request is then still needed.
+    before the tool starts, an equal request (decision, ``arguments``, ``reason``,
+    ``metadata``, ``resolved_by`` with its claims, ``review_reference``) finishes the call,
+    and so does ``CayuApp.finish_tool_approval`` when it was the process that was lost.
+    Cayu keeps a redacted copy of the request for that, without the claims, until the
+    approval closes. Where it refuses, only an equal request finishes the call: keep yours
+    until ``resolve_tool_approval`` yields a ``session.checkpointed`` event with ``cleared``
+    true if that matters (metadata with a secret in it, or a stream you may close early).
     """
 
     model_config = ConfigDict(
