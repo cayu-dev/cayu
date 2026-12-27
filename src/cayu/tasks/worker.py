@@ -1972,20 +1972,15 @@ async def _handle_with_heartbeat(
             event_budget_check=event_budget_check,
         )
         await acknowledge_undispatched_continuation(settlement, task, None)
-        # This worker owns the settlement it created. A write that outlives one
-        # observation window is slow, not failed: keep joining it for up to one
-        # task lease instead of ending the worker loop. Repeated store failures
-        # (as many as one attempt allows), or a write still running after the
-        # lease, transfer the retry handle to the caller through ``finish``.
+        # This worker owns the settlement it created, so a slow write must not
+        # end its loop.
         if settlement.acknowledgement_in_flight:
             logger.warning(
                 "Task group execution acknowledgement is slow; waiting for the "
                 "in-flight store write: task_id=%s",
                 app.redact_json(task.id),
             )
-            wait_until = monotonic() + lease_seconds
-            while settlement.acknowledgement_in_flight and monotonic() < wait_until:
-                await settlement.attempt()
+            await settlement.join_in_flight(lease_seconds=lease_seconds)
     except BaseException as exc:
         primary = exc
         await acknowledge_undispatched_continuation(settlement, task, exc)

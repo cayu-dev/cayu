@@ -1277,16 +1277,54 @@ class TaskStoreDispatcher(Dispatcher):
             # A queued task serves no request, even when a request runs it: it never forwards
             # a person's identity to Cayu Cloud's connection broker.
             with outside_request():
-                return await self._process_next_owned(
-                    runtime,
-                    worker_id=worker_id,
-                    execution_settlement=execution_settlement,
-                )
+                joins = _RUN_WORKER_RECONCILIATION_DISPATCHER.get() is self
+                try:
+                    handle = await self._process_next_owned(
+                        runtime,
+                        worker_id=worker_id,
+                        execution_settlement=execution_settlement,
+                    )
+                except Exception:
+                    if joins:
+                        await self._join_slow_settlement(execution_settlement, runtime)
+                    raise
+                # A worker loop has no caller to hand the retry owner to. A direct
+                # caller gets it at once: the task's own disposition is stored.
+                if joins:
+                    await self._join_slow_settlement(execution_settlement, runtime)
+                return handle
         except BaseException as exc:
             primary = exc
             raise
         finally:
             execution_settlement.finish(primary)
+
+    async def _join_slow_settlement(
+        self,
+        settlement: TaskExecutionSettlement,
+        runtime: DispatchRuntime,
+        *,
+        wanted: Callable[[], bool] = lambda: True,
+    ) -> None:
+        """Wait for a slow acknowledgement for up to one lease, however often it is called."""
+
+        if not settlement.acknowledgement_in_flight:
+            return
+        logger.warning(
+            "dispatch execution acknowledgement is slow; waiting for the in-flight store call"
+        )
+        durable_runtime = _require_profiled_dispatch_runtime(runtime)
+        kept_claims = _RUN_WORKER_KEPT_CLAIMS.get()
+        stop = None if kept_claims is None else kept_claims.stop
+        await settlement.join_in_flight(
+            lease_seconds=self._lease_seconds,
+            # A worker or application that is shutting down waits no longer than before.
+            wanted=lambda: (
+                wanted()
+                and durable_runtime.lifecycle_state == "open"
+                and not (stop is not None and stop.is_set())
+            ),
+        )
 
     async def _process_next_owned(
         self,
@@ -1653,6 +1691,71 @@ class TaskStoreDispatcher(Dispatcher):
             except _QueuedDispatchAuthorityRejected:
                 return True
 
+        owner_leaves = worker_cancelled = False
+
+        def leave(cancelled: bool) -> None:
+            nonlocal owner_leaves, worker_cancelled
+            owner_leaves, worker_cancelled = True, cancelled
+
+        async def put_back_unless_admitted(
+            dispose: Callable[[], Awaitable[DispatchHandle | None]],
+        ) -> DispatchHandle | None:
+            """Learn whether a returned dispatch was admitted; dispose of it if it wasn't.
+
+            Both happen in one supervised step: a cancellation can't come between the
+            proof and the claim's release. Only the proof is waited for here. The
+            acknowledgement that follows it holds up nobody's claim.
+            """
+
+            await execution_settlement.verify_returned_execution(
+                task,
+                verify_dispatch_return,
+                DispatchStatus.SUBMITTED,
+                wanted=lambda: not owner_leaves,
+            )
+            if returned_settlement is None:
+                await self._join_slow_settlement(
+                    execution_settlement,
+                    durable_runtime,
+                    # The same call goes on to the acknowledgement once it has the proof.
+                    wanted=lambda: (
+                        not owner_leaves
+                        and (
+                            returned_settlement is None
+                            or not execution_settlement.acknowledgement_in_flight
+                        )
+                    ),
+                )
+            if returned_settlement is None or proven_admitted():
+                # Someone who lost or cancelled the claim is followed up below.
+                if worker_cancelled or (returned_settlement is None and not owner_leaves):
+                    logger.warning(
+                        "dispatch task %s stays claimed by worker %s: %s. It is fenced when "
+                        "its lease ends and not run again. `cayu task fenced` then lists it "
+                        "with what settles it; `cayu task fenced --settle` does where Cayu "
+                        "Cloud recorded that the worker's run stopped.",
+                        task.id,
+                        worker_id,
+                        "the store didn't say whether its run had started"
+                        if returned_settlement is None
+                        else "the worker was cancelled before it could store how its run ended",
+                    )
+                return None
+            return await dispose()
+
+        def proven_admitted() -> bool:
+            return (
+                returned_settlement is not None
+                and returned_settlement.state is not _QueuedDispatchSettlementState.NOT_ADMITTED
+            )
+
+        async def lost_claim_handle() -> DispatchHandle:
+            if returned_settlement is None:
+                # The dispatch returned here, so nothing runs under this claim: a
+                # cancellation or a lapsed lease can end it without the proof.
+                await self._settle_lost_terminal_claim(task, worker_id, lease_authority)
+            return await self._reclaimed_dispatch_handle(task, envelope)
+
         try:
             try:
 
@@ -1700,39 +1803,7 @@ class TaskStoreDispatcher(Dispatcher):
                 # The exception alone is not proof that this invocation never
                 # entered. Authenticate the exact queued operation before
                 # acknowledging its execution and relinquishing the claim.
-                await execution_settlement.verify_returned_execution(
-                    task, verify_dispatch_return, DispatchStatus.SUBMITTED
-                )
-                if returned_settlement is None:
-                    raise
-                if returned_settlement.state is not _QueuedDispatchSettlementState.NOT_ADMITTED:
-                    try:
-                        handle = await self._await_with_task_lease(
-                            self._terminalize(
-                                durable_runtime,
-                                task,
-                                worker_id,
-                                request,
-                                DispatchStatus.SUBMITTED,
-                                {
-                                    "status": DispatchStatus.SUBMITTED.value,
-                                    **_queued_dispatch_evidence(envelope),
-                                },
-                                envelope=envelope,
-                                lease_authority=lease_authority,
-                                settlement=returned_settlement,
-                            ),
-                            heartbeat,
-                            task=task,
-                            worker_id=worker_id,
-                            dispatcher=self,
-                            lease_authority=lease_authority,
-                        )
-                    except TaskClaimLost:
-                        return await self._reclaimed_dispatch_handle(task, envelope)
-                    await execution_settlement.attempt()
-                    return handle
-
+                #
                 # The session is already being run by another worker — requeue rather than
                 # fail, so it runs once that session frees up (per-session serialization).
                 # The same rule applies while terminal hooks or trailing cleanup retain the
@@ -1779,17 +1850,50 @@ class TaskStoreDispatcher(Dispatcher):
                     )
 
                 try:
-                    return await self._await_with_task_lease(
-                        recover_and_requeue(),
+                    handle = await self._await_with_task_lease(
+                        put_back_unless_admitted(recover_and_requeue),
                         heartbeat,
                         task=task,
                         worker_id=worker_id,
                         dispatcher=self,
                         lease_authority=lease_authority,
                         execution_not_admitted=True,
+                        on_exit=leave,
+                    )
+                except TaskClaimLost:
+                    # An admitted dispatch is settled below, whoever cancelled it.
+                    if not proven_admitted():
+                        return await lost_claim_handle()
+                if returned_settlement is None:
+                    raise
+                if returned_settlement.state is _QueuedDispatchSettlementState.NOT_ADMITTED:
+                    return handle
+                try:
+                    handle = await self._await_with_task_lease(
+                        self._terminalize(
+                            durable_runtime,
+                            task,
+                            worker_id,
+                            request,
+                            DispatchStatus.SUBMITTED,
+                            {
+                                "status": DispatchStatus.SUBMITTED.value,
+                                **_queued_dispatch_evidence(envelope),
+                            },
+                            envelope=envelope,
+                            lease_authority=lease_authority,
+                            settlement=returned_settlement,
+                        ),
+                        heartbeat,
+                        task=task,
+                        worker_id=worker_id,
+                        dispatcher=self,
+                        lease_authority=lease_authority,
                     )
                 except TaskClaimLost:
                     return await self._reclaimed_dispatch_handle(task, envelope)
+                await execution_settlement.attempt()
+                return handle
             except _REJECTED_DISPATCH_ERRORS as exc:
                 # A permanent rejection still entered this execution: prove its
                 # non-admission and acknowledge it before relinquishing the claim.
@@ -1816,36 +1920,29 @@ class TaskStoreDispatcher(Dispatcher):
                     diagnostic.payload_fields(),
                 )
                 diagnostic = None
-                await execution_settlement.verify_returned_execution(
-                    task, verify_dispatch_return, DispatchStatus.SUBMITTED
-                )
-                settlement = returned_settlement
-                if settlement is None:
-                    # Keep the original failure and the exact retained lookup.
-                    # No disposition is safe until its classification is known.
-                    raise
-                if settlement.state is _QueuedDispatchSettlementState.NOT_ADMITTED:
+
+                async def put_back(failure: Exception = exc) -> DispatchHandle | None:
                     # Includes prepared-subagent worker incompatibility: it can
                     # requeue only after the same positive nondispatch proof.
                     # A call with an unknown outside effect waits for a person. Released,
                     # this dispatch would be claimed first again and hold up the queue.
-                    if is_durable_subagent_authority_rejected(exc) or every_failure_is(
-                        exc, (SessionToolEffectPending, SessionClosedConflict)
+                    if is_durable_subagent_authority_rejected(failure) or every_failure_is(
+                        failure, (SessionToolEffectPending, SessionClosedConflict)
                     ):
                         return await self._reject_claimed_dispatch(
                             durable_runtime,
                             task=task,
                             worker_id=worker_id,
                             lease_authority=lease_authority,
-                            error=exc,
+                            error=failure,
                             envelope=envelope,
                         )
-                    if is_durable_subagent_worker_incompatible(exc):
+                    if is_durable_subagent_worker_incompatible(failure):
                         released = await self._release_drained_dispatch_claim(
                             task=task,
                             worker_id=worker_id,
                             lease_authority=lease_authority,
-                            failure=exc,
+                            failure=failure,
                             release_failure_message=(
                                 "Prepared-subagent worker incompatibility and task "
                                 "release both failed."
@@ -1867,7 +1964,7 @@ class TaskStoreDispatcher(Dispatcher):
                             requeued=True,
                         )
                     if isinstance(
-                        exc,
+                        failure,
                         _ExecutionProfileAdmissionRequestRejected,
                     ):
                         return await self._reject_claimed_dispatch(
@@ -1875,15 +1972,42 @@ class TaskStoreDispatcher(Dispatcher):
                             task=task,
                             worker_id=worker_id,
                             lease_authority=lease_authority,
-                            error=exc,
+                            error=failure,
                             envelope=envelope,
                         )
                     await self._release_drained_dispatch_claim(
                         task=task,
                         worker_id=worker_id,
-                        failure=exc,
+                        failure=failure,
                         lease_authority=lease_authority,
                     )
+                    return None
+
+                try:
+                    handle = await self._await_with_task_lease(
+                        put_back_unless_admitted(put_back),
+                        heartbeat,
+                        task=task,
+                        worker_id=worker_id,
+                        dispatcher=self,
+                        lease_authority=lease_authority,
+                        execution_not_admitted=True,
+                        on_exit=leave,
+                    )
+                except TaskClaimLost:
+                    # An admitted dispatch is settled below, whoever cancelled it.
+                    if not proven_admitted():
+                        return await lost_claim_handle()
+                else:
+                    if handle is not None:
+                        return handle
+                settlement = returned_settlement
+                if (
+                    settlement is None
+                    or settlement.state is _QueuedDispatchSettlementState.NOT_ADMITTED
+                ):
+                    # Put back, or its admission is unknown: then no disposition is
+                    # safe, and the exact retained lookup goes with the failure.
                     raise
                 try:
                     handle = await self._await_with_task_lease(
@@ -2928,8 +3052,13 @@ class TaskStoreDispatcher(Dispatcher):
         dispatcher: TaskStoreDispatcher | None = None,
         lease_authority: _DispatchLeaseAuthority | None = None,
         execution_not_admitted: bool = False,
+        on_exit: Callable[[bool], None] | None = None,
     ) -> Any:
-        """Supervise one dispatch operation through task-authority settlement."""
+        """Supervise one dispatch operation through task-authority settlement.
+
+        ``on_exit`` tells the operation that its owner leaves and only waits for it,
+        and whether that is because the owner was cancelled.
+        """
 
         async def run_operation() -> Any:
             outcome = await capture_awaitable_outcome(lambda: operation)
@@ -2994,6 +3123,8 @@ class TaskStoreDispatcher(Dispatcher):
                     "Dispatch task heartbeat stopped without proving task authority."
                 )
 
+        if on_exit is not None:
+            on_exit(owner_cancellation is not None)
         if (
             dispatcher is None
             or task is None
@@ -3001,7 +3132,8 @@ class TaskStoreDispatcher(Dispatcher):
             or lease_authority is None
             or execution_not_admitted
         ):
-            # Non-admission proves queue work has not started. Worker shutdown
+            # Non-admission proves queue work has not started, or the operation finds
+            # that out itself and leaves the claim as it is otherwise. Worker shutdown
             # or heartbeat failure must not create a durable cancellation.
             # Let exact claim release reconcile operator cancellation or loss.
             # Direct supervision without a durable task also joins here.
@@ -3328,6 +3460,13 @@ class TaskStoreDispatcher(Dispatcher):
                 # An exception carrying a settlement owner is not disposable:
                 # transfer it to the caller instead of orphaning exact proof.
                 if has_task_execution_settlement_pending(exc):
+                    logger.error(
+                        "dispatch worker %s stops: the store didn't acknowledge that an "
+                        "execution started or ended. A started dispatch it still claims is "
+                        "fenced after its lease, not run again; `cayu task fenced` lists it. "
+                        "One that never started goes back to the queue then.",
+                        worker_id,
+                    )
                     raise
                 # A dispatch refused because the runtime is closing was released
                 # back to the queue; that is shutdown, not a failure.

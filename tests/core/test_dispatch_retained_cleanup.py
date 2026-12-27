@@ -47,7 +47,6 @@ from cayu.tasks import (
     TaskStoreDispatcher,
 )
 from cayu.tasks import dispatch as dispatch_module
-from cayu.tasks._execution_settlement import TaskExecutionSettlementPending
 from cayu.tasks.cancellation import _task_cancellation_requested
 from cayu.tasks.dispatch import _QueuedDispatchSettlement
 from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
@@ -246,34 +245,16 @@ class _Harness:
         return await self.submit("first")
 
 
-async def _serve(h: _Harness, worker_id: str, stop: asyncio.Event, **options) -> None:
-    """One ``run_worker`` loop, started again after a late execution acknowledgement."""
-
-    while True:
-        try:
-            await h.dispatcher.run_worker(
-                h.app, worker_id=worker_id, stop=stop, poll_interval_s=0.1, **options
-            )
-            return
-        except TaskExecutionSettlementPending as pending:
-            # A loaded runner can outlast the bounded acknowledgement window:
-            # join the exact settlement without dispatching again.
-            settlement = pending.settlement
-            async with asyncio.timeout(20):
-                while True:
-                    try:
-                        await settlement.retry()
-                        break
-                    except TaskExecutionSettlementPending as again:
-                        assert again.settlement is settlement
-
-
 @contextlib.asynccontextmanager
 async def _worker(h: _Harness, worker_id: str, **options) -> AsyncIterator[asyncio.Task[None]]:
     """A worker that is asked to stop, and must have within seconds, on leaving."""
 
     stop = asyncio.Event()
-    worker = asyncio.create_task(_serve(h, worker_id, stop, **options))
+    worker = asyncio.create_task(
+        h.dispatcher.run_worker(
+            h.app, worker_id=worker_id, stop=stop, poll_interval_s=0.1, **options
+        )
+    )
     try:
         yield worker
         stop.set()

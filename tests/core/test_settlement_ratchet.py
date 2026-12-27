@@ -339,18 +339,21 @@ _CLAIM_BINDING = "claimed"
 # Steps awaited directly on a claimed task, by callee, with why each may be.
 _CLAIMED_REGION_STEPS: dict[str, int] = {
     # The lease owner itself.
-    "_await_with_task_lease": 6,
+    "_await_with_task_lease": 7,
     # The claim exit table: rejection, release of work no handler drains, a lost
     # claim's authoritative status, and an acknowledged cancellation fence.
-    "_reject_claimed_dispatch": 7,
-    "_release_drained_dispatch_claim": 4,
-    "_reclaimed_dispatch_handle": 8,
+    "_reject_claimed_dispatch": 5,
+    "_release_drained_dispatch_claim": 2,
+    "_reclaimed_dispatch_handle": 7,
+    # The same after a dispatch returned without proof of its admission: it settles
+    # what an operator or a lapsed lease already cancelled, then reads the status.
+    "lost_claim_handle": 2,
     "_request_dispatch_cancellation_fence": 1,
     "_settle_dispatch_cancellation_after_quiescence": 1,
     # The execution settlement's start mark, acknowledgement and return proof.
     "enter": 1,
     "attempt": 3,
-    "verify_returned_execution": 3,
+    "verify_returned_execution": 1,
     # Authority reads before the start mark; a failure releases the claim.
     "_load_dispatch_session_invocation": 1,
     "_queued_dispatch_settlement_state": 1,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import Any
 
 from cayu._exception_groups import exception_cause, iter_exception_tree, set_exception_cause
@@ -67,6 +68,7 @@ class TaskExecutionSettlement:
         self._pending = False
         self._failure: BaseException | None = None
         self._failed_calls = 0
+        self._join_until: float | None = None
         self._lock = asyncio.Lock()
         self._operation: asyncio.Task[TaskStoreOperationOutcome[None]] | None = None
         self._entry_claim: Task | None = None
@@ -263,7 +265,12 @@ class TaskExecutionSettlement:
         self._return_verification = verify
 
     async def verify_returned_execution(
-        self, authority: Task, verify: Callable[[], Awaitable[bool]], result: Any = None
+        self,
+        authority: Task,
+        verify: Callable[[], Awaitable[bool]],
+        result: Any = None,
+        *,
+        wanted: Callable[[], bool] = lambda: True,
     ) -> None:
         """Retain exact verification after owner return, before awaiting readback.
 
@@ -277,13 +284,14 @@ class TaskExecutionSettlement:
             return
         if self._authority is None:
             self.retain_returned_execution(authority, verify, result)
-        await self.attempt()
+        await self.attempt(wanted=wanted)
 
-    async def attempt(self) -> None:
+    async def attempt(self, *, wanted: Callable[[], bool] = lambda: True) -> None:
         """Bound observation, not the write; retain it across timeout/cancel.
 
         Concurrent retry callers never queue unboundedly on a slow observer.
         They receive the same pending owner and can join its call on retry.
+        ``wanted`` is asked before each call after the first.
         """
         if self._lock.locked():
             return
@@ -291,7 +299,9 @@ class TaskExecutionSettlement:
             if not self._pending:
                 return
             assert self._authority is not None or self._entry_claim is not None
-            for _attempt in range(_ATTEMPT_CALLS):
+            for attempt in range(_ATTEMPT_CALLS):
+                if attempt and not wanted():
+                    return
                 if self._operation is None:
                     self._operation = asyncio.create_task(
                         capture_task_store_operation(
@@ -331,6 +341,27 @@ class TaskExecutionSettlement:
         call runs: an owner stops joining, and ``finish`` reports the failure.
         """
         return self._pending and self._operation is not None and self._failed_calls < _ATTEMPT_CALLS
+
+    async def join_in_flight(
+        self, *, lease_seconds: float, wanted: Callable[[], bool] = lambda: True
+    ) -> None:
+        """Keep joining an acknowledgement that is slow, for up to one task lease in all.
+
+        For a worker loop, which has no caller to take the retry owner. A write that
+        outlives one observation window is slow, not failed. Repeated store failures, or a
+        write still running after the lease, stay pending for ``finish`` to hand over.
+        Later calls share the deadline of the first. ``wanted`` is asked before each
+        observation window and ends the wait early.
+        """
+        if self._join_until is None:
+            self._join_until = monotonic() + lease_seconds
+        until = self._join_until
+
+        def goes_on() -> bool:
+            return monotonic() < until and wanted()
+
+        while self.acknowledgement_in_flight and goes_on():
+            await self.attempt(wanted=goes_on)
 
     async def retry(self) -> Any:
         """Retry only exact acknowledgement, returning the retained outcome."""

@@ -3674,7 +3674,6 @@
   ],
   "cayu.tasks.worker:monotonic": [
     "_await_task_handler.<locals>.invoke_handler",
-    "_handle_with_heartbeat",
     "_handle_with_heartbeat_owned",
     "_heartbeat_until",
     "_heartbeat_until.<locals>.inspect_heartbeat",

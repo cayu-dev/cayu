@@ -173,6 +173,13 @@ isn't stuck, so there is no need to cancel it and queue its work again. A worker
 declaration in the task store when it starts, so the answer is right while no worker runs;
 the record settles nothing itself.
 
+A queued dispatch (`TaskStoreDispatcher.run_worker`) can be fenced by a worker that is
+still there. When a dispatch fails and the store doesn't say whether its run had started,
+running it again could do its work twice, so the worker leaves it claimed. The same happens
+when the worker is cancelled just before it stores how the run ended. The worker then logs
+a warning with the task's id and the reason, and the paths above settle it once its lease
+is over.
+
 Even when Cloud recorded the worker's exit, a local command may have changed an
 external system. If its outcome is unknown and blocks recovery, the report says
 `person`. Without a cancellation request, reclamation can proceed if a pending
