@@ -172,6 +172,10 @@ declaration doesn't fit the policy. `cayu check` reports such a setting
 (`TOOL_POLICY_SETTING_INVALID`) and says which values let the tool run without
 approval.
 
+When another tool runs the tool in a workspace it built, an allowing value from
+Cayu Cloud means "needs approval" there, so the run is refused (see
+[Running another tool in another workspace](runtime-contracts.md#running-another-tool-in-another-workspace)).
+
 Presets and factories that register a part for you pass `settings` through
 (`WebBridgeProfile.register_agent`, `register_coding_environment`) and never
 declare settings of their own on the part's behalf.

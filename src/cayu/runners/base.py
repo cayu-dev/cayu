@@ -56,6 +56,7 @@ from cayu._validation import (
     require_durable_text,
     require_nonblank,
 )
+from cayu._work_areas import WorkArea, areas_of_key
 from cayu.runners._adapter_identity import trusted_runner_adapter_name
 from cayu.runners._cleanup import (
     RunnerCleanupPolicy,
@@ -1597,6 +1598,16 @@ class Runner(ABC):
     @property
     def resource_key(self) -> tuple[object, ...] | None:
         """Stable identity of the runner-owned execution resource, when known."""
+
+        return None
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        """What commands of this runner work on; a wrapper answers with its runner's."""
+
+        return areas_of_key(self.resource_key, self, answered=self._answered_resource_key())
+
+    def _answered_resource_key(self) -> tuple[object, ...] | None:
+        """``resource_key`` as the service gave it, where the public one may hold a caller's."""
 
         return None
 

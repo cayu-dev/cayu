@@ -119,6 +119,13 @@ class RegisteredAgentState:
         registered = self.tools.get(name)
         return registered if registered is not None else self.runtime_tools.get(name)
 
+    def taint_source_names(self, name: str) -> tuple[str, ...]:
+        """The names whose taint a call of ``name`` brings: its own, and each tool's it may run."""
+
+        registered = self.executable_tool(name)
+        inner = () if registered is None else registered.runs_tools
+        return (name, *(tool.name for tool in inner))
+
     @property
     def policy_agent_name(self) -> str:
         """Return the host agent whose policies and budgets govern this body."""
@@ -152,6 +159,8 @@ class RegisteredTool:
     child_session_recovery: ChildSessionRecoveryMatcher | None = None
     durable_tool_recovery: DurableToolRecovery | None = None
     effect_reconciler: RegisteredToolEffectReconciler | None = None
+    #: The tools this one may run in another place (``Tool.runs_tools``).
+    runs_tools: tuple[RegisteredTool, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -7,10 +7,12 @@ from bisect import insort
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
 from uuid import uuid4
 
 from cayu._validation import require_clean_nonblank, require_nonblank
+from cayu._work_areas import HostFolder, WorkArea, areas_of_key
 from cayu.runners.base import Runner
 
 if TYPE_CHECKING:
@@ -757,6 +759,11 @@ class Workspace(ABC):
         """
         return None
 
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        """What this workspace reads and writes, for telling two workspaces apart."""
+
+        return areas_of_key(self.resource_key, self)
+
     def tar_copy_policy_identity(self) -> tuple[object, ...] | None:
         """Return an exact, content-free identity for tar copy security policy.
 
@@ -951,6 +958,15 @@ class RunnerBoundWorkspace(Workspace):
     @abstractmethod
     def bound_runner_resource_key(self) -> tuple[object, ...] | None:
         """Stable runner resource identity used by workspace operations."""
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        """The runner's areas: whoever holds the runner reaches every folder it does."""
+
+        areas = self._control_plane_runner()._work_areas()
+        if len(areas) == 1 and isinstance(areas[0], HostFolder) and areas[0].path is not None:
+            # Commands run on this host itself, where the workspace is one folder.
+            return (HostFolder(Path(self.runner_cwd)),)
+        return areas
 
 
 class BoundedTarReader(ABC):

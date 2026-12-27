@@ -445,7 +445,7 @@ class PreauthorizedToolCallPolicy(ToolPolicy):
     record names one, must match an available record; the store then marks it
     used by this call before ALLOW is returned. ALLOW and DENY pass through,
     a mandatory approval (``cayu:mandatory_approval``, or a wrapped grant
-    policy's mandatory control) and a re-check of
+    policy's mandatory control), a request with a ``place`` and a re-check of
     arguments a person changed still ask a person, and if the store fails the
     call needs approval. A dry run (``preview_tool_call``) reports what would
     happen without using the record.
@@ -514,6 +514,7 @@ class PreauthorizedToolCallPolicy(ToolPolicy):
             base.decision is not ToolPolicyDecision.REQUIRE_APPROVAL
             or is_mandatory_approval(base.metadata)
             or request.tool_name not in self._tools
+            or request.place is not None
             or request.metadata.get(APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY) is True
         ):
             return base

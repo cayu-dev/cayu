@@ -18,6 +18,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeAlias
 
 from cayu._validation import canonical_durable_json_bytes
+from cayu._work_areas import WorkArea
 from cayu.runners._admission_probes import EXECUTABLE_AVAILABILITY_SCRIPT
 from cayu.runners._exit_cleanup import close_runners_at_exit
 from cayu.runners._subprocess import copy_runner_env, validate_runner_env_remove
@@ -258,6 +259,9 @@ class LaunchedRunner(Runner):
     @property
     def resource_key(self) -> tuple[object, ...] | None:
         return self._runner.resource_key
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        return self._runner._work_areas()
 
     @property
     def max_exec_output_bytes(self) -> int | None:  # type: ignore[override]

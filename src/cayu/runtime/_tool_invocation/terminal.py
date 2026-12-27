@@ -564,6 +564,19 @@ class ToolTerminalPublisher:
             limit_error = extract_durable_value_error(exc)
             if limit_error is None or limit_error.dimension is None:
                 raise
+            if type(event.payload.get("places")) is list:
+                # What ran in other places never costs the call its result.
+                return await self.prepare_bounded_result(
+                    event=event.model_copy(
+                        update={"payload": {**event.payload, "places": {"omitted": True}}}
+                    ),
+                    result=result,
+                    registered_tool=registered_tool,
+                    session=session,
+                    registered_environment=registered_environment,
+                    tool_call=tool_call,
+                    redactor=redactor,
+                )
         cancellation: asyncio.CancelledError | None = None
         if projecting:
             assert request is not None

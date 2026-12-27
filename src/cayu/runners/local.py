@@ -14,6 +14,7 @@ from cayu._validation import (
     canonical_durable_json_bytes,
     require_durable_nonblank,
 )
+from cayu._work_areas import HostFolder, WorkArea
 from cayu.credentials import CredentialMode, CredentialModeInput, normalize_credential_mode
 from cayu.runners._secrets import (
     merge_secret_env_values,
@@ -585,6 +586,9 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
         if runner_workspace_mutation_settlement(result=result, error=None) == "uncertain":
             self._close_exec("local command cleanup could not be confirmed")
         return redact_exec_result(result, resolved_secrets)
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        return (HostFolder(self.root),)
 
     def resolve_cwd(self, cwd: str | None = None) -> str:
         root_value = require_durable_nonblank(os.fspath(self.root), "root")

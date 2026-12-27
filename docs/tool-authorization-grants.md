@@ -55,6 +55,8 @@ rather than `EXTERNAL_TOOL_COVERAGE_UNKNOWN` (`cayu guide diagnostics`).
 
 A grant applies to a call only when all of these hold:
 
+- The model made the call itself. A tool that another tool runs in a workspace it
+  built is covered by no grant and no preauthorized call.
 - The grant is `active` and has not reached `expires_at`. Expiry is observed
   from the clock (`effective_status(now)` returns `expired`); it is never a write.
 - The policy id, tool name, and approval gate are equal. The gate is the string

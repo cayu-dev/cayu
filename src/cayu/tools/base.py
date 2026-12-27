@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from cayu.runners.base import ExecCommand, ExecResult
     from cayu.runtime.tool_effects import ToolEffectReconciliationRegistration
     from cayu.tools.agent_runs import AgentRuns
+    from cayu.tools.tool_runs import ToolRuns
     from cayu.workspaces.references import WorkspaceReferenceBinding
 
 
@@ -1049,6 +1050,8 @@ class _RuntimeToolInvocationAuthority:
     browser_control_admission: (
         Callable[[str, str], Awaitable[_RuntimeBrowserControlAdmission | None]] | None
     ) = None
+    #: False for a tool another tool runs: only the outer call has a durable operation.
+    journals: bool = True
 
 
 _RUNTIME_TOOL_INVOCATION_AUTHORITIES: dict[
@@ -1167,6 +1170,67 @@ def _bind_runtime_tool_invocation_authority(
         bootstrap_browser_control=bootstrap_browser_control,
         browser_control_admission=browser_control_admission,
     )
+    _register_runtime_tool_invocation_authority(context, authority)
+
+
+def _bind_place_tool_invocation_authority(
+    context: ToolContext,
+    outer: ToolContext,
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    secret_publication_sealer: Callable[[], Any],
+) -> None:
+    """Name a tool run by ``outer``'s call, without that call's durable or browser rights.
+
+    ``place_fields`` beside the runtime's ``PlaceToolRuns`` says where each field comes from.
+    """
+
+    authority = _runtime_tool_invocation_authority(outer)
+    if authority is None or context.idempotency_key is None:
+        return
+
+    async def unavailable(*_: object) -> Any:
+        raise RuntimeError("A tool run in another place has no durable operations.")
+
+    def no_durable_output(_: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("A tool run in another place has no durable operations.")
+
+    _register_runtime_tool_invocation_authority(
+        context,
+        _RuntimeToolInvocationAuthority(
+            parent_task_id=authority.parent_task_id,
+            parent_run_epoch=authority.parent_run_epoch,
+            model_step_id=authority.model_step_id,
+            model_attempt_id=authority.model_attempt_id,
+            tool_round_id=authority.tool_round_id,
+            tool_call_id=authority.tool_call_id,
+            tool_name=tool_name,
+            idempotency_key=context.idempotency_key,
+            effective_arguments_sha256=sha256(
+                canonical_durable_json_bytes(arguments, "effective_arguments")
+            ).hexdigest(),
+            execution_profile_fingerprint=authority.execution_profile_fingerprint,
+            environment_allocation_fingerprint=None,
+            environment_allocation_generation=None,
+            current_session_lineage=authority.current_session_lineage,
+            load_durable_operation=unavailable,
+            compare_and_set_durable_operation=unavailable,
+            authorize_shared_artifact=_shared_artifact_authority_unavailable,
+            seal_durable_output=no_durable_output,
+            secret_publication_sealer=secret_publication_sealer,
+            browser_allocation=None,
+            bootstrap_browser_control=None,
+            browser_control_admission=None,
+            journals=False,
+        ),
+    )
+
+
+def _register_runtime_tool_invocation_authority(
+    context: ToolContext, authority: _RuntimeToolInvocationAuthority
+) -> None:
+    context_id = id(context)
 
     def discard(expired: ReferenceType[Any]) -> None:
         # Weak-reference callbacks may run during interpreter/module teardown,
@@ -1260,6 +1324,7 @@ class ToolContext(BaseModel):
     _runtime_causal_budget_limits: tuple[Any, ...] = PrivateAttr(default=())
     _runtime_inference: InferenceInvoker | None = PrivateAttr(default=None)
     _runtime_agents: Any = PrivateAttr(default=None)
+    _runtime_tools: Any = PrivateAttr(default=None)
     _runtime_clock: Callable[[], datetime] | None = PrivateAttr(default=None)
     _runtime_knowledge_publication_scope: KnowledgePublicationScope | None = PrivateAttr(
         default=None
@@ -1323,6 +1388,21 @@ class ToolContext(BaseModel):
         if self._runtime_agents is not None:
             raise RuntimeError("Runtime agent runs are already bound.")
         self._runtime_agents = agents
+
+    @property
+    def tools(self) -> ToolRuns | None:
+        """Runs the tools this tool names in ``Tool.runs_tools``, during this call.
+
+        ``None`` for a tool that names none, for a tool another tool runs, and outside the
+        runtime.
+        """
+
+        return self._runtime_tools
+
+    def _bind_runtime_tools(self, tools: ToolRuns) -> None:
+        if self._runtime_tools is not None:
+            raise RuntimeError("Runtime tool runs are already bound.")
+        self._runtime_tools = tools
 
     def _bind_runtime_clock(self, clock: Callable[[], datetime]) -> None:
         if self._runtime_clock is not None:
@@ -1520,6 +1600,13 @@ class Tool(ABC):
     #: The registered agents this tool may run during a call, through ``ctx.agents``
     #: (``cayu.tools.AgentRuns``). Empty, the default, binds no handle.
     runs_agents: tuple[str, ...] = ()
+    #: The tools this tool may run during a call in a workspace it built, through ``ctx.tools``
+    #: (``cayu.tools.ToolRuns``). Empty, the default, binds no handle.
+    runs_tools: tuple[Tool, ...] = ()
+    #: Whether another tool may run this one in a ``ToolPlace``. True promises that it works
+    #: only through its arguments, ``ctx.workspace``, ``ctx.runner`` and the call's own
+    #: stores, and keeps nothing about the session's own workspace between calls.
+    runs_in_place: bool = False
     #: How Cayu settles an ``EXTERNAL`` call of this tool whose outcome was left unknown
     #: (``cayu.runtime.ToolEffectReconciliationRegistration``). Registering the tool with an agent
     #: registers it, unless ``tool_effect_reconcilers`` names one for the tool; a connector

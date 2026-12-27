@@ -1214,6 +1214,12 @@ class E2BRunner(Runner):
     def resource_key(self) -> tuple[object, ...]:
         return ("e2b", self.sandbox_id)
 
+    def _answered_resource_key(self) -> tuple[object, ...] | None:
+        # ``sandbox_id`` may be what a caller passed. The sandbox object has the service's own
+        # answer.
+        answered = getattr(self._sandbox, "sandbox_id", None)
+        return ("e2b", answered) if type(answered) is str and answered else None
+
     def _ensure_exec_open(self) -> None:
         super()._ensure_exec_open()
         require_creation_cleanup_settled("e2b", self.sandbox_id)

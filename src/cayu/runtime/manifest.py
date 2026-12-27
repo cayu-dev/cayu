@@ -1063,7 +1063,13 @@ def _describe_tool(
     manifest._approval_floored = _approval_always_waits(tool_policy, tool_name)
     if taint_policy is not None:
         manifest._taint_source_labels = tuple(
-            sorted(taint_policy.labels_for_source_tool(tool_name))
+            sorted(
+                {
+                    label
+                    for name in (tool_name, *(inner.name for inner in tool.runs_tools))
+                    for label in taint_policy.labels_for_source_tool(name)
+                }
+            )
         )
         if decisive is taint_policy:
             manifest._taint_protected_labels = tuple(

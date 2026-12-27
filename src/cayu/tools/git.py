@@ -20,6 +20,7 @@ from cayu.tools._terminal_bounds import (
     DEFAULT_TEXT_TOOL_TERMINAL_PAYLOAD_BYTES,
     TERMINAL_PAYLOAD_FIT_MARGIN_BYTES,
     bounded_terminal_result,
+    call_payload_bound,
     spec_with_terminal_payload_bound,
 )
 from cayu.tools.base import (
@@ -73,6 +74,8 @@ class _StatusPage:
 
 class GitChangesTool(Tool):
     """Inspect bounded Git changes without exposing an unrestricted shell."""
+
+    runs_in_place = True
 
     def __init__(
         self,
@@ -208,7 +211,7 @@ class GitChangesTool(Tool):
         # A page is sized to the terminal bound before its continuation is
         # computed; status, summaries and diffs use at most about three times
         # max_result_bytes once escaped and listed in structured data.
-        terminal_bound = self.spec.max_terminal_payload_bytes
+        terminal_bound = call_payload_bound(self, ctx)
         if terminal_bound is not None:
             max_result_bytes = max(
                 1024,

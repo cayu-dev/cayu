@@ -84,6 +84,10 @@ class ToolPolicyRequest(BaseModel):
     workspace_id: str | None = None
     #: Whether the application named the workspace (see ``Workspace.workspace_id_explicit``).
     workspace_id_explicit: StrictBool = False
+    #: The name of the ``ToolPlace`` when another tool runs this one there; ``None`` for a
+    #: model's own call. ``environment_name`` stays the session's, and ``workspace_id`` is
+    #: the place's. No remembered answer of a person covers a request with a place.
+    place: str | None = Field(default=None, exclude_if=lambda value: value is None)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("tool_name", "tool_call_id")
@@ -91,7 +95,7 @@ class ToolPolicyRequest(BaseModel):
     def validate_nonblank_fields(cls, value: str, info) -> str:
         return require_durable_clean_nonblank(value, info.field_name)
 
-    @field_validator("environment_name", "workspace_id", "tool_round_id")
+    @field_validator("environment_name", "workspace_id", "tool_round_id", "place")
     @classmethod
     def validate_optional_names(
         cls,

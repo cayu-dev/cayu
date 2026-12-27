@@ -42,6 +42,7 @@ from cayu.tools._terminal_bounds import (
     DEFAULT_TEXT_TOOL_TERMINAL_PAYLOAD_BYTES,
     MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
     bounded_terminal_result,
+    call_payload_bound,
     cut_text_to_json_bytes,
     json_string_body_bytes,
     prefix_within_json_bytes,
@@ -214,6 +215,7 @@ class ExecCommandTool(Tool):
     on ``CayuApp()`` don't catch this: its default in-memory store makes its own key.
     """
 
+    runs_in_place = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Ran", noun="command"),
         name="exec_command",
@@ -417,7 +419,7 @@ class ExecCommandTool(Tool):
             max_output_bytes=max_output_bytes,
             policy_source=self,
             include_runner_evidence=False,
-            max_result_bytes=self.spec.max_terminal_payload_bytes,
+            max_result_bytes=call_payload_bound(self, ctx),
         )
 
     async def _execute_resolved_command(

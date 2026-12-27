@@ -436,7 +436,7 @@ class ToolRoundExecutor:
         taint_labels = (
             await self.invocation.admission.prior_taint_labels(
                 session_id=session.id,
-                policy=registered_agent.tool_policy,
+                registered_agent=registered_agent,
                 request_metadata=request_metadata,
             )
             if has_authorizable_call
@@ -579,7 +579,7 @@ class ToolRoundExecutor:
                 approval_tool_call = tool_call
             taint_labels.update(
                 _taint_labels_for_source_tool(
-                    registered_agent.tool_policy,
+                    registered_agent,
                     tool_call.name,
                     policy_result=policy_result,
                 )

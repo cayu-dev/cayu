@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any, NoReturn
 
 from cayu._exception_groups import exception_tree_contains, rebuild_exception_group
+from cayu._work_areas import WorkArea
 from cayu._workspace_mutation import WorkspaceMutationSettlementError
 from cayu.artifacts import (
     ArtifactReadResult,
@@ -895,6 +896,9 @@ class InvocationWorkspaceHandle(
     @property
     def resource_key(self) -> tuple[object, ...] | None:
         return self.__workspace.resource_key
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        return self.__workspace._work_areas()
 
     def _authenticated_cwd_for_runner(self, runner: Any) -> str | None:
         """Return private workspace binding evidence to Cayu's runner facade."""

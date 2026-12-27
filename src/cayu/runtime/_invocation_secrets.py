@@ -138,6 +138,16 @@ class InvocationSecretTracker:
     def redactor(self) -> SecretRedactor:
         return self._redactor
 
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
+
+    @property
+    def secret_scope_incomplete(self) -> bool:
+        """Whether a secret may still arrive that this scope can't redact yet."""
+
+        return bool(self._active_resolutions) or self._secret_scope_uncertain
+
     def snapshot(self) -> InvocationRedactorSnapshot:
         """Return an atomic view for an external capture boundary."""
 
@@ -211,7 +221,7 @@ class InvocationSecretTracker:
         if self._publication_snapshot is not None:
             return self._publication_snapshot
         self._sealed = True
-        secret_scope_incomplete = bool(self._active_resolutions) or self._secret_scope_uncertain
+        secret_scope_incomplete = self.secret_scope_incomplete
         unsafe_output = secret_scope_incomplete or any(
             revision != self._revision for revision in self._ambiguous_capture_revisions
         )
@@ -222,6 +232,60 @@ class InvocationSecretTracker:
         )
         self._publication_snapshot = snapshot
         return snapshot
+
+
+class InnerSecretTracker(InvocationSecretTracker):
+    """The secret scope of a tool another tool runs, under the outer call's own.
+
+    What either learns, the outer call redacts from its result and its artifacts, so every
+    secret and every bounded capture is recorded there too, under the outer scope's
+    revisions. Sealing ends this scope alone: the outer call goes on.
+    """
+
+    def __init__(self, outer: InvocationSecretTracker) -> None:
+        super().__init__(outer.redactor)
+        self._outer = outer
+
+    @property
+    def redactor(self) -> SecretRedactor:
+        return self._redactor if self._sealed else self._outer.redactor
+
+    def snapshot(self) -> InvocationRedactorSnapshot:
+        return super().snapshot() if self._sealed else self._outer.snapshot()
+
+    def begin_resolution(self) -> object:
+        if self._sealed:
+            raise RuntimeError("Secret resolution is unavailable after tool publication.")
+        token = self._outer.begin_resolution()
+        self._active_resolutions.add(token)
+        return token
+
+    def complete_resolution(self, token: object, secret: ResolvedSecret) -> bool:
+        # The outer scope keeps a secret this run asked for, even one that came too late here.
+        open_here = token in self._active_resolutions and not self._sealed
+        self._active_resolutions.discard(token)
+        return self._outer.complete_resolution(token, secret) and open_here
+
+    def abandon_resolution(self, token: object, *, secret_scope_uncertain: bool = False) -> bool:
+        self._active_resolutions.discard(token)
+        return self._outer.abandon_resolution(token, secret_scope_uncertain=secret_scope_uncertain)
+
+    def record(self, secret: ResolvedSecret) -> None:
+        if self._sealed:
+            raise RuntimeError("Secret registration is unavailable after tool publication.")
+        self._outer.record(secret)
+
+    def record_ambiguous_output_capture(self, revision: int) -> None:
+        super().record_ambiguous_output_capture(revision)
+        self._outer.record_ambiguous_output_capture(revision)
+
+    def seal_for_publication(self) -> InvocationPublicationSnapshot:
+        if self._publication_snapshot is None:
+            current = self._outer.snapshot()
+            self._redactor, self._revision = current.redactor, current.revision
+            # A secret still on its way to any part of the call may be in this output.
+            self._secret_scope_uncertain = self._outer.secret_scope_incomplete
+        return super().seal_for_publication()
 
 
 async def _ignore_redactor_change(_snapshot: InvocationRedactorSnapshot) -> None:

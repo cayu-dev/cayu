@@ -1945,6 +1945,158 @@ its stored outcome, and one still running raises `RunOnceSessionNotFinished`.
 The session's metadata records `tool_agent_run` with the parent session id, the
 tool call id and the key.
 
+## Running another tool in another workspace
+
+A tool that prepares a copy of a project and works on it (a candidate change, a
+second checkout, another sandbox) can run Cayu's file and command tools there
+instead of writing its own. It lists tool instances in `Tool.runs_tools`. During
+its call the runtime binds `ctx.tools` to a `cayu.tools.ToolRuns` for exactly
+those tools; for a tool that lists none, and outside the runtime, `ctx.tools` is
+`None`.
+
+```python
+from cayu.runners.local import LocalRunner
+from cayu.tools import ApplyPatchTool, ExecCommandTool, Tool, ToolPlace
+from cayu.workspaces.local import LocalWorkspace
+
+
+class TryChange(Tool):
+    spec = ...
+    runs_tools = (ApplyPatchTool(), ExecCommandTool())
+
+    async def run(self, ctx, args):
+        folder = copy_project()
+        place = ToolPlace("candidate", LocalWorkspace(folder), LocalRunner(folder))
+        patch = {"operations": args["operations"]}
+        applied = await ctx.tools.run("apply_patch", patch, at=place, key="patch")
+        if applied.is_error:
+            return applied
+        tests = {"argv": ["pytest", "-q"]}
+        return await ctx.tools.run("exec_command", tests, at=place, key="tests")
+```
+
+`run` returns the inner tool's `ToolResult`; an exception it raises is raised
+unchanged. Each `key` (default `"run"`) may be used once in a call. Runs may
+overlap. Asking for a tool that isn't listed raises `PermissionError`. The
+application makes and discards the place: Cayu closes neither its workspace nor
+its runner. A part a place leaves out is missing for the inner tool, never the
+session's own.
+
+**The session's own workspace.** A tool that declares `workspace_mutation` is
+refused with `PermissionError` unless its place is apart from the session's
+workspace and runner, and from the folder a binding copies them from, also when
+the outer tool declares `workspace_mutation` itself. A reading tool may use any
+place. What is compared is what each workspace and runner works on, whatever
+wraps it:
+
+| What the place has | Apart from the session's own |
+| --- | --- |
+| The same workspace or runner, or one over it | No |
+| A folder of this host that is, holds or lies inside a folder the session uses | No; case, links and mounts of the host's file system are followed |
+| Another folder of this host | Yes |
+| The session's sandbox or container, in any folder | No: a command there reaches every folder |
+| Another sandbox or container | Yes, unless a folder of the session is mounted there for writing |
+| A branch of the session's workspace | Yes; not when the place also has the sandbox's runner |
+| The sandbox a session's branch lives in | No |
+| A container `DockerRunner.create` didn't make | Can't tell when either side also works on this host or in another such container: it may have any folder mounted |
+| A container given by its name or a part of its id | Can't tell from another container, except from one known by that same name (No): Docker finds a container by any of these |
+| A sandbox made on first use that doesn't exist yet | Can't tell |
+| A workspace or runner class that doesn't define `resource_key` | Can't tell |
+| Your own class that forwards the `resource_key` of what it wraps | As what it wraps; a forwarded container may have any folder mounted |
+| Your own class with a key of its own kind | Yes, except from another key of that kind (can't tell) |
+
+Two sandboxes count as two only when both are named in the one full form their
+service gives: a container by its 64-digit id, an E2B sandbox by the id the
+service answered with, a Lambda MicroVM by its id, a Kubernetes sandbox by
+namespace and name, a brokered sandbox by the id in the broker's record. Every
+other form of the same kind of key is one Cayu can't tell apart. So a wrapper
+forwards the key of what it wraps unchanged; a key of your own kind says that
+you wrap none of these.
+
+A place Cayu can't tell apart is refused too, and the error says what to do:
+make the container with `DockerRunner.create` or give its full id, use the
+sandbox once first, or define `resource_key` on the class, as a tuple that is
+equal for two objects exactly when they work on the same thing. Storage your application mounts into
+two remote sandboxes itself (a shared volume) is not visible to Cayu.
+
+**What may be listed.** Registering the agent fails when an inner tool doesn't
+declare `runs_in_place = True`, runs in a process of its own, runs tools or
+agents itself, or asks for inference; when the outer tool's effect is weaker than
+an inner one's; when only the outer tool is `parallel_safe`; and when an inner
+tool's execution requirements are missing from the outer tool's. Cayu's file,
+patch, search, Git-changes, check and command tools declare `runs_in_place`. An
+application's tool may declare it when it works only through its arguments,
+`ctx.workspace`, `ctx.runner` and the call's own stores. The inner tools, with
+their command policies, are part of the outer tool's execution identity.
+
+**Checks.** What the runtime refuses for a direct call it refuses for the inner
+tool too:
+
+| Check of a direct call | For an inner tool |
+| --- | --- |
+| Interrupt and run limits | The outer call's; the time left caps the inner tool |
+| Registered with the agent | Listed in `runs_tools` instead |
+| Offered in this request | Asked again when the agent registers a tool of that name |
+| Proposal-only tool | Refused |
+| A fork's allowance | Asked again |
+| A fork that simulates the tool | Refused |
+| Argument schema | Asked again |
+| Taint labels | The session's, with those of tools already run in this call |
+| Tool policy | Asked again, with `ToolPolicyRequest.place` as the place's name |
+| A person's approval, from the policy or the tool's `approval_reason` | Refused |
+| `before_tool_call` hooks | Run again; changed arguments go back to the policy |
+| Resource access and execution deadline | Asked again before the tool starts |
+| Command policy and path guards | The inner tool's own, in the place |
+| Effect record, budget admission, approved-call check | The outer call's |
+| `after_tool_call` hooks | Run on the outer tool's result only |
+
+A refusal comes back as an error result that says which tool was refused in which
+place, and why. The outer tool decides what to do with it, and the call ends as
+the outer tool's own result says. Since nothing can pause inside a call, a
+decision that needs a person's approval is a refusal.
+
+An inner run ends as a direct call of the same tool would. What it may have read
+taints the runs after it, however it ended, unless it was refused. Its secrets
+are its own: a tool that publishes output (a patch that stores its diff as an
+artifact) closes the secret scope of its run and no other, while the outer call
+redacts every secret any of its runs learned. It has no durable operation, so a
+command or a patch leaves no journal to recover it from after a restart, and its
+result carries no `idempotency_key`; the outer call is what Cayu recovers. Its
+result, whether the tool, a `before_tool_call` hook or a refusal gave it,
+is bounded by the tool's own `max_terminal_payload_bytes` or the outer tool's,
+whichever is smaller: Cayu's tools fit and page their result for that bound as
+if they had declared it, and another tool reads it from
+`ctx.max_terminal_payload_bytes`. A result over it comes back as an error result
+with `error: tool_result_too_large`, both sizes and whether the tool ran. It gets no vault, proxy or MCP servers, and nothing of the
+model's call to the outer tool: not a grant that reached it, nor a person's
+answer to it.
+
+In the policy request `environment_name` stays the session's, while
+`workspace_id` is the place's. No answer a person gave earlier covers a place: a
+tool authorization grant and a preauthorized call neither allow such a request
+nor are used up by it. `SettingToolPolicy` reads an allowing value that comes
+from Cayu Cloud as "needs approval" there, because the value doesn't say whether
+a person chose it with the session's workspace in mind. An allowing value from
+the setting's variable or the code's default is the application's own and holds
+in any place, as does an allowing rule of a policy in code.
+
+**Ending.** A run belongs to the outer tool's body. When that body returns or
+raises, runs it left behind are cancelled and waited for, and nothing new starts,
+even in a run that was still waiting for its policy or a hook and swallowed the
+cancellation. If a write or a process in the place can't be shown to have
+stopped, also one that a reading tool started, `run` raises
+`ToolPlaceUnsettledError`; discard the place then, since Cayu keeps no record
+that stops a later run in it. When it happens to a run the body left behind, the
+outer call fails with it.
+
+**Record.** The outer call has the only `tool.call.started` and the only end.
+`tool.call.completed`, `tool.call.failed` and `tool.call.blocked` carry `places`:
+one entry per place and tool with `runs` and `refused`, or `{"omitted": true}`
+when the list is too large to store. Commands appear as `runner.exec.*` events
+with a `place`. An `EXTERNAL` outer call that fails ends as
+`tool.effect.outcome_unknown`, as any such call does, and that event has no
+`places`; its `runner.exec.*` events still say what ran where.
+
 ## ToolPolicy
 
 `GuardedToolPolicy` composes application validation with maintained enforcement:

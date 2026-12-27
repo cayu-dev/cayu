@@ -10,6 +10,7 @@ import secrets
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from cayu._work_areas import BranchOverlay, WorkArea
 from cayu.runners import ExecCommand
 from cayu.runners.base import (
     RunnerWorkspaceMutationSettlement,
@@ -677,6 +678,11 @@ class RunnerWorkspaceBranch(WorkspaceBranch):
         if source_key is None:
             return None
         return ("runner-workspace-branch", source_key, self._branch_id)
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        key = self.resource_key
+        inside = self._source._work_areas()
+        return inside if key is None else (BranchOverlay((self._branch_id,), inside),)
 
     def branch_capabilities(self):
         return self._source.branch_capabilities()

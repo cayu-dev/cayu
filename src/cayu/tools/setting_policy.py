@@ -180,8 +180,18 @@ class SettingToolPolicy(ToolPolicy):
         if type(value) is not str or value not in self._decisions:
             return self._fallback(record, f"{self._setting} has no value this policy maps")
         record["value"] = value
+        decision = self._decisions[value]
+        if (
+            request.place is not None
+            and decision is ToolPolicyDecision.ALLOW
+            and reading.source == "cloud"
+        ):
+            # A person may have chosen it for the session's workspace, and the value doesn't
+            # say who did. The environment's value and the code's default are the
+            # application's own word about the tool, so they hold in any place.
+            decision = ToolPolicyDecision.REQUIRE_APPROVAL
         return ToolPolicyResult(
-            decision=self._decisions[value],
+            decision=decision,
             reason=f"{self._setting} is {value}{where}.",
             metadata={SETTING_POLICY_METADATA_KEY: record},
         )

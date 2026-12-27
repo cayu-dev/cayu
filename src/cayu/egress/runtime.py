@@ -47,6 +47,7 @@ from cayu._validation import (
     copy_json_value,
     require_clean_nonblank,
 )
+from cayu._work_areas import WorkArea
 from cayu._workspace_mutation import detached_workspace_mutation_process_signal
 from cayu.artifacts import ArtifactStore
 from cayu.egress import (
@@ -2515,6 +2516,9 @@ class _EgressManagedRunner(Runner):
     @property
     def resource_key(self) -> tuple[object, ...] | None:
         return self._runner.resource_key
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        return self._runner._work_areas()
 
     @property
     def max_exec_output_bytes(self) -> int | None:  # type: ignore[override]

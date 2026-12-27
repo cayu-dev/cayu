@@ -2309,7 +2309,7 @@ class SessionFork:
 
         inherited_taint_labels = await self._tool_admission.prior_taint_labels(
             session_id=source_session.id,
-            policy=source_registered_agent.tool_policy,
+            registered_agent=source_registered_agent,
             request_metadata=source_session.metadata,
         )
         fork_metadata = copy_durable_metadata(request.metadata)

@@ -114,6 +114,8 @@ class InvocationEvidence:
         phase: Literal["started", "completed"],
         payload: dict[str, Any],
         command_evidence_revision: int,
+        *,
+        place: dict[str, Any] | None = None,
     ) -> None:
         if type(command_evidence_revision) is not int or command_evidence_revision < 0:
             raise TypeError("Runner command evidence revision must be a non-negative integer.")
@@ -145,6 +147,8 @@ class InvocationEvidence:
                     else {}
                 ),
                 **({"input_id": self._call.input_id} if self._call.input_id is not None else {}),
+                # A command another tool's run started in its own place, not the session's.
+                **({"place": place} if place is not None else {}),
             },
         )
         event = event_with_execution_profile_authority(event, self._call.execution_profile)
@@ -234,8 +238,10 @@ class InvocationEvidence:
         captured_events.clear()
         last_completion: Event | None = None
         for event in prepared_events:
-            last_completion = await self._event_writer.emit(event)
-            self.runner_events.append(last_completion)
+            completion = await self._event_writer.emit(event)
+            self.runner_events.append(completion)
+            if "place" not in completion.payload:
+                last_completion = completion
         if last_completion is not None and self._runner_usable_at_start:
             # A terminal runner runs no later command, so the last completion
             # is the one whose failure or cleanup closed it.

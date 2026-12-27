@@ -380,6 +380,9 @@ from cayu.tools.terminal_publication import (
 from cayu.tools.terminal_publication import (
     ToolTerminalPublicationMetricsSnapshot as ToolTerminalPublicationMetricsSnapshot,
 )
+from cayu.tools.tool_runs import ToolPlace as ToolPlace
+from cayu.tools.tool_runs import ToolPlaceUnsettledError as ToolPlaceUnsettledError
+from cayu.tools.tool_runs import ToolRuns as ToolRuns
 from cayu.tools.user_input import UserInputTool as UserInputTool
 from cayu.tools.web import HttpxWebFetchTransport as HttpxWebFetchTransport
 from cayu.tools.web import SystemWebFetchResolver as SystemWebFetchResolver

@@ -5578,6 +5578,11 @@
         "cayu.tools.terminal_publication": [
           "ToolTerminalPublicationMetricsSnapshot"
         ],
+        "cayu.tools.tool_runs": [
+          "ToolPlace",
+          "ToolPlaceUnsettledError",
+          "ToolRuns"
+        ],
         "cayu.tools.user_input": [
           "UserInputTool"
         ],

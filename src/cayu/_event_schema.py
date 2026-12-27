@@ -1994,6 +1994,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "registration_state",
         "terminal_outcome",
         "failure_evidence",
+        "places",
         "tool_effect",
         "tool_execution_boundary",
         "tool_timeout_strength",
@@ -2202,6 +2203,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
                 "effective_arguments",
                 "manual_recovery",
                 "metadata",
+                "places",
                 "result",
                 "structured_output_validation",
             },
@@ -2441,6 +2443,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "decision",
         "denied_by",
         "exposure_fingerprint",
+        "places",
         "profile_id",
         "reason",
         "tool_result_projection",
@@ -2473,6 +2476,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
             "arguments",
             "effective_arguments",
             "metadata",
+            "places",
             "result",
         },
     )
@@ -3419,6 +3423,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
     runner_policy = _observed_policy(
         "adapter approval_id cancelled command duration_ms error error_type execution_id execution_profile_fingerprint "
         "exit_code idempotency_key input_id model_attempt_id model_step_id runner_command timed_out "
+        "place "
         "tool_call_id tool_round_id",
         # The backend's own record of the command (RunnerCommandRecord).
         owned_nested_paths={
@@ -3427,7 +3432,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         },
         authority_keys=_TOOL_LINKAGE_AUTHORITY_KEYS,
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
-        untrusted_container_keys={"command"},
+        untrusted_container_keys={"command", "place"},
     )
     policies[EventType.RUNNER_EXEC_STARTED] = runner_policy
     policies[EventType.RUNNER_EXEC_COMPLETED] = runner_policy

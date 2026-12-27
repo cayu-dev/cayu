@@ -126,7 +126,7 @@ CODE_OWNERS = _decided(
         source_too_large sql_error stale_content stale_observation stale_source_revision
         stand_in_capacity stand_in_timed_out statement_timed_out
         structured_command_authority_mismatch text_page_too_small timeout too_many_calls
-        too_many_flags tool_failed tool_unavailable toolchain_admission_invalid
+        too_many_flags tool_failed tool_result_too_large tool_unavailable toolchain_admission_invalid
         toolchain_admission_mismatch toolchain_admission_stale toolchain_admission_unavailable
         toolchain_executable_admission_missing toolchain_executables_unavailable
         toolchain_executables_unverified toolchain_image_drift toolchain_image_unverified
@@ -187,7 +187,7 @@ EXCEPTION_OWNERS = _decided(
         LambdaMicroVMOwnershipUnverified LambdaMicroVMProtocolError LocalRevisionDamagedError
         RunnerClosedError SandboxBrokerUnavailableError SandboxHandoverError SandboxLeaseLostError
         SandboxNotReadyError SidecarEndpointTransientError SidecarOwnershipUnverified
-        SidecarProtocolError SidecarRunnerError WorkspaceBranchFencedError
+        SidecarProtocolError SidecarRunnerError ToolPlaceUnsettledError WorkspaceBranchFencedError
         WorkspaceBranchPublicationError WorkspaceContentTransferError
         WorkspaceGuardOutputTruncatedError
     """,

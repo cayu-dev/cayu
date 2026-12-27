@@ -1022,7 +1022,7 @@ def tool_execution_behavior_material(
 ) -> tuple[dict[str, Any], bool]:
     """Single runtime classification used by admission and read-only diagnostics."""
     profile_tool = runtime_replay_profile_source(tool.tool)
-    return _behavior_identity_material(
+    entry, process_local = _behavior_identity_material(
         identity=tool.execution_profile_identity,
         value=profile_tool,
         runtime_version=runtime_version,
@@ -1033,6 +1033,45 @@ def tool_execution_behavior_material(
             redactor=redactor,
         ),
     )
+    if not tool.runs_tools:
+        return entry, process_local
+    # A tool this one runs in another place changes what a call can do as much as its own
+    # code does, so its declaration, code and command policy join this tool's identity.
+    from cayu._application_registration import _registered_tool_descriptor
+
+    inner_tools = []
+    for position, inner in enumerate(tool.runs_tools):
+        slot = f"{index}:{tool.name}:runs_tools:{position}"
+        material, inner_local = tool_execution_behavior_material(
+            replace(inner, name=f"{tool.name}/{inner.name}"),
+            index=index,
+            runtime_version=runtime_version,
+            process_identity=process_identity,
+            redactor=redactor,
+        )
+        policy = getattr(inner.tool, "command_policy", None)
+        policy_material = None
+        if policy is not None:
+            policy_material, policy_local = _behavior_identity_material(
+                identity=inner.command_policy_execution_profile_identity,
+                value=policy,
+                runtime_version=runtime_version,
+                process_identity=process_identity,
+                slot=f"command-policy:{slot}",
+                cayu_owned_material=_secret_safe_cayu_owned_material(
+                    _cayu_policy_material(policy), redactor=redactor
+                ),
+            )
+            inner_local |= policy_local
+        inner_tools.append(
+            {
+                "tool": _registered_tool_descriptor(inner).execution_profile_material(),
+                "implementation": material,
+                "command_policy": policy_material,
+            }
+        )
+        process_local |= inner_local
+    return {**entry, "runs_tools": inner_tools}, process_local
 
 
 def undeclared_execution_identity_components(
@@ -1059,6 +1098,9 @@ def undeclared_execution_identity_components(
                 redactor=redactor,
             )
             entries.append((f"tool:{registered_agent.spec.name}/{tool.name}", material))
+            for inner, part in zip(tool.runs_tools, material.get("runs_tools", ()), strict=True):
+                name = f"tool:{registered_agent.spec.name}/{tool.name}/{inner.name}"
+                entries.append((name, part["implementation"]))
     if registered_provider is not None:
         material, _, _ = _provider_adapter_material(
             registered_provider=registered_provider,

@@ -28,6 +28,7 @@ from cayu.tools._terminal_bounds import (
     DEFAULT_TEXT_TOOL_TERMINAL_PAYLOAD_BYTES,
     TERMINAL_PAYLOAD_FIT_MARGIN_BYTES,
     bounded_terminal_result,
+    call_payload_bound,
     spec_with_terminal_payload_bound,
 )
 from cayu.tools.base import (
@@ -212,6 +213,7 @@ def _search_text_tool_spec(*, default_limit: int, max_limit: int) -> ToolSpec:
 class SearchTextTool(Tool):
     """Bounded runner-backed workspace text search."""
 
+    runs_in_place = True
     spec = _search_text_tool_spec(
         default_limit=DEFAULT_SEARCH_LIMIT,
         max_limit=MAX_SEARCH_LIMIT,
@@ -317,22 +319,26 @@ class SearchTextTool(Tool):
         # Pages are sized to the terminal bound before their continuation is
         # computed; content and matches each use up to max_result_bytes, and
         # the echoed arguments take the rest.
-        terminal_bound = spec.max_terminal_payload_bytes
-        if terminal_bound is not None:
-            self.max_result_bytes = max(
-                self.max_preview_bytes + 64,
-                min(
-                    self.max_result_bytes,
-                    (terminal_bound - TERMINAL_PAYLOAD_FIT_MARGIN_BYTES) // 4,
-                ),
-            )
+        self.max_result_bytes = self._page_bytes(spec.max_terminal_payload_bytes)
         super().__init__(spec)
+
+    def _page_bytes(self, terminal_bound: int | None) -> int:
+        if terminal_bound is None:
+            return self.max_result_bytes
+        return max(
+            self.max_preview_bytes + 64,
+            min(
+                self.max_result_bytes,
+                (terminal_bound - TERMINAL_PAYLOAD_FIT_MARGIN_BYTES) // 4,
+            ),
+        )
 
     @bounded_terminal_result
     @structured_invalid_arguments
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         with tool_argument_validation():
             reject_unknown_tool_arguments(args, allowed=_SEARCH_TEXT_ARGUMENTS)
+        max_result_bytes = self._page_bytes(call_payload_bound(self, ctx))
         runner = ctx.runner
         if runner is None:
             return ToolResult(
@@ -373,7 +379,7 @@ class SearchTextTool(Tool):
                 content=_bounded_message(
                     f"Search path is inside the excluded `{excluded_path}` directory. "
                     "Narrow the search elsewhere or change the tool registration.",
-                    self.max_result_bytes,
+                    max_result_bytes,
                 ),
                 structured={
                     "error": "search_path_excluded",
@@ -388,7 +394,7 @@ class SearchTextTool(Tool):
                 content=_bounded_message(
                     f"Search path contains the protected `{protected_path}` entry. "
                     "Narrow the search elsewhere or change the tool registration.",
-                    self.max_result_bytes,
+                    max_result_bytes,
                 ),
                 structured={
                     "error": "search_path_protected",
@@ -475,7 +481,7 @@ class SearchTextTool(Tool):
                 timeout_s=self.timeout_s,
                 cwd=cwd,
                 output_limit_bytes=2 * self.capture_limit_bytes + _LISTING_STATUS_BYTES,
-                max_result_bytes=self.max_result_bytes,
+                max_result_bytes=max_result_bytes,
                 started_at=started_at,
             )
             if isinstance(combined, ToolResult):
@@ -486,7 +492,7 @@ class SearchTextTool(Tool):
             )
             visible_failure = _preflight_search_failure(
                 visible_result,
-                max_result_bytes=self.max_result_bytes,
+                max_result_bytes=max_result_bytes,
                 timeout_s=self.timeout_s,
                 duration_ms=_elapsed_ms(started_at),
             )
@@ -497,7 +503,7 @@ class SearchTextTool(Tool):
                     phase="visibility",
                     result=visible_result,
                     duration_ms=_elapsed_ms(started_at),
-                    max_result_bytes=self.max_result_bytes,
+                    max_result_bytes=max_result_bytes,
                 )
             visible_paths = set(_iter_file_paths(visible_result.stdout))
             assert raw is not None
@@ -508,7 +514,7 @@ class SearchTextTool(Tool):
                 if remaining_s <= 0:
                     return _search_failure_result(
                         ExecResult(exit_code=-1, timed_out=True),
-                        max_result_bytes=self.max_result_bytes,
+                        max_result_bytes=max_result_bytes,
                         timeout_s=self.timeout_s,
                         duration_ms=_elapsed_ms(started_at),
                         artifacts=[],
@@ -521,7 +527,7 @@ class SearchTextTool(Tool):
                     timeout_s=remaining_s,
                     cwd=cwd,
                     output_limit_bytes=self.capture_limit_bytes,
-                    max_result_bytes=self.max_result_bytes,
+                    max_result_bytes=max_result_bytes,
                     started_at=started_at,
                 )
                 if isinstance(raw, ToolResult):
@@ -534,7 +540,7 @@ class SearchTextTool(Tool):
                 timeout_s=self.timeout_s,
                 cwd=cwd,
                 output_limit_bytes=self.capture_limit_bytes,
-                max_result_bytes=self.max_result_bytes,
+                max_result_bytes=max_result_bytes,
                 started_at=started_at,
             )
             if isinstance(raw, ToolResult):
@@ -543,12 +549,12 @@ class SearchTextTool(Tool):
         result = _require_exec_result(raw)
         artifacts, artifacts_truncated = _bounded_runner_artifacts(
             result.artifacts,
-            max_bytes=self.max_result_bytes,
+            max_bytes=max_result_bytes,
         )
         if result.timed_out or result.cancelled or result.exit_code not in {0, 1}:
             return _search_failure_result(
                 result,
-                max_result_bytes=self.max_result_bytes,
+                max_result_bytes=max_result_bytes,
                 timeout_s=self.timeout_s,
                 duration_ms=duration_ms,
                 artifacts=artifacts,
@@ -575,7 +581,7 @@ class SearchTextTool(Tool):
                 content=_bounded_message(
                     "Search output reached its capture limit before the requested offset. "
                     "Use a narrower path, glob, or pattern.",
-                    self.max_result_bytes,
+                    max_result_bytes,
                 ),
                 structured={
                     "error": "search_capture_exhausted",
@@ -595,7 +601,7 @@ class SearchTextTool(Tool):
                 parsed_page,
                 offset=offset,
                 limit=limit,
-                max_result_bytes=self.max_result_bytes,
+                max_result_bytes=max_result_bytes,
                 runner_truncated=result.stdout_truncated,
             )
         except _SearchEntryTooLargeError:
@@ -603,7 +609,7 @@ class SearchTextTool(Tool):
                 content=_bounded_message(
                     "The next search entry exceeds the configured result byte limit. "
                     "Use a narrower path or glob, or raise the registration-time limit.",
-                    self.max_result_bytes,
+                    max_result_bytes,
                 ),
                 structured={
                     "error": "search_entry_too_large",

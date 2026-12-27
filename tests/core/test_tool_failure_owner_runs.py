@@ -71,14 +71,14 @@ def _identity(name: str) -> ExecutionProfileBehaviorIdentity:
     )
 
 
-def _admitted(*_: Any) -> Any:
-    names = {*PROFILE.required_executables, "rg", "git"}
+def _admitted(*_: Any, profile: Any = PROFILE) -> Any:
+    names = {*profile.required_executables, "rg", "git"}
     return _Evidence.execution_admission_candidate(
         SimpleNamespace(  # type: ignore[arg-type]
             profile=SimpleNamespace(required_executables=sorted(names)),
             candidate_name=BROKERED_SANDBOX_CANDIDATE,
             network="available",
-            fingerprint=PROFILE.fingerprint,
+            fingerprint=profile.fingerprint,
             observed_at=datetime.now(UTC),
         )
     )

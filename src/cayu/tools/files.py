@@ -59,6 +59,7 @@ from cayu.tools._terminal_bounds import (
     MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
     TERMINAL_PAYLOAD_FIT_MARGIN_BYTES,
     bounded_terminal_result,
+    call_payload_bound,
     spec_with_terminal_payload_bound,
     tool_result_fits,
 )
@@ -397,6 +398,7 @@ def _read_file_tool_spec(
 
 
 class ReadFileTool(Tool):
+    runs_in_place = True
     spec = _read_file_tool_spec(
         default_attachment_limit_bytes=DEFAULT_ATTACHMENT_LIMIT_BYTES,
         max_attachment_limit_bytes=DEFAULT_MAX_ATTACHMENT_LIMIT_BYTES,
@@ -591,7 +593,7 @@ class ReadFileTool(Tool):
         # A page never asks for more text than the result may hold. Escaped
         # text can still outgrow it, so read a smaller page until the result
         # fits; its next_offset and truncated fields then stay accurate.
-        terminal_bound = self.spec.max_terminal_payload_bytes
+        terminal_bound = call_payload_bound(self, ctx)
         if terminal_bound is not None:
             framing = min(_READ_RESULT_FRAMING_BYTES, terminal_bound // 4)
             max_bytes = min(max_bytes, terminal_bound - framing)
@@ -2663,6 +2665,7 @@ def _validate_artifact_readers(
 class EditFileTool(Tool):
     """Apply exact text replacements to one existing workspace file."""
 
+    runs_in_place = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Edited", noun="file"),
         name="edit_file",
@@ -3019,6 +3022,7 @@ def _plan_text_edit(
 class DeleteFileTool(Tool):
     """Delete one workspace file only when its content precondition matches."""
 
+    runs_in_place = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Deleted", noun="file"),
         name="delete_file",
@@ -3159,6 +3163,7 @@ class WriteFileTool(Tool):
     on ``CayuApp()`` don't catch this: its default in-memory store makes its own key.
     """
 
+    runs_in_place = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Wrote", noun="file"),
         name="write_file",
@@ -3306,6 +3311,7 @@ class WriteFileTool(Tool):
 
 
 class ListFilesTool(Tool):
+    runs_in_place = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Listed files"),
         name="list_files",
@@ -3410,7 +3416,7 @@ class ListFilesTool(Tool):
                 raise ValueError("Tool argument `max_result_bytes` must be at least 4096.")
             # Pages are fitted before next_offset is computed, so the declared
             # terminal bound limits the page rather than cutting it afterwards.
-            terminal_bound = self.spec.max_terminal_payload_bytes
+            terminal_bound = call_payload_bound(self, ctx)
             if terminal_bound is not None:
                 max_result_bytes = min(
                     max_result_bytes, terminal_bound - TERMINAL_PAYLOAD_FIT_MARGIN_BYTES - 1024

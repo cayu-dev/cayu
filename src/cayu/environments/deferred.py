@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 from cayu._validation import require_clean_nonblank
+from cayu._work_areas import UnknownArea, WorkArea
 from cayu.environments._cleanup_handoff import (
     KEPT_TEARDOWN_TIMEOUT_S,
     KeptTeardownStillRunning,
@@ -772,6 +773,17 @@ class DeferredRunner(Runner):
     def resource_key(self) -> tuple[object, ...] | None:
         live = self._live()
         return None if live is None else live.resource_key
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        live = self._live()
+        if live is not None:
+            return live._work_areas()
+        return (
+            UnknownArea(
+                "a sandbox that is made on first use does not exist yet; read a file or run a "
+                "command in it first"
+            ),
+        )
 
     def workspace_capability(self, capability_type):
         live = self._live()

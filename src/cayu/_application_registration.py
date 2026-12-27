@@ -25,7 +25,13 @@ from cayu.runtime.execution_identity import (
     ExecutionProfileBehaviorIdentity,
     copy_execution_profile_behavior_identity,
 )
-from cayu.tools.base import DurableToolRecovery, Tool, ToolSpec, enforced_terminal_payload_bound
+from cayu.tools.base import (
+    DurableToolRecovery,
+    Tool,
+    ToolEffect,
+    ToolSpec,
+    enforced_terminal_payload_bound,
+)
 from cayu.tools.catalogue import (
     SEARCH_TOOLS_NAME,
     ToolDescriptor,
@@ -37,6 +43,7 @@ from cayu.tools.catalogue import (
 )
 from cayu.tools.display import copy_tool_display
 from cayu.tools.isolated import ProcessIsolatedTool
+from cayu.tools.tool_runs import declared_tool_runs
 from cayu.vaults.redaction import SecretRedactor
 
 
@@ -71,7 +78,48 @@ def _copy_registered_tool(tool: runtime_records.RegisteredTool) -> runtime_recor
         child_session_recovery=tool.child_session_recovery,
         durable_tool_recovery=tool.durable_tool_recovery,
         effect_reconciler=tool.effect_reconciler,
+        runs_tools=tuple(_copy_registered_tool(inner) for inner in tool.runs_tools),
     )
+
+
+_EFFECT_STRENGTH = {ToolEffect.NONE: 0, ToolEffect.IDEMPOTENT: 1, ToolEffect.EXTERNAL: 2}
+
+
+def _validate_runs_tools(tool: Tool, spec: ToolSpec) -> tuple[Tool, ...]:
+    """Refuse a declared tool whose own rules the outer tool's declaration would hide."""
+
+    declared = declared_tool_runs(tool)
+    if declared and isinstance(tool, ProcessIsolatedTool):
+        raise ValueError("Process-isolated tools cannot run other tools.")
+    for inner in declared:
+        where = f"{spec.name} declares {inner.name} in runs_tools, but"
+        if inner.runs_in_place is not True:
+            raise ValueError(f"{where} {inner.name} does not declare runs_in_place.")
+        if (
+            isinstance(inner, ProcessIsolatedTool)
+            or inner.runs_tools
+            or inner.runs_agents
+            or inner.spec.auxiliary_inference is not None
+        ):
+            raise ValueError(
+                f"{where} a tool that is process-isolated, runs other tools or agents, or asks "
+                "for inference cannot run in another place."
+            )
+        if _EFFECT_STRENGTH[spec.effect] < _EFFECT_STRENGTH[inner.spec.effect]:
+            raise ValueError(
+                f"{where} its own effect {spec.effect.value} is weaker than "
+                f"{inner.spec.effect.value}."
+            )
+        if spec.parallel_safe and not inner.spec.parallel_safe:
+            raise ValueError(f"{where} only {spec.name} is parallel_safe.")
+        missing = [
+            item
+            for item in inner.spec.execution_requirements
+            if item not in spec.execution_requirements
+        ]
+        if missing:
+            raise ValueError(f"{where} not the execution requirements of {inner.name}.")
+    return declared
 
 
 def _validate_provider_model_patterns(value: Iterable[str] | None) -> tuple[str, ...]:
@@ -195,6 +243,10 @@ def _validate_registered_tool(
             tool if isinstance(tool, runtime_records.ChildSessionRecoveryMatcher) else None
         ),
         durable_tool_recovery=(tool if isinstance(tool, DurableToolRecovery) else None),
+        runs_tools=tuple(
+            _validate_registered_tool(inner, redactor=redactor, timeout_seconds=timeout_seconds)
+            for inner in _validate_runs_tools(tool, validated_spec)
+        ),
     )
 
 

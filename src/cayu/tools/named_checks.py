@@ -44,6 +44,7 @@ from cayu.tools._terminal_bounds import (
     DEFAULT_TEXT_TOOL_TERMINAL_PAYLOAD_BYTES,
     MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
     bounded_terminal_result,
+    call_payload_bound,
     json_payload_bytes,
     spec_with_terminal_payload_bound,
     tool_result_fits,
@@ -288,6 +289,7 @@ class _RunCheckRecoveryCommandTool(RunCommandTool):
 class RunCheckTool(Tool, DurableToolRecovery):
     """Run one application-owned check selected by its finite public name."""
 
+    runs_in_place = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Ran", noun="check"),
         name="run_check",
@@ -847,10 +849,11 @@ class RunCheckTool(Tool, DurableToolRecovery):
         stays in the output artifact.
         """
 
-        bound = self.spec.max_terminal_payload_bytes
+        bound = call_payload_bound(self, ctx)
         if self._recovery_tool is not None:
             bound = (
-                self._recovery_tool._result_publication_ceiling - _RECOVERY_EVIDENCE_HEADROOM_BYTES
+                self._recovery_tool._publication_ceiling_within(bound)
+                - _RECOVERY_EVIDENCE_HEADROOM_BYTES
             )
         if bound is None:
             return projected

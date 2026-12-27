@@ -34,6 +34,7 @@ from pydantic import (
 
 from cayu._exception_groups import exception_group_children
 from cayu._validation import canonical_durable_json_bytes, require_durable_clean_nonblank
+from cayu._work_areas import HostFolder, WorkArea
 from cayu.sessions.authority import SessionRunFenced
 from cayu.workspaces._local_guard import (
     _LocalGuardStagingCleanupError,
@@ -4153,6 +4154,10 @@ class LocalWorkspaceBranch(WorkspaceBranch):
                 str(self._private_root),
             )
         return ("local-workspace-branch", self._source_key, self._branch_id)
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        # A copy of the source as it was, with the changes beside it.
+        return (HostFolder(self._private_root),)
 
     def bounded_read_limit(self, max_bytes: int) -> int:
         if type(max_bytes) is not int:

@@ -153,6 +153,7 @@ from cayu.tools.policy import (
     taint_labels_from_metadata,
 )
 from cayu.tools.structured_commands import RunCommandTool
+from cayu.tools.tool_runs import ToolPlace
 from cayu.vaults.redaction import SecretRedactor
 
 
@@ -1170,6 +1171,8 @@ class ToolInvocationAdmission:
         dry_run: bool = False,
         reauthorization: bool = False,
         approved_arguments: bool = False,
+        inner_tool: runtime_records.RegisteredTool | None = None,
+        place: ToolPlace | None = None,
     ) -> ToolPolicyResult:
         """Authorize one call; ``recorded_scope`` replays a pause's own environment scope.
 
@@ -1178,9 +1181,13 @@ class ToolInvocationAdmission:
         Only ``dry_run`` sets the policy's dry-run marker, only ``reauthorization``
         its re-check marker, and only ``approved_arguments`` (a re-check of
         arguments a person approved) both re-check markers; request metadata can't.
+        ``inner_tool`` is a tool another tool runs in ``place``, not the one the agent
+        registered under that name.
         """
 
-        registered_tool = registered_agent.executable_tool(tool_call.name)
+        registered_tool = (
+            registered_agent.executable_tool(tool_call.name) if inner_tool is None else inner_tool
+        )
         error = _registered_tool_argument_error(registered_tool, tool_call.arguments)
         if error is not None:
             return ToolPolicyResult(
@@ -1210,7 +1217,9 @@ class ToolInvocationAdmission:
             tool_name=tool_call.name,
             tool_call_id=tool_call.id,
             tool_round_id=tool_round_id,
-            tool_effect=_tool_effect(registered_agent, tool_call),
+            tool_effect=(
+                ToolEffect.EXTERNAL if registered_tool is None else registered_tool.effect
+            ),
             arguments=tool_call.arguments,
             environment_name=(
                 _environment_name(registered_environment)
@@ -1229,6 +1238,12 @@ class ToolInvocationAdmission:
             ),
             metadata=policy_metadata,
         )
+        if place is not None:
+            request.place = place.name
+            request.workspace_id = getattr(place.workspace, "id", None)
+            request.workspace_id_explicit = (
+                getattr(place.workspace, "workspace_id_explicit", False) is True
+            )
         argument_sets = (
             (request.arguments,)
             if registered_tool is None
@@ -1287,14 +1302,14 @@ class ToolInvocationAdmission:
         self,
         *,
         session_id: str,
-        policy: ToolPolicy,
+        registered_agent: runtime_records.RegisteredAgentState,
         request_metadata: dict[str, Any],
     ) -> set[str]:
         labels: set[str] = set(taint_labels_from_metadata(request_metadata))
         session = await self._session_store.load(session_id)
         if session is not None:
             labels.update(taint_labels_from_metadata(session.metadata))
-        taint_policy = _taint_policy(policy)
+        taint_policy = _taint_policy(registered_agent.tool_policy)
         if taint_policy is None:
             return labels
         for event_type in TAINT_SOURCE_EVENT_TYPES:
@@ -1308,7 +1323,8 @@ class ToolInvocationAdmission:
             )
             for record in records:
                 if record.event.tool_name is not None:
-                    labels.update(taint_policy.labels_for_source_tool(record.event.tool_name))
+                    for name in registered_agent.taint_source_names(record.event.tool_name):
+                        labels.update(taint_policy.labels_for_source_tool(name))
         return labels
 
     @timed_phase("round_commit", shared=True)
@@ -1430,6 +1446,7 @@ class ToolInvocationAdmission:
                 taint_policy=_taint_policy(registered_agent.tool_policy),
                 active_taint_labels=active_taint_by_id.get(tool_call.id, frozenset()),
                 same_round_sources=_same_round_taint_sources(tool_call, policy_outcomes),
+                source_names=registered_agent.taint_source_names,
             ),
         )
         approval_payload = _require_secret_free_durable_object(
@@ -1776,7 +1793,7 @@ class ToolInvocationAdmission:
         taint_labels = (
             await self.prior_taint_labels(
                 session_id=session.id,
-                policy=registered_agent.tool_policy,
+                registered_agent=registered_agent,
                 request_metadata=request_metadata,
             )
             if has_authorizable_call
@@ -1839,7 +1856,7 @@ class ToolInvocationAdmission:
             if policy_result is not None:
                 taint_labels.update(
                     _taint_labels_for_source_tool(
-                        registered_agent.tool_policy,
+                        registered_agent,
                         tool_call.name,
                         policy_result=policy_result,
                     )
@@ -1961,17 +1978,21 @@ def _same_round_taint_sources(
 
 
 def _taint_labels_for_source_tool(
-    policy: ToolPolicy,
+    registered_agent: runtime_records.RegisteredAgentState,
     tool_name: str,
     *,
     policy_result: ToolPolicyResult | None,
 ) -> set[str]:
-    taint_policy = _taint_policy(policy)
+    taint_policy = _taint_policy(registered_agent.tool_policy)
     if taint_policy is None:
         return set()
     if policy_result is not None and policy_result.decision != ToolPolicyDecision.ALLOW:
         return set()
-    return set(taint_policy.labels_for_source_tool(tool_name))
+    return {
+        label
+        for name in registered_agent.taint_source_names(tool_name)
+        for label in taint_policy.labels_for_source_tool(name)
+    }
 
 
 def policy_denial_payload_fields(

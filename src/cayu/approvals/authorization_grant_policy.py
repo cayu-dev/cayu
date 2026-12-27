@@ -81,7 +81,8 @@ class ToolAuthorizationGrantPolicy(ToolPolicy):
     exactly; a session missing one of them is never grantable. Clients can set
     labels, so they narrow a grant but are not an authority boundary. Workspace
     grants apply only to a workspace the application named explicitly.
-    Reserved grant metadata in ``then`` results is dropped.
+    Reserved grant metadata in ``then`` results is dropped. A request with a ``place`` (a
+    tool another tool runs in a workspace it built) is covered by no grant and uses none.
     """
 
     def __init__(
@@ -196,7 +197,11 @@ class ToolAuthorizationGrantPolicy(ToolPolicy):
         """Active grants that would authorize ``request``, in selection order."""
 
         boundary = self.boundary_for(request)
-        if boundary is None or request.tool_name not in self._grantable:
+        if (
+            boundary is None
+            or request.tool_name not in self._grantable
+            or request.place is not None
+        ):
             return ()
         now = self._clock()
         scopes = [(ToolAuthorizationGrantScopeKind.SESSION, request.session.id)]
@@ -278,6 +283,9 @@ class ToolAuthorizationGrantPolicy(ToolPolicy):
             # A person already approved this call; re-checking their changed
             # arguments must not record a grant use or draw a sample.
             return self._with_offer(base, grantable=False, reason="approved_arguments")
+        if request.place is not None:
+            # A person granted the tool in the session's workspace, not in another place.
+            return self._with_offer(base, grantable=False, reason="another_place")
         matcher_kind = self._grantable.get(request.tool_name)
         if matcher_kind is None:
             return base

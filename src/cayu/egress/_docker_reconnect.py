@@ -25,7 +25,7 @@ from cayu.egress._docker_diagnostics import docker_setup_failure
 from cayu.egress._remote_adapter import run_enforcement_preflight
 from cayu.egress.adapter import EgressBinding, RunnerFinalizationResult, VirtualEgressRunnerRequest
 from cayu.egress.errors import DockerEgressReconnectError, InvalidEgressReconnectMetadataError
-from cayu.runners.docker import DockerRunner
+from cayu.runners.docker import DockerRunner, docker_host_mount
 from cayu.vaults import SecretRedactor
 
 if TYPE_CHECKING:
@@ -923,6 +923,7 @@ class DockerReconnect:
                 env_overlay=dict(request.env_overlay),
                 _env_overlay_secret_values_present=request.env_overlay_secret_values_present,
                 docker_cli_env_allowlist=self.adapter._docker_cli_env_allowlist,
+                _host_mount=docker_host_mount(request.host_workspace_path),
             )
         runner._owner, runner._manager = claim, self
         claim.runner = runner

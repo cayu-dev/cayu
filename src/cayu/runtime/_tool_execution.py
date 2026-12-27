@@ -67,6 +67,7 @@ from cayu.tools._runner import (
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult
 from cayu.tools.isolated import ProcessIsolatedTool
 from cayu.tools.policy import ToolPolicyResult
+from cayu.tools.tool_runs import tool_runs_lifetime
 from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
 
 if TYPE_CHECKING:
@@ -808,6 +809,7 @@ async def _run_tool(
                                 async with (
                                     model_data_access(),
                                     invocation_interactive_processes(ctx.runner),
+                                    tool_runs_lifetime(ctx.tools),
                                 ):
                                     with (
                                         session_knowledge_labels(ctx.session_labels),
@@ -820,6 +822,7 @@ async def _run_tool(
                             async with (
                                 model_data_access(),
                                 invocation_interactive_processes(ctx.runner),
+                                tool_runs_lifetime(ctx.tools),
                             ):
                                 with (
                                     session_knowledge_labels(ctx.session_labels),
