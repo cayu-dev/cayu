@@ -45,6 +45,7 @@ from cayu.runtime._memory_attribution import (
 )
 from cayu.runtime._memory_evidence import memory_evidence_key
 from cayu.runtime.tool_effects import _bounded_text, _copy_string_map
+from cayu.sessions._tool_call_proposal_record import session_held_tool_call
 from cayu.sessions.event_queries import EventOrder, EventQuery, EventQueryResultTooLarge
 from cayu.sessions.lineage import SessionLineageQuery
 from cayu.sessions.queries import SessionOrder, SessionQuery
@@ -1720,7 +1721,11 @@ def _project_session(
         tool_call_count=len(tool_calls),
     )
     try:
-        taint_labels = _safe_taint_labels(taint_labels_from_metadata(session.metadata))
+        held = session_held_tool_call(session)
+        taint_labels = _safe_taint_labels(
+            taint_labels_from_metadata(session.metadata)
+            | (frozenset() if held is None else held.taint_labels)
+        )
     except (TypeError, ValueError):
         taint_labels = None
     if taint_labels is None:

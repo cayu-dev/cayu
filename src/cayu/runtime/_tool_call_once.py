@@ -30,7 +30,7 @@ from cayu.runtime._abandoned_session_recovery import (
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._session_checkpoint_admission import _require_released_predecessor
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
-from cayu.sessions._tool_call_proposal_record import session_proposes_call
+from cayu.sessions._tool_call_proposal_record import session_held_tool_call, session_proposes_call
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.idempotent_runs import (
     RunOnceMismatch,
@@ -101,6 +101,13 @@ async def run_tool_call_once(
             "tool_call",
             f"Session {session_id!r} doesn't propose this call of {tool_name!r} by "
             f"{agent_name!r}. Use a different session id for a different call.",
+        )
+    held = fields.get("_held")
+    if held is not None and session_held_tool_call(session) != held:
+        raise RunOnceMismatch(
+            session_id,
+            "tool_call",
+            f"Session {session_id!r} proposes this call without the hold it was asked with.",
         )
     outcome, stopped = await read_or_continue(app, session, fields)
     if stopped is not None:

@@ -26,11 +26,11 @@ from cayu.approvals.proposals import (
 )
 from cayu.runtime._session_abandonment import held_work
 from cayu.runtime._tool_call_once import _TASK_FIELDS, read_or_continue
-from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH
 from cayu.sessions._numbered_ids import numbered_session_id, session_number
 from cayu.sessions._tool_call_proposal_record import session_tool_call_proposal
 from cayu.sessions.idempotent_runs import RunOnceSessionDeleted
+from cayu.sessions.queries import TOOL_PROPOSAL_PROVIDER_NAMES
 from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import SessionExecutionInProgress
 
@@ -96,7 +96,7 @@ class _Subject:
     def owns(self, session: Session) -> bool:
         record = session_tool_call_proposal(session.metadata)
         return (
-            session.provider_name == TOOL_CALL_PROPOSAL_PROVIDER_NAME
+            session.provider_name in TOOL_PROPOSAL_PROVIDER_NAMES
             and self.number(session.id) is not None
             and record is not None
             and (session.agent_name, record["tool_name"]) == (self.agent_name, self.tool_name)

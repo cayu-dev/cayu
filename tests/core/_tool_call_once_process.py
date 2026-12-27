@@ -13,12 +13,14 @@ from cayu.events import EventType
 from cayu.runtime import ExecutionProfileBehaviorIdentity
 from cayu.runtime._tool_call_proposals import ToolCallProposalProvider
 from cayu.sessions import IncompleteSessionRecoveryRequest, SessionStatus
+from cayu.sessions._tool_call_proposal_record import HeldToolCall
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools import ToolPolicy
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
 
 folder, effect, dies_at = Path(sys.argv[1]), ToolEffect(sys.argv[2]), sys.argv[3]
+held = {"_held": HeldToolCall()} if "held" in sys.argv[4:] else {}
 sent = folder / "sent"
 
 
@@ -115,7 +117,7 @@ async def main() -> None:
         # What an application's own recovery does when it starts before anyone asks again.
         await app.recover_incomplete_session(IncompleteSessionRecoveryRequest(session_id="mail-1"))
     outcome = await app.run_tool_call_once(
-        "mailer", "send_mail", {"to": "a@example.test"}, session_id="mail-1"
+        "mailer", "send_mail", {"to": "a@example.test"}, session_id="mail-1", **held
     )
     session = await app.session_store.load("mail-1")
     keys = sent.read_text().split() if sent.exists() else []

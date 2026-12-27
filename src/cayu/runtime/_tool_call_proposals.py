@@ -39,7 +39,10 @@ from cayu.providers.base import (
     ModelStreamEvent,
     UsageDialect,
 )
-from cayu.sessions.queries import TOOL_PROPOSAL_PROVIDER_NAME
+from cayu.sessions.queries import (
+    HELD_TOOL_PROPOSAL_PROVIDER_NAME,
+    TOOL_PROPOSAL_PROVIDER_NAME,
+)
 from cayu.vaults.redaction import REDACTED_SECRET
 
 TOOL_CALL_PROPOSAL_PROVIDER_NAME = TOOL_PROPOSAL_PROVIDER_NAME
@@ -136,6 +139,10 @@ class ToolCallProposalProvider(ModelProvider):
     billing_provider_name = _BILLING_PROVIDER_NAME
     usage_dialect = UsageDialect.GENERIC
     reports_request_charge = True
+
+    def __init__(self, *, held: bool = False) -> None:
+        if held:
+            self.name = HELD_TOOL_PROPOSAL_PROVIDER_NAME
 
     async def billing_identity_for_request(self, request: ModelRequest) -> BillingIdentity:
         return BillingIdentity(

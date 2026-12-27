@@ -20,7 +20,6 @@ from cayu.runtime._session_abandonment import (
     with_recorded_ending,
 )
 from cayu.runtime._session_queries import query_all_event_records
-from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
 from cayu.sessions._pending_approval_reader import (
     PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
     ApprovalResolutionIntent,
@@ -28,6 +27,7 @@ from cayu.sessions._pending_approval_reader import (
     pending_approval_from_checkpoint,
 )
 from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.queries import TOOL_PROPOSAL_PROVIDER_NAMES
 from cayu.sessions.records import Session, SessionStatus
 
 if TYPE_CHECKING:
@@ -63,7 +63,7 @@ async def read_tool_call_proposal(app: CayuApp, session_id: str) -> ToolCallProp
 
 async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
     session_id = session.id
-    if session.provider_name != TOOL_CALL_PROPOSAL_PROVIDER_NAME:
+    if session.provider_name not in TOOL_PROPOSAL_PROVIDER_NAMES:
         raise ValueError(f"Session {session_id} is not a tool-call proposal.")
     events = await _public_events(app, session_id)
     outcome = ToolCallProposalOutcome.from_events(events)

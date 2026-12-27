@@ -16,11 +16,15 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from cayu._validation import canonical_durable_json_bytes
+from cayu.sessions.queries import HELD_TOOL_PROPOSAL_PROVIDER_NAME
 
 if TYPE_CHECKING:
     from cayu.sessions.records import Session
 
 TOOL_CALL_PROPOSAL_METADATA_KEY = "cayu:tool_call_proposal"
+_CALL_KEYS = frozenset({"version", "tool_name", "tool_call_id", "arguments_sha256"})
+# Only a held proposal has it.
+_HELD_KEY = "held_taint_labels"
 _RECORD_VERSION = 1
 _RUNTIME_TOOL_CALL_PROPOSAL_TOKEN = object()
 
@@ -33,6 +37,23 @@ class _RuntimeToolCallProposal:
     record: Mapping[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class HeldToolCall:
+    """Makes a proposal wait for a person, whatever the tool policy allows.
+
+    Such a call was held back in another session. Its own session is new, so the policy
+    can't see there what it held the call for: ``taint_labels`` carries the labels that
+    were active, and what the policy would allow needs an approval.
+    """
+
+    taint_labels: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        labels = self.taint_labels
+        if type(labels) is not frozenset or not all(type(x) is str and x for x in labels):
+            raise TypeError("taint_labels must be a frozenset of non-empty strings.")
+
+
 def proposal_arguments_sha256(arguments: Mapping[str, Any]) -> str:
     """Digest of a call's arguments in canonical durable JSON."""
 
@@ -40,14 +61,21 @@ def proposal_arguments_sha256(arguments: Mapping[str, Any]) -> str:
 
 
 def tool_call_proposal_record(
-    *, tool_name: str, tool_call_id: str, arguments: Mapping[str, Any]
+    *,
+    tool_name: str,
+    tool_call_id: str,
+    arguments: Mapping[str, Any],
+    held: HeldToolCall | None = None,
 ) -> dict[str, Any]:
-    return {
+    record: dict[str, Any] = {
         "version": _RECORD_VERSION,
         "tool_name": tool_name,
         "tool_call_id": tool_call_id,
         "arguments_sha256": proposal_arguments_sha256(arguments),
     }
+    if held is not None:
+        record[_HELD_KEY] = sorted(held.taint_labels)
+    return record
 
 
 def runtime_tool_call_proposal_holder(record: Mapping[str, Any]) -> _RuntimeToolCallProposal:
@@ -78,14 +106,31 @@ def session_tool_call_proposal(metadata: Mapping[str, Any]) -> dict[str, Any] | 
     if (
         type(record) is not dict
         or record.get("version") != _RECORD_VERSION
-        or set(record) != {"version", "tool_name", "tool_call_id", "arguments_sha256"}
+        or set(record) - {_HELD_KEY} != _CALL_KEYS
         or not all(
             type(record[key]) is str and record[key]
             for key in ("tool_name", "tool_call_id", "arguments_sha256")
         )
     ):
         return None
+    labels = record.get(_HELD_KEY, [])
+    if type(labels) is not list or not all(type(label) is str and label for label in labels):
+        return None
     return dict(record)
+
+
+def session_held_tool_call(session: Session) -> HeldToolCall | None:
+    """What a session was held for, or None when its calls follow the tool policy alone.
+
+    The session's provider name says it too, so a record that can't be read raises.
+    """
+
+    record = session_tool_call_proposal(session.metadata)
+    if record is None or _HELD_KEY not in record:
+        if session.provider_name == HELD_TOOL_PROPOSAL_PROVIDER_NAME:
+            raise ValueError("The record of what this tool call was held for is unreadable.")
+        return None
+    return HeldToolCall(taint_labels=frozenset(record[_HELD_KEY]))
 
 
 def session_proposes_call(

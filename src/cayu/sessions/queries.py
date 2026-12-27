@@ -38,6 +38,10 @@ _SESSION_CURSOR_VERSION = 1
 
 #: The placeholder provider every tool-call proposal session runs under.
 TOOL_PROPOSAL_PROVIDER_NAME = "cayu-tool-proposal"
+#: The same, for a proposal that no policy may run without a person's approval. The name
+#: is its own so that a release which doesn't know that rule can't run the session at all.
+HELD_TOOL_PROPOSAL_PROVIDER_NAME = "cayu-held-tool-proposal"
+TOOL_PROPOSAL_PROVIDER_NAMES = (TOOL_PROPOSAL_PROVIDER_NAME, HELD_TOOL_PROPOSAL_PROVIDER_NAME)
 
 
 def _require_bounded_session_list_cursor(value: str, field_name: str) -> str:
@@ -178,6 +182,7 @@ class SessionQuery(BaseModel):
     include_total_count: StrictBool = False
     # False leaves out tool-call proposal sessions: each proposed tool call runs as
     # its own session under the placeholder provider ``cayu-tool-proposal``.
+    # A held one runs under ``cayu-held-tool-proposal``.
     include_tool_proposals: StrictBool = True
     order_by: SessionOrder = SessionOrder.UPDATED_AT_DESC
 
@@ -429,7 +434,7 @@ def _session_matches(session: Session, query: SessionQuery) -> bool:
         return False
     if query.agent_names and session.agent_name not in query.agent_names:
         return False
-    if not query.include_tool_proposals and session.provider_name == TOOL_PROPOSAL_PROVIDER_NAME:
+    if not query.include_tool_proposals and session.provider_name in TOOL_PROPOSAL_PROVIDER_NAMES:
         return False
     if query.provider_name is not None and session.provider_name != query.provider_name:
         return False

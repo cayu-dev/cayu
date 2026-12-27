@@ -10,7 +10,7 @@ from cayu.events import EventType
 from cayu.session_metadata import TASK_METADATA_KEY, TITLE_METADATA_KEY
 from cayu.sessions.event_queries import EventOrder, EventQuery, copy_event_query
 from cayu.sessions.queries import (
-    TOOL_PROPOSAL_PROVIDER_NAME,
+    TOOL_PROPOSAL_PROVIDER_NAMES,
     LabelSelectorOperator,
     LabelSelectorRequirement,
     SessionDebugState,
@@ -333,8 +333,9 @@ def build_session_query_sql(
         value=query.provider_name,
     )
     if not query.include_tool_proposals:
-        clauses.append(f"provider_name <> {dialect.placeholder}")
-        params.append(TOOL_PROPOSAL_PROVIDER_NAME)
+        names = TOOL_PROPOSAL_PROVIDER_NAMES
+        clauses.append(f"provider_name NOT IN ({dialect.placeholders(len(names))})")
+        params.extend(names)
     _append_session_field_filter(
         clauses,
         params,

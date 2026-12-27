@@ -99,6 +99,7 @@ from cayu.sessions._checkpoint_mutations import runtime_publication_checkpoint_v
 from cayu.sessions._checkpoint_secret_validation import (
     require_secret_free_durable_object as _require_secret_free_durable_object,
 )
+from cayu.sessions._tool_call_proposal_record import session_held_tool_call
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.fork_overlays import carries_fork_overlay
 from cayu.sessions.records import Session, SessionStatus
@@ -258,6 +259,24 @@ def _taint_policy(policy: ToolPolicy) -> TaintAwareToolPolicy | None:
 
     found = taint_policies(policy)
     return found[0] if len(found) == 1 else None
+
+
+def _ask_when_held(session: Session, decided: ToolPolicyResult) -> ToolPolicyResult:
+    """Require an approval where the policy allows a call that another session held.
+
+    The policy sees a new session here, and may allow what it held there. A tool that the
+    approved call runs inside itself is covered by that approval, so it isn't asked for,
+    and neither are the arguments a person changed while approving it.
+    """
+
+    if decided.decision is not ToolPolicyDecision.ALLOW or session_held_tool_call(session) is None:
+        return decided
+    return decided.model_copy(
+        update={
+            "decision": ToolPolicyDecision.REQUIRE_APPROVAL,
+            "reason": decided.reason or "The call was held until a person approves it.",
+        }
+    )
 
 
 # These built-ins own content-free command validation before effects.
@@ -1254,12 +1273,14 @@ class ToolInvocationAdmission:
         if len(argument_sets) > 1 or argument_sets[0] is not request.arguments:
             # Policies that authorize the whole call (a preauthorization) need it too.
             request.call_arguments = copy_durable_json_value(request.arguments, "call arguments")
+        may_wait = inner_tool is None and not approved_arguments
         if len(argument_sets) == 1:
             if argument_sets[0] is not request.arguments:
                 request.arguments = copy_durable_json_value(argument_sets[0], "policy arguments")
-            return tool_execution.validate_tool_policy_result(
+            decided = tool_execution.validate_tool_policy_result(
                 await registered_agent.tool_policy.authorize(request)
             )
+            return _ask_when_held(session, decided) if may_wait else decided
         selected: ToolPolicyResult | None = None
         metadata: dict[str, Any] = {}
         for arguments in argument_sets:
@@ -1296,7 +1317,8 @@ class ToolInvocationAdmission:
                 else:
                     selected = result
         assert selected is not None
-        return selected.model_copy(update={"metadata": metadata})
+        selected = selected.model_copy(update={"metadata": metadata})
+        return _ask_when_held(session, selected) if may_wait else selected
 
     async def prior_taint_labels(
         self,
@@ -1309,6 +1331,8 @@ class ToolInvocationAdmission:
         session = await self._session_store.load(session_id)
         if session is not None:
             labels.update(taint_labels_from_metadata(session.metadata))
+            if (held := session_held_tool_call(session)) is not None:
+                labels.update(held.taint_labels)
         taint_policy = _taint_policy(registered_agent.tool_policy)
         if taint_policy is None:
             return labels

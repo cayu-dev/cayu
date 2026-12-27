@@ -44,7 +44,8 @@ from cayu.runtime._tool_call_proposals import (
 )
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH
 from cayu.sessions._model_failover import ModelTarget
-from cayu.sessions._tool_call_proposal_record import tool_call_proposal_record
+from cayu.sessions._tool_call_proposal_record import HeldToolCall, tool_call_proposal_record
+from cayu.sessions.queries import HELD_TOOL_PROPOSAL_PROVIDER_NAME
 from cayu.sessions.requests import RunRequest, bind_runtime_tool_call_proposal
 from cayu.tools.base import ToolResult
 from cayu.tools.policy import ToolPolicyDecision
@@ -423,6 +424,7 @@ def tool_call_proposal_request(
     arguments: Mapping[str, Any] | None = None,
     *,
     tool_call_id: str | None = None,
+    _held: HeldToolCall | None = None,
     **request_fields: Any,
 ) -> RunRequest:
     """Build a ``RunRequest`` that raises one exact tool call for ``agent_name``.
@@ -454,7 +456,12 @@ def tool_call_proposal_request(
         agent_name=agent_name,
         messages=[message],
         target=ModelTarget(
-            provider_name=TOOL_CALL_PROPOSAL_PROVIDER_NAME, model=TOOL_CALL_PROPOSAL_MODEL
+            provider_name=(
+                TOOL_CALL_PROPOSAL_PROVIDER_NAME
+                if _held is None
+                else HELD_TOOL_PROPOSAL_PROVIDER_NAME
+            ),
+            model=TOOL_CALL_PROPOSAL_MODEL,
         ),
         max_steps=_PROPOSAL_MAX_STEPS,
         **request_fields,
@@ -465,7 +472,7 @@ def tool_call_proposal_request(
     bind_runtime_tool_call_proposal(
         request,
         tool_call_proposal_record(
-            tool_name=tool_name, tool_call_id=call_id, arguments=copied_arguments
+            tool_name=tool_name, tool_call_id=call_id, arguments=copied_arguments, held=_held
         ),
     )
     return request
