@@ -4955,7 +4955,10 @@ lifecycle, `save_claimed_trial_checkpoint` retains the trial's terminal result a
 the run's ordinary checkpoint and ends the claim, and `release_run_trial` gives
 the trial back. A worker that is lost keeps nothing: its claim expires and the
 trial is claimed again under the next epoch, and the lost claim can no longer
-retain a result. A later owner opens the trials again under its own ownership
+retain a result. Trial claims also end with the owner's own lease: from then on no
+trial is claimed, renewed or saved until another worker owns the run, so a helper
+stops a trial whose result nobody could store.
+A later owner opens the trials again under its own ownership
 epoch, which ends every trial claim taken under an earlier owner, while retained
 checkpoints stay. `unfinished_run_trials(claim)` counts the open trials still
 without a checkpoint. Stores declare this with `trial_distribution = True`; the

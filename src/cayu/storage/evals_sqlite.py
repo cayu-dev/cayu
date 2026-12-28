@@ -2682,6 +2682,7 @@ class SQLiteEvalStore(EvalStore):
                       ON slots.run_id = runs.run_id
                      AND slots.run_epoch = runs.ownership_epoch
                     WHERE runs.status = ?
+                      AND runs.lease_expires_at > ?
                       AND runs.target_key IN ({targets})
                       {run_clause}
                       AND (slots.lease_expires_at IS NULL OR slots.lease_expires_at <= ?)
@@ -2705,6 +2706,7 @@ class SQLiteEvalStore(EvalStore):
                     """,
                     (
                         str(EvalRunStatus.RUNNING),
+                        now,
                         *target_keys,
                         *(() if run_id is None else (run_id,)),
                         now,
@@ -2921,6 +2923,9 @@ class SQLiteEvalStore(EvalStore):
             raise EvalRunClaimLost("Eval run is no longer active.")
         if row["ownership_epoch"] != claim.run_epoch:
             raise EvalRunClaimLost("Eval run has another owner since the trial was claimed.")
+        run_expires_at = _parse_optional_datetime(row["lease_expires_at"])
+        if run_expires_at is None or run_expires_at <= now:
+            raise EvalRunClaimLost("The lease of the eval run's owner has expired.")
         slot = connection.execute(
             f"""
             SELECT run_epoch, claim_id, claim_epoch, lease_expires_at

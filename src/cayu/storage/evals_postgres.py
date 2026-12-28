@@ -2291,6 +2291,7 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                         SELECT runs.run_id
                         FROM cayu_eval_runs AS runs
                         WHERE runs.status = %s
+                          AND runs.lease_expires_at > %s
                           AND runs.target_key = ANY(%s)
                           {run_clause}
                           AND EXISTS (
@@ -2321,6 +2322,7 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                         """,
                         (
                             str(EvalRunStatus.RUNNING),
+                            now,
                             list(target_keys),
                             *(() if run_id is None else (run_id,)),
                             now,
@@ -2537,6 +2539,8 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
             raise EvalRunClaimLost("Eval run is no longer active.")
         if row[15] != claim.run_epoch:
             raise EvalRunClaimLost("Eval run has another owner since the trial was claimed.")
+        if row[16] is None or row[16] <= now:
+            raise EvalRunClaimLost("The lease of the eval run's owner has expired.")
         await cur.execute(
             f"""
             SELECT run_epoch, claim_id, claim_epoch, lease_expires_at

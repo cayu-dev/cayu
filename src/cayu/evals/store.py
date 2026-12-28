@@ -5413,6 +5413,8 @@ class InMemoryEvalStore(EvalStore):
                     if state.request.target_key in approved
                     and (run_id is None or state.request.run_id == run_id)
                     and state.status is EvalRunStatus.RUNNING
+                    and state.lease_expires_at is not None
+                    and state.lease_expires_at > now
                     and state.trial_slots
                     and state.trial_slots[0].run_epoch == state.epoch
                 ),
@@ -5533,6 +5535,8 @@ class InMemoryEvalStore(EvalStore):
             raise EvalRunClaimLost("Eval run is no longer active.")
         if state.epoch != claim.run_epoch:
             raise EvalRunClaimLost("Eval run has another owner since the trial was claimed.")
+        if state.lease_expires_at is None or state.lease_expires_at <= self._now():
+            raise EvalRunClaimLost("The lease of the eval run's owner has expired.")
         slot = self._trial_slot(state, claim)
         if slot is None or not slot.held(self._now()):
             raise EvalRunClaimLost("Eval trial claim is no longer live.")
