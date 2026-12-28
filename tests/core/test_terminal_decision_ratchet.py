@@ -97,7 +97,9 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
         "SessionFinalization.publish_closed_interaction_terminal_decision": 1,
         "SessionFinalization.publish_interaction_transition": 5,
         # The conditional write itself; each of its callers is counted below.
-        "SessionFinalization.transition_unless_stopped": 1,
+        # It has two forms: the status alone, or with the marker of what a closed approval's
+        # failure owes its sandbox. That close names the failure, so it needs no decision.
+        "SessionFinalization.transition_unless_stopped": 2,
         # Abandonment under its own claim; the abandoned-session sweep repeats it.
         "SessionFinalization.finalize_abandoned_session_run": 1,
         "SessionFinalization.finalize_abandoned_without_registered_runtime": 1,

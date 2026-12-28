@@ -232,6 +232,7 @@ from cayu.runtime._manual_recovery_publication import (
     ManualRecoveryPublication,
     reconcile_manual_recovery_persistence,
 )
+from cayu.runtime._owed_copy_back import failed_run_marker, stores_marker
 from cayu.runtime._paused_tool_round import ApprovalRoundPause, PausedToolRound, UserInputRoundPause
 from cayu.runtime._pending_profile_adoption import (
     PendingProfileAdoption,
@@ -6215,6 +6216,7 @@ class RecoveryCoordinator:
         # The session decides between this failure and a stop, so it moves before the
         # task fails. ``failed`` is this failure's own status, left by an owner that
         # was lost here, which recovery finishes.
+        stored_markers: list[dict[str, Any]] = []
         failed, stop_events = await self._session_finalization.transition_unless_stopped(
             session,
             to_status=SessionStatus.FAILED,
@@ -6223,11 +6225,22 @@ class RecoveryCoordinator:
             registered_environment=registered_environment,
             execution_profile=execution_profile,
             invocation_context=invocation_context,
+            checkpoint_transform=stores_marker(
+                await failed_run_marker(
+                    self._environment_lifecycle,
+                    session.id,
+                    registered_environment,
+                    execution_profile,
+                ),
+                stored_markers,
+            ),
         )
         if failed is None:
             for event in stop_events:
                 yield event
             return
+        if stored_markers:
+            self._environment_lifecycle.note_completion_marker(session.id, stored_markers[-1])
         session = failed
         task_events: list[Event] = []
         if fail_task is not None:

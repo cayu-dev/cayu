@@ -348,6 +348,7 @@ from cayu.sessions.interactions import (
 )
 from cayu.sessions.pending_actions import _pending_tool_action_kind
 from cayu.sessions.records import (
+    CheckpointTransform,
     PendingActionKind,
     Session,
     SessionStatus,
@@ -6230,6 +6231,7 @@ class SessionFinalization:
         registered_environment: runtime_records.RegisteredEnvironment | None,
         execution_profile: ExecutionProfileIdentity,
         invocation_context: InvocationContext | None,
+        checkpoint_transform: CheckpointTransform | None = None,
     ) -> tuple[Session | None, list[Event]]:
         """End a continuation's status, or finish the stop that moved the session.
 
@@ -6237,9 +6239,17 @@ class SessionFinalization:
         ``from_statuses`` leaves out. Its events come back in place of the session.
         """
         try:
-            transitioned = await self.session_store.transition_status(
-                session.id, from_statuses=from_statuses, to_status=to_status
-            )
+            if checkpoint_transform is None:
+                transitioned = await self.session_store.transition_status(
+                    session.id, from_statuses=from_statuses, to_status=to_status
+                )
+            else:
+                transitioned = await self.session_store.transition_status_and_checkpoint(
+                    session.id,
+                    from_statuses=from_statuses,
+                    to_status=to_status,
+                    checkpoint_transform=checkpoint_transform,
+                )
         except SessionStatusConflict as conflict:
             stop = self.finalize_interruption_on_conflict(
                 conflict,

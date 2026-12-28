@@ -4,8 +4,9 @@ A test calls ``perform`` itself, or runs this module in a process of its own tha
 the options as JSON, prints the answer, and can be killed or frozen.
 
 ``do`` is ``ask`` (call ``run_once``), ``stop`` (interrupt the session), ``settle`` or
-``sweep`` (settle it alone, or by the whole sweep), or ``recover`` (by hand, for ``reason``
-and with ``metadata``). ``dies_at`` ends the process at a
+``sweep`` (settle it alone, or by the whole sweep), ``recover`` (by hand, for ``reason``
+and with ``metadata``), or ``approve`` (approve the call that waits, and fail to go on
+once that is stored). ``dies_at`` ends the process at a
 point of its run and ``holds_at`` keeps it there until the ``release`` file exists.
 With ``sandbox``, a factory makes its environment, and a file stands for each container.
 """
@@ -21,7 +22,9 @@ from pathlib import Path
 from tests.core.test_environment_allocation_record_faults import Factory, World
 
 from cayu import AgentSpec, CayuApp, Event, Message, RunRequest
+from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
 from cayu.environments import Environment, EnvironmentSpec
+from cayu.environments._copy_back_guard import copy_back_found_settled
 from cayu.observability.events import EventSink
 from cayu.providers import ModelProvider, ModelStreamEvent
 from cayu.runtime import ExecutionProfileBehaviorIdentity
@@ -155,8 +158,12 @@ class Containers(World):
         return next((path.name for path in found), None)
 
     async def remove(self, container: str | None) -> None:
-        if container is not None:
+        # A finalization asks first, as those of the sandbox bindings do: once somebody else has
+        # settled it, the container belongs to whoever has the session.
+        if container is not None and not await copy_back_found_settled():
             await reach(self.options, "removing")
+            with (Path(self.options["folder"]) / "removals").open("a") as log:
+                log.write(f"{container}\n")
             (self.folder / container).write_text("")
             await reach(self.options, "removed")
 
@@ -234,6 +241,56 @@ async def stop(app: CayuApp, session_id: str) -> None:
         pass
 
 
+async def approve_and_fail(app: CayuApp, session_id: str, options: dict) -> None:
+    """The approval closes, and then its transcript can't be read. Reaches ``failed``."""
+
+    store = app._runtime_session_store
+    publish, read = store.publish_runtime_publication, store.load_transcript_snapshot
+    closed = False
+
+    async def note_the_close(published_id, **kwargs):
+        nonlocal closed
+        receipt = await publish(published_id, **kwargs)
+        closed = closed or kwargs["request"].kind == "approval-close"
+        return receipt
+
+    async def lose_the_read(read_id):
+        nonlocal closed
+        if closed:
+            closed = False
+            raise OSError("The transcript was not read.")
+        return await read(read_id)
+
+    def then_reach(name: str) -> None:
+        move = getattr(store, name)
+
+        async def move_then_reach(moved_id, **kwargs):
+            moved = await move(moved_id, **kwargs)
+            if kwargs["to_status"] is SessionStatus.FAILED:
+                await reach(options, "failed")
+            return moved
+
+        setattr(store, name, move_then_reach)
+
+    store.publish_runtime_publication = note_the_close
+    store.load_transcript_snapshot = lose_the_read
+    then_reach("transition_status")
+    then_reach("transition_status_and_checkpoint")
+    [waiting] = (
+        await store.query_pending_actions(PendingActionQuery(session_id=session_id))
+    ).actions
+    async for _ in app.resolve_tool_approval(
+        ToolApprovalRequest(
+            session_id=session_id,
+            approval_id=waiting.approval_id,
+            tool_round_id=waiting.round_id,
+            tool_call_id=waiting.tool_call_id,
+            decision=ToolApprovalDecision.APPROVE,
+        )
+    ):
+        pass
+
+
 async def perform(**given) -> dict:
     options = {**DEFAULTS, **given}
     session_id, plan = options["session"], options["plan"]
@@ -274,7 +331,9 @@ async def perform(**given) -> dict:
     if options["do"] == "settle":
         await app._reconcile_orphaned_session(await store.load(session_id))
     elif options["do"] == "sweep":
-        await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        swept = await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        finished = " ".join(result.session_id for result in swept)
+        (Path(options["folder"]) / "swept").write_text(finished)
     elif options["do"] == "recover":
         await app.recover_incomplete_session(
             IncompleteSessionRecoveryRequest(
@@ -284,6 +343,8 @@ async def perform(**given) -> dict:
                 metadata=options["metadata"],
             )
         )
+    elif options["do"] == "approve":
+        await approve_and_fail(app, session_id, options)
     elif options["do"] == "stop":
         # The worker that holds the session is frozen, so the stop is only recorded.
         stopping = asyncio.create_task(stop(app, session_id))

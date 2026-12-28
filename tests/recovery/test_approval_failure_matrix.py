@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -407,7 +408,7 @@ def _fail_after_the_close(patch, owner: _App, session_id: str, lost, also, kept:
     store = app._runtime_session_store
     publish, read = store.publish_runtime_publication, store.load_transcript_snapshot
     prepare, emit = store.prepare_model_completion_stage, app._event_writer.emit
-    move, decide = store.transition_status, app._session_outcomes.fail
+    decide = app._session_outcomes.fail
     closed: list[bool] = []
     said = []
 
@@ -445,7 +446,7 @@ def _fail_after_the_close(patch, owner: _App, session_id: str, lost, also, kept:
             raise OSError("The turn's own outcome was lost.")
         return decide(context, **options)
 
-    async def move_and_keep(moved_id, **options):
+    async def move_and_keep(move, moved_id, **options):
         moved = await move(moved_id, **options)
         if moved_id == session_id and options["to_status"] is SessionStatus.FAILED:
             keep("task_failure")
@@ -459,7 +460,9 @@ def _fail_after_the_close(patch, owner: _App, session_id: str, lost, also, kept:
         patch.setattr(app._session_outcomes, "fail", lose_the_outcome)
     else:
         patch.setattr(store, "load_transcript_snapshot", lose_the_read)
-    patch.setattr(store, "transition_status", move_and_keep)
+    # With a sandbox bound, the failure is stored together with what it owes the sandbox.
+    for write in ("transition_status", "transition_status_and_checkpoint"):
+        patch.setattr(store, write, partial(move_and_keep, getattr(store, write)))
     _watch_the_publication(patch, app, session_id, keep)
 
 

@@ -7,7 +7,7 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from cayu._validation import copy_durable_record
+from cayu._validation import copy_durable_record, copy_json_value
 from cayu.events import EventType
 from cayu.runtime._binding_cleanup import (
     binding_finalize_explicit_cancellation,
@@ -27,6 +27,7 @@ from cayu.runtime._stopped_turn_copy_back import (
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    checkpoint_with_owed_copy_back,
     checkpoint_with_settled_copy_back,
     fails_its_task,
     pending_completion_finalization_from_checkpoint,
@@ -47,8 +48,7 @@ if TYPE_CHECKING:
         _ActiveEnvironmentSetup,
     )
     from cayu.runtime._runtime_records import RegisteredEnvironment
-    from cayu.runtime._session_outcome_publication import SessionOutcomeContext
-    from cayu.sessions.records import Session
+    from cayu.sessions.records import CheckpointTransform, Session
     from cayu.sessions.store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -110,7 +110,10 @@ async def decided_outcome(
 
 
 async def failed_run_marker(
-    lifecycle: EnvironmentLifecycle, context: SessionOutcomeContext
+    lifecycle: EnvironmentLifecycle,
+    session_id: str,
+    registered_environment: RegisteredEnvironment | None,
+    execution_profile: ExecutionProfileIdentity,
 ) -> dict[str, Any] | None:
     """The marker of a failing run's bound workspace, until its finalization begins.
 
@@ -119,15 +122,14 @@ async def failed_run_marker(
     never finish that marker, nor end the session.
     """
 
-    session_id = context.state.session.id
     owner = lifecycle._active_environment_setups.get(session_id)
-    environment = context.registered_environment if owner is None else owner.registered_environment
+    environment = registered_environment if owner is None else owner.registered_environment
     if (
         environment is None
         or environment.bound_workspace is None
         or environment.environment.binding is None
         or environment.preserve_factory_allocation
-        or parks_for_egress_adoption(lifecycle, environment, context.execution_profile)
+        or parks_for_egress_adoption(lifecycle, environment, execution_profile)
         or (owner is not None and owner.cleanup_started)
     ):
         return None
@@ -139,7 +141,7 @@ async def failed_run_marker(
             return None
         return lifecycle._completion_finalization_marker(
             registered_environment=environment,
-            execution_profile=context.execution_profile,
+            execution_profile=execution_profile,
             task_id=None,
             outcome="failed",
         )
@@ -152,6 +154,30 @@ async def failed_run_marker(
             type(error).__name__,
         )
         return None
+
+
+def stores_marker(
+    marker: dict[str, Any] | None, stored: list[dict[str, Any]]
+) -> CheckpointTransform | None:
+    """Store ``marker`` in the write that ends the session, unless one is owed already.
+
+    The last of ``stored`` is the marker that the session then has. It is only to be noted
+    once that write is made.
+    """
+
+    if marker is None:
+        return None
+
+    def store_marker(_: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any]:
+        copied = {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
+        owed = pending_completion_finalization_from_checkpoint(copied)
+        if owed is None:
+            owed = copy_json_value(marker, "pending completion finalization")
+            checkpoint_with_owed_copy_back(copied, owed)
+        stored.append(owed)
+        return copied
+
+    return store_marker
 
 
 async def another_process_can_finish(

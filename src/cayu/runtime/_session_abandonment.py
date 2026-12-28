@@ -40,6 +40,7 @@ from cayu.sessions._completion_finalization import (
 )
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
+    active_invocation_execution_profile_is_released,
 )
 from cayu.sessions._foreground_child_checkpoint import FOREGROUND_CHILD_WAIT_KEY
 from cayu.sessions._invocation_terminal_decision import (
@@ -1822,6 +1823,25 @@ class SessionAbandonment:
             )
         )
 
+    @staticmethod
+    def _failed_without_a_decision(session: Session, checkpoint: dict[str, Any] | None) -> bool:
+        """Whether a run stored only ``failed`` and never released its session.
+
+        A continuation whose approval had closed fails like that: its close names the
+        failure. A decision and an abandonment each have a step of their own.
+        """
+
+        profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        return (
+            profile is not None
+            and invocation_terminal_decision_from_checkpoint(checkpoint) is None
+            and settled_invocation_terminal_decision_from_checkpoint(checkpoint) is None
+            and abandoned_session_from_checkpoint(checkpoint) is None
+            and not active_invocation_execution_profile_is_released(
+                profile, session_id=session.id, run_epoch=session.run_epoch
+            )
+        )
+
     async def _finish_unfinished_failures(self) -> list[IncompleteSessionRecoveryResult]:
         """Finish exact failed outcomes whose process stopped before final release.
 
@@ -1831,7 +1851,8 @@ class SessionAbandonment:
         selects again. This revisits failed sessions that ended within
         ``_UNFINISHED_TERMINAL_LOOKBACK``, newest first, and finishes each
         abandoned one still missing that evidence. Native linked-task failure
-        decisions retain their own exact task/terminal owner through this scan.
+        decisions retain their own exact task/terminal owner through this scan. So does the
+        failure of a closed approval, which stores no decision.
         """
 
         results: list[IncompleteSessionRecoveryResult] = []
@@ -1866,7 +1887,10 @@ class SessionAbandonment:
             checkpoint = await self._session_store.load_checkpoint(session.id)
             if (
                 self._session_store.supports_session_execution
-                and self._has_exact_linked_failure(session, checkpoint)
+                and (
+                    self._has_exact_linked_failure(session, checkpoint)
+                    or self._failed_without_a_decision(session, checkpoint)
+                )
                 and await self._incomplete_recovery.execution_owner(session) == "lost"
             ) or await self._incomplete_recovery.has_unfinished_linked_failure_binding(session):
                 return await self._session_recovery.recover_incomplete_session(

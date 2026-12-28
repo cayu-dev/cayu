@@ -1493,7 +1493,10 @@ class SessionOutcomePublication:
                     session=state.session,
                     decision=failure_terminal_decision,
                     finalization_marker=await failed_run_marker(
-                        self._environment_lifecycle, context
+                        self._environment_lifecycle,
+                        context.state.session.id,
+                        context.registered_environment,
+                        context.execution_profile,
                     ),
                 )
             except (SessionRunFenced, SessionStatusConflict) as refused:
@@ -1588,7 +1591,10 @@ class SessionOutcomePublication:
                             session_failed_event,
                             self._session_finalization,
                             finalization_marker=await failed_run_marker(
-                                self._environment_lifecycle, context
+                                self._environment_lifecycle,
+                                context.state.session.id,
+                                context.registered_environment,
+                                context.execution_profile,
                             ),
                         )
                         if runtime_failure_identity is None
