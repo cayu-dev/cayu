@@ -2151,6 +2151,10 @@ class SessionFinalization:
             # Only a turn that completed proposes one, and a stop does not take that back.
             completion_finalization.TURN_COMPLETED_KEY: True,
         }
+        if completion_finalization.copy_back_given_up(
+            await self.session_store.load_checkpoint(session.id), marker
+        ):
+            return None
         return None if await copy_back_is_done(self.session_store, session.id, marker) else marker
 
     async def published_stop_owes_copy_back(

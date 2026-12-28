@@ -82,7 +82,7 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, resource_recovery
 from cayu.runtime import _approval_support as approval_support
-from cayu.runtime import _owed_copy_back
+from cayu.runtime import _owed_copy_back, _sandbox_discard
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
@@ -2345,7 +2345,13 @@ class IncompleteSessionRecovery:
             raise RuntimeError(
                 "Active invocation execution profile does not match the recovery epoch."
             )
-        pending_allocations = await self._environment_lifecycle.pending_allocation_names(session)
+        pending_allocations = tuple(
+            name
+            for name in await self._environment_lifecycle.pending_allocation_names(session)
+            if not _sandbox_discard.removes_allocation(
+                self._environment_lifecycle, checkpoint, name
+            )
+        )
         unsettled_environment_lifecycle = await self._environment_lifecycle.has_unsettled_progress(
             session_id=session.id,
             interaction_id=(
@@ -3825,6 +3831,7 @@ class IncompleteSessionRecovery:
                     provider_disposition_task_handoff_id=(provider_disposition_task_handoff_id),
                     interrupt_for_manual_tool_recovery=(interrupt_for_manual_tool_recovery),
                 )
+                recovered = _sandbox_discard.with_answer(recovered)
                 if (
                     registered_environment is not None
                     and not pending_allocations
@@ -4576,7 +4583,22 @@ class IncompleteSessionRecovery:
     ) -> None:
         """Clear a marker whose copy-back is durably done, under this recovery's live claim."""
 
-        def retire(
+        def settled(checkpoint: dict[str, Any]) -> dict[str, Any]:
+            return completion_finalization.checkpoint_with_settled_copy_back(checkpoint, marker)
+
+        await self._replace_owed_marker(
+            session=session, claim_id=claim_id, marker=marker, replace=settled
+        )
+
+    async def _replace_owed_marker(
+        self,
+        *,
+        session: Session,
+        claim_id: str,
+        marker: dict[str, Any],
+        replace: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        def replaced(
             current: Session, checkpoint: dict[str, Any] | None, store_now: datetime
         ) -> dict[str, Any]:
             claim = _incomplete_recovery_claim_from_checkpoint(checkpoint)
@@ -4591,12 +4613,10 @@ class IncompleteSessionRecovery:
                 )
                 != marker
             ):
-                raise SessionRunFenced("Recovery lost the finished copy-back it was retiring.")
-            return completion_finalization.checkpoint_with_settled_copy_back(
-                copy_durable_record(checkpoint, "checkpoint"), marker
-            )
+                raise SessionRunFenced("Recovery lost the copy-back it was settling.")
+            return replace(copy_durable_record(checkpoint, "checkpoint"))
 
-        await self._session_store.transform_checkpoint_with_store_time(session.id, retire)
+        await self._session_store.transform_checkpoint_with_store_time(session.id, replaced)
 
     async def _recover_pending_completion_finalization(
         self,
@@ -4694,6 +4714,20 @@ class IncompleteSessionRecovery:
             raise RuntimeError("Pending finalization conflicts with the session terminal outcome.")
 
         events: list[Event] = []
+        discard = _sandbox_discard.requested_discard(session)
+        if discard is not None and _owed_copy_back.still_has_files_to_copy(marker):
+            given_up = await _sandbox_discard.marker_given_up(
+                self._environment_lifecycle, session, marker, discard
+            )
+
+            def give_up(checkpoint: dict[str, Any]) -> dict[str, Any]:
+                return completion_finalization.checkpoint_with_owed_copy_back(checkpoint, given_up)
+
+            await self._replace_owed_marker(
+                session=session, claim_id=claim_id, marker=marker, replace=give_up
+            )
+            marker = given_up
+        discarded = marker.get(completion_finalization.DISCARD_KEY)
         resolved_environment = registered_environment
         resolved_context = invocation_context
         authoritative_error: BaseException | None = None
@@ -4706,6 +4740,19 @@ class IncompleteSessionRecovery:
                         session=session, invocation_context=invocation_context, marker=marker
                     )
                 )
+                if completion_finalization.DISCARD_KEY in marker:
+                    marker = await _sandbox_discard.remove_sandbox(
+                        self._environment_lifecycle, session, resolved_context, marker
+                    )
+                    events.append(
+                        await _sandbox_discard.record_discard(
+                            self._event_writer,
+                            session,
+                            marker,
+                            outcome=copied_back_outcome(marker),
+                            execution_profile=execution_profile,
+                        )
+                    )
                 # A marker that is kept only for its task has no environment left to dispose of.
                 disposal_recovered = (
                     completion_finalization.COPY_BACK_ENDED_KEY not in marker
@@ -4871,7 +4918,7 @@ class IncompleteSessionRecovery:
                     ),
                 )
                 events.extend(terminal_repair.events)
-            elif not any(
+            elif marker.get(completion_finalization.COPY_BACK_ENDED_KEY) != "lost" and not any(
                 event.type is EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED for event in events
             ):
                 # Only the disposal was left, or the event of this copy-back was not stored.
@@ -4919,7 +4966,11 @@ class IncompleteSessionRecovery:
                             "Completion finalization recovery and cleanup failed.",
                             [authoritative_error, cleanup_error],
                         ) from cleanup_error
-        actions = [IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION]
+        actions = [
+            IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION
+            if discarded is None
+            else IncompleteSessionRecoveryAction.DISCARDED_SANDBOX
+        ]
         if pending_approval_id is not None:
             actions.append(IncompleteSessionRecoveryAction.PENDING_APPROVAL)
         if pending_user_input_id is not None:
@@ -4933,7 +4984,9 @@ class IncompleteSessionRecovery:
             pending_approval_id=pending_approval_id,
             pending_user_input_id=pending_user_input_id,
             message=(
-                "Finished the failure of a session whose workspace output was lost."
+                "The session goes on or ends without the files that were given up."
+                if discarded is not None
+                else "Finished the failure of a session whose workspace output was lost."
                 if marker.get(completion_finalization.COPY_BACK_ENDED_KEY) == "lost"
                 else "The earlier worker finished saving the workspace; recovery settled the session."
                 if finished_by_lost_worker
@@ -5111,6 +5164,8 @@ class IncompleteSessionRecovery:
             elif (
                 # Both of these are finished below, which does not copy again either.
                 owed_finalization.get("disposal_state") is None
+                # Files that were given up are still to be recorded, and the sandbox removed.
+                and completion_finalization.DISCARD_KEY not in owed_finalization
                 and not self._environment_lifecycle.owns_environment_setup(session.id)
                 and await copy_back_is_done(self._session_store, session.id, owed_finalization)
             ):
@@ -5137,7 +5192,7 @@ class IncompleteSessionRecovery:
                 if IncompleteSessionRecoveryAction.FAILED in copied.actions:
                     return copied
                 events.extend(copied.events)
-                copied_back = (IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,)
+                copied_back = copied.actions[:1]
             checkpoint = await self._session_store.load_checkpoint(session.id)
 
         if interrupt_for_manual_tool_recovery:

@@ -23,6 +23,10 @@ from cayu.runtime.provider_operations import (
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._completion_finalization import (
+    DISCARD_KEY,
+    pending_completion_finalization_from_checkpoint,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
     active_invocation_execution_profile_from_checkpoint,
@@ -74,6 +78,13 @@ def _require_released_predecessor(session: Session, checkpoint: dict[str, Any] |
     ):
         raise SessionRunFenced(
             "The previous invocation still owns terminal hooks or trailing cleanup."
+        )
+    marker = pending_completion_finalization_from_checkpoint(checkpoint)
+    if marker is not None and DISCARD_KEY in marker:
+        # A turn that began now would fail, because it can't replace that sandbox.
+        raise SessionRunFenced(
+            "The session's files were given up, and its sandbox is still to be removed. "
+            "Recover it first: recover_incomplete_session, or `cayu session discard-sandbox`."
         )
 
 

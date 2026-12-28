@@ -2973,12 +2973,30 @@ it gets a sandbox of its own. The files stay owed, and a later drain or turn in 
 again.
 
 If the sandbox is gone for good, for example because someone removed the container, the files can't
-be saved, and nothing can tell Cayu to go on without them: recovery fails each time with the
+be saved, and Cayu never decides by itself to go on without them: recovery fails each time with the
 sandbox's own error, and `resume` and `close_session` stay refused. A note on that error, the result
-of `recover_incomplete_sessions` and the refusal of `close_session` name the way on. To go on with
-the conversation, fork the session at the end of its transcript without its checkpoint
-(`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a session of its
-own, starts from the source as it is now, and doesn't owe the lost files.
+of `recover_incomplete_sessions` and the refusal of `close_session` name the way on.
+
+A person gives the files up with `cayu session discard-sandbox SESSION_ID --reason "..."`, or with
+`CayuApp.discard_session_sandbox(session_id, reason=...)`. The files are lost, also when the sandbox
+could still have given them back, so recover the session first if there is any chance that it can.
+The decision is stored before anything else happens: from then on no worker copies those files back,
+and if this process is lost, the next recovery finishes the same request, and so does the sweep of
+`reconcile_orphaned_sessions`. The sandbox is then removed. One that is gone already counts as removed. If its provider can't be reached, or its
+factory has no `reap_allocation`, the session still goes on, and the answer and the history name the
+sandbox as possibly still running, for a person to check there. An interrupted session can then be
+resumed with a new sandbox or closed; a linked task whose output was lost fails. The history keeps who asked and
+why, in the `environment.binding.finalize_failed` event with `error_type` `SandboxDiscarded`.
+
+It is refused while a live worker or a recovery holds the session, and when the session owes no
+copy-back, which includes one whose sandbox is kept on purpose or parked. A worker that still tries
+to copy the files back holds the session too, for as long as it runs. `--recover-first` takes the
+session over from it and tries once more to copy them back; only if that fails too are they given
+up. In Python that is `recover_first=True`. It never takes over a session that is still running.
+
+To keep the owing session as it is and go on beside it, fork it at the end of its transcript without
+its checkpoint (`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a
+session of its own, starts from the source as it is now, and doesn't owe the lost files.
 
 `"overwrite"` can still lose a change that someone else makes to a source file during a copy-back.
 That also holds when a worker pauses in the middle of one and goes on after the session has moved to

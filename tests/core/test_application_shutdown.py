@@ -30,6 +30,7 @@ GATED_ENTRANCES = frozenset(
         "admit_work_attempt",
         "close_session",
         "compact_session",
+        "discard_session_sandbox",
         "dispatch",
         "dispatch_inline",
         "execute_participant_session",

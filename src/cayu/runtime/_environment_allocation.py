@@ -539,6 +539,15 @@ class EnvironmentAllocationCoordinator:
             raise RuntimeError("Environment allocation transition disappeared.")
         return persisted
 
+    def known_allocation(
+        self, checkpoint: dict[str, Any] | None, *, environment_name: str
+    ) -> EnvironmentAllocationRecord | EnvironmentAllocationReceipt | None:
+        """The session's allocation, also while it is being removed."""
+
+        return self.record_from_checkpoint(
+            checkpoint, environment_name=environment_name
+        ) or self.receipt_from_checkpoint(checkpoint, environment_name=environment_name)
+
     async def retire_disposed(
         self,
         *,

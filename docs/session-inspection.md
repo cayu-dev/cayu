@@ -1172,6 +1172,22 @@ event and sends the message only if the session has none. Once the Agent has adm
 run, a failure to read the session afterwards names the session (and the operation ID) and
 says not to repeat the command, since the session or the message is already there.
 
+### Going on without a sandbox's files
+
+A session whose workspace was never copied back can't go on or end until it is. If its sandbox is
+gone for good, give the files up:
+
+```console
+cayu session discard-sandbox SESSION_ID --reason "The container was removed."
+```
+
+The files are lost. With `--recover-first` the command first tries once more to copy them back,
+also when a worker still holds the session for that, and gives them up only if it fails. The
+answer says what became of the sandbox. The command opens the project's application in this
+process, since the sandbox is reached through the environment registered there; it has no
+`--application` option. See
+[Environment factories](environment-factories.md).
+
 ### Closing a session nobody will continue
 
 `cayu session close` ends a pending or interrupted session that won't continue, such

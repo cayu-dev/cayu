@@ -21,6 +21,7 @@ from cayu.environments.bindings import BoundWorkspace, WorkspaceBinding
 from cayu.events import Event, EventType
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
 from cayu.sessions._completion_finalization import (
+    COPY_BACK_ENDED_KEY,
     TURN_COMPLETED_KEY,
     pending_completion_finalization_from_checkpoint,
 )
@@ -167,7 +168,7 @@ def recovery_saved_completed_turn(marker: dict[str, Any], finalized: Any | None)
     ``finalized`` is ``None`` if only the environment's disposal was left, which starts
     after the copy-back.
     """
-    if marker.get(TURN_COMPLETED_KEY) is not True:
+    if marker.get(TURN_COMPLETED_KEY) is not True or marker.get(COPY_BACK_ENDED_KEY) == "lost":
         return False
     return finalized is None or any(
         _names_saved_turn(event) or _saved_without_event(event.payload)

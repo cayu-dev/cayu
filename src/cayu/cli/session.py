@@ -613,6 +613,10 @@ def add_session_parser(subparsers: Any) -> None:
     )
     add_output_options(close_parser, formats=("json", "table"))
 
+    from cayu.cli._session_discard import add_discard_sandbox_parser
+
+    add_discard_sandbox_parser(commands)
+
     rollover_parser = commands.add_parser(
         "rollover",
         help="Continue a long-lived session that has ended in a fresh successor.",
@@ -833,6 +837,12 @@ def _run_session(args: argparse.Namespace) -> int:
         except (ValueError, OSError, RuntimeError) as exc:
             _render_session_error(str(exc), args.output_format, code="SESSION_CLOSE_FAILED")
             return 1
+    if args.session_command == "discard-sandbox":
+        try:
+            return _discard_session_sandbox(args)
+        except (ValueError, OSError, RuntimeError) as exc:
+            _render_session_error(str(exc), args.output_format, code="SESSION_DISCARD_FAILED")
+            return 1
     if args.session_command == "rollover":
         try:
             return _roll_over_session(args)
@@ -915,6 +925,17 @@ def _close_session(args: argparse.Namespace) -> int:
             f"it is {terminal_safe(str(payload['status']))}."
         )
     return 0
+
+
+def _discard_session_sandbox(args: argparse.Namespace) -> int:
+    from cayu.cli._session_discard import run_discard_sandbox
+
+    answer = run_discard_sandbox(args)
+    if args.output_format == "json":
+        _render_detail("json", {"schema_version": CLI_SCHEMA_VERSION, **answer})
+    else:
+        print(terminal_safe(answer["message"]))
+    return 0 if answer["discarded"] or answer["saved"] else 1
 
 
 def _roll_over_session(args: argparse.Namespace) -> int:

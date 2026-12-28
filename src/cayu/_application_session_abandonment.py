@@ -2,7 +2,8 @@
 
 ``recover_abandoned_sessions`` and ``reconcile_orphaned_sessions`` sweep sessions a
 dead process left behind; ``abandon_session`` and ``close_session`` end one session.
-All of them go through ``SessionAbandonment``.
+Those go through ``SessionAbandonment``. ``discard_session_sandbox`` lets a session go on
+or end without the files of a sandbox that can't give them back.
 """
 
 from __future__ import annotations
@@ -10,13 +11,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from cayu._application_fork_workspaces import discard_unused_fork_branches
+from cayu.approvals.actors import ResolutionActor, resolution_actor_payload
+from cayu.runtime import _sandbox_discard
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.execution import execution_owned_by
-from cayu.sessions.recovery import IncompleteSessionRecoveryAction
+from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+)
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
-    from cayu.approvals.actors import ResolutionActor
     from cayu.sessions.records import Session
     from cayu.sessions.recovery import IncompleteSessionRecoveryResult
 
@@ -198,6 +204,73 @@ class SessionAbandonmentEntrances:
         )
         await _discard_ended_fork_workspace(self, result)
         return await self._project_incomplete_recovery_result_for_public_api(result)
+
+    @_admitted_entrance
+    @execution_owned_by("recovery")
+    async def discard_session_sandbox(
+        self: CayuApp,
+        session_id: str,
+        *,
+        reason: str,
+        discarded_by: ResolutionActor | None = None,
+        recover_first: bool = False,
+    ) -> IncompleteSessionRecoveryResult:
+        """Give up the files that a session's sandbox still owes, and remove the sandbox.
+
+        For a session that can't go on or end because its workspace was never copied back
+        and never will be, for example because its container is gone. **The files are lost,
+        also when the sandbox could still have given them back.** With ``recover_first`` they
+        are given up only if another try to copy them back fails; if it succeeds, the result
+        is that recovery's. This never happens by itself or after a time.
+
+        The result has the action ``discarded_sandbox`` and its message says what became of
+        the sandbox: removed, already gone, or, if its provider didn't confirm that, its
+        name, for a person to check. The history keeps who asked and why. An interrupted
+        session can then be resumed with a new sandbox, or closed.
+
+        Raises ``SessionStatusConflict`` if there is nothing to discard. While a live worker
+        or recovery holds the session nothing is discarded, and the result says so. A worker
+        that still tries to copy the files back holds it too; ``recover_first`` takes the
+        session over from that worker, but never a session that is still running.
+        """
+
+        if type(reason) is not str or not reason.strip():
+            raise ValueError("A reason is required to discard a session's sandbox.")
+        if discarded_by is not None and type(discarded_by) is not ResolutionActor:
+            raise TypeError("discarded_by must be a ResolutionActor.")
+        internal_id = await self._resolve_public_session_id(session_id)
+
+        async def load() -> tuple[Session, str]:
+            session = await self._runtime_session_store.load(internal_id)
+            if session is None:
+                raise KeyError(f"Session not found: {session_id}")
+            return session, await _sandbox_discard.require_something_to_discard(
+                self._runtime_session_store, session
+            )
+
+        session, owed = await load()
+        if recover_first:
+            settled = await _sandbox_discard.settled_by_recovery(self._session_recovery, session)
+            if settled is not None:
+                return await self._project_incomplete_recovery_result_for_public_api(settled)
+            session, still_owed = await load()
+            if still_owed != owed:
+                raise SessionStatusConflict("The session went on, so nothing was given up.")
+        discard = _sandbox_discard.SandboxDiscard(
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            reason=reason,
+            resolved_by=resolution_actor_payload(discarded_by),
+        )
+        with _sandbox_discard.only_this_run(session), _sandbox_discard.discarding(discard):
+            result = await self._session_recovery.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(
+                    session_id=session.id, inactive_for_seconds=0, reason="sandbox_discarded"
+                )
+            )
+        return await self._project_incomplete_recovery_result_for_public_api(
+            _sandbox_discard.with_way_on(result)
+        )
 
 
 _ENDED_ACTIONS = frozenset(

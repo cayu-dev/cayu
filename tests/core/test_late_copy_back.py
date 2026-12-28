@@ -508,7 +508,7 @@ def test_only_a_session_that_owes_files_is_told_to_go_on_without_them(left, file
 
     store = SimpleNamespace(load_checkpoint=load_checkpoint)
     way_on = asyncio.run(_owed_copy_back.way_on_after_failed_recovery(store, "session"))
-    assert ("ForkSessionRequest" in way_on) is files
+    assert ("discard_session_sandbox" in way_on) is files
     with pytest.raises(SessionStatusConflict, match="recover it first") as refused:
         IncompleteSessionRecovery._require_no_owed_copy_back(checkpoint)
-    assert ("ForkSessionRequest" in str(refused.value)) is files
+    assert ("discard_session_sandbox" in str(refused.value)) is files

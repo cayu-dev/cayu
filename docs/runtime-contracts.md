@@ -3158,6 +3158,14 @@ In a process where the session's environment is not registered, `close_session`,
 `close_session` refuses an interrupted session that still owes a copy-back, because a session
 closed as `failed` could no longer make it. Recover the session, then close it.
 
+`CayuApp.discard_session_sandbox(session_id, reason=..., discarded_by=...)` gives such files up,
+and only a person's request does. The marker takes `copy_back_ended: lost` and `discarded` first,
+so a late worker's copy-back is refused and any recovery finishes the request. That recovery alone
+removes the sandbox, then stores in one write that the session has let go of it and what became of
+it, then the `environment.binding.finalize_failed` event with `reason`, `resolved_by` and that
+answer, and then clears the marker. See
+[Environment factories](environment-factories.md).
+
 ### Bounded local workspace branches
 
 `Workspace.create_branch(WorkspaceBranchRequest(...))` is an optional capability whose compatibility default returns a typed `unsupported` result. The exact built-in `LocalWorkspace` and explicitly enabled `RunnerWorkspace` over an adapter advertising `RemoteWorkspaceBranchCapability` are the supported implementations. A successful request must carry one complete, supported revision observation for that same workspace. Creation takes exclusive cooperative ownership of the source, streams a bounded private baseline, recomputes the deterministic workspace manifest revision, and returns `conflicted` rather than opening a branch when the source no longer matches. Native remote wrappers, Git workspaces, invocation facades, arbitrary runner adapters, and unproven subclasses remain unsupported.

@@ -64,6 +64,8 @@ class IncompleteSessionRecoveryAction(StrEnum):
     # A running session whose owner was provably gone failed as abandoned.
     ABANDONED_ORPHANED_RUN = "abandoned_orphaned_run"
     CLOSED = "closed"
+    # A person gave up the files that a sandbox still owed, and the sandbox with them.
+    DISCARDED_SANDBOX = "discarded_sandbox"
     FINALIZED_INTERRUPT = "finalized_interrupt"
     FAILED = "failed"
 

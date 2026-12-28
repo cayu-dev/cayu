@@ -18,7 +18,7 @@ from tests.environments.test_docker_lost_model_call_recovery import _PROFILE, _L
 
 import cayu.environments.bindings as bindings
 import cayu.environments.docker_coding as docker_coding
-from cayu import EventType, Message, SessionStatus
+from cayu import EventType, SessionStatus
 from cayu.environments import DockerCodingEnvironmentFactory, EnvironmentSpec
 from cayu.runners import DockerImageIdentity
 from cayu.runners.docker import DockerRunner
@@ -27,7 +27,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionsRecoveryRequest,
 )
-from cayu.sessions.requests import ForkSessionRequest, InterruptSessionRequest, ResumeRequest
+from cayu.sessions.requests import InterruptSessionRequest
 from cayu.workspaces import LocalWorkspace
 
 EDITED = {**SAVED, "answer.txt": "edited since", "later.txt": "later"}
@@ -419,14 +419,14 @@ def test_a_turn_that_can_not_save_the_earlier_files_leaves_them_owed(workers, co
     asyncio.run(scenario())
 
 
-def test_a_removed_container_leaves_the_fork_that_the_errors_name(workers, containers):
+def test_a_removed_container_is_given_up_as_the_errors_say(workers, containers):
     async def scenario():
         first = workers()
         await first.interrupt_with_copy_back_owed()
         [container] = containers.created
         containers.remove(container)
         second = workers()
-        way_on = "ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)"
+        way_on = "discard_session_sandbox(session_id, reason=...)"
 
         # What Docker itself says depends on the step that misses the container.
         gone = "No such container|container_inspection_unavailable"
@@ -443,20 +443,62 @@ def test_a_removed_container_leaves_the_fork_that_the_errors_name(workers, conta
             await second.app.close_session(second.session_id, reason="the container is gone")
         assert way_on in str(refused.value)
 
-        fork = ForkSessionRequest(
-            source_session_id=second.session_id,
-            session_id=f"{second.session_id}-fork",
-            copy_checkpoint=False,
-            transcript_cursor=await second.store.load_transcript_cursor(second.session_id),
+        result = await second.app.discard_session_sandbox(
+            second.session_id, reason="the container is gone"
         )
-        async for _ in second.app.fork_session(fork):
-            pass
-        turn = ResumeRequest(session_id=fork.session_id, messages=[Message.text("user", "go on")])
-        events = [event async for event in second.app.resume(turn)]
-        assert events[-1].type is EventType.SESSION_COMPLETED
-        assert _files(second) == {"kept.txt": "kept"}
+        assert result.actions[0] is IncompleteSessionRecoveryAction.DISCARDED_SANDBOX
+        assert "already gone" in result.message
+        assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == {"kept.txt": "kept", "next.txt": "next turn"}
         assert containers.left() == []
+        assert len(containers.created) == 2
+        first.let_copy_go()
+        assert await first.app.drain_environment_cleanups(timeout_s=30)
+        assert _files(second) == {"kept.txt": "kept", "next.txt": "next turn"}
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["removed", "unconfirmed"])
+def test_a_container_that_is_still_there_is_discarded(workers, containers, monkeypatch, answers):
+    """If Docker doesn't answer, the session goes on all the same and the container is named."""
+
+    async def unreachable(*_args, **_kwargs):
+        raise RuntimeError("Cannot connect to the Docker daemon")
+
+    async def scenario():
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+        [container] = containers.created
+        await first.lose_lease()
+        second = workers()
+        with monkeypatch.context() as outage:
+            if not answers:
+                for asked in ("reap_allocation", "is_allocation_disposed"):
+                    outage.setattr(DockerCodingEnvironmentFactory, asked, unreachable)
+            while True:
+                result = await second.app.discard_session_sandbox(
+                    second.session_id, reason="nobody needs its files"
+                )
+                if IncompleteSessionRecoveryAction.DISCARDED_SANDBOX in result.actions:
+                    break
+                await asyncio.sleep(0.1)
+        assert container[:12] in result.message
+        if answers:
+            assert "was removed" in result.message
+            assert containers.left() == []
+        else:
+            assert "may still be running" in result.message
+            assert "Cannot connect to the Docker daemon" in result.message
+            assert len(containers.left()) == 1
+        assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert len(containers.created) == 2
+        assert _files(second) == {"kept.txt": "kept", "next.txt": "next turn"}
+        first.let_copy_go()
         await first.close()
         await second.close()
+        assert _files(second) == {"kept.txt": "kept", "next.txt": "next turn"}
 
     asyncio.run(scenario())

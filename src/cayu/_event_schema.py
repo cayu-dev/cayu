@@ -3271,9 +3271,10 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "bound_workspace_id configured_workspace_id environment_factory_release error "
         "error_type execution_profile_fingerprint factory_allocation_action failures final_git_receipt final_revision final_snapshot has_bound_runner "
         "has_configured_runner outcome phase_timings source_publication_receipt source_workspace_id "
-        "terminal_outcome",
+        "terminal_outcome reason resolved_by",
         owned_nested_paths=(
             terminal_finalization_owned_paths
+            | _resolution_actor_nested_paths("resolved_by")
             | {
                 ("source_publication_receipt", field_name)
                 for field_name in {

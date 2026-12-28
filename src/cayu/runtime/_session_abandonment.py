@@ -24,6 +24,7 @@ from cayu.events import (
     event_with_runtime_generated_id,
     event_with_runtime_payload_authority,
 )
+from cayu.runtime import _sandbox_discard
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
@@ -766,13 +767,15 @@ def _merged_recovery_results(
             ),
             message,
         )
-    return last.model_copy(
-        update={
-            "previous_status": results[0].previous_status,
-            "actions": tuple(action for result in results for action in result.actions),
-            "events": tuple(event for result in results for event in result.events),
-            "message": message,
-        }
+    return _sandbox_discard.with_answer(
+        last.model_copy(
+            update={
+                "previous_status": results[0].previous_status,
+                "actions": tuple(action for result in results for action in result.actions),
+                "events": tuple(event for result in results for event in result.events),
+                "message": message,
+            }
+        )
     )
 
 
@@ -1701,7 +1704,8 @@ class SessionAbandonment:
         (``_finish_unfinished_failures``), and terminal turns whose run stopped
         before it published what their decision owes (``recover_committed_outcomes``).
         Interrupted sessions from the last seven days with a validated pending
-        interruption marker also finish through the existing recovery owner.
+        interruption marker also finish through the existing recovery owner, and so do
+        interrupted or failed ones whose sandbox a person had begun to discard.
         One session's failure is reported, not raised, so it can't hold up the rest.
         """
 
@@ -1886,6 +1890,8 @@ class SessionAbandonment:
 
         try:
             checkpoint = await self._session_store.load_checkpoint(session.id)
+            if _sandbox_discard.discard_is_unfinished(checkpoint):
+                return await self._finish_discard(session)
             if (
                 self._session_store.supports_session_execution
                 and (
@@ -1915,6 +1921,20 @@ class SessionAbandonment:
                 session.id,
                 IncompleteSessionRecoveryAction.FAILED,
                 f"Finishing the session's failed outcome failed: {type(exc).__name__}.",
+            )
+
+    async def _finish_discard(self, session: Session) -> IncompleteSessionRecoveryResult | None:
+        """Finish what a person decided about the session's sandbox, if its process is lost."""
+
+        if await self._environment_unregistered(session.id):
+            return None  # Left to a process that can reach the sandbox.
+        with _sandbox_discard.only_this_run(session):
+            return await self._session_recovery.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(
+                    session_id=session.id,
+                    inactive_for_seconds=0,
+                    reason="sandbox_discard_recovered",
+                )
             )
 
     async def _unfinished_abandonment(self, session: Session) -> dict[str, Any] | None:
@@ -1972,6 +1992,8 @@ class SessionAbandonment:
                 return None
             if session.status is SessionStatus.INTERRUPTED:
                 checkpoint = await self._session_store.load_checkpoint(session.id)
+                if _sandbox_discard.discard_is_unfinished(checkpoint):
+                    return await self._finish_discard(session)
                 if _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY not in (checkpoint or {}):
                     return None
                 if owed_decision_of_status(checkpoint, session.status) is not None:
@@ -2001,6 +2023,9 @@ class SessionAbandonment:
                 return None
             if not await self.tasks_are_terminal(session.id):
                 checkpoint = await self._session_store.load_checkpoint(session.id)
+                if _sandbox_discard.discard_is_unfinished(checkpoint):
+                    # The task waits for it: its output is lost, so finishing it fails the task.
+                    return await self._finish_discard(session)
                 if not (
                     self._session_store.supports_session_execution
                     and self._has_exact_linked_failure(session, checkpoint)

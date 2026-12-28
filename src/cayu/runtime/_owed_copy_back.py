@@ -26,6 +26,7 @@ from cayu.runtime._stopped_turn_copy_back import (
 )
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
+    DISCARD_KEY,
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
     checkpoint_with_owed_copy_back,
     checkpoint_with_settled_copy_back,
@@ -54,9 +55,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 GO_ON_WITHOUT_FILES = (
-    "If its sandbox is gone for good, go on without those files by forking the session at the "
-    "end of its transcript without its checkpoint (ForkSessionRequest(copy_checkpoint=False, "
-    "transcript_cursor=...))."
+    "If its sandbox is gone for good, give those files up: "
+    "CayuApp.discard_session_sandbox(session_id, reason=...), or `cayu session discard-sandbox`."
 )
 
 
@@ -477,7 +477,12 @@ async def settle_swept_copy_back(
     if latest is None or latest.type is EventType.ENVIRONMENT_BINDING_STARTED:
         return False
     marker = await completed_turn_marker(store, session_id, registered_environment)
-    if marker is not None and await copy_back_is_done(store, session_id, marker):
+    if (
+        marker is not None
+        # A recovery still has to record files that were given up, and remove their sandbox.
+        and DISCARD_KEY not in marker
+        and await copy_back_is_done(store, session_id, marker)
+    ):
         await lifecycle.clear_completion_finalization(session_id=session_id, expected_marker=marker)
     return True
 

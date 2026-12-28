@@ -586,8 +586,10 @@ class RecoveryOwnership:
         ) -> dict[str, Any] | None:
             nonlocal desired_checkpoint, reserved_checkpoint, reserved_session
             from cayu.runtime._abandoned_session_recovery import require_abandoned_execution_matches
+            from cayu.runtime._sandbox_discard import require_requested_run
 
             require_abandoned_execution_matches(current_session)
+            require_requested_run(current_session)
             desired = checkpoint_transform(current_session, checkpoint, store_now)
             if desired is None:
                 return None

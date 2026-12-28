@@ -31,6 +31,8 @@ SETTLED_COPY_BACK_CHECKPOINT_KEY = "settled_copy_back"
 #: Set once nothing is left to copy (``saved``, or ``lost`` with its environment), while the
 #: failed session's linked task still has to fail. ``task_id`` names that task.
 COPY_BACK_ENDED_KEY = "copy_back_ended"
+#: Who gave the files up, and why. Only a recovery that finishes the marker may clear it.
+DISCARD_KEY = "discarded"
 _MAX_COMPLETION_FINALIZATION_CHECKPOINT_BYTES = 4 * 1024 * 1024
 
 
@@ -166,6 +168,13 @@ def copy_back_finished(checkpoint: dict[str, Any] | None, marker: dict[str, Any]
         else settled_by_ended_marker(current)
     )
     return settled == {"bind_id": marker_bind_id(marker), "copied": True}
+
+
+def copy_back_given_up(checkpoint: dict[str, Any] | None, marker: dict[str, Any]) -> bool:
+    """Whether ``checkpoint`` says that the files ``marker`` names are lost."""
+
+    settled = (checkpoint or {}).get(SETTLED_COPY_BACK_CHECKPOINT_KEY)
+    return settled == {"bind_id": marker_bind_id(marker), "copied": False}
 
 
 def fails_its_task(

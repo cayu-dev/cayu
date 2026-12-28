@@ -1910,8 +1910,13 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         registered_environment: runtime_records.RegisteredEnvironment,
         execution_profile: ExecutionProfileIdentity,
         invocation_context: InvocationContext,
+        published: bool = False,
     ) -> None:
-        """Dispose exact unpublished ownership under the caller's recovery claim."""
+        """Dispose exact unpublished ownership under the caller's recovery claim.
+
+        ``published`` also takes back a sandbox that the session has used, which only a
+        person's request to discard it may do.
+        """
         name = registered_environment.spec.name
         factory = registered_environment.factory
         if factory is None:
@@ -1958,10 +1963,12 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         if record.intent.scope != scope:
             raise RuntimeError("Pending allocation provider or adapter generation changed.")
         if receipt is not None:
-            record = await self._allocation_coordinator.reclaim_abandoned_publication(
-                session=session,
-                receipt=receipt,
+            reclaim = (
+                self._allocation_coordinator.reclaim_rejected_binding_publication
+                if published
+                else self._allocation_coordinator.reclaim_abandoned_publication
             )
+            record = await reclaim(session=session, receipt=receipt)
         allocation = self._allocation_coordinator.context(
             session_id=session.id,
             inherited_owner_session_id=None,
