@@ -20,7 +20,8 @@ from cayu.events import Event, EventType
 from cayu.external_agents.base import ExternalAgentContext, ExternalAgentEvent
 from cayu.external_agents.recording import run_external_agent
 from cayu.external_agents.server import ExternalAgentGateway, ExternalModelRoute
-from cayu.external_agents.tools import CayuToolBridge, external_tool_scope
+from cayu.external_agents.tools import CayuToolBridge, ToolCaller, external_tool_scope
+from cayu.server import OpenAccess, ServerConfig, create_server
 from cayu.sessions import SessionClosedConflict, SessionQuery
 from cayu.sessions.records import SessionStatus
 from cayu.tasks import InMemoryTaskStore
@@ -187,10 +188,12 @@ def _play(
     approval: bool = False,
     seconds: float = 20,
     after: Callable[[_Run], Awaitable[None]] | None = None,
+    own_reason: str | None = None,
 ) -> None:
     async def scenario() -> None:
         app = CayuApp(task_store=InMemoryTaskStore(), enable_logging=False)
         tool, played = _Act(effect), []
+        tool.approval_reason = own_reason
         policy = AlwaysRequireApprovalToolPolicy() if approval else AllowAllToolPolicy()
         bridge = CayuToolBridge(app, name="native", tools=[tool], policy=policy)
         usage = {"usage": {"input_tokens": 1, "output_tokens": 1}}
@@ -232,6 +235,7 @@ def _play(
             )
             assert result.output == "done"
             assert not bridge.active and not bridge.started and not bridge.invocations
+            assert not bridge.unwaited
             if after is not None:
                 await after(played[0])
         await app.aclose()
@@ -443,3 +447,71 @@ def test_a_permission_request_that_is_taken_back_closes_its_approval() -> None:
             await run.decide(approval)
 
     _play(script, approval=True)
+
+
+@pytest.mark.parametrize("own_reason", [None, "It writes."], ids=["by policy", "by the tool"])
+@pytest.mark.parametrize("way", ["cancelled", "closed"])
+def test_the_approval_of_a_second_call_names_the_first_that_still_runs(
+    way: str, own_reason: str | None
+) -> None:
+    asked_for = own_reason or "Tool requires caller approval by policy: act"
+
+    async def script(run: _Run) -> None:
+        transport = httpx.ASGITransport(
+            app=create_server(run.app, config=ServerConfig(access=OpenAccess()))
+        )
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+            async def item() -> tuple[ToolApprovalRequest, str]:
+                [yes] = await run.asked()
+                answer = (await client.get("/api/inbox")).json()
+                [shown] = [i for i in answer["items"] if i["session_id"] == yes.session_id]
+                return yes, shown["detail"]
+
+            first = run.call(1)
+            yes, detail = await item()
+            assert "still running" not in detail
+            deciding = [asyncio.create_task(run.decide(yes))]
+            await _until(lambda: len(run.tool.entered) == 1)
+
+            await run.leave(first, way, 1)
+            second = run.call(2)
+            no, detail = await item()
+            assert detail.startswith(asked_for)
+            assert "still running" in detail and yes.session_id in detail
+            await run.decide(no.model_copy(update={"decision": ToolApprovalDecision.DENY}))
+            assert (await second.answered())["result"]["isError"] is True
+
+            # Once it has ended there is nothing to say.
+            run.tool.entered[0].set()
+            await run.ended(yes.session_id, SessionStatus.COMPLETED)
+            await _until(lambda: not run.bridge.unwaited)
+            third = run.call(3)
+            yes, detail = await item()
+            assert "still running" not in detail
+            deciding.append(asyncio.create_task(run.decide(yes)))
+            await _until(lambda: len(run.tool.entered) == 2)
+            run.tool.entered[1].set()
+            assert (await third.answered())["result"]["content"][0]["text"] == "result 2"
+            await asyncio.gather(*deciding)
+
+    _play(script, approval=own_reason is None, seconds=60, own_reason=own_reason)
+
+
+def test_only_calls_of_the_same_tool_and_run_are_named() -> None:
+    app = CayuApp(enable_logging=False)
+    tool = _Act(ToolEffect.EXTERNAL)
+    bridge = CayuToolBridge(app, name="native", tools=[tool], policy=AllowAllToolPolicy())
+    for session_id, parent, leaves in [
+        ("one", "run", True),
+        ("two", "run", False),
+        ("three", "other run", True),
+    ]:
+        bridge.active.add(session_id)
+        bridge.started[session_id] = True
+        if leaves:
+            caller = ToolCaller(session_id=session_id, parent_session_id=parent)
+            assert not bridge.caller_left("act", caller, cancelled=True)
+    assert bridge.running_unwaited("act", "run") == ["one"]
+    assert bridge.running_unwaited("other tool", "run") == []
+    assert bridge.running_unwaited("act", None) == []

@@ -1462,7 +1462,10 @@ A tool that has started is broken off only if that leaves nothing to settle. An 
 that is stopped halfway leaves a call whose outcome a person has to find out, so it goes on and
 its result is recorded in the call's session. So does any tool that a person approved, since it
 runs in that person's decision, which would be cut off with it. The model was told that the call timed out: it
-gets no result, and it may call the tool again. The reason a call was closed for is in its
+gets no result, and it may call the tool again. If a person approves that second call, its reason
+says that the first one was still running and names its session, so the person can wait for it or
+deny the second. As with any policy's reason, the inbox leaves it out for a tool whose arguments
+aren't published or whose secrets aren't known beforehand. The reason a call was closed for is in its
 session's `session.failed` event. The run doesn't stand still meanwhile, its next model or tool
 call goes through at once. When the run itself ends, a tool that still runs is stopped, whatever
 its effect; an `EXTERNAL` one, or one that was approved, then waits for a person to say what

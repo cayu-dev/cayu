@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
+from cayu._application_registration_entrances import _with_approval_floor
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.approvals.authorization_grants import APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY
@@ -154,12 +155,12 @@ class ExternalPermissionTool(Tool):
 
 
 class _ExternalToolPolicy(ToolPolicy):
-    def __init__(self, inner: ToolPolicy, tools: dict[str, Tool]) -> None:
+    def __init__(self, bridge: CayuToolBridge, inner: ToolPolicy) -> None:
+        self.bridge = bridge
         self.inner = inner
-        self.tools = tools
 
     async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
-        tool = self.tools.get(request.tool_name)
+        tool = self.bridge.tools.get(request.tool_name)
         if isinstance(tool, ExternalPermissionTool):
             if request.metadata.get(APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY) is True:
                 return ToolPolicyResult(
@@ -172,7 +173,20 @@ class _ExternalToolPolicy(ToolPolicy):
                     "metadata": {**request.metadata, "cayu:external_builtin_permission": True},
                 }
             )
-        return await self.inner.authorize(request)
+        result = await self.inner.authorize(request)
+        if result.decision is not ToolPolicyDecision.REQUIRE_APPROVAL:
+            return result
+        running = self.bridge.running_unwaited(request.tool_name, request.session.parent_session_id)
+        if not running:
+            return result
+        # The model was told that such a call timed out. Only a person can tell what a
+        # second one beside it would do.
+        note = (
+            "An earlier call of this tool by the same external agent was still running when "
+            f"this was asked, and nobody waits for its result: {', '.join(running)}."
+        )
+        reason = note if result.reason is None else f"{result.reason}\n{note}"
+        return result.model_copy(update={"reason": reason})
 
 
 @dataclass
@@ -180,6 +194,8 @@ class ToolCaller:
     """Whoever waits for one tool call."""
 
     session_id: str = ""
+    #: The external agent's session that the call came from.
+    parent_session_id: str = ""
     #: Why it stopped waiting, for whoever sees the call's approval.
     left: str | None = None
 
@@ -211,6 +227,8 @@ class CayuToolBridge:
         # After an approval it runs in the decision of the one who gave it.
         self.started: dict[str, bool] = {}
         self.invocations: dict[str, set[asyncio.Task]] = {}
+        # The started ones that go on although nobody waits for them.
+        self.unwaited: dict[str, tuple[str, str]] = {}
         self.calls: dict[str, dict[str, Any]] = {}
         # Each bridge owns its provider registration; sharing its commercial
         # identity does not share mutable call state.
@@ -222,7 +240,10 @@ class CayuToolBridge:
             AgentSpec(name=name, provider_name=provider.name, model=_DISPATCH_MODEL),
             tools=list(self.tools.values()),
             runtime_hooks=[_LiveToolHook(app, self.active, self.started, self.invocations)],
-            tool_policy=_ExternalToolPolicy(policy, self.tools),
+            # The tools' own approvals are asked for beneath, so that they too name such a call.
+            tool_policy=_ExternalToolPolicy(
+                self, _with_approval_floor(policy, list(self.tools.values())) or policy
+            ),
         )
 
     async def call(
@@ -243,6 +264,7 @@ class CayuToolBridge:
         if caller is None:
             caller = ToolCaller()
         caller.session_id = session_id
+        caller.parent_session_id = parent_session_id
         parent = await self.app.session_store.load(parent_session_id)
         if (
             parent is None
@@ -319,6 +341,7 @@ class CayuToolBridge:
             # has left, nor after process restart where this set is empty.
             self.active.discard(session_id)
             self.started.pop(session_id, None)
+            self.unwaited.pop(session_id, None)
             self.calls.pop(session_id, None)
             calls = self.invocations.pop(session_id, set()) - {asyncio.current_task()}
 
@@ -340,12 +363,24 @@ class CayuToolBridge:
 
         if caller.session_id in self.started:
             effect = self.tools[name].spec.effect
-            return (
+            stops = (
                 cancelled and self.started[caller.session_id] and effect is not ToolEffect.EXTERNAL
             )
+            if not stops:
+                self.unwaited[caller.session_id] = (name, caller.parent_session_id)
+            return stops
         # From here on the tool can't start any more, whoever approves it.
         self.active.discard(caller.session_id)
         return True
+
+    def running_unwaited(self, name: str, parent_session_id: str | None) -> list[str]:
+        """The sessions of an external run's calls of a tool that go on with nobody waiting."""
+
+        return [
+            self.app.project_session_id_for_exposure(session_id)
+            for session_id, call in self.unwaited.items()
+            if call == (name, parent_session_id)
+        ]
 
     async def _close(self, session_id: str, reason: str) -> None:
         """Take the approval of a call that never started away from whoever would decide it."""
