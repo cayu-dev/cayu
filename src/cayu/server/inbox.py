@@ -553,6 +553,20 @@ class InboxItemState(_InboxModel):
             "whose environment has no knowledge store."
         ),
     )
+    past_item: InboxItem | None = Field(
+        default=None,
+        description=(
+            "For a notice read on its own that no longer waits: what it said and asked. It "
+            "takes no decision. Null for other items, and when that wasn't kept."
+        ),
+    )
+    previous_id: str | None = Field(
+        default=None,
+        description=(
+            "For a notice read on its own: the item of the occurrence before it, when it was "
+            "kept and the caller may see it."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_status_detail(self) -> InboxItemState:

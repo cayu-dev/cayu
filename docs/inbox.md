@@ -491,6 +491,13 @@ evidence behind a knowledge flag can differ each time it is raised. An occurrenc
 replaced before the database was upgraded, or by a process on a release that doesn't keep them,
 is gone.
 
+In the inbox, the item of an earlier occurrence keeps saying what became of it, or `superseded`
+when it was replaced unanswered; it takes no decision any more. Reading a notice on its own
+(`GET /api/inbox/{item_id}`, `cayu inbox show`) gives what an item that no longer waits said in
+`past_item`, and the item before it in `previous_id`. The inbox judges each occurrence by its
+own `role`. What a knowledge flag that no longer waits said is shown only to a caller who can
+read its entry now, and an earlier flag isn't shown to anyone else at all.
+
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between workers,
 `InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works.
 Resolving a notice keeps its text; `notice_store.delete_notice(key)` erases it for

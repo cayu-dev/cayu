@@ -648,6 +648,7 @@ def _print_detail(args: argparse.Namespace, source: dict[str, Any], body: dict[s
             ("confirmed_at", flag.get("confirmed_at")),
             ("confirmed_reason", flag.get("confirmed_reason")),
             ("resolved_at", flag.get("resolved_at")),
+            ("inbox_item", flag.get("inbox_item")),
         ]
         print_table(
             ("field", "value"),

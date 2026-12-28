@@ -78,6 +78,7 @@ from cayu.knowledge.corrections import (
     proposed_edit_record,
     proposes_retirement,
 )
+from cayu.knowledge.flags import knowledge_flag
 from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
@@ -281,6 +282,17 @@ class _KnowledgeLocator:
 class _NoticeLocator:
     key: str
     occurrence: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckedNotice:
+    """An occurrence the caller may see: the record that was checked, its state, and what
+    it said when it no longer waits. ``notice`` is a newer one when it wasn't kept."""
+
+    locator: _NoticeLocator
+    notice: Notice
+    state: InboxItemState
+    past: InboxItem | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,7 +724,7 @@ def _notice_state(
         return None
     item_id = inbox_notice_item_id(locator.key, locator.occurrence)
     if notice.occurrence > locator.occurrence:
-        # It was resolved and raised again; the store keeps only the newest occurrence.
+        # It was raised again, and the store didn't keep this occurrence.
         return InboxItemState(id=item_id, kind="notice", status="superseded")
     if notice.waits_on_person:
         return _pending_state(_notice_item(notice, cayu_app))
@@ -729,6 +741,9 @@ def _notice_state(
             else InboxDecider(subject=notice.acknowledged_by),
             decided_at=notice.acknowledged_at,
         )
+    elif notice.resolved_at is None:
+        # Asked again, as a new occurrence, before anyone settled this one.
+        return InboxItemState(id=item_id, kind="notice", status="superseded")
     else:
         settlement = InboxSettlement(
             decision="resolve",
@@ -2779,9 +2794,72 @@ def inbox_operations(
         assert position is not None
         return items, continuation(position)
 
-    async def notice_state(locator: _NoticeLocator) -> InboxItemState | None:
+    async def stored_notice(locator: _NoticeLocator) -> Notice | None:
+        """The occurrence itself when it is kept, or else the one that is there now."""
+
         assert notice_store is not None
-        return _notice_state(await notice_store.get_notice(locator.key), locator, cayu_app)
+        kept = await notice_store.get_notice_occurrence(locator.key, locator.occurrence)
+        return kept if kept is not None else await notice_store.get_notice(locator.key)
+
+    async def checked_notice(
+        locator: _NoticeLocator, auth_context: AuthContext | None
+    ) -> _CheckedNotice | None:
+        """What the caller may see of an occurrence now; ``None`` as for an unknown item.
+
+        A notice's state and text leave only through here, both from the one record that
+        the access rule was asked about: a second read could find another role's text. The
+        rule decides about an open notice alone, as in the list. A knowledge flag that no
+        longer waits says what it said only to a caller who can read its entry now, and
+        for anyone else a replaced one isn't there.
+        """
+
+        notice = await stored_notice(locator)
+        state = _notice_state(notice, locator, cayu_app)
+        if (
+            state is None
+            or notice is None
+            or not await inbox_gate.permits(auth_context, inbox_gate.notice_scope(notice))
+        ):
+            return None
+        past = None
+        if state.item is None and notice.occurrence == locator.occurrence:
+            if await may_read_flagged(notice, auth_context):
+                past = _notice_item(notice, cayu_app).model_copy(update={"decisions": []})
+            elif notice.replaced_at is not None:
+                return None
+        return _CheckedNotice(locator, notice, state, past)
+
+    async def may_read_flagged(notice: Notice, auth_context: AuthContext | None) -> bool:
+        """Whether the caller can read the entry that ``notice`` flags, if it flags one."""
+
+        flag = knowledge_flag(notice)
+        if flag is None or (
+            not inbox_gate.applies(auth_context)
+            and has_full_access(auth_context, control_plane_roles)
+        ):
+            return True
+        if knowledge_review_workflow is None:
+            return False
+        load = inbox_gate.entry_loader(
+            auth_context, knowledge_review_workflow(), control_plane_roles
+        )
+        try:
+            return await load(flag.ref.entry_id, None) is not None
+        except PermissionError:
+            return False
+
+    async def notice_item_state(
+        checked: _CheckedNotice, auth_context: AuthContext | None
+    ) -> InboxItemState:
+        """An occurrence read on its own: with what it said, and the item before it."""
+
+        locator, previous = checked.locator, None
+        if locator.occurrence > 1:
+            before = _NoticeLocator(locator.key, locator.occurrence - 1)
+            earlier = await checked_notice(before, auth_context)
+            if earlier is not None and earlier.notice.occurrence == before.occurrence:
+                previous = earlier.state.id
+        return checked.state.model_copy(update={"past_item": checked.past, "previous_id": previous})
 
     async def settle_notice_item(
         locator: _NoticeLocator,
@@ -2800,16 +2878,17 @@ def inbox_operations(
         if state.status != "pending":
             raise _state_conflict(state)
         try:
-            await cayu_app.acknowledge_notice(
+            acknowledged = await cayu_app.acknowledge_notice(
                 locator.key,
                 locator.occurrence,
                 by=None if auth_context is None else auth_context.subject,
                 reason=None if body.reason is None else cayu_app.redact_json(body.reason),
             )
         except NoticeConflict as exc:
-            current = await notice_state(locator)
-            if current is None:
+            checked = await checked_notice(locator, auth_context)
+            if checked is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
+            current = checked.state
             if current.settlement is not None and current.settlement.decision == "acknowledge":
                 return InboxSettleResponse(replayed=True, item=current)
             if current.status == "pending":
@@ -2819,10 +2898,9 @@ def inbox_operations(
                     current,
                 ) from exc
             raise _state_conflict(current) from exc
-        current = await notice_state(locator)
-        if current is None:
-            raise HTTPException(status_code=404, detail=_NOT_FOUND)
-        return InboxSettleResponse(replayed=False, item=current)
+        recorded = _notice_state(acknowledged, locator, cayu_app)
+        assert recorded is not None
+        return InboxSettleResponse(replayed=False, item=recorded)
 
     async def answer_notice_item(
         locator: _NoticeLocator,
@@ -2843,9 +2921,10 @@ def inbox_operations(
                 locator.key, locator.occurrence, body.answer, by=by
             )
         except NoticeConflict as exc:
-            current = await notice_state(locator)
-            if current is None:
+            checked = await checked_notice(locator, auth_context)
+            if checked is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
+            current = checked.state
             if current.status == "pending":
                 detail = "This notice asks no question; it accepts acknowledge."
                 raise HTTPException(status_code=422, detail=detail) from exc
@@ -2853,6 +2932,11 @@ def inbox_operations(
                 message = "The question was asked again as a new item; answer that one."
                 raise _conflict("superseded", message, current) from exc
             ended = current.settlement
+            first_answer = checked.notice.answer
+            if first_answer is not None and first_answer.text == cayu_app.redact_json(body.answer):
+                # Raised again since; what was recorded for this occurrence still stands. It
+                # was redacted before it was stored.
+                return InboxSettleResponse(replayed=True, item=current)
             expired = ended is not None and ended.decision == "expire"
             code = "expired" if expired else "already_settled"
             message = cayu_app.redact_json(str(exc))
@@ -2892,7 +2976,7 @@ def inbox_operations(
         item_id: str, auth_context: AuthContext | None
     ) -> tuple[
         InboxItemState,
-        _SessionItem | tuple[KnowledgeReviewWorkflow, _KnowledgeLocator] | _NoticeLocator,
+        _SessionItem | tuple[KnowledgeReviewWorkflow, _KnowledgeLocator] | _CheckedNotice,
     ]:
         """Resolve an item the caller may see; anything else is 404, like an unknown id."""
 
@@ -2923,14 +3007,9 @@ def inbox_operations(
                         state = state.model_copy(update={"item": item})
                 return state, (workflow, locator)
         elif isinstance(locator, _NoticeLocator) and notice_store is not None:
-            notice = await notice_store.get_notice(locator.key)
-            state = _notice_state(notice, locator, cayu_app)
-            if (
-                state is not None
-                and notice is not None
-                and await inbox_gate.permits(auth_context, inbox_gate.notice_scope(notice))
-            ):
-                return state, locator
+            checked = await checked_notice(locator, auth_context)
+            if checked is not None:
+                return checked.state, checked
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
 
     def choices_for(item: InboxItem, person: AuthContext | None) -> InboxItem:
@@ -3112,6 +3191,8 @@ def inbox_operations(
         state, source = await visible_item(item_id, auth_context)
         if state.item is not None:
             state = state.model_copy(update={"item": choices_for(state.item, auth_context)})
+        if isinstance(source, _CheckedNotice):
+            return await notice_item_state(source, auth_context)
         if (
             isinstance(source, _SessionItem)
             and source.kind == "approval"
@@ -3164,8 +3245,8 @@ def inbox_operations(
             return repeated
         if isinstance(source, _SessionItem):
             answer = await settle_session_item(source, body, auth_context)
-        elif isinstance(source, _NoticeLocator):
-            answer = await settle_notice_item(source, state, body, auth_context)
+        elif isinstance(source, _CheckedNotice):
+            answer = await settle_notice_item(source.locator, state, body, auth_context)
         else:
             workflow, locator = source
             answer = await settle_knowledge_item(workflow, locator, state, body, auth_context)

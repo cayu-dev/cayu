@@ -72,6 +72,33 @@ def test_a_local_notice_is_listed_shown_and_acknowledged(monkeypatch, tmp_path, 
     assert json.loads(capsys.readouterr().out)["items"] == []
 
 
+def test_an_earlier_notice_is_shown_with_its_text_and_its_end(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    path = tmp_path / "notices.sqlite"
+
+    async def raised() -> None:
+        store = SQLiteNoticeStore(path)
+        await store.raise_notice("scan", "Scans are failing", text="disk full", severity="error")
+        await store.acknowledge_notice("scan", 1, by="ada", reason="Cleaning up.")
+        await store.resolve_notice("scan")
+        await store.raise_notice("scan", "Scans are failing", text="no network")
+        await store.close()
+
+    asyncio.run(raised())
+    _project(monkeypatch, tmp_path, path)
+    assert main(["inbox", "list", "--kind", "notice", "--json"]) == 0
+    [item] = json.loads(capsys.readouterr().out)["items"]
+    assert main(["inbox", "show", item["id"], "--json"]) == 0
+    previous = json.loads(capsys.readouterr().out)["item"]["previous_id"]
+    assert main(["inbox", "show", item["id"]]) == 0
+    assert previous in capsys.readouterr().out
+    assert main(["inbox", "show", previous]) == 0
+    shown = capsys.readouterr().out
+    assert "disk full" in shown and "no network" not in shown
+    assert "ada" in shown and "Cleaning up." in shown and "settled" in shown
+
+
 def test_notices_are_listed_by_role_and_sorted_by_a_field(monkeypatch, tmp_path, capsys) -> None:
     path = tmp_path / "notices.sqlite"
 

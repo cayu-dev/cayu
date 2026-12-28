@@ -1487,7 +1487,8 @@ def _link_text(link: str | None) -> str | None:
 
 
 def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) -> None:
-    item = state.get("item") if isinstance(state.get("item"), dict) else {}
+    item = state.get("item") or state.get("past_item")
+    item = item if isinstance(item, dict) else {}
     rows: list[tuple[str, object]] = [
         ("item", state.get("id")),
         ("kind", state.get("kind")),
@@ -1539,6 +1540,7 @@ def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) ->
                 else None,
             ),
         ]
+    rows.append(("previous", state.get("previous_id")))
     width = max(len(name) for name, _ in rows)
     for name, value in rows:
         if value is None:

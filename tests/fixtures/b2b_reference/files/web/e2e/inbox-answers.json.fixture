@@ -174,7 +174,9 @@
           "decided_at": "2026-01-05T10:00:00+00:00",
           "evidence": null
         },
-        "knowledge_relied_on": null
+        "knowledge_relied_on": null,
+        "past_item": null,
+        "previous_id": null
       }
     },
     "deny": {
@@ -197,7 +199,9 @@
           "decided_at": "2026-01-05T10:00:00+00:00",
           "evidence": null
         },
-        "knowledge_relied_on": null
+        "knowledge_relied_on": null,
+        "past_item": null,
+        "previous_id": null
       }
     },
     "answer": {
@@ -220,7 +224,9 @@
           "decided_at": "2026-01-05T10:00:00+00:00",
           "evidence": null
         },
-        "knowledge_relied_on": null
+        "knowledge_relied_on": null,
+        "past_item": null,
+        "previous_id": null
       }
     }
   },
@@ -268,7 +274,9 @@
         "execution_deadline": null
       },
       "settlement": null,
-      "knowledge_relied_on": null
+      "knowledge_relied_on": null,
+      "past_item": null,
+      "previous_id": null
     },
     "superseded": {
       "id": "id-13",
@@ -278,7 +286,9 @@
       "agent_name": "sender",
       "item": null,
       "settlement": null,
-      "knowledge_relied_on": null
+      "knowledge_relied_on": null,
+      "past_item": null,
+      "previous_id": null
     },
     "unavailable": {
       "id": "id-15",
@@ -288,7 +298,9 @@
       "agent_name": "sender",
       "item": null,
       "settlement": null,
-      "knowledge_relied_on": null
+      "knowledge_relied_on": null,
+      "past_item": null,
+      "previous_id": null
     }
   },
   "refused": {
@@ -316,7 +328,9 @@
               "decided_at": "2026-01-05T10:00:00+00:00",
               "evidence": null
             },
-            "knowledge_relied_on": null
+            "knowledge_relied_on": null,
+            "past_item": null,
+            "previous_id": null
           }
         }
       }
@@ -335,7 +349,9 @@
             "agent_name": "sender",
             "item": null,
             "settlement": null,
-            "knowledge_relied_on": null
+            "knowledge_relied_on": null,
+            "past_item": null,
+            "previous_id": null
           }
         }
       }
@@ -354,7 +370,9 @@
             "agent_name": "sender",
             "item": null,
             "settlement": null,
-            "knowledge_relied_on": null
+            "knowledge_relied_on": null,
+            "past_item": null,
+            "previous_id": null
           }
         }
       }
@@ -408,7 +426,9 @@
               "execution_deadline": null
             },
             "settlement": null,
-            "knowledge_relied_on": null
+            "knowledge_relied_on": null,
+            "past_item": null,
+            "previous_id": null
           }
         }
       }

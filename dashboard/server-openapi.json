@@ -31300,6 +31300,29 @@
             ],
             "description": "For a pending approval read on its own (never in the list): the kept knowledge the call rests on and how it stands now. Null for other items, and for a call whose environment has no knowledge store."
           },
+          "past_item": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxItem"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a notice read on its own that no longer waits: what it said and asked. It takes no decision. Null for other items, and when that wasn't kept."
+          },
+          "previous_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a notice read on its own: the item of the occurrence before it, when it was kept and the caller may see it.",
+            "title": "Previous Id"
+          },
           "session_id": {
             "anyOf": [
               {

@@ -25,6 +25,7 @@ from cayu.knowledge.corrections import (
 from cayu.knowledge.flags import KnowledgeFlag, list_knowledge_flags
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus, KnowledgeValidity
 from cayu.notices import NoticeStatus, NoticeStore
+from cayu.sessions._inbox_item_ids import inbox_notice_item_id
 
 if TYPE_CHECKING:
     from cayu.knowledge.checks import KnowledgeChecks
@@ -205,6 +206,7 @@ def knowledge_flag_row(
         "settled": state != "open",
         "confirmed": notice.status == "acknowledged",
         "occurrence": notice.occurrence,
+        "inbox_item": inbox_notice_item_id(notice.key, notice.occurrence),
         "raised_at": _time(notice.raised_at),
         "updated_at": _time(notice.updated_at),
         "confirmed_by": notice.acknowledged_by,

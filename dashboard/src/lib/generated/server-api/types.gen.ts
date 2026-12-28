@@ -15398,6 +15398,16 @@ export type InboxItemState = {
      */
     knowledge_relied_on?: InboxKnowledgeReliance | null;
     /**
+     * For a notice read on its own that no longer waits: what it said and asked. It takes no decision. Null for other items, and when that wasn't kept.
+     */
+    past_item?: InboxItem | null;
+    /**
+     * Previous Id
+     *
+     * For a notice read on its own: the item of the occurrence before it, when it was kept and the caller may see it.
+     */
+    previous_id?: string | null;
+    /**
      * Session Id
      */
     session_id?: string | null;

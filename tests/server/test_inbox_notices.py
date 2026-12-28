@@ -17,10 +17,14 @@ from fastapi.testclient import TestClient
 from tests.core.test_notices import _receiver
 from tests.server.test_server_inbox import _app, _as, _pause, _settle
 
+from cayu.cli.inbox import _print_state
 from cayu.human_attention_handoff import HumanAttentionHandoff
+from cayu.knowledge.flags import raise_knowledge_flag, resolve_knowledge_flag
+from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.notices import InMemoryNoticeStore, NoticeAmount, NoticeQuestion
 from cayu.server import AuthContext, ServerConfig, create_server
 from cayu.server.inbox import InboxItemScope
+from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope
 from cayu.vaults.redaction import SecretRedactor
 
 # Neutral callers; `_as(name)` sends `<name>-token`.
@@ -136,7 +140,246 @@ def test_a_resolved_notice_settles_and_a_new_occurrence_is_a_new_item() -> None:
         [second] = _items(client, "operator-a")
         assert second["id"] != first["id"] and second["notice"]["occurrence"] == 2
         old = client.get(f"/api/inbox/{first['id']}", headers=_as("operator-a")).json()
-        assert old["status"] == "superseded"
+        assert (old["status"], old["settlement"]) == ("settled", state["settlement"])
+
+
+def test_an_earlier_occurrence_says_what_it_said_and_what_became_of_it() -> None:
+    app = _app(notice_store=InMemoryNoticeStore())
+    with _client(app) as client:
+
+        def read(item_id: str) -> dict:
+            response = client.get(f"/api/inbox/{item_id}", headers=_as("operator-b"))
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        question = NoticeQuestion(choices=("Yes", "No"))
+        _call(client, app.raise_notice, "limit", "Go on?", text="First text", question=question)
+        [first] = _items(client, "operator-a")
+        assert _answer(client, first["id"], "No").status_code == 200
+        answered = read(first["id"])
+        _call(client, app.raise_notice, "limit", "Go on?", question=question, reopen=1)
+        [second] = _items(client, "operator-a")
+        _call(client, app.raise_notice, "limit", "And now?", question=question)
+        [third] = _items(client, "operator-a")
+
+        # Raised again, it reads exactly as the settled one did.
+        old = read(first["id"])
+        assert old == answered and old["previous_id"] is None
+        assert (old["status"], old["settlement"]["answer"]) == ("settled", "No")
+        assert old["settlement"]["decided_by"]["subject"] == "operator-a"
+        past = old["past_item"]
+        assert (past["question"], past["detail"], past["options"], past["decisions"]) == (
+            "Go on?",
+            "First text",
+            ["Yes", "No"],
+            [],
+        )
+        # Replaced before anyone answered: it says that, and still what it asked.
+        middle = read(second["id"])
+        assert (middle["status"], middle["settlement"]) == ("superseded", None)
+        assert middle["past_item"]["question"] == "Go on?"
+        assert middle["previous_id"] == first["id"]
+        current = read(third["id"])
+        assert (current["status"], current["past_item"]) == ("pending", None)
+        assert current["previous_id"] == second["id"]
+        assert [item["id"] for item in _items(client, "operator-a")] == [third["id"]]
+
+        # It takes no decision any more; the recorded answer still replays.
+        assert _answer(client, first["id"], "No").json()["replayed"] is True
+        refused = _answer(client, first["id"], "Yes").json()["detail"]
+        assert refused["code"] == "already_settled" and refused["message"].endswith('"No"')
+        assert _answer(client, second["id"], "Yes").json()["detail"]["code"] == "superseded"
+        acknowledged = _settle(client, second["id"], "operator-a", decision="acknowledge")
+        assert acknowledged.status_code == 409
+
+
+def test_an_earlier_occurrence_is_shown_by_its_own_role() -> None:
+    async def by_role(person, scope: InboxItemScope) -> bool:
+        return scope.notice is not None and scope.notice.role == person.subject
+
+    app = _app(notice_store=InMemoryNoticeStore())
+    with _client(app, inbox_access=by_role) as client:
+        _call(client, app.raise_notice, "claim", "Private", role="operator-a")
+        [first] = _items(client, "operator-a")
+        _call(client, app.resolve_notice, "claim")
+        _call(client, app.raise_notice, "claim", "Yours now", role="operator-b")
+        [second] = _items(client, "operator-b")
+
+        def status(item: dict, person: str) -> int:
+            return client.get(f"/api/inbox/{item['id']}", headers=_as(person)).status_code
+
+        assert [status(first, p) for p in ("operator-a", "operator-b")] == [200, 404]
+        assert [status(second, p) for p in ("operator-a", "operator-b")] == [404, 200]
+        # Nor is the one before it named to whoever may not see it.
+        shown = client.get(f"/api/inbox/{second['id']}", headers=_as("operator-b")).json()
+        assert shown["previous_id"] is None
+        settled = _settle(client, first["id"], "operator-b", decision="acknowledge")
+        assert settled.status_code == 404
+
+
+def test_an_earlier_flag_needs_its_entry_to_be_readable_now() -> None:
+    support = KnowledgeAccessScope.for_namespace("support")
+    notices = InMemoryNoticeStore()
+    hidden: set[str] = set()
+
+    async def rule(person, scope: InboxItemScope) -> bool:
+        entry = scope.knowledge
+        return person.subject == "operator-a" or entry is None or entry.entry_id not in hidden
+
+    app = _app(
+        notice_store=notices,
+        knowledge_store=InMemoryKnowledgeStore(access_scope=support),
+        knowledge_access_scope=support,
+    )
+    with _client(app, inbox_access=rule) as client:
+        added = client.post(
+            "/api/knowledge", json={"text": "Returns: 30 days."}, headers=_as("operator-a")
+        )
+        assert added.status_code < 300, added.text
+        entry_id = added.json()["entry_id"]
+        ref = KnowledgeRevisionRef(entry_id=entry_id, revision=1)
+        _call(client, raise_knowledge_flag, notices, ref, "changed", "Old", text="Evidence one")
+        [flag] = _items(client, "operator-b", kind="notice")
+        _call(client, resolve_knowledge_flag, notices, ref, "changed")
+        _call(client, raise_knowledge_flag, notices, ref, "changed", "Old", text="Evidence two")
+
+        def read(person: str):
+            return client.get(f"/api/inbox/{flag['id']}", headers=_as(person))
+
+        assert read("operator-b").json()["past_item"]["detail"] == "Evidence one"
+        [live] = _items(client, "operator-b", kind="notice")
+        hidden.add(entry_id)
+        assert [read(p).status_code for p in ("operator-a", "operator-b")] == [200, 404]
+        shown = client.get(f"/api/inbox/{live['id']}", headers=_as("operator-b")).json()
+        assert shown["previous_id"] is None
+
+
+class _RaisedBetween(InMemoryNoticeStore):
+    """Runs ``then`` once, right after a read of the occurrence ``watch`` names."""
+
+    watch, then = None, None
+
+    async def get_notice_occurrence(self, key, occurrence):
+        found = await super().get_notice_occurrence(key, occurrence)
+        if (key, occurrence) == self.watch and self.then is not None:
+            then, self.then = self.then, None
+            await then()
+        return found
+
+
+_ENDS = ("current", "acknowledged", "resolved", "expired", "superseded")
+
+
+@pytest.mark.parametrize("change", ["none", "role lost", "entry lost", "raised between"])
+@pytest.mark.parametrize("end", _ENDS)
+@pytest.mark.parametrize("flagged", [False, True], ids=["notice", "flag"])
+def test_a_notices_text_goes_only_to_who_may_see_that_very_record(
+    flagged, end, change, monkeypatch, capsys
+) -> None:
+    """Every state against every loss of access, for the item, the list and ``previous_id``.
+    ``cayu inbox show`` prints what this route answers, and no more."""
+
+    if (flagged and end == "expired") or (not flagged and change == "entry lost"):
+        pytest.skip("A flag asks no question, and a plain notice names no entry.")
+    clock = [datetime.now(UTC)]
+    monkeypatch.setattr("cayu.notices._now", lambda: clock[0])
+    support, notices = KnowledgeAccessScope.for_namespace("support"), _RaisedBetween()
+    hidden: set[str] = set()
+
+    async def rule(person, scope: InboxItemScope) -> bool:
+        if person.subject == "operator-a":
+            return True
+        if scope.knowledge is not None:
+            return "entry" not in hidden
+        return "role" not in hidden and scope.notice.role != "operator-a"
+
+    app = _app(
+        notice_store=notices,
+        knowledge_store=InMemoryKnowledgeStore(access_scope=support),
+        knowledge_access_scope=support,
+    )
+    with _client(app, inbox_access=rule) as client:
+        added = client.post("/api/knowledge", json={"text": "Rule."}, headers=_as("operator-a"))
+        ref = KnowledgeRevisionRef(entry_id=added.json()["entry_id"], revision=1)
+        asks = end in ("expired", "superseded")
+
+        async def raised(text: str, **more) -> None:
+            if flagged:
+                await raise_knowledge_flag(notices, ref, "changed", "Title", text=text, **more)
+                return
+            if asks:
+                more["question"] = NoticeQuestion(
+                    choices=(text,), answer_by=clock[0] + timedelta(hours=1)
+                )
+            await notices.raise_notice("claim", "Title", text=text, **more)
+
+        _call(client, raised, "First text")
+        [item] = _items(client, "operator-b", kind="notice")
+        key = item["notice"]["key"]
+        if end == "acknowledged":
+            acknowledged = _settle(client, item["id"], "operator-b", decision="acknowledge")
+            assert acknowledged.status_code == 200, acknowledged.text
+        elif end == "resolved" or (flagged and end == "superseded"):
+            _call(client, notices.resolve_notice, key)
+        elif end == "expired":
+            clock[0] += timedelta(hours=2)
+        if end == "superseded":
+            _call(client, raised, "Second text", **({} if flagged else {"reopen": 1}))
+
+        async def raise_for_another() -> None:
+            await notices.raise_notice(key, "Title", text="Another role's text", role="operator-a")
+
+        if change == "raised between":
+            notices.watch, notices.then = (key, 1), raise_for_another
+        elif change != "none":
+            hidden.add(change.split()[0])
+
+        response = client.get(f"/api/inbox/{item['id']}", headers=_as("operator-b"))
+        assert "Another role" not in response.text and "Second text" not in response.text
+        entry_lost = change == "entry lost"
+        if change == "role lost" or (entry_lost and end == "superseded"):
+            assert response.status_code == 404
+        else:
+            shown = response.json()
+            said = shown["item"] or shown["past_item"]
+            if entry_lost and end != "current":
+                # It still says what became of the flag, as before, and no longer its text.
+                assert (said, shown["status"]) == (None, "settled")
+            else:
+                assert said["detail"] == "First text"
+                assert (shown["item"] is None) == (end != "current")
+            _print_state(shown)
+            assert ("First text" in capsys.readouterr().out) == (said is not None)
+        reader = _as("operator-a")
+        assert client.get(f"/api/inbox/{item['id']}", headers=reader).status_code == 200
+
+        # The list shows what waits, by the rule alone, and a newer item names the first
+        # one only to a caller who may see it.
+        listed = _items(client, "operator-b", kind="notice")
+        assert "Another role" not in str(listed)
+        if change == "role lost":
+            assert listed == []
+        elif end == "superseded" and change != "raised between":
+            [newer] = listed
+            named = client.get(f"/api/inbox/{newer['id']}", headers=_as("operator-b")).json()
+            assert named["item"]["detail"] == "Second text"
+            assert named["previous_id"] == (None if entry_lost else item["id"])
+
+
+def test_a_repeated_redacted_answer_replays_after_the_question_is_asked_again() -> None:
+    app = _app(notice_store=InMemoryNoticeStore(), secret_redactor=SecretRedactor("hunter2-key"))
+    with _client(app) as client:
+        _call(client, app.raise_notice, "why", "Why?", question=NoticeQuestion())
+        [item] = _items(client, "operator-a")
+        replayed = []
+        for reopen in (None, None, 1):
+            if reopen is not None:
+                _call(client, app.raise_notice, "why", "Why?", question=NoticeQuestion(), reopen=1)
+            answer = _answer(client, item["id"], "because hunter2-key")
+            assert answer.status_code == 200, answer.text
+            assert "hunter2-key" not in answer.text
+            replayed.append(answer.json()["replayed"])
+        assert replayed == [False, True, True]
 
 
 def test_an_access_rule_decides_who_sees_notices() -> None:
@@ -386,11 +629,11 @@ def test_every_inbox_read_agrees_around_a_questions_deadline(monkeypatch) -> Non
             expected = (3, ids, ["pending"] * 3) if waits else (0, [], ["settled"] * 3)
             assert read() == expected
 
-        # Asked again, it is a new item and the old one is replaced.
+        # Asked again, it is a new item, and the old one still says that it expired.
         later = NoticeQuestion(answer_by=clock[0] + timedelta(hours=1))
         _call(client, app.raise_notice, "b", "Go on?", question=later, reopen=1)
         count, [again], states = read()
-        assert count == 1 and again not in ids and states == ["settled", "superseded", "settled"]
+        assert count == 1 and again not in ids and states == ["settled"] * 3
 
 
 def test_a_question_that_expires_between_two_pages_or_after_the_count_is_not_listed(
