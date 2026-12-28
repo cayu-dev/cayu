@@ -76,6 +76,12 @@ _COMMANDS: dict[str, _Command] = {
     "auth": _Command(
         "cayu.cli.auth", "add_auth_parser", "run_auth", "Manage local provider sign-ins."
     ),
+    "budget": _Command(
+        "cayu.cli.budget",
+        "add_budget_parser",
+        "run_budget",
+        "See calls whose charge isn't known yet, and settle one by hand.",
+    ),
     "check": _Command(
         "cayu.cli.check",
         "add_check_parser",

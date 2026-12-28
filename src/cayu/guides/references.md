@@ -525,6 +525,16 @@ cap = BudgetLimit.usd(
   The first amount stays, the provider's or a person's. When there was one already,
   nothing changes: `settlement.changed` is false and the rest says which amount stands and
   who gave it.
+
+  The same from a shell, on the project's own store or with `--sqlite` or `--postgres`:
+
+  ```sh
+  cayu budget pending --scope app
+  cayu budget settle REQUEST_ID --scope app --provider NAME --amount 0.0125 --reason "invoice"
+  ```
+
+  `settle` prints what the call holds and asks before it writes. `--in-full` in place of
+  `--amount` leaves the call at that for good.
 - A request that got no answer in time counts in full too, since it may have been billed.
   When `retry_on_timeout` sends it again, the new request settles at its own charge.
 - A provider that isn't declared is refused before the call. Declare it only where the
