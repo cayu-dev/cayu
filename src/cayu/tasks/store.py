@@ -1571,6 +1571,17 @@ class TaskStore(ABC):
 
         raise NotImplementedError("This TaskStore does not support keys for active tasks.")
 
+    async def load_blocking_task(self, task: Task, *, _access_bounds=None) -> Task | None:
+        """The task that a ``pending`` one waits for because of its ``concurrency_key``.
+
+        That is the one a worker holds the key for. Without one, for a queued dispatch, it
+        is the earliest unfinished dispatch of the same session, in any queue: that one is
+        claimed first. ``None`` when nothing holds ``task`` up, and also from a store that
+        doesn't implement this.
+        """
+
+        return None
+
     async def save_task_series(
         self, series: TaskSeries, *, requeue: bool = False
     ) -> TaskSeriesState:

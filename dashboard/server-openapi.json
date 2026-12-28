@@ -7688,6 +7688,17 @@
             "title": "Updated At",
             "type": "string"
           },
+          "waits_for": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiTaskWaitsFor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The task a pending one waits for because of its concurrency key: the one a worker holds the key for, or for a queued dispatch the earliest unfinished dispatch of its session. Its `type` is its queue. Only `GET /api/tasks/{task_id}` reads it; elsewhere it is null."
+          },
           "worker_id": {
             "anyOf": [
               {
@@ -8919,6 +8930,42 @@
           "has_more"
         ],
         "title": "ApiTaskTopologySessionBranch",
+        "type": "object"
+      },
+      "ApiTaskWaitsFor": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "worker_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Id"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "status",
+          "worker_id"
+        ],
+        "title": "ApiTaskWaitsFor",
         "type": "object"
       },
       "ApiToolDisplay": {

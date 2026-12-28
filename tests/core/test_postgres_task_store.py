@@ -34,6 +34,7 @@ from tests.core.task_invocation_fixtures import (
     unattributed_session_invocation_binding,
 )
 from tests.core.task_store_conformance import (
+    assert_blocking_task_conformance,
     assert_claim_generation_conformance,
     assert_claim_generation_increments_conformance,
     assert_dispatch_order_conformance,
@@ -332,6 +333,18 @@ def test_postgres_claims_the_dispatches_of_a_session_in_order(postgres_dsn):
         store = _new_store(postgres_dsn)
         try:
             await assert_dispatch_order_conformance(store)
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_names_the_task_that_a_pending_one_waits_for(postgres_dsn):
+    async def scenario():
+        await _truncate(postgres_dsn)
+        store = _new_store(postgres_dsn)
+        try:
+            await assert_blocking_task_conformance(store)
         finally:
             await store.close()
 

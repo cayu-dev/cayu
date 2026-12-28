@@ -15,7 +15,11 @@ from weakref import ReferenceType, ref
 from cayu._resource_store_surface import model_store_surface
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
-from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION, EARLIEST_DISPATCH_SQL
+from cayu.storage._dispatch_order_schema import (
+    DISPATCH_ORDER_REVISION,
+    EARLIEST_DISPATCH_SQL,
+    dispatch_ahead_sql,
+)
 from cayu.storage._phase_timing import PostgresTimingScope
 from cayu.tasks._series_store import (
     advance_series_async,
@@ -123,6 +127,7 @@ from cayu.tasks._claim_fence import (
     released_claim_lease,
     validate_claim_generation,
 )
+from cayu.tasks._concurrency_keys import is_dispatch_key
 from cayu.tasks._deferral import (
     checked_dispatch_event,
     deferred_availability,
@@ -1540,6 +1545,32 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
             return await self._load_active_task(cur, key)
+
+    async def load_blocking_task(self, task: Task, *, _access_bounds=None) -> Task | None:
+        from cayu.tasks.access import visible_blocking_task
+
+        key = task.concurrency_key
+        if key is None or task.status is not TaskStatus.PENDING:
+            return None
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"SELECT {pg_support.TASK_COLUMNS} FROM cayu_tasks "
+                "WHERE concurrency_key = %s AND id != %s AND "
+                + _busy_concurrency_key_sql()
+                + " LIMIT 1",
+                (key, task.id),
+            )
+            row = await cur.fetchone()
+            if row is None and is_dispatch_key(key):
+                await cur.execute(
+                    f"SELECT {pg_support.TASK_COLUMNS} FROM cayu_tasks WHERE "
+                    + dispatch_ahead_sql("%s"),
+                    (key, task.created_at, task.id),
+                )
+                row = await cur.fetchone()
+        blocking = None if row is None else pg_support.task_from_row(row)
+        return visible_blocking_task(blocking, _access_bounds)
 
     async def _load_active_task(self, cur: Any, key: str) -> Task | None:
         # One statement, so one snapshot: a retry replaces the key's failed attempt with the

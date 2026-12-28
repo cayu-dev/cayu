@@ -364,7 +364,18 @@ class StoreTaskReader:
 
     async def load_task(self, task_id: str) -> dict[str, Any] | None:
         task = await self._store.load_task(task_id)
-        return None if task is None else task_projection(task, detail=True)
+        if task is None:
+            return None
+        blocking = await self._store.load_blocking_task(task)
+        waits_for = None
+        if blocking is not None:
+            waits_for = {
+                "id": blocking.id,
+                "type": blocking.type,
+                "status": blocking.status.value,
+                "worker_id": blocking.worker_id,
+            }
+        return {**task_projection(task, detail=True), "waits_for": waits_for}
 
     async def check_task_counts(self) -> dict[str, Any]:
         return (await self._store.check_task_counts()).model_dump(mode="json")

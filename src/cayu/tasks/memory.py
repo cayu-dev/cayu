@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
 from uuid import uuid4
 
 from cayu._resource_store_surface import model_store_surface
-from cayu.tasks._concurrency_keys import DISPATCH_KEY_PREFIX
+from cayu.tasks._concurrency_keys import DISPATCH_KEY_PREFIX, is_dispatch_key
 from cayu.tasks._series_store import (
     advance_series,
     advances_after,
@@ -168,7 +168,12 @@ from cayu.tasks._scheduling import (
     schedule_revision_after,
     schedule_transition_events,
 )
-from cayu.tasks.access import runtime_collection_read, runtime_task_creation, runtime_task_mutation
+from cayu.tasks.access import (
+    runtime_collection_read,
+    runtime_task_creation,
+    runtime_task_mutation,
+    visible_blocking_task,
+)
 from cayu.tasks.admission import (
     WORK_ATTEMPT_RENEWABLE_STATES,
     AdmittedCompletionProposalRequest,
@@ -2522,6 +2527,30 @@ class InMemoryTaskStore(TaskStore):
         async with self._lock:
             task = self._active_task(key)
             return None if task is None else task.model_copy(deep=True)
+
+    async def load_blocking_task(self, task: Task, *, _access_bounds=None) -> Task | None:
+        key = task.concurrency_key
+        if key is None or task.status is not TaskStatus.PENDING:
+            return None
+        async with self._lock:
+            now = self._ownership_clock()
+            others = [
+                other
+                for other in self._tasks.values()
+                if other.concurrency_key == key and other.id != task.id
+            ]
+            holder = next(
+                (other for other in others if self._holds_live_key_lease(other, now)), None
+            )
+            if holder is None and is_dispatch_key(key):
+                earliest = self._earliest_dispatches().get(key)
+                if earliest is not None and (earliest.created_at, earliest.id) < (
+                    task.created_at,
+                    task.id,
+                ):
+                    holder = earliest
+            blocking = None if holder is None else holder.model_copy(deep=True)
+        return visible_blocking_task(blocking, _access_bounds)
 
     def _active_task(self, key: str) -> Task | None:
         event_key = self._active_key_events.get(key)

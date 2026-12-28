@@ -14,6 +14,10 @@ def session_concurrency_key(session_instance_fingerprint: str) -> str:
     return f"{DISPATCH_KEY_PREFIX}{session_instance_fingerprint}"
 
 
+def is_dispatch_key(key: str) -> bool:
+    return key.startswith(DISPATCH_KEY_PREFIX)
+
+
 ConcurrencyKey: TypeAlias = Annotated[
     str | None,
     Field(

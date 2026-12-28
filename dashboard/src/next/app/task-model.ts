@@ -105,7 +105,8 @@ export function statusLine(
         return `Retry ${retry.attempt} of ${retry.policy.max_attempts}${phrase}`
       if (time && task.schedule)
         return time.startsWith("in ") ? `Scheduled ${time}` : `Scheduled for ${time}`
-      return time ? `Starts${phrase}` : "Queued"
+      // Why the last worker to take it put it back, for example that it doesn't fit.
+      return time ? `Starts${phrase}` : `Queued${reason}`
     }
     case "waiting_dependencies": {
       const prerequisites = task.prerequisite_task_ids ?? []

@@ -271,6 +271,7 @@ from cayu.server._task_index import (
 )
 from cayu.server._task_latest_routes import register_task_latest_route
 from cayu.server._task_series_routes import register_task_series_routes
+from cayu.server._task_waits import with_waits_for
 from cayu.server._transcript_parts import (
     MIN_PART_BYTES,
     register_transcript_message,
@@ -9596,7 +9597,7 @@ def create_router(
         task = await store.load_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
-        return _serialize_task_detail(cayu_app, task)
+        return await with_waits_for(cayu_app, store, task, _serialize_task_detail(cayu_app, task))
 
     async def _apply_task_action(action, task_id: str):
         try:

@@ -1423,6 +1423,14 @@ def task_progress_text(progress: dict[str, Any]) -> str:
     return text
 
 
+def _waits_for_text(blocking: dict[str, Any]) -> str:
+    """``task d1, claimed by worker w1, in queue cayu.dispatch``."""
+
+    worker = blocking.get("worker_id")
+    held = f" by worker {worker}" if worker else ""
+    return f"task {blocking.get('id')}, {blocking.get('status')}{held}, in queue {blocking.get('type')}"
+
+
 def _print_task(payload: dict[str, Any]) -> None:
     from cayu.sessions._event_loop_lag import event_loop_lag_text
 
@@ -1448,6 +1456,9 @@ def _print_task(payload: dict[str, Any]) -> None:
         ("field", "value"),
         [{"field": name, "value": task.get(name)} for name in fields if task.get(name) is not None],
     )
+    waits_for = task.get("waits_for")
+    if isinstance(waits_for, dict):
+        print(f"\nWaits for: {terminal_safe(_waits_for_text(waits_for))}")
     progress = payload.get("progress")
     if isinstance(progress, dict):
         print(f"\nProgress: {terminal_safe(task_progress_text(progress))}")

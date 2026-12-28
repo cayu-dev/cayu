@@ -302,7 +302,14 @@ export function TasksPage() {
                           {t.type}
                         </div>
                       </td>
-                      <td className={cn("max-w-[22rem] px-2 py-1.5", GROUP_TEXT[group])}>
+                      <td
+                        className={cn(
+                          "max-w-[22rem] px-2 py-1.5",
+                          // The task's column would leave a reason only a word or two.
+                          status.includes(": ") && "min-w-[22rem]",
+                          GROUP_TEXT[group],
+                        )}
+                      >
                         <span title={status} className="line-clamp-2">
                           {status}
                         </span>

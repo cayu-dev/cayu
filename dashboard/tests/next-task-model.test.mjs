@@ -55,6 +55,13 @@ test("waiting on prerequisites counts the ones not completed", () => {
 
 test("pending tasks say when they start", () => {
   assert.equal(statusLine(task(), [], NOW), "Queued")
+  const unfit = task({
+    status_reason: "No worker fits yet. The last one to try: Provider not registered: other",
+  })
+  assert.equal(
+    statusLine(unfit, [], NOW),
+    "Queued: No worker fits yet. The last one to try: Provider not registered: other",
+  )
   const later = task({ available_at: iso(Date.parse("2026-11-01T14:00:00Z")), schedule: {} })
   assert.equal(statusLine(later, [], NOW), "Scheduled for Nov 1, 2:00 PM")
   const retry = task({

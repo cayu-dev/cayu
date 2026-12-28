@@ -33,6 +33,12 @@ def require_read(task, bounds):
     return task
 
 
+def visible_blocking_task(task, bounds):
+    """Nothing instead of a task the reader may not read: not even that there is one."""
+
+    return task if bounds is None or visible(task, bounds) else None
+
+
 def creation_invocation(invocation, request, parent):
     from cayu.resource_access import _active as execution_active
     from cayu.sessions.invocation import TaskInvocation
@@ -156,6 +162,13 @@ class ScopedTaskAccess:
 
     async def load(self, task_id: str):
         return await self.__store.load_task(task_id, _access_bounds=await self._bounds())
+
+    async def blocking(self, task_id: str):
+        """The task that this one waits for (``TaskStore.load_blocking_task``), if readable."""
+
+        bounds = await self._bounds()
+        task = require_read(await self.__store.load_task(task_id, _access_bounds=bounds), bounds)
+        return await self.__store.load_blocking_task(task, _access_bounds=bounds)
 
     async def list(self, query: TaskQuery | None = None):
         return await self.__store.list_tasks(

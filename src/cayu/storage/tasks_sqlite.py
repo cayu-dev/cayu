@@ -104,7 +104,11 @@ from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
-from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION, EARLIEST_DISPATCH_SQL
+from cayu.storage._dispatch_order_schema import (
+    DISPATCH_ORDER_REVISION,
+    EARLIEST_DISPATCH_SQL,
+    dispatch_ahead_sql,
+)
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
 from cayu.storage.targets import require_sqlite_store_allowed
@@ -136,6 +140,7 @@ from cayu.tasks._claim_fence import (
     released_claim_lease,
     validate_claim_generation,
 )
+from cayu.tasks._concurrency_keys import is_dispatch_key
 from cayu.tasks._deferral import (
     checked_dispatch_event,
     deferred_availability,
@@ -4032,6 +4037,31 @@ class SQLiteTaskStore(TaskStore):
     async def load_active_task(self, key: str) -> Task | None:
         key = await unscoped_active_key(key)
         return await self._task_readers.run(lambda connection: _load_active_task(connection, key))
+
+    async def load_blocking_task(self, task: Task, *, _access_bounds=None) -> Task | None:
+        from cayu.tasks.access import visible_blocking_task
+
+        key = task.concurrency_key
+        if key is None or task.status is not TaskStatus.PENDING:
+            return None
+        now = sqlite_records.format_datetime(self._ownership_clock())
+        created_at = sqlite_records.format_datetime(task.created_at)
+
+        def read(connection: sqlite3.Connection) -> Task | None:
+            row = connection.execute(
+                "SELECT * FROM cayu_tasks WHERE concurrency_key = ? AND id != ? AND "
+                + _busy_concurrency_key_sql()
+                + " LIMIT 1",
+                (key, task.id, now),
+            ).fetchone()
+            if row is None and is_dispatch_key(key):
+                row = connection.execute(
+                    "SELECT * FROM cayu_tasks WHERE " + dispatch_ahead_sql("?"),
+                    (key, created_at, task.id),
+                ).fetchone()
+            return None if row is None else sqlite_records.task_from_row(row)
+
+        return visible_blocking_task(await self._task_readers.run(read), _access_bounds)
 
     def _record_task_transition_unlocked(
         self,

@@ -364,6 +364,16 @@ function TaskPageView({ taskId }: { taskId: string }) {
           {!task.schedule && task.available_at && Date.parse(task.available_at) > now() && (
             <Row k={task.retry_series ? "Next attempt" : "Starts"}>{at(task.available_at)}</Row>
           )}
+          {task.waits_for && (
+            <Row k="Waits for">
+              <NavLink {...taskRoute(task.waits_for.id)} className="font-mono hover:underline">
+                {task.waits_for.id}
+              </NavLink>
+              {` · ${task.waits_for.status}`}
+              {task.waits_for.worker_id && ` by worker ${task.waits_for.worker_id}`}
+              {` · queue ${task.waits_for.type}`}
+            </Row>
+          )}
           {task.description && <Row k="Description">{task.description}</Row>}
         </dl>
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from cayu.tasks._concurrency_keys import DISPATCH_KEY_PREFIX
 from cayu.tasks.cancellation import _TASK_CANCELLATION_REQUESTED_REASON
 
@@ -33,3 +35,16 @@ EARLIEST_DISPATCH_SQL = (
     f"AND COALESCE(earlier.status_reason, '') != '{_TASK_CANCELLATION_REQUESTED_REASON}' "
     "AND (earlier.created_at, earlier.id) < (cayu_tasks.created_at, cayu_tasks.id)))"
 )
+
+
+def dispatch_ahead_sql(marker: Literal["?", "%s"]) -> str:
+    """The dispatch that ``EARLIEST_DISPATCH_SQL`` lets through before a given one.
+
+    Its parameters are that one's key, creation time and ID.
+    """
+
+    return (
+        f"concurrency_key = {marker} AND status IN ('pending', 'claimed') "
+        f"AND COALESCE(status_reason, '') != '{_TASK_CANCELLATION_REQUESTED_REASON}' "
+        f"AND (created_at, id) < ({marker}, {marker}) ORDER BY created_at, id LIMIT 1"
+    )

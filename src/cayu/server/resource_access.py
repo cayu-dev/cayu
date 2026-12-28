@@ -224,6 +224,10 @@ def create_resource_router(
     async def task(task_id: str, handle: ScopedCayuAccess = access_dependency):
         return await _checked(handle.tasks.load(task_id))
 
+    @router.get("/tasks/{task_id}/blocking")
+    async def blocking_task(task_id: str, handle: ScopedCayuAccess = access_dependency):
+        return await _checked(handle.tasks.blocking(task_id))
+
     @router.post("/tasks", status_code=201)
     async def create_task(body: _TaskCreation, handle: ScopedCayuAccess = access_dependency):
         return await _checked(handle.tasks.create(body.task, labels=body.labels))

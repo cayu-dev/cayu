@@ -19,6 +19,7 @@ from tests.core.task_invocation_fixtures import (
     unattributed_session_invocation_binding,
 )
 from tests.core.task_store_conformance import (
+    assert_blocking_task_conformance,
     assert_claim_generation_conformance,
     assert_claim_generation_increments_conformance,
     assert_dispatch_order_conformance,
@@ -98,6 +99,20 @@ def test_task_stores_claim_the_dispatches_of_a_session_in_order(
             if store_factory is SQLiteTaskStore:
                 resources.own(store)
             await assert_dispatch_order_conformance(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("store_factory", [InMemoryTaskStore, SQLiteTaskStore])
+def test_task_stores_name_the_task_that_a_pending_one_waits_for(
+    store_factory: StoreFactory, sqlite_resources
+) -> None:
+    async def scenario() -> None:
+        async with sqlite_resources as resources:
+            store = _make_store(store_factory, resources.root)
+            if store_factory is SQLiteTaskStore:
+                resources.own(store)
+            await assert_blocking_task_conformance(store)
 
     asyncio.run(scenario())
 

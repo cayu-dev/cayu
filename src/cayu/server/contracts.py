@@ -3866,6 +3866,13 @@ class ApiTaskInvocation(ApiBaseModel):
     source: TaskExecutionSource
 
 
+class ApiTaskWaitsFor(ApiBaseModel):
+    id: str
+    type: str
+    status: str
+    worker_id: str | None
+
+
 class ApiTaskDetail(ApiTaskListItem):
     invocation: ApiTaskInvocation
     input: dict[str, Any]
@@ -3878,6 +3885,15 @@ class ApiTaskDetail(ApiTaskListItem):
         description=(
             "When the work first started, for a task that was restarted or put off since; "
             "`started_at` is then the latest run's start."
+        ),
+    )
+    waits_for: ApiTaskWaitsFor | None = Field(
+        default=None,
+        description=(
+            "The task a pending one waits for because of its concurrency key: the one a "
+            "worker holds the key for, or for a queued dispatch the earliest unfinished "
+            "dispatch of its session. Its `type` is its queue. Only `GET /api/tasks/{task_id}` "
+            "reads it; elsewhere it is null."
         ),
     )
 

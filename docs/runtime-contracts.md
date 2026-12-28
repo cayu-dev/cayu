@@ -7194,11 +7194,12 @@ until `reclaim_expired` has given it back. One that is paused, or that was lost
 after it started and waits for a person, holds up nothing.
 
 So a queue that no worker serves holds up later dispatches of the same session in
-the queues that workers do serve. To see which one a dispatch waits for, compare
-`concurrency_key` in the output of `cayu task list --status pending --json`: it
-waits for the one with the same key and the earliest `created_at`, and the
-`type` of that one is the queue that needs a worker. If none is pending, repeat
-it with `--status claimed`.
+the queues that workers do serve. `cayu task show <task-id>` and the task's page
+in the dashboard name the task that a pending one waits for, with its status, its
+worker, and its `type`, which is the queue that needs a worker. In code that is
+`TaskStore.load_blocking_task(task)`. For any other task with a `concurrency_key`
+it is the task that a worker holds the key for. Without such a task they say
+nothing, and so does a custom store that doesn't implement the method.
 
 `cayu task cancel <task-id>` for the one in front frees the later ones, also when
 it keeps failing with an error that is tried again. A pending one is cancelled at

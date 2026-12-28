@@ -3841,6 +3841,10 @@ export type ApiTaskDetail = {
      */
     updated_at: string;
     /**
+     * The task a pending one waits for because of its concurrency key: the one a worker holds the key for, or for a queued dispatch the earliest unfinished dispatch of its session. Its `type` is its queue. Only `GET /api/tasks/{task_id}` reads it; elsewhere it is null.
+     */
+    waits_for?: ApiTaskWaitsFor | null;
+    /**
      * Worker Id
      */
     worker_id: string | null;
@@ -4438,6 +4442,28 @@ export type ApiTaskTopologySessionBranch = {
      * Tasks
      */
     tasks: Array<ApiTaskTopologyNode>;
+};
+
+/**
+ * ApiTaskWaitsFor
+ */
+export type ApiTaskWaitsFor = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Type
+     */
+    type: string;
+    /**
+     * Worker Id
+     */
+    worker_id: string | null;
 };
 
 /**

@@ -1452,3 +1452,63 @@ async def assert_dispatch_order_conformance(store: TaskStore) -> None:
         TaskCreate(task_id="order-now", type="keyed-order", concurrency_key="site")
     )
     assert await claimed("worker-a", "keyed-order") == "order-now"
+
+
+async def assert_blocking_task_conformance(store: TaskStore) -> None:
+    """A waiting task names the one it waits for, and one that waits for nothing names none."""
+
+    async def queue(name: str, key: str | None, task_type: str = "blocking") -> Task:
+        return await store.create_task(
+            TaskCreate(task_id=name, type=task_type, concurrency_key=key)
+        )
+
+    async def waits_for(name: str) -> tuple[str, str, TaskStatus, str | None] | None:
+        task = await store.load_task(name)
+        assert task is not None
+        found = await store.load_blocking_task(task)
+        return None if found is None else (found.id, found.type, found.status, found.worker_id)
+
+    async def claim(worker: str, task_type: str) -> Task:
+        task = await store.claim_task(worker, TaskQuery(type=task_type), lease_seconds=60)
+        assert task is not None
+        return task
+
+    dispatches = session_concurrency_key("blocking-one")
+    await queue("blocking-first", dispatches, "blocking-other")
+    await queue("blocking-second", dispatches)
+    await queue("blocking-third", dispatches)
+    await queue("blocking-free", session_concurrency_key("blocking-two"))
+    await queue("blocking-keyless", None)
+    pending = ("blocking-first", "blocking-other", TaskStatus.PENDING, None)
+    assert await waits_for("blocking-first") is None
+    assert await waits_for("blocking-free") is None
+    assert await waits_for("blocking-keyless") is None
+    assert await waits_for("blocking-second") == pending
+    # The earliest one, not the next one: it is the one that somebody has to look at.
+    assert await waits_for("blocking-third") == pending
+
+    first = await claim("worker-a", "blocking-other")
+    claimed = ("blocking-first", "blocking-other", TaskStatus.CLAIMED, "worker-a")
+    assert await waits_for("blocking-second") == claimed
+    assert await waits_for("blocking-first") is None
+    await store.mark_claimed_task_execution_started(
+        first.id, "worker-a", claim_generation=first.claim_generation
+    )
+    assert await waits_for("blocking-third") == claimed
+    await store.complete_task(
+        first.id, {}, worker_id="worker-a", claim_generation=first.claim_generation
+    )
+    assert await waits_for("blocking-second") is None
+    # One that is held by a person holds up nothing.
+    await store.pause_task("blocking-second")
+    assert await waits_for("blocking-second") is None
+    assert await waits_for("blocking-third") is None
+
+    # Any other key keeps no order, so only the task that has the key is named.
+    await queue("blocking-key-a", "site", "blocking-keyed")
+    await queue("blocking-key-b", "site", "blocking-keyed")
+    assert await waits_for("blocking-key-b") is None
+    holder = await claim("worker-b", "blocking-keyed")
+    other = {"blocking-key-a": "blocking-key-b"}.get(holder.id, "blocking-key-a")
+    named = (holder.id, "blocking-keyed", TaskStatus.CLAIMED, "worker-b")
+    assert await waits_for(other) == named
