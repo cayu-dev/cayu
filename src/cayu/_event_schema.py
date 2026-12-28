@@ -19,6 +19,7 @@ from cayu.providers.request_controls import (
 )
 from cayu.releases import RELEASE_EVENT_PAYLOAD_KEY, ReleaseIdentity
 from cayu.tools._argument_publication import ARGUMENTS_IDENTITY_FIELD
+from cayu.tools._replaced_result_schema import REPLACED_RESULT_DIGEST_FIELD
 from cayu.tools._shared_artifact_result_schema import (
     SHARED_ARTIFACT_RESULT_AUTHORITY_FIELD,
     SHARED_ARTIFACT_RESULT_EVENT_SCHEMA_PATHS,
@@ -2007,6 +2008,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "tool_timeout_strength",
         WEB_ACCESS_RESULT_AUTHORITY_FIELD,
         SHARED_ARTIFACT_RESULT_AUTHORITY_FIELD,
+        REPLACED_RESULT_DIGEST_FIELD,
         *_TOOL_TERMINAL_TIMING_KEYS,
     }
     tool_actor_paths = _resolution_actor_nested_paths("resolved_by")
@@ -2183,11 +2185,13 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
                 "resolution_request_digest",
                 WEB_ACCESS_RESULT_AUTHORITY_FIELD,
                 SHARED_ARTIFACT_RESULT_AUTHORITY_FIELD,
+                REPLACED_RESULT_DIGEST_FIELD,
                 *_TOOL_TERMINAL_TIMING_KEYS,
             },
             internal_authority_keys={
                 WEB_ACCESS_RESULT_AUTHORITY_FIELD,
                 SHARED_ARTIFACT_RESULT_AUTHORITY_FIELD,
+                REPLACED_RESULT_DIGEST_FIELD,
             },
             public_authority_keys=(
                 _EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS

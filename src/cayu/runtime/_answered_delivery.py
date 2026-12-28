@@ -66,6 +66,7 @@ from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES, InteractionSummaryEvidence
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
+from cayu.tools._replaced_result_schema import REPLACED_RESULT_DIGEST_FIELD
 from cayu.tools._terminal_controls import runtime_terminal_controls
 from cayu.tools.base import ToolEffect, ToolResult
 from cayu.tools.exposure import ToolExposure, unexposed_tool_result
@@ -131,6 +132,22 @@ def _check_exposure(event: Event, source: Event, session: Session, origin: Profi
             and event.payload["profile_id"] == exposure.profile_id
             and event.payload["exposure_fingerprint"] == exposure.exposure_fingerprint
         )
+
+
+def _replaced_result_digest(terminal: Event) -> str | None:
+    """The digest of the result that an ``after_tool_call`` hook replaced, if one did."""
+
+    payload = terminal.payload
+    if REPLACED_RESULT_DIGEST_FIELD not in payload:
+        return None
+    replaced = payload[REPLACED_RESULT_DIGEST_FIELD]
+    _require(
+        terminal.type in {E.TOOL_CALL_COMPLETED, E.TOOL_CALL_FAILED}
+        and type(replaced) is str
+        and re.fullmatch(r"[0-9a-f]{64}", replaced) is not None
+        and payload["result"]["is_error"] is (terminal.type == E.TOOL_CALL_FAILED)
+    )
+    return replaced
 
 
 def _hook_block(event: Event) -> bool:
@@ -401,7 +418,11 @@ async def _check_started_call(
     declared = ToolEffect(start.payload["effect"])
     controls = runtime_terminal_controls(payload)
     if controls:
-        _require(terminal.type == E.TOOL_CALL_FAILED and controls["tool_effect"] == declared)
+        # The controls say how the tool ended. A hook may have made a success of that.
+        _require(
+            (terminal.type == E.TOOL_CALL_FAILED or _replaced_result_digest(terminal) is not None)
+            and controls["tool_effect"] == declared
+        )
     else:
         _require(
             {"outcome_unknown", "tool_effect", "manual_reconciliation_required"}.isdisjoint(payload)
@@ -651,7 +672,12 @@ async def _outcomes(
                 and effect.intent.interaction_id == close.interaction_id
                 and effect.terminal.reconciliation_request_digest is None
             )
-            _validate_selected_terminal(effect, None, (terminal,))
+            _validate_selected_terminal(
+                effect,
+                None,
+                (terminal,),
+                replaced_result_digest=_replaced_result_digest(terminal),
+            )
             commitments.append(digest(effect.model_dump(mode="json")))
     return commitments
 

@@ -65,6 +65,7 @@ from cayu.sessions.store import SessionStore
 from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools import _shared_artifact_results as shared_artifact_results
 from cayu.tools import _web_access_results as web_access_results
+from cayu.tools._replaced_result_schema import REPLACED_RESULT_DIGEST_FIELD
 from cayu.tools._terminal_bounds import (
     MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
     application_tool_declares_no_bound,
@@ -1448,6 +1449,8 @@ def restore_staged_terminal_authority(
         payload["exposure_fingerprint"] = exposure.fingerprint
         restored = restored.model_copy(update={"payload": payload})
         additional_fields.extend(("profile_id", "exposure_fingerprint"))
+    if REPLACED_RESULT_DIGEST_FIELD in restored.payload:
+        additional_fields.append(REPLACED_RESULT_DIGEST_FIELD)
     restored = _event_with_tool_round_authority(restored, identity, *additional_fields)
     if restored.interaction_id is not None:
         restored = event_with_runtime_envelope_authority(restored, "interaction_id")

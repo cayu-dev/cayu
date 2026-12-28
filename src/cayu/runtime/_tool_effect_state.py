@@ -1100,11 +1100,25 @@ def is_command_policy_refusal_terminal(event: Event) -> bool:
     )
 
 
+def effect_result_digest(result: Any) -> str:
+    """The digest by which an effect record names the result its call settled with."""
+
+    return sha256(canonical_durable_json_bytes(result, "effect_terminal_result")).hexdigest()
+
+
 def _validate_selected_terminal(
     record: ToolEffectRecord,
     checkpoint: dict[str, Any] | None,
     events: tuple[Event, ...],
+    *,
+    replaced_result_digest: str | None = None,
 ) -> None:
+    """Require each selected event to carry the result that the record settled with.
+
+    ``replaced_result_digest`` is for an event whose result a hook replaced: the record then
+    has to hold that digest, and the event's type follows the replacement instead.
+    """
+
     from cayu.approvals.user_input import pending_user_input_from_checkpoint
     from cayu.sessions._pending_tool_round_reader import pending_tool_round_from_checkpoint
 
@@ -1136,6 +1150,15 @@ def _validate_selected_terminal(
         else EventType.TOOL_CALL_COMPLETED
     )
     for event in candidates:
+        if replaced_result_digest is not None:
+            replacement = event.payload.get("result")
+            if record.dispatch_id is None or type(replacement) is not dict:
+                raise ToolEffectConflict("Only a dispatched call's result can be replaced.")
+            expected_type = (
+                EventType.TOOL_CALL_FAILED
+                if replacement.get("is_error") is True
+                else EventType.TOOL_CALL_COMPLETED
+            )
         if record.dispatch_id is None:
             result = event.payload.get("result")
             structured = result.get("structured") if type(result) is dict else None
@@ -1174,9 +1197,7 @@ def _validate_selected_terminal(
                 )
             )
             or type(event.payload.get("result")) is not dict
-            or sha256(
-                canonical_durable_json_bytes(event.payload["result"], "effect_terminal_result")
-            ).hexdigest()
+            or (replaced_result_digest or effect_result_digest(event.payload["result"]))
             != terminal.result_digest
         ):
             raise ToolEffectConflict("Effect terminal material conflicts with its selection.")

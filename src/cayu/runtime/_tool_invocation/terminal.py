@@ -29,6 +29,7 @@ from cayu.events import (
     event_nested_payload_authority_is_runtime_generated,
     event_payload_authority_is_runtime_generated,
     event_with_runtime_nested_payload_authority,
+    event_with_runtime_payload_authority,
     validate_event_envelope,
 )
 from cayu.execution_profiles import (
@@ -53,6 +54,7 @@ from cayu.runtime._tool_effect_state import (
     ToolEffectRecord,
     ToolEffectStateOwner,
     ToolEffectTerminal,
+    effect_result_digest,
 )
 from cayu.runtime._tool_round_staging import (
     _durable_payload_utf8_size,
@@ -67,6 +69,7 @@ from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools import _shared_artifact_results as shared_artifact_results
 from cayu.tools import _terminal_controls as tool_terminal_controls
 from cayu.tools import _web_access_results as web_access_results
+from cayu.tools._replaced_result_schema import REPLACED_RESULT_DIGEST_FIELD
 from cayu.tools.base import (
     ToolEffect,
     ToolResult,
@@ -1089,8 +1092,24 @@ class ToolTerminalPublisher:
                 redactor=resolved_output_redactor,
             )
             payload = dict(event.payload)
+            # An effect record keeps what the tool did; this says which result was replaced.
+            payload[REPLACED_RESULT_DIGEST_FIELD] = effect_result_digest(payload["result"])
             payload["result"] = final_result.model_dump()
-            event = event.model_copy(update={"payload": payload})
+            event = event_with_runtime_payload_authority(
+                event.model_copy(update={"payload": payload}),
+                REPLACED_RESULT_DIGEST_FIELD,
+            )
+            if final_result.is_error is not result.is_error:
+                # The event says how the result that is stored ended, not the one replaced.
+                event = event.model_copy(
+                    update={
+                        "type": (
+                            EventType.TOOL_CALL_FAILED
+                            if final_result.is_error
+                            else EventType.TOOL_CALL_COMPLETED
+                        )
+                    }
+                )
             event, final_result = _prepare_tool_result_event(
                 event=event,
                 result=final_result,
