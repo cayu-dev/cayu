@@ -115,19 +115,84 @@ async def expire_lost_worker_lease(task_store, task_id: str) -> None:
         await asyncio.sleep(0.02)
 
 
-async def outlive_its_lease(task_store, clock, task_id: str) -> None:
+async def outlive_its_lease(
+    task_store, clock, task_id: str, *, loop_time: LoopTime | None = None
+) -> None:
     """Move the store's clock past the lease that a live worker holds now.
 
     The worker must keep renewing, or its claim is lost here. ``clock.value`` is the
     time the store decides leases by, so a slow machine can't use the lease up.
+    Pass ``loop_time`` for a worker that renews only after a third of its lease: it
+    moves on by half the lease held now, each time, instead of the test waiting for that.
     """
+
+    lease = (await task_store.load_task(task_id)).lease_expires_at - clock.value
 
     # One renewal can already be under way when the caller stops the handler, so
     # only a second one shows that the worker still renews.
     for _ in range(2):
         held = (await task_store.load_task(task_id)).lease_expires_at
         clock.value += (held - clock.value) / 2
+        if loop_time is not None:
+            loop_time.advance(lease.total_seconds() / 2)
         async with asyncio.timeout(30):
             while (await task_store.load_task(task_id)).lease_expires_at <= held:
                 await asyncio.sleep(0.02)
         clock.value = held + timedelta(seconds=1)
+
+
+class StoreTime:
+    """A store's own time, which stands still until the test sets ``value``."""
+
+    def __init__(self) -> None:
+        self.value = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.value
+
+
+class LoopTime:
+    """The running event loop's time, which a test can move ahead of the real one.
+
+    A timer that the move makes due fires in the loop's next turn. So a long
+    limit, which a slow machine can't use up, still runs out when the test says so.
+    """
+
+    def __init__(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._ahead = 0.0
+        real = loop.time
+        loop.time = lambda: real() + self._ahead
+
+    def advance(self, seconds: float) -> None:
+        self._ahead += seconds
+
+
+def stop_eval_store_time(monkeypatch) -> StoreTime:
+    """Let the test hold the SQLite eval store's time, which the store takes from its module."""
+
+    import cayu.storage.evals_sqlite as evals_sqlite
+
+    now = StoreTime()
+
+    class StoreDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.value.astimezone(tz)
+
+    monkeypatch.setattr(evals_sqlite, "datetime", StoreDatetime)
+    return now
+
+
+async def outlive_eval_lease(store, now: StoreTime, run_id: str) -> None:
+    """Move the store past the lease a run is held by, which its owner must renew for that."""
+
+    async def expiry() -> datetime:
+        return (await store.load_run_observation(run_id)).ownership.lease_expires_at
+
+    held_until = await expiry()
+    now.value += (held_until - now.value) / 2
+    async with asyncio.timeout(30):
+        while await expiry() <= held_until:
+            await asyncio.sleep(0.02)
+    now.value = held_until + timedelta(milliseconds=1)

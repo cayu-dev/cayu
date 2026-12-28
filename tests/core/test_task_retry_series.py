@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, outlive_its_lease
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, StoreTime, outlive_its_lease
 
 from cayu._exception_groups import exception_cause, iter_exception_tree
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
@@ -1923,10 +1923,13 @@ def test_task_retry_owner_shutdown_settles_existing_cancellation_request(
     tmp_path: Path,
 ) -> None:
     async def run() -> None:
+        now = StoreTime()
         store = (
-            InMemoryTaskStore()
+            InMemoryTaskStore(clock=now, ownership_clock=now)
             if store_kind == "memory"
-            else SQLiteTaskStore(tmp_path / "shutdown-cancellation.sqlite")
+            else SQLiteTaskStore(
+                tmp_path / "shutdown-cancellation.sqlite", clock=now, ownership_clock=now
+            )
         )
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
@@ -1949,13 +1952,13 @@ def test_task_retry_owner_shutdown_settles_existing_cancellation_request(
                 store,
                 handler,
                 worker_id="cancellation-owner",
-                lease_seconds=1,
+                lease_seconds=60,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
         )
         try:
-            await asyncio.wait_for(started.wait(), timeout=10)
+            await asyncio.wait_for(started.wait(), timeout=30)
             requested = await store.cancel_task(
                 "shutdown-cancellation",
                 {"code": "operator"},
@@ -1963,7 +1966,7 @@ def test_task_retry_owner_shutdown_settles_existing_cancellation_request(
             assert requested.status_reason == "retry_cancellation_requested"
 
             worker.cancel("shutdown worker")
-            await asyncio.sleep(1.1)
+            await outlive_its_lease(store, now, "shutdown-cancellation")
 
             draining = await store.load_task("shutdown-cancellation")
             assert draining is not None
@@ -1974,7 +1977,7 @@ def test_task_retry_owner_shutdown_settles_existing_cancellation_request(
 
             release.set()
             with pytest.raises(asyncio.CancelledError, match="shutdown worker"):
-                await asyncio.wait_for(worker, timeout=3)
+                await asyncio.wait_for(worker, timeout=30)
             assert worker.cancelled()
 
             terminal = await store.load_task("shutdown-cancellation")
@@ -3364,8 +3367,8 @@ def test_task_retry_worker_retains_lease_and_settles_before_redelivering_cancell
     class BlockingSettlementStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
 
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, now: StoreTime) -> None:
+            super().__init__(clock=now, ownership_clock=now)
             self.settlement_started = asyncio.Event()
             self.allow_settlement = asyncio.Event()
 
@@ -3375,7 +3378,8 @@ def test_task_retry_worker_retains_lease_and_settles_before_redelivering_cancell
             return await super().settle_task_retry_attempt(request)
 
     async def run() -> None:
-        store = BlockingSettlementStore()
+        now = StoreTime()
+        store = BlockingSettlementStore(now)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -3400,15 +3404,15 @@ def test_task_retry_worker_retains_lease_and_settles_before_redelivering_cancell
                 store,
                 handler,
                 worker_id="settlement-owner",
-                lease_seconds=1,
+                lease_seconds=60,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
         )
         try:
-            await asyncio.wait_for(store.settlement_started.wait(), timeout=10)
+            await asyncio.wait_for(store.settlement_started.wait(), timeout=30)
             worker.cancel("shutdown during attempt settlement")
-            await asyncio.sleep(1.1)
+            await outlive_its_lease(store, now, "cancelled-during-attempt-settlement")
 
             assert worker.cancelling() == 1
             assert not worker.done()
@@ -3417,7 +3421,7 @@ def test_task_retry_worker_retains_lease_and_settles_before_redelivering_cancell
 
             store.allow_settlement.set()
             with pytest.raises(asyncio.CancelledError, match="shutdown during attempt settlement"):
-                await asyncio.wait_for(worker, timeout=3)
+                await asyncio.wait_for(worker, timeout=30)
             assert worker.cancelled()
             settled = await store.load_task("cancelled-during-attempt-settlement")
             assert settled is not None

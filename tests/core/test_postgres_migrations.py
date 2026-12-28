@@ -2873,20 +2873,55 @@ def test_revision_fifteen_requires_session_sequence_index_migration(
     async def runner() -> None:
         import psycopg
 
+        history = postgres_schema_history._CONCURRENT_INDEX_MIGRATIONS
+        lookup_index = next(
+            index
+            for index in history[17]
+            if index.index_name == "idx_cayu_events_pending_action_lookup"
+        )
+        replacement = next(
+            index
+            for number, indexes in sorted(history.items(), reverse=True)
+            for index in indexes
+            if index.index_name == lookup_index.index_name
+        )
+        assert replacement is not lookup_index
+        # Only the revisions this test is about: a database that never went past
+        # revision 15, and migrators that stop at the revision that replaces the
+        # revision-17 index. The replacement comes right after it here; each of the
+        # many revisions between costs a transaction and the whole preflight.
+        replaced_in = 18
+        assert replaced_in not in history
+        monkeypatch.setattr(
+            postgres_schema_history,
+            "_CONCURRENT_INDEX_MIGRATIONS",
+            {number: history[number] for number in history if number <= 17}
+            | {replaced_in: (replacement,)},
+        )
+        revisions = schema.REVISIONS
+
+        def store_at(latest: int, mode: SchemaMode) -> PostgresSessionStore:
+            monkeypatch.setattr(
+                schema, "REVISIONS", tuple(item for item in revisions if item.revision <= latest)
+            )
+            store = PostgresSessionStore(postgres_dsn, schema_mode=mode)
+            store._min_required_revision = latest
+            return store
+
         await _drop_all(postgres_dsn)
-        creator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.CREATE)
+        creator = store_at(15, SchemaMode.CREATE)
         try:
             await creator.ensure_schema()
         finally:
             await creator.close()
+        assert (await _recorded_revisions(postgres_dsn))[-1][0] == 15
 
+        # A new database gets both indexes with its first tables; one that grew
+        # up to revision 15 has neither.
         async with await psycopg.AsyncConnection.connect(postgres_dsn) as conn:
             async with conn.cursor() as cur:
-                await cur.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 16")
-                await _drop_later_knowledge_revision_tables(cur)
                 await cur.execute("DROP INDEX idx_cayu_events_session_sequence")
-                # Rebuild this later index from its actual historical revision.
-                await cur.execute("DROP INDEX idx_cayu_events_pending_action_lookup")
+                await cur.execute(f"DROP INDEX {lookup_index.index_name}")
             await conn.commit()
 
         validator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.VALIDATE)
@@ -2899,18 +2934,14 @@ def test_revision_fifteen_requires_session_sequence_index_migration(
         finally:
             await validator.close()
 
-        first_migrator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.MIGRATE)
-        second_migrator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.MIGRATE)
+        first_migrator = store_at(replaced_in, SchemaMode.MIGRATE)
+        second_migrator = store_at(replaced_in, SchemaMode.MIGRATE)
         paused = asyncio.Event()
         resume = asyncio.Event()
         ensure_index = first_migrator._ensure_concurrent_index
 
         async def delayed_index(conn, index, **kwargs):
-            if index is next(
-                candidate
-                for candidate in postgres_schema_history._CONCURRENT_INDEX_MIGRATIONS[17]
-                if candidate.index_name == "idx_cayu_events_pending_action_lookup"
-            ):
+            if index is lookup_index:
                 paused.set()
                 await resume.wait()
             await ensure_index(conn, index, **kwargs)
@@ -2937,7 +2968,7 @@ def test_revision_fifteen_requires_session_sequence_index_migration(
             await first_migrator.close()
             await second_migrator.close()
 
-        validator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.VALIDATE)
+        validator = store_at(replaced_in, SchemaMode.VALIDATE)
         try:
             await validator.ensure_schema()
         finally:

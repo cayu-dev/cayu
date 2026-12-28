@@ -2,6 +2,8 @@
 
 import asyncio
 
+from tests.lost_worker_lease import StoreTime, outlive_its_lease
+
 from cayu.applications import CayuApp
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.handler_cancellation import current_task_cancellation
@@ -89,10 +91,11 @@ def test_cancellation_settlement_retains_renewals_from_a_slow_handler_drain():
             verified_work_mutations_are_cancellation_quiescent = True
 
             async def settle_task_retry_attempt(self, request):
-                await asyncio.sleep(1.25)
+                await outlive_its_lease(self, now, request.task_id)
                 return await super().settle_task_retry_attempt(request)
 
-        store = SlowSettlementStore()
+        now = StoreTime()
+        store = SlowSettlementStore(clock=now, ownership_clock=now)
         app = CayuApp(task_store=store, enable_logging=False)
         task = await store.create_task(
             TaskCreate(type="job", retry_policy=TaskRetryPolicy(max_attempts=2))
@@ -105,7 +108,7 @@ def test_cancellation_settlement_retains_renewals_from_a_slow_handler_drain():
             await signal.wait()
             # The quiescence helper must renew at least once before handing
             # its last acknowledged deadline back to the settlement owner.
-            await asyncio.sleep(1.1)
+            await outlive_its_lease(store, now, _task.id)
             return TaskRetryAttemptReport(
                 idempotency_key="drained-report",
                 disposition=TaskRetryAttemptDisposition.CANCELLED,
@@ -119,7 +122,7 @@ def test_cancellation_settlement_retains_renewals_from_a_slow_handler_drain():
                 store,
                 handler,
                 worker_id="drain-owner",
-                lease_seconds=1,
+                lease_seconds=60,
                 max_tasks=1,
                 reclaim=False,
                 recover_interrupted_handoffs=False,
@@ -127,9 +130,9 @@ def test_cancellation_settlement_retains_renewals_from_a_slow_handler_drain():
             )
         )
         try:
-            await asyncio.wait_for(started.wait(), 5)
+            await asyncio.wait_for(started.wait(), 30)
             await store.cancel_task(task.id, {"code": "operator"})
-            assert await asyncio.wait_for(worker, 10) == 1
+            assert await asyncio.wait_for(worker, 60) == 1
             current = await store.load_task(task.id)
             assert current.status is TaskStatus.CANCELLED
             assert current.error == {"code": "operator"}

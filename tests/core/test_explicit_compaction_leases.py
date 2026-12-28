@@ -18,6 +18,7 @@ from tests.core._explicit_compaction_fixtures import (
     UsageCompactionProvider,
     _create_profiled_session,
 )
+from tests.lost_worker_lease import StoreTime
 
 import cayu.runtime._session_engine as session_engine_module
 from cayu.agents import AgentSpec
@@ -85,6 +86,17 @@ class BlockingCompactionProvider(ModelProvider):
         yield ModelStreamEvent.completed(
             {"model": request.model, "usage": {"input_tokens": 8, "output_tokens": 2}}
         )
+
+
+def _stop_claim_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let no time pass for a claim's local deadline.
+
+    A stalled machine then can't use up a short lease before the stalled store
+    call. The wait for that call is still a real one, as long as the lease.
+    """
+
+    stopped_at = time.monotonic()
+    monkeypatch.setattr(_session_compaction, "time", SimpleNamespace(monotonic=lambda: stopped_at))
 
 
 def _test_compaction_heartbeat_state(
@@ -1513,7 +1525,7 @@ def test_compact_session_stalled_claim_renewal_is_bounded_by_lease_deadline(
         invocation_lifecycle_command_version = 1
 
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__(ownership_clock=StoreTime())
             self.heartbeat_started = asyncio.Event()
             self.heartbeat_cancelled = asyncio.Event()
 
@@ -1532,12 +1544,11 @@ def test_compact_session_stalled_claim_renewal_is_bounded_by_lease_deadline(
             )
 
     async def run() -> None:
+        _stop_claim_time(monkeypatch)
         monkeypatch.setattr(
             _session_compaction,
             "_SESSION_OPERATION_CLAIM_LEASE",
-            # A 100ms lease can expire during admission before the injected
-            # stalled renewal is reached. Keep real expiry but permit startup.
-            timedelta(seconds=5),
+            timedelta(milliseconds=100),
         )
         monkeypatch.setattr(
             _session_compaction,
@@ -1587,14 +1598,14 @@ def test_compact_session_stalled_claim_renewal_is_bounded_by_lease_deadline(
 
         task = asyncio.create_task(collect())
         try:
-            await asyncio.wait_for(compactor.started.wait(), timeout=10)
-            await asyncio.wait_for(store.heartbeat_started.wait(), timeout=10)
+            await asyncio.wait_for(compactor.started.wait(), timeout=30)
+            await asyncio.wait_for(store.heartbeat_started.wait(), timeout=30)
             with pytest.raises(RuntimeError, match="not confirmed before its lease deadline"):
-                await asyncio.wait_for(task, timeout=10)
+                await asyncio.wait_for(task, timeout=30)
         finally:
             if not task.done():
                 task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=30)
 
         assert store.heartbeat_cancelled.is_set()
         assert compactor.cancelled.is_set()
@@ -1614,7 +1625,7 @@ def test_compact_session_stalled_claim_reconciliation_is_bounded_by_lease_deadli
         invocation_lifecycle_command_version = 1
 
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__(ownership_clock=StoreTime())
             self.block_reconciliation = False
             self.reconciliation_started = asyncio.Event()
             self.reconciliation_cancelled = asyncio.Event()
@@ -1653,6 +1664,7 @@ def test_compact_session_stalled_claim_reconciliation_is_bounded_by_lease_deadli
                 raise
 
     async def run() -> None:
+        _stop_claim_time(monkeypatch)
         monkeypatch.setattr(
             _session_compaction,
             "_SESSION_OPERATION_CLAIM_LEASE",
@@ -1705,10 +1717,10 @@ def test_compact_session_stalled_claim_reconciliation_is_bounded_by_lease_deadli
             ]
 
         task = asyncio.create_task(collect())
-        await asyncio.wait_for(compactor.started.wait(), timeout=10)
-        await asyncio.wait_for(store.reconciliation_started.wait(), timeout=10)
+        await asyncio.wait_for(compactor.started.wait(), timeout=30)
+        await asyncio.wait_for(store.reconciliation_started.wait(), timeout=30)
         with pytest.raises(RuntimeError, match="reconciliation was not confirmed"):
-            await asyncio.wait_for(task, timeout=1)
+            await asyncio.wait_for(task, timeout=30)
 
         assert store.reconciliation_cancelled.is_set()
         assert compactor.cancelled.is_set()

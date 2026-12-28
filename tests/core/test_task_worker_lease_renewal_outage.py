@@ -34,6 +34,10 @@ _RETRYING = "lease renewal failed"
 _LOST = "was not renewed before its deadline"
 _RENEWED = "lease renewed again after"
 
+# A worker renews every second whatever the lease is, and each lost connection
+# costs one renewal. The lease only has to outlast them, on a slow machine too.
+_SURVIVED_LEASE_SECONDS = 60
+
 # What a store raises when its pool hands out a connection the server closed.
 _LOSSES = {
     "connection": lambda: ConnectionError("store connection lost"),
@@ -786,7 +790,7 @@ def test_renewal_retries_after_lost_connections_and_logs_each(
             created = await store.create_task(TaskCreate(type="job"))
 
             async def handler(_app, task, worker_id):
-                await asyncio.wait_for(store.renewed_after_failures.wait(), 10)
+                await asyncio.wait_for(store.renewed_after_failures.wait(), 30)
                 signal = current_task_cancellation()
                 assert signal is not None and not signal.requested
                 await complete_managed_task(store, task, worker_id, {"done": True})
@@ -799,11 +803,11 @@ def test_renewal_retries_after_lost_connections_and_logs_each(
                     handler,
                     worker_id="owner",
                     max_tasks=1,
-                    lease_seconds=3,
+                    lease_seconds=_SURVIVED_LEASE_SECONDS,
                     reclaim=False,
                     recover_interrupted_handoffs=False,
                 ),
-                20,
+                50,
             )
             assert handled == 1
             current = await store.load_task(created.id)
@@ -919,7 +923,7 @@ def test_postgres_renewal_survives_the_server_closing_pooled_connections(postgre
                         (application,),
                     )
                 dropped.set()
-                await asyncio.wait_for(store.renewed.wait(), 15)
+                await asyncio.wait_for(store.renewed.wait(), 30)
                 signal = current_task_cancellation()
                 assert signal is not None and not signal.requested
                 await complete_managed_task(store, task, worker_id, {"done": True})
@@ -932,11 +936,11 @@ def test_postgres_renewal_survives_the_server_closing_pooled_connections(postgre
                     handler,
                     worker_id="owner",
                     max_tasks=1,
-                    lease_seconds=3,
+                    lease_seconds=_SURVIVED_LEASE_SECONDS,
                     reclaim=False,
                     recover_interrupted_handoffs=False,
                 ),
-                30,
+                50,
             )
             assert handled == 1
             current = await store.load_task(created.id)
@@ -1014,7 +1018,7 @@ def test_renewal_warnings_redact_the_task_id_and_leave_out_the_error_text(sqlite
             created = await store.create_task(TaskCreate(task_id=f"task-{secret}", type="job"))
 
             async def handler(_app, task, worker_id):
-                await asyncio.wait_for(store.renewed_after_failures.wait(), 10)
+                await asyncio.wait_for(store.renewed_after_failures.wait(), 30)
                 await complete_managed_task(store, task, worker_id, {"done": True})
 
             caplog.set_level(logging.WARNING, logger="cayu.tasks.worker")
@@ -1025,11 +1029,11 @@ def test_renewal_warnings_redact_the_task_id_and_leave_out_the_error_text(sqlite
                     handler,
                     worker_id="owner",
                     max_tasks=1,
-                    lease_seconds=3,
+                    lease_seconds=_SURVIVED_LEASE_SECONDS,
                     reclaim=False,
                     recover_interrupted_handoffs=False,
                 ),
-                20,
+                50,
             )
             current = await store.load_task(created.id)
             assert current is not None and current.status is TaskStatus.COMPLETED

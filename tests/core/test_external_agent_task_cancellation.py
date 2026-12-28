@@ -297,7 +297,7 @@ def test_a_call_the_gateway_admitted_finishes_after_the_heartbeat(monkeypatch):
             answers.append(await call())
 
         handler, done, session_id = await _run_a_guest(
-            job, stream, upstream, lease_seconds=3, interrupt_on_cancel=False
+            job, stream, upstream, lease_seconds=60, interrupt_on_cancel=False
         )
         assert answers == [200]
         await _assert_stopped(job, handler, done)

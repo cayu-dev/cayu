@@ -20,7 +20,13 @@ from tests.core.task_invocation_fixtures import (
     stored_session_invocation,
     task_backed_session_invocation,
 )
-from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
+from tests.lost_worker_lease import (
+    LOST_WORKER_LEASE_SECONDS,
+    LoopTime,
+    StoreTime,
+    expire_lost_worker_lease,
+    outlive_its_lease,
+)
 from tests.provider_traceback_assertions import is_cayu_source_filename
 
 import cayu.tasks.worker as task_worker_module
@@ -709,8 +715,8 @@ def test_task_worker_cancellation_fences_opaque_handler_until_natural_settlement
         class CancellationAcknowledgementLossStore(InMemoryTaskStore):
             verified_work_mutations_are_cancellation_quiescent = True
 
-            def __init__(self) -> None:
-                super().__init__()
+            def __init__(self, now: StoreTime) -> None:
+                super().__init__(clock=now, ownership_clock=now)
                 self.cancel_calls = 0
 
             async def request_claimed_task_cancellation(
@@ -734,7 +740,8 @@ def test_task_worker_cancellation_fences_opaque_handler_until_natural_settlement
                     raise ConnectionError("cancellation acknowledgement lost")
                 return cancelled
 
-        store = CancellationAcknowledgementLossStore()
+        now = StoreTime()
+        store = CancellationAcknowledgementLossStore(now)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(TaskCreate(task_id="opaque-cancelled-handler", type="job"))
         handler_started = asyncio.Event()
@@ -754,23 +761,22 @@ def test_task_worker_cancellation_fences_opaque_handler_until_natural_settlement
                 store,
                 handler,
                 worker_id="cancelled-worker",
-                lease_seconds=1,
+                lease_seconds=60,
                 poll_interval_s=0.001,
                 reclaim=False,
                 max_tasks=1,
             )
         )
-        await asyncio.wait_for(handler_started.wait(), timeout=10)
+        await asyncio.wait_for(handler_started.wait(), timeout=30)
         worker.cancel("stop opaque worker")
         cancelling = worker.cancelling()
-        for _attempt in range(100):
-            draining = await store.load_task("opaque-cancelled-handler")
-            if draining is not None and draining.status_reason == "cancellation_requested":
-                break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("Cancelled worker did not publish its durable drain fence.")
-        await asyncio.sleep(1.05)
+        async with asyncio.timeout(30):
+            while True:
+                draining = await store.load_task("opaque-cancelled-handler")
+                if draining is not None and draining.status_reason == "cancellation_requested":
+                    break
+                await asyncio.sleep(0.01)
+        await outlive_its_lease(store, now, "opaque-cancelled-handler")
         assert worker.done() is False
         assert handler_stopped.is_set() is False
         assert await store.reclaim_expired(query=TaskQuery(type="job")) == []
@@ -784,7 +790,7 @@ def test_task_worker_cancellation_fences_opaque_handler_until_natural_settlement
         )
 
         release_handler.set()
-        await asyncio.wait_for(handler_stopped.wait(), timeout=2)
+        await asyncio.wait_for(handler_stopped.wait(), timeout=30)
         with pytest.raises(asyncio.CancelledError) as raised:
             await worker
         terminal = await store.load_task("opaque-cancelled-handler")
@@ -918,7 +924,8 @@ def test_expired_dispatched_task_cannot_be_reclaimed_while_fence_publication_wai
 
 def test_task_retry_worker_cancellation_fences_opaque_handler_until_natural_settlement() -> None:
     async def scenario() -> tuple[asyncio.CancelledError, int, bool]:
-        store = InMemoryTaskStore()
+        now = StoreTime()
+        store = InMemoryTaskStore(clock=now, ownership_clock=now)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
             TaskCreate(
@@ -945,16 +952,16 @@ def test_task_retry_worker_cancellation_fences_opaque_handler_until_natural_sett
                 store,
                 handler,
                 worker_id="cancelled-retry-worker",
-                lease_seconds=1,
+                lease_seconds=60,
                 poll_interval_s=0.001,
                 reclaim=False,
                 max_tasks=1,
             )
         )
-        assert await asyncio.to_thread(handler_started.wait, 1)
+        assert await asyncio.to_thread(handler_started.wait, 30)
         worker.cancel("stop opaque retry worker")
         cancelling = worker.cancelling()
-        await asyncio.sleep(1.05)
+        await outlive_its_lease(store, now, "opaque-cancelled-retry-handler")
         assert worker.done() is False
         assert handler_stopped.is_set() is False
         draining = await store.load_task("opaque-cancelled-retry-handler")
@@ -967,7 +974,7 @@ def test_task_retry_worker_cancellation_fences_opaque_handler_until_natural_sett
 
         release_handler.set()
         with pytest.raises(asyncio.CancelledError, match="stop opaque retry worker") as raised:
-            await asyncio.wait_for(worker, timeout=2)
+            await asyncio.wait_for(worker, timeout=30)
         released = await store.load_task("opaque-cancelled-retry-handler")
         assert released is not None
         assert released.status is TaskStatus.PENDING
@@ -1080,6 +1087,7 @@ def test_completed_handler_disposition_commits_while_its_heartbeat_stalls() -> N
             )
 
     async def scenario() -> None:
+        loop_time = LoopTime()
         store = BlockingHeartbeatStore()
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(TaskCreate(task_id="completed-before-heartbeat", type="job"))
@@ -1098,17 +1106,25 @@ def test_completed_handler_disposition_commits_while_its_heartbeat_stalls() -> N
                 store,
                 handler,
                 worker_id="completed-handler-worker",
-                lease_seconds=1,
+                lease_seconds=60,
                 poll_interval_s=0.001,
                 reclaim=False,
                 max_tasks=1,
             )
         )
-        await asyncio.wait_for(handler_started.wait(), timeout=10)
-        await asyncio.wait_for(store.periodic_heartbeat_started.wait(), timeout=10)
+        await asyncio.wait_for(handler_started.wait(), timeout=30)
+        await asyncio.wait_for(store.periodic_heartbeat_started.wait(), timeout=30)
         allow_handler_completion.set()
 
-        assert await asyncio.wait_for(worker, timeout=2) == 1
+        async with asyncio.timeout(30):
+            while (
+                await store.load_task("completed-before-heartbeat")
+            ).status is not TaskStatus.FAILED:
+                await asyncio.sleep(0.01)
+        # The worker still waits for its renewal, for no longer than the lease.
+        assert not worker.done()
+        loop_time.advance(60)
+        assert await asyncio.wait_for(worker, timeout=30) == 1
         assert effects == ["completed"]
         terminal = await store.load_task("completed-before-heartbeat")
         assert terminal is not None
@@ -1419,8 +1435,24 @@ async def test_task_cancellation_fence_rejects_reused_worker_lease_generation() 
 
 
 def test_handler_may_finish_cleanup_after_terminalizing_its_task() -> None:
+    class RenewalAfterCompletionStore(InMemoryTaskStore):
+        verified_work_mutations_are_cancellation_quiescent = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.completed = False
+            self.renewal_refused = asyncio.Event()
+
+        async def heartbeat(self, *args, **kwargs):
+            try:
+                return await super().heartbeat(*args, **kwargs)
+            except Exception:
+                if self.completed:
+                    self.renewal_refused.set()
+                raise
+
     async def scenario() -> None:
-        store = InMemoryTaskStore()
+        store = RenewalAfterCompletionStore()
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(TaskCreate(task_id="terminal-cleanup", type="job"))
         cleanup_finished = asyncio.Event()
@@ -1432,7 +1464,11 @@ def test_handler_may_finish_cleanup_after_terminalizing_its_task() -> None:
                 worker_id=worker_id,
                 lease_expires_at=task.lease_expires_at,
             )
-            await asyncio.sleep(0.5)
+            store.completed = True
+            # The next renewal finds the task finished. The worker needs a few
+            # turns of the loop to act on that, and must not stop the cleanup.
+            await asyncio.wait_for(store.renewal_refused.wait(), 30)
+            await asyncio.sleep(0.05)
             cleanup_finished.set()
 
         assert (
@@ -1441,7 +1477,7 @@ def test_handler_may_finish_cleanup_after_terminalizing_its_task() -> None:
                 store,
                 handler,
                 worker_id="worker-a",
-                lease_seconds=1,
+                lease_seconds=60,
                 poll_interval_s=0.01,
                 max_tasks=1,
             )
@@ -1920,12 +1956,12 @@ async def test_shutdown_joins_operator_cancellation_that_wins_handler_failure() 
         raise RuntimeError("handler failed")
 
     worker = asyncio.create_task(
-        run_task_worker(app, store, handler, worker_id="owner", lease_seconds=1, max_tasks=1)
+        run_task_worker(app, store, handler, worker_id="owner", lease_seconds=60, max_tasks=1)
     )
     try:
-        await asyncio.wait_for(writing.wait(), 5)
+        await asyncio.wait_for(writing.wait(), 30)
         worker.cancel("shutdown")
-        await asyncio.wait_for(renewed.wait(), 5)
+        await asyncio.wait_for(renewed.wait(), 30)
         assert not worker.done()
         commit.set()
         with pytest.raises(asyncio.CancelledError, match="shutdown"):
@@ -3525,13 +3561,17 @@ def test_interrupted_handoff_releases_before_slow_event_publication() -> None:
             ):
                 released = await task_store.load_task("task-slow-event-handoff")
                 assert released is not None
-                assert released.worker_id is None
-                assert released.lease_expires_at is None
-                await asyncio.sleep(1.1)
+                # Checked at the end: a failure to write the event doesn't stop the worker.
+                held_when_written.append((released.worker_id, released.lease_expires_at))
+                # The released claim's lease runs out before the event is written.
+                now.value += timedelta(seconds=61)
+                await asyncio.sleep(0)
             await super().append_event(session_id, event)
 
+    held_when_written: list[tuple[str | None, datetime | None]] = []
     session_store = SlowEventStore()
-    task_store = InMemoryTaskStore()
+    now = StoreTime()
+    task_store = InMemoryTaskStore(clock=now, ownership_clock=now)
     app = CayuApp(
         session_store=session_store,
         task_store=task_store,
@@ -3569,7 +3609,7 @@ def test_interrupted_handoff_releases_before_slow_event_publication() -> None:
                 handoff_handler,
                 worker_id="worker-a",
                 query=TaskQuery(type="job"),
-                lease_seconds=1,
+                lease_seconds=60,
                 max_tasks=1,
                 poll_interval_s=0.01,
                 reclaim=False,
@@ -3579,6 +3619,7 @@ def test_interrupted_handoff_releases_before_slow_event_publication() -> None:
         return await task_store.load_task("task-slow-event-handoff")
 
     task = asyncio.run(scenario())
+    assert held_when_written == [(None, None)]
     assert task is not None
     assert task.status is TaskStatus.RUNNING
     assert task.worker_id is None

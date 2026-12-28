@@ -39,6 +39,7 @@ from tests.core.verified_worker_fixtures import (
 from tests.core.verified_worker_fixtures import (
     verified_worker_store_factory as verified_worker_store_factory,
 )
+from tests.lost_worker_lease import LoopTime, StoreTime, outlive_its_lease
 
 import cayu
 from cayu._exception_groups import iter_exception_tree
@@ -5764,23 +5765,22 @@ def test_worker_retains_heartbeat_and_drain_handle_for_late_preparation(
     backend,
     signal,
     tmp_path,
-    monkeypatch,
 ):
     async def scenario():
+        loop_time, now = LoopTime(), StoreTime()
         sessions = (
             InMemorySessionStore()
             if backend == "memory"
             else SQLiteSessionStore(tmp_path / "sessions.sqlite")
         )
         tasks = (
-            InMemoryTaskStore()
+            InMemoryTaskStore(clock=now, ownership_clock=now)
             if backend == "memory"
-            else SQLiteTaskStore(tmp_path / "tasks.sqlite")
+            else SQLiteTaskStore(tmp_path / "tasks.sqlite", clock=now, ownership_clock=now)
         )
         release = asyncio.Event()
         entered = asyncio.Event()
         cancelled = asyncio.Event()
-        renewed = asyncio.Event()
         worker = None
         run = None
 
@@ -5794,14 +5794,6 @@ def test_worker_retains_heartbeat_and_drain_handle_for_late_preparation(
                     await release.wait()
                 return await super().prepare(context)
 
-        heartbeat = type(tasks).heartbeat
-
-        async def observe_heartbeat(store, *args, **kwargs):
-            result = await heartbeat(store, *args, **kwargs)
-            renewed.set()
-            return result
-
-        monkeypatch.setattr(type(tasks), "heartbeat", observe_heartbeat)
         try:
             contract = _contract()
             await tasks.publish_work_contract(contract)
@@ -5814,11 +5806,11 @@ def test_worker_retains_heartbeat_and_drain_handle_for_late_preparation(
                 app,
                 handler,
                 worker_id="draining-worker",
-                lease_seconds=1,
+                lease_seconds=60,
                 callback_timeout_seconds=0.05,
             )
             run = asyncio.create_task(worker.run(max_tasks=1))
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), 30)
             if signal == "cancel":
                 run.cancel()
                 assert run.cancelling() == 1
@@ -5827,8 +5819,8 @@ def test_worker_retains_heartbeat_and_drain_handle_for_late_preparation(
                 assert run.cancelled()
                 with pytest.raises(VerifiedTaskWorkerDraining):
                     await worker.aclose()
-            await asyncio.wait_for(cancelled.wait(), 5)
-            await asyncio.wait_for(renewed.wait(), 5)
+            await asyncio.wait_for(cancelled.wait(), 30)
+            await outlive_its_lease(tasks, now, task.id, loop_time=loop_time)
             pending = await tasks.load_task(task.id)
             assert pending.status is TaskStatus.CLAIMED
             assert pending.session_id is None
@@ -5837,12 +5829,12 @@ def test_worker_retains_heartbeat_and_drain_handle_for_late_preparation(
             assert worker._running is not None and not worker._running.done()
             release.set()
             if signal == "timeout":
-                assert await asyncio.wait_for(run, 5) == 1
+                assert await asyncio.wait_for(run, 30) == 1
                 final = await tasks.load_task(task.id)
                 assert final.status is TaskStatus.NEEDS_ATTENTION
                 assert final.status_reason == "work_contract_preparation_timed_out"
             else:
-                done, _ = await asyncio.wait({worker._running}, timeout=5)
+                done, _ = await asyncio.wait({worker._running}, timeout=30)
                 assert done
                 await worker.aclose()
                 assert (await tasks.load_task(task.id)).status is TaskStatus.CLAIMED

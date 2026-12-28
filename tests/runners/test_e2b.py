@@ -8,6 +8,7 @@ from math import inf, nan
 from typing import Any
 
 import pytest
+from tests.lost_worker_lease import LoopTime
 from tests.provider_traceback_assertions import is_cayu_source_filename
 
 from cayu.runners import (
@@ -25,6 +26,10 @@ from cayu.testing.base import verify_provider_credential_isolation
 from cayu.tools._redaction import InvocationRedactorSnapshot
 from cayu.tools._runner import InvocationRunnerHandle
 from cayu.vaults import REDACTED_SECRET, SecretRedactor
+
+# For a cleanup that has to succeed: it ends with its work, so this only has to be
+# out of a busy machine's reach.
+_UNREACHED_CLEANUP_SECONDS = 30.0
 
 
 @dataclass
@@ -1277,7 +1282,7 @@ def test_e2b_handoff_timeout_kills_created_sandbox() -> None:
             await E2BRunner.create_hardened(
                 guest_probe=block_probe,
                 handoff_timeout_s=0.01,
-                cleanup_timeout_s=0.2,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=FakeE2BModule,
             )
         sandbox = FakeAsyncSandbox.next_sandbox
@@ -1295,10 +1300,13 @@ def test_e2b_handoff_timeout_does_not_depend_on_callback_cancellation(
 ) -> None:
     async def run() -> FakeSandbox:
         reset_fake_e2b()
+        loop_time = LoopTime()
         cancellation_seen = asyncio.Event()
         release_callback = asyncio.Event()
 
         async def suppress_cancellation(_capability: Any) -> None:
+            # Only here does the handoff's time run out, however slow its start was.
+            loop_time.advance(60)
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -1310,12 +1318,12 @@ def test_e2b_handoff_timeout_does_not_depend_on_callback_cancellation(
             with pytest.raises(TimeoutError, match="handoff timed out"):
                 await asyncio.wait_for(
                     E2BRunner.create_hardened(
-                        handoff_timeout_s=0.01,
-                        cleanup_timeout_s=0.2,
+                        handoff_timeout_s=60,
+                        cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                         e2b_module=FakeE2BModule,
                         **callback_options,
                     ),
-                    timeout=0.5,
+                    timeout=120,
                 )
             assert cancellation_seen.is_set()
             sandbox = FakeAsyncSandbox.next_sandbox
@@ -1337,6 +1345,7 @@ def test_e2b_handoff_timeout_does_not_depend_on_callback_cancellation(
 def test_e2b_handoff_revocation_stops_shielded_provisioning_between_awaits() -> None:
     async def run() -> FakeSandbox:
         reset_fake_e2b()
+        loop_time = LoopTime()
         sandbox = FakeSandbox()
         staging_started = asyncio.Event()
         release_staging = asyncio.Event()
@@ -1364,12 +1373,13 @@ def test_e2b_handoff_revocation_stops_shielded_provisioning_between_awaits() -> 
         handoff = asyncio.create_task(
             E2BRunner.create_hardened(
                 bootstrap=shield_provisioning,
-                handoff_timeout_s=0.01,
-                cleanup_timeout_s=0.2,
+                handoff_timeout_s=60,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=FakeE2BModule,
             )
         )
-        await staging_started.wait()
+        await asyncio.wait_for(staging_started.wait(), 30)
+        loop_time.advance(60)
         with pytest.raises(TimeoutError, match="handoff timed out"):
             await handoff
 
@@ -1399,7 +1409,7 @@ def test_e2b_handoff_cancellation_kills_created_sandbox() -> None:
         task = asyncio.create_task(
             E2BRunner.create_hardened(
                 guest_probe=block_probe,
-                cleanup_timeout_s=0.2,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=FakeE2BModule,
             )
         )
@@ -1430,7 +1440,7 @@ def test_e2b_handoff_preserves_cancellation_pending_beside_primary_failure() -> 
         with pytest.raises(BaseExceptionGroup) as exc_info:
             await E2BRunner.create_hardened(
                 guest_probe=fail_with_pending_cancellation,
-                cleanup_timeout_s=0.2,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=FakeE2BModule,
             )
         sandbox = FakeAsyncSandbox.next_sandbox
@@ -1460,7 +1470,7 @@ def test_e2b_handoff_preserves_repeated_cancellation_during_cleanup() -> None:
         task = asyncio.create_task(
             E2BRunner.create_hardened(
                 guest_probe=block_probe,
-                cleanup_timeout_s=0.5,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=FakeE2BModule,
             )
         )
@@ -1497,7 +1507,7 @@ def test_e2b_handoff_cancellation_remains_authoritative_when_rollback_fails() ->
         task = asyncio.create_task(
             E2BRunner.create_hardened(
                 guest_probe=block_probe,
-                cleanup_timeout_s=0.2,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=FakeE2BModule,
             )
         )
@@ -1532,7 +1542,7 @@ def test_e2b_handoff_cancellation_reconciles_ambiguous_create_by_metadata() -> N
         AmbiguousCreateAsyncSandbox.late_tasks = set()
         task = asyncio.create_task(
             E2BRunner.create_hardened(
-                cleanup_timeout_s=0.3,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=AmbiguousCreateE2BModule,
                 api_key="secret-api-key",
             )
@@ -1565,7 +1575,7 @@ def test_e2b_handoff_watches_full_cleanup_window_for_late_allocation() -> None:
         AmbiguousCreateAsyncSandbox.late_tasks = set()
         task = asyncio.create_task(
             E2BRunner.create_hardened(
-                cleanup_timeout_s=2.0,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=AmbiguousCreateE2BModule,
             )
         )
@@ -1647,7 +1657,7 @@ def test_e2b_handoff_timeout_reconciles_late_ambiguous_create() -> None:
         with pytest.raises(TimeoutError):
             await E2BRunner.create_hardened(
                 handoff_timeout_s=0.01,
-                cleanup_timeout_s=0.3,
+                cleanup_timeout_s=_UNREACHED_CLEANUP_SECONDS,
                 e2b_module=AmbiguousCreateE2BModule,
             )
 

@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import threading
 from contextlib import suppress
+from datetime import timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -29,6 +30,7 @@ from tests.evals.test_corpus_execution import (
     _tool_json_target,
 )
 from tests.evals.test_judge_calibration import _calibration_report
+from tests.lost_worker_lease import stop_eval_store_time
 
 import cayu.storage.evals_sqlite as evals_sqlite_module
 from cayu.evals.capacity import EVAL_MAX_CONCURRENCY
@@ -1557,6 +1559,8 @@ def test_sqlite_result_validation_does_not_block_live_claim_heartbeats(
     tmp_path,
     monkeypatch,
 ) -> None:
+    now = stop_eval_store_time(monkeypatch)
+
     async def exercise() -> None:
         corpus = _corpus(trials=1)
         result = await run_corpus_suite(
@@ -1578,7 +1582,7 @@ def test_sqlite_result_validation_does_not_block_live_claim_heartbeats(
 
         def blocking_validate(*args, **kwargs):
             validation_started.set()
-            if not release_validation.wait(timeout=5):
+            if not release_validation.wait(timeout=90):
                 raise AssertionError("Timed out releasing SQLite eval result validation.")
             return original_validate(*args, **kwargs)
 
@@ -1616,7 +1620,7 @@ def test_sqlite_result_validation_does_not_block_live_claim_heartbeats(
             publication = asyncio.create_task(
                 _publish_result(publishing_store, publishing_lease.claim, result)
             )
-            assert await asyncio.to_thread(validation_started.wait, 2)
+            assert await asyncio.to_thread(validation_started.wait, 30)
             heartbeats = [
                 asyncio.create_task(
                     maintain_claim(
@@ -1630,14 +1634,19 @@ def test_sqlite_result_validation_does_not_block_live_claim_heartbeats(
                 ),
             ]
 
-            await asyncio.sleep(1.2)
-            assert heartbeat_counts["publishing"] >= 4
-            assert heartbeat_counts["unrelated"] >= 4
+            # Past the first lease in steps that a renewal must follow each time.
+            for _ in range(3):
+                now.value += timedelta(seconds=0.5)
+                before = dict(heartbeat_counts)
+                async with asyncio.timeout(30):
+                    # One heartbeat can have read the time before it moved.
+                    while any(heartbeat_counts[name] < before[name] + 2 for name in before):
+                        await asyncio.sleep(0.01)
 
             stop_heartbeats.set()
-            await asyncio.wait_for(asyncio.gather(*heartbeats), timeout=2)
+            await asyncio.wait_for(asyncio.gather(*heartbeats), timeout=30)
             release_validation.set()
-            completed = await asyncio.wait_for(publication, timeout=2)
+            completed = await asyncio.wait_for(publication, timeout=30)
             assert completed.status is EvalRunStatus.COMPLETED
             await unrelated_store.release_run(unrelated_lease.claim)
         finally:

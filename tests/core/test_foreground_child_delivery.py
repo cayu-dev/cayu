@@ -1,8 +1,10 @@
 """Real cancellation and lease retention for the foreground wakeup owner."""
 
 import asyncio
+from datetime import timedelta
 
 import pytest
+from tests.lost_worker_lease import LoopTime, StoreTime
 
 from cayu.events import Event, EventType
 from cayu.messages import Message
@@ -16,10 +18,11 @@ from cayu.storage.sqlite import SQLiteSessionStore
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_cancelled_delivery_retains_renewal_until_runtime_cleanup_settles(tmp_path, backend):
     async def scenario():
+        loop_time, now = LoopTime(), StoreTime()
         store = (
-            InMemorySessionStore()
+            InMemorySessionStore(ownership_clock=now)
             if backend == "memory"
-            else SQLiteSessionStore(tmp_path / "delivery.sqlite")
+            else SQLiteSessionStore(tmp_path / "delivery.sqlite", ownership_clock=now)
         )
         owner = ForegroundChildDeliveryOwner(store)
         entered = asyncio.Event()
@@ -36,7 +39,7 @@ def test_cancelled_delivery_retains_renewal_until_runtime_cleanup_settles(tmp_pa
             event = Event(type=EventType.SESSION_COMPLETED, session_id=session.id)
             await store.append_event(session.id, event)
             claim = await store.claim_persisted_event_side_effect(
-                session_id=session.id, event_id=event.id, lease_seconds=1.5
+                session_id=session.id, event_id=event.id, lease_seconds=60
             )
             assert claim is not None
 
@@ -61,18 +64,28 @@ def test_cancelled_delivery_retains_renewal_until_runtime_cleanup_settles(tmp_pa
 
             task = asyncio.create_task(caller())
             try:
-                await asyncio.wait_for(entered.wait(), 10)
+                await asyncio.wait_for(entered.wait(), 30)
                 task.cancel("stop foreground wait")
                 with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(asyncio.shield(task), 2)
+                    await asyncio.wait_for(asyncio.shield(task), 30)
                 assert task.cancelled() and task.cancelling() == 1
                 assert caught == ["ordinary cancellation"]
-                await asyncio.wait_for(cancelled.wait(), 10)
+                await asyncio.wait_for(cancelled.wait(), 30)
                 assert owner.active(session.id)
                 assert not await owner.drain(timeout_s=0.01)
-                # Stay blocked beyond the original lease, using real elapsed
-                # time; renewal must prevent another worker from claiming it.
-                await asyncio.sleep(1.6)
+                # Stay blocked beyond the original lease; renewal must prevent
+                # another worker from claiming it. A renewal is due every third
+                # of the lease.
+                now.value += timedelta(seconds=30)
+                loop_time.advance(21)
+                async with asyncio.timeout(30):
+                    while (
+                        await store.get_persisted_event_side_effect_delivery(
+                            session_id=session.id, event_id=event.id
+                        )
+                    ).lease_expires_at <= claim.lease_expires_at:
+                        await asyncio.sleep(0.01)
+                now.value = claim.lease_expires_at + timedelta(seconds=1)
                 assert (
                     await store.claim_persisted_event_side_effect(
                         session_id=session.id, event_id=event.id
@@ -108,6 +121,7 @@ def test_cancelled_delivery_retains_renewal_until_runtime_cleanup_settles(tmp_pa
 
 def test_delivery_retains_renewal_failure_and_runtime_cleanup_failure(monkeypatch):
     async def scenario():
+        loop_time = LoopTime()
         store = InMemorySessionStore()
         owner = ForegroundChildDeliveryOwner(store)
         entered = asyncio.Event()
@@ -122,7 +136,7 @@ def test_delivery_retains_renewal_failure_and_runtime_cleanup_failure(monkeypatc
         event = Event(type=EventType.SESSION_COMPLETED, session_id=session.id)
         await store.append_event(session.id, event)
         claim = await store.claim_persisted_event_side_effect(
-            session_id=session.id, event_id=event.id, lease_seconds=1.5
+            session_id=session.id, event_id=event.id, lease_seconds=60
         )
         assert claim is not None
         renew = store.renew_persisted_event_side_effect
@@ -143,8 +157,12 @@ def test_delivery_retains_renewal_failure_and_runtime_cleanup_failure(monkeypatc
             except asyncio.CancelledError:
                 raise cleanup_failure from None
 
+        delivery = asyncio.create_task(owner.run(claim, operation))
+        await asyncio.wait_for(entered.wait(), 30)
+        # A renewal is due every third of the lease.
+        loop_time.advance(21)
         with pytest.raises(ExceptionGroup) as caught:
-            await asyncio.wait_for(owner.run(claim, operation), 10)
+            await asyncio.wait_for(delivery, 30)
         assert caught.value.exceptions == (renewal_failure, cleanup_failure)
         assert await owner.drain(timeout_s=10)
         assert not owner.active(session.id)

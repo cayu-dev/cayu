@@ -98,7 +98,7 @@ def _timed_out(kind):
     return ("failed", "ExecutionDeadlineExceeded", disposition)
 
 
-async def _stopped_after_its_limit(event, exit_, kind):
+async def _stopped_after_its_limit(event, exit_, kind, all_entered, limit_passes):
     store = LosingStore()
     app = CayuApp(task_store=store, enable_logging=False)
     task = await _create(store, kind)
@@ -119,28 +119,39 @@ async def _stopped_after_its_limit(event, exit_, kind):
         if exit_ == "raises":
             raise RuntimeError("The cleanup failed.")
 
-    # Only the lost lease needs renewals soon; elsewhere the lease mustn't run out by itself.
-    worker = _worker(app, store, handler, 0.3, lease_seconds=3 if event == "lost lease" else 60)
-    async with asyncio.timeout(GIVE_UP_S):
-        await _wait_for_entry(worker, asyncio.create_task(entered.wait()))
-        if event == "cancel before":
-            await store.cancel_task(task.id, {"code": "operator"})
-        await cancelled.wait()
-        await signals[0].wait()
-        reason = signals[0].reason
-        if event == "cancel after":
-            await store.cancel_task(task.id, {"code": "operator"})
-        elif event == "shutdown":
-            worker.cancel()
-            await asyncio.sleep(0)
-        elif event == "lost lease":
-            store.lost = True
-            await store.refused.wait()
-        if exit_ == "late":
-            await asyncio.sleep(1.5)
-        assert (await store.load_task(task.id)).status is TaskStatus.CLAIMED
+    # The lease mustn't run out by itself; a worker renews it every second all the same.
+    worker = _worker(app, store, handler, _HANDLER_TIMEOUT, lease_seconds=60)
+    try:
+        async with asyncio.timeout(GIVE_UP_S):
+            await _wait_for_entry(worker, asyncio.create_task(entered.wait()))
+            if event == "cancel before":
+                await store.cancel_task(task.id, {"code": "operator"})
+            # A limit that passes before the handler starts keeps it from being called.
+            if await all_entered.wait() == 0:
+                limit_passes()
+            await cancelled.wait()
+            await signals[0].wait()
+            reason = signals[0].reason
+            if event == "cancel after":
+                await store.cancel_task(task.id, {"code": "operator"})
+            elif event == "shutdown":
+                worker.cancel()
+                await asyncio.sleep(0)
+            elif event == "lost lease":
+                store.lost = True
+                await store.refused.wait()
+            if exit_ == "late":
+                await asyncio.sleep(1.5)
+            assert (await store.load_task(task.id)).status is TaskStatus.CLAIMED
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+    except (Exception, pytest.fail.Exception) as failure:
+        failure.add_note(f"in the case {event}, {exit_}, {kind}")
+        raise
+    finally:
+        # Also when this case failed, or was cancelled because another one did: until
+        # then the handler swallows every cancellation, and the loop could never close.
         release.set()
-        await asyncio.gather(worker, return_exceptions=True)
     # Whatever else happens, the handler is interrupted once and told why.
     assert interrupts == [True], (event, exit_, kind)
     if event != "cancel before":
@@ -149,12 +160,17 @@ async def _stopped_after_its_limit(event, exit_, kind):
 
 
 @pytest.mark.parametrize("event", [None, "cancel before", "cancel after", "shutdown", "lost lease"])
-def test_a_task_whose_handler_passed_its_limit_ends_the_same_however_it_returns(event):
+def test_a_task_whose_handler_passed_its_limit_ends_the_same_however_it_returns(monkeypatch, event):
     cases = [(exit_, kind) for exit_ in ("ends", "raises", "swallows", "late") for kind in KINDS]
 
     async def scenario():
+        limit_passes = _hold_handler_clock(monkeypatch)
+        all_entered = asyncio.Barrier(len(cases))
         return await asyncio.gather(
-            *(_stopped_after_its_limit(event, exit_, kind) for exit_, kind in cases)
+            *(
+                _stopped_after_its_limit(event, exit_, kind, all_entered, limit_passes)
+                for exit_, kind in cases
+            )
         )
 
     def expected(kind):

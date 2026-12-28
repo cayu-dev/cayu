@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from tests.core.test_workflow_failure_evidence import Verifiers
+from tests.lost_worker_lease import LoopTime
 
+import cayu.deadlines as deadlines_module
+import cayu.providers._credential_boundary as credential_boundary
+import cayu.providers._http as provider_http
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.deadlines import ExecutionDeadline
 from cayu.events import EventType
 from cayu.providers.chat_completions import ChatCompletionsProvider
+from cayu.providers.deadlines import ProviderDeadlineKind, ProviderStreamDeadlineController
+from cayu.sessions.event_queries import EventQuery
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.workflows.models import StepError
 from cayu.workflows.workflow import StepRunOptions, parallel, step
@@ -106,11 +113,58 @@ class DeadlineEndpoint:
             self.handlers.remove(task)
 
 
+def _watch_body_reads(monkeypatch) -> list[object]:
+    """The provider streams whose open response is being read at this moment."""
+    opened: list[object] = []
+    reading: list[object] = []
+    wait_for = ProviderStreamDeadlineController.wait_for
+
+    async def watched(self, awaitable, *, kinds, **options):
+        if ProviderDeadlineKind.TRANSPORT_IDLE not in kinds:
+            return await wait_for(self, awaitable, kinds=kinds, **options)
+        if self not in opened:
+            # A stream's first wait connects and ends with the response headers.
+            result = await wait_for(self, awaitable, kinds=kinds, **options)
+            opened.append(self)
+            return result
+        reading.append(self)
+        try:
+            return await wait_for(self, awaitable, kinds=kinds, **options)
+        finally:
+            reading.remove(self)
+
+    monkeypatch.setattr(ProviderStreamDeadlineController, "wait_for", watched)
+    return reading
+
+
+def _let_a_slow_close_finish(monkeypatch) -> None:
+    """Give a cancelled response the longest time to close that the helper accepts.
+
+    Usually the response has 50 ms and the stream around it 100, and a busy
+    machine needs more; the close is then reported as pending, which is right,
+    but not what this test is about.
+    """
+    aclosing = credential_boundary.aclosing_provider_stream
+
+    def patient(source, *, cancellation_grace_s=0.0, **options):
+        return aclosing(source, cancellation_grace_s=1 if cancellation_grace_s else 0, **options)
+
+    monkeypatch.setattr(credential_boundary, "aclosing_provider_stream", patient)
+    monkeypatch.setattr(provider_http, "aclosing_provider_stream", patient)
+
+
 @pytest.mark.parametrize("output", [False, True])
 @pytest.mark.parametrize("both_expire", [False, True])
-def test_native_http_child_deadlines_preserve_terminal_and_sibling(tmp_path, output, both_expire):
+def test_native_http_child_deadlines_preserve_terminal_and_sibling(
+    tmp_path, output, both_expire, monkeypatch
+):
     async def scenario():
         loop = asyncio.get_running_loop()
+        # Deadlines take their time from the loop and from this clock.
+        loop_time = LoopTime()
+        monkeypatch.setattr(deadlines_module, "time", SimpleNamespace(monotonic=loop.time))
+        body_reads = _watch_body_reads(monkeypatch)
+        _let_a_slow_close_finish(monkeypatch)
         errors = []
         loop.set_exception_handler(lambda _loop, context: errors.append(context))
         path = tmp_path / "native-http-deadline.sqlite"
@@ -130,7 +184,7 @@ def test_native_http_child_deadlines_preserve_terminal_and_sibling(tmp_path, out
             ctx = Verifiers(app).context("http-deadlines")
             await ctx.start()
             deadlines = [
-                ExecutionDeadline.after(3 if both_expire or i == 1 else None, scope=f"child-{i}")
+                ExecutionDeadline.after(30 if both_expire or i == 1 else None, scope=f"child-{i}")
                 for i in range(2)
             ]
             result_task = asyncio.create_task(
@@ -150,9 +204,33 @@ def test_native_http_child_deadlines_preserve_terminal_and_sibling(tmp_path, out
             try:
                 # Dispatch is attested by parsed requests and drained first frames,
                 # not inferred from elapsed time or an unentered provider coroutine.
-                await asyncio.wait_for(endpoint.first_frames.wait(), 3)
-                result = await asyncio.wait_for(result_task, 10)
-                await asyncio.wait_for(endpoint.closed.wait(), 3)
+                await asyncio.wait_for(endpoint.first_frames.wait(), 30)
+                if output:
+                    # The client must have taken the partial answer in as well.
+                    async with asyncio.timeout(30):
+                        while (
+                            len(
+                                {
+                                    record.event.session_id
+                                    for record in await store.query_events(
+                                        EventQuery(event_type=EventType.MODEL_TEXT_DELTA)
+                                    )
+                                }
+                            )
+                            < endpoint.expected_slow
+                        ):
+                            await asyncio.sleep(0.01)
+                # A deadline that falls between two reads closes a response that
+                # nobody is reading, and that close is rightly reported as pending.
+                # This test is about a read in flight, so both children must be in one;
+                # one that still connects would run out of its connect timeout instead.
+                async with asyncio.timeout(30):
+                    while len(body_reads) < 2:
+                        await asyncio.sleep(0.01)
+                # Only now: a slow start must not use the deadlines up.
+                loop_time.advance(30)
+                result = await asyncio.wait_for(result_task, 30)
+                await asyncio.wait_for(endpoint.closed.wait(), 30)
                 assert len(result.failures) == endpoint.expected_slow
                 assert len(result.successes) == (0 if both_expire else 1)
                 if result.successes:

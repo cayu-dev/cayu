@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import multiprocessing
@@ -727,16 +728,26 @@ def build_app():
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signal delivery contract")
-def test_parent_interrupt_terminates_worker() -> None:
+def test_parent_interrupt_terminates_worker(tmp_path: Path) -> None:
     existing_children = {child.pid for child in doctor_cli.multiprocessing.active_children()}
+    parent_waits = tmp_path / "parent-waits"
 
-    with pytest.raises(KeyboardInterrupt):
-        _run_bounded_worker(
-            None,
-            (),
-            worker_timeout_seconds=10,
-            _worker_entry=_interrupt_parent_worker,
-        )
+    # Python only reports an exception that a signal raises inside a weak
+    # reference's callback, and goes on. So the worker sends its one interrupt
+    # when the parent is about to wait for the result, and no garbage collection
+    # runs such a callback there.
+    gc.disable()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _run_bounded_worker(
+                str(parent_waits),
+                (),
+                worker_timeout_seconds=10,
+                on_startup=lambda _seconds: parent_waits.touch(),
+                _worker_entry=_interrupt_parent_worker,
+            )
+    finally:
+        gc.enable()
 
     assert {
         child.pid for child in doctor_cli.multiprocessing.active_children()

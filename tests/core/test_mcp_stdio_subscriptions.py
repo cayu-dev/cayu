@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from tests.core.test_mcp_stdio_modern import _client, _expected_request_meta, _requests
+from tests.lost_worker_lease import LoopTime
 
 from cayu import AgentSpec, CayuApp, ToolContext
 from cayu.mcp import (
@@ -370,27 +371,35 @@ def test_modern_stdio_subscription_does_not_shorten_an_ordinary_calls_idle_budge
     log = tmp_path / "requests"
 
     async def run():
-        session = await _client().connect(_spec(log))
-        session.transport_limits = McpTransportLimits(idle_timeout_s=0.5, total_call_timeout_s=2)
+        loop_time = LoopTime()
+        # A request can be in the server's log before its write is settled here, so
+        # the moves must not use up the time a write has either.
+        session = await _client(write_timeout_s=120).connect(_spec(log))
+        # The test moves the time that counts towards these; the requests to the
+        # server run in real time, which has far more room than they need.
+        session.transport_limits = McpTransportLimits(idle_timeout_s=60, total_call_timeout_s=240)
         continuity = []
         call = None
         try:
             session._set_tools_list_changed_continuity_handler(continuity.append)
             session._set_tools_list_changed_handler(lambda: None)
             await _until(lambda: continuity == [False, True])
-            await asyncio.sleep(0.35)
+            loop_time.advance(42)
             call = asyncio.create_task(session.call_tool("search", {"defer": True}))
             await _until(lambda: any(r["method"] == "tools/call" for r in _requests(log)))
             if settle:
-                await asyncio.sleep(0.3)
+                # 78 seconds after the subscription started, 36 into the call.
+                loop_time.advance(36)
+                await asyncio.sleep(0.05)
                 assert not call.done()
                 await session.read_resource("control://release")
-                result = await asyncio.wait_for(call, 2)
+                result = await asyncio.wait_for(call, 30)
                 assert result.content[0]["text"] == "settled"
                 assert not session._closed
             else:
+                loop_time.advance(60)
                 with pytest.raises(McpIdleTimeoutError):
-                    await asyncio.wait_for(call, 2)
+                    await asyncio.wait_for(call, 30)
                 assert session._closed
         finally:
             if call is not None:

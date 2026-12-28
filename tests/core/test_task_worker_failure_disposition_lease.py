@@ -2,6 +2,8 @@
 
 import asyncio
 
+from tests.lost_worker_lease import StoreTime, outlive_its_lease
+
 from cayu.applications import CayuApp
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
@@ -13,7 +15,8 @@ class SlowFailureReadStore(InMemoryTaskStore):
     verified_work_mutations_are_cancellation_quiescent = True
 
     def __init__(self):
-        super().__init__()
+        self.now = StoreTime()
+        super().__init__(clock=self.now, ownership_clock=self.now)
         self.delay_failure_read = False
         self.delayed = False
 
@@ -21,7 +24,7 @@ class SlowFailureReadStore(InMemoryTaskStore):
         if self.delay_failure_read and not self.delayed:
             self.delayed = True
             # A slow read, not an unavailable store: heartbeats can still run.
-            await asyncio.sleep(1.2)
+            await outlive_its_lease(self, self.now, task_id)
         return await super().load_task(task_id)
 
 
@@ -41,7 +44,7 @@ def test_failure_read_retains_lease_until_disposition():
                 store,
                 handler,
                 worker_id="failure-owner",
-                lease_seconds=1,
+                lease_seconds=60,
                 max_tasks=1,
                 reclaim=False,
                 recover_interrupted_handoffs=False,

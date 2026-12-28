@@ -290,6 +290,17 @@ def _execution_request(
     )
 
 
+@pytest.fixture
+def renewals_start_soon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Renew a claim almost at once, whatever its lease.
+
+    A renewal is due after a quarter of the lease. So a lease short enough to
+    renew soon is also one that a stalled machine loses before the renewal.
+    """
+
+    monkeypatch.setattr(verifier_coordinator_module._ClaimLeaseHeartbeat, "interval_seconds", 0.05)
+
+
 def test_public_adapter_persists_decision_and_replays_after_restart() -> None:
     async def scenario() -> None:
         store = InMemoryTaskStore()
@@ -1681,6 +1692,7 @@ def test_concurrent_caller_cancellation_and_adapter_fatal_signal_are_both_preser
     assert any(isinstance(item, asyncio.CancelledError) for item in failure.exceptions)
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_adapter_and_claim_renewal_failures_are_both_preserved() -> None:
     class RenewalFailureStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
@@ -1721,8 +1733,8 @@ def test_adapter_and_claim_renewal_failures_are_both_preserved() -> None:
             await app.verify_completion_proposal(
                 _execution_request(
                     proposal_id,
-                    lease_seconds=1,
-                    timeout_seconds=0.9,
+                    lease_seconds=60,
+                    timeout_seconds=50,
                 )
             )
         assert await store.load_completion_decision("decision-1") is None
@@ -2737,6 +2749,7 @@ def test_background_drain_replays_late_claim_renewal_failure_once(late_adapter_f
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_capacity_counts_adapter_completed_heartbeat_settlement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2790,16 +2803,20 @@ def test_capacity_counts_adapter_completed_heartbeat_settlement(
                 _execution_request(
                     first_proposal,
                     suffix="1",
-                    lease_seconds=1,
-                    timeout_seconds=0.9,
+                    lease_seconds=60,
+                    timeout_seconds=50,
                 )
             )
         )
-        await store.renewal_started.wait()
-        await store.publication_started.wait()
+        await asyncio.wait_for(store.renewal_started.wait(), timeout=30)
+        await asyncio.wait_for(store.publication_started.wait(), timeout=30)
 
         with pytest.raises(CompletionVerifierExecutionError, match="capacity is exhausted"):
-            await app.verify_completion_proposal(_execution_request(second_proposal, suffix="2"))
+            # Taken in, it would wait for its own publication and never return.
+            await asyncio.wait_for(
+                app.verify_completion_proposal(_execution_request(second_proposal, suffix="2")),
+                timeout=30,
+            )
         assert await store.load_completion_verification_claim(second_proposal) is None
         assert verifier.calls == 1
 
@@ -2815,6 +2832,7 @@ def test_capacity_counts_adapter_completed_heartbeat_settlement(
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_claim_renewal_and_real_caller_cancellation_remain_distinct() -> None:
     class RenewalFailureStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
@@ -2858,8 +2876,8 @@ def test_claim_renewal_and_real_caller_cancellation_remain_distinct() -> None:
             app.verify_completion_proposal(
                 _execution_request(
                     proposal_id,
-                    lease_seconds=1,
-                    timeout_seconds=0.9,
+                    lease_seconds=60,
+                    timeout_seconds=50,
                 )
             )
         )
@@ -4995,6 +5013,7 @@ def test_pre_owner_claim_decision_replays_without_process_local_registration() -
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_completed_verifier_settles_an_inflight_claim_renewal_before_return() -> None:
     class BlockingRenewalStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
@@ -5043,13 +5062,13 @@ def test_completed_verifier_settles_an_inflight_claim_renewal_before_return() ->
             app.verify_completion_proposal(
                 _execution_request(
                     proposal_id,
-                    lease_seconds=1,
-                    timeout_seconds=0.9,
+                    lease_seconds=60,
+                    timeout_seconds=50,
                 )
             )
         )
 
-        await asyncio.wait_for(store.background_cancelled.wait(), timeout=1)
+        await asyncio.wait_for(store.background_cancelled.wait(), timeout=30)
         assert not owner.done()
         store.cleanup_release.set()
         assert (await owner).decision_id == "decision-1"
@@ -5063,6 +5082,7 @@ def test_completed_verifier_settles_an_inflight_claim_renewal_before_return() ->
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_claim_renewal_failure_after_publication_is_observable_and_secret_safe(
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
@@ -5126,8 +5146,8 @@ def test_claim_renewal_failure_after_publication_is_observable_and_secret_safe(
             await app.verify_completion_proposal(
                 _execution_request(
                     proposal_id,
-                    lease_seconds=1,
-                    timeout_seconds=0.9,
+                    lease_seconds=60,
+                    timeout_seconds=50,
                 )
             )
         assert await store.load_completion_decision("decision-1") is not None
@@ -5139,8 +5159,8 @@ def test_claim_renewal_failure_after_publication_is_observable_and_secret_safe(
         reconciled = await restarted.verify_completion_proposal(
             _execution_request(
                 proposal_id,
-                lease_seconds=1,
-                timeout_seconds=0.9,
+                lease_seconds=60,
+                timeout_seconds=50,
             )
         )
         assert reconciled.criterion_outcomes[0].reason_code == secret
@@ -5159,6 +5179,7 @@ def test_claim_renewal_failure_after_publication_is_observable_and_secret_safe(
     assert all(secret not in str(item.message) for item in caught_warnings)
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_claim_renewal_cancellation_retains_settlement_evidence_after_publication(
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
@@ -5207,8 +5228,8 @@ def test_claim_renewal_cancellation_retains_settlement_evidence_after_publicatio
         proposal_id = await _proposal(store, contract)
         request = _execution_request(
             proposal_id,
-            lease_seconds=1,
-            timeout_seconds=0.9,
+            lease_seconds=60,
+            timeout_seconds=50,
         )
         app = CayuApp(
             task_store=store,
@@ -5379,6 +5400,7 @@ def test_only_the_end_of_the_claim_is_ignored_after_the_decision(
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("renewals_start_soon")
 def test_grouped_adapter_failure_prunes_only_heartbeat_cancellation() -> None:
     class RenewalFailureStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
@@ -5417,8 +5439,8 @@ def test_grouped_adapter_failure_prunes_only_heartbeat_cancellation() -> None:
             await app.verify_completion_proposal(
                 _execution_request(
                     proposal_id,
-                    lease_seconds=1,
-                    timeout_seconds=0.9,
+                    lease_seconds=60,
+                    timeout_seconds=50,
                 )
             )
         assert await store.load_completion_decision("decision-1") is None

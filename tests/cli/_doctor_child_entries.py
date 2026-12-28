@@ -20,10 +20,13 @@ from cayu.cli._doctor_processes import _doctor_staging_reconciliation_entry
 
 def _interrupt_parent_worker(
     _connection,
-    _target: str | None,
+    target: str | None,
     _sessions: tuple[str, ...],
     _request_costs=None,
 ) -> None:
+    assert target is not None
+    while not Path(target).exists():
+        time.sleep(0.01)
     os.kill(os.getppid(), signal.SIGINT)
     time.sleep(30)
 

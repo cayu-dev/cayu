@@ -4,7 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 from tests.core.postgres_contention_support import drop_cayu_tables
-from tests.lost_worker_lease import outlive_its_lease
+from tests.lost_worker_lease import StoreTime, outlive_its_lease
 
 from cayu.knowledge.curator import (
     KnowledgeCurator,
@@ -1875,18 +1875,18 @@ def test_settlement_does_not_wait_for_a_pending_heartbeat_acknowledgement(
         store.settle_task_retry_attempt = settle
         task = asyncio.create_task(
             KnowledgeEnrichmentWorker(queue, curator).process_next(
-                worker_id="renewed-worker", lease_seconds=1
+                worker_id="renewed-worker", lease_seconds=60
             )
         )
         try:
-            await asyncio.wait_for(generator.started.wait(), 5)
-            await asyncio.wait_for(renewal_committed.wait(), 5)
+            await asyncio.wait_for(generator.started.wait(), 30)
+            await asyncio.wait_for(renewal_committed.wait(), 30)
             generator.release.set()
             # The renewal committed but its acknowledgement is still pending: the
             # settlement presents the claim generation and does not wait for it.
-            await asyncio.wait_for(settlement_started.wait(), 5)
+            await asyncio.wait_for(settlement_started.wait(), 30)
             release_heartbeat.set()
-            job = await asyncio.wait_for(task, 5)
+            job = await asyncio.wait_for(task, 30)
             assert job is not None
             assert job.status is (
                 KnowledgeEnrichmentJobStatus.RETRY_SCHEDULED
@@ -2041,10 +2041,13 @@ def test_settlement_keeps_lease_live_during_store_delays(
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_malformed_claim_keeps_lease_live_during_terminalization_backoff(tmp_path, backend) -> None:
     async def run() -> None:
+        now = StoreTime()
         store = (
-            InMemoryTaskStore()
+            InMemoryTaskStore(clock=now, ownership_clock=now)
             if backend == "memory"
-            else SQLiteTaskStore(tmp_path / "malformed-delay.sqlite3")
+            else SQLiteTaskStore(
+                tmp_path / "malformed-delay.sqlite3", clock=now, ownership_clock=now
+            )
         )
         curator, _, _ = _curator()
         queue = KnowledgeEnrichmentQueue(
@@ -2067,11 +2070,24 @@ def test_malformed_claim_keeps_lease_live_during_terminalization_backoff(tmp_pat
         )
         original_terminalize = store.terminalize_task
         requests = []
+        held_until = None
+
+        async def expiry():
+            return (await store.load_task(malformed.id)).lease_expires_at
 
         async def terminalize(terminal_request):
+            nonlocal held_until
             requests.append(terminal_request)
             if len(requests) == 1:
+                held_until = await expiry()
+                now.value += timedelta(seconds=30)
                 raise ConnectionError("temporary terminalization outage")
+            # The backoff is longer than the second between two renewals. A slow
+            # machine can still deliver the renewal after the backoff's end.
+            async with asyncio.timeout(30):
+                while await expiry() <= held_until:
+                    await asyncio.sleep(0.01)
+            now.value = held_until + timedelta(seconds=1)
             return await original_terminalize(terminal_request)
 
         store.terminalize_task = terminalize
@@ -2079,9 +2095,9 @@ def test_malformed_claim_keeps_lease_live_during_terminalization_backoff(tmp_pat
             with pytest.raises(KnowledgeEnrichmentJobRejected, match="durably rejected"):
                 await asyncio.wait_for(
                     KnowledgeEnrichmentWorker(queue, curator).process_next(
-                        worker_id="malformed-worker", lease_seconds=1
+                        worker_id="malformed-worker", lease_seconds=60
                     ),
-                    timeout=10,
+                    timeout=60,
                 )
             rejected = await store.load_task(malformed.id)
             assert rejected is not None and rejected.status is TaskStatus.FAILED

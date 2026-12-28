@@ -19,8 +19,10 @@ import time
 
 MODE = sys.argv[1]
 SETTLES_WITHIN_GRACE = sys.argv[2] == "settles"
-GRACE_SECONDS = 0.2 if SETTLES_WITHIN_GRACE else 0.01
-STARTED_WAIT_SECONDS = 1
+# A close that settles ends with the publication, so its grace only has to be out of a
+# busy machine's reach, and so has the wait for the publication's start.
+GRACE_SECONDS = 30 if SETTLES_WITHIN_GRACE else 0.01
+STARTED_WAIT_SECONDS = 30
 TOOL_CLOSE_SECONDS = 1
 STOPPED_WAIT_SECONDS = 1
 # The longest a correct run can leave the process off the CPU: every wait it

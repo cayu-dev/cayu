@@ -6,6 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.lost_worker_lease import StoreTime, outlive_its_lease
 
 from cayu.applications import CayuApp
 from cayu.runtime._task_lease_authority import TaskLeaseAuthority
@@ -140,16 +141,18 @@ def test_drain_settles_reclaims_fence_of_its_own_claim(backend, drain, tmp_path)
 def test_cancellation_drain_settles_under_its_running_heartbeat():
     """A settlement slower than the lease still commits as the worker's own write."""
 
+    now = StoreTime()
+
     class SlowCancellationStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True
 
         async def terminalize_task(self, request):
             if request.kind is TaskTerminalKind.CANCELLED:
-                await asyncio.sleep(2.5)
+                await outlive_its_lease(self, now, request.task_id)
             return await super().terminalize_task(request)
 
     async def scenario() -> None:
-        store = SlowCancellationStore()
+        store = SlowCancellationStore(clock=now, ownership_clock=now)
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(TaskCreate(task_id="drained-slowly", type="job"))
         handler_started = asyncio.Event()
@@ -165,19 +168,23 @@ def test_cancellation_drain_settles_under_its_running_heartbeat():
                 store,
                 handler,
                 worker_id=_WORKER,
-                lease_seconds=1,
+                lease_seconds=60,
                 poll_interval_s=0.001,
                 reclaim=False,
                 max_tasks=1,
             )
         )
-        await asyncio.wait_for(handler_started.wait(), timeout=5)
+        await asyncio.wait_for(handler_started.wait(), timeout=30)
         # Shutdown fences the claim with a cancellation request and drains the handler.
         worker.cancel()
-        await asyncio.sleep(0.1)
+        async with asyncio.timeout(30):
+            while (
+                await store.load_task("drained-slowly")
+            ).status_reason != "cancellation_requested":
+                await asyncio.sleep(0.01)
         release_handler.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(worker, timeout=15)
+            await asyncio.wait_for(worker, timeout=60)
         settled = await store.load_task("drained-slowly")
         assert settled is not None and settled.status is TaskStatus.CANCELLED
         # The worker's own terminalization committed, not an owner-lost reconciliation.

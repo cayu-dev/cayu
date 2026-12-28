@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from tests.lost_worker_lease import LoopTime, StoreTime
 
 from cayu.applications import CayuApp
 from cayu.events import Event, EventType
@@ -216,6 +217,19 @@ def test_failure_receipts_and_pending_event_order_are_replay_safe(watcher_store_
     asyncio.run(run())
 
 
+async def _outlive_watcher_lease(store, name, now, loop_time):
+    """Move the store past the lease a watcher holds now, which it must renew for that."""
+
+    held_until = (await store.load_state(name)).lease_expires_at
+    now.value += (held_until - now.value) / 2
+    # A renewal is due every third of the 60 second lease.
+    loop_time.advance(21)
+    async with asyncio.timeout(30):
+        while (await store.load_state(name)).lease_expires_at <= held_until:
+            await asyncio.sleep(0.005)
+    now.value = held_until + timedelta(seconds=1)
+
+
 async def event_app(store):
     sessions = InMemorySessionStore()
     await sessions.create(
@@ -386,7 +400,8 @@ def test_cancelled_synchronous_handler_keeps_renewing_until_thread_stops():
     import threading
 
     async def run():
-        store = InMemoryEventWatcherStore()
+        loop_time, now = LoopTime(), StoreTime()
+        store = InMemoryEventWatcherStore(clock=now)
         app = await event_app(store)
         competitor = CayuApp(
             session_store=app.session_store, event_watcher_store=store, enable_logging=False
@@ -400,10 +415,10 @@ def test_cancelled_synchronous_handler_keeps_renewing_until_thread_stops():
             started.set()
             # Match the surrounding liveness guards: this thread must stay blocked
             # until the competitor assertion releases it, even on a loaded runner.
-            assert release.wait(timeout=30)
+            assert release.wait(timeout=90)
 
         watcher = EventWatcher(
-            name="sync-cancel", query=EventQuery(), handler=handler, lease_seconds=0.3
+            name="sync-cancel", query=EventQuery(), handler=handler, lease_seconds=60
         )
         task = asyncio.create_task(app.run_event_watchers([watcher]))
         try:
@@ -413,8 +428,8 @@ def test_cancelled_synchronous_handler_keeps_renewing_until_thread_stops():
                     await asyncio.sleep(0.005)
             task.cancel("operator stopped waiting")
             with pytest.raises(asyncio.CancelledError, match="operator stopped waiting"):
-                await asyncio.wait_for(task, timeout=0.2)
-            await asyncio.sleep(0.7)
+                await asyncio.wait_for(task, timeout=30)
+            await _outlive_watcher_lease(store, watcher.name, now, loop_time)
             result = await competitor.run_event_watchers([watcher])
             assert result[0].blocked_by_active_lease
             assert calls == 1
@@ -637,9 +652,27 @@ def test_sqlite_renewal_contention_does_not_starve_other_watcher_leases(tmp_path
 
     async def run():
         path = tmp_path / "contended.sqlite"
+        loop_time, now = LoopTime(), StoreTime()
         store = SQLiteEventWatcherStore(path)
         app = await event_app(store)
-        healthy_app = await event_app(InMemoryEventWatcherStore())
+        healthy_store = InMemoryEventWatcherStore(clock=now)
+        healthy_app = await event_app(healthy_store)
+        renewal_given_up = asyncio.Event()
+        renew_claim = store.renew_claim
+
+        async def observed_renewal(*args, **kwargs):
+            if not locked.is_set():
+                return await renew_claim(*args, **kwargs)
+            # Move on by more than the renewal's three seconds, and by less than
+            # the five that the store itself waits for a locked writer.
+            asyncio.get_running_loop().call_soon(loop_time.advance, 3.5)
+            try:
+                return await renew_claim(*args, **kwargs)
+            except asyncio.CancelledError:
+                renewal_given_up.set()
+                raise
+
+        store.renew_claim = observed_renewal
         healthy_started, healthy_release = asyncio.Event(), asyncio.Event()
         locked = asyncio.Event()
         writer = sqlite3.connect(path)
@@ -660,14 +693,14 @@ def test_sqlite_renewal_contention_does_not_starve_other_watcher_leases(tmp_path
                         name="healthy",
                         query=EventQuery(),
                         handler=healthy_handler,
-                        lease_seconds=0.6,
+                        lease_seconds=60,
                     )
                 ]
             )
         )
         contended = None
         try:
-            await asyncio.wait_for(healthy_started.wait(), timeout=10)
+            await asyncio.wait_for(healthy_started.wait(), timeout=30)
             contended = asyncio.create_task(
                 app.run_event_watchers(
                     [
@@ -675,22 +708,24 @@ def test_sqlite_renewal_contention_does_not_starve_other_watcher_leases(tmp_path
                             name="contended",
                             query=EventQuery(),
                             handler=contended_handler,
-                            lease_seconds=0.3,
+                            lease_seconds=9,
                         )
                     ]
                 )
             )
-            await asyncio.wait_for(locked.wait(), timeout=3)
-            started = asyncio.get_running_loop().time()
-            result = await asyncio.wait_for(contended, timeout=0.5)
-            assert asyncio.get_running_loop().time() - started < 0.5
+            await asyncio.wait_for(locked.wait(), timeout=30)
+            # The next renewal starts, waits for the locked writer, and is given
+            # up after a third of the lease, before the store has answered it.
+            loop_time.advance(3.5)
+            result = await asyncio.wait_for(contended, timeout=30)
+            await asyncio.wait_for(renewal_given_up.wait(), timeout=30)
             assert result[0].deliveries[0].status is EventWatcherDeliveryStatus.LEASE_LOST
             # Keep the writer locked beyond the independent watcher's initial
             # lease. Its heartbeat must still run and preserve ownership.
-            await asyncio.sleep(0.7)
+            await _outlive_watcher_lease(healthy_store, "healthy", now, loop_time)
             assert writer.in_transaction
             healthy_release.set()
-            completed = await asyncio.wait_for(healthy, timeout=3)
+            completed = await asyncio.wait_for(healthy, timeout=30)
             assert completed[0].deliveries[0].status is EventWatcherDeliveryStatus.SUCCEEDED
         finally:
             writer.rollback()

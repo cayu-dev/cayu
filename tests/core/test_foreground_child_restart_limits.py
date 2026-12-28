@@ -31,6 +31,11 @@ from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
 from cayu.tools.subagents import SubagentSpec, SubagentTool
 from cayu.tools.user_input import UserInputTool
 
+# Stops a child process that hangs. Most of a child's time is its imports: on 16
+# busy CPUs it took 12 to 20 seconds until it had closed the action. This is
+# nine times the longest of those, for a machine that is busier still.
+_CHILD_SECONDS = 180
+
 
 async def _worker(path, action, metric, phase):
     store = SQLiteSessionStore(path)
@@ -260,7 +265,7 @@ def test_child_close_restart_preserves_limit_consumption(tmp_path, action, metri
     )
     try:
         assert process.stdout is not None
-        ready, _, _ = select.select([process.stdout], [], [], 60)
+        ready, _, _ = select.select([process.stdout], [], [], _CHILD_SECONDS)
         assert ready, "No action-close barrier"
         line = process.stdout.readline()
         if line.strip() != "CLOSED":
@@ -274,7 +279,11 @@ def test_child_close_restart_preserves_limit_consumption(tmp_path, action, metri
             process.kill()
             process.communicate(timeout=10)
     result = subprocess.run(
-        [*command, "recover"], env=environment, capture_output=True, text=True, timeout=90
+        [*command, "recover"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=_CHILD_SECONDS,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

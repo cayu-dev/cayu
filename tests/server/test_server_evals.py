@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ from tests.evals.test_corpus_execution import (
     _target,
 )
 from tests.evals.test_memory_reporting import _report_fixture
+from tests.lost_worker_lease import LoopTime, outlive_eval_lease, stop_eval_store_time
 
 import cayu.evals.execution as execution_module
 import cayu.server.evals_worker as evals_worker_module
@@ -1990,6 +1992,7 @@ def test_complex_corpus_import_cannot_starve_an_active_eval_lease(
     tmp_path,
     monkeypatch,
 ) -> None:
+    now = stop_eval_store_time(monkeypatch)
     provider = _BlockingProvider()
     target = _target(provider)
     active_corpus = _corpus(trials=1)
@@ -2021,7 +2024,7 @@ def test_complex_corpus_import_cannot_starve_an_active_eval_lease(
 
     def blocking_prepare(*args, **kwargs):
         preparation_started.set()
-        if not release_preparation.wait(timeout=15):
+        if not release_preparation.wait(timeout=90):
             raise AssertionError("Timed out waiting to release corpus preparation.")
         return original_prepare(*args, **kwargs)
 
@@ -2056,7 +2059,7 @@ def test_complex_corpus_import_cannot_starve_an_active_eval_lease(
                 },
             )
             assert admitted.status_code == 202
-            assert provider.started.wait(timeout=10)
+            assert provider.started.wait(timeout=30)
 
             monkeypatch.setattr(
                 evals_sqlite_module,
@@ -2074,29 +2077,32 @@ def test_complex_corpus_import_cannot_starve_an_active_eval_lease(
 
             import_thread = threading.Thread(target=import_complex_corpus)
             import_thread.start()
-            assert preparation_started.wait(timeout=10)
+            assert preparation_started.wait(timeout=30)
 
-            time.sleep(1.1)
+            run_id = admitted.json()["spec"]["run_id"]
+            asyncio.run(outlive_eval_lease(competing_store, now, run_id))
             competing_lease = asyncio.run(
                 competing_store.claim_run(target_key=target.key, lease_seconds=5)
             )
             assert competing_lease is None
 
             release_preparation.set()
-            import_thread.join(timeout=15)
+            import_thread.join(timeout=60)
             assert not import_thread.is_alive()
             assert import_outcome == {"status_code": 201}
     finally:
         release_preparation.set()
         if import_thread is not None:
-            import_thread.join(timeout=15)
+            import_thread.join(timeout=60)
         asyncio.run(competing_store.close())
         asyncio.run(store.close())
 
 
 def test_sqlite_eval_heartbeats_have_capacity_when_default_executor_is_saturated(
     tmp_path,
+    monkeypatch,
 ) -> None:
+    now = stop_eval_store_time(monkeypatch)
     provider = _BlockingProvider()
     target = _target(provider)
     corpus = _corpus(trials=1)
@@ -2147,12 +2153,12 @@ def test_sqlite_eval_heartbeats_have_capacity_when_default_executor_is_saturated
                 workers_started += 1
                 if workers_started == worker_count:
                     all_workers_started.set()
-            if not release_workers.wait(timeout=5):
+            if not release_workers.wait(timeout=90):
                 raise AssertionError("Timed out releasing saturated executor workers.")
 
         coordinator.start()
         try:
-            deadline = loop.time() + 2
+            deadline = loop.time() + 30
             while not provider.started.is_set() and loop.time() < deadline:
                 await asyncio.sleep(0.01)
             assert provider.started.is_set()
@@ -2161,12 +2167,12 @@ def test_sqlite_eval_heartbeats_have_capacity_when_default_executor_is_saturated
                 asyncio.create_task(asyncio.to_thread(occupy_default_executor))
                 for _ in range(worker_count)
             ]
-            deadline = loop.time() + 2
+            deadline = loop.time() + 30
             while not all_workers_started.is_set() and loop.time() < deadline:
                 await asyncio.sleep(0.01)
             assert all_workers_started.is_set()
 
-            await asyncio.sleep(1.1)
+            await outlive_eval_lease(competing_store, now, request.run_id)
             competing_lease = await competing_store.claim_run(
                 target_key=target.key,
                 lease_seconds=5,
@@ -2188,6 +2194,7 @@ def test_result_publication_heartbeats_until_the_terminal_commit(
     tmp_path,
     monkeypatch,
 ) -> None:
+    now = stop_eval_store_time(monkeypatch)
     target = _target(_provider(trials=1))
     corpus = _corpus(trials=1)
     database = tmp_path / "evals.db"
@@ -2199,7 +2206,7 @@ def test_result_publication_heartbeats_until_the_terminal_commit(
 
     def blocking_prepare(*args, **kwargs):
         preparation_started.set()
-        if not release_preparation.wait(timeout=5):
+        if not release_preparation.wait(timeout=90):
             raise AssertionError("Timed out releasing eval result preparation.")
         return original_prepare(*args, **kwargs)
 
@@ -2239,9 +2246,9 @@ def test_result_publication_heartbeats_until_the_terminal_commit(
             )
             assert admitted.status_code == 202
             run_id = admitted.json()["spec"]["run_id"]
-            assert preparation_started.wait(timeout=10)
+            assert preparation_started.wait(timeout=30)
 
-            time.sleep(1.1)
+            asyncio.run(outlive_eval_lease(competing_store, now, run_id))
             competing_lease = asyncio.run(
                 competing_store.claim_run(target_key=target.key, lease_seconds=5)
             )
@@ -2387,7 +2394,13 @@ def test_checkpoint_contention_exhaustion_retries_without_trial_redispatch(
     }
 
 
-def test_claim_monitor_retries_transient_heartbeat_contention(tmp_path) -> None:
+def test_claim_monitor_retries_transient_heartbeat_contention(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    # The store's time stands still, so the claim can't expire under the monitor.
+    stop_eval_store_time(monkeypatch)
+
     async def exercise() -> None:
         target = _target(_provider(trials=1))
         corpus = _corpus(trials=1)
@@ -2401,6 +2414,17 @@ def test_claim_monitor_retries_transient_heartbeat_contention(tmp_path) -> None:
             ),
         )
         blocker = sqlite3.connect(store.path)
+        contended = asyncio.Event()
+        heartbeat = store.heartbeat_run_observation
+
+        async def observed_heartbeat(*args, **kwargs):
+            try:
+                return await heartbeat(*args, **kwargs)
+            except EvalStoreTransientContention:
+                contended.set()
+                raise
+
+        monkeypatch.setattr(store, "heartbeat_run_observation", observed_heartbeat)
         monitor = None
         try:
             await store.save_corpus(corpus, redact_json=target.app.redact_json)
@@ -2429,12 +2453,15 @@ def test_claim_monitor_retries_transient_heartbeat_contention(tmp_path) -> None:
             )
             blocker.execute("BEGIN IMMEDIATE")
             monitor = asyncio.create_task(coordinator._monitor_claim(lease.claim))
-            await asyncio.sleep(0.75)
+            await asyncio.wait_for(contended.wait(), timeout=30)
+            # Also a second time: the monitor took the first as passing.
+            contended.clear()
+            await asyncio.wait_for(contended.wait(), timeout=30)
             assert not monitor.done()
 
             blocker.commit()
             await store.request_cancel(lease.run.id)
-            outcome = await asyncio.wait_for(monitor, timeout=1.5)
+            outcome = await asyncio.wait_for(monitor, timeout=30)
             assert outcome is evals_worker_module._ClaimMonitorOutcome.CANCELLING
             await store.finish_cancel(lease.claim)
         finally:
@@ -2689,6 +2716,9 @@ def test_claim_monitor_uses_adaptive_lightweight_observations(
     tmp_path,
     monkeypatch,
 ) -> None:
+    # The store's time stands still, so the claim can't expire under the monitor.
+    stop_eval_store_time(monkeypatch)
+
     async def exercise() -> None:
         target = _target(_provider(trials=1))
         corpus = _corpus(trials=1)
@@ -2707,7 +2737,16 @@ def test_claim_monitor_uses_adaptive_lightweight_observations(
         original_heartbeat = store.heartbeat_run
         original_heartbeat_observation = store.heartbeat_run_observation
         monitor = None
-        two_heartbeats = asyncio.Event()
+        loop_time = LoopTime()
+        loop = asyncio.get_running_loop()
+        loads_at: list[float] = []
+        # A timer may fire this much early.
+        loop_clock_error = time.get_clock_info("monotonic").resolution
+
+        async def until(count: int, call: str) -> None:
+            async with asyncio.timeout(30):
+                while calls[call] < count:
+                    await asyncio.sleep(0.01)
 
         async def counted_load_run(run_id):
             calls["full_load"] += 1
@@ -2715,6 +2754,7 @@ def test_claim_monitor_uses_adaptive_lightweight_observations(
 
         async def counted_load_observation(run_id):
             calls["observation_load"] += 1
+            loads_at.append(loop.time())
             return await original_load_observation(run_id)
 
         async def counted_heartbeat(claim, *, extend_seconds=300):
@@ -2723,13 +2763,10 @@ def test_claim_monitor_uses_adaptive_lightweight_observations(
 
         async def counted_heartbeat_observation(claim, *, extend_seconds=300):
             calls["observation_heartbeat"] += 1
-            record = await original_heartbeat_observation(
+            return await original_heartbeat_observation(
                 claim,
                 extend_seconds=extend_seconds,
             )
-            if calls["observation_heartbeat"] >= 2:
-                two_heartbeats.set()
-            return record
 
         monkeypatch.setattr(store, "load_run", counted_load_run)
         monkeypatch.setattr(store, "load_run_observation", counted_load_observation)
@@ -2753,27 +2790,37 @@ def test_claim_monitor_uses_adaptive_lightweight_observations(
                 ),
                 redact_json=target.app.redact_json,
             )
-            lease = await store.claim_run(lease_seconds=1)
+            lease = await store.claim_run(lease_seconds=60)
             assert lease is not None
             coordinator = evals_worker_module.EvalRunCoordinator(
                 _evals_config(
                     target,
                     store,
-                    lease_seconds=1,
+                    lease_seconds=60,
                     poll_interval_seconds=0.01,
                 )
             )
             monitor = asyncio.create_task(coordinator._monitor_claim(lease.claim))
-            await asyncio.wait_for(two_heartbeats.wait(), timeout=5)
+            # Renewals are due every 15 seconds, so these looks come before the first.
+            await until(4, "observation_load")
+            for renewals in (1, 2):
+                loop_time.advance(15)
+                await until(renewals, "observation_heartbeat")
             assert calls["full_load"] == 0
             assert calls["full_heartbeat"] == 0
-            assert 2 <= calls["observation_load"] <= 5
-            assert calls["observation_heartbeat"] >= 2
+            # Each look waits twice as long as the one before; a stall only adds to that.
+            waits = [later - earlier for earlier, later in pairwise(loads_at[:4])]
+            shortest = evals_worker_module.EVAL_RUN_MIN_OBSERVATION_INTERVAL_SECONDS
+            assert all(
+                wait >= shortest * 2**doublings - loop_clock_error
+                for doublings, wait in enumerate(waits, start=1)
+            ), waits
 
-            cancellation_started_at = asyncio.get_running_loop().time()
             await competing_store.request_cancel(lease.run.id)
-            outcome = await asyncio.wait_for(monitor, timeout=0.4)
-            assert asyncio.get_running_loop().time() - cancellation_started_at < 0.4
+            looks = calls["observation_load"] + calls["observation_heartbeat"]
+            outcome = await asyncio.wait_for(monitor, timeout=30)
+            # The next look sees the request; one can have been under way.
+            assert calls["observation_load"] + calls["observation_heartbeat"] <= looks + 2
             assert outcome is evals_worker_module._ClaimMonitorOutcome.CANCELLING
             await store.finish_cancel(lease.claim)
         finally:
