@@ -2546,6 +2546,7 @@ class SessionFork:
                 isolated_workspace,
                 child_session_id=destination_session_id,
                 source_session_id=source_session.id,
+                root_session_id=source_session.invocation.root_session_id,
                 environment_name=environment_name,
             )
             # The durable fact every later binding of the child and its descendants reads.

@@ -1051,6 +1051,7 @@ that is running, has a task or a child session still running, or no longer waits
 on this item (it was answered and paused again) is refused with 409
 `not_settleable`. A subagent's item is refused while its parent waits on it; close
 the parent session with `cayu session close`, which closes the subagent too.
+A fork of the session keeps its own waiting items, and goes on once they are settled.
 
 ### Repeating a settle
 

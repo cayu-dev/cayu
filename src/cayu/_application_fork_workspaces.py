@@ -10,7 +10,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from cayu._validation import require_clean_nonblank
+from cayu.runtime._fork_workspaces import isolated_lineage
 from cayu.runtime.application_lifecycle import _tracked_entrance
+from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
 from cayu.sessions.fork_workspaces import (
     ForkWorkspaceBranchView,
     ForkWorkspaceChanges,
@@ -18,6 +20,9 @@ from cayu.sessions.fork_workspaces import (
     ForkWorkspacePublication,
     ForkWorkspacePublicationStatus,
 )
+from cayu.sessions.invocation import SessionExecutionSource
+from cayu.sessions.queries import SessionOrder, SessionQuery
+from cayu.sessions.records import Session, SessionStatus
 from cayu.workspaces.branches import WorkspaceBranchPublicationRequest
 
 if TYPE_CHECKING:
@@ -113,6 +118,77 @@ class ForkWorkspaceEntrances:
         finally:
             registry.end_close(entry.child_session_id)
         return _view(self, entry)
+
+
+async def discard_unused_fork_branches(app: CayuApp) -> None:
+    """Roll back the branches that no session can go on with any more.
+
+    This is the only place that gives a branch back unasked. A close, an abandonment and a
+    deletion come here when they are done.
+    """
+
+    registry = app._session_fork.fork_workspaces
+    for entry in registry.list():
+        if await _needed(app, entry):
+            continue
+        try:
+            registry.begin_close(entry.child_session_id)
+        except RuntimeError:
+            continue  # A session still runs on it, or somebody else is ending it.
+        try:
+            # Again, now that nothing new can start on it: a fork made meanwhile may have run.
+            if not await _needed(app, entry):
+                await registry.discard(entry.child_session_id)
+        finally:
+            registry.end_close(entry.child_session_id)
+
+
+async def _needed(app: CayuApp, entry: ForkWorkspaceEntry) -> bool:
+    """Whether a session that works on this branch can still go on.
+
+    The mark that the fork and every session below it carry says who works on it, whatever
+    was closed, deleted, detached or followed by a successor in between. All of them have the
+    fork's root session, so only that root's sessions are listed, and only once the fork
+    itself is closed or deleted.
+    """
+
+    fork = await app.session_store.load(entry.child_session_id)
+    if fork is not None and await _can_go_on(app, fork, entry):
+        return True
+    cursor: str | None = None
+    while True:
+        page = await app.session_store.list_sessions(
+            SessionQuery(
+                root_session_id=entry.root_session_id,
+                order_by=SessionOrder.CREATED_AT_ASC,
+                limit=1000,
+                cursor=cursor,
+            )
+        )
+        for session in page.sessions:
+            if await _can_go_on(app, session, entry):
+                return True
+        if page.next_cursor is None:
+            return False
+        if page.next_cursor == cursor:
+            raise RuntimeError("Session listing returned a repeated cursor.")
+        cursor = page.next_cursor
+
+
+async def _can_go_on(app: CayuApp, session: Session, entry: ForkWorkspaceEntry) -> bool:
+    lineage = isolated_lineage(session)
+    if lineage is None or lineage[:2] != (entry.child_session_id, entry.branch_id):
+        return False
+    # A finished session can be resumed, unless it was closed too. Only one that belongs to
+    # the session above it, such as a subagent, is done once it has ended.
+    if (
+        session.invocation.source is not SessionExecutionSource.FORK
+        and session.parent_session_id is not None
+        and session.status in {SessionStatus.COMPLETED, SessionStatus.FAILED}
+    ):
+        return False
+    checkpoint = await app.session_store.load_checkpoint(session.id)
+    return ABANDONED_SESSION_CHECKPOINT_KEY not in (checkpoint or {})
 
 
 async def _entry(app: CayuApp, session_id: str) -> ForkWorkspaceEntry:

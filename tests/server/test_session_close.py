@@ -610,6 +610,44 @@ def test_retry_preflights_all_children_before_mutating_any(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
+def test_dismissing_a_sources_item_leaves_its_forks_item_to_be_settled(monkeypatch) -> None:
+    from tests.server import test_server_inbox
+
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions import ForkSessionRequest
+
+    def answer(request):
+        if len(request.messages) == 1:
+            return [
+                ModelStreamEvent.text_delta("Ready."),
+                ModelStreamEvent.completed({"finish_reason": "stop"}),
+            ]
+        return _respond(request)
+
+    monkeypatch.setattr(test_server_inbox, "_respond", answer)
+    app = _app()
+    with _client(app) as client:
+        _pause(client, app, "source", "approver")
+        portal = _portal(client)
+
+        async def both_wait() -> None:
+            fork = ForkSessionRequest(source_session_id="source", session_id="fork")
+            _ = [event async for event in app.fork_session(fork)]
+            for session_id in ("fork", "source"):
+                again = ResumeRequest(session_id=session_id, messages=[Message.text("user", "go")])
+                _ = [event async for event in app.resume(again)]
+
+        portal.call(both_wait)
+        waiting = {item["session_id"]: item["id"] for item in _items(client, "signer")}
+        assert set(waiting) == {"source", "fork"}
+        ended = _settle(client, waiting["source"], "signer", decision="dismiss", reason="Done.")
+        assert ended.status_code == 200, ended.text
+        assert portal.call(app.session_store.load, "source").status is SessionStatus.FAILED
+        [remaining] = _items(client, "signer")
+        assert remaining["id"] == waiting["fork"]
+        assert _settle(client, remaining["id"], "signer", decision="approve").status_code == 200
+
+
 @pytest.mark.parametrize("status", [SessionStatus.INTERRUPTED, SessionStatus.RUNNING])
 def test_repeated_close_leaves_new_forks_alone(status) -> None:
     import asyncio

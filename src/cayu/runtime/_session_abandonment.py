@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5
@@ -839,12 +839,8 @@ class SessionAbandonment:
             # A session that failed with a round of unknown outcomes still retained: its
             # terminal evidence is durable, so recovery has nothing to interrupt or end,
             # and abandoning it only retires the round.
-            if any(
-                # A fork is an independent run; nothing waits on it. Any other child
-                # that hasn't ended may still continue this session's round.
-                child.invocation.source is not SessionExecutionSource.FORK
-                for child in await self._open_children(session.id)
-            ):
+            # A child that hasn't ended may still continue this session's round.
+            if await self._open_children(session.id):
                 raise SessionStatusConflict(
                     "The failed session has child sessions that haven't ended; end them first."
                 )
@@ -1015,11 +1011,7 @@ class SessionAbandonment:
                 f"The session's agent {session.agent_name!r} isn't registered in this "
                 "application; abandon it from the application that runs that agent."
             )
-        if any(
-            # A fork is an independent run; nothing waits on it.
-            child.invocation.source is not SessionExecutionSource.FORK
-            for child in await self._open_children(session.id)
-        ):
+        if await self._open_children(session.id):
             raise SessionStatusConflict(
                 f"The session's environment {session.environment_name!r} isn't registered "
                 "in this application, and the session has child sessions that haven't "
@@ -1078,10 +1070,7 @@ class SessionAbandonment:
         ``IncompleteSessionRecovery.abandon_orphaned_without_environment`` for the rest.
         """
 
-        if any(
-            child.invocation.source is not SessionExecutionSource.FORK
-            for child in await self._open_children(session.id)
-        ):
+        if await self._open_children(session.id):
             raise SessionStatusConflict(
                 f"The session's environment {session.environment_name!r} isn't registered "
                 "in this application, and the session has child sessions that haven't "
@@ -1185,8 +1174,8 @@ class SessionAbandonment:
 
         A session stopped on an unknown tool outcome is abandoned as by ``abandon``.
         Any other pending or interrupted session is failed by
-        ``IncompleteSessionRecovery.close_waiting_session``, after its pending or
-        interrupted child sessions are closed the same way. A second, ordinary
+        ``IncompleteSessionRecovery.close_waiting_session``, then its pending or
+        interrupted children, forks excepted, are closed the same way. A second, ordinary
         recovery pass then publishes the terminal evidence and releases the
         environment binding. Repeating the call after a close finishes that cleanup,
         and so does ``resume_stopped_closes``, which the abandonment sweep runs.
@@ -1397,9 +1386,6 @@ class SessionAbandonment:
         while pending:
             parent_id, close_record = pending.pop()
             for child in await self._open_children(parent_id, include_failed=True):
-                # A fork is an independent run, even when created after the close.
-                if child.invocation.source is SessionExecutionSource.FORK:
-                    continue
                 if child.id in seen:
                     raise SessionStatusConflict("Session ancestry contains a repeated child.")
                 seen.add(child.id)
@@ -1435,7 +1421,10 @@ class SessionAbandonment:
     async def _open_children(
         self, session_id: str, *, include_failed: bool = False
     ) -> list[Session]:
-        """List children across every page, optionally retaining failed ancestors."""
+        """List children across every page, optionally retaining failed ancestors.
+
+        A fork isn't one: it is work of its own, and nothing waits on it.
+        """
 
         children: list[Session] = []
         cursor: str | None = None
@@ -1451,9 +1440,10 @@ class SessionAbandonment:
             children += [
                 child
                 for child in page.sessions
-                if child.status is not SessionStatus.COMPLETED
+                if child.invocation.source is not SessionExecutionSource.FORK
+                and child.status is not SessionStatus.COMPLETED
                 and (include_failed or child.status is not SessionStatus.FAILED)
-                and not await self._superseded(child)
+                and not await self.superseded(child)
             ]
             if page.next_cursor is None:
                 return children
@@ -1461,12 +1451,34 @@ class SessionAbandonment:
                 raise RuntimeError("Child session listing returned a repeated cursor.")
             cursor = page.next_cursor
 
-    async def _superseded(self, child: Session) -> bool:
+    async def superseded(self, child: Session) -> bool:
         """Whether it was closed for good with its status kept: its work went on in another."""
 
         return child.status is SessionStatus.INTERRUPTED and ABANDONED_SESSION_CHECKPOINT_KEY in (
             await self._session_store.load_checkpoint(child.id) or {}
         )
+
+    async def require_closable_apart(self, session_ids: Sequence[str]) -> None:
+        """Refuse if one of these runs or its own close couldn't finish, changing nothing.
+
+        A run whose owner is gone refuses too, as a child's does: closing it recovers it
+        first, and what that finds can't be told without changing it.
+        """
+
+        for session_id in session_ids:
+            session = await self._session_store.load(session_id)
+            if session is None or session.status in {
+                SessionStatus.COMPLETED,
+                SessionStatus.FAILED,
+            }:
+                continue
+            if session.status in _CLOSE_BLOCKING_STATUSES:
+                raise SessionStatusConflict(
+                    f"it is {session.status.value}; interrupt it or close it by itself first."
+                )
+            await self._require_closable(
+                session, await self._session_store.load_checkpoint(session_id), from_parent=False
+            )
 
     async def _require_closable(
         self,

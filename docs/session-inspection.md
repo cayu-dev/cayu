@@ -1207,8 +1207,9 @@ the provider and close again. A session that is running or interrupting with a l
 known to be gone, already completed or failed, asleep (interrupt it first, which
 cancels its wake), or has a task or a child session still running is refused. Repeating a close returns
 the closed session, and closes any child sessions a close that stopped part way
-left open, after checking every remaining child can close. Independent forks of a
-closed session are left alone by a repeated close. A retry also traverses children
+left open, after checking every remaining child can close. A fork of the session is
+work of its own: no close ends it, and one that runs, waits or sleeps refuses none.
+Deleting a session does take its forks. A retry also traverses children
 that already recorded their close, so an interruption deeper in the cascade does
 not strand their descendants. You don't have to repeat it yourself: every
 `recover_abandoned_sessions` sweep finishes a close that stopped part way once its

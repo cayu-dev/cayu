@@ -164,8 +164,7 @@ Nothing may be open that would go on beside it:
 - **A sandbox is released by closing the source first.** An interrupted session keeps its
   sandbox for a resume that won't come any more. `close_session` (`cayu session close`)
   releases it, marks the session as failed and closes its open child sessions, and theirs;
-  then roll it over. That close also ends the unfinished forks of the source, so let a
-  fork that you still need finish before.
+  then roll it over.
 - Nothing is written on the sessions below the source. One that has completed can still be
   resumed, by hand or by a dispatch that waits in a queue, as below any session that is closed
   for good. Its result then reaches neither the source nor the successor.

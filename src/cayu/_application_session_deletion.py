@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from cayu._application_fork_workspaces import discard_unused_fork_branches
 from cayu._validation import require_durable_clean_nonblank
 from cayu.runtime._environment_egress_parking import settle_egress_parking
 from cayu.runtime._session_closure_projection import (
@@ -146,7 +147,7 @@ async def _erase_app_session(
             report.error or "Session closure is incomplete; no deletion was acknowledged."
         )
     # Deleted forks, including descendants erased with it, give their branches back.
-    await self._session_fork.fork_workspaces.discard_deleted(self.session_store)
+    await discard_unused_fork_branches(self)
     return report
 
 
@@ -183,7 +184,7 @@ async def delete_finished_app_session_set(
         admitted, policy=policy, before_erase=_discard_parked_egress(self)
     )
     if erased:
-        await self._session_fork.fork_workspaces.discard_deleted(self.session_store)
+        await discard_unused_fork_branches(self)
     return erased
 
 

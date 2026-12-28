@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from cayu.events import Event
     from cayu.runtime import _runtime_records as runtime_records
     from cayu.sessions.records import Session
-    from cayu.sessions.store import SessionStore
     from cayu.workspaces.base import Workspace
 
 FORK_WORKSPACE_BRANCH_PAYLOAD_KEY = "workspace_branch_id"
@@ -65,6 +64,8 @@ class ForkWorkspaceEntry:
 
     child_session_id: str
     source_session_id: str
+    # The fork, its source and every session below the fork have the same root session.
+    root_session_id: str
     environment_name: str
     source_workspace: Workspace
     branch: WorkspaceBranch
@@ -178,13 +179,6 @@ class ForkWorkspaceRegistry:
         entry = self.remove(child_session_id)
         if entry is not None:
             await _roll_back(entry.branch)
-
-    async def discard_deleted(self, session_store: SessionStore) -> None:
-        """Discard the branches of forks whose sessions no longer exist."""
-
-        for entry in self.list():
-            if await session_store.load(entry.child_session_id) is None:
-                await self.discard(entry.child_session_id)
 
     async def scope(
         self,
@@ -323,6 +317,7 @@ async def create_fork_branch(
     *,
     child_session_id: str,
     source_session_id: str,
+    root_session_id: str,
     environment_name: str,
 ) -> ForkWorkspaceEntry:
     """Observe the source workspace once and branch from that exact revision."""
@@ -355,6 +350,7 @@ async def create_fork_branch(
     return ForkWorkspaceEntry(
         child_session_id=child_session_id,
         source_session_id=source_session_id,
+        root_session_id=root_session_id,
         environment_name=environment_name,
         source_workspace=workspace,
         branch=result.branch,

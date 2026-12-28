@@ -7,9 +7,22 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from tests.core.test_session_execution_presence import _stores
 
-from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest, Tool, ToolResult, ToolSpec
+from cayu import (
+    AgentSpec,
+    CayuApp,
+    EventType,
+    Message,
+    RunRequest,
+    Tool,
+    ToolResult,
+    ToolSpec,
+    _application_fork_workspaces,
+)
+from cayu._application_fork_workspaces import discard_unused_fork_branches
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
+from cayu.context.base import CheckpointCompactionContextPolicy
 from cayu.environments import Environment, EnvironmentSpec, ForkWorkspacePolicy
 from cayu.environments.bindings import DeterministicWorkspaceBinding
 from cayu.evals import ScriptedModelProvider
@@ -24,8 +37,11 @@ from cayu.sessions import (
     ForkWorkspaceUnavailable,
     InMemorySessionStore,
     ResumeRequest,
+    SessionStatus,
 )
+from cayu.sessions.bulk_deletion import delete_sessions
 from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.queries import SessionQuery
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools.base import ToolEffect
 from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
@@ -65,7 +81,13 @@ def _writes(*values: str) -> list[list[ModelStreamEvent]]:
 
 
 async def _app(
-    store, root: Path, *values: str, workspace=None, tool_policy=None, policy=None
+    store,
+    root: Path,
+    *values: str,
+    workspace=None,
+    tool_policy=None,
+    policy=None,
+    context_policy=None,
 ) -> CayuApp:
     (root / "seed.txt").write_text("seed")
     app = CayuApp(session_store=store, enable_logging=False)
@@ -79,7 +101,10 @@ async def _app(
         default=True,
     )
     app.register_agent(
-        AgentSpec(name="worker", model="scripted-model"), tools=[_Write()], tool_policy=tool_policy
+        AgentSpec(name="worker", model="scripted-model"),
+        tools=[_Write()],
+        tool_policy=tool_policy,
+        context_policy=context_policy,
     )
     await _collect(
         app.run(
@@ -403,9 +428,10 @@ def test_an_approved_call_of_an_isolated_fork_writes_its_branch(tmp_path) -> Non
     asyncio.run(scenario())
 
 
-def test_a_descendant_stays_fenced_after_its_isolated_fork_is_detached(tmp_path) -> None:
+def test_a_descendant_keeps_the_branch_of_the_deleted_fork_it_was_detached_from(tmp_path) -> None:
     async def scenario() -> None:
-        app = await _app(InMemorySessionStore(), tmp_path, "leak")
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(InMemorySessionStore(), tmp_path, "one", "leak", workspace=workspace)
         await _collect(app.fork_session(_fork("child")))
         await _collect(
             app.fork_session(ForkSessionRequest(source_session_id="child", session_id="grandchild"))
@@ -415,6 +441,13 @@ def test_a_descendant_stays_fenced_after_its_isolated_fork_is_detached(tmp_path)
 
         grandchild = await app.session_store.load("grandchild")
         assert grandchild is not None and grandchild.parent_session_id is None
+        await _resume(app, "grandchild")
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["seed.txt"]
+        # It is still named after the fork, and ends when somebody discards it.
+        [held] = await app.list_fork_workspace_branches()
+        assert held.session_id == "child" and held.active
+        await app.discard_fork_workspace("child")
+        assert _active(workspace) == 0
         with pytest.raises(ForkWorkspaceUnavailable):
             await _resume(app, "grandchild")
         assert sorted(path.name for path in tmp_path.iterdir()) == ["seed.txt"]
@@ -445,5 +478,328 @@ def test_a_discarded_fork_frees_its_place_under_the_per_source_cap(tmp_path) -> 
         await _collect(app.fork_session(_fork("second")))
 
         assert app._session_fork.fork_workspaces.get("second") is not None
+
+    asyncio.run(scenario())
+
+
+async def _stopped_fork(app: CayuApp, *below: str) -> None:
+    """An isolated fork, ``child``, and forks of it, none of which has finished.
+
+    Each goes on one step at a time: the call that writes, then the answer.
+    """
+
+    stopped = RunRequest(
+        session_id="stopped",
+        agent_name="worker",
+        messages=[Message.text("user", "go")],
+        max_steps=1,
+    )
+    await _collect(app.run(stopped))
+    for source, fork in (("stopped", "child"), *(("child", name) for name in below)):
+        isolation = {"workspace": ForkWorkspaceIsolation()} if fork == "child" else {}
+        await _collect(
+            app.fork_session(
+                ForkSessionRequest(source_session_id=source, session_id=fork, **isolation)
+            )
+        )
+        session = await app.session_store.load(fork)
+        assert session is not None and session.status is SessionStatus.INTERRUPTED
+
+
+def test_a_closed_forks_branch_stays_while_a_fork_of_it_can_go_on(tmp_path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(
+            InMemorySessionStore(), tmp_path, "source", "one", "two", workspace=workspace
+        )
+        await _stopped_fork(app, "first", "second")
+        await _resume(app, "first")  # The answer after the source's own write.
+        await _resume(app, "first")
+        assert any(e.type is EventType.SESSION_COMPLETED for e in await _resume(app, "first"))
+        await app.close_session("child", reason="No longer needed.")
+        await app.close_session("second", reason="No longer needed.")
+
+        # The first one has finished, and can go on with what is there already.
+        branch = app._session_fork.fork_workspaces.get("child").branch  # type: ignore[union-attr]
+        assert (await branch.read_bytes("out.txt")).content == b"one"
+        await _resume(app, "first")
+        assert (await branch.read_bytes("out.txt")).content == b"two"
+        assert (tmp_path / "out.txt").read_bytes() == b"source"
+        assert _active(workspace) == 1
+
+        await app.delete_session("first", finished_only=False)
+        assert _active(workspace) == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_fork_that_runs_keeps_the_branch_of_the_closed_one(tmp_path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(InMemorySessionStore(), tmp_path, "source", "one", workspace=workspace)
+        await _stopped_fork(app, "below")
+        await _resume(app, "below")
+        running = app.resume(
+            ResumeRequest(session_id="below", messages=[Message.text("user", "write")])
+        )
+        async for event in running:
+            if event.type is EventType.MODEL_STARTED:
+                break
+        await app.close_session("child", reason="No longer needed.")
+        assert _active(workspace) == 1
+        await _collect(running)
+        branch = app._session_fork.fork_workspaces.get("child").branch  # type: ignore[union-attr]
+        assert (await branch.read_bytes("out.txt")).content == b"one"
+
+    asyncio.run(scenario())
+
+
+def test_the_last_fork_on_a_closed_forks_branch_gives_it_back(tmp_path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(InMemorySessionStore(), tmp_path, "source", workspace=workspace)
+        await _stopped_fork(app, "below", "other")
+        # The isolated fork itself is still open, so its branch stays whatever ends below it.
+        await app.close_session("other", reason="No longer needed.")
+        assert _active(workspace) == 1
+        await app.close_session("child", reason="No longer needed.")
+        assert _active(workspace) == 1
+        await app.close_session("below", reason="No longer needed.")
+        assert _active(workspace) == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("late", ["runs", "has run", "not begun", "not begun, at the last moment"])
+def test_a_fork_made_while_the_branch_is_given_back(tmp_path, monkeypatch, late) -> None:
+    """It keeps the branch, or finds it gone before it has done anything."""
+
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(InMemorySessionStore(), tmp_path, "source", "one", workspace=workspace)
+        await _stopped_fork(app, "last")
+        await _resume(app, "last")  # The answer after the source's own write.
+        await app.close_session("child", reason="No longer needed.")
+        read, reads, streams = _application_fork_workspaces._needed, [], []
+        made_after = 2 if late.endswith("moment") else 1
+
+        async def read_before_the_fork(app, entry):
+            needed = await read(app, entry)
+            reads.append(needed)
+            if len(reads) == made_after:
+                await _collect(
+                    app.fork_session(
+                        ForkSessionRequest(source_session_id="child", session_id="late")
+                    )
+                )
+                if late == "has run":
+                    await _resume(app, "late")
+                elif late == "runs":
+                    message = Message.text("user", "write")
+                    streams.append(app.resume(ResumeRequest(session_id="late", messages=[message])))
+                    async for event in streams[0]:
+                        if event.type is EventType.MODEL_STARTED:
+                            break
+            return needed
+
+        # Its deletion gives back the branch, and reads who can still go on with it.
+        await app.session_store.delete_session("last")
+        monkeypatch.setattr(_application_fork_workspaces, "_needed", read_before_the_fork)
+        await discard_unused_fork_branches(app)
+        monkeypatch.undo()
+
+        if late.endswith("moment"):
+            assert len(reads) == 2 and _active(workspace) == 0
+            with pytest.raises(ForkWorkspaceUnavailable):
+                await _resume(app, "late")
+        else:
+            assert _active(workspace) == 1
+            if late == "runs":
+                await _collect(streams[0])
+            elif late == "not begun":
+                await _resume(app, "late")
+            entry = app._session_fork.fork_workspaces.get("child")
+            assert (await entry.branch.read_bytes("out.txt")).content == b"one"  # type: ignore[union-attr]
+        # Whatever happened, it never worked on the shared files.
+        assert (tmp_path / "out.txt").read_bytes() == b"source"
+
+    asyncio.run(scenario())
+
+
+def test_a_successor_keeps_the_branch_of_the_fork_it_follows(tmp_path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(
+            InMemorySessionStore(),
+            tmp_path,
+            "source",
+            workspace=workspace,
+            context_policy=CheckpointCompactionContextPolicy(),
+        )
+        await _stopped_fork(app)
+        await app.roll_over_session("child", successor_session_id="next", seed="Go on.")
+        await app.close_session("stopped", reason="No longer needed.")
+        assert _active(workspace) == 1
+        await app.close_session("next", reason="No longer needed.")
+        assert _active(workspace) == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_close_in_another_process_leaves_the_branch_to_the_one_that_holds_it(tmp_path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        store = InMemorySessionStore()
+        app = await _app(store, tmp_path, "source", workspace=workspace)
+        await _stopped_fork(app, "below")
+        other = CayuApp(session_store=store, enable_logging=False)
+        other.register_agent(AgentSpec(name="worker", model="scripted-model"), tools=[_Write()])
+        await other.close_session("child", reason="No longer needed.")
+        assert _active(workspace) == 1
+        await app.close_session("below", reason="No longer needed.")
+        assert _active(workspace) == 0
+
+    asyncio.run(scenario())
+
+
+async def _delete(app: CayuApp, session_id: str, policy=SessionClosureChildPolicy.DETACH) -> None:
+    await app.delete_session(session_id, child_policy=policy, finished_only=False)
+
+
+async def _delete_another(app: CayuApp) -> None:
+    await app.close_session("child", reason="No longer needed.")
+    # In a bulk deletion, which can take it in a set.
+    deleted = await delete_sessions(app, SessionQuery(labels={"job": "another"}))
+    assert deleted.deleted == ("another",)
+
+
+async def _delete_what_has_children(app: CayuApp) -> None:
+    await app.close_session("child", reason="No longer needed.")
+    with pytest.raises(ValueError):
+        await _delete(app, "child", SessionClosureChildPolicy.REJECT)
+    await app.close_session("stopped", reason="No longer needed.")
+
+
+async def _detach_from_all(app: CayuApp) -> None:
+    await _delete(app, "child")
+    await _delete(app, "middle")
+
+
+async def _detach_from_a_closed_one(app: CayuApp) -> None:
+    await app.close_session("child", reason="No longer needed.")
+    await _delete(app, "middle")
+
+
+async def _detach_and_sweep(app: CayuApp) -> None:
+    await _detach_from_a_closed_one(app)
+    await app.recover_abandoned_sessions(inactive_for_seconds=0)
+    await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+    await app.close_session("stopped", reason="No longer needed.")
+
+
+async def _follow_the_detached_one(app: CayuApp) -> None:
+    await _detach_from_all(app)
+    await app.roll_over_session("last", successor_session_id="next", seed="Go on.")
+    await _delete(app, "last")
+
+
+async def _follow_the_fork(app: CayuApp) -> None:
+    await app.roll_over_session("child", successor_session_id="other", seed="Go on.")
+    await _delete(app, "other")
+    await _delete(app, "middle")
+
+
+@pytest.mark.parametrize(
+    ("backend", "ends"),
+    [
+        *(("memory", ends) for ends in (_delete_another, _delete_what_has_children)),
+        *(("memory", ends) for ends in (_detach_from_a_closed_one, _detach_and_sweep)),
+        *(("memory", ends) for ends in (_follow_the_fork, _follow_the_detached_one)),
+        *((backend, _detach_from_all) for backend in ("memory", "sqlite", "postgres")),
+    ],
+)
+def test_a_branch_stays_for_whoever_carries_its_mark(
+    tmp_path, backend, ends, request, sqlite_resources
+) -> None:
+    """Whatever ends around it, the last fork finds what it wrote."""
+
+    async def scenario(store) -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(
+            store,
+            tmp_path,
+            "source",
+            "one",
+            "two",
+            workspace=workspace,
+            context_policy=CheckpointCompactionContextPolicy(),
+        )
+        await _stopped_fork(app, "middle")
+        await _resume(app, "middle")  # The answer after the source's own write. It completes.
+        assert (await store.load("middle")).status is SessionStatus.COMPLETED
+        await _collect(
+            app.fork_session(ForkSessionRequest(source_session_id="middle", session_id="last"))
+        )
+        await _resume(app, "last")
+        another = RunRequest(
+            session_id="another",
+            agent_name="worker",
+            messages=[Message.text("user", "go")],
+            labels={"job": "another"},
+        )
+        await _collect(app.run(another))  # It takes the answer after that write.
+
+        await ends(app)
+        last = "last" if ends is not _follow_the_detached_one else "next"
+        branch = app._session_fork.fork_workspaces.get("child").branch  # type: ignore[union-attr]
+        assert (await branch.read_bytes("out.txt")).content == b"one"
+        await _resume(app, last)
+        assert (await branch.read_bytes("out.txt")).content == b"two"
+        assert (tmp_path / "out.txt").read_bytes() == b"source"
+
+        for session_id in ("child", "middle", last, "stopped", "another", "source"):
+            if await store.load(session_id) is not None:
+                assert _active(workspace) == (session_id in {"child", "middle", last})
+                await _delete(app, session_id)
+        assert _active(workspace) == 0
+
+    async def run() -> None:
+        async with _stores(backend, request, sqlite_resources) as (store, _):
+            await scenario(store)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_a_finished_session_below_a_fork_that_is_no_fork_itself(tmp_path, detached) -> None:
+    """It belongs to the fork, and is done with it. Detached, it can be continued by itself."""
+
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, workspace_id="workspace")
+        app = await _app(InMemorySessionStore(), tmp_path, "source", "one", workspace=workspace)
+        await _stopped_fork(app)
+        below = RunRequest(
+            session_id="below",
+            parent_session_id="child",
+            agent_name="worker",
+            messages=[Message.text("user", "go")],
+        )
+        scope = await app._session_fork.fork_workspaces.scope(
+            await app.session_store.load("child"), environments=app._environment_registry
+        )
+        assert scope is not None
+        with scope():  # As a subagent's run is, inside the step that starts it.
+            await _collect(app.run(below))
+        assert (await app.session_store.load("below")).status is SessionStatus.COMPLETED  # type: ignore[union-attr]
+        if detached:
+            await _delete(app, "child")
+        else:
+            await app.close_session("child", reason="No longer needed.")
+        assert _active(workspace) == detached
+        if detached:
+            await _resume(app, "below")
+            assert (tmp_path / "out.txt").read_bytes() == b"source"
+            await _delete(app, "below")
+            assert _active(workspace) == 0
 
     asyncio.run(scenario())

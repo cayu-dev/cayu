@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from cayu._application_fork_workspaces import discard_unused_fork_branches
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.execution import execution_owned_by
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction
@@ -214,4 +215,4 @@ async def _discard_ended_fork_workspace(
     """A fork that will never continue gives its isolated workspace branch back."""
 
     if _ENDED_ACTIONS.intersection(result.actions):
-        await app._session_fork.fork_workspaces.discard(result.session_id)
+        await discard_unused_fork_branches(app)

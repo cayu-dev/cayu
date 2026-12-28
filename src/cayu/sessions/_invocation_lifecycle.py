@@ -1881,7 +1881,7 @@ def _require_released_invocation_command_receipt(
         or session.run_epoch != receipt.result_session.run_epoch
     ):
         raise SessionRunFenced("Invocation command lacks exact durable released-profile authority.")
-    _require_receipt_result_matches_live_session(receipt, session)
+    _require_receipt_result_matches_live_session(receipt, session, allow_detached_parent=True)
     return receipt
 
 
