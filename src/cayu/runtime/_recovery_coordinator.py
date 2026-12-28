@@ -2333,6 +2333,9 @@ class RecoveryCoordinator:
         candidate_decision, received_at = request.decision, self._clock()
         candidate_requested_at: datetime | None = None
         candidate_outcomes: dict[str, runtime_records.ToolCallOutcome] = {}
+        candidate_events: list[Event] | None = None
+        candidate_history: approval_support.ApprovalResolutionHistory | None = None
+        candidate_error: Exception | None = None
         try:
             candidate_events = await self._session_store.load_events(loaded_session.id)
             candidate_requested_at = next(
@@ -2367,11 +2370,12 @@ class RecoveryCoordinator:
                 # cannot prove which audit-bearing request authorized it. Never
                 # infer that identity from redacted or bounded event payloads.
                 can_create_resolution_intent = False
-        except Exception:
+        except Exception as exc:
             # The continuation repeats this validation inside its established
             # interruption-event boundary. Do not let a rejected legacy retry
             # become durable authority before that happens.
             can_create_resolution_intent = False
+            candidate_error = exc
         effective_structured_output = _effective_approval_structured_output(
             structured_output=request.structured_output,
             pending_approval=candidate_approval,
@@ -2439,7 +2443,25 @@ class RecoveryCoordinator:
             if candidate_intent is None and candidate_decision is ToolApprovalDecision.APPROVE
             else None
         )
-        if profile_adoption is not None and candidate_decision is ToolApprovalDecision.APPROVE:
+        # The round changes profile only with its calls checked again, or with a stored
+        # decision that never runs them. A denial that isn't stored is neither.
+        if profile_adoption is not None and not approval_support.claim_stores_denial(
+            request.decision,
+            candidate_approval,
+            candidate_intent,
+            candidate_history,
+            received_at,
+            can_store=can_create_resolution_intent,
+        ):
+            if request.decision is ToolApprovalDecision.DENY:
+                if candidate_events is None and candidate_error is not None:
+                    raise candidate_error
+                raise ToolApprovalProfileAdoptionRefused(
+                    "An earlier decision on this approval is already recorded, so this denial "
+                    "can't settle its paused round under the changed application. This denial ran "
+                    "nothing; calls of the round that finished before it stay done, and the "
+                    "session records them. End the session with close_session."
+                ) from candidate_error
             # A retried claim runs the arguments its intent pinned, not the proposal.
             pinned = None if candidate_intent is None else candidate_intent.approved_arguments
             await revalidate_paused_tool_calls(

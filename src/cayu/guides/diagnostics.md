@@ -1129,6 +1129,13 @@ stays pending and no tool runs, so deny it and let the agent propose the call
 again. The inbox reports a settle that needs adoption as a 409 with code
 `profile_changed`.
 
+Denying works only while no other decision is recorded. Once the approval was
+approved, and its process ended before the round finished, a denial raises
+`ToolApprovalProfileAdoptionRefused` as well: the denial runs nothing and the approval
+stays pending. Calls of the round that finished before it stay done, and the session
+records them. If approving is refused too, end the session with
+`CayuApp.close_session(...)`.
+
 One change can't be adopted at all: adding, removing or redescribing one of the
 agent's tools. The paused round froze the tools the model saw, and approving
 continues that round, so approving with `profile_adoption` raises
@@ -1136,7 +1143,7 @@ continues that round, so approving with `profile_adoption` raises
 ordinary mismatch above is raised). Approve such calls with the application
 version that proposed them before you deploy the new tool set.
 
-A denial always settles. When the round can't continue under the current
+A first decision that denies always settles. When the round can't continue under the current
 profile, whether the change can't be adopted or no policy adopts it, denying
 ends the session instead of continuing it. Nothing runs: Cayu records
 `tool.call.approval_denied` with the person and reason, removes the round from

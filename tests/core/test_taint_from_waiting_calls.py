@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from tests.core.test_approval_adoption_retry import _SQLiteStore
 from tests.core.test_tool_approval_profile_adoption import _AdoptExplicitRequests, _intent
 
-from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest, Tool, ToolResult, ToolSpec
+from cayu import (
+    AgentSpec,
+    CayuApp,
+    Event,
+    EventType,
+    Message,
+    RunRequest,
+    Tool,
+    ToolResult,
+    ToolSpec,
+)
 from cayu.approvals import (
     ToolApprovalArgumentsRefused,
     ToolApprovalDecision,
@@ -25,12 +36,16 @@ from cayu.runtime import _tool_round_executor as tool_round_executor
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions.pending_action_contracts import PendingActionQuery
+from cayu.sessions.records import SessionStatus
 from cayu.tools import (
+    AlwaysRequireApprovalToolPolicy,
     ApprovalFloorToolPolicy,
     TaintAwareToolPolicy,
     ToolEffect,
     ToolPlace,
+    ToolPolicy,
     ToolPolicyDecision,
+    ToolPolicyRouter,
 )
 from cayu.workspaces import LocalWorkspace
 
@@ -293,8 +308,11 @@ def test_a_round_judged_again_after_a_crash_keeps_the_label(
     asyncio.run(main())
 
 
-async def paused_by_an_older_version(paused: Round, monkeypatch) -> dict[str, Any]:
-    """Pause with the older rule; the process that settles it then runs a newer version."""
+async def paused_by_an_older_version(paused: Round, monkeypatch, *, then=None) -> dict[str, Any]:
+    """Pause with the older rule; the process that settles it then runs a newer version.
+
+    ``then`` is what the older version still did with the paused round.
+    """
 
     def version(number: str) -> None:
         monkeypatch.setattr(execution_profile_continuation, "_runtime_version", lambda: number)
@@ -309,6 +327,8 @@ async def paused_by_an_older_version(paused: Round, monkeypatch) -> dict[str, An
     with monkeypatch.context() as patched:
         patched.setattr(tool_round_executor, "_taint_labels_for_source_tool", older)
         asked = await paused.pause()
+        if then is not None:
+            await then(asked)
     stored = asked["approval"]["tool_calls"]
     assert [call["policy_decision"] for call in stored] == ["require_approval", "allow"]
     assert [call["active_taint_labels"] for call in stored] == [[], []]
@@ -369,5 +389,171 @@ def test_changed_arguments_are_judged_with_the_labels_of_an_adopted_policy(tmp_p
                 asked, APPROVE, arguments={"to": "someone"}, profile_adoption=_intent()
             )
         assert paused.ran == []
+
+    asyncio.run(main())
+
+
+def expiring_policy() -> ToolPolicy:
+    """The same rule, where the approval that ``read`` waits for expires."""
+
+    return ToolPolicyRouter(
+        routes={"read": AlwaysRequireApprovalToolPolicy(tools=["read"], expires_in_seconds=3600)},
+        default=TaintAwareToolPolicy(
+            taint_sources={"read": ["mail"]},
+            protected_tools={"change": ["mail"]},
+            decision=ToolPolicyDecision.DENY,
+        ),
+    )
+
+
+class _EndsAt(_SQLiteStore):
+    """The process ends as it stores one event; its successor has another store."""
+
+    invocation_lifecycle_command_version = 1
+    ends_at: tuple[EventType, str] | None = None
+    reads_fail = False
+
+    async def append_events(self, session_id, events):
+        if any((event.type, event.tool_name) == self.ends_at for event in events):
+            raise ConnectionError("the process ended")
+        return await super().append_events(session_id, events)
+
+    async def load_events(self, session_id, *args, **kwargs):
+        if self.reads_fail:
+            self.reads_fail = False
+            raise ConnectionError("a read failed")
+        return await super().load_events(session_id, *args, **kwargs)
+
+
+async def decided(
+    paused: Round,
+    asked: dict[str, Any],
+    decision: ToolApprovalDecision,
+    *,
+    ends_at: tuple[EventType, str] | None = None,
+    reads_fail: bool = False,
+    clock=None,
+) -> Event:
+    """The last event of one decision, made in a process of its own."""
+
+    app = paused.open()
+    store = app.session_store
+    store.__class__ = _EndsAt
+    store.ends_at, store.reads_fail = ends_at, reads_fail  # type: ignore[attr-defined]
+    if clock is not None:
+        app._recovery_coordinator._clock = clock
+    try:
+        request = ToolApprovalRequest(
+            session_id="s",
+            decision=decision,
+            **{key: asked[key] for key in ("approval_id", "tool_round_id", "tool_call_id")},
+        )
+        return [event async for event in app.resolve_tool_approval(request)][-1]
+    finally:
+        await paused.end(app)
+
+
+async def adoptions(paused: Round) -> int:
+    app = paused.open()
+    try:
+        events = await app.session_store.load_events("s")
+        return sum(e.type is EventType.SESSION_EXECUTION_PROFILE_DECIDED for e in events)
+    finally:
+        await paused.end(app)
+
+
+def two_hours_later() -> datetime:
+    return datetime.now(UTC) + timedelta(hours=2)
+
+
+async def close(paused: Round) -> SessionStatus:
+    app = paused.open()
+    try:
+        await app.close_session("s", reason="Approved before the upgrade.")
+        session = await app.session_store.load("s")
+        assert session is not None
+        return session.status
+    finally:
+        await paused.end(app)
+
+
+@pytest.mark.parametrize(
+    ("ends_at", "ran"),
+    [
+        # Only the decision is stored; then also the grant; then also the first call's result.
+        ((EventType.TOOL_CALL_APPROVED, "read"), []),
+        ((EventType.TOOL_CALL_STARTED, "read"), []),
+        ((EventType.TOOL_CALL_STARTED, "change"), ["read"]),
+    ],
+)
+@pytest.mark.parametrize("decisions", [(APPROVE, DENY, APPROVE), (DENY, APPROVE, DENY)])
+@pytest.mark.parametrize("expired", [False, True])
+def test_an_approved_round_never_adopts_through_a_denial(
+    tmp_path, monkeypatch, ends_at, ran, decisions, expired
+) -> None:
+    async def main() -> None:
+        paused = Round(tmp_path / "s.sqlite", "read", "change")
+        if expired:
+            paused.policy = expiring_policy()
+        asked = await paused_by_an_older_version(
+            paused, monkeypatch, then=lambda asked: decided(paused, asked, APPROVE, ends_at=ends_at)
+        )
+        for decision in decisions:
+            # A person reads this, also when the first call has already run.
+            says = (
+                "This denial ran nothing; calls of the round that finished before it stay done, "
+                "and the session records them. End the session with close_session."
+                if decision is DENY
+                else "refuses the paused call to change"
+            )
+            with pytest.raises(ToolApprovalProfileAdoptionRefused, match=says):
+                await decided(paused, asked, decision, clock=two_hours_later if expired else None)
+        assert (paused.ran, await adoptions(paused)) == (ran, 0)
+        assert await close(paused) is SessionStatus.FAILED
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_a_decision_that_cannot_read_the_history_does_not_adopt_unchecked(
+    tmp_path, monkeypatch, expired
+) -> None:
+    async def main() -> None:
+        paused = Round(tmp_path / "s.sqlite", "read", "change")
+        if expired:
+            paused.policy = expiring_policy()
+        clock = two_hours_later if expired else None
+        asked = await paused_by_an_older_version(paused, monkeypatch)
+        with pytest.raises(ConnectionError, match="a read failed"):
+            await decided(paused, asked, DENY, reads_fail=True, clock=clock)
+        with pytest.raises(ToolApprovalProfileAdoptionRefused, match="refuses the paused call"):
+            await decided(paused, asked, APPROVE, reads_fail=True, clock=clock)
+        assert (paused.ran, await adoptions(paused)) == ([], 0)
+        # Once the history can be read, the same denial settles the round.
+        assert (await decided(paused, asked, DENY)).type is EventType.SESSION_COMPLETED
+        assert paused.ran == []
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_a_round_adopted_by_its_denial_runs_nothing_later(tmp_path, monkeypatch, expired) -> None:
+    async def main() -> None:
+        paused = Round(tmp_path / "s.sqlite", "read", "change")
+        if expired:
+            paused.policy = expiring_policy()
+        asked = await paused_by_an_older_version(paused, monkeypatch)
+        # An approval that comes after the expiry is carried out as a denial.
+        settles = APPROVE if expired else DENY
+        clock = two_hours_later if expired else None
+        ends_at = (EventType.TOOL_CALL_APPROVAL_DENIED, "read")
+        last = await decided(paused, asked, settles, ends_at=ends_at, clock=clock)
+        assert last.type is EventType.SESSION_INTERRUPTED
+        assert (paused.ran, await adoptions(paused)) == ([], 1)
+        # The other decision is refused. Then the first one again, with the clock set back.
+        for decision in (DENY if expired else APPROVE, settles):
+            last = await decided(paused, asked, decision)
+            assert paused.ran == []
+        assert last.type is EventType.SESSION_COMPLETED
 
     asyncio.run(main())

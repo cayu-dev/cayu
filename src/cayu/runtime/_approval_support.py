@@ -1160,6 +1160,35 @@ def decided_too_late(
     return pending_approval_expired(approval, decided_at or now)
 
 
+def claim_stores_denial(
+    decision: ToolApprovalDecision,
+    approval: PendingToolApproval,
+    intent: pending_approval_reader.ApprovalResolutionIntent | None,
+    history: ApprovalResolutionHistory | None,
+    now: datetime,
+    *,
+    can_store: bool,
+) -> bool:
+    """Whether the decision stored once ``decision`` is claimed never runs a call.
+
+    ``intent`` is the one stored already, which a claim keeps; without it the claim stores
+    ``decision`` if it ``can_store`` one. ``history`` is None when it couldn't be read.
+    """
+
+    if intent is None:
+        if not can_store:
+            return False
+        stored, decided_at = decision, now
+    else:
+        stored, decided_at = intent.decision, intent.pause_resolved_at
+    return stored is ToolApprovalDecision.DENY or (
+        decided_at is not None
+        and history is not None
+        and not history.has_granted_activity
+        and pending_approval_expired(approval, decided_at)
+    )
+
+
 def accepted_resolution(
     request: ToolApprovalRequest,
     approval: PendingToolApproval,

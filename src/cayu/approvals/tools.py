@@ -126,8 +126,11 @@ class ToolApprovalProfileAdoptionRefused(ValueError):
     """A pending approval can't move to the application's changed execution profile.
 
     Raised before the approval is claimed, with the approval still pending and
-    no tool run. Either a paused call no longer passes the current tool and tool
-    policy the same way (deny it so the agent can propose the call again), or
+    no tool run by this decision; calls of the round that finished before it
+    stay done, and the session records them. Either a paused call no longer passes the current tool and tool
+    policy the same way (deny it so the agent can propose the call again), a
+    denial came after another decision was recorded (end the session with
+    ``CayuApp.close_session``), or
     the agent's tools were added, removed or redescribed since the call was
     proposed (settle it with the application version that proposed it).
     """

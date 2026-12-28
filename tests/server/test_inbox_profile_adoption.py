@@ -13,10 +13,13 @@ from fastapi.testclient import TestClient
 from tests.core.test_tool_approval_profile_adoption import (
     _AdoptExplicitRequests,
     _app,
+    _approve,
+    _collect,
     _FileBug,
     _pause,
     _RedescribedFileBug,
     _still_pending,
+    _StopBeforeDispatch,
     _use_cayu,
 )
 from tests.server.test_server_inbox import _as, _authenticate, _items, _settle
@@ -192,6 +195,28 @@ def test_a_refused_adoption_is_a_plain_conflict(monkeypatch) -> None:
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "conflict"
     assert refused.json()["detail"]["item"]["status"] == "pending"
+
+
+def test_a_denial_after_the_approval_is_a_plain_conflict(monkeypatch) -> None:
+    store = _StopBeforeDispatch()
+    _use_cayu(monkeypatch, "0.15.0")
+    app = _app(store)
+    asyncio.run(_collect(app.resolve_tool_approval(_approve(asyncio.run(_pause(app))))))
+    asyncio.run(app.drain_background_interruptions())
+    assert store.stopped
+    _use_cayu(monkeypatch, "0.16.0")
+    tool = _FileBug()
+    app = _app(store, tool=tool)
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        [item] = _items(client, "signer")
+        refused = _settle(client, item["id"], "signer", decision="deny")
+        assert _pending(client, store)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "conflict"
+    assert "close_session" in refused.json()["detail"]["message"]
+    assert refused.json()["detail"]["item"]["status"] == "pending"
+    assert tool.calls == []
+    assert _decided(store) == []
 
 
 def test_a_changed_tool_catalogue_is_a_conflict_not_an_offer_to_adopt(monkeypatch) -> None:
