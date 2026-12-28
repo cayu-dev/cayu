@@ -517,7 +517,9 @@ shutdown: the worker joins adapter and sandbox cleanup, retires the old session,
 and the next claim invokes this handler from the beginning. A process crash needs
 supervisor evidence that the old process and sandbox are stopped before ordinary
 task recovery; lease expiry alone is not that evidence. Queue restart policy is
-separate from vendor session resumption; the adapter never adopts an old CLI session. Ordinary retry-series and verified-work execution are not supported.
+separate from vendor session resumption; a new run never adopts an old CLI session. Only
+[a run you kept](#go-on-with-a-run-after-a-restart) goes on with its own CLI. Ordinary
+retry-series and verified-work execution are not supported.
 
 When an adapter, a launcher or `runner_port_forward` can't confirm that a guest
 process, sandbox or forward closed, it raises `ExternalCleanupIncomplete`, a
@@ -531,7 +533,8 @@ This includes a crash between session creation and task attachment: recovery
 verifies the task and session invocation provenance before settling the task.
 The asynchronous `quiesce(session)` callback must stop and join the old service,
 sandbox and proxy work, or validate a positive supervisor receipt; it must fail
-if this cannot be established. The helper refuses worker-owned tasks. After
+if this cannot be established. The helper refuses worker-owned tasks. A run started with `keep_in` takes that directory
+in place of `quiesce`. After
 recovery, schedule a fresh run. Unknown crash usage is recorded when discovered,
 so rolling budgets include it; retries reuse the durable receipt timestamp.
 Generic native-session recovery refuses external sessions because it cannot
@@ -544,10 +547,152 @@ rejected; configure the adapter's model, effort, launcher and `output_schema`
 instead. External runs cannot resume, fork or capture execution snapshots, and
 are not replayable native trajectories.
 
+### Go on with a run after a restart
+
+By default the CLI is killed when the process that started it ends. With `keep_in`, the CLI
+of a Claude Code run outlives that process, and the next one goes on with it:
+
+```python
+from cayu.external_agents import (
+    ClaudeAgentAdapter,
+    local_agent_launch,
+    recover_external_agent_run,
+    rejoin_external_agent_run,
+)
+
+KEEP_IN = "/var/lib/my-service/claude-runs"
+
+adapter = ClaudeAgentAdapter(
+    model="claude-sonnet-5-5",
+    launch=lambda _context: local_agent_launch(cli="claude", cwd=checkout, keep_in=KEEP_IN),
+)
+
+async def after_restart(app, session_id):
+    try:
+        result = await rejoin_external_agent_run(
+            app, session_id, adapter, keep_in=KEEP_IN, authorize=authorize
+        )
+        return result.output
+    except ValueError as refused:
+        # Another process may own the run, it may be over, or its CLI may be gone.
+        print(refused)
+```
+
+Each kept run has a directory in `KEEP_IN` that is named after its session ID, so a service can
+find its runs there when it starts. Directories named `state-...` belong to those runs.
+**Nothing in Cayu looks there by itself**, so your service has to, each time it starts:
+
+```python
+import asyncio
+from pathlib import Path
+
+async def when_the_service_starts(app):
+    kept = [run.name for run in Path(KEEP_IN).glob("*") if not run.name.startswith("state-")]
+    # One run that ends in an error doesn't stop the others.
+    return await asyncio.gather(
+        *(after_restart(app, session_id) for session_id in kept), return_exceptions=True
+    )
+```
+
+`linux_agent_launch` takes `keep_in` too. The directory is made for you, must be writable by
+your user alone, and has to be on a disk that survives the restart.
+
+A small keeper process holds the CLI's input and output, and writes both to a log before it
+passes them on. `rejoin_external_agent_run` reads that log from the start, records what isn't
+stored yet, and then follows the CLI live. The run ends as it would have without the restart.
+Pass the same adapter settings, launcher, `output_schema` and `authorize` as before. Before
+anything else, rejoining compares the settings, the `keep_in` and the protected secrets with
+those of the start. If one differs it is refused by name, and the CLI goes on undisturbed. It
+never starts a CLI.
+
+After you changed a secret, the run can't be rejoined: its log may hold the old value, which
+would no longer be redacted. That goes for the launcher's secrets and for your app's. Rejoin it
+with the old value, or settle it with `recover_external_agent_run`.
+
+What happens to each thing the CLI did, when the first process died at that moment:
+
+| In the log | After rejoining |
+| --- | --- |
+| Text, a tool call or result, a model name, a raw event | Recorded once. What was stored already isn't stored again. |
+| Token usage of a model step | Counted once, against the run's own budget limits. |
+| A tool request that nobody answered | `authorize` is asked, again if it was asked before. The CLI waits until then. |
+| A tool request with an answer | Not asked again. The CLI got the answer and went on; its result is in the log. |
+| The final answer | Recorded, and the session and task are completed. |
+
+So `authorize` may be called twice for one request, by one process after the other. Make what it
+does safe to repeat.
+
+**Only one process has a run**, for as long as that process lives. It holds a file lock in the
+run's directory, which ends with the process. While the first one still exists, even if it hangs,
+rejoining and recovering raise `ValueError` with its process ID. If it hangs, end it first. Two
+services that share `KEEP_IN` can both try: one of them gets the run. `KEEP_IN` needs a file
+system whose locks work, so prefer a local disk.
+
+What time away means:
+
+- **The deadline** goes on. The keeper stops the CLI when it passes, and rejoining then
+  records what the CLI did until then and raises `ExecutionDeadlineExceeded`. If the CLI had
+  given its final answer before that, you get the answer.
+- **The budget** is checked when usage is recorded, so not while nobody is connected. The CLI
+  can pass it by what it spends until it needs an answer, ends, or you rejoin. A rejoin first
+  records everything in the log, also when it is stopped meanwhile or the deadline has passed,
+  and only then judges the budget and goes on. A limit it crossed is reported however
+  the run ends, and a run that ended for another reason keeps that reason.
+
+`rejoin_external_agent_run` also raises `ValueError` and changes nothing when the store still
+shows the old owner alive, which can take a moment after it died, when the CLI never got its
+prompt, or when the keeper is gone. When the
+run can't go on, or is over and its files are still there, settle it with
+`recover_external_agent_run(app, session_id, keep_in=KEEP_IN, evidence_id=...)`. It stops the
+CLI, records the interruption with unknown usage, and deletes the run's files. If the process
+died after the session completed but before the task did, it completes the task.
+
+If something fails before your new process reached the CLI (the store is away, or the SDK isn't
+installed), rejoining raises `ValueError` too. The CLI and its log are left alone, so you can try
+again. Once it reached the CLI, a failure ends the run, as it does in the first process.
+
+One failure can't end it: the session store fails just when the run's token usage or its budget
+check is to be stored. Ending the run would lose what it spent. The CLI is stopped, the session
+stays `running` and the log stays in `KEEP_IN`. A warning that starts with "A kept run couldn't be
+settled" names the session. Nothing tries again by itself, also not once the store is back: the
+run waits until somebody calls `rejoin_external_agent_run`, which can be the same process or the
+next one when it starts. That call counts the usage and ends the run. The sweeps for orphaned
+and abandoned sessions leave external sessions as they are. `recover_external_agent_run` ends the run too, but it
+records the usage as unknown and deletes the log.
+
+Cancelling the call always ends the run, once your process has taken it over. Before that (the call
+is still comparing the setup, or waits for the store) a cancel changes nothing, and neither does
+one that comes when the rejoin has just failed in this way.
+
+**A service manager may kill the keeper too.** systemd ends every process of a service when it
+stops or restarts it. That is `KillMode=control-group`, the default, and `KillMode=mixed` does
+the same to every process but the main one. Only `KillMode=process` leaves the keeper running.
+systemd advises against that setting, since it applies to everything else the service started. A
+container that is stopped ends the keeper as well. And a shutdown that cancels the run still
+stops the CLI, as without `keep_in`: only a process that ends without cancelling leaves it
+running.
+
+**The log holds the prompt, the tool output and anything secret in them**, unredacted, in a
+directory only your user can read. The files are deleted when the run is settled: by
+`run_external_agent`, by `rejoin_external_agent_run` or by `recover_external_agent_run`. Nothing
+else deletes them. They stay when the store can't confirm at that moment that the session has
+ended; recovering the run then deletes them. A run that nobody comes back to stays on disk after its deadline, so when your
+service starts, rejoin or recover every run it finds in `KEEP_IN`.
+
+Not covered:
+
+- a run that a task worker owns. The launch is refused, and so is rejoining;
+- another machine, a rebooted one or a replaced container. The CLI is gone there;
+- Codex. The launch is refused;
+- `ExternalAgentGateway` and an MCP server inside your process. They end with it, so the launch
+  is refused.
+
 SDK text, tool observations and final results appear as `custom.external_agent.*`
 events. Usage appears as normal `model.completed` events, so session inspection,
 usage summaries, the budget store and the dashboard use the usual projections.
-Repeated observation IDs are idempotent; conflicting payloads fail. An observation
+Repeated observation IDs are idempotent; conflicting payloads fail. What can't be stored, such as
+text with a NUL byte, ends the run, and `custom.external_agent.not_stored` says in its place what
+is missing (`observation`, its `id`) and why (`reason`); `session.failed` has both as `codes`. An observation
 is limited to 8 MiB. A run has no limit on how many it makes: its deadline and its budget
 end it, and an event its session store can't take is refused by the store. Secret redaction
 handles text split across SDK chunks. An interrupted call records unknown usage

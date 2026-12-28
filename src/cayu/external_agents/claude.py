@@ -182,6 +182,21 @@ class ClaudeAgentAdapter:
         self.tools = tools
         self.mcp_servers = mcp_servers or {}
 
+    def kept_settings(self, output_schema: dict[str, Any] | None) -> dict[str, Any]:
+        """What a kept run was started with: only the same settings may rejoin it."""
+
+        return {
+            "adapter": self.name,
+            "model": self.model,
+            "effort": self.effort,
+            "tools": self.tools,
+            "mcp_servers": self.mcp_servers,
+            "fail_on_nonzero_exit": self.fail_on_nonzero_exit,
+            "raw_events": self.raw_events,
+            "setting_sources": self.setting_sources,
+            "output_schema": output_schema,
+        }
+
     async def stream(self, context: ExternalAgentContext) -> AsyncGenerator[ExternalAgentEvent]:
         try:
             sdk = import_module("claude_agent_sdk")
@@ -244,16 +259,29 @@ class ClaudeAgentAdapter:
         messages: dict[str, dict[str, int]] = {}
         streams: dict[str | None, tuple[str, str, dict[str, Any]]] = {}
         final_usage: set[str | None] = set()
-        async with self.launch(context) as launch:
+        kept = context.kept
+        # Only a run's first controller asks the launcher for a CLI; a later one joins it.
+        joining = kept is not None and kept.joins is not None
+        async with kept.rejoin() if joining else self.launch(context) as launch:
             # The latest quota state the CLI reported, for the reset time if it ends the run.
             rate_limit: Any = None
             answered = ended = False
             try:
                 launch.protect_secrets(context.protect_secret)
+                executable = launch.executable
+                mcp_servers = {**self.mcp_servers, **launch.mcp_servers}
+                if launch.keep is not None:
+                    if any(server.get("type") == "sdk" for server in mcp_servers.values()):
+                        # A call this process died in would have an unknown outcome.
+                        raise ExternalAgentError(
+                            "keep_in doesn't support an MCP server in this process."
+                        )
+                    settings = self.kept_settings(context.output_schema)
+                    executable = launch.keep.begin(context, settings)
                 options = sdk.ClaudeAgentOptions(
                     model=self.model,
                     cwd=launch.cwd,
-                    cli_path=launch.executable,
+                    cli_path=executable,
                     system_prompt={"type": "preset", "preset": "claude_code"},
                     tools=list(self.tools),
                     permission_mode="default",
@@ -275,7 +303,7 @@ class ClaudeAgentAdapter:
                     # scoped capabilities or private tool data. Never publish them.
                     stderr=lambda _line: None,
                     strict_mcp_config=True,
-                    mcp_servers={**self.mcp_servers, **launch.mcp_servers},
+                    mcp_servers=mcp_servers,
                     env=scrub_external_environment(launch.environment),
                     effort=self.effort,
                     output_format=None

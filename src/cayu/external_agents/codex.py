@@ -158,6 +158,11 @@ class CodexAgentAdapter:
             return {"decision": "accept" if allowed else "decline"}
 
         async with self.launch(context) as launch:
+            if launch.keep is not None:
+                raise ExternalAgentError(
+                    "A Codex run can't be kept and rejoined yet, only a Claude Code run. "
+                    "Use the launcher without keep_in: Codex then ends with this process."
+                )
             client = None
             process = None
             exited = turn_ended = False

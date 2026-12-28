@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary
 
+from cayu._task_wait import await_shielded_task_outcome
 from cayu.budgets.base import BudgetLimit
 from cayu.deadlines import deadline_owned_through
 from cayu.external_agents.base import ExternalAgentContext, ExternalAgentError
@@ -37,6 +38,19 @@ class RunTask:
     caller_cancelled: bool = False
     #: The run writes down how it ended. A stop is noted, and no longer interrupts it.
     ending: bool = False
+
+    async def whole(self, work: Awaitable[_T]) -> _T:
+        """Do all of ``work``. A stop that comes meanwhile waits for ``heed``."""
+
+        self.ending = True
+        try:
+            return await work
+        finally:
+            self.ending = False
+
+    def heed(self) -> None:
+        if self.own_stop is not None or self.caller_cancelled:
+            raise asyncio.CancelledError(self.own_stop)
 
 
 _runs: WeakKeyDictionary = WeakKeyDictionary()
@@ -93,6 +107,22 @@ async def in_a_task_of_its_own(operation: Callable[[RunTask], Coroutine[Any, Any
     if task.cancelled():
         raise ExternalAgentError("External run was cancelled, and not by its caller.")
     return task.result()
+
+
+async def despite_a_closing_loop(work: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """Do ``work`` for a run that is ending, which only an event loop that closes interrupts.
+
+    That cancels every task once, this one and the one that does the work.
+    """
+
+    outcome = await await_shielded_task_outcome(asyncio.create_task(work()))
+    if isinstance(outcome.error, asyncio.CancelledError):
+        outcome = await await_shielded_task_outcome(asyncio.create_task(work()))
+    if isinstance(outcome.error, asyncio.CancelledError):
+        raise ExternalAgentError("The end of an external run was interrupted twice.")
+    if outcome.error is not None:
+        raise outcome.error
+    return cast("_T", outcome.result)
 
 
 def register_run(app, session, context, budget_limits) -> ExternalRunAuthority:

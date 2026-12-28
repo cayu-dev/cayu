@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import hmac
 import json
 import re
 from bisect import bisect_right
@@ -196,6 +197,11 @@ class SecretRedactor:
         if not isinstance(other, SecretRedactor):
             raise TypeError("other must be a SecretRedactor.")
         return self._values == other._values
+
+    def keyed_digest(self, key: bytes) -> str:
+        """Tell the same registry again later, without keeping its values."""
+
+        return hmac.new(key, json.dumps(sorted(self._values)).encode(), "sha256").hexdigest()
 
     def is_exact_secret(self, value: str) -> bool:
         """Return whether *value* exactly equals one registered secret."""

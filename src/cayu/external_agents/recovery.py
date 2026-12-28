@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Awaitable, Callable
 from hashlib import sha256
+from pathlib import Path
 
 from cayu.applications import CayuApp
 from cayu.events import Event, EventType
 from cayu.external_agents._authority import cancel_run_once, confirm_quiescence
+from cayu.external_agents._kept import (
+    STOP_TIMEOUT_S,
+    RunClaim,
+    RunRecord,
+    discard_kept_run,
+    read_run,
+    stop_kept_run,
+)
+from cayu.external_agents.base import ExternalAgentError
 from cayu.external_agents.environment import join_cleanup
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.event_queries import EventQuery
@@ -24,8 +35,9 @@ async def recover_external_agent_run(
     app: CayuApp,
     session_id: str,
     *,
-    quiesce: Callable[[Session], Awaitable[None]],
+    quiesce: Callable[[Session], Awaitable[None]] | None = None,
     evidence_id: str,
+    keep_in: str | os.PathLike[str] | None = None,
 ) -> Session:
     """Settle an abandoned unleased external run after positive quiescence.
 
@@ -35,7 +47,13 @@ async def recover_external_agent_run(
     it cannot establish that fact. The receipt identifier enters the audit log.
     Worker-owned tasks keep their separate exact-lease recovery contract; this
     helper refuses them. Schedule a fresh run after successful recovery.
+
+    For a run whose launcher had ``keep_in``, pass that directory in place of ``quiesce``:
+    its keeper stops the CLI, and the run's files are deleted once it is settled. It raises
+    ``ValueError`` and changes nothing while another process has the run.
     """
+    if (quiesce is None) == (keep_in is None):
+        raise ValueError("External recovery takes either quiesce or keep_in.")
     if not evidence_id.strip() or len(evidence_id) > 512:
         raise ValueError("External recovery requires a bounded quiescence evidence ID.")
     if app.task_store is None:
@@ -57,6 +75,14 @@ async def recover_external_agent_run(
         SessionStatus.FAILED,
         SessionStatus.INTERRUPTED,
     } and all(task.status in _SETTLED_TASK_STATUSES for task in tasks):
+        if keep_in is not None and (Path(keep_in) / session.id).exists():
+            claim = RunClaim(Path(keep_in).resolve() / session.id)
+            try:
+                await join_cleanup(
+                    discard_kept_run(app.session_store, session, read_run(keep_in, session))
+                )
+            finally:
+                claim.release()
         return session
 
     caller = asyncio.current_task()
@@ -90,13 +116,45 @@ async def recover_external_agent_run(
         app._session_control.queue_out_of_band_event(delivered)
 
     async def recover() -> Session:
+        if keep_in is None:
+            return await settle(None)
+        if app._session_control._active_control_tasks.get(session_id):
+            # The run is this application's own, and holds the claim until it is stopped below.
+            return await settle(read_run(keep_in, session))
+        claim = RunClaim(Path(keep_in).resolve() / session.id)
+        try:
+            return await settle(read_run(keep_in, session))
+        finally:
+            claim.release()
+
+    async def settle(record: RunRecord | None) -> Session:
         assert app.task_store is not None
-        await quiesce(session)
+        stopped = "External harness quiesced for recovery."
+        if record is not None:
+            held = await app.session_store.load(session_id)
+            if held is None or (held.instance_id, held.run_epoch) != (
+                session.instance_id,
+                session.run_epoch,
+            ):
+                raise ValueError("Another process has gone on with the run meanwhile.")
+            targets = tuple(app._session_control._interrupt_targets(session_id))
+            # A run of this application hears of the recovery first. Otherwise it could take
+            # the end of its CLI for a failure of its own.
+            cancel_run_once(targets, message=stopped)
+            try:
+                await stop_kept_run(record, session.run_epoch)
+            except ExternalAgentError:
+                if targets:
+                    # That run stops its CLI as well, and may be deleting the files.
+                    await asyncio.wait(targets, timeout=STOP_TIMEOUT_S)
+                if record.directory.exists():
+                    raise
+        if quiesce is not None:
+            await quiesce(session)
         confirm_quiescence(app, session)
-        targets = tuple(app._session_control._interrupt_targets(session_id))
-        cancel_run_once(
-            targets, message="External harness quiesced for recovery.", stopped_too=True
-        )
+        if record is None:
+            targets = tuple(app._session_control._interrupt_targets(session_id))
+            cancel_run_once(targets, message=stopped, stopped_too=True)
         await asyncio.gather(*targets, return_exceptions=True)
         current = await app.session_store.load(session_id)
         if current is None or (current.instance_id, current.run_epoch) != (
@@ -176,6 +234,26 @@ async def recover_external_agent_run(
                 current = await app.session_store.transition_status(
                     session_id, from_statuses={current.status}, to_status=SessionStatus.INTERRUPTED
                 )
+        said = {
+            SessionStatus.COMPLETED: EventType.SESSION_COMPLETED,
+            SessionStatus.FAILED: EventType.SESSION_FAILED,
+        }.get(current.status)
+        if said is not None and not await app.session_store.event_exists(
+            EventQuery(session_id=session_id, event_type=said, limit=1)
+        ):
+            # Its process died between ending the session and saying so.
+            await publish(
+                Event(
+                    id=f"external-crash-ended-{session.instance_id}-{session.run_epoch}",
+                    type=said,
+                    session_id=session_id,
+                    agent_name=session.agent_name,
+                    payload={
+                        "external_agent": True,
+                        "reason": "supervisor_recovered_external_harness",
+                    },
+                )
+            )
         for task in tasks:
             latest = await app.task_store.load_task(task.id)
             if latest is None or latest.status in _SETTLED_TASK_STATUSES:
@@ -197,6 +275,8 @@ async def recover_external_agent_run(
                 await app.task_store.complete_task(task.id, {"session_id": session.id})
             else:
                 await app.task_store.cancel_task(task.id, {"error": "ExternalHarnessAbandoned"})
+        if record is not None and record.directory.exists():
+            await discard_kept_run(app.session_store, session, record)
         return current
 
     result = await join_cleanup(recover())

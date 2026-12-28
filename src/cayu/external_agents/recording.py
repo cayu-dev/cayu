@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
-from collections.abc import Awaitable, Callable
+import logging
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack, aclosing, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import Enum
 from functools import partial
 from hashlib import sha256
 from typing import Any
@@ -25,6 +27,7 @@ from cayu._validation import extract_durable_value_error
 from cayu.applications import CayuApp
 from cayu.budgets.base import (
     BudgetLimit,
+    SessionBudgetStore,
     budget_check_payload,
     budget_limits_for_session,
     events_for_budget_window,
@@ -48,11 +51,13 @@ from cayu.events import Event, EventType
 from cayu.external_agents._authority import (
     RunTask,
     cancel_run_once,
+    despite_a_closing_loop,
     in_a_task_of_its_own,
     register_run,
     release_run,
 )
 from cayu.external_agents._cleanup import ExternalCleanupIncomplete, settle_external_cleanup
+from cayu.external_agents._kept import CliEnd, KeptRun, RunLog, RunRecord, stop_kept_run
 from cayu.external_agents.base import (
     ExternalAgentAdapter,
     ExternalAgentBudgetExceeded,
@@ -72,7 +77,12 @@ from cayu.sessions._invocation_scope import (
 )
 from cayu.sessions._terminal_evidence import INTERRUPTION_REASON_TASK_CANCELLED
 from cayu.sessions.event_queries import EventQuery
-from cayu.sessions.records import Session, SessionIdentity, SessionStatus
+from cayu.sessions.records import (
+    Session,
+    SessionIdentity,
+    SessionStatus,
+    SessionStatusConflict,
+)
 from cayu.sessions.requests import RunRequest, copy_run_request, run_request_with_task_invocation
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.handler_cancellation import (
@@ -81,8 +91,10 @@ from cayu.tasks.handler_cancellation import (
     _enclosing_task_cancelled,
     refuse_model_call_after_task_cancellation,
 )
-from cayu.tasks.records import Task
+from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.worker import complete_managed_task, fail_managed_task
+
+_LOGGER = logging.getLogger(__name__)
 
 # What a session names as its model when the CLI picks one: the session is created before
 # the CLI starts, and a session's model doesn't change afterwards.
@@ -92,15 +104,52 @@ _ACCESS_REVOKED = "External session access was revoked."
 _AUTHORITY_ENDED = "External session execution authority ended."
 
 
+class _Refused(Exception):
+    """An observation that is refused before any store sees it."""
+
+
+def _refusal(exc: Exception) -> str | None:
+    """Why an observation can't be stored at any try, or ``None`` when the store failed."""
+
+    if isinstance(exc, _Refused):
+        return str(exc)
+    if isinstance(exc, UnicodeError):
+        return "invalid_unicode"
+    refused = extract_durable_value_error(exc)
+    if refused is not None:
+        return refused.code
+    # What the session's state doesn't allow says nothing about the record.
+    if isinstance(exc, ValueError) and not isinstance(exc, SessionStatusConflict):
+        return "refused_by_store"
+    return None
+
+
 class ExternalAgentRecorder:
     """Persist bounded, redacted observations and check normal budget scopes."""
 
     def __init__(self, app: CayuApp, session: Session, request: RunRequest) -> None:
         self.app = app
         self.session = session
+        # A kept run is observed again from its start by the controller that rejoins it, so
+        # its observations have ids of their own and those stored already are not repeated.
+        self.kept: KeptRun | None = None
+        self.stored: set[str] = set()
+        # Those this process began to write. One may be stored without the process hearing so.
+        self._begun: set[str] = set()
+        # Usage counts from before it is stored, and as checked once a budget check that began
+        # after that has succeeded. Nothing else moves either number.
+        self._usage_count = self._usage_checked = 0
+        # Usage events that a budget store of its own may not have, though the session does:
+        # they are stored there first, and handed on after that.
+        self._not_handed_on: set[str] = set()
         self.reported_model: str | None = None
         self.seen: dict[str, str] = {}
         self.usage_observed = False
+        # The first refusal, which ends the run. When it is of usage that counts, some of what
+        # was spent is unknown, and ``check_budget`` admits no more work.
+        self.refused: ExternalAgentError | None = None
+        self.usage_refused = False
+        self._receipts: set[str] = set()  # What the gateway reported, not the SDK.
         self.pending_usage: dict[str, Event] = {}
         self.usage_lock = asyncio.Lock()
         self.gateway_usage_authoritative = False
@@ -109,6 +158,8 @@ class ExternalAgentRecorder:
         self.redactor = app._secret_redactor
         self.text_stream = self.redactor.stream_bytes(max_retained_bytes=1024 * 1024)
         self.text_decoder = codecs.getincrementaldecoder("utf-8")()
+        # Text that went through the redaction and isn't stored yet: it goes through once.
+        self._redacted_text: dict[str, str] = {}
         self.limits = (
             *budget_limits_for_session(
                 policy=app.budget_policy,
@@ -141,9 +192,63 @@ class ExternalAgentRecorder:
             raise ValueError("Gateway accounting must be selected before SDK usage is recorded.")
         self.gateway_usage_authoritative = True
 
+    @property
+    def usage_unchecked(self) -> bool:
+        """Whether the budget still has to be checked with usage of this run.
+
+        Every way a run can end asks this before its session leaves ``running``.
+        """
+
+        return self._usage_checked < self._usage_count
+
+    def rejoin(self, kept: KeptRun) -> None:
+        self.kept = kept
+        # The controller before may have stored usage and died before it checked the budget.
+        self._usage_count += 1
+        self.redactor = kept.redactor()
+        self.text_stream = self.redactor.stream_bytes(max_retained_bytes=1024 * 1024)
+
+    def come_after(self, stored: frozenset[str]) -> None:
+        """Take over from the controller that stored these events."""
+
+        self.stored = set(stored)
+        self._not_handed_on |= {name for name in stored if name.startswith("external-usage-")}
+
+    async def _observe(self, event_type: str, payload: dict[str, Any], observed: str) -> None:
+        """Store what the CLI said, unless an earlier controller of a kept run has."""
+
+        if self.kept is None or not self.kept.directories:
+            await self.emit(event_type, payload)
+            return
+        from cayu._validation import canonical_durable_json_bytes
+
+        key = canonical_durable_json_bytes([self.session.id, event_type, observed], "event")
+        event_id = f"external-observed-{sha256(key).hexdigest()}"
+        if event_id in self.stored:
+            return
+
+        async def store() -> None:
+            if event_id not in self._begun or not await self._is_stored(event_id):
+                self._begun.add(event_id)
+                try:
+                    await self._emit(event_type, payload, {"id": event_id})
+                except ValueError:
+                    # What came after the store may have refused it.
+                    if not await self._is_stored(event_id):
+                        raise
+            self.stored.add(event_id)
+
+        await self._whole_write(store)
+
     async def emit(self, event_type: EventType | str, payload: dict[str, Any]) -> Event:
+        return await self._emit(event_type, payload, {})
+
+    async def _emit(
+        self, event_type: EventType | str, payload: dict[str, Any], identity: dict[str, Any]
+    ) -> Event:
         return await self.app.emit_event(
             Event(
+                **identity,
                 type=event_type,
                 session_id=self.session.id,
                 agent_name=self.session.agent_name,
@@ -182,6 +287,8 @@ class ExternalAgentRecorder:
     async def check_budget(self) -> None:
         async with self.usage_lock:
             await self.require_access()
+            if self.usage_refused and self.refused is not None:
+                raise ExternalAgentError(str(self.refused), codes=self.refused.codes)
             if self.pending_usage:
                 raise ExternalAgentError("External run accounting requires reconciliation.")
             current = await self.app.session_store.load(self.session.id)
@@ -192,64 +299,104 @@ class ExternalAgentRecorder:
                 or current.status is not SessionStatus.RUNNING
             ):
                 raise ExternalAgentError("External session no longer has execution authority.")
-            for limit in self.limits:
-                budget_now = self.app._clock()
-                if limit.scope in {"session", "run"}:
-                    events = events_for_budget_window(
-                        await self.app.session_store.load_events(self.session.id),
-                        limit.window,
-                        now=budget_now,
-                    )
-                else:
-                    events = await self.app.budget_store.load_events_for_budget(
-                        scope=limit.scope, key=limit.key, window=limit.window
-                    )
-                cost = await self.app._policy_prices.cost(
-                    limit,
-                    partial(self._cost, limit, events),
-                    provider_name=self.session.provider_name,
-                    model=self.model,
-                    billing_identity_state=UNRESOLVED_BILLING_IDENTITY,
-                    effective_at=budget_now,
+            await self._judge()
+
+    async def check_usage_at_the_end(self) -> None:
+        """Check the budget with usage of a run that ends without having checked it.
+
+        The run is ending for another reason, which stays the reason. This only publishes
+        what the limits say.
+        """
+
+        if self.usage_unchecked:
+            async with self.usage_lock:
+                try:
+                    await self._judge()
+                except ExternalAgentBudgetExceeded:
+                    pass
+                except Exception:
+                    # The session of a kept run stays open for this: the next process that has
+                    # it checks again. Any other run ends here, as well as it can.
+                    if self.kept is None or not self.kept.directories:
+                        return
+                    raise
+
+    async def _hand_usage_on(self) -> None:
+        """See that a budget store of its own has all usage of this run.
+
+        It takes an event it has already without counting it again.
+        """
+
+        if type(self.app.budget_store) is not SessionBudgetStore:
+            for event_id in tuple(self._not_handed_on):
+                for record in await self.app.session_store.query_events(
+                    EventQuery(session_id=self.session.id, event_id=event_id, limit=1)
+                ):
+                    await self.app.budget_store.append_event(record.event)
+                self._not_handed_on.discard(event_id)
+
+    async def _judge(self) -> None:
+        # Under ``usage_lock``, as is all usage that is stored.
+        checking, exceeded = self._usage_count, False
+        for limit in self.limits:
+            budget_now = self.app._clock()
+            if limit.scope in {"session", "run"}:
+                events = events_for_budget_window(
+                    await self.app.session_store.load_events(self.session.id),
+                    limit.window,
+                    now=budget_now,
                 )
-                check = cost.check(
-                    limit,
-                    provider_name=self.session.provider_name,
-                    model=self.model,
-                    billing_identity_state=UNRESOLVED_BILLING_IDENTITY,
-                    effective_at=budget_now,
+            else:
+                await self._hand_usage_on()
+                events = await self.app.budget_store.load_events_for_budget(
+                    scope=limit.scope, key=limit.key, window=limit.window
                 )
-                await self.emit(EventType.BUDGET_CHECKED, budget_check_payload(check))
-                if check.limit_reached and check.action == "notify":
-                    since, until = limit.window.bounds(now=budget_now)
-                    if not await self.app.session_store.event_exists(
-                        EventQuery(
-                            session_id=self.session.id
-                            if limit.scope in {"session", "run"}
-                            else None,
-                            agent_name=limit.key if limit.scope == "agent" else None,
-                            causal_budget_id=limit.key if limit.scope == "causal" else None,
-                            event_type=EventType.BUDGET_LIMIT_REACHED,
-                            budget_limit_id=check.budget_limit_id,
-                            since=since,
-                            until=until,
-                            limit=1,
-                        )
-                    ):
-                        await self.emit(EventType.BUDGET_LIMIT_REACHED, budget_check_payload(check))
-                if check.limit_reached and check.action == "interrupt":
-                    self.budget_exhausted = True
-                    raise ExternalAgentBudgetExceeded(
-                        "External agent budget cannot admit more work."
+            cost = await self.app._policy_prices.cost(
+                limit,
+                partial(self._cost, limit, events),
+                provider_name=self.session.provider_name,
+                model=self.model,
+                billing_identity_state=UNRESOLVED_BILLING_IDENTITY,
+                effective_at=budget_now,
+            )
+            check = cost.check(
+                limit,
+                provider_name=self.session.provider_name,
+                model=self.model,
+                billing_identity_state=UNRESOLVED_BILLING_IDENTITY,
+                effective_at=budget_now,
+            )
+            await self.emit(EventType.BUDGET_CHECKED, budget_check_payload(check))
+            if check.limit_reached and check.action == "notify":
+                since, until = limit.window.bounds(now=budget_now)
+                if not await self.app.session_store.event_exists(
+                    EventQuery(
+                        session_id=self.session.id if limit.scope in {"session", "run"} else None,
+                        agent_name=limit.key if limit.scope == "agent" else None,
+                        causal_budget_id=limit.key if limit.scope == "causal" else None,
+                        event_type=EventType.BUDGET_LIMIT_REACHED,
+                        budget_limit_id=check.budget_limit_id,
+                        since=since,
+                        until=until,
+                        limit=1,
                     )
+                ):
+                    await self.emit(EventType.BUDGET_LIMIT_REACHED, budget_check_payload(check))
+            # A later limit may be one that only notifies: nobody checks it after this.
+            exceeded = exceeded or (check.limit_reached and check.action == "interrupt")
+        self._usage_checked = checking
+        if exceeded:
+            self.budget_exhausted = True
+            raise ExternalAgentBudgetExceeded("External agent budget cannot admit more work.")
 
     async def record_model_usage(self, observation: ExternalAgentEvent) -> None:
         """Settle an already admitted gateway call even after SDK quota exhaustion."""
         if observation.kind != "usage":
             raise ValueError("Model accounting requires a usage observation.")
+        self._receipts.add(observation.id)
         await self.record(observation, check_after=False)
 
-    async def _record_raw(self, event: dict[str, Any]) -> None:
+    async def _record_raw(self, event: dict[str, Any], observed: str) -> None:
         """Store one of the CLI's own events, or a note of the one that can't be stored."""
 
         self.raw_seen = True
@@ -257,7 +404,7 @@ class ExternalAgentRecorder:
             # CLIs nest JSON in strings (a tool call's arguments), where a secret's
             # quotes, backslashes and newlines are escaped.
             safe = self.redactor.with_python_repr_forms().redact_json(event)
-            await self.emit("custom.external_agent.raw", {"event": safe})
+            await self._observe("custom.external_agent.raw", {"event": safe}, observed)
             return
         except ValueError as exc:
             # Larger than a stored event may be, or text no store keeps (a NUL byte).
@@ -266,7 +413,7 @@ class ExternalAgentRecorder:
                 raise
             size = len(json.dumps(event, ensure_ascii=True))
             omitted = {"reason": refused.code, "bytes": size}
-        await self.emit("custom.external_agent.raw", {"omitted": omitted})
+        await self._observe("custom.external_agent.raw", {"omitted": omitted}, observed)
 
     def _usage_metrics(self, observation: ExternalAgentEvent) -> dict[str, Any]:
         """The event's normalized usage, when a reader couldn't tell it from the raw usage."""
@@ -289,10 +436,58 @@ class ExternalAgentRecorder:
         *,
         check_after: bool = True,
     ) -> None:
+        """Store what the CLI said, or say in the session what is refused and why.
+
+        A refusal is for what the record says, so it comes at every other try too, and raises
+        ``ExternalAgentError``. Any other error is the store's, which may take it later.
+        """
+
+        counted = self._usage_count
+        try:
+            await self._record(observation)
+        except Exception as exc:
+            reason = _refusal(exc)
+            if reason is None:
+                raise
+            refused = self._refuse(observation.kind, observation.id, reason)
+            with suppress(ValueError):
+                await self.miss(observation, reason)
+            raise refused from None
+        if check_after and self._usage_count > counted:
+            await self.check_budget()
+
+    def _refuse(self, kind: str, observation_id: str, reason: str) -> ExternalAgentError:
+        refused = ExternalAgentError(
+            f"The CLI's {kind} can't be stored ({reason}).",
+            codes={"observation": kind, "reason": reason},
+        )
+        self.refused = self.refused or refused
+        if kind == "usage":
+            self.pending_usage.pop(observation_id, None)
+            # Beside a gateway's receipts, what the SDK reports adds nothing to the spend.
+            if not self.gateway_usage_authoritative or observation_id in self._receipts:
+                self.usage_refused = True
+        return refused
+
+    async def miss(self, observation: ExternalAgentEvent, reason: str) -> None:
+        """Say in the session, in its place, that something the CLI said isn't in it."""
+
+        name = observation.id if observation.id.isascii() and observation.id.isprintable() else ""
+        await self._observe(
+            "custom.external_agent.not_stored",
+            {
+                "observation": observation.kind,
+                "reason": reason,
+                "id": self.redactor.redact_text(name)[:256],
+            },
+            observation.id,
+        )
+
+    async def _record(self, observation: ExternalAgentEvent) -> None:
         from cayu._validation import canonical_durable_json_bytes
 
         if observation.kind == "raw":
-            await self._record_raw(observation.payload["event"])
+            await self._record_raw(observation.payload["event"], observation.id)
             return
         if observation.model is not None:
             # A guest names the model it reports.
@@ -308,17 +503,24 @@ class ExternalAgentRecorder:
             "external observation",
         )
         if len(material) > 8 * 1024 * 1024:
-            raise ExternalAgentError("External observation exceeds its size limit.")
+            raise _Refused("too_large")
         digest = sha256(material).hexdigest()
         previous = self.seen.get(observation.id)
         if previous is not None:
             if previous != digest:
-                raise ExternalAgentError("Conflicting external observation identity.")
+                raise _Refused("conflicting_identity")
             return
         if observation.kind == "usage":
+            usage_id = (
+                f"external-usage-{sha256((self.session.id + observation.id).encode()).hexdigest()}"
+            )
+            if usage_id in self.stored:
+                self.seen[observation.id] = digest
+                self.usage_observed = True
+                return
             async with self.usage_lock:
                 event = self.pending_usage.get(observation.id) or Event(
-                    id=f"external-usage-{sha256((self.session.id + observation.id).encode()).hexdigest()}",
+                    id=usage_id,
                     type=EventType.MODEL_COMPLETED,
                     session_id=self.session.id,
                     agent_name=self.session.agent_name,
@@ -330,17 +532,18 @@ class ExternalAgentRecorder:
                         **self._usage_metrics(observation),
                     },
                 )
-                self.pending_usage[observation.id] = event
+                self._usage_count += 1
                 await self._store_usage(observation.id, event)
                 self.seen[observation.id] = digest
-            if check_after:
-                await self.check_budget()
         elif observation.kind == "text":
-            safe = self.text_decoder.decode(
-                self.text_stream.feed(observation.payload["text"].encode())
-            )
+            safe = self._redacted_text.get(observation.id)
+            if safe is None:
+                safe = self._redacted_text[observation.id] = self.text_decoder.decode(
+                    self.text_stream.feed(observation.payload["text"].encode())
+                )
             if safe:
-                await self.emit("custom.external_agent.text", {"text": safe})
+                await self._observe("custom.external_agent.text", {"text": safe}, observation.id)
+            del self._redacted_text[observation.id]
         elif observation.kind in {"tool_call", "tool_result"}:
             # SDK observations have no native publication contract. Exact
             # arguments and results belong to the governed bridge's policy and
@@ -365,28 +568,56 @@ class ExternalAgentRecorder:
                     summary[key] = self.redactor.redact_text(value)[:256]
             if type(observation.payload.get("is_error")) is bool:
                 summary["is_error"] = observation.payload["is_error"]
-            await self.emit(f"custom.external_agent.{observation.kind}", summary)
+            await self._observe(
+                f"custom.external_agent.{observation.kind}", summary, observation.id
+            )
         elif observation.kind == "model":
             reported = self.redactor.redact_text(observation.payload["model"])
             self.reported_model = reported
-            await self.emit("custom.external_agent.model", {"model": reported})
+            await self._observe("custom.external_agent.model", {"model": reported}, observation.id)
         else:
-            await self.emit(f"custom.external_agent.{observation.kind}", observation.payload)
+            await self._observe(
+                f"custom.external_agent.{observation.kind}", observation.payload, observation.id
+            )
 
         self.seen[observation.id] = digest
 
-    async def settle_usage(self) -> None:
+    async def settle_usage(self, *, ending: bool = False) -> None:
         async with self.usage_lock:
             for observation_id, event in tuple(self.pending_usage.items()):
-                await self._store_usage(observation_id, event)
+                try:
+                    await self._store_usage(observation_id, event)
+                except Exception as exc:
+                    reason = _refusal(exc)
+                    if not ending or reason is None:
+                        raise
+                    self._refuse("usage", observation_id, reason)
 
     async def _store_usage(self, observation_id: str, event: Event) -> None:
         async def store() -> None:
-            await self.app.emit_event(event)
+            self._not_handed_on.add(event.id)
+            # One that is pending already may have been stored without this process hearing so.
+            if observation_id not in self.pending_usage or not await self._is_stored(event.id):
+                self.pending_usage[observation_id] = event
+                try:
+                    await self.app.emit_event(event)
+                except ValueError:
+                    if not await self._is_stored(event.id):
+                        raise
             self.pending_usage.pop(observation_id)
+            # A stop of the run is raised after this write, so the caller may not note it.
+            self.stored.add(event.id)
             self.usage_observed = True
 
-        # A stop that lands in the write must not leave the event both stored and pending.
+        await self._whole_write(store)
+
+    async def _is_stored(self, event_id: str) -> bool:
+        return await self.app.session_store.event_exists(
+            EventQuery(session_id=self.session.id, event_id=event_id, limit=1)
+        )
+
+    async def _whole_write(self, store: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        # A stop that lands in the write must not leave the event both stored and unknown.
         # It is raised after the write and not sent again, so the adapter's cleanup runs whole.
         write = asyncio.create_task(store())
         await join_tasks((write,))
@@ -395,7 +626,62 @@ class ExternalAgentRecorder:
     async def finish_text(self) -> None:
         safe = self.text_decoder.decode(self.text_stream.finish_complete(), final=True)
         if safe:
-            await self.emit("custom.external_agent.text", {"text": safe})
+            await self._observe("custom.external_agent.text", {"text": safe}, "runtime:end")
+
+
+@dataclass
+class RejoinedRun:
+    """A kept run this process has taken over: its session at the new epoch, and its task."""
+
+    record: RunRecord
+    kept: KeptRun
+    task: Task
+    # What the log held when this process first looked, before it did anything to the CLI.
+    found: RunLog | None = None
+    # Whether the CLI's part was over by then, or its time was up: there is only a log to read.
+    over: bool = False
+    # What it holds now that the CLI has ended.
+    last: RunLog | None = None
+
+    def look(self) -> None:
+        if self.found is None:
+            late = self.record.deadline.expired
+            found = self.record.log()
+            self.over, self.found = late or found.ended is not None, found
+
+    def look_again(self) -> None:
+        if self.found is not None:
+            self.last = self.found if self.found.ended is not None else self.record.log()
+
+    @property
+    def ended_before(self) -> bool:
+        return self.found is not None and self.found.ended is not None
+
+    @property
+    def known(self) -> bool:
+        """Whether the CLI came to its own end, so that nothing it used is missing."""
+
+        return self.ended_before or (self.last is not None and self.last.ended is CliEnd.ITSELF)
+
+    @property
+    def overran(self) -> bool:
+        """Whether a CLI whose part was over had been stopped at the deadline, unanswered."""
+
+        last = self.last or self.found
+        if not self.over or last is None or last.answered:
+            return False
+        if self.ended_before:
+            return last.ended is CliEnd.DEADLINE
+        # Its time was up and the keeper about to stop it, so this process may have done it.
+        return last.ended is not CliEnd.ITSELF
+
+
+class _Ending(Enum):
+    """What becomes of a run's CLI, session and files. ``finally`` only carries it out."""
+
+    KEPT = "left as it is, for the next process that rejoins or recovers it"
+    SETTLED = "its CLI is stopped, its session has ended and its files go"
+    FINISHED = "it completed, and its files go"
 
 
 async def _settle_task(
@@ -514,17 +800,27 @@ async def _run_external_agent(
     prompt: str,
     output_schema: dict[str, Any] | None,
     authorize: Callable[[str, dict[str, Any], str], Awaitable[bool]] | None,
+    rejoined: RejoinedRun | None = None,
 ) -> ExternalAgentResult:
     assert app.task_store is not None
     implicit_task = request.task_id is None
     task_id = request.task_id or str(uuid4())
-    session_id = str(uuid4())
+    session_id = str(uuid4()) if rejoined is None else rejoined.kept.session.id
     request = request.model_copy(update={"task_id": task_id, "session_id": session_id})
     session: Session | None = None
     recorder: ExternalAgentRecorder | None = None
     attached: Task | None = None
     monitor: asyncio.Task[None] | None = None
-    launched = False
+    # The CLI of a run that is rejoined has its prompt already, and may have used the model.
+    launched = rejoined is not None
+    result_id: str | None = None
+    released = False
+    # Whether a rejoined run has stored all usage that its log held when it looked, whether that
+    # led up to a result, and whether it has read the log to its end.
+    booked = answered = all_read = False
+    # Until its end is stored, the run and its files are there for another process.
+    ending = _Ending.KEPT
+    kept: KeptRun | None = None
     authority = None
     access = AsyncExitStack()
     owner = asyncio.current_task()
@@ -574,127 +870,299 @@ async def _run_external_agent(
             await asyncio.gather(monitor, return_exceptions=True)
             monitor = None
 
+    async def release() -> None:
+        nonlocal released
+        if released:
+            return
+        await stop_monitor()
+        if session is not None:
+            await app._session_control.execution_presence.stop_and_wait(
+                session_id, run_epoch=session.run_epoch
+            )
+        released = True
+
+    def expired() -> bool:
+        if rejoined is not None and rejoined.over:
+            # The time since the CLI ended isn't its own.
+            return rejoined.overran
+        return request.execution_deadline.expired
+
+    async def rejoinable_again(failure: BaseException) -> bool:
+        """Whether a failed rejoin leaves the run as it is, for the next one.
+
+        Nobody spoke to the CLI yet, so what went wrong here needn't cost its work. A stop
+        chooses otherwise, also one that comes while this looks.
+        """
+
+        def may_stay() -> bool:
+            return (
+                rejoined is not None
+                and isinstance(failure, Exception)
+                and not isinstance(failure, ResourceAccessDenied)
+                and run.own_stop is None
+                and not run.caller_cancelled
+                and not _enclosing_task_cancellation_requested()
+                and (rejoined.over or not booked or not request.execution_deadline.expired)
+                and not (recorder is not None and (recorder.budget_exhausted or recorder.refused))
+                and not rejoined.kept.joined
+            )
+
+        if not may_stay():
+            return False
+        with suppress(Exception):
+            await release()
+        try:
+            current = await app.session_store.load(session_id)
+        except Exception:
+            return may_stay()  # Then its end couldn't be stored either.
+        return (
+            may_stay()
+            and session is not None
+            and current is not None
+            and current.instance_id == session.instance_id
+            and current.run_epoch == session.run_epoch
+            and current.status is SessionStatus.RUNNING
+        )
+
+    async def stop_rejoined(run: RejoinedRun) -> bool:
+        """Stop the CLI, which runs whether the adapter came to own it or not."""
+
+        try:
+            await despite_a_closing_loop(
+                lambda: stop_kept_run(run.record, run.kept.session.run_epoch)
+            )
+        except Exception:
+            return False
+        return True
+
+    def new_context(kept: KeptRun | None) -> ExternalAgentContext:
+        assert session is not None
+        recorded = recorder
+        assert recorded is not None
+        return ExternalAgentContext(
+            session.id,
+            prompt,
+            request.execution_deadline,
+            output_schema,
+            authorize,
+            recorded.check_budget,
+            recorded.protect_secret,
+            lambda value: recorded.redactor.redact_json(value) != value,
+            recorded.record_model_usage,
+            recorded.claim_model_usage,
+            kept=kept,
+        )
+
+    async def come_after(recorder: ExternalAgentRecorder) -> None:
+        if not recorder.stored:
+            events = await app.session_store.load_events(session_id)
+            recorder.come_after(frozenset(event.id for event in events))
+
+    async def store_log(
+        run: RejoinedRun, recorder: ExternalAgentRecorder, *, ending: bool = False
+    ) -> None:
+        """Store everything that the log holds and the session doesn't, in its order.
+
+        It has happened, whatever becomes of the run, and the log goes with the run. This
+        asks nobody anything, and can be done again after it was interrupted.
+
+        When a store fails, the log stays for another try. A run that is ``ending`` waits
+        for that only with its usage: anything else that fails twice is named as missing.
+        """
+
+        nonlocal answered
+        await come_after(recorder)
+        context = new_context(replace(run.kept, reading=True))
+        store_failed = False
+        try:
+            async with aclosing(adapter.stream(context)) as stream:
+                async for observation in stream:
+                    if observation.kind == "process_exit":
+                        continue  # Of the program that read the log, not of the CLI.
+                    for again in (ending and observation.kind != "usage", False):
+                        try:
+                            await recorder.record(observation, check_after=False)
+                        except ExternalAgentError:
+                            pass  # The session says that it is missing.
+                        except Exception:
+                            if again:
+                                continue
+                            if not ending or observation.kind == "usage":
+                                store_failed = True
+                                raise
+                            with suppress(Exception):
+                                await recorder.miss(observation, "store_failed")
+                        break
+                    answered = answered or observation.kind == "result"
+        except ExternalAgentError:
+            pass  # As the CLI ended, or the log holds what the adapter refuses each time.
+        except Exception:
+            # An exit is reported like this too. Otherwise the log stays, for another try.
+            if store_failed or not run.kept.was_read:
+                raise
+
     try:
-        async with execution_deadline_scope(request.execution_deadline):
-            request.execution_deadline.require_admission("external session setup")
-            if implicit_task:
-                await app.create_task(
-                    TaskCreate(
-                        task_id=task_id,
-                        session_id=session_id,
-                        type="external_agent",
-                        input={"agent": adapter.name},
-                    )
+        async with (
+            # A rejoined run first stores what was spent, also when its time is up.
+            AsyncExitStack() as time_limit
+        ):
+            if rejoined is None:
+                await time_limit.enter_async_context(
+                    execution_deadline_scope(request.execution_deadline)
                 )
-            task = await app.task_store.load_task(task_id)
-            if task is not None and (
-                task.retry_series is not None or task.work_contract is not None
-            ):
-                raise ValueError(
-                    "External agents require an ordinary task without a retry series or work contract."
-                )
-            snapshot = await app.task_store.load_invocation_snapshot(task_id)
-            if snapshot is None:
-                raise ValueError("External task does not exist.")
-            request = run_request_with_task_invocation(request, snapshot)
-            request = request.model_copy(
-                update={"labels": request.labels or dict(snapshot.invocation.access_labels)}
-            )
-            if snapshot.invocation.resource_access is not None:
-                await access.enter_async_context(
-                    execution_access(
-                        snapshot.invocation.resource_access,
-                        app.resource_access_policy,
-                        request.labels,
-                        store=app.session_store,
-                        session_id=session_id,
-                    )
-                )
-            # Persist only protected input; the original prompt stays in the owned SDK call.
-            persisted = request.model_copy(
-                update={
-                    "messages": [
-                        Message.model_validate(
-                            app._secret_redactor.redact_json(message.model_dump(mode="json"))
+                request.execution_deadline.require_admission("external session setup")
+                if implicit_task:
+                    await app.create_task(
+                        TaskCreate(
+                            task_id=task_id,
+                            session_id=session_id,
+                            type="external_agent",
+                            input={"agent": adapter.name},
                         )
-                        for message in (request.messages or [Message.text("user", prompt)])
-                    ],
-                    "metadata": app._secret_redactor.redact_json(request.metadata),
-                }
-            )
-            session = await app.session_store.create(
-                persisted,
-                identity=SessionIdentity(
-                    provider_name=adapter.provider_name,
-                    model=adapter.model or CLI_DEFAULT_MODEL,
-                    runtime_name="external_agent",
-                ),
-            )
-            session = await app.session_store.transition_status(
-                session_id, from_statuses={SessionStatus.PENDING}, to_status=SessionStatus.RUNNING
-            )
+                    )
+                task = await app.task_store.load_task(task_id)
+                if task is not None and (
+                    task.retry_series is not None or task.work_contract is not None
+                ):
+                    raise ValueError(
+                        "External agents require an ordinary task without a retry series or work contract."
+                    )
+                snapshot = await app.task_store.load_invocation_snapshot(task_id)
+                if snapshot is None:
+                    raise ValueError("External task does not exist.")
+                request = run_request_with_task_invocation(request, snapshot)
+                request = request.model_copy(
+                    update={"labels": request.labels or dict(snapshot.invocation.access_labels)}
+                )
+                if snapshot.invocation.resource_access is not None:
+                    await access.enter_async_context(
+                        execution_access(
+                            snapshot.invocation.resource_access,
+                            app.resource_access_policy,
+                            request.labels,
+                            store=app.session_store,
+                            session_id=session_id,
+                        )
+                    )
+                # Persist only protected input; the original prompt stays in the owned SDK call.
+                persisted = request.model_copy(
+                    update={
+                        "messages": [
+                            Message.model_validate(
+                                app._secret_redactor.redact_json(message.model_dump(mode="json"))
+                            )
+                            for message in (request.messages or [Message.text("user", prompt)])
+                        ],
+                        "metadata": app._secret_redactor.redact_json(request.metadata),
+                    }
+                )
+                session = await app.session_store.create(
+                    persisted,
+                    identity=SessionIdentity(
+                        provider_name=adapter.provider_name,
+                        model=adapter.model or CLI_DEFAULT_MODEL,
+                        runtime_name="external_agent",
+                    ),
+                )
+                session = await app.session_store.transition_status(
+                    session_id,
+                    from_statuses={SessionStatus.PENDING},
+                    to_status=SessionStatus.RUNNING,
+                )
+            else:
+                session, attached = rejoined.kept.session, rejoined.task
             _activate_owned_session_run_fence(session)
             app._session_control.register_active_control_task(session_id, owner)
             monitor = asyncio.create_task(observe_interrupt())
             recorder = ExternalAgentRecorder(app, session, request)
-            attached = await app._session_tasks.start_task(
-                task_id=task_id,
-                session=session,
-                worker_id=request.task_worker_id,
-                lease_expires_at=request.task_lease_expires_at,
-            )
+            if rejoined is not None:
+                kept = rejoined.kept
+                recorder.rejoin(kept)
+                run.heed()
+            else:
+                if request.task_worker_id is None:
+                    kept = recorder.kept = KeptRun(
+                        session,
+                        request.budget_limits,
+                        lambda: recorder.gateway_usage_authoritative,
+                        lambda: recorder.redactor,
+                    )
+                attached = await app._session_tasks.start_task(
+                    task_id=task_id,
+                    session=session,
+                    worker_id=request.task_worker_id,
+                    lease_expires_at=request.task_lease_expires_at,
+                )
+            assert attached is not None
             await app._session_control.execution_presence.ensure(session, task_id=attached.id)
-            await recorder.emit(EventType.SESSION_STARTED, {"external_agent": adapter.name})
-            await recorder.emit(EventType.TASK_STARTED, {"task_id": attached.id})
+            if rejoined is None:
+                await recorder.emit(EventType.SESSION_STARTED, {"external_agent": adapter.name})
+                await recorder.emit(EventType.TASK_STARTED, {"task_id": attached.id})
+            else:
+                if session.invocation.resource_access is not None:
+                    await access.enter_async_context(
+                        execution_access(
+                            session.invocation.resource_access,
+                            app.resource_access_policy,
+                            session.labels,
+                            store=app.session_store,
+                            session_id=session_id,
+                        )
+                    )
+                await come_after(recorder)
+                await recorder.emit(
+                    "custom.external_agent.rejoined", {"external_agent": adapter.name}
+                )
             output: Any = None
-            completed = False
-            context = ExternalAgentContext(
-                session.id,
-                prompt,
-                request.execution_deadline,
-                output_schema,
-                authorize,
-                recorder.check_budget,
-                recorder.protect_secret,
-                lambda value: recorder.redactor.redact_json(value) != value,
-                recorder.record_model_usage,
-                recorder.claim_model_usage,
-            )
+            context = new_context(kept)
             authority = register_run(app, session, context, request.budget_limits)
-            async with execution_deadline_scope(request.execution_deadline):
+            if rejoined is None:
                 request.execution_deadline.require_admission("external agent launch")
                 await recorder.check_budget()
+            else:
+                rejoined.look()
+                await run.whole(store_log(rejoined, recorder))
+                booked = True
+                run.heed()
+                if recorder.refused is not None:
+                    # No other try stores it, and the CLI must not go on until one has failed.
+                    launched = True
+                    raise recorder.refused
+                if not rejoined.over:
+                    await time_limit.enter_async_context(
+                        execution_deadline_scope(request.execution_deadline)
+                    )
+                    await recorder.check_budget()
+            if rejoined is None or not rejoined.over:
                 await refuse_model_call_after_task_cancellation()
-                launched = True
-                async with aclosing(adapter.stream(context)) as stream:
-                    async for observation in stream:
-                        # A raw event repeats what the CLI already did; it admits no work.
-                        if recorder.gateway_usage_authoritative and observation.kind != "raw":
-                            await recorder.check_budget()
-                            if (
-                                observation.kind == "usage"
-                                and observation.payload.get("cost_status") != "reported"
-                            ):
-                                continue
-                        already_recorded = observation.id in recorder.seen
-                        await recorder.record(observation)
-                        if observation.kind == "result" and not already_recorded:
-                            if completed:
-                                raise ExternalAgentError(
-                                    "External adapter returned multiple results."
-                                )
-                            completed = True
-                            output = recorder.redactor.redact_json(
-                                observation.payload.get("output")
-                            )
-                if not completed:
-                    raise ExternalAgentError("External adapter exited without a result.")
+            launched = True
+            async with aclosing(adapter.stream(context)) as stream:
+                async for observation in stream:
+                    # A raw event repeats what the CLI already did; it admits no work.
+                    if recorder.gateway_usage_authoritative and observation.kind != "raw":
+                        await recorder.check_budget()
+                        if (
+                            observation.kind == "usage"
+                            and observation.payload.get("cost_status") != "reported"
+                        ):
+                            continue
+                    await recorder.record(observation)
+                    if observation.kind == "result" and observation.id != result_id:
+                        if result_id is not None:
+                            raise ExternalAgentError("External adapter returned multiple results.")
+                        result_id = observation.id
+                        output = recorder.redactor.redact_json(observation.payload.get("output"))
+            all_read = True
+            if result_id is None:
+                raise ExternalAgentError("External adapter exited without a result.")
             await recorder.settle_usage()
             if context.pending_model_usage:
                 raise ExternalAgentError("External run accounting requires reconciliation.")
             if not recorder.usage_observed:
                 await recorder.record(ExternalAgentEvent("usage", {}, "runtime:missing-usage"))
             await recorder.finish_text()
+            if recorder.usage_unchecked:
+                await recorder.check_budget()
             if output_schema is not None:
                 Draft202012Validator(output_schema).validate(output)
             await join_cleanup(stop_monitor())
@@ -703,14 +1171,16 @@ async def _run_external_agent(
                 # the observer looks. Either way the run ends as one that was stopped.
                 raise ExternalAgentError(_TASK_STOPPED)
         run.ending = True
-        await app.session_store.append_transcript_messages(
-            session.id, [Message.text("assistant", str(app._secret_redactor.redact_json(output)))]
-        )
+        answer = Message.text("assistant", str(app._secret_redactor.redact_json(output)))
+        # The controller before this one may have died just after writing it.
+        if rejoined is None or answer not in (await app.session_store.load_transcript(session.id)):
+            await app.session_store.append_transcript_messages(session.id, [answer])
         await app.session_store.transition_status(
             session.id, from_statuses={SessionStatus.RUNNING}, to_status=SessionStatus.COMPLETED
         )
         await recorder.emit(EventType.SESSION_COMPLETED, {"external_agent": adapter.name})
         await _settle_task(app, attached, request, error=None)
+        ending = _Ending.FINISHED
         return ExternalAgentResult(session.id, attached.id, output)
     except BaseException as failure:
         run.ending = True
@@ -718,6 +1188,21 @@ async def _run_external_agent(
         # has nobody above it who waits for it.
         consume_pending_task_cancellation()
         await absorb_consumed_cancellation_delivery()
+        # From here on it isn't interrupted: a stop that comes is noted, and the caller gets
+        # its cancellation when the run has ended.
+        if await rejoinable_again(failure):
+            raise ValueError(
+                f"The run couldn't be rejoined ({type(failure).__name__}). Its CLI and log were "
+                "left alone: try again, or settle it with recover_external_agent_run."
+            ) from None
+        cli_stopped = True
+        if rejoined is not None:
+            with suppress(Exception):
+                rejoined.look()
+            if not isinstance(failure, ExternalCleanupIncomplete):
+                cli_stopped = await stop_rejoined(rejoined)
+            with suppress(Exception):
+                rejoined.look_again()
         if isinstance(failure, ExternalCleanupIncomplete) and authority is not None:
             if recorder is not None:
                 with suppress(Exception):
@@ -725,7 +1210,7 @@ async def _run_external_agent(
                         "custom.external_agent.cleanup_pending", {"external_agent": True}
                     )
             await settle_external_cleanup(failure, authority.quiesced)
-            if request.execution_deadline.expired:
+            if expired():
                 failure = ExecutionDeadlineExceeded(request.execution_deadline, "cleanup")
                 failure.__dict__["execution_deadline"] = request.execution_deadline.inspection()
         # Whatever the adapter made of it, a stop that was sent by now is what ended the run.
@@ -750,21 +1235,21 @@ async def _run_external_agent(
             # before our own terminal transition can look like lost authority.
             await stop_monitor()
             if recorder is not None:
-                await recorder.settle_usage()
+                await recorder.settle_usage(ending=True)
             assert app.task_store is not None
-            expired = request.execution_deadline.expired
+            overran = expired()
             error: dict[str, Any] = {
-                "error": "ExecutionDeadlineExceeded" if expired else type(exc).__name__,
+                "error": "ExecutionDeadlineExceeded" if overran else type(exc).__name__,
                 "external_agent": adapter.name,
             }
-            codes = exc.codes if isinstance(exc, ExternalAgentError) and not expired else {}
+            codes = exc.codes if isinstance(exc, ExternalAgentError) and not overran else {}
             if codes:
                 error["codes"] = codes
             if task_stopped and _enclosing_task_cancelled():
                 error["reason"] = INTERRUPTION_REASON_TASK_CANCELLED
             current = await app.session_store.load(session_id)
             operator_interrupted = (
-                not expired
+                not overran
                 and session is not None
                 and current is not None
                 and current.instance_id == session.instance_id
@@ -772,14 +1257,41 @@ async def _run_external_agent(
                 and current.status is SessionStatus.INTERRUPTING
             )
             if current is not None and current.status is SessionStatus.COMPLETED:
+                if recorder is not None and not await app.session_store.event_exists(
+                    EventQuery(
+                        session_id=session_id, event_type=EventType.SESSION_COMPLETED, limit=1
+                    )
+                ):
+                    await recorder.emit(
+                        EventType.SESSION_COMPLETED, {"external_agent": adapter.name}
+                    )
                 if attached is not None:
-                    await _settle_task(app, attached, request, error=None)
+                    # What stopped the run may have come just after this was stored.
+                    now = await app.task_store.load_task(attached.id)
+                    if now is None or now.status is not TaskStatus.COMPLETED:
+                        await _settle_task(app, attached, request, error=None)
                 return
+            if (
+                recorder is not None
+                and session is not None
+                and current is not None
+                and current.instance_id == session.instance_id
+                and current.run_epoch == session.run_epoch
+            ):
+                if (
+                    rejoined is not None
+                    and cli_stopped
+                    and not (all_read or (booked and rejoined.ended_before))
+                ):
+                    await despite_a_closing_loop(
+                        partial(store_log, rejoined, recorder, ending=True)
+                    )
+                await recorder.check_usage_at_the_end()
             cancelled = (
                 operator_interrupted
                 or task_stopped
                 or (
-                    not expired
+                    not overran
                     and own_stop != _ACCESS_REVOKED
                     and (stopped or run.caller_cancelled)
                 )
@@ -796,7 +1308,11 @@ async def _run_external_agent(
                 )
             if recorder is not None:
                 recorder.text_stream.abort()
-                if launched and not recorder.gateway_usage_authoritative:
+                if recorder.usage_refused or (
+                    launched
+                    and not recorder.gateway_usage_authoritative
+                    and not (answered and rejoined is not None and rejoined.known)
+                ):
                     # An interrupted loop may have incurred an unreported call,
                     # even if earlier steps supplied complete usage.
                     await recorder.emit(
@@ -853,7 +1369,18 @@ async def _run_external_agent(
 
         try:
             await settle()
+            if cli_stopped:
+                ending = _Ending.SETTLED
         except BaseException as settlement_error:
+            if kept is not None and ending is _Ending.KEPT:
+                _LOGGER.warning(
+                    "A kept run couldn't be settled, and nothing tries again by itself: "
+                    "session_id=%s error_type=%s. Its log is still there. Call "
+                    "rejoin_external_agent_run while its session is running, or else "
+                    "recover_external_agent_run.",
+                    session_id,
+                    type(settlement_error).__name__,
+                )
             if not stopped:
                 raise ExternalAgentError(
                     f"External cleanup failed ({type(settlement_error).__name__})."
@@ -875,14 +1402,6 @@ async def _run_external_agent(
             raise failure from None
         raise ExternalAgentError(f"External harness failed ({type(failure).__name__}).") from None
     finally:
-
-        async def release() -> None:
-            await stop_monitor()
-            if session is not None:
-                await app._session_control.execution_presence.stop_and_wait(
-                    session_id, run_epoch=session.run_epoch
-                )
-
         try:
             await join_cleanup(release())
         finally:
@@ -890,3 +1409,16 @@ async def _run_external_agent(
             _deactivate_session_run_fence(session_id)
             release_run(app, session_id)
             await access.aclose()
+            if kept is not None:
+                try:
+                    if ending is not _Ending.KEPT:
+                        await kept.discard(app.session_store)
+                except Exception as exc:
+                    # The run has ended all the same. Recovering it deletes them.
+                    _LOGGER.warning(
+                        "The files of a kept run were left behind: session_id=%s error_type=%s",
+                        session_id,
+                        type(exc).__name__,
+                    )
+                finally:
+                    kept.release()

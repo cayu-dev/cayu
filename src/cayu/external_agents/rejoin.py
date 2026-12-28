@@ -1,0 +1,234 @@
+"""Go on with a kept run after the process that started it is gone."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from cayu.applications import CayuApp
+from cayu.deadlines import ExecutionDeadlineExceeded
+from cayu.external_agents._authority import RunTask, in_a_task_of_its_own
+from cayu.external_agents._cleanup import ExternalCleanupIncomplete
+from cayu.external_agents._kept import Keep, KeptRun, RunClaim, RunRecord, ask_keeper, read_run
+from cayu.external_agents.base import (
+    ExternalAgentContext,
+    ExternalAgentError,
+    ExternalAgentResult,
+)
+from cayu.external_agents.claude import ClaudeAgentAdapter
+from cayu.external_agents.recording import RejoinedRun, _run_external_agent
+from cayu.runtime.application_lifecycle import _admitted_entrance
+from cayu.sessions._invocation_scope import _deactivate_session_run_fence
+from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.requests import RunRequest
+from cayu.tasks import Task, TaskQuery, TaskStatus
+from cayu.vaults.redaction import SecretRedactor
+
+
+@_admitted_entrance
+async def rejoin_external_agent_run(
+    app: CayuApp,
+    session_id: str,
+    adapter: ClaudeAgentAdapter,
+    *,
+    keep_in: str | os.PathLike[str],
+    output_schema: dict[str, Any] | None = None,
+    authorize: Callable[[str, dict[str, Any], str], Awaitable[bool]] | None = None,
+) -> ExternalAgentResult:
+    """Collect or go on with a run whose launcher had ``keep_in``, on the same host.
+
+    Pass the adapter, schema and ``authorize`` the run was started with. What the CLI did
+    meanwhile is recorded, a tool request it is waiting on goes to ``authorize``, and the
+    run ends as ``run_external_agent`` would have ended it. Budget limits and the deadline
+    are the run's own: time away counts.
+
+    Raises ``ValueError``, leaving the CLI and its log alone, while another process has the
+    run, when it was started with other settings or secrets, when its keeper is gone, and when
+    this process couldn't connect to the CLI. ``recover_external_agent_run`` is the way out for
+    a run that can't be rejoined.
+    See ``cayu guide external-agents``.
+    """
+    if not isinstance(adapter, ClaudeAgentAdapter):
+        raise ValueError(
+            f"A run of {adapter.name} can't be rejoined, only one of ClaudeAgentAdapter. "
+            "Settle it with recover_external_agent_run and start a new run."
+        )
+    if app.task_store is None:
+        raise ValueError("Rejoining a run requires its task store.")
+    directory = Path(keep_in).resolve() / (await _running_session(app, session_id)).id
+    # Everything from here on is this process's alone, until the run is settled.
+    claim = RunClaim(directory)
+
+    async def rejoin(run: RunTask) -> ExternalAgentResult:
+        rejoined, request, prompt = await _take_over(
+            app, session_id, adapter, claim, Path(keep_in), output_schema, run
+        )
+        return await _go_on(app, adapter, run, rejoined, request, prompt, output_schema, authorize)
+
+    try:
+        return await in_a_task_of_its_own(rejoin)
+    finally:
+        claim.release()
+
+
+async def _running_session(app: CayuApp, session_id: str) -> Session:
+    session = await app.session_store.load(session_id)
+    if session is None or session.runtime_name != "external_agent":
+        raise ValueError("Rejoining requires an existing external-agent session.")
+    if session.status is not SessionStatus.RUNNING:
+        raise ValueError(f"The run can't be rejoined: its session is {session.status}.")
+    return session
+
+
+async def _take_over(
+    app: CayuApp,
+    session_id: str,
+    adapter: ClaudeAgentAdapter,
+    claim: RunClaim,
+    keep_in: Path,
+    output_schema: dict[str, Any] | None,
+    run: RunTask,
+) -> tuple[RejoinedRun, RunRequest, str]:
+    """Compare everything first; the run changes hands in the last step, or not at all."""
+
+    from cayu.external_agents import _keeper
+
+    session = await _running_session(app, session_id)
+    task = await _own_task(app, session)
+    record = read_run(keep_in, session)
+    prompt = record.log().prompt
+    if prompt is None:
+        raise ValueError("The CLI was never given its prompt.")
+    found = await ask_keeper(record.directory, "find", session.run_epoch)
+    if found == _keeper.LOST:
+        raise ValueError("The run's keeper is gone and didn't record how the CLI ended.")
+    if found != 0:
+        raise ValueError(
+            "The run's directory can't be used: it must belong to this user, allow nobody "
+            "else in, and be written by this version of Cayu."
+        )
+    keep, redactor = await _compare(app, session, adapter, record, prompt, output_schema)
+    owner = await app.inspect_session_execution(session_id)
+    # Every process that had the run held the claim, so they are gone. "unknown" is one that
+    # died before it could say that it was the owner.
+    if owner.state not in {"owner_lost", "unknown"}:
+        raise ValueError(f"The store still shows the run's owner {owner.state}. Try again.")
+    # From this write on the run is this process's to end, so a cancellation waits for it.
+    # One that came before it changed nothing.
+    taken = await run.whole(
+        app.session_store.fence_stalled_run(
+            session_id, statuses={SessionStatus.RUNNING}, inactive_for_seconds=0
+        )
+    )
+    if taken is None:
+        raise ValueError("The store shows that the run has an owner again.")
+    if taken.run_epoch != session.run_epoch + 1:
+        # Something that ignores the claim acted on the session. Nothing here has touched the
+        # CLI, and the run has no owner, so it can be rejoined or recovered from this epoch.
+        _deactivate_session_run_fence(session_id)
+        raise ValueError("The run changed while it was taken over. Try again.")
+    rejoined = RejoinedRun(
+        record,
+        KeptRun(
+            taken,
+            record.budget_limits,
+            lambda: False,
+            lambda: redactor,
+            joins=keep,
+            claim=claim,
+            directories=list(record.directories),
+        ),
+        task,
+    )
+    request = RunRequest(
+        agent_name=taken.agent_name,
+        session_id=session_id,
+        task_id=task.id,
+        messages=[],
+        labels=taken.labels,
+        execution_deadline=record.deadline,
+        budget_limits=record.budget_limits,
+    )
+    return rejoined, request, prompt
+
+
+async def _own_task(app: CayuApp, session: Session) -> Task:
+    assert app.task_store is not None
+    tasks = await app.task_store.list_tasks(TaskQuery(session_id=session.id))
+    if len(tasks) != 1 or tasks[0].worker_id is not None:
+        raise ValueError("A run that a task worker owns can't be rejoined yet.")
+    task = tasks[0]
+    if task.status is not TaskStatus.RUNNING or task.session_instance_id != session.instance_id:
+        raise ValueError("The run's task no longer belongs to it.")
+    return task
+
+
+async def _compare(
+    app: CayuApp,
+    session: Session,
+    adapter: ClaudeAgentAdapter,
+    record: RunRecord,
+    prompt: str,
+    output_schema: dict[str, Any] | None,
+) -> tuple[Keep, SecretRedactor]:
+    """Refuse an adapter, launcher or secrets that aren't the ones the run was started with.
+
+    The launcher is asked what it would launch, and closed again. Only its ``keep_in`` is
+    used after that, to join the CLI.
+    """
+
+    redactor = app._secret_redactor
+
+    def protect(value: str) -> None:
+        nonlocal redactor
+        redactor = redactor.with_secret(value)
+
+    context = ExternalAgentContext(
+        session.id, prompt, record.deadline, output_schema, protect_secret=protect
+    )
+    async with adapter.launch(context) as launch:
+        launch.protect_secrets(protect)
+    if launch.keep is None or launch.keep.root != record.directory.parent:
+        raise ValueError("The adapter's launcher doesn't have the keep_in the run is in.")
+    differing = record.differences(adapter.kept_settings(output_schema), redactor)
+    if differing:
+        raise ValueError(
+            f"The run was started with something else for: {', '.join(differing)}. Rejoin it "
+            "with what it was started with, or settle it with recover_external_agent_run."
+        )
+    return launch.keep, redactor
+
+
+async def _go_on(
+    app: CayuApp,
+    adapter: ClaudeAgentAdapter,
+    run: RunTask,
+    rejoined: RejoinedRun,
+    request: RunRequest,
+    prompt: str,
+    output_schema: dict[str, Any] | None,
+    authorize: Callable[[str, dict[str, Any], str], Awaitable[bool]] | None,
+) -> ExternalAgentResult:
+    deadline = request.execution_deadline
+    try:
+        return await _run_external_agent(
+            app,
+            request,
+            adapter,
+            run,
+            prompt=prompt,
+            output_schema=output_schema,
+            authorize=authorize,
+            rejoined=rejoined,
+        )
+    except ExternalAgentError as exc:
+        if rejoined.overran and not isinstance(exc, ExternalCleanupIncomplete):
+            # The keeper has stopped the CLI, which the adapter reports as it ended.
+            raise ExecutionDeadlineExceeded(deadline, "external_agent") from exc
+        raise
+    except TimeoutError as exc:
+        if "execution_deadline" in exc.__dict__:
+            raise ExecutionDeadlineExceeded(deadline, "external_agent") from exc
+        raise

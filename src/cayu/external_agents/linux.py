@@ -17,9 +17,10 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from cayu.external_agents.base import ExternalAgentLaunch
+from cayu.external_agents._kept import Keep
+from cayu.external_agents.base import ExternalAgentError, ExternalAgentLaunch
 from cayu.external_agents.environment import _guest_secret_values, _validated_environment
-from cayu.external_agents.local import local_agent_launch
+from cayu.external_agents.local import _launch
 
 _BOOTSTRAP = Path(__file__).with_name("_linux_sandbox.py")
 _SYSTEM_READ_PATHS = ("/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/localtime")
@@ -40,6 +41,7 @@ async def linux_agent_launch(
     allowed_tcp_ports: Sequence[int] = (),
     environment: Mapping[str, str] | None = None,
     close_timeout_s: float = 10.0,
+    keep_in: str | os.PathLike[str] | None = None,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Confine a CLI without Docker, root privileges or user namespaces.
 
@@ -62,6 +64,9 @@ async def linux_agent_launch(
     ``close`` confirms that group is empty. No CPU, memory, attempt or execution
     deadline is imposed by the launcher; the run owns those policies. Missing
     confinement support fails before yielding a launcher, with no local fallback.
+
+    ``keep_in`` works as in ``local_agent_launch``. The CLI's HOME is there too, and no
+    grant may include that directory.
     """
     if sys.platform != "linux":
         raise RuntimeError("linux_agent_launch requires Linux with Landlock ABI 6.")
@@ -82,6 +87,13 @@ async def linux_agent_launch(
         Path(sys.executable).resolve(),
         Path(tempfile.gettempdir()).resolve(),
     )
+    if not close_timeout_s > 0:
+        raise ValueError("close_timeout_s must be positive.")
+    keep = None if keep_in is None else Keep(keep_in, close_timeout_s)
+    if keep is not None and any(
+        keep.root.is_relative_to(grant) for grant in [*writable, *_paths(read_only_paths)]
+    ):
+        raise ExternalAgentError("A grant must not contain keep_in: it holds every kept run's log.")
     if any(path.is_relative_to(grant) for path in protected for grant in writable):
         raise ValueError(
             "Writable grants must not contain the launcher, interpreter or host temp root."
@@ -100,7 +112,11 @@ async def linux_agent_launch(
         ]
     )
     explicit = _validated_environment(environment or {})
-    with tempfile.TemporaryDirectory(prefix="cayu-linux-agent-") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="cayu-linux-agent-")
+        if keep is None
+        else keep.state_directory()
+    ) as directory:
         state = Path(directory)
         home = state / "home"
         home.mkdir()
@@ -155,12 +171,7 @@ async def linux_agent_launch(
         # Guest loader variables (LD_PRELOAD, PYTHONPATH, etc.) belong only
         # after confinement. Never give them to the SDK-spawned supervisor.
         bootstrap_env = {"PATH": os.defpath, "LANG": "C.UTF-8", "HOME": str(home)}
-        async with local_agent_launch(
-            cli=str(wrapper),
-            cwd=root,
-            environment=bootstrap_env,
-            close_timeout_s=close_timeout_s,
-        ) as launch:
+        async with _launch(str(wrapper), root, bootstrap_env, close_timeout_s, keep) as launch:
             yield replace(
                 launch,
                 environment=bootstrap_env,

@@ -7,10 +7,13 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mappi
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from cayu.deadlines import ExecutionDeadline
 from cayu.tasks.handler_cancellation import _captured_task_cancellation
+
+if TYPE_CHECKING:
+    from cayu.external_agents._kept import Keep, KeptRun
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,8 @@ class ExternalAgentContext:
     _inside_task_handler: Callable[[], AbstractContextManager[None]] = field(
         default_factory=_captured_task_cancellation, init=False, repr=False
     )
+    # For a launcher with ``keep_in``; None when the run can't be kept.
+    kept: KeptRun | None = field(default=None, repr=False)
 
     async def allow_tool(self, name: str, arguments: dict[str, Any], call_id: str) -> bool:
         self.execution_deadline.require_admission("external tool authorization")
@@ -126,6 +131,9 @@ class ExternalAgentLaunch:
     # Why the sandbox's host stopped a guest process, if it did
     # (``RunnerInteractiveProcess.interrupted``). None: the launcher can't tell.
     interrupted: Callable[[], str | None] | None = None
+    # Set by a launcher with ``keep_in``: its ``begin`` returns the program to start in
+    # place of ``executable``.
+    keep: Keep | None = None
 
     def protect_secrets(self, protector: Callable[[str], None] | None) -> None:
         if protector is not None:

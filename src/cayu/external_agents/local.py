@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from cayu.external_agents._cleanup import close_external_guest
+from cayu.external_agents._kept import Keep
 from cayu.external_agents.base import ExternalAgentLaunch
 from cayu.external_agents.environment import _guest_secret_values, _validated_environment
 from cayu.runners._process_groups import _group_alive
@@ -108,6 +109,7 @@ async def local_agent_launch(
     cwd: str | os.PathLike[str],
     environment: Mapping[str, str] | None = None,
     close_timeout_s: float = 10.0,
+    keep_in: str | os.PathLike[str] | None = None,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Run the vendor CLI on this host, as the current user. This is not a sandbox.
 
@@ -127,12 +129,29 @@ async def local_agent_launch(
     ``close_timeout_s`` so the run's cleanup is retried. A descendant that
     starts its own session leaves the group and is not stopped. POSIX only.
 
+    By default the CLI is killed when this process ends. ``keep_in`` names a private
+    directory where a small keeper process holds the CLI and a log of the run, so
+    ``rejoin_external_agent_run`` can go on with it. Claude Code only.
+
     See ``cayu guide external-agents``.
     """
     if os.name != "posix" or not hasattr(os, "fork"):
         raise RuntimeError("local_agent_launch needs a POSIX host.")
     if not close_timeout_s > 0:
         raise ValueError("close_timeout_s must be positive.")
+    keep = None if keep_in is None else Keep(keep_in, close_timeout_s)
+    async with _launch(cli, cwd, environment, close_timeout_s, keep) as launch:
+        yield launch
+
+
+@asynccontextmanager
+async def _launch(
+    cli: str,
+    cwd: str | os.PathLike[str],
+    environment: Mapping[str, str] | None,
+    close_timeout_s: float,
+    keep: Keep | None,
+) -> AsyncIterator[ExternalAgentLaunch]:
     explicit = _validated_environment(environment or {})
     executable = shutil.which(cli) if not os.path.isabs(cli) else cli
     if executable is not None:
@@ -144,6 +163,18 @@ async def local_agent_launch(
         raise ValueError("The CLI working directory must be a directory.")
     guest_environment = {**_safe_host_env(), **explicit}
     blocked = sorted(set(os.environ) - set(guest_environment))
+    secrets = tuple(value for value in _guest_secret_values(guest_environment) if value)
+    if keep is not None:
+        keep.cli = {"cli": str(executable), "blocked": blocked}
+        try:
+            # No file has this name: only an adapter that calls `keep` can start the CLI.
+            unkept = str(keep.root / "not-started")
+            yield ExternalAgentLaunch(
+                unkept, str(root), keep.close, guest_environment, secrets, keep=keep
+            )
+        finally:
+            await close_external_guest(keep.close)
+        return
 
     with TemporaryDirectory(prefix="cayu-local-agent-") as directory:
         state = Path(directory)
@@ -239,7 +270,7 @@ async def local_agent_launch(
                 str(root),
                 close,
                 guest_environment,
-                tuple(value for value in _guest_secret_values(guest_environment) if value),
+                secrets,
             )
         finally:
             await close_external_guest(close)

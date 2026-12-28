@@ -70,6 +70,10 @@ class UnreadableRun(Exception):
     """The run's directory isn't private, or another version of this file wrote it."""
 
 
+class Displaced(Exception):
+    """A later controller has the run. No exit status of a CLI says this."""
+
+
 def enter(directory):
     """Make the run directory the current one, if only this user can have written it."""
 
@@ -380,6 +384,7 @@ class _StandIn:
         self.over = connection is None or any(kind == END for kind, _ in before)
         kinds = [m.get("type") for m in said]
         self.prompts = deque(m.get("message") for m in said if m.get("type") == "user")
+        self.unreplayed = len(self.prompts)
         opening = kinds.index("user") if self.prompts else len(said)
         requests = [
             (at < opening, m["request_id"], m["request"]["subtype"])
@@ -434,8 +439,11 @@ class _StandIn:
                         self.known.notify()
                     continue
                 if message.get("type") == "user" and self.prompts:
-                    if message.get("message") != self.prompts.popleft():
+                    if message.get("message") != self.prompts[0]:
                         self.refuse()
+                    with self.known:
+                        self.prompts.popleft()
+                        self.known.notify()
                     continue
             if self.connection is not None:
                 try:
@@ -451,24 +459,36 @@ class _StandIn:
         os._exit(UNREADABLE)
 
     def translate(self, line):
-        if b'"control_re' not in line or not (message := _message(line)):
-            return line
-        if message.get("type") == "control_request":
+        message = (_message(line) if b'"control_re' in line else None) or {}
+        kind = message.get("type")
+        asked = message["response"]["request_id"] if kind == "control_response" else None
+        if asked in self.foreign:
+            return b""
+        if asked in self.opened:
+            with self.known:
+                self.known.wait_for(lambda: asked in self.renamed)
+            message["response"]["request_id"] = self.renamed[asked]
+            return json.dumps(message).encode() + b"\n"
+        self.await_prompts()
+        if kind == "control_request":
             if message["request_id"] in self.settled:
                 return b""
             # Checked only once a slow SDK has taken everything before it.
             sys.stdout.buffer.flush()
             return line if self.answerable() else b""
-        if message.get("type") == "control_response":
-            asked = message["response"]["request_id"]
-            if asked in self.foreign:
-                return b""
-            if asked in self.opened:
-                with self.known:
-                    self.known.wait_for(lambda: asked in self.renamed)
-                message["response"]["request_id"] = self.renamed[asked]
-                return json.dumps(message).encode() + b"\n"
         return line
+
+    def await_prompts(self):
+        """Wait until this SDK has sent the prompts that the log holds up to here.
+
+        What the CLI says next answers them, except to the opening requests, which an SDK
+        waits for before its prompt. Told of the CLI's end first, it would fail to send it.
+        """
+
+        if len(self.prompts) > self.unreplayed:
+            sys.stdout.buffer.flush()
+            with self.known:
+                self.known.wait_for(lambda: len(self.prompts) <= self.unreplayed)
 
     def speak(self):
         output = sys.stdout.buffer
@@ -478,13 +498,17 @@ class _StandIn:
             while True:
                 for kind, body in frames(log):
                     if self.displaced(kind, body):
-                        return DISPLACED
-                    if kind == HEARD:
+                        raise Displaced
+                    if kind == SAID:
+                        if self.unreplayed and (_message(body) or {}).get("type") == "user":
+                            self.unreplayed -= 1
+                    elif kind == HEARD:
                         *lines, partial = (partial + body).split(b"\n")
                         for line in lines:
                             output.write(self.translate(line + b"\n"))
                         output.flush()
                     elif kind == END:
+                        self.await_prompts()
                         output.write(partial)
                         output.flush()
                         return KILLED if body == DEADLINE else int(body)
@@ -505,6 +529,12 @@ def _message(line):
     return message if isinstance(message, dict) else None
 
 
+def is_result(line):
+    """Whether the CLI ends its answer with this line. What it does after it changes nothing."""
+
+    return b'"result"' in line and (_message(line) or {}).get("type") == "result"
+
+
 def _hello(connection, epoch, *, stop):
     connection.sendall(json.dumps({"epoch": epoch, "stop": stop}).encode() + b"\n")
 
@@ -518,9 +548,13 @@ def stand_in(run, epoch):
         except OSError:
             welcome = b""
         if welcome == b"-":
-            return DISPLACED
+            raise Displaced
         if not welcome:
             connection = None  # The keeper has ended meanwhile; the log says how.
+    return _speak(connection, epoch)
+
+
+def _speak(connection, epoch):
     client = _StandIn(connection, epoch)
     threading.Thread(target=client.listen, daemon=True).start()
     return client.speak()
@@ -553,6 +587,18 @@ def stop(run, epoch):
     return 0
 
 
+def joined(epoch):
+    """The file that a later controller's stand-in makes when it runs."""
+
+    return f"joined-{epoch}"
+
+
+def was_read(epoch):
+    """The file that says that a stand-in has passed on all that the log held."""
+
+    return f"read-{epoch}"
+
+
 def ending(log):
     """How the CLI ended, or None while it runs or when nobody could write it down."""
 
@@ -579,8 +625,16 @@ def main():
             return 0 if ending(log) or connect(run["nonce"].encode()) else LOST
     if run["protocol"] != PROTOCOL:
         raise UnreadableRun("Only a run of Claude Code can be kept.")
+    if command == "read":
+        # Only what the log holds now. The keeper and the CLI don't hear of it.
+        code = _speak(None, int(epoch))
+        os.close(os.open(was_read(epoch), os.O_WRONLY | os.O_CREAT, 0o600))
+        return code
     if command == "start":
         start(run, arguments, cwd)
+    else:
+        # From here on the run's end is this controller's to settle.
+        os.close(os.open(joined(epoch), os.O_WRONLY | os.O_CREAT, 0o600))
     return stand_in(run, int(epoch))
 
 
@@ -590,6 +644,8 @@ if __name__ == "__main__":
     except UnreadableRun as error:
         print(error, file=sys.stderr)
         result = UNREADABLE
+    except Displaced:
+        result = DISPLACED
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(result)

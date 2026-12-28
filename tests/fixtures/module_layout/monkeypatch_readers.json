@@ -32,7 +32,7 @@
     "cayu.evals.browser_acceptance:_validated_operator_observation_revision",
     "cayu.evals.runner:_workflow_root_sha256",
     "cayu.evals.runner:_workflow_structured_sha256",
-    "cayu.external_agents.recording:ExternalAgentRecorder.record",
+    "cayu.external_agents.recording:ExternalAgentRecorder._record",
     "cayu.runtime._external_execution_to_wait:_ExternalExecutionToWait.publish_structured_event",
     "cayu.runtime._session_message_queue:SourceTranscriptHasher.__init__",
     "cayu.runtime._session_message_queue:SourceTranscriptHasher.add"
@@ -1707,7 +1707,7 @@
     "docker_agent_launch"
   ],
   "cayu.external_agents.local:_request_group_stop": [
-    "local_agent_launch.<locals>.close"
+    "_launch.<locals>.close"
   ],
   "cayu.external_wait_tasks:recover_before_handoff": [
     "cayu.tasks.worker:_recover_expired_interrupted_task_handoffs"

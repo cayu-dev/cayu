@@ -355,6 +355,7 @@ def test_nothing_is_asked_when_nobody_is_left_to_answer(run: _Run) -> None:
     os.kill(pids["keeper"], signal.SIGKILL)
     assert first.wait(60) == _keeper.LOST
     second = run.stand_in("join", 2)
+    _say(second, type="user", replies=[{"type": "assistant"}, _ASK])
     assert _hear(second) == {"type": "assistant"}
     assert second.stdout.read() == b""
     assert second.wait(60) == _keeper.LOST
@@ -495,8 +496,29 @@ def test_an_ended_cli_asks_a_later_controller_nothing(run: _Run) -> None:
     assert _hear(first) == _ASK
     _say(first, type="exit", code=0)
     assert first.wait(60) == 0
-    output, _ = run.stand_in("join", 2).communicate(timeout=60)
-    assert output == b""
+    second = run.stand_in("join", 2)
+    _say(second, type="user", replies=[_ASK])
+    assert second.stdout.read() == b""
+    assert second.wait(60) == 0
+
+
+def test_a_later_controller_hears_the_answer_only_after_its_own_prompt(run: _Run) -> None:
+    prompt = {"type": "user", "replies": [{"type": "assistant"}]}
+    first, _ = run.start()
+    _open(first, "open-1")
+    _say(first, **prompt)
+    _say(first, type="exit", code=0)
+    assert first.wait(60) == 0
+
+    second = run.stand_in("join", 2)
+    _open(second, "open-2")
+    assert _hear(second)["response"] == {"request_id": "open-2"}
+    # An SDK sends its prompt now, and fails when the program has ended already.
+    with pytest.raises(subprocess.TimeoutExpired):
+        second.wait(1)
+    _say(second, **prompt)
+    assert _hear(second) == {"type": "assistant"}
+    assert second.wait(60) == 0
 
 
 def test_the_cli_does_not_get_blocked_variables(run: _Run) -> None:

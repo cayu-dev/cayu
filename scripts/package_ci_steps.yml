@@ -488,10 +488,13 @@ steps:
       uv venv --python 3.11 "$external_root/venv"
       for wheel_path in dist/first/*.whl; do
         uv pip install --python "$external_root/venv/bin/python" \
-          "${wheel_path}[claude-agent-sdk]" pytest
+          "${wheel_path}[claude-agent-sdk]" pytest pytest-xdist
       done
       cp tests/core/test_external_local_launch.py "$external_root/"
       cp tests/core/test_external_linux_launch.py "$external_root/"
+      mkdir -p "$external_root/tests/core"
+      cp tests/core/test_external_agent_rejoin.py \
+        tests/core/external_agent_rejoin_support.py "$external_root/tests/core/"
       cd "$external_root"
       unset PYTHONPATH CAYU_PROVIDER OPENAI_API_KEY ANTHROPIC_API_KEY \
         CLAUDE_CODE_OAUTH_TOKEN
@@ -500,6 +503,9 @@ steps:
       CAYU_REQUIRE_CLAUDE_AGENT_SDK=1 \
         venv/bin/python -m pytest -q -p no:cacheprovider \
           test_external_local_launch.py test_external_linux_launch.py
+      CAYU_REQUIRE_LANDLOCK=1 \
+        venv/bin/python -m pytest -q -rs -n 4 -p no:cacheprovider \
+          tests/core/test_external_agent_rejoin.py
   - name: Check built-wheel generated Docker coding contract
     groups: docker
     run: |

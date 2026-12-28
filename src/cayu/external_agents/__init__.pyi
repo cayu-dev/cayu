@@ -19,6 +19,7 @@ from cayu.external_agents.local import local_agent_launch as local_agent_launch
 from cayu.external_agents.recording import ExternalAgentRecorder as ExternalAgentRecorder
 from cayu.external_agents.recording import run_external_agent as run_external_agent
 from cayu.external_agents.recovery import recover_external_agent_run as recover_external_agent_run
+from cayu.external_agents.rejoin import rejoin_external_agent_run as rejoin_external_agent_run
 from cayu.external_agents.tools import CallableToolEndpoint as CallableToolEndpoint
 from cayu.external_agents.tools import CayuToolBridge as CayuToolBridge
 from cayu.external_agents.tools import ExternalPermissionTool as ExternalPermissionTool
