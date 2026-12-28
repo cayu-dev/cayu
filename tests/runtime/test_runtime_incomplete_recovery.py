@@ -267,7 +267,8 @@ def test_cayu_app_recover_incomplete_session_restores_required_approval_before_c
     assert tool.calls == []
 
 
-def test_legacy_ambiguous_policy_recovery_preserves_authoritative_denial():
+@pytest.mark.parametrize("stored", [None, "no_longer_known"])
+def test_legacy_ambiguous_policy_recovery_preserves_authoritative_denial(stored):
     async def run() -> None:
         session_id = "sess_legacy_mixed_policy_recovery"
         store = FailingAfterPendingToolRoundCheckpointStore()
@@ -319,7 +320,7 @@ def test_legacy_ambiguous_policy_recovery_preserves_authoritative_denial():
             reason="authoritative denial",
             metadata={"source": "legacy"},
         )
-        legacy_calls[1].update(policy_decision=None, reason=None, metadata={})
+        legacy_calls[1].update(policy_decision=stored, reason=None, metadata={})
         legacy_round["tool_calls"] = legacy_calls
         legacy_round.pop("policy_state")
         legacy_round.pop("policy_context_version")

@@ -1505,14 +1505,6 @@ def policy_result_from_pending_tool_call(
     return resume_ledger.policy_result_from_pending_tool_call(pending_tool_call)
 
 
-def taint_labels_from_pending_tool_call(
-    pending_tool_call: PendingToolCallApproval,
-) -> frozenset[str]:
-    """Active taint labels persisted for this call, restored so the resumed tool is gated with the
-    same taint the policy used before the pause."""
-    return frozenset(pending_tool_call.active_taint_labels)
-
-
 def _require_unstaged_approval_call(
     pending_round: pending_rounds.PendingToolRound, tool_call_id: str
 ) -> None:

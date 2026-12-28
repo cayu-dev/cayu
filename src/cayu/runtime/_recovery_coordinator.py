@@ -347,6 +347,7 @@ from cayu.runtime._tool_effect_state import (
 )
 from cayu.runtime._tool_invocation.admission import (
     policy_denial_payload_fields,
+    stored_taint_labels,
 )
 from cayu.runtime._tool_invocation.context import (
     _restore_targeted_tool_invocation_event_authority,
@@ -4307,6 +4308,7 @@ class RecoveryCoordinator:
                 resume_undispatched_siblings=pause_secret_resolution_scope == "static",
             )
             pending_by_id = {call.tool_call_id: call for call in pending.tool_calls}
+            taint_labels = stored_taint_labels(registered_agent, pending.tool_calls)
             # The fork's tool-call limit as it is now, for calls planned before the pause.
             limit_refusals = await self._continuation_limit_refusals(
                 session=session,
@@ -4439,9 +4441,7 @@ class RecoveryCoordinator:
                             tool_outcomes.append(outcome)
                     continue
 
-                call_taint_labels = approval_support.taint_labels_from_pending_tool_call(
-                    pending_call
-                )
+                call_taint_labels = taint_labels[tool_call.id]
                 # `ToolInvocation.execute(check_policy=False)` does not re-enforce
                 # the decision, so a DENY must be blocked here explicitly (mirroring the approval
                 # resume) — otherwise a policy-denied sibling would execute. REQUIRE_APPROVAL
@@ -5483,6 +5483,7 @@ class RecoveryCoordinator:
                 # One approval releases every call of the round its policy gated.
                 approved=request.decision == ToolApprovalDecision.APPROVE,
             )
+            taint_labels = stored_taint_labels(registered_agent, pending_round_tool_calls)
             for pending_tool_call, tool_call in zip(
                 pending_round_tool_calls,
                 round_tool_calls,
@@ -5496,9 +5497,7 @@ class RecoveryCoordinator:
                 policy_evidence = pending_approval_reader.effective_tool_policy_evidence(
                     pending_tool_call
                 )
-                call_taint_labels = approval_support.taint_labels_from_pending_tool_call(
-                    pending_tool_call
-                )
+                call_taint_labels = taint_labels[tool_call.id]
                 recorded_outcome = recorded_outcomes.get(tool_call.id)
                 if recorded_outcome is not None:
                     await round_owner.record_continuation_scope(

@@ -1798,6 +1798,7 @@ class ToolInvocationAdmission:
             durable_by_id = {call.tool_call_id: call for call in durable_tool_calls}
         else:
             durable_by_id = {}
+        durable_taint_labels = stored_taint_labels(registered_agent, durable_by_id.values())
         recognized_decisions = {decision.value for decision in ToolPolicyDecision}
         policy_outcomes: list[runtime_records.ToolCallPolicyOutcome] = []
         authoritative_approval_tool_call: runtime_records.ToolCallRequest | None = None
@@ -1858,7 +1859,7 @@ class ToolInvocationAdmission:
                     raise AssertionError("Recognized durable policy decision was not restored.")
                 policy_result = restored
                 policy_evidence = ToolPolicyEvidence.AUTHORITATIVE
-                active_taint_labels[tool_call.id] = frozenset(durable_call.active_taint_labels)
+                active_taint_labels[tool_call.id] = durable_taint_labels[tool_call.id]
             else:
                 policy_result = None
                 policy_evidence = ToolPolicyEvidence.AMBIGUOUS
@@ -1989,14 +1990,14 @@ def _same_round_taint_sources(
 ) -> list[str]:
     """The earlier calls in the round whose labels ``tool_call`` was authorized with.
 
-    As in policy planning, a call adds its labels once policy allowed it.
+    As in policy planning, a call adds its labels unless policy denied it.
     """
 
     names: list[str] = []
     for outcome in policy_outcomes or ():
         if outcome.call.id == tool_call.id:
             break
-        if outcome.result is not None and outcome.result.decision == ToolPolicyDecision.ALLOW:
+        if outcome.result is not None and outcome.result.decision != ToolPolicyDecision.DENY:
             names.append(outcome.call.name)
     return names
 
@@ -2007,16 +2008,46 @@ def _taint_labels_for_source_tool(
     *,
     policy_result: ToolPolicyResult | None,
 ) -> set[str]:
+    """The labels a call brings to the calls after it, all of them unless it was denied.
+
+    A call that waits for approval brings them too. One decision settles its whole round,
+    and the later calls aren't authorized again before they run.
+    """
+
     taint_policy = _taint_policy(registered_agent.tool_policy)
     if taint_policy is None:
         return set()
-    if policy_result is not None and policy_result.decision != ToolPolicyDecision.ALLOW:
+    if policy_result is not None and policy_result.decision == ToolPolicyDecision.DENY:
         return set()
     return {
         label
         for name in registered_agent.taint_source_names(tool_name)
         for label in taint_policy.labels_for_source_tool(name)
     }
+
+
+def stored_taint_labels(
+    registered_agent: runtime_records.RegisteredAgentState,
+    tool_calls: Iterable[PendingToolCallApproval],
+) -> dict[str, frozenset[str]]:
+    """The labels each call of a stored round is judged and run with, by call ID.
+
+    They are the recorded ones and those of the round's earlier calls. An older version
+    recorded none for a call that waited, and an adopted policy can name other sources.
+    """
+
+    if _taint_policy(registered_agent.tool_policy) is None:
+        return {call.tool_call_id: frozenset(call.active_taint_labels) for call in tool_calls}
+    labels: dict[str, frozenset[str]] = {}
+    earlier: set[str] = set()
+    for call in tool_calls:
+        labels[call.tool_call_id] = frozenset(earlier.union(call.active_taint_labels))
+        # A denied call never runs, nor does one without a decision this version knows.
+        if not pending_approval_reader.tool_call_plan_refused(call):
+            earlier |= _taint_labels_for_source_tool(
+                registered_agent, call.tool_name, policy_result=None
+            )
+    return labels
 
 
 def policy_denial_payload_fields(

@@ -22,7 +22,10 @@ from cayu.approvals.tools import (
 from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._invocation_lifecycle import InvocationContext
-from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
+from cayu.runtime._tool_invocation.admission import (
+    ToolInvocationAdmission,
+    stored_taint_labels,
+)
 from cayu.runtime._tool_round_staging import _redactor_for_tool_calls
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
@@ -165,7 +168,7 @@ async def admit_approved_tool_arguments(
             id=call.tool_call_id, name=call.tool_name, arguments=arguments
         ),
         request_metadata=request_metadata,
-        taint_labels=call.active_taint_labels,
+        taint_labels=stored_taint_labels(registered_agent, approval.tool_calls)[call.tool_call_id],
         tool_round_id=approval.tool_round_id,
         recorded_scope=approval,
         approved_arguments=True,

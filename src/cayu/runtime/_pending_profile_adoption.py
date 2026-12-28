@@ -60,7 +60,10 @@ from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
     invocation_checkpoint_state_sha256,
 )
-from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
+from cayu.runtime._tool_invocation.admission import (
+    ToolInvocationAdmission,
+    stored_taint_labels,
+)
 from cayu.runtime._tool_round_staging import _redactor_for_tool_calls
 from cayu.runtime.execution_profiles import (
     ExecutionProfileAdoptionRejected,
@@ -450,6 +453,7 @@ async def revalidate_paused_tool_calls(
             for pending in approval.tool_calls
         ],
     )
+    taint_labels = stored_taint_labels(registered_agent, approval.tool_calls)
     for call in approval.tool_calls:
         original = approval_support.policy_result_from_pending_tool_call(call)
         if (
@@ -494,7 +498,7 @@ async def revalidate_paused_tool_calls(
                 id=call.tool_call_id, name=name, arguments=arguments
             ),
             request_metadata=request_metadata,
-            taint_labels=call.active_taint_labels,
+            taint_labels=taint_labels[call.tool_call_id],
             tool_round_id=approval.tool_round_id,
             recorded_scope=approval,
             reauthorization=True,

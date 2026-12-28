@@ -119,6 +119,7 @@ from cayu.runtime._tool_effect_state import (
 from cayu.runtime._tool_execution_requirements import effective_execution_requirements
 from cayu.runtime._tool_invocation.admission import (
     ToolApprovalRequired,
+    stored_taint_labels,
 )
 from cayu.runtime._tool_invocation.invocation import ToolInvocation
 from cayu.runtime._tool_round_staging import (
@@ -1674,6 +1675,7 @@ class PendingToolRoundRecovery:
         await round_owner.admit()
         # Calls whose tool body the replay actually entered.
         invoked_ids: set[str] = set()
+        taint_labels = stored_taint_labels(registered_agent, pending_round.tool_calls)
 
         async def stage_replayed(
             event: Event,
@@ -1704,14 +1706,13 @@ class PendingToolRoundRecovery:
                     )
                 ):
                     break
-                pending_call = pending_by_id[tool_call.id]
                 decision = await self._tool_invocation.admission.authorize(
                     session=session,
                     registered_agent=registered_agent,
                     registered_environment=registered_environment,
                     tool_call=tool_call,
                     request_metadata=pending_round.request_metadata,
-                    taint_labels=approval_support.taint_labels_from_pending_tool_call(pending_call),
+                    taint_labels=taint_labels[tool_call.id],
                     tool_round_id=pending_round.tool_round_id,
                 )
                 if decision.decision is not ToolPolicyDecision.ALLOW:
@@ -1744,9 +1745,7 @@ class PendingToolRoundRecovery:
                         tool_exposure=pending_round.tool_exposure,
                         policy_output_secret_resolution_scope="static",
                         tool_round_identity=identity,
-                        taint_labels=approval_support.taint_labels_from_pending_tool_call(
-                            pending_call
-                        ),
+                        taint_labels=taint_labels[tool_call.id],
                         deferred_terminal_stager=stage_replayed,
                         deferred_terminal_capture_recorder=round_owner.record_workspace_capture,
                         resolved_redactor_observer=round_owner.record_redactor,

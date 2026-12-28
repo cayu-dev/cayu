@@ -108,6 +108,7 @@ process and after a restart.
   and so does one that didn't say it.
 - Which calls of a step wait is decided before any of them runs, so a change asked for in the
   same step as a read waits whatever the read then says.
+  That holds too when the read itself waits for a person.
 - When the model asks for a mail and then a change in one step, the change needs approval, so
   both wait. A change that comes before the mail needs none, and waits only when another call
   of the step does.

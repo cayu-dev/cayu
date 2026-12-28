@@ -34,7 +34,14 @@ from cayu.messages import MessageRole
 from cayu.providers import ModelRequest, ModelStreamEvent
 from cayu.server import ServerConfig, create_server
 from cayu.sessions import _pending_approval_reader
-from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
+from cayu.tools import (
+    ApprovalFloorToolPolicy,
+    TaintAwareToolPolicy,
+    ToolPolicy,
+    ToolPolicyDecision,
+    ToolPolicyRequest,
+    ToolPolicyResult,
+)
 from cayu.vaults.redaction import REDACTED_SECRET
 
 
@@ -230,3 +237,29 @@ def test_a_member_finds_and_reads_the_calls_of_their_own_conversations_only() ->
         for other in ("bob", "carol"):
             assert scoped._items(client, other) == []
             assert portal.call(counted, other, "ask_publish") == 0
+
+
+TAINT_REASON = "Tool call is protected after untrusted data entered the session."
+
+
+def reading_waits() -> ToolPolicy:
+    """``ask_send`` waits and brings outside text in, after which ``allow_read`` waits too."""
+
+    protected = TaintAwareToolPolicy(
+        taint_sources={"ask_send": ["mail"]}, protected_tools={"allow_read": ["mail"]}
+    )
+    return ApprovalFloorToolPolicy({"ask_send": "A person decides."}, inner=protected)
+
+
+def test_a_call_that_waits_because_of_an_earlier_waiting_one_is_listed_with_its_reason() -> None:
+    app = calls_app(("ask_send", "allow_read"), [], policy=reading_waits())
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _portal(client).call(pause, app)
+        [item] = _items(client, "signer")
+        assert [
+            (call["tool_name"], call["on_grant"], call["reason"])
+            for call in item["approval"]["calls"]
+        ] == [
+            ("ask_send", "eligible", "A person decides."),
+            ("allow_read", "eligible", TAINT_REASON),
+        ]

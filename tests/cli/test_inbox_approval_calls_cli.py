@@ -8,7 +8,13 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from tests.server.test_inbox_approval_calls import ByName, calls_app, pause
+from tests.server.test_inbox_approval_calls import (
+    TAINT_REASON,
+    ByName,
+    calls_app,
+    pause,
+    reading_waits,
+)
 
 from cayu.cli import inbox as inbox_cli
 from cayu.cli import main
@@ -121,6 +127,17 @@ def test_show_lists_every_call_and_what_approving_does(shown) -> None:
         "   | ask_publish needs a person.",
         "3. refuse_delete: denied by the policy, doesn't run",
         "   | Not on this desk.",
+    ]
+
+
+def test_show_says_why_a_call_after_a_waiting_read_waits_too(shown) -> None:
+    out = shown("ask_send", "allow_read", policy=reading_waits())
+    assert "2 calls with one decision" in out
+    assert _decides(out) == [
+        "1. ask_send: runs if approved",
+        "   | A person decides.",
+        "2. allow_read: runs if approved",
+        f"   | {TAINT_REASON}",
     ]
 
 
