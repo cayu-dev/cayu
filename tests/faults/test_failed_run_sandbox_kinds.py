@@ -156,8 +156,13 @@ class _EgressWithoutReconnect(_Egress):
     reconnects = False
 
 
-def _lose(world: _World, point: str) -> asyncio.AbstractEventLoop:
-    async def run() -> None:
+# A lost process does nothing more. Were its run collected as garbage, its cleanup would start
+# in the event loop of whichever test runs then, on a database that is already closed.
+_LOST: list[asyncio.Task[None]] = []
+
+
+def _lose(world: _World, point: str) -> None:
+    async def run() -> asyncio.Task[None]:
         sink = _Freeze(point)
         app = world.app(
             sink,
@@ -186,14 +191,14 @@ def _lose(world: _World, point: str) -> asyncio.AbstractEventLoop:
         reached = asyncio.ensure_future(sink.reached.wait())
         await asyncio.wait({running, reached}, return_when=asyncio.FIRST_COMPLETED, timeout=60)
         assert sink.reached.is_set() and not running.done(), running
+        return running
 
     held = set(bindings._SYNC_RESOURCE_OWNERS)
     loop = asyncio.new_event_loop()
-    loop.run_until_complete(run())
+    _LOST.append(loop.run_until_complete(run()))
     # The next process knows nothing of what this one had reserved.
     for resource in set(bindings._SYNC_RESOURCE_OWNERS) - held:
         bindings._SYNC_RESOURCE_OWNERS.pop(resource)
-    return loop  # Kept, never run again.
 
 
 @pytest.mark.parametrize("point", POINTS)
@@ -210,7 +215,7 @@ def test_two_sweeps_end_a_lost_failed_run_once(
     tmp_path, kind: Callable[[Path], _World], marked: bool, left: str, point: str
 ) -> None:
     world = kind(tmp_path)
-    frozen = _lose(world, point)
+    _lose(world, point)
     assert len(world.sandboxes()) == 1
 
     async def recover() -> None:
@@ -233,4 +238,3 @@ def test_two_sweeps_end_a_lost_failed_run_once(
 
     asyncio.run(recover())
     assert (world.source / "result.txt").exists() is (kind is _Egress)
-    del frozen
