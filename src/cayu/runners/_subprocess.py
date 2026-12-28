@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from cayu._task_wait import await_process_launch
+from cayu._task_wait import await_process_launch, run_thread_to_completion
 from cayu._validation import require_durable_clean_nonblank, require_durable_text
 from cayu.runners._cleanup import _cleanup_artifact
 from cayu.runners._diagnostics import SubprocessLaunchRefused, tag_runner_failure_phase
@@ -896,7 +896,7 @@ async def _run_binary_stream_io(
     released while the thread can still access its stream.
     """
 
-    io_task = asyncio.create_task(asyncio.to_thread(operation_factory))
+    io_task = asyncio.create_task(run_thread_to_completion(operation_factory))
     cancellation = await _await_task_resisting_cancellation(io_task)
     try:
         result = io_task.result()

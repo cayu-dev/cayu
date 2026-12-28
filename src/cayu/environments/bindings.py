@@ -29,7 +29,11 @@ from cayu._exception_groups import (
     exception_context,
     exception_group_children,
 )
-from cayu._task_wait import await_shielded_task_outcome, unexpected_child_cancellation_error
+from cayu._task_wait import (
+    await_shielded_task_outcome,
+    run_thread_to_completion,
+    unexpected_child_cancellation_error,
+)
 from cayu._validation import (
     DurableValueError,
     _json_string_body_size,
@@ -3255,7 +3259,7 @@ class SyncBinding(WorkspaceBinding):
             """What the run has at the member's path now."""
 
             return await _await_sync_mutation(
-                lambda: asyncio.to_thread(
+                lambda: run_thread_to_completion(
                     staged_file,
                     tar,
                     member,
@@ -3435,7 +3439,7 @@ class SyncBinding(WorkspaceBinding):
                                 raise AssertionError("SyncBinding staged archive is unavailable.")
                             member = members[path]
                             content = await _await_sync_mutation(
-                                lambda tar=tar, member=member: asyncio.to_thread(
+                                lambda tar=tar, member=member: run_thread_to_completion(
                                     _read_sync_tar_member,
                                     tar,
                                     member,
@@ -4513,7 +4517,7 @@ async def _sync_whole_file(
     )
     try:
         files = await _await_sync_mutation(
-            lambda: asyncio.to_thread(
+            lambda: run_thread_to_completion(
                 SyncPublication().archive,
                 archive.open_reader,
                 (path,),
@@ -4751,7 +4755,7 @@ async def _copy_paths(
         sent: SentFiles = {}
         if target_supports_bulk:
             sent = await _await_sync_mutation(
-                lambda: asyncio.to_thread(
+                lambda: run_thread_to_completion(
                     publication.archive,
                     archive.open_reader,
                     paths,
@@ -4783,7 +4787,7 @@ async def _copy_paths(
             reader = archive.open_reader()
             try:
                 tar_data = await _await_sync_mutation(
-                    lambda: asyncio.to_thread(reader.read),
+                    lambda: run_thread_to_completion(reader.read),
                     operation="SyncBinding compatibility archive read",
                 )
                 await _await_sync_mutation(
@@ -5026,7 +5030,7 @@ async def _pack_workspace_tar(
                     f"required={archive_bytes}, capacity={archive_reservation}."
                 )
             await _await_sync_mutation(
-                lambda: asyncio.to_thread(active_spool.write, tar_data),
+                lambda: run_thread_to_completion(active_spool.write, tar_data),
                 operation="SyncBinding compatibility archive spool write",
             )
             del tar_data
@@ -5075,11 +5079,11 @@ async def _pack_workspace_tar(
             raise RuntimeError("SyncBinding streamed tar byte accounting did not match its spool.")
         if drop_git_modes:
             await _await_sync_mutation(
-                lambda: asyncio.to_thread(_drop_tar_git_modes, active_spool),
+                lambda: run_thread_to_completion(_drop_tar_git_modes, active_spool),
                 operation="SyncBinding private archive mode removal",
             )
         copied_bytes = await _await_sync_mutation(
-            lambda: asyncio.to_thread(
+            lambda: run_thread_to_completion(
                 _validate_sync_tar_stream,
                 active_spool,
                 archive_bytes=archive_bytes,
@@ -5144,7 +5148,7 @@ async def _pack_workspace_files(
                 info.mode = _git_mode_tar_bits(git_mode)
                 info.uname = _SYNC_GIT_MODE_TAR_OWNER
             await _await_sync_mutation(
-                lambda tar=tar, info=info, result=result: asyncio.to_thread(
+                lambda tar=tar, info=info, result=result: run_thread_to_completion(
                     tar.addfile,
                     info,
                     io.BytesIO(result.content),
@@ -5282,7 +5286,7 @@ async def _extract_tar_to_workspace(
                 )
                 try:
                     content = await _await_sync_mutation(
-                        lambda tar=tar, member=member: asyncio.to_thread(
+                        lambda tar=tar, member=member: run_thread_to_completion(
                             _read_sync_tar_member,
                             tar,
                             member,

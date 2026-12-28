@@ -19,6 +19,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._task_wait import run_thread_to_completion
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, copy_durable_json_object
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.events import EVENT_ID_MAX_CHARS, Event, copy_event
@@ -487,7 +488,14 @@ async def _run_session_commit_guard_owned(
         commit_guard()
         return None
 
-    worker = asyncio.create_task(asyncio.to_thread(commit_guard))
+    succeeded = False
+
+    def run() -> None:
+        nonlocal succeeded
+        commit_guard()
+        succeeded = True
+
+    worker = asyncio.create_task(run_thread_to_completion(run))
     caller_signal: BaseException | None = None
     while not worker.done():
         try:
@@ -518,6 +526,10 @@ async def _run_session_commit_guard_owned(
     try:
         worker.result()
     except BaseException as guard_error:
+        # A loop that shuts down also cancels the worker. What the guard changed still has
+        # to be committed, so its caller gets the signal back, as after any cancellation.
+        if succeeded:
+            return caller_signal
         if not isinstance(guard_error, (Exception, asyncio.CancelledError)):
             if caller_signal is not None:
                 raise guard_error from caller_signal

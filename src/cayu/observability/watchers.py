@@ -24,7 +24,7 @@ from pydantic import (
     field_validator,
 )
 
-from cayu._task_wait import await_shielded_task_outcome
+from cayu._task_wait import await_shielded_task_outcome, run_thread_to_completion
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     require_durable_nonblank,
@@ -986,7 +986,7 @@ async def run_event_watcher_handler(
     ):
         result = watcher.handler(context)
     else:
-        work = asyncio.create_task(asyncio.to_thread(watcher.handler, context))
+        work = asyncio.create_task(run_thread_to_completion(watcher.handler, context))
         outcome = await await_shielded_task_outcome(work)
         if outcome.cancellation is not None:
             raise outcome.cancellation

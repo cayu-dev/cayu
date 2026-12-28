@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from cayu._task_wait import run_thread_to_completion
 from cayu._validation import canonical_durable_json_bytes
 from cayu.evals.capture_policy import SessionTrajectoryBounds, WorkflowAttemptAnchor
 from cayu.evals.corpus import (
@@ -306,7 +307,7 @@ async def capture_incremental_workflow_eval_attempt(
                                         "incremental_store_unsupported"
                                     ) from None
                                 await spool.run_owned(
-                                    asyncio.to_thread(
+                                    run_thread_to_completion(
                                         _validate_terminal_origin_lineage,
                                         spool,
                                     )
@@ -340,7 +341,9 @@ async def capture_incremental_workflow_eval_attempt(
                                             if kind is not None:
                                                 process_counts[kind] += 1
 
-                                    await spool.run_owned(asyncio.to_thread(count_process_events))
+                                    await spool.run_owned(
+                                        run_thread_to_completion(count_process_events)
+                                    )
                                 boundary = spool.boundary
                                 seal = IncrementalSessionSeal(
                                     session_id=session_id,

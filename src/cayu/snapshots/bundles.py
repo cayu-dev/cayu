@@ -39,7 +39,8 @@ from pydantic import (
 from cayu._filesystem_lock import cooperative_path_lock
 from cayu._task_wait import (
     await_shielded_task_outcome,
-    restore_task_cancellation_requests,
+    redeliver_task_cancellation,
+    run_thread_to_completion,
 )
 from cayu._validation import (
     canonical_durable_json_bytes,
@@ -509,33 +510,18 @@ async def _async_path_lock(
         lock_directory_name=lock_directory_name,
         remove_on_release=True,
     )
-    acquire = asyncio.create_task(asyncio.to_thread(manager.__enter__))
     try:
-        await asyncio.shield(acquire)
+        await run_thread_to_completion(manager.__enter__)
     except asyncio.CancelledError:
-        await acquire
-        release = asyncio.create_task(asyncio.to_thread(manager.__exit__, None, None, None))
-        await asyncio.shield(release)
+        await run_thread_to_completion(manager.__exit__, None, None, None)
         raise
     try:
         yield
     except BaseException as error:
-        release = asyncio.create_task(
-            asyncio.to_thread(manager.__exit__, type(error), error, error.__traceback__)
-        )
-        try:
-            await asyncio.shield(release)
-        except asyncio.CancelledError:
-            await release
-            raise
+        await run_thread_to_completion(manager.__exit__, type(error), error, error.__traceback__)
         raise
     else:
-        release = asyncio.create_task(asyncio.to_thread(manager.__exit__, None, None, None))
-        try:
-            await asyncio.shield(release)
-        except asyncio.CancelledError:
-            await release
-            raise
+        await run_thread_to_completion(manager.__exit__, None, None, None)
 
 
 async def _pack_container_without_abandoning_mutation(
@@ -549,8 +535,9 @@ async def _pack_container_without_abandoning_mutation(
         pack_agent_bundle,
     )
 
+    packed: list[AgentBundleContainerReceipt] = []
     publication = asyncio.create_task(
-        asyncio.to_thread(pack_agent_bundle, source, destination),
+        run_thread_to_completion(lambda: packed.append(pack_agent_bundle(source, destination))),
         name="cayu-agent-bundle-container-publication",
     )
     outcome = await await_shielded_task_outcome(publication)
@@ -558,27 +545,22 @@ async def _pack_container_without_abandoning_mutation(
     cancellation = outcome.cancellation
     consumed_requests = outcome.cancellation_requests_consumed
     reset_error: BaseException | None = None
-    if cancellation is not None and not isinstance(destination, Path):
-        stream_was_rejected_without_mutation = isinstance(
-            error, AgentBundleError
-        ) and error.code in {
-            "container_stream_destination_not_empty",
-            "container_stream_transaction_unsupported",
-        }
-        if not stream_was_rejected_without_mutation:
-            reset = asyncio.create_task(
-                asyncio.to_thread(_reset_transactional_stream, destination),
-                name="cayu-agent-bundle-container-stream-cancellation-reset",
-            )
-            reset_outcome = await await_shielded_task_outcome(
-                reset,
-                cancellation=cancellation,
-            )
-            cancellation = reset_outcome.cancellation or cancellation
-            consumed_requests += reset_outcome.cancellation_requests_consumed
-            reset_error = reset_outcome.error
+    # Only a finished container is taken back. A failed pack has already emptied the stream it
+    # wrote to, and one it refused holds somebody's content.
+    if cancellation is not None and packed and not isinstance(destination, Path):
+        reset = asyncio.create_task(
+            run_thread_to_completion(_reset_transactional_stream, destination),
+            name="cayu-agent-bundle-container-stream-cancellation-reset",
+        )
+        reset_outcome = await await_shielded_task_outcome(
+            reset,
+            cancellation=cancellation,
+        )
+        cancellation = reset_outcome.cancellation or cancellation
+        consumed_requests += reset_outcome.cancellation_requests_consumed
+        reset_error = reset_outcome.error
     if cancellation is not None:
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             consumed_requests,
             cancellation=cancellation,
         )
@@ -596,9 +578,7 @@ async def _pack_container_without_abandoning_mutation(
         raise cancellation
     if error is not None:
         raise error
-    if outcome.result is None:  # pragma: no cover - successful publication returns a receipt
-        raise RuntimeError("Agent bundle container publication returned no receipt.")
-    return outcome.result
+    return packed[0]
 
 
 async def _release_container_export_protection_after_publication(
@@ -633,7 +613,7 @@ async def _release_container_export_protection_after_publication(
         from cayu.snapshots.containers import _reset_transactional_stream
 
         reset = asyncio.create_task(
-            asyncio.to_thread(_reset_transactional_stream, destination),
+            run_thread_to_completion(_reset_transactional_stream, destination),
             name="cayu-agent-bundle-container-stream-release-failure-reset",
         )
         reset_outcome = await await_shielded_task_outcome(
@@ -644,7 +624,7 @@ async def _release_container_export_protection_after_publication(
         consumed_requests += reset_outcome.cancellation_requests_consumed
         reset_error = reset_outcome.error
     if cancellation is not None:
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             consumed_requests,
             cancellation=cancellation,
         )

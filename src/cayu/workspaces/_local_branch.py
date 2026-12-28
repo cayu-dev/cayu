@@ -33,6 +33,7 @@ from pydantic import (
 )
 
 from cayu._exception_groups import exception_group_children
+from cayu._task_wait import run_thread_to_completion
 from cayu._validation import canonical_durable_json_bytes, require_durable_clean_nonblank
 from cayu._work_areas import HostFolder, WorkArea
 from cayu.sessions.authority import SessionRunFenced
@@ -8024,7 +8025,10 @@ async def _await_owned_thread(
 
     if pre_dispatch_checkpoint:
         await asyncio.sleep(0)
-    worker = asyncio.create_task(asyncio.to_thread(operation, *args))
+    finished: list[_ResultT] = []
+    worker = asyncio.create_task(
+        run_thread_to_completion(lambda: finished.append(operation(*args)))
+    )
     caller_signal: BaseException | None = None
     while not worker.done():
         try:
@@ -8049,11 +8053,14 @@ async def _await_owned_thread(
                 )
             )
     try:
-        result = worker.result()
+        worker.result()
     except BaseException as worker_error:
-        if caller_signal is not None:
-            raise caller_signal from worker_error
-        raise
+        # A loop that shuts down also cancels the worker, whose thread still finished.
+        if not finished:
+            if caller_signal is not None:
+                raise caller_signal from worker_error
+            raise
+    result = finished[0]
     if settle_result is not None:
         try:
             settle_result(result)
@@ -8063,7 +8070,7 @@ async def _await_owned_thread(
             raise
     if caller_signal is not None:
         if abandon_result is not None:
-            cleanup_worker = asyncio.create_task(asyncio.to_thread(abandon_result, result))
+            cleanup_worker = asyncio.create_task(run_thread_to_completion(abandon_result, result))
             while not cleanup_worker.done():
                 try:
                     await asyncio.shield(cleanup_worker)

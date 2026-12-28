@@ -20,6 +20,7 @@ from typing import Generic, TypeVar, cast, overload
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from cayu._task_wait import run_thread_to_completion
 from cayu._validation import canonical_durable_json_bytes
 from cayu.events import Event, EventType
 from cayu.sessions.records import EventRecord, Session, TranscriptRecord
@@ -402,7 +403,7 @@ class EvidenceSpool:
         self.phase = "snapshot_complete"
 
     async def seal_async(self) -> None:
-        await self.run_owned(asyncio.to_thread(self.seal))
+        await self.run_owned(run_thread_to_completion(self.seal))
 
     async def run_owned(self, operation: Awaitable[object]) -> None:
         """Do not release the backing while a cancelled worker still owns it."""

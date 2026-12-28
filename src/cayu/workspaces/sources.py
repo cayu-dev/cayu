@@ -19,7 +19,7 @@ import stat
 import sys
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from cayu._filesystem_lock import cooperative_path_lock
 from cayu._host_git import require_commit_id as _require_commit_id
+from cayu._task_wait import run_thread_to_completion
 from cayu._validation import require_durable_clean_nonblank
 from cayu.delivery import _git_process
 from cayu.runners.base import ExecCommand, ExecResult
@@ -474,7 +475,7 @@ class GitRemoteWorkspaceSource(WorkspaceSource):
                 "--format=%(objectname) %(refname)",
                 output_limit_bytes=_REF_LIST_LIMIT_BYTES,
             )
-            await _finish_in_thread(self._adopt_packs, staging / "objects" / "pack")
+            await run_thread_to_completion(self._adopt_packs, staging / "objects" / "pack")
             updates = "".join(
                 f"update {name} {object_id}\n"
                 for object_id, _, name in (line.partition(" ") for line in refs.splitlines())
@@ -668,29 +669,6 @@ def _has_loose_objects(objects: Path) -> bool:
         for directory in objects.iterdir()
         if directory.is_dir()
     )
-
-
-async def _finish_in_thread(function: Callable[[Path], None], argument: Path) -> None:
-    """Run ``function`` in a worker thread and wait for it to finish, cancelled or not.
-
-    A thread can't be stopped, so returning while it still worked would let
-    what follows, removing the directory it reads, run beside it. A
-    cancellation waits for the thread, then goes on.
-    """
-
-    worker = asyncio.ensure_future(asyncio.to_thread(function, argument))
-    cancelled = False
-    while True:
-        try:
-            await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            if worker.done():
-                raise
-            cancelled = True
-            continue
-        break
-    if cancelled:
-        raise asyncio.CancelledError
 
 
 def _directory_usage(root: Path) -> tuple[int, int]:
