@@ -13,6 +13,7 @@ from itertools import islice
 from types import MappingProxyType
 
 from cayu._application_registration import _validate_environment_spec
+from cayu._request_refusals import missing_here
 from cayu._validation import copy_json_value, require_clean_nonblank, require_unicode_scalar_text
 from cayu.artifacts import ArtifactStore
 from cayu.environments.base import Environment, EnvironmentSpec, copy_environment
@@ -616,4 +617,4 @@ class ApplicationEnvironmentRegistry:
         try:
             return self._environments[environment_name]
         except KeyError as exc:
-            raise KeyError(f"Environment not registered: {environment_name}") from exc
+            raise missing_here(KeyError(f"Environment not registered: {environment_name}")) from exc

@@ -11,6 +11,7 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
+from cayu._request_refusals import never_starts
 from cayu._validation import canonical_durable_json_bytes, copy_durable_json_value
 from cayu.approvals.tools import ResolutionActor
 from cayu.budgets.base import (
@@ -696,7 +697,9 @@ class ExecutionProfileContinuation:
                 context=model_completion_context,
             )
         if tool_completion is not None and structured_output is not None:
-            raise ValueError("tool_completion and structured_output cannot be combined.")
+            raise never_starts(
+                ValueError("tool_completion and structured_output cannot be combined.")
+            )
         plan = execution_profile_admission.prepare_execution_profile_continuation(
             session=session,
             checkpoint=checkpoint,

@@ -67,6 +67,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from cayu._request_refusals import never_starts
 from cayu.context.structured_output_checks import StructuredOutputCheckError, StructuredOutputChecks
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, ResourceSessionStream, restore_session_stream
@@ -832,8 +833,10 @@ class SessionEngine(BeforeStopPolicies):
         expected = decision.expected_profile.egress_authority
         target = decision.candidate_profile.egress_authority
         if expected is None or target is None:
-            raise EgressAuthorityTransitionConflict(
-                "Egress profile adoption omitted its exact authority identities."
+            raise never_starts(
+                EgressAuthorityTransitionConflict(
+                    "Egress profile adoption omitted its exact authority identities."
+                )
             )
         transition_store = SessionCheckpointEgressAuthorityTransitionStore(
             self.session_store,
@@ -3869,9 +3872,11 @@ class SessionEngine(BeforeStopPolicies):
                     "Tool discovery requires atomic session operation initialization."
                 )
             if tool_capability_ceiling_narrowed:
-                raise ValueError(
-                    "A tool-discovery session cannot change its durable capability ceiling; "
-                    "start a new session or fork with the narrower ceiling."
+                raise never_starts(
+                    ValueError(
+                        "A tool-discovery session cannot change its durable capability ceiling; "
+                        "start a new session or fork with the narrower ceiling."
+                    )
                 )
             await _require_tool_discovery_view(
                 self.session_store,
@@ -4023,6 +4028,8 @@ class SessionEngine(BeforeStopPolicies):
                 participant_context=participant_context,
             )
             if replayed_profile_decision is not None:
+                if queue_task_id is not None:
+                    raise never_starts(RuntimeError("Its adoption already ran."))
                 yield replayed_profile_decision
                 return
         if preparation.stale_deadline_fence is not None:
@@ -4265,9 +4272,7 @@ class SessionEngine(BeforeStopPolicies):
                 checkpoint_pending_round = None
             if checkpoint_pending_round is not None:
                 if target_changed:
-                    raise RuntimeError(
-                        "A session model target cannot change while tool-round recovery is pending."
-                    )
+                    preparation.refuse_target_change("tool-round recovery")
                 raise RuntimeError(
                     "Completed session has an inconsistent pending tool round. "
                     "Inspect or recover the session state before resuming it."
@@ -4425,9 +4430,7 @@ class SessionEngine(BeforeStopPolicies):
                 )
             )
         if target_changed and pending_model_completion:
-            raise RuntimeError(
-                "A session model target cannot change while model-completion recovery is pending."
-            )
+            preparation.refuse_target_change("model-completion recovery")
         (
             requires_completion_decision,
             admission_failure,
@@ -4502,19 +4505,8 @@ class SessionEngine(BeforeStopPolicies):
                 ForkRefusalReason.RESUME_CONTINUES_PENDING_WORK,
                 "A resume with an idempotency key cannot continue pending model or tool work.",
             )
-        if continuing_recovery_boundary and tool_capability_ceiling_narrowed:
-            raise RuntimeError(
-                "A tool capability ceiling cannot be narrowed while model or tool recovery "
-                "is pending."
-            )
-        if continuing_recovery_boundary and request.profile_adoption is not None:
-            raise RuntimeError(
-                "An execution profile cannot be adopted while model or tool recovery is pending."
-            )
-        if continuing_recovery_boundary and request.tool_grants:
-            raise RuntimeError(
-                "Targeted tool grants cannot be issued while model or tool recovery is pending."
-            )
+        if continuing_recovery_boundary:
+            preparation.refuse_changes_during_recovery(tool_capability_ceiling_narrowed)
         prepared_targeted_tool_grants = self._session_preparation._prepare_targeted_tool_grants(
             request.tool_grants,
             registered_agent=registered_agent,
@@ -4901,10 +4893,7 @@ class SessionEngine(BeforeStopPolicies):
             loaded_session.id
         )
         if target_changed and (pending_round is not None or existing_deferred_input is not None):
-            raise RuntimeError(
-                "A session model target cannot change while tool-round recovery or deferred "
-                "interaction input is pending."
-            )
+            preparation.refuse_target_change("tool-round recovery or deferred interaction input")
         source_transcript_digest: str | None = None
         source_transcript_cursor: int | None = None
         provider_state_parts_dropped = 0

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
+from cayu._request_refusals import never_starts
 from cayu.budgets.base import BudgetPolicy
 from cayu.collaboration.access import CollaborationAccessContext
 from cayu.execution_profiles import ExecutionProfileIdentity
@@ -90,6 +91,35 @@ class _ResumePreparation:
             self.request.tool_capability_ceiling, agent.tool_capabilities, maximum=maximum
         )
         return effective, effective != previous and not (deployment and deployment.additions)
+
+    def refuse_changes_during_recovery(self, tool_capability_ceiling_narrowed: bool) -> None:
+        """A pending model or tool recovery goes on as it was admitted."""
+
+        if tool_capability_ceiling_narrowed:
+            raise never_starts(
+                RuntimeError(
+                    "A tool capability ceiling cannot be narrowed while model or tool recovery "
+                    "is pending."
+                )
+            )
+        if self.request.profile_adoption is not None:
+            raise never_starts(
+                RuntimeError(
+                    "An execution profile cannot be adopted while model or tool recovery is "
+                    "pending."
+                )
+            )
+        if self.request.tool_grants:
+            raise never_starts(
+                RuntimeError(
+                    "Targeted tool grants cannot be issued while model or tool recovery is pending."
+                )
+            )
+
+    def refuse_target_change(self, pending: str) -> NoReturn:
+        raise never_starts(
+            RuntimeError(f"A session model target cannot change while {pending} is pending.")
+        )
 
     async def submit(self, store, command):
         deployment = self.deployment

@@ -159,6 +159,7 @@ _READERS = {
         "idx_cayu_tasks_claim_availability": "tasks_postgres.py: claimable tasks",
         "idx_cayu_tasks_next_schedule": "tasks_postgres.py: the next scheduled task",
         "idx_cayu_tasks_concurrency_key": "tasks_postgres.py: busy concurrency keys",
+        "idx_cayu_tasks_dispatch_order": "_dispatch_order_schema.py: earlier dispatches",
         "idx_cayu_tasks_event_retry_key": "tasks_postgres.py: retries of one event",
         "idx_cayu_tasks_contracted_session": "_postgres_verified_work.py: contracted tasks",
         "idx_cayu_tasks_interrupted_handoff_recovery": "tasks_postgres.py: lease recovery",

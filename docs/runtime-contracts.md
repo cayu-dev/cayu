@@ -6987,6 +6987,57 @@ under the current process configuration. Model-target changes retain the
 explicit safe-boundary transition rules described above; queued dispatch does
 not create a separate implicit adoption path.
 
+A queued dispatch that cannot start holds up only its own session. Each dispatch
+carries a `concurrency_key` made from its session, so two of one session never
+run at once, and they start in the order they were sent. What happens to one
+that a worker cannot start depends on why:
+
+| Why it did not start | What the worker does |
+| --- | --- |
+| Another run has the session, or its hooks and cleanup are not done | Puts it back unchanged and does not ask for it again until the session's status or run epoch changes, or its run may be lost: its execution lease ended, or, for a session without one, nothing was recorded for the dispatcher's recovery window |
+| Its agent, provider, environment, a tool it names or the agent's tool discovery is missing or changed here | Fails it once, with the reason in the task's error |
+| Its request contradicts what its session records, for example a tool that the session gave up since, a change that a pending recovery does not allow, or an adoption that already ran | Fails it once: no worker could ever start it |
+| The session is closed for good | Fails it once |
+| Any other error, such as a store that did not answer | Puts it back, and tries it again after what was queued before that, or when it finds nothing else to claim in that queue |
+
+The order is kept by the task store. `claim_task` gives out only the earliest
+unfinished dispatch of a session, by the time it was queued, whatever its task
+type: a dispatch that names its tools is in a queue of its own, and so are those
+of a dispatcher with another `task_type`. An earlier one holds up the later ones
+while it is `pending`, and while it is `claimed`, also after its worker was lost,
+until `reclaim_expired` has given it back. One that is paused, or that was lost
+after it started and waits for a person, holds up nothing.
+
+So a queue that no worker serves holds up later dispatches of the same session in
+the queues that workers do serve. To see which one a dispatch waits for, compare
+`concurrency_key` in the output of `cayu task list --status pending --json`: it
+waits for the one with the same key and the earliest `created_at`, and the
+`type` of that one is the queue that needs a worker. If none is pending, repeat
+it with `--status claimed`.
+
+`cayu task cancel <task-id>` for the one in front frees the later ones, also when
+it keeps failing with an error that is tried again. A pending one is cancelled at
+once. One that a worker holds is cancelled when that worker is done with it, or
+when its lease ends if the worker is gone. Until then its run could still start,
+so the next one waits.
+
+What a worker does not ask for again yet is kept in its memory only. The dispatch
+stays `pending`, so any other worker may claim it, and nothing is lost when a
+worker ends. While something waits for a busy session, each look for work also
+reads the waiting sessions, in one call; otherwise it reads none.
+
+A custom `TaskStore` must keep this order for tasks whose `concurrency_key`
+starts with `cayu.dispatch/session:`; other keys keep no order.
+`assert_dispatch_order_conformance` in `tests/core/task_store_conformance.py`
+checks it. One whose `claim_task` builds its own query from the public
+`TaskQuery` fields also returns what a worker put back: there the oldest dispatch
+is claimed again first.
+
+A dispatch queued by a release that set no key keeps no such order. In a session
+that has some of both, one with a key can start before an earlier one without,
+when they are in different queues or the earlier one was put back. This ends
+when the dispatches from before the update are through.
+
 Queue lease expiry and session ownership are independent. A reclaimed worker
 cannot bypass the session run fence, and recovery retains the envelope's
 profile requirement. Each envelope also preassigns a deterministic terminal

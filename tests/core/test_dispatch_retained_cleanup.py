@@ -899,6 +899,40 @@ def test_a_run_without_its_terminal_event_is_not_waited_for_under_a_kept_claim(
     asyncio.run(scenario())
 
 
+def test_a_backlog_does_not_keep_a_finished_run_waiting_for_its_settlement(
+    tmp_path: Path, monkeypatch, request: pytest.FixtureRequest
+) -> None:
+    monkeypatch.setattr(runner_module, "_DESTROYED_POLL_SECONDS", 0.02)
+    claimed: list[str] = []
+
+    async def scenario() -> None:
+        async with _harness("memory", request, tmp_path) as h:
+            backlog = ["one", "two"]
+            for name in backlog:
+                await h.create(name)
+            first_task = await h.start_retained_run()
+            for name in backlog:
+                await h.submit(name)
+            claim_task = h.tasks.claim_task
+
+            async def counted(*args, **kwargs):
+                task = await claim_task(*args, **kwargs)
+                if task is not None:
+                    claimed.append(task.id)
+                return task
+
+            monkeypatch.setattr(h.tasks, "claim_task", counted)
+            async with _worker(h, "worker-a") as worker:
+                assert await _until(lambda: h.settled("two"), timeout_s=60, worker=worker)
+                # Its own run first, then the claim that is kept until its cleanup is done.
+                assert claimed == [first_task, first_task, *(h.queue_tasks[n] for n in backlog)]
+                (sandbox,) = h.broker.live()
+                h.broker.expire(sandbox.id)
+                assert await _until(lambda: h.settled("first"), timeout_s=20, worker=worker)
+
+    asyncio.run(scenario())
+
+
 def test_a_worker_keeping_all_it_may_claims_nothing_more_until_one_is_done(
     tmp_path: Path, monkeypatch, request: pytest.FixtureRequest
 ) -> None:

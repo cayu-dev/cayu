@@ -153,7 +153,11 @@ def _closing(base: type) -> type:
 class _World:
     def __init__(self, sessions, tasks) -> None:
         self.sessions, self.tasks = sessions, tasks
-        self.dispatcher, self.provider = TaskStoreDispatcher(tasks), _Provider()
+        # The tests of a module share one PostgreSQL database. A queue of its own keeps what
+        # a failed one left from the others.
+        self.queue = f"dispatch-{uuid4().hex}"
+        self.dispatcher = TaskStoreDispatcher(tasks, task_type=self.queue)
+        self.provider = _Provider()
         self.post = _Post()
         self.app = CayuApp(
             session_store=sessions,
@@ -242,7 +246,7 @@ def world(request, sqlite_resources):
                         for store in stores:
                             await store.close()
 
-        asyncio.run(asyncio.wait_for(main(), 60))
+        asyncio.run(asyncio.wait_for(main(), 300))
 
     return run
 

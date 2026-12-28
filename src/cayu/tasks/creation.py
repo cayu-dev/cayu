@@ -161,6 +161,8 @@ class TaskCreate(BaseModel):
     # The key of ``create_task_unless_active``. The store refuses the task with
     # ``TaskKeyActive`` while another holds the key, in the transaction that inserts it.
     _active_key: str | None = PrivateAttr(default=None)
+    # The dispatcher derived ``concurrency_key`` from the session that the task is for.
+    _dispatch_key: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def validate_restartable(self) -> TaskCreate:
@@ -355,6 +357,7 @@ def copy_task_create(request: TaskCreate) -> TaskCreate:
     copied._runtime_invocation_source = request._runtime_invocation_source
     copied._one_task_per_retry_key = request._one_task_per_retry_key
     copied._active_key = request._active_key
+    copied._dispatch_key = request._dispatch_key
     copied._runtime_session_binding = _copy_optional_session_binding(
         request._runtime_session_binding
     )

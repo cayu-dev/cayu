@@ -36,6 +36,7 @@ from tests.core.task_invocation_fixtures import (
 from tests.core.task_store_conformance import (
     assert_claim_generation_conformance,
     assert_claim_generation_increments_conformance,
+    assert_dispatch_order_conformance,
     assert_exact_claimed_task_cancellation_conformance,
     assert_hold_reason_cancellation_fence_conformance,
     assert_interrupted_continuation_scan_bound_conformance,
@@ -127,6 +128,7 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import RunRequest
 from cayu.storage.tasks_postgres import PostgresTaskStore
+from cayu.tasks._concurrency_keys import session_concurrency_key
 from cayu.tasks._terminalization import terminalize_task_with_retry
 from cayu.tasks.cancellation import (
     TaskRetryCancellationReconciliationConflict,
@@ -318,6 +320,47 @@ def test_postgres_filters_contract_queues(postgres_dsn):
         store = _new_store(postgres_dsn)
         try:
             await assert_task_contract_queue_filter_conformance(store)
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_claims_the_dispatches_of_a_session_in_order(postgres_dsn):
+    async def scenario():
+        await _truncate(postgres_dsn)
+        store = _new_store(postgres_dsn)
+        try:
+            await assert_dispatch_order_conformance(store)
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_does_not_skip_a_locked_dispatch_for_the_next_of_its_session(postgres_dsn):
+    async def scenario():
+        await _truncate(postgres_dsn)
+        store = _new_store(postgres_dsn)
+        try:
+            for name, session in (("first", "one"), ("second", "one"), ("other", "two")):
+                await store.create_task(
+                    TaskCreate(
+                        task_id=name,
+                        type="locked",
+                        concurrency_key=session_concurrency_key(session),
+                    )
+                )
+            import psycopg
+
+            async with await psycopg.AsyncConnection.connect(postgres_dsn) as claiming:
+                # Another worker is about to claim the first one.
+                await claiming.execute("SELECT 1 FROM cayu_tasks WHERE id = 'first' FOR UPDATE")
+                claimed = await store.claim_task("worker", TaskQuery(type="locked"))
+                assert claimed is not None and claimed.id == "other"
+                assert await store.claim_task("worker", TaskQuery(type="locked")) is None
+            claimed = await store.claim_task("worker", TaskQuery(type="locked"))
+            assert claimed is not None and claimed.id == "first"
         finally:
             await store.close()
 

@@ -8,6 +8,7 @@ from functools import partial
 from typing import Any
 from uuid import uuid4
 
+from cayu._request_refusals import missing_here, never_starts
 from cayu._validation import (
     copy_json_value,
     require_clean_nonblank,
@@ -401,17 +402,19 @@ class SessionPreparation:
         if not grants:
             return ()
         if registered_agent.targeted_tool_mode is None:
-            raise ValueError(
-                "Targeted tool grants require targeted_tool_mode at agent registration."
+            raise missing_here(
+                ValueError("Targeted tool grants require targeted_tool_mode at agent registration.")
             )
         if (
             not self.session_store.supports_targeted_tool_grants
             or not self.session_store.supports_public_authority_aliases
             or self.session_store.public_authority_alias_codec is None
         ):
-            raise RuntimeError(
-                "Targeted tool grants require a SessionStore with durable grant state "
-                "and an explicitly configured public authority alias keyring."
+            raise never_starts(
+                RuntimeError(
+                    "Targeted tool grants require a SessionStore with durable grant state "
+                    "and an explicitly configured public authority alias keyring."
+                )
             )
         return prepare_targeted_tool_grants(
             grants,

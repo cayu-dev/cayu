@@ -19,6 +19,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._request_refusals import never_starts
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
@@ -122,7 +123,7 @@ class ModelFailoverPolicy(BaseModel):
         copied = copy_model_failover_policy(self)
         target = _copy_failover_model_target(primary)
         if target in copied.fallbacks:
-            raise ValueError("A fallback must not repeat the primary target.")
+            raise never_starts(ValueError("A fallback must not repeat the primary target."))
         return (target, *copied.fallbacks)
 
 

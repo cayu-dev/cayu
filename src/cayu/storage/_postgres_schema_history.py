@@ -37,6 +37,11 @@ from cayu.storage._completion_evaluation_schema import POSTGRES_COMPLETION_EVALU
 from cayu.storage._completion_verifier_dispatch_schema import (
     POSTGRES_COMPLETION_VERIFIER_DISPATCH_DDL,
 )
+from cayu.storage._dispatch_order_schema import (
+    DISPATCH_ORDER_INDEX,
+    DISPATCH_ORDER_REVISION,
+    POSTGRES_DISPATCH_ORDER_DDL,
+)
 from cayu.storage._eval_trial_slot_schema import POSTGRES_EVAL_RUN_TRIAL_SLOT_DDL
 from cayu.storage._eval_view_summary_schema import (
     EVAL_VIEW_SUMMARIES_REVISION,
@@ -1175,6 +1180,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),
     # The latest amount Cayu Cloud gave a limit that reserves.
     BUDGET_AMOUNT_REVISION: POSTGRES_BUDGET_AMOUNT_DDL,
+    # The index is built concurrently, below.
+    DISPATCH_ORDER_REVISION: (),
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,
@@ -5082,6 +5089,19 @@ _CONCURRENT_INDEX_MIGRATIONS: dict[int, tuple[_ConcurrentIndexMigration, ...]] =
     SESSION_LIST_INDEX_REVISION: _session_index_migrations(SESSION_LIST_INDEXES),
     # Environment counts and latest activity read this covering index.
     ENVIRONMENT_ACTIVITY_INDEX_REVISION: _session_index_migrations(ENVIRONMENT_ACTIVITY_INDEXES),
+    # A claim finds a session's earliest unfinished dispatch on this index.
+    DISPATCH_ORDER_REVISION: (
+        _ConcurrentIndexMigration(
+            index_name=DISPATCH_ORDER_INDEX,
+            table_name="cayu_tasks",
+            key_definitions=("concurrency_key", "created_at", "id"),
+            predicate_definition=(
+                "concurrency_key IS NOT NULL AND status = ANY (ARRAY['pending', 'claimed'])"
+            ),
+            create_statement=POSTGRES_DISPATCH_ORDER_DDL,
+            drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {DISPATCH_ORDER_INDEX}",
+        ),
+    ),
     # Recovery lists the sessions whose checkpoint holds an unsettled invocation
     # terminal decision from this index instead of scanning every checkpoint.
     143: (

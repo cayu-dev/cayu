@@ -75,6 +75,8 @@ class TaskQuery(BaseModel):
 
     # Only affects claims. A deferred standing event must rejoin behind already-ready work.
     _claim_by_readiness: bool = PrivateAttr(default=False)
+    # Leaves out the tasks that a queue worker holds back for now.
+    _pass_over_ids: frozenset[str] = PrivateAttr(default=frozenset())
 
     @classmethod
     def _standing(cls, task_type: str) -> TaskQuery:
@@ -291,6 +293,7 @@ def copy_task_query(query: TaskQuery | None) -> TaskQuery:
         order_by=query.order_by,
     )
     copied._claim_by_readiness = query._claim_by_readiness
+    copied._pass_over_ids = query._pass_over_ids
     return copied
 
 
@@ -379,6 +382,8 @@ def _task_matches_search(task: Task, query: str) -> bool:
 
 
 def _task_matches_claim_filter(task: Task, query: TaskQuery) -> bool:
+    if task.id in query._pass_over_ids:
+        return False
     if (
         query.has_work_contract is not None
         and (task.work_contract is not None) != query.has_work_contract

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
 from uuid import uuid4
 
 from cayu._resource_store_surface import model_store_surface
+from cayu.tasks._concurrency_keys import DISPATCH_KEY_PREFIX
 from cayu.tasks._series_store import (
     advance_series,
     advances_after,
@@ -4657,6 +4658,25 @@ class InMemoryTaskStore(TaskStore):
             if task.concurrency_key is not None and self._holds_live_key_lease(task, now)
         }
 
+    def _earliest_dispatches(self) -> dict[str | None, Task]:
+        """The one dispatch of each session that may be claimed, by its key.
+
+        One whose worker was lost after it started waits for a person, and holds up nothing.
+        """
+
+        unfinished = [
+            task
+            for task in self._tasks.values()
+            if task.concurrency_key is not None
+            and task.concurrency_key.startswith(DISPATCH_KEY_PREFIX)
+            and task.status in {TaskStatus.PENDING, TaskStatus.CLAIMED}
+            and not _task_cancellation_requested(task)
+        ]
+        earliest: dict[str | None, Task] = {}
+        for task in _sort_tasks(unfinished, TaskOrder.CREATED_AT_ASC):
+            earliest.setdefault(task.concurrency_key, task)
+        return earliest
+
     def _concurrency_key_available(self, task: Task, now: datetime) -> bool:
         return task.concurrency_key is None or not any(
             other.id != task.id
@@ -4727,6 +4747,7 @@ class InMemoryTaskStore(TaskStore):
                             retry_settlement
                         )
             active_keys = self._live_concurrency_keys(now)
+            earliest = self._earliest_dispatches()
             candidates = [
                 task
                 for task in self._tasks.values()
@@ -4738,6 +4759,7 @@ class InMemoryTaskStore(TaskStore):
                 and not self._task_has_unsettled_local_execution_attempt(task.id)
                 and _task_matches_claim_filter(task, query)
                 and task.concurrency_key not in active_keys
+                and earliest.get(task.concurrency_key, task) is task
             ]
             if not candidates:
                 return None

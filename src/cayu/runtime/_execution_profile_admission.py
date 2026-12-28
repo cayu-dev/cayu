@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 from weakref import ReferenceType, ref
 
+from cayu._request_refusals import never_starts
 from cayu._validation import canonical_durable_json_bytes, revalidate_model_input
 from cayu.approvals.user_input import (
     pause_belongs_to_invocation,
@@ -777,8 +778,8 @@ def require_matching_recovery_failover_policy(
             for target in binding.plan.candidates[1:]
         )
     ):
-        raise RuntimeError(
-            "A failover policy cannot change while model or tool recovery is pending."
+        raise never_starts(
+            RuntimeError("A failover policy cannot change while model or tool recovery is pending.")
         )
 
 
@@ -2248,7 +2249,9 @@ def resolve_model_failover_execution_profile(
     for target in targets:
         for value in (target.provider_name, target.model):
             if redactor.redact_text(value) != value:
-                raise ValueError("Failover target identity contains a workload secret.")
+                raise never_starts(
+                    ValueError("Failover target identity contains a workload secret.")
+                )
     providers = (
         registered_primary,
         *(resolve_provider(item.provider_name) for item in targets[1:]),

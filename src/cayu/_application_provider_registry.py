@@ -7,6 +7,7 @@ from fnmatch import fnmatchcase
 from types import MappingProxyType
 
 from cayu._application_registration import _validate_provider_model_patterns
+from cayu._request_refusals import missing_here
 from cayu._validation import require_clean_nonblank
 from cayu.providers.base import ModelProvider, copy_usage_dialect
 from cayu.runtime import _runtime_records as runtime_records
@@ -128,7 +129,7 @@ class ApplicationProviderRegistry:
         try:
             return self._providers[provider_name]
         except KeyError as exc:
-            raise ProviderNotRegistered(provider_name) from exc
+            raise missing_here(ProviderNotRegistered(provider_name)) from exc
 
     def matching(self, *, model: str) -> tuple[runtime_records.RegisteredProvider, ...]:
         """Find pattern matches in registration order, including ambiguous matches."""

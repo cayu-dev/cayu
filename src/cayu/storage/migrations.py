@@ -34,6 +34,7 @@ from enum import StrEnum
 
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._budget_amount_schema import BUDGET_AMOUNT_REVISION
+from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
@@ -965,6 +966,14 @@ REVISIONS: tuple[Revision, ...] = (
     # amount they started with. The floor stays at revision 161's. Budget ledgers require it.
     Revision(
         revision=BUDGET_AMOUNT_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Claims give out only the earliest unfinished dispatch of a session, and find it on this
+    # index over cayu_tasks. PostgreSQL builds it concurrently. Task stores require it. An
+    # older binary doesn't use it, and claims a session's dispatches as it did before.
+    Revision(
+        revision=DISPATCH_ORDER_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

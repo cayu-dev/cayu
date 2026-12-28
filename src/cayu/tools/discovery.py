@@ -23,6 +23,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._request_refusals import missing_here
 from cayu._validation import (
     canonical_durable_json_bytes,
     copy_durable_json_object,
@@ -845,7 +846,7 @@ def current_tool_discovery_view(
         ceiling=ceiling,
     )
     if raw is None:
-        raise ValueError("Tool discovery view is not initialized.")
+        raise missing_here(ValueError("Tool discovery view is not initialized."))
     state = ToolDiscoveryViewState.model_validate(raw)
     if (
         state.session_id != empty.session_id
@@ -854,7 +855,9 @@ def current_tool_discovery_view(
         or state.catalogue_revision != empty.catalogue_revision
         or state.ceiling_fingerprint != empty.ceiling_fingerprint
     ):
-        raise ValueError("Tool discovery view conflicts with current session authority.")
+        raise missing_here(
+            ValueError("Tool discovery view conflicts with current session authority.")
+        )
     return state
 
 

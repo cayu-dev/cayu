@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._request_refusals import missing_here, never_starts
 from cayu._validation import canonical_durable_json_bytes, require_durable_clean_nonblank
 from cayu.events import Event, EventType, copy_event, event_with_runtime_payload_authority
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec
@@ -256,9 +257,13 @@ def prepare_targeted_tool_grants(
         try:
             descriptor = catalogue.descriptor_for_id(grant.tool_id)
         except KeyError:
-            raise ValueError("A targeted tool grant names an unregistered tool_id.") from None
+            raise missing_here(
+                ValueError("A targeted tool grant names an unregistered tool_id.")
+            ) from None
         if descriptor.name not in admitted_names:
-            raise ValueError("A targeted tool grant exceeds the session capability ceiling.")
+            raise never_starts(
+                ValueError("A targeted tool grant exceeds the session capability ceiling.")
+            )
         prepared.append(
             PreparedTargetedToolGrant(
                 request=grant,

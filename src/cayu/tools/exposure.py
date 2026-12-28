@@ -20,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._request_refusals import missing_here, never_starts
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
@@ -352,9 +353,13 @@ def resolve_tool_capability_ceiling(
 
     selected_names = maximum_names if requested is None else requested.tool_names
     if any(name not in registered_name_set for name in selected_names):
-        raise ValueError("The requested tool capability ceiling contains an unregistered tool.")
+        raise missing_here(
+            ValueError("The requested tool capability ceiling contains an unregistered tool.")
+        )
     if any(name not in maximum_name_set for name in selected_names):
-        raise ValueError("A tool capability ceiling may be narrowed but never widened.")
+        raise never_starts(
+            ValueError("A tool capability ceiling may be narrowed but never widened.")
+        )
     selected_name_set = frozenset(selected_names)
     canonical_names = tuple(name for name in registered_names if name in selected_name_set)
     return ToolCapabilityCeiling(tool_names=canonical_names)

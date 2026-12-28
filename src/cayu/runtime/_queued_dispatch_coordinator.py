@@ -721,6 +721,9 @@ class QueuedDispatchCoordinator:
                 if request.target is not None
                 else session.provider_name
             )
+            if envelope.required_profile.model_failover is not None:
+                for candidate in envelope.required_profile.model_failover.plan.candidates:
+                    self._get_provider(candidate.provider_name)
             self._get_environment(session.environment_name)
         except KeyError as exc:
             if envelope.operation_kind == "prepared_subagent":

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import uuid4
 
@@ -14,6 +14,7 @@ from tests.core.task_invocation_fixtures import (
 from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.sessions.invocation import TaskExecutionSource
+from cayu.tasks._concurrency_keys import session_concurrency_key
 from cayu.tasks.contracts import (
     CompletionResultResolverRef,
     CompletionVerifierRef,
@@ -23,7 +24,7 @@ from cayu.tasks.contracts import (
 )
 from cayu.tasks.creation import TaskCreate, task_create_with_runtime_invocation
 from cayu.tasks.handoff import interrupted_task_handoff_request
-from cayu.tasks.queries import TaskQuery
+from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import Task, TaskClaimLost, TaskRetryPolicy, TaskStatus
 from cayu.tasks.store import TaskStore
 from cayu.tasks.terminalization import (
@@ -1387,3 +1388,67 @@ class _StaleKeyRead:
             self._stale = False
             return None
         return await self._store.load_task_retry_key(retry_key)
+
+
+async def assert_dispatch_order_conformance(store: TaskStore) -> None:
+    """A claim gives out only the earliest unfinished dispatch of a session, in any queue."""
+
+    async def queue(name: str, session: str | None, task_type: str = "dispatch-order") -> str:
+        key = None if session is None else session_concurrency_key(session)
+        await store.create_task(TaskCreate(task_id=name, type=task_type, concurrency_key=key))
+        return name
+
+    async def claim(worker: str, task_type: str = "dispatch-order", **options) -> Task | None:
+        return await store.claim_task(
+            worker, TaskQuery(type=task_type, order_by=TaskOrder.CREATED_AT_ASC), **options
+        )
+
+    async def claimed(worker: str, task_type: str = "dispatch-order") -> str | None:
+        task = await claim(worker, task_type)
+        return None if task is None else task.id
+
+    await queue("order-first", "one")
+    await queue("order-second", "one", "dispatch-order-other")
+    await queue("order-third", "one")
+    await queue("order-free", "two")
+    # The first one is in the other queue, so this one waits for it.
+    assert await claimed("worker-b", "dispatch-order-other") is None
+    first = await claim("worker-a")
+    assert first is not None and first.id == "order-first"
+    assert await claimed("worker-b") == "order-free"
+    assert await claimed("worker-b") is None
+    # Given back, it is still the first one.
+    await store.release_task(first.id, "worker-a", claim_generation=first.claim_generation)
+    assert await claimed("worker-b", "dispatch-order-other") is None
+    first = await claim("worker-a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
+    assert first is not None and first.id == "order-first"
+    # Its worker is lost before it started: it will be run again, so the others still wait.
+    await expire_lost_worker_lease(store, first.id)
+    assert await claimed("worker-b", "dispatch-order-other") is None
+    assert await claimed("worker-b") is None
+    await store.reclaim_expired(query=TaskQuery(type="dispatch-order"))
+    first = await claim("worker-a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
+    assert first is not None and first.id == "order-first"
+    # Lost after it started, it isn't run again and holds up nothing.
+    await store.mark_claimed_task_execution_started(
+        first.id, "worker-a", claim_generation=first.claim_generation
+    )
+    await expire_lost_worker_lease(store, first.id)
+    await store.reclaim_expired(query=TaskQuery(type="dispatch-order"))
+    assert await claimed("worker-b") is None
+    second = await claim("worker-b", "dispatch-order-other")
+    assert second is not None and second.id == "order-second"
+    await store.release_task(second.id, "worker-b", claim_generation=second.claim_generation)
+    await store.cancel_task(second.id)
+    assert await claimed("worker-b") == "order-third"
+    # Any other key keeps no order: a task for later doesn't hold back one for now.
+    later = datetime.now(UTC) + timedelta(days=1)
+    await store.create_task(
+        TaskCreate(
+            task_id="order-later", type="keyed-order", concurrency_key="site", available_at=later
+        )
+    )
+    await store.create_task(
+        TaskCreate(task_id="order-now", type="keyed-order", concurrency_key="site")
+    )
+    assert await claimed("worker-a", "keyed-order") == "order-now"

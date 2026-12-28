@@ -97,6 +97,8 @@ Both claim durable work with leases, but they cover different shapes:
 - **`TaskStoreDispatcher.run_worker`** — resumes *existing* sessions from
   `DispatchRequest`-shaped tasks. Use it for durable retries / continuations of
   runs that already started. See `examples/dispatch_worker.py`.
+  A session that is busy holds up only its own dispatches: they run in order once
+  it is free, and the worker runs those of other sessions meanwhile.
 - **`run_task_worker(app, task_store, handler, *, worker_id, query=..., ...)`** —
   claims *arbitrary* `Task`s and starts a *new* session for each. The handler
   turns a claimed task into an `app.run(RunRequest(task_id=task.id,

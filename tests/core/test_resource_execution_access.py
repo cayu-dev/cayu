@@ -477,6 +477,75 @@ def test_durable_worker_run_inherits_task_classification_after_restart(tmp_path)
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("key", [None, "cayu.dispatch/session:chosen"])
+def test_a_scoped_handler_queues_a_dispatch_but_chooses_no_key(tmp_path, key):
+    from cayu.storage.sqlite import SQLiteTaskStore
+    from cayu.tasks import DispatchRequest, TaskQuery, TaskStoreDispatcher
+    from cayu.tasks.creation import TaskCreate
+    from cayu.tasks.worker import run_task_worker
+
+    async def run():
+        path = tmp_path / "scoped.db"
+        tasks, sessions = SQLiteTaskStore(path), SQLiteSessionStore(path)
+        app = CayuApp(
+            session_store=sessions,
+            task_store=tasks,
+            dispatcher=TaskStoreDispatcher(tasks),
+            resource_access_policy=Policy(),
+            enable_logging=False,
+        )
+        app.register_provider(
+            ScriptedModelProvider(
+                [
+                    [
+                        ModelStreamEvent.text_delta("ok"),
+                        ModelStreamEvent.completed({"finish_reason": "stop"}),
+                    ]
+                ]
+            ),
+            default=True,
+        )
+        app.register_agent(AgentSpec(name="shared", model="scripted-model"))
+        access = await app.access("alice")
+        labels = {"organization": "acme"}
+        async for _ in access.run(
+            RunRequest(
+                agent_name="shared",
+                session_id="own",
+                messages=[Message.text("user", "hi")],
+                labels=labels,
+            )
+        ):
+            pass
+        await access.tasks.create(TaskCreate(task_id="job", type="test"), labels=labels)
+        seen = []
+
+        async def handler(app, task, worker_id):
+            if key is not None:
+                with pytest.raises(SessionAccessDenied):
+                    await tasks.create_task(TaskCreate(type="mine", concurrency_key=key))
+                seen.append(None)
+                return
+            handle = await app.dispatch(
+                DispatchRequest(
+                    session_id="own", dispatch_id="next", messages=[Message.text("user", "more")]
+                )
+            )
+            seen.append(await tasks.load_task(handle.metadata["queue_task_id"]))
+
+        await run_task_worker(
+            app, tasks, handler, worker_id="worker", max_tasks=1, query=TaskQuery(type="test")
+        )
+        (queued,) = seen
+        if key is None:
+            assert queued.concurrency_key.startswith("cayu.dispatch/session:")
+            assert queued.invocation.access_labels == labels
+        await sessions.close()
+        await tasks.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("revoke", [False, True])
 def test_scoped_workspace_effect_dispatch_and_revocation(tmp_path, revoke):
     from cayu.environments import Environment, EnvironmentSpec

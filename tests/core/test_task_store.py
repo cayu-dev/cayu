@@ -21,6 +21,7 @@ from tests.core.task_invocation_fixtures import (
 from tests.core.task_store_conformance import (
     assert_claim_generation_conformance,
     assert_claim_generation_increments_conformance,
+    assert_dispatch_order_conformance,
     assert_exact_claimed_task_cancellation_conformance,
     assert_hold_reason_cancellation_fence_conformance,
     assert_interrupted_continuation_scan_bound_conformance,
@@ -83,6 +84,20 @@ def test_task_stores_filter_contract_queues(store_factory: StoreFactory, sqlite_
             if store_factory is SQLiteTaskStore:
                 resources.own(store)
             await assert_task_contract_queue_filter_conformance(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("store_factory", [InMemoryTaskStore, SQLiteTaskStore])
+def test_task_stores_claim_the_dispatches_of_a_session_in_order(
+    store_factory: StoreFactory, sqlite_resources
+) -> None:
+    async def scenario() -> None:
+        async with sqlite_resources as resources:
+            store = _make_store(store_factory, resources.root)
+            if store_factory is SQLiteTaskStore:
+                resources.own(store)
+            await assert_dispatch_order_conformance(store)
 
     asyncio.run(scenario())
 

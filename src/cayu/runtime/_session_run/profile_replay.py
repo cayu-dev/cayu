@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cayu._request_refusals import never_starts
 from cayu.approvals.tools import ResolutionActor, resolution_actor_payload
 from cayu.egress.authority import EgressAuthorityChangeKind, EgressAuthorityTransitionState
 from cayu.egress.transitions import EgressAuthorityTransitionRecord
@@ -88,8 +89,10 @@ def _validate_replayed_profile_decision(
         or not policy_identity.strip()
         or type(policy_reason) is not str
     ):
-        raise ValueError(
-            "Execution-profile adoption idempotency key was already used for a different request."
+        raise never_starts(
+            ValueError(
+                "Execution-profile adoption idempotency key was already used for a different request."
+            )
         )
     replayed = ExecutionProfileDecision(
         kind=kind,

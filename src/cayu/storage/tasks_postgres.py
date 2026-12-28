@@ -15,8 +15,8 @@ from weakref import ReferenceType, ref
 from cayu._resource_store_surface import model_store_surface
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
+from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION, EARLIEST_DISPATCH_SQL
 from cayu.storage._phase_timing import PostgresTimingScope
-from cayu.storage._task_first_start_schema import TASK_FIRST_START_REVISION
 from cayu.tasks._series_store import (
     advance_series_async,
     advances_after,
@@ -336,7 +336,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_POSTGRES_TASK_MIN_REQUIRED_REVISION = TASK_FIRST_START_REVISION
+_POSTGRES_TASK_MIN_REQUIRED_REVISION = DISPATCH_ORDER_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -5534,6 +5534,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 "WHERE busy.concurrency_key = cayu_tasks.concurrency_key AND "
                 + _busy_concurrency_key_sql("busy.")
                 + "))",
+                EARLIEST_DISPATCH_SQL,
                 availability_clause,
                 retry_deadline_clause,
                 "NOT EXISTS (SELECT 1 FROM cayu_local_execution_attempts AS attempt "
@@ -6789,6 +6790,9 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     def _task_filter_clauses(self, query: TaskQuery) -> tuple[list[str], list[object]]:
         clauses: list[str] = []
         params: list[object] = []
+        if query._pass_over_ids:
+            clauses.append("id != ALL(%s)")
+            params.append(sorted(query._pass_over_ids))
         if query.has_work_contract is not None:
             clauses.append(
                 "work_contract IS NOT NULL" if query.has_work_contract else "work_contract IS NULL"

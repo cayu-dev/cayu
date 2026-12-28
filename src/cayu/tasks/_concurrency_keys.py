@@ -4,6 +4,16 @@ from typing import Annotated, TypeAlias
 
 from pydantic import Field
 
+# Set only by the dispatcher. The store claims such tasks of one session in their order.
+DISPATCH_KEY_PREFIX = "cayu.dispatch/session:"
+
+
+def session_concurrency_key(session_instance_fingerprint: str) -> str:
+    """The key that every dispatch to one session carries."""
+
+    return f"{DISPATCH_KEY_PREFIX}{session_instance_fingerprint}"
+
+
 ConcurrencyKey: TypeAlias = Annotated[
     str | None,
     Field(

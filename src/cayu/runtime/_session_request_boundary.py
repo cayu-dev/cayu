@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Literal
 
+from cayu._request_refusals import never_starts
 from cayu._validation import canonical_durable_json_bytes
 from cayu.approvals.tools import ResolutionActor
 from cayu.context.structured_output import require_secret_free_structured_output_spec
@@ -247,6 +248,19 @@ def prepare_resume_request(
     store_resolved_session_id: str | None = None,
 ) -> ResumeRequest:
     request = copy_resume_request(request)
+    try:
+        return _prepare_resume_request(
+            request, redactor=redactor, store_resolved_session_id=store_resolved_session_id
+        )
+    except ValueError as exc:
+        # It says the same about this request each time.
+        never_starts(exc)
+        raise
+
+
+def _prepare_resume_request(
+    request: ResumeRequest, *, redactor: SecretRedactor, store_resolved_session_id: str | None
+) -> ResumeRequest:
     require_secret_free_session_authority(
         request.expected_session_instance_id,
         field_name="expected_session_instance_id",

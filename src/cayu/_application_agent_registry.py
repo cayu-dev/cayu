@@ -25,6 +25,7 @@ from cayu._knowledge_tool_supply import (
     is_knowledge_tool,
     knowledge_store_unavailable_message,
 )
+from cayu._request_refusals import missing_here
 from cayu._validation import require_clean_nonblank
 from cayu.agents import AgentSpec
 from cayu.budgets.base import BudgetLedger, InMemoryBudgetLedger, _EffectiveBudgetLimit
@@ -1207,7 +1208,7 @@ class ApplicationAgentRegistry:
         try:
             return self._agents[agent_name]
         except KeyError as exc:
-            raise KeyError(f"Agent not registered: {agent_name}") from exc
+            raise missing_here(KeyError(f"Agent not registered: {agent_name}")) from exc
 
 
 def _agent_default_environment_name(

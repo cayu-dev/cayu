@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from cayu._request_refusals import never_starts
 from cayu._validation import (
     canonical_durable_json_bytes,
     copy_durable_json_object,
@@ -349,11 +350,13 @@ def require_targeted_tool_gateway_capacity(
         size = context_bytes(count)
         if size > CALL_TOOL_MAX_CONTEXT_BYTES:
             request_id = prepared[count - 1].request.request_id
-            raise ValueError(
-                f"Targeted tool grants are too large for call_tool delivery: grant "
-                f"request_id {request_id!r} brings the targeted-tool context to {size} "
-                f"UTF-8 bytes, above the {CALL_TOOL_MAX_CONTEXT_BYTES}-byte limit. Grant "
-                "fewer tools or tools with smaller descriptions and input schemas."
+            raise never_starts(
+                ValueError(
+                    f"Targeted tool grants are too large for call_tool delivery: grant "
+                    f"request_id {request_id!r} brings the targeted-tool context to {size} "
+                    f"UTF-8 bytes, above the {CALL_TOOL_MAX_CONTEXT_BYTES}-byte limit. Grant "
+                    "fewer tools or tools with smaller descriptions and input schemas."
+                )
             )
     raise AssertionError("Targeted tool gateway capacity check lost its oversized grant.")
 

@@ -104,9 +104,9 @@ from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
+from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION, EARLIEST_DISPATCH_SQL
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
-from cayu.storage._task_first_start_schema import TASK_FIRST_START_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._active_keys import (
@@ -461,7 +461,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_SQLITE_TASK_MIN_REQUIRED_REVISION = TASK_FIRST_START_REVISION
+_SQLITE_TASK_MIN_REQUIRED_REVISION = DISPATCH_ORDER_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -7405,6 +7405,7 @@ class SQLiteTaskStore(TaskStore):
                 "(concurrency_key IS NULL OR NOT EXISTS (SELECT 1 FROM cayu_tasks AS busy "
                 "WHERE busy.concurrency_key = cayu_tasks.concurrency_key "
                 "AND " + _busy_concurrency_key_sql("busy.") + "))",
+                EARLIEST_DISPATCH_SQL,
                 "(available_at IS NULL OR available_at <= ?)",
                 retry_deadline_clause,
                 "NOT EXISTS (SELECT 1 FROM cayu_local_execution_attempts AS attempt "
@@ -8589,6 +8590,9 @@ class SQLiteTaskStore(TaskStore):
     def _task_filter_clauses(self, query: TaskQuery) -> tuple[list[str], list[object]]:
         clauses: list[str] = []
         params: list[object] = []
+        if query._pass_over_ids:
+            clauses.append("id NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(sorted(query._pass_over_ids)))
         if query.has_work_contract is not None:
             clauses.append(
                 "work_contract_json IS NOT NULL"

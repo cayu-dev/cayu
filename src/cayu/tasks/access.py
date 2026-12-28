@@ -42,12 +42,13 @@ def creation_invocation(invocation, request, parent):
     if access is None and execution is None:
         return _labelled_invocation(invocation, request)
     if (
-        request.concurrency_key is not None
+        (request.concurrency_key is not None and not request._dispatch_key)
         or request.retry_key is not None
         or request._active_key is not None
     ):
         # Keys arbitrate store-wide resources. Only the trusted, unscoped host
         # may choose their namespace; caller-supplied tenant prefixes are not authority.
+        # A dispatch's key isn't chosen: the dispatcher derives it from the target session.
         raise ResourceAccessDenied()
     if access is not None:
         bounds, labels = access.bounds, dict(access.labels)

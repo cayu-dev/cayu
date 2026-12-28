@@ -28,6 +28,7 @@ from cayu.storage._completion_evaluation_schema import SQLITE_COMPLETION_EVALUAT
 from cayu.storage._completion_verifier_dispatch_schema import (
     SQLITE_COMPLETION_VERIFIER_DISPATCH_DDL,
 )
+from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION, SQLITE_DISPATCH_ORDER_DDL
 from cayu.storage._eval_trial_slot_schema import SQLITE_EVAL_RUN_TRIAL_SLOT_DDL
 from cayu.storage._eval_view_summary_schema import (
     EVAL_VIEW_SUMMARIES_REVISION,
@@ -958,6 +959,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",
     # The latest amount Cayu Cloud gave a limit that reserves.
     BUDGET_AMOUNT_REVISION: SQLITE_BUDGET_AMOUNT_DDL,
+    DISPATCH_ORDER_REVISION: SQLITE_DISPATCH_ORDER_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL
