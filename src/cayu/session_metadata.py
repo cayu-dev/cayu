@@ -34,9 +34,13 @@ AGENT_KNOWLEDGE_SCOPE_METADATA_KEY = "cayu:agent_knowledge_scope"
 SESSION_SETTINGS_METADATA_KEY = "cayu:session_settings"
 #: What marks a side conversation about an inbox item (``cayu.server._inbox_ask``), and says
 #: which item it is about, who asks and where its own messages start. Runtime authority,
-#: written when the fork is created and not copied to forks of it. Such a session only answers:
-#: its model gets no provider-hosted tools and no before-stop policy keeps its turn going.
+#: written when the fork is created and not copied to forks of it.
 INBOX_ASK_METADATA_KEY = "cayu:inbox_ask"
+#: What marks a run that plans or evaluates knowledge maintenance
+#: (``cayu.knowledge.agent_maintenance``), and says which notes it is about and how often its
+#: question was asked before. Runtime authority, written when the session is created and not
+#: copied to forks of it.
+KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY = "cayu:knowledge_maintenance_run"
 MAX_SESSION_TITLE_LENGTH = 256
 MAX_SESSION_SUMMARY_LENGTH = 4096
 MAX_AGENT_DESCRIPTION_LENGTH = 1024
@@ -49,10 +53,12 @@ SESSION_DISPLAY_METADATA_KEYS = (
 )
 
 
-def is_inbox_ask(metadata: Mapping[str, Any]) -> bool:
-    """Whether the session is a side conversation about an inbox item."""
+def only_answers(metadata: Mapping[str, Any]) -> bool:
+    """Whether the session only answers a question the runtime put to it: a side conversation
+    about an inbox item, or a run of knowledge maintenance. Its model gets no provider-hosted
+    tools and no before-stop policy keeps its turn going."""
 
-    return INBOX_ASK_METADATA_KEY in metadata
+    return INBOX_ASK_METADATA_KEY in metadata or KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY in metadata
 
 
 def validate_display_text(value: object, *, limit: int) -> str:

@@ -8,12 +8,16 @@ recovery metadata or a publication, so it carries nothing a redactor hides.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from cayu.events import EventType
+from cayu.runtime._session_queries import query_all_event_records
 from cayu.sessions._model_stage import ModelCompletionPurpose, ModelCompletionStage
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.store import SessionStore
 
 _MAX_IDENTIFIER_CHARS = 256
@@ -48,6 +52,34 @@ def _identifier(value: Any) -> str | None:
     if type(value) is not str or not value or len(value) > _MAX_IDENTIFIER_CHARS:
         return None
     return value
+
+
+def dispatch_stage_id(model_step_id: str, ordinal: int) -> str:
+    """The stage of a model step's call number ``ordinal``, counted from 0 as calls are sent."""
+
+    return f"{model_step_id}:dispatch:{ordinal}"
+
+
+async def model_calls_sent(store: SessionStore, session_id: str) -> int:
+    """How many model calls a session's turns sent, each retry counted.
+
+    A call was sent when its dispatch receipt is recorded, which is also what recovery goes
+    by. ``MODEL_STARTED`` alone says less: a call can still be refused after it, by a full
+    pool of provider streams or by a store that can't record the call.
+    """
+
+    records = await query_all_event_records(
+        store, EventQuery(session_id=session_id, event_type=EventType.MODEL_STARTED)
+    )
+    started = Counter(record.event.payload["model_step_id"] for record in records)
+    sent = 0
+    for step, starts in started.items():
+        for ordinal in range(starts):
+            stage_id = dispatch_stage_id(step, ordinal)
+            if await store.load_model_completion_stage_dispatch(session_id, stage_id) is None:
+                break
+            sent += 1
+    return sent
 
 
 async def _stage_inspection(

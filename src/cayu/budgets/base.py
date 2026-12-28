@@ -3553,8 +3553,13 @@ def copy_request_budget_limits(
 
 
 #: The owners of the caps the runtime builds for one session and reserves against before
-#: each model step: a fork controller's per-fork cap and a knowledge recheck's cap.
-_RESERVED_SESSION_CAP_PREFIXES = ("fork_controller:", "knowledge_recheck:")
+#: each model step: a fork controller's per-fork cap, a knowledge recheck's cap and a
+#: knowledge maintenance run's cap.
+_RESERVED_SESSION_CAP_PREFIXES = (
+    "fork_controller:",
+    "knowledge_recheck:",
+    "knowledge_maintenance_run:",
+)
 
 
 def reserved_session_cap(
@@ -3573,7 +3578,7 @@ def reserved_session_cap(
     """
 
     if not owner.startswith(_RESERVED_SESSION_CAP_PREFIXES):
-        raise ValueError("owner must name a fork controller or a knowledge recheck.")
+        raise ValueError("owner must name a fork controller or a knowledge run.")
     session_id = require_clean_nonblank(session_id, "session_id")
     instance_id = require_clean_nonblank(instance_id, "instance_id")
     [cap] = _effective_budget_limits(

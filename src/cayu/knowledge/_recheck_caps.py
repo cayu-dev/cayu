@@ -17,13 +17,16 @@ A recheck, capped or not, is known only to the process that started it, while it
 lasts. A session marked as a recheck (its ``knowledge_recheck`` metadata) that isn't known
 here, one resumed after a restart or in another process, is refused before any model step:
 nothing waits for its verdict, and a cap it had is gone.
+
+The runs that plan and evaluate knowledge maintenance (``cayu.knowledge.agent_maintenance``)
+are held, capped and refused the same way, under their own metadata key.
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from cayu._fork_controller_errors import ForkControllerDenied
 from cayu.budgets.base import (
@@ -32,6 +35,7 @@ from cayu.budgets.base import (
     _EffectiveBudgetLimit,
     reserved_session_cap,
 )
+from cayu.session_metadata import KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
     from cayu.budgets.pricing import PriceBook
@@ -40,20 +44,24 @@ if TYPE_CHECKING:
 #: The session metadata key a recheck run carries.
 KNOWLEDGE_RECHECK_METADATA_KEY = "knowledge_recheck"
 
+#: Whose cap the budget ledger counts a run against, as ``reserved_session_cap`` knows it.
+#: It is stored with each reservation and has nothing to do with the metadata keys.
+KnowledgeCapOwner = Literal["knowledge_recheck", "knowledge_maintenance_run"]
+
 #: Gives the book a recheck's cap is priced with, such as
 #: ``cayu.fork_controllers.gateway_fork_cap_pricing(...)``.
 KnowledgeRecheckCapPricing = Callable[[], Awaitable["PriceBook"]]
 
 
 class _Held:
-    """One recheck run in flight: its check, its cap, and the cap as last priced."""
+    """One run in flight: what it is for, its cap, and the cap as last priced."""
 
-    __slots__ = ("cap", "check_id", "priced", "pricing")
+    __slots__ = ("cap", "owner", "priced", "pricing")
 
     def __init__(
-        self, check_id: str, cap: BudgetLimit | None, pricing: KnowledgeRecheckCapPricing | None
+        self, owner: str, cap: BudgetLimit | None, pricing: KnowledgeRecheckCapPricing | None
     ) -> None:
-        self.check_id = check_id
+        self.owner = owner
         self.cap = cap
         self.pricing = pricing
         # The book ``pricing`` last gave, and the cap priced with it.
@@ -73,6 +81,8 @@ class KnowledgeRecheckCaps:
         check_id: str,
         cap: BudgetLimit | None,
         pricing: KnowledgeRecheckCapPricing | None = None,
+        *,
+        owner: KnowledgeCapOwner = "knowledge_recheck",
     ) -> Callable[[], None]:
         """Let ``session_id`` run as a recheck until the returned function is called, capped
         at ``cap`` unless that is ``None``, and priced with what ``pricing`` gives when it
@@ -81,7 +91,7 @@ class KnowledgeRecheckCaps:
         with self._lock:
             if session_id in self._caps:
                 raise ValueError(f"Recheck session {session_id!r} is already running.")
-            self._caps[session_id] = _Held(check_id, cap, pricing)
+            self._caps[session_id] = _Held(f"{owner}:{check_id}", cap, pricing)
 
         def release() -> None:
             with self._lock:
@@ -124,12 +134,15 @@ class KnowledgeRecheckCaps:
         with self._lock:
             found = self._caps.get(session.id)
         if found is None:
-            if isinstance(session.metadata.get(KNOWLEDGE_RECHECK_METADATA_KEY), dict):
+            if any(
+                isinstance(session.metadata.get(key), dict)
+                for key in (KNOWLEDGE_RECHECK_METADATA_KEY, KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY)
+            ):
                 # ForkControllerDenied is the error every caller of the host limits
                 # handles as "this session may not run a model step".
                 raise ForkControllerDenied(
-                    "This knowledge recheck wasn't started by this process, so it can't "
-                    "run: a recheck runs only while the check that started it waits."
+                    "This knowledge recheck or maintenance run wasn't started by this process, "
+                    "so it can't run: it runs only while what started it waits."
                 )
             return ()
         if found.cap is None:
@@ -138,11 +151,16 @@ class KnowledgeRecheckCaps:
         return (
             reserved_session_cap(
                 cap,
-                owner=f"knowledge_recheck:{found.check_id}",
+                owner=found.owner,
                 session_id=session.id,
                 instance_id=session.instance_id,
             ),
         )
 
 
-__all__ = ["KNOWLEDGE_RECHECK_METADATA_KEY", "KnowledgeRecheckCapPricing", "KnowledgeRecheckCaps"]
+__all__ = [
+    "KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY",
+    "KNOWLEDGE_RECHECK_METADATA_KEY",
+    "KnowledgeRecheckCapPricing",
+    "KnowledgeRecheckCaps",
+]

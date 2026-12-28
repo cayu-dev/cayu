@@ -35,7 +35,7 @@ from cayu.runtime.model_steps import (
     classify_assistant_step,
 )
 from cayu.runtime.stop_policy import StopDecision, StopLimit
-from cayu.session_metadata import is_inbox_ask
+from cayu.session_metadata import only_answers
 from cayu.sessions.records import Session
 
 if TYPE_CHECKING:
@@ -163,8 +163,8 @@ class BeforeStopPolicies:
             )
         ):
             raise RuntimeError("Loop policy substituted frozen invocation authority.")
-        if is_inbox_ask(session.metadata):
-            # The policies hold the paused work to its end; an answer about it is one turn.
+        if only_answers(session.metadata):
+            # The policies hold work to its end; an answer about it is one turn.
             return
         classification = classify_assistant_step(step_result)
         policy_groups = (

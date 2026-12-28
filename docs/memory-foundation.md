@@ -3824,15 +3824,16 @@ if planning.outcome is KnowledgeMaintenancePlanningOutcome.ACCEPTED:
 ```
 
 Configuration separately bounds planner input, plan output, evaluator input and output,
-source revalidation bytes and concurrency, claim count and size, replacement text, stage
-timeouts, model calls, and provider cost. The planner receives its claim-count,
+source revalidation bytes and concurrency, claim count and size, and replacement text.
+Stage timeouts, model calls, provider cost and the model ids a stage may use are limits
+you may set for your own components; none is set unless you do. The planner receives its claim-count,
 claim-size, and replacement-size ceilings in a planner-specific budget before invocation,
 so an integration never has to infer hidden structured-output limits from a failed call.
 Cost uses integer micro-US dollars to avoid floating-point accounting ambiguity. Each
-stage also receives an application-owned allowlist of provider model identities and
-reports measured `KnowledgeMaintenanceInferenceUsage`. Unknown component-reported model
-identities make the component output invalid and are not reflected into the result;
-authorized over-budget usage is preserved while the plan fails closed. Caller cancellation
+stage reports measured `KnowledgeMaintenanceInferenceUsage`; a component that doesn't know
+its cost leaves `cost_micro_usd` as `None`, which no cost ceiling accepts. With an allowlist
+of model ids, a component-reported model outside it makes the output invalid and isn't
+reflected into the result; authorized over-budget usage is preserved while the plan fails closed. Caller cancellation
 propagates, even if an injected component catches its own cancellation: planner and
 evaluator calls run in separately owned tasks, late output is never accepted, and unsettled
 cancelled work remains observed until it finishes. Component exception text is never copied into
@@ -3845,6 +3846,85 @@ not selected by the evaluator.
 The planning workflow revalidates the public routing result into its own snapshot contract
 and rejects more than the hard 50-source bound before any storage read or component
 disclosure. It does not trust caller-supplied router limit fields to establish that bound.
+
+A planner may answer that the entries aren't one: `KnowledgeMaintenancePlannerOutput(
+declined=KnowledgeMaintenancePlannerDecline(reason=..., same_sources=...))`, and the
+outcome is `planner_declined`. `same_sources` names the entries among them that do say the
+same, a group to route instead. It must be at least two of the routed entries and not all
+of them, which the workflow checks.
+
+### Asking your agents to plan and evaluate
+
+`cayu.knowledge.agent_maintenance` has a planner and an evaluator that ask agents
+registered on the application, so you don't write either:
+
+```python
+from cayu.knowledge.agent_maintenance import (
+    agent_maintenance_evaluator,
+    agent_maintenance_planner,
+)
+
+planner = agent_maintenance_planner(
+    app,
+    "note-merger",
+    store=store,
+    access_scope=scope,
+    budget="knowledge-merges",
+    timeout_seconds=300,
+    attempts=2,
+)
+evaluator = agent_maintenance_evaluator(
+    app,
+    "merge-reviewer",
+    store=store,
+    access_scope=scope,
+    budget="knowledge-merges",
+    timeout_seconds=300,
+    attempts=2,
+)
+```
+
+The planner's agent gets the notes and answers either with the one note that replaces them
+all, saying which notes each claim comes from, or that they shouldn't be merged. The
+evaluator's agent gets the notes and the new text and lists what is wrong with it; any
+finding rejects the plan. Neither can change knowledge: the notes are in the question, and
+the run has none of the tools that the agent is registered with, web search and other hosted
+tools included. `instructions` replaces
+what they are told before the notes.
+
+Each question is a session of its own, charged to the causal budget `budget`, and `cap`
+puts a limit on one session, as in `agent_knowledge_check`. A question is paid for once:
+the session is named after the store, the access scope, the exact revisions, the
+instructions, the agent, its model and `version`, and a later pass over the same notes
+reads the stored answer, also after a restart. The evaluator's question includes the
+proposed text. Change `version` when something else that decides the answer changes, such
+as the agent's prompt.
+
+`attempts` counts the sessions in which the question's model was asked, over every pass.
+You can raise or lower it between passes: a stored answer is read back whatever it is.
+Each pass reports the usage of every session it ran, with each call that failed or was
+retried, when it ends with an answer; the budget ledger has the rest. The answer also names
+its model (`answer_model_id`), which is checked against `planner_model_ids` or
+`evaluator_model_ids` when it is read back too.
+
+What happens to a question without an answer:
+
+| The run | What a later pass does |
+| --- | --- |
+| Failed, or stopped at one of its limits, its own time limit included | The next attempt starts at once. When `attempts` are used up, the outcome is `planner_attempts_used` until a note changes. |
+| Took longer than `timeout_seconds`, or was interrupted | It counts as one attempt, and a later pass makes the next. |
+| Would be refused by a budget or its `cap` | Usually there is no run at all: the application's budgets and the ledger are read first. It isn't an attempt. The outcome is `planner_budget_refused`, and any other question on that budget would be refused too. |
+| Ended before a call to its model was sent for another reason, such as a request larger than the `reservation` of its `cap`, no free provider stream, or a worker that died | It isn't an attempt. The outcome is `planner_failed`, and a later pass tries again. |
+| Answered something that can't be used, such as a merge without text | It isn't asked again: the outcome is `planner_failed`. |
+
+A session that never asked its model is deleted as soon as the next one for the question
+exists, so a failure that lasts leaves one session however many passes meet it. One that
+can't be deleted yet, because an event of it is still being delivered, is deleted when a later
+session is made.
+
+The evaluator's outcomes are the same with `evaluator_` in front. Write a component of
+your own that raises `KnowledgeMaintenanceBudgetRefused` or
+`KnowledgeMaintenanceAttemptsUsed` to report the same.
 
 ## Atomic pending maintenance proposals
 

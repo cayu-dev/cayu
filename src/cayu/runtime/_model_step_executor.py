@@ -280,6 +280,7 @@ from cayu.runtime._model_failover import (
     decide_model_failover,
 )
 from cayu.runtime._model_stage_abandonment import abandon_pre_dispatch_model_stage
+from cayu.runtime._model_stage_inspection import dispatch_stage_id
 from cayu.runtime._model_stream_events import (
     _retry_attempt_payload,
 )
@@ -364,7 +365,7 @@ from cayu.runtime.retry_policy import (
     retry_diagnostic_payload,
     retry_event_payload,
 )
-from cayu.session_metadata import is_inbox_ask
+from cayu.session_metadata import only_answers
 from cayu.sessions import _model_completion_publication as model_completion_publication
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions._execution_profile_checkpoint import (
@@ -1467,7 +1468,7 @@ class ModelStepExecutor:
         )
         if type(provider_options) is not dict:
             raise AssertionError("Agent provider options copied as a non-object.")
-        answering = is_inbox_ask(session.metadata)
+        answering = only_answers(session.metadata)
         if finishing or answering:
             # The final request owns its remaining output mechanism. A forced
             # ordinary tool (or a blanket prohibition) must not survive withdrawal.
@@ -4096,7 +4097,7 @@ class ModelStepRun:
                 model_request=attempt_model_request,
             )
             dispatch_ordinal = next_dispatch_ordinal
-            stage_id = f"{logical_step_id}:dispatch:{dispatch_ordinal}"
+            stage_id = dispatch_stage_id(logical_step_id, dispatch_ordinal)
             async with lifecycle.reservation_transition_lock:
                 pending_reservations = lifecycle.pending_reservations
                 pending_model_attempt_identity = lifecycle.pending_model_attempt_identity

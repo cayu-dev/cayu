@@ -47,6 +47,13 @@ from uuid import uuid4
 from cayu._validation import require_clean_nonblank
 from cayu.budgets.base import BudgetLimit, copy_budget_limit
 from cayu.context.structured_output import StructuredOutputSpec
+from cayu.knowledge._agent_runs import (
+    close_if_paused,
+    require_run_app,
+    run_label_keys,
+    run_while_waited_for,
+    why_unanswered,
+)
 from cayu.knowledge._recheck_caps import (
     KNOWLEDGE_RECHECK_METADATA_KEY,
     KnowledgeRecheckCapPricing,
@@ -595,7 +602,6 @@ class AgentRecheck:
         cap."""
 
         from cayu.sessions.outcomes import run_to_completion
-        from cayu.tools.subagents import SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S, _interrupt_child_session
 
         request = self._request(subject, session_id, reader, authority)
         release = self.app.knowledge_recheck_caps.hold(
@@ -603,37 +609,21 @@ class AgentRecheck:
         )
         # Any: run_to_completion types its app as CayuApp; this one only passes through.
         app: Any = _ModelAnswers(self.app, began)
-        try:
+
+        async def recheck() -> RunOutcome:
+            # In the run's own task: its tools see the recheck, and nothing around it does.
             with _rechecking(session_id):
-                # The task copies this context, so the run's own tools see the recheck.
-                child = asyncio.create_task(run_to_completion(app, request))
-        except BaseException:
-            release()
-            raise
-        child.add_done_callback(lambda _: release())
-        try:
-            return await asyncio.shield(child)
-        except asyncio.CancelledError:
-            try:
-                async with asyncio.timeout(SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S):
-                    await _interrupt_child_session(
-                        runtime=self.app,
-                        child_session_id=session_id,
-                        child_task=child,
-                        reason="Knowledge recheck stopped before it finished.",
-                        source="knowledge_recheck",
-                    )
-            except Exception as error:
-                _LOG.warning(
-                    "Agent check %r couldn't interrupt recheck session %s: %s",
-                    self.check_id,
-                    session_id,
-                    type(error).__name__,
-                )
-            finally:
-                if not child.done():
-                    child.cancel()
-            raise
+                return await run_to_completion(app, request)
+
+        return await run_while_waited_for(
+            self.app,
+            recheck,
+            session_id=session_id,
+            release=release,
+            what="Knowledge recheck",
+            source="knowledge_recheck",
+            log=_LOG,
+        )
 
     async def _verdict(
         self,
@@ -645,32 +635,17 @@ class AgentRecheck:
         ref = f"{subject.entry.id}@{subject.entry.revision}"
         answer = outcome.structured_output
         if outcome.status is not SessionStatus.COMPLETED or answer is None:
-            interruption = outcome.interruption
-            if outcome.error is not None:
-                why = outcome.error
-            elif interruption is not None and interruption.limit is not None:
-                why = f"limit {interruption.limit}"
-            elif interruption is not None:
-                why = interruption.kind
-            else:
-                why = "no answer"
             _LOG.warning(
                 "Agent check %r couldn't tell on %s: recheck session %s ended %s (%s).",
                 self.check_id,
                 ref,
                 session_id,
                 outcome.status.value,
-                why,
+                why_unanswered(outcome),
             )
-            if (
-                outcome.status is SessionStatus.INTERRUPTED
-                and interruption is not None
-                and interruption.kind not in {"limit", "operator"}
-            ):
-                # Paused for an approval, an answer or a recovery decision: nobody will
-                # give it, so the run is closed rather than left in someone's inbox. A
-                # limit stop stays as it ended, with the limit it reached.
-                await self._close(session_id)
+            await close_if_paused(
+                self.app, session_id, outcome, what="A knowledge recheck", log=_LOG
+            )
             return CANNOT_TELL
         output = answer.output
         assert isinstance(output, dict)  # AGENT_RECHECK_OUTPUT validated it
@@ -757,23 +732,6 @@ class AgentRecheck:
             if any(session.id != session_id for session in listed.sessions):
                 return True
         return False
-
-    async def _close(self, session_id: str) -> None:
-        """A recheck that paused for a person is closed, so nobody is asked."""
-
-        try:
-            await self.app.close_session(
-                session_id, reason="A knowledge recheck doesn't wait for a person."
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            _LOG.warning(
-                "Agent check %r couldn't close paused recheck session %s: %s",
-                self.check_id,
-                session_id,
-                type(error).__name__,
-            )
 
 
 def _correction(
@@ -926,15 +884,7 @@ def agent_knowledge_check(
     instructions = require_clean_nonblank(instructions, "instructions")
     if read_fingerprints is not None and not callable(read_fingerprints):
         raise TypeError("read_fingerprints must be callable or None.")
-    if cap_pricing is not None and not callable(cap_pricing):
-        raise TypeError("cap_pricing must be callable or None.")
-    if cap_pricing is not None and cap is None:
-        raise ValueError("cap_pricing prices the cap; give a cap.")
-    for name in ("run", "interrupt_session", "close_session"):
-        if not callable(getattr(app, name, None)):
-            raise TypeError(f"app must provide {name}, as CayuApp does.")
-    if not isinstance(getattr(app, "knowledge_recheck_caps", None), KnowledgeRecheckCaps):
-        raise TypeError("app must provide knowledge_recheck_caps, as CayuApp does.")
+    require_run_app(app, cap=cap, cap_pricing=cap_pricing)
     if at_use not in (None, "budget", "session"):
         raise ValueError("at_use must be None, 'budget' or 'session'.")
     if at_use_wait_seconds is not None and at_use is None:
@@ -948,13 +898,7 @@ def agent_knowledge_check(
         )
     if type(correct_directly) is not bool:
         raise TypeError("correct_directly must be a bool.")
-    if isinstance(pinned_label_keys, str):
-        raise TypeError("pinned_label_keys takes a collection of label keys.")
-    scope = getattr(app, "knowledge_access_scope", None)
-    keys = (
-        *(() if scope is None else scope.session_label_keys),
-        *(require_clean_nonblank(key, "pinned_label_keys") for key in pinned_label_keys or ()),
-    )
+    keys = run_label_keys(app, pinned_label_keys)
     run = AgentRecheck(
         check_id=id,
         reason=knowledge_flag_reason(reason),
@@ -965,7 +909,7 @@ def agent_knowledge_check(
         cap_pricing=cap_pricing,
         instructions=instructions,
         read_fingerprints=read_fingerprints,
-        pinned_label_keys=tuple(dict.fromkeys(keys)),
+        pinned_label_keys=keys,
         at_use=at_use,
     )
 

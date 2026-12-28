@@ -10,6 +10,7 @@ changes knowledge lifecycle state.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
@@ -72,10 +73,7 @@ KNOWLEDGE_MAINTENANCE_DETERMINISTIC_EVALUATOR_VERSION = (
 MAX_KNOWLEDGE_MAINTENANCE_PLANNING_BYTES = 4 * 1024 * 1024
 MAX_KNOWLEDGE_MAINTENANCE_PLAN_CLAIMS = 256
 MAX_KNOWLEDGE_MAINTENANCE_EVALUATION_FINDINGS = 256
-MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS = 16
-MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD = 1_000_000_000
 MAX_KNOWLEDGE_MAINTENANCE_TOKEN_COUNT = 2**63 - 1
-MAX_KNOWLEDGE_MAINTENANCE_PLANNING_TIMEOUT_SECONDS = 300.0
 
 _IDENTITY_MAX_BYTES = 256
 _CODE_MAX_BYTES = 128
@@ -190,6 +188,25 @@ def _copy_safe_codes(
     return copied
 
 
+def _copy_decline(value: object) -> object:
+    if isinstance(value, KnowledgeMaintenancePlannerDecline):
+        return value.model_dump(mode="python")
+    return value
+
+
+def _optional_count(value: int | None, field_name: str) -> int | None:
+    if value is not None and value < 0:
+        raise ValueError(f"`{field_name}` must be non-negative.")
+    return value
+
+
+def _positive_seconds(value: float, field_name: str) -> float:
+    value = require_finite(value, field_name)
+    if value <= 0.0:
+        raise ValueError(f"`{field_name}` must be greater than 0.")
+    return value
+
+
 def _copy_model_identities(value: object, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, list | tuple):
         raise ValueError(f"`{field_name}` must be an ordered array.")
@@ -288,11 +305,16 @@ class KnowledgeMaintenancePlanningOutcome(StrEnum):
     PLANNER_FAILED = "planner_failed"
     PLANNER_INVALID = "planner_invalid"
     PLANNER_OVER_BUDGET = "planner_over_budget"
+    PLANNER_DECLINED = "planner_declined"
+    PLANNER_BUDGET_REFUSED = "planner_budget_refused"
+    PLANNER_ATTEMPTS_USED = "planner_attempts_used"
     DETERMINISTIC_REJECTED = "deterministic_rejected"
     EVALUATOR_TIMED_OUT = "evaluator_timed_out"
     EVALUATOR_FAILED = "evaluator_failed"
     EVALUATOR_INVALID = "evaluator_invalid"
     EVALUATOR_OVER_BUDGET = "evaluator_over_budget"
+    EVALUATOR_BUDGET_REFUSED = "evaluator_budget_refused"
+    EVALUATOR_ATTEMPTS_USED = "evaluator_attempts_used"
     EVALUATOR_REJECTED = "evaluator_rejected"
     ACCEPTED = "accepted"
 
@@ -325,6 +347,16 @@ _FINDING_CODES_BY_KIND[KnowledgeMaintenanceEvaluationFindingKind.EVIDENCE_COVERA
 _InvocationT = TypeVar("_InvocationT")
 
 
+class KnowledgeMaintenanceBudgetRefused(RuntimeError):
+    """A planner or an evaluator raises this when a budget refused its model call before it
+    was made. Nothing was asked, and another question to the same budget would fare alike."""
+
+
+class KnowledgeMaintenanceAttemptsUsed(RuntimeError):
+    """A planner or an evaluator raises this when it has asked as often as it may about these
+    sources and won't again until one of them changes."""
+
+
 class KnowledgeMaintenancePlanningLimitExceeded(ValueError):
     """A planning request exceeds a configured pre-invocation ceiling."""
 
@@ -334,13 +366,13 @@ class KnowledgeMaintenancePlanningLimitExceeded(ValueError):
 
 
 class KnowledgeMaintenanceStageBudget(_PlanningModel):
-    """One explicit provider-neutral invocation budget."""
+    """What one stage may take. ``None``, or no model ids, is a limit nobody set."""
 
     max_input_bytes: StrictInt
     max_output_bytes: StrictInt
-    max_model_calls: StrictInt
-    max_cost_micro_usd: StrictInt
-    timeout_seconds: StrictFloat
+    max_model_calls: StrictInt | None
+    max_cost_micro_usd: StrictInt | None
+    timeout_seconds: StrictFloat | None
     allowed_model_ids: tuple[StrictStr, ...]
 
     @field_validator("max_input_bytes", "max_output_bytes")
@@ -354,36 +386,15 @@ class KnowledgeMaintenanceStageBudget(_PlanningModel):
             )
         return value
 
-    @field_validator("max_model_calls")
+    @field_validator("max_model_calls", "max_cost_micro_usd")
     @classmethod
-    def validate_model_calls(cls, value: int) -> int:
-        if value < 0 or value > MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS:
-            raise ValueError(
-                f"`max_model_calls` must be between 0 and {MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS}."
-            )
-        return value
-
-    @field_validator("max_cost_micro_usd")
-    @classmethod
-    def validate_cost(cls, value: int) -> int:
-        if value < 0:
-            raise ValueError("`max_cost_micro_usd` must be non-negative.")
-        if value > MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD:
-            raise ValueError(
-                f"`max_cost_micro_usd` must be at most {MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD}."
-            )
-        return value
+    def validate_optional_count(cls, value: int | None, info) -> int | None:
+        return _optional_count(value, info.field_name)
 
     @field_validator("timeout_seconds")
     @classmethod
-    def validate_timeout(cls, value: float) -> float:
-        value = require_finite(value, "timeout_seconds")
-        if value <= 0.0 or value > MAX_KNOWLEDGE_MAINTENANCE_PLANNING_TIMEOUT_SECONDS:
-            raise ValueError(
-                "`timeout_seconds` must be greater than 0 and at most "
-                f"{MAX_KNOWLEDGE_MAINTENANCE_PLANNING_TIMEOUT_SECONDS}."
-            )
-        return value
+    def validate_timeout(cls, value: float | None) -> float | None:
+        return None if value is None else _positive_seconds(value, "timeout_seconds")
 
     @field_validator("allowed_model_ids", mode="before")
     @classmethod
@@ -394,8 +405,6 @@ class KnowledgeMaintenanceStageBudget(_PlanningModel):
     def validate_model_authority(self) -> KnowledgeMaintenanceStageBudget:
         if self.max_model_calls == 0 and self.allowed_model_ids:
             raise ValueError("Zero model calls cannot authorize a model identity.")
-        if self.max_model_calls > 0 and not self.allowed_model_ids:
-            raise ValueError("A positive model-call budget requires an allowed model identity.")
         return self
 
 
@@ -438,27 +447,26 @@ class KnowledgeMaintenancePlannerBudget(KnowledgeMaintenanceStageBudget):
 
 
 class KnowledgeMaintenanceInferenceUsage(_PlanningModel):
-    """Measured provider use reported by an injected planning component."""
+    """Measured provider use reported by an injected planning component.
+
+    ``cost_micro_usd`` is ``None`` when the component doesn't know it.
+    """
 
     model_calls: StrictInt = 0
     input_tokens: StrictInt = 0
     output_tokens: StrictInt = 0
-    cost_micro_usd: StrictInt = 0
+    cost_micro_usd: StrictInt | None = 0
     model_id: StrictStr | None = None
 
     @field_validator("model_calls", "input_tokens", "output_tokens", "cost_micro_usd")
     @classmethod
-    def validate_nonnegative(cls, value: int, info) -> int:
-        if value < 0:
-            raise ValueError(f"`{info.field_name}` must be non-negative.")
-        maximum = {
-            "model_calls": MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS,
-            "input_tokens": MAX_KNOWLEDGE_MAINTENANCE_TOKEN_COUNT,
-            "output_tokens": MAX_KNOWLEDGE_MAINTENANCE_TOKEN_COUNT,
-            "cost_micro_usd": MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD,
-        }[info.field_name]
-        if value > maximum:
-            raise ValueError(f"`{info.field_name}` must be at most {maximum}.")
+    def validate_nonnegative(cls, value: int | None, info) -> int | None:
+        value = _optional_count(value, info.field_name)
+        # What a stored integer holds.
+        if value is not None and value > MAX_KNOWLEDGE_MAINTENANCE_TOKEN_COUNT:
+            raise ValueError(
+                f"`{info.field_name}` must be at most {MAX_KNOWLEDGE_MAINTENANCE_TOKEN_COUNT}."
+            )
         return value
 
     @field_validator("model_id")
@@ -481,7 +489,13 @@ class KnowledgeMaintenanceInferenceUsage(_PlanningModel):
 
 
 class KnowledgeMaintenancePlanningConfig(_PlanningModel):
-    """Application-owned identities, semantic policy, and resource ceilings."""
+    """Application-owned identities, semantic policy, and resource ceilings.
+
+    Model calls, cost, model ids and stage timeouts are checked only when the application
+    sets them. They are read from what a stage reports once it has run, so they refuse a
+    plan but don't stop the spending: a component that calls a model keeps its own limits,
+    as ``agent_maintenance_planner`` does with its budget, cap and time.
+    """
 
     schema_version: Literal[1] = KNOWLEDGE_MAINTENANCE_PLANNING_SCHEMA_VERSION
     planner_id: StrictStr
@@ -500,14 +514,14 @@ class KnowledgeMaintenancePlanningConfig(_PlanningModel):
     max_evidence_mappings: StrictInt = 100
     max_replacement_text_bytes: StrictInt = 64 * 1024
     max_claim_bytes: StrictInt = MAX_KNOWLEDGE_MAINTENANCE_TEXT_BYTES
-    max_planner_model_calls: StrictInt = 1
-    max_evaluator_model_calls: StrictInt = 1
-    max_planner_cost_micro_usd: StrictInt = 500_000
-    max_evaluator_cost_micro_usd: StrictInt = 500_000
-    max_total_cost_micro_usd: StrictInt = 1_000_000
+    max_planner_model_calls: StrictInt | None = None
+    max_evaluator_model_calls: StrictInt | None = None
+    max_planner_cost_micro_usd: StrictInt | None = None
+    max_evaluator_cost_micro_usd: StrictInt | None = None
+    max_total_cost_micro_usd: StrictInt | None = None
     source_revalidation_timeout_seconds: StrictFloat = 10.0
-    planner_timeout_seconds: StrictFloat = 30.0
-    evaluator_timeout_seconds: StrictFloat = 30.0
+    planner_timeout_seconds: StrictFloat | None = None
+    evaluator_timeout_seconds: StrictFloat | None = None
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -557,26 +571,16 @@ class KnowledgeMaintenancePlanningConfig(_PlanningModel):
             raise ValueError(f"`{info.field_name}` must be greater than 0.")
         return value
 
-    @field_validator("max_planner_model_calls", "max_evaluator_model_calls")
-    @classmethod
-    def validate_model_call_limit(cls, value: int, info) -> int:
-        if value < 0 or value > MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS:
-            raise ValueError(
-                f"`{info.field_name}` must be between 0 and "
-                f"{MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS}."
-            )
-        return value
-
     @field_validator(
+        "max_planner_model_calls",
+        "max_evaluator_model_calls",
         "max_planner_cost_micro_usd",
         "max_evaluator_cost_micro_usd",
         "max_total_cost_micro_usd",
     )
     @classmethod
-    def validate_nonnegative_int(cls, value: int, info) -> int:
-        if value < 0:
-            raise ValueError(f"`{info.field_name}` must be non-negative.")
-        return value
+    def validate_optional_count(cls, value: int | None, info) -> int | None:
+        return _optional_count(value, info.field_name)
 
     @field_validator(
         "source_revalidation_timeout_seconds",
@@ -584,14 +588,8 @@ class KnowledgeMaintenancePlanningConfig(_PlanningModel):
         "evaluator_timeout_seconds",
     )
     @classmethod
-    def validate_timeout(cls, value: float, info) -> float:
-        value = require_finite(value, info.field_name)
-        if value <= 0.0 or value > MAX_KNOWLEDGE_MAINTENANCE_PLANNING_TIMEOUT_SECONDS:
-            raise ValueError(
-                f"`{info.field_name}` must be greater than 0 and at most "
-                f"{MAX_KNOWLEDGE_MAINTENANCE_PLANNING_TIMEOUT_SECONDS}."
-            )
-        return value
+    def validate_timeout(cls, value: float | None, info) -> float | None:
+        return None if value is None else _positive_seconds(value, info.field_name)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> KnowledgeMaintenancePlanningConfig:
@@ -628,29 +626,17 @@ class KnowledgeMaintenancePlanningConfig(_PlanningModel):
             raise ValueError(
                 "`max_revalidation_concurrency` cannot exceed the maintenance source limit."
             )
-        for field_name in (
-            "max_planner_cost_micro_usd",
-            "max_evaluator_cost_micro_usd",
-            "max_total_cost_micro_usd",
-        ):
-            if getattr(self, field_name) > MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD:
-                raise ValueError(
-                    f"`{field_name}` must be at most {MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD}."
-                )
-        if (
-            self.max_planner_cost_micro_usd + self.max_evaluator_cost_micro_usd
-            > self.max_total_cost_micro_usd
-        ):
-            raise ValueError("Stage cost ceilings cannot exceed `max_total_cost_micro_usd`.")
+        if self.max_total_cost_micro_usd is not None:
+            stages = (self.max_planner_cost_micro_usd, self.max_evaluator_cost_micro_usd)
+            if stages[0] is None or stages[1] is None:
+                raise ValueError("`max_total_cost_micro_usd` needs a cost ceiling for each stage.")
+            if stages[0] + stages[1] > self.max_total_cost_micro_usd:
+                raise ValueError("Stage cost ceilings cannot exceed `max_total_cost_micro_usd`.")
         for stage in ("planner", "evaluator"):
             max_model_calls = getattr(self, f"max_{stage}_model_calls")
             model_ids = getattr(self, f"{stage}_model_ids")
             if max_model_calls == 0 and model_ids:
                 raise ValueError(f"Zero {stage} model calls cannot authorize model identities.")
-            if max_model_calls > 0 and not model_ids:
-                raise ValueError(
-                    f"A positive {stage} model-call budget requires authorized model identities."
-                )
         return self
 
     @property
@@ -1327,13 +1313,47 @@ class KnowledgeMaintenanceEvaluatorInput(_PlanningModel):
         return value
 
 
-class KnowledgeMaintenancePlannerOutput(_PlanningModel):
-    """Strict planner response including provider usage accounting."""
+class KnowledgeMaintenancePlannerDecline(_PlanningModel):
+    """A planner's answer that the routed entries shouldn't become one.
 
-    plan: KnowledgeMaintenancePlanDraft
+    ``same_sources`` are the ones among them that do say the same, if some do and others
+    don't: a narrower group to route instead.
+    """
+
+    reason: StrictStr
+    same_sources: tuple[KnowledgeRevisionRef, ...] = ()
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        return _bounded_text(value, "reason", max_bytes=MAX_KNOWLEDGE_MAINTENANCE_TEXT_BYTES)
+
+    @field_validator("same_sources", mode="before")
+    @classmethod
+    def copy_same_sources(cls, value: object) -> tuple[KnowledgeRevisionRef, ...]:
+        copied = _copy_revision_refs(value, "same_sources", allow_empty=True)
+        if len(copied) == 1:
+            raise ValueError("`same_sources` names at least two entries, or none.")
+        return copied
+
+
+class KnowledgeMaintenancePlannerOutput(_PlanningModel):
+    """Strict planner response including provider usage accounting: a plan or a decline."""
+
+    plan: KnowledgeMaintenancePlanDraft | None = None
+    declined: KnowledgeMaintenancePlannerDecline | None = None
     usage: KnowledgeMaintenanceInferenceUsage = Field(
         default_factory=KnowledgeMaintenanceInferenceUsage
     )
+    #: The model the answer came from, whether it was asked now or in an earlier pass; ``None``
+    #: when no model gave it, or it isn't known. Checked against the stage's model ids.
+    answer_model_id: StrictStr | None = None
+
+    @model_validator(mode="after")
+    def validate_one_answer(self) -> KnowledgeMaintenancePlannerOutput:
+        if (self.plan is None) == (self.declined is None):
+            raise ValueError("A planner answers with either `plan` or `declined`.")
+        return self
 
     @field_validator("plan", mode="before")
     @classmethod
@@ -1341,6 +1361,11 @@ class KnowledgeMaintenancePlannerOutput(_PlanningModel):
         if isinstance(value, KnowledgeMaintenancePlanDraft):
             return value.model_dump(mode="python")
         return value
+
+    @field_validator("declined", mode="before")
+    @classmethod
+    def copy_declined(cls, value: object) -> object:
+        return _copy_decline(value)
 
     @field_validator("usage", mode="before")
     @classmethod
@@ -1357,6 +1382,9 @@ class KnowledgeMaintenanceEvaluatorOutput(_PlanningModel):
     usage: KnowledgeMaintenanceInferenceUsage = Field(
         default_factory=KnowledgeMaintenanceInferenceUsage
     )
+    #: The model the answer came from, whether it was asked now or in an earlier pass; ``None``
+    #: when no model gave it, or it isn't known. Checked against the stage's model ids.
+    answer_model_id: StrictStr | None = None
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -1391,7 +1419,14 @@ class KnowledgeMaintenancePlanningResult(_PlanningModel):
     evaluation: KnowledgeMaintenancePlanEvaluation | None = None
     planner_usage: KnowledgeMaintenanceInferenceUsage | None = None
     evaluator_usage: KnowledgeMaintenanceInferenceUsage | None = None
+    #: Why the planner proposed nothing, on ``planner_declined``.
+    declined: KnowledgeMaintenancePlannerDecline | None = None
     processed_at: datetime
+
+    @field_validator("declined", mode="before")
+    @classmethod
+    def copy_declined(cls, value: object) -> object:
+        return _copy_decline(value)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -1460,6 +1495,8 @@ class KnowledgeMaintenancePlanningResult(_PlanningModel):
             KnowledgeMaintenancePlanningOutcome.EVALUATOR_FAILED,
             KnowledgeMaintenancePlanningOutcome.EVALUATOR_INVALID,
             KnowledgeMaintenancePlanningOutcome.EVALUATOR_OVER_BUDGET,
+            KnowledgeMaintenancePlanningOutcome.EVALUATOR_BUDGET_REFUSED,
+            KnowledgeMaintenancePlanningOutcome.EVALUATOR_ATTEMPTS_USED,
             KnowledgeMaintenancePlanningOutcome.EVALUATOR_REJECTED,
             KnowledgeMaintenancePlanningOutcome.ACCEPTED,
         }
@@ -1472,6 +1509,9 @@ class KnowledgeMaintenancePlanningResult(_PlanningModel):
             raise ValueError("`plan` presence does not match the planning outcome.")
         if (self.evaluation is not None) != (self.outcome in evaluation_required):
             raise ValueError("`evaluation` presence does not match the planning outcome.")
+        declined = self.outcome is KnowledgeMaintenancePlanningOutcome.PLANNER_DECLINED
+        if (self.declined is not None) != declined:
+            raise ValueError("`declined` presence does not match the planning outcome.")
         if self.plan is not None and (
             self.plan.routing_request_fingerprint != self.request_fingerprint
             or self.plan.routing_result_fingerprint != self.routing_result_fingerprint
@@ -1529,7 +1569,11 @@ class KnowledgeMaintenancePlanningResult(_PlanningModel):
         ):
             raise ValueError("An evaluator rejection requires an invoked evaluator.")
         planner_usage_required = self.outcome in (
-            plan_required | {KnowledgeMaintenancePlanningOutcome.PLANNER_OVER_BUDGET}
+            plan_required
+            | {
+                KnowledgeMaintenancePlanningOutcome.PLANNER_OVER_BUDGET,
+                KnowledgeMaintenancePlanningOutcome.PLANNER_DECLINED,
+            }
         )
         if (self.planner_usage is not None) != planner_usage_required:
             raise ValueError("Planner usage presence does not match the planning outcome.")
@@ -1739,6 +1783,14 @@ class KnowledgeMaintenancePlanningWorkflow:
             raise RuntimeError("Planner invocation completed without an output or failure.")
         plan = planner_output.plan
         planner_usage = planner_output.usage
+        if plan is None:
+            return self._result(
+                planner_input,
+                outcome=KnowledgeMaintenancePlanningOutcome.PLANNER_DECLINED,
+                code="planner_declined",
+                planner_usage=planner_usage,
+                declined=planner_output.declined,
+            )
 
         findings = self._deterministic_findings(planner_input, plan)
         if findings:
@@ -1988,7 +2040,7 @@ class KnowledgeMaintenancePlanningWorkflow:
         self,
         operation_factory: Callable[[], Awaitable[_InvocationT]],
         *,
-        timeout_seconds: float,
+        timeout_seconds: float | None,
         task_name: str,
     ) -> tuple[_InvocationT | None, bool]:
         """Await an injected component without yielding cancellation ownership."""
@@ -1997,7 +2049,7 @@ class KnowledgeMaintenancePlanningWorkflow:
             return await operation_factory()
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_seconds
+        deadline = math.inf if timeout_seconds is None else loop.time() + timeout_seconds
         task = asyncio.create_task(invoke(), name=task_name)
         self._retain_invocation_task(task)
         try:
@@ -2049,6 +2101,13 @@ class KnowledgeMaintenancePlanningWorkflow:
             )
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            # The component's own time ran out.
+            return None, KnowledgeMaintenancePlanningOutcome.PLANNER_TIMED_OUT
+        except KnowledgeMaintenanceBudgetRefused:
+            return None, KnowledgeMaintenancePlanningOutcome.PLANNER_BUDGET_REFUSED
+        except KnowledgeMaintenanceAttemptsUsed:
+            return None, KnowledgeMaintenancePlanningOutcome.PLANNER_ATTEMPTS_USED
         except Exception:
             return None, KnowledgeMaintenancePlanningOutcome.PLANNER_FAILED
         if timed_out:
@@ -2061,8 +2120,22 @@ class KnowledgeMaintenancePlanningWorkflow:
             )
         except (TypeError, ValueError):
             return None, KnowledgeMaintenancePlanningOutcome.PLANNER_INVALID
-        if not _usage_model_identity_authorized(output.usage, self._config.planner_budget):
+        if not _models_authorized(output, self._config.planner_budget):
             return None, KnowledgeMaintenancePlanningOutcome.PLANNER_INVALID
+        if output.plan is None:
+            routed = {
+                (candidate.reference.entry_id, candidate.reference.revision)
+                for candidate in planner_input.snapshot.candidates
+            }
+            same = () if output.declined is None else output.declined.same_sources
+            # All of them would be a merge, and any other isn't the planner's to name.
+            if same and not {(ref.entry_id, ref.revision) for ref in same} < routed:
+                return None, KnowledgeMaintenancePlanningOutcome.PLANNER_INVALID
+            if _canonical_bytes(output.declined, "knowledge maintenance decline") > (
+                self._config.max_plan_bytes
+            ) or not _usage_within_budget(output.usage, self._config.planner_budget):
+                return output, KnowledgeMaintenancePlanningOutcome.PLANNER_OVER_BUDGET
+            return output, None
         if _canonical_bytes(output.plan, "knowledge maintenance plan") > (
             self._config.max_plan_bytes
         ):
@@ -2097,6 +2170,13 @@ class KnowledgeMaintenancePlanningWorkflow:
             )
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            # The component's own time ran out.
+            return None, KnowledgeMaintenancePlanningOutcome.EVALUATOR_TIMED_OUT
+        except KnowledgeMaintenanceBudgetRefused:
+            return None, KnowledgeMaintenancePlanningOutcome.EVALUATOR_BUDGET_REFUSED
+        except KnowledgeMaintenanceAttemptsUsed:
+            return None, KnowledgeMaintenancePlanningOutcome.EVALUATOR_ATTEMPTS_USED
         except Exception:
             return None, KnowledgeMaintenancePlanningOutcome.EVALUATOR_FAILED
         if timed_out:
@@ -2109,7 +2189,7 @@ class KnowledgeMaintenancePlanningWorkflow:
             )
         except (TypeError, ValueError):
             return None, KnowledgeMaintenancePlanningOutcome.EVALUATOR_INVALID
-        if not _usage_model_identity_authorized(output.usage, self._config.evaluator_budget):
+        if not _models_authorized(output, self._config.evaluator_budget):
             return None, KnowledgeMaintenancePlanningOutcome.EVALUATOR_INVALID
         if _canonical_bytes(output, "knowledge maintenance evaluator output") > (
             self._config.max_evaluator_output_bytes
@@ -2348,6 +2428,7 @@ class KnowledgeMaintenancePlanningWorkflow:
         evaluation: KnowledgeMaintenancePlanEvaluation | None = None,
         planner_usage: KnowledgeMaintenanceInferenceUsage | None = None,
         evaluator_usage: KnowledgeMaintenanceInferenceUsage | None = None,
+        declined: KnowledgeMaintenancePlannerDecline | None = None,
     ) -> KnowledgeMaintenancePlanningResult:
         return KnowledgeMaintenancePlanningResult(
             request_id=planner_input.snapshot.request_id,
@@ -2364,6 +2445,7 @@ class KnowledgeMaintenancePlanningWorkflow:
             evaluation=evaluation,
             planner_usage=planner_usage,
             evaluator_usage=evaluator_usage,
+            declined=declined,
             processed_at=self._clock(),
         )
 
@@ -2376,17 +2458,20 @@ def _usage_within_budget(
     usage: KnowledgeMaintenanceInferenceUsage,
     budget: KnowledgeMaintenanceStageBudget,
 ) -> bool:
-    return (
-        usage.model_calls <= budget.max_model_calls
-        and usage.cost_micro_usd <= budget.max_cost_micro_usd
+    # A cost nobody knows can't be shown to be within one that was set.
+    return (budget.max_model_calls is None or usage.model_calls <= budget.max_model_calls) and (
+        budget.max_cost_micro_usd is None
+        or (usage.cost_micro_usd is not None and usage.cost_micro_usd <= budget.max_cost_micro_usd)
     )
 
 
-def _usage_model_identity_authorized(
-    usage: KnowledgeMaintenanceInferenceUsage,
+def _models_authorized(
+    output: KnowledgeMaintenancePlannerOutput | KnowledgeMaintenanceEvaluatorOutput,
     budget: KnowledgeMaintenanceStageBudget,
 ) -> bool:
-    return usage.model_calls == 0 or usage.model_id in budget.allowed_model_ids
+    # An answer that was only read again used nothing now, and still has a model.
+    named = {output.usage.model_id, output.answer_model_id} - {None}
+    return not budget.allowed_model_ids or named <= set(budget.allowed_model_ids)
 
 
 def _refs_from_keys(keys: Iterable[tuple[str, int]]) -> tuple[KnowledgeRevisionRef, ...]:
@@ -2406,13 +2491,12 @@ def _dedupe_findings(
 __all__ = [
     "KNOWLEDGE_MAINTENANCE_DETERMINISTIC_EVALUATOR_VERSION",
     "KNOWLEDGE_MAINTENANCE_PLANNING_SCHEMA_VERSION",
-    "MAX_KNOWLEDGE_MAINTENANCE_COST_MICRO_USD",
     "MAX_KNOWLEDGE_MAINTENANCE_EVALUATION_FINDINGS",
-    "MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS",
     "MAX_KNOWLEDGE_MAINTENANCE_PLANNING_BYTES",
-    "MAX_KNOWLEDGE_MAINTENANCE_PLANNING_TIMEOUT_SECONDS",
     "MAX_KNOWLEDGE_MAINTENANCE_PLAN_CLAIMS",
     "MAX_KNOWLEDGE_MAINTENANCE_TOKEN_COUNT",
+    "KnowledgeMaintenanceAttemptsUsed",
+    "KnowledgeMaintenanceBudgetRefused",
     "KnowledgeMaintenanceEvaluationFinding",
     "KnowledgeMaintenanceEvaluationFindingCode",
     "KnowledgeMaintenanceEvaluationFindingKind",
@@ -2429,6 +2513,7 @@ __all__ = [
     "KnowledgeMaintenancePlanEvaluator",
     "KnowledgeMaintenancePlanner",
     "KnowledgeMaintenancePlannerBudget",
+    "KnowledgeMaintenancePlannerDecline",
     "KnowledgeMaintenancePlannerInput",
     "KnowledgeMaintenancePlannerOutput",
     "KnowledgeMaintenancePlanningConfig",

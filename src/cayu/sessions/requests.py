@@ -58,6 +58,7 @@ from cayu.runtime.loop_policies import LoopPolicy, validate_loop_policies
 from cayu.runtime.tool_completion import ToolCompletionPolicy, copy_tool_completion_policy
 from cayu.session_metadata import (
     INBOX_ASK_METADATA_KEY,
+    KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY,
     MAX_SESSION_TITLE_LENGTH,
     SESSION_SETTINGS_METADATA_KEY,
     reject_session_display_metadata,
@@ -343,6 +344,29 @@ def runtime_inbox_ask(request: ForkSessionRequest) -> dict[str, Any] | None:
     return json.loads(holder.record) if type(holder) is _RuntimeInboxAsk else None
 
 
+@dataclass(frozen=True, slots=True)
+class _RuntimeKnowledgeMaintenance:
+    """Process-local proof that the runtime asks a question of knowledge maintenance, with
+    its record as JSON."""
+
+    record: str
+
+
+def bind_knowledge_maintenance(request: RunRequest, record: Mapping[str, Any]) -> None:
+    """Make the run one of knowledge maintenance, which only answers."""
+
+    request._runtime_knowledge_maintenance = _RuntimeKnowledgeMaintenance(
+        json.dumps(copy_durable_metadata(dict(record)))
+    )
+
+
+def runtime_knowledge_maintenance(request: RunRequest) -> dict[str, Any] | None:
+    """The record ``bind_knowledge_maintenance`` put on ``request``; None for anything else."""
+
+    holder = request._runtime_knowledge_maintenance
+    return json.loads(holder.record) if type(holder) is _RuntimeKnowledgeMaintenance else None
+
+
 def bind_successor_seed(request: ForkSessionRequest, seed: SuccessorSeed) -> None:
     """Make the fork a rollover's successor, created together with its context."""
 
@@ -464,6 +488,8 @@ class RunRequest(BaseModel):
     # The next_session settings this new session keeps (``bind_runtime_session_settings``),
     # written to its metadata when it is created, like the model slot.
     _runtime_session_settings: object | None = PrivateAttr(default=None)
+    # Set by ``bind_knowledge_maintenance`` alone.
+    _runtime_knowledge_maintenance: object | None = PrivateAttr(default=None)
 
     @field_validator("title", mode="before")
     @classmethod
@@ -509,6 +535,7 @@ class RunRequest(BaseModel):
                     APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY,
                     SESSION_SETTINGS_METADATA_KEY,
                     INBOX_ASK_METADATA_KEY,
+                    KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY,
                 )
                 if key in copied
             ),
@@ -554,6 +581,8 @@ class RunRequest(BaseModel):
                 authority_name = "session-settings authority"
             elif reserved_key == INBOX_ASK_METADATA_KEY:
                 authority_name = "inbox-ask authority"
+            elif reserved_key == KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY:
+                authority_name = "knowledge-maintenance authority"
             else:
                 authority_name = "prompt-transition authority"
             raise ValueError(f"metadata[{reserved_key!r}] is runtime-owned {authority_name}.")
@@ -1047,6 +1076,7 @@ class ForkSessionRequest(BaseModel):
             ),
             SESSION_SETTINGS_METADATA_KEY: "session-settings authority",
             INBOX_ASK_METADATA_KEY: "inbox-ask authority",
+            KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY: "knowledge-maintenance authority",
         }
         reserved_key = next(
             (key for key in reserved_authority_kinds if key in copied),
@@ -1315,6 +1345,10 @@ def copy_run_request(request: RunRequest) -> RunRequest:
         if type(session_settings) is _RuntimeSessionSettings
         and session_settings.token is _RUNTIME_SESSION_SETTINGS_TOKEN
         else None
+    )
+    maintenance = request._runtime_knowledge_maintenance
+    copied._runtime_knowledge_maintenance = (
+        maintenance if type(maintenance) is _RuntimeKnowledgeMaintenance else None
     )
     prepared_creation = request._runtime_work_attempt_creation
     copied._runtime_work_attempt_creation = (

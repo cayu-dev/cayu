@@ -20,6 +20,8 @@ from cayu.knowledge.maintenance import (
     _candidate_payload_bytes,
 )
 from cayu.knowledge.maintenance_planning import (
+    KnowledgeMaintenanceAttemptsUsed,
+    KnowledgeMaintenanceBudgetRefused,
     KnowledgeMaintenanceEvaluationFinding,
     KnowledgeMaintenanceEvaluationFindingCode,
     KnowledgeMaintenanceEvaluationFindingKind,
@@ -32,6 +34,7 @@ from cayu.knowledge.maintenance_planning import (
     KnowledgeMaintenancePlanEndpoint,
     KnowledgeMaintenancePlanEndpointKind,
     KnowledgeMaintenancePlannerBudget,
+    KnowledgeMaintenancePlannerDecline,
     KnowledgeMaintenancePlannerOutput,
     KnowledgeMaintenancePlanningConfig,
     KnowledgeMaintenancePlanningLimitExceeded,
@@ -422,14 +425,8 @@ def test_config_requires_separate_components_and_bounded_costs() -> None:
             max_evaluator_cost_micro_usd=60,
             max_total_cost_micro_usd=100,
         )
-    with pytest.raises(ValidationError, match="positive planner model-call budget"):
-        KnowledgeMaintenancePlanningConfig(
-            planner_id="planner",
-            planner_version="1",
-            evaluator_id="evaluator",
-            evaluator_version="1",
-            evaluator_model_ids=("test-model",),
-        )
+    with pytest.raises(ValidationError, match="max_total_cost_micro_usd"):
+        _config(max_planner_cost_micro_usd=60, max_total_cost_micro_usd=100)
     with pytest.raises(ValidationError, match="Zero planner model calls"):
         _config(
             max_planner_model_calls=0,
@@ -441,6 +438,110 @@ def test_config_requires_separate_components_and_bounded_costs() -> None:
         KnowledgeMaintenanceInferenceUsage(model_calls=1)
     with pytest.raises(ValidationError, match="at most 100"):
         _config(allowed_replacement_kinds=tuple(f"kind:{index}" for index in range(101)))
+
+
+async def _plan(store, request, routing, planner, evaluator=None, **config):
+    return await KnowledgeMaintenancePlanningWorkflow(
+        store,
+        planner=planner,
+        evaluator=evaluator or _Evaluator(),
+        config=KnowledgeMaintenancePlanningConfig(
+            planner_id="test-planner",
+            planner_version="1",
+            evaluator_id="test-evaluator",
+            evaluator_version="1",
+            **config,
+        ),
+        clock=lambda: _NOW,
+    ).plan(request, routing)
+
+
+@pytest.mark.parametrize(
+    ("limits", "outcome"),
+    [
+        ({}, KnowledgeMaintenancePlanningOutcome.ACCEPTED),
+        # A cost nobody knows is within no ceiling.
+        (
+            {"max_planner_cost_micro_usd": 10**12},
+            KnowledgeMaintenancePlanningOutcome.PLANNER_OVER_BUDGET,
+        ),
+    ],
+)
+def test_a_stage_has_only_the_limits_the_application_sets(limits, outcome) -> None:
+    async def run():
+        planner = _Planner()
+        planner.usage = KnowledgeMaintenanceInferenceUsage(
+            model_calls=500, input_tokens=1, output_tokens=1, cost_micro_usd=None, model_id="any"
+        )
+        return await _plan(*await _prepared("a"), planner, **limits)
+
+    result = _run(run())
+    assert result.outcome is outcome
+    assert result.planner_usage.model_calls == 500 and result.planner_usage.cost_micro_usd is None
+
+
+@pytest.mark.parametrize(
+    ("same", "outcome"),
+    [
+        ((), KnowledgeMaintenancePlanningOutcome.PLANNER_DECLINED),
+        (("a", "b"), KnowledgeMaintenancePlanningOutcome.PLANNER_DECLINED),
+        (("a", "b", "c"), KnowledgeMaintenancePlanningOutcome.PLANNER_INVALID),
+        (("a", "elsewhere"), KnowledgeMaintenancePlanningOutcome.PLANNER_INVALID),
+    ],
+)
+def test_a_planner_may_decline_and_name_a_smaller_group(same, outcome) -> None:
+    async def run():
+        store, request, routing = await _prepared("a", "b", "c")
+        named = {candidate.entry.id: candidate.reference for candidate in routing.candidates}
+        planner, evaluator = _Planner(), _Evaluator()
+        planner.raw_output = KnowledgeMaintenancePlannerOutput(
+            declined=KnowledgeMaintenancePlannerDecline(
+                reason="They are about different things.",
+                same_sources=tuple(
+                    named.get(name) or KnowledgeRevisionRef(entry_id=name, revision=1)
+                    for name in same
+                ),
+            )
+        )
+        result = await _plan(store, request, routing, planner, evaluator)
+        assert evaluator.calls == 0
+        return result
+
+    result = _run(run())
+    assert result.outcome is outcome and result.plan is None
+    if outcome is KnowledgeMaintenancePlanningOutcome.PLANNER_DECLINED:
+        assert [ref.entry_id for ref in result.declined.same_sources] == list(same)
+    else:
+        assert result.declined is None
+
+
+def test_a_smaller_group_has_at_least_two_entries() -> None:
+    with pytest.raises(ValidationError, match="at least two entries"):
+        KnowledgeMaintenancePlannerDecline(
+            reason="No.", same_sources=(KnowledgeRevisionRef(entry_id="a", revision=1),)
+        )
+    with pytest.raises(ValidationError, match="either `plan` or `declined`"):
+        KnowledgeMaintenancePlannerOutput()
+
+
+@pytest.mark.parametrize("stage", ["planner", "evaluator"])
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (KnowledgeMaintenanceBudgetRefused("private"), "budget_refused"),
+        (KnowledgeMaintenanceAttemptsUsed("private"), "attempts_used"),
+        (TimeoutError("private"), "timed_out"),
+    ],
+)
+def test_a_component_says_why_it_was_not_asked(stage, error, outcome) -> None:
+    async def run():
+        planner, evaluator = _Planner(), _Evaluator()
+        (planner if stage == "planner" else evaluator).raise_error = error
+        return await _plan(*await _prepared("a"), planner, evaluator)
+
+    result = _run(run())
+    assert result.outcome.value == f"{stage}_{outcome}"
+    assert "private" not in result.model_dump_json()
 
 
 def test_zero_model_and_cost_budgets_support_deterministic_components() -> None:
@@ -1103,6 +1204,7 @@ def test_component_failures_are_safe_and_exhaustive(stage, mode, expected) -> No
                 cost_micro_usd=1,
                 model_id="test-model",
             )
+            config_updates[f"max_{stage}_model_calls"] = 1
         result = await KnowledgeMaintenancePlanningWorkflow(
             store,
             planner=planner,

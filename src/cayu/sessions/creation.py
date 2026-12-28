@@ -26,6 +26,7 @@ from cayu.execution_profiles import (
 )
 from cayu.session_metadata import (
     AGENT_KNOWLEDGE_SCOPE_METADATA_KEY,
+    KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY,
     SESSION_SETTINGS_METADATA_KEY,
     TITLE_METADATA_KEY,
     reject_session_display_metadata,
@@ -63,6 +64,7 @@ from cayu.sessions.records import RUNTIME_BUILD_PROVENANCE_METADATA_KEY, Session
 from cayu.sessions.requests import (
     RunRequest,
     copy_run_request,
+    runtime_knowledge_maintenance,
     runtime_model_slot,
     runtime_session_settings,
     runtime_tool_call_proposal,
@@ -248,6 +250,13 @@ def session_metadata_for_creation(
     )
     if session_settings:
         copied[SESSION_SETTINGS_METADATA_KEY] = session_settings
+    # Runtime-owned too: only ``cayu.knowledge.agent_maintenance`` asks its questions.
+    copied.pop(KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY, None)
+    maintenance = (
+        None if prepared_request is None else runtime_knowledge_maintenance(prepared_request)
+    )
+    if maintenance is not None:
+        copied[KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY] = maintenance
     if tool_capability_ceiling is not None:
         copied = session_metadata_with_tool_capability_ceiling(
             copied,

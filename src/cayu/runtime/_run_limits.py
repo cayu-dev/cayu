@@ -3039,6 +3039,64 @@ class RunLimitController:
             finish=finish,
         )
 
+    async def check_policy_limit(
+        self,
+        limit: _EffectiveBudgetLimit,
+        *,
+        session_id: str,
+        provider_name: str,
+        model: str,
+        billing_identity_state: BillingIdentityState,
+        additional_events: list[Event] | None = None,
+        usage_tracker: SessionUsageTracker | None = None,
+    ) -> tuple[PricedCost, BudgetCheck]:
+        """What an application limit's window cost so far, and whether that reaches it.
+        A read: the caller decides what a reached limit does and which events say so."""
+
+        now = self._clock()
+        cost = await self._priced_cost(
+            limit,
+            partial(
+                self._cost_at,
+                session_id=session_id,
+                limit=limit,
+                additional_events=additional_events or [],
+                now=now,
+                tracker=usage_tracker,
+                cache_namespace="policy",
+            ),
+            provider_name=provider_name,
+            model=model,
+            billing_identity_state=billing_identity_state,
+            effective_at=now,
+        )
+        return cost, cost.check(
+            limit,
+            provider_name=provider_name,
+            model=model,
+            billing_identity_state=billing_identity_state,
+            effective_at=self._clock(),
+        )
+
+    async def held_against(self, limit: _EffectiveBudgetLimit) -> Decimal | None:
+        """What the ledger adds the next reservation against ``limit`` to, without
+        reserving; ``None`` from a ledger that can't total its reservations."""
+
+        try:
+            total = await self._budget_ledger.total_reservations(scope=limit.scope, key=limit.key)
+        except NotImplementedError:
+            return None
+        return sum(
+            (
+                one.counted
+                for one in total.limits
+                if one.budget_limit_id == _effective_budget_limit_id(limit)
+                and one.window == limit.window
+                and one.currency == limit.currency
+            ),
+            Decimal("0"),
+        )
+
     async def evaluate_policy_budgets(
         self,
         *,
@@ -3079,33 +3137,18 @@ class RunLimitController:
             event.model_copy(deep=True) for event in (additional_usage_events or [])
         ]
         for limit in limits:
-            now = self._clock()
-            cost = await self._priced_cost(
+            cost, check = await self.check_policy_limit(
                 limit,
-                partial(
-                    self._cost_at,
-                    session_id=session.id,
-                    limit=limit,
-                    additional_events=additional_events,
-                    now=now,
-                    tracker=usage_tracker,
-                    cache_namespace="policy",
-                ),
+                session_id=session.id,
                 provider_name=effective_provider_name,
                 model=effective_model,
                 billing_identity_state=billing_identity_state,
-                effective_at=now,
+                additional_events=additional_events,
+                usage_tracker=usage_tracker,
             )
             if limit.reservation is not None and cost.pricing not in (None, limit.pricing):
                 admitted_pricing[_effective_budget_limit_id(limit)] = cost.pricing
             summary = cost.summary
-            check = cost.check(
-                limit,
-                provider_name=effective_provider_name,
-                model=effective_model,
-                billing_identity_state=billing_identity_state,
-                effective_at=self._clock(),
-            )
             deferred_contextual_check = (
                 not isinstance(billing_identity_state, ResolvedBillingIdentity)
                 and not check.limit_reached
