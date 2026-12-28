@@ -49,6 +49,8 @@ class ApplicationProviderRegistry:
         self._secret_redactor = secret_redactor
         self._providers: dict[str, runtime_records.RegisteredProvider] = {}
         self._default_name: str | None = None
+        # Raised by every change of the registered providers.
+        self.revision = 0
         self._tool_call_proposal_providers = {
             provider.name: runtime_records.RegisteredProvider(
                 name=provider.name, provider=provider, usage_dialect=provider.usage_dialect
@@ -112,6 +114,7 @@ class ApplicationProviderRegistry:
         )
         if default or (claim_default and self._default_name is None):
             self._default_name = provider_name
+        self.revision += 1
         return provider
 
     def names(self) -> tuple[str, ...]:
@@ -168,3 +171,4 @@ class ApplicationProviderRegistry:
             raise ValueError(f"Replay default provider not registered: {default_name}")
         self._providers = providers
         self._default_name = default_name
+        self.revision += 1

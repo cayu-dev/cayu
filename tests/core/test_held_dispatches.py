@@ -967,7 +967,7 @@ def test_a_worker_stopped_while_it_reads_a_busy_session_loses_nothing(
             name = "read_refusing" if read == "the refusing session" else "look_again"
             if name == "look_again":
                 await world.step()
-            held = world.dispatcher._held
+            held = world.dispatcher._held.of(world.app)
             call, at, go = getattr(held, name), asyncio.Event(), asyncio.Event()
 
             async def slow(*args):
@@ -1026,7 +1026,7 @@ def test_a_session_freed_before_the_worker_reads_it_is_tried_again_at_once(
         busy, free = unique("busy"), unique("free")
         await world.run(busy, "hello")
         await world.run(free, "hello")
-        held = world.dispatcher._held
+        held = world.dispatcher._held.of(world.app)
         read = held.read_refusing
         async with _busy(world, busy) as running:
             first = await _submit(world, busy, unique("first"))
@@ -1147,7 +1147,7 @@ def test_a_session_that_closes_during_the_refusal_is_not_missed(
         world.app.register_provider(_Gone())
         first = await _submit(world, session, unique("first"), target=GONE)
         app, dispatcher = _process(world)
-        read = dispatcher._held.read_unfit
+        read = dispatcher._held.of(app).read_unfit
 
         async def closing(*args):
             if before == "before its session is read":
@@ -1157,7 +1157,7 @@ def test_a_session_that_closes_during_the_refusal_is_not_missed(
             await world.close(session)
             return unfit
 
-        monkeypatch.setattr(dispatcher._held, "read_unfit", closing)
+        monkeypatch.setattr(dispatcher._held.of(app), "read_unfit", closing)
         assert (await dispatcher.process_next(app, worker_id="here")).metadata["requeued"] is True
         await dispatcher.process_next(app, worker_id="here")
         assert await _status(world, first) is TaskStatus.FAILED
@@ -1226,7 +1226,9 @@ def test_a_store_that_does_not_pass_over_works_as_before(world, unique, monkeypa
                 step = await world.step()
                 assert step.dispatch_id == handles[0].dispatch_id
                 assert step.metadata["requeued"] is True
-            assert not world.dispatcher._held.lets_others_pass(step.metadata["queue_task_id"])
+            assert not world.dispatcher._held.of(world.app).lets_others_pass(
+                step.metadata["queue_task_id"]
+            )
         for handle in handles:
             assert (await world.step()).dispatch_id == handle.dispatch_id
 

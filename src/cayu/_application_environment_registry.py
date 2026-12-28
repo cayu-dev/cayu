@@ -79,6 +79,8 @@ class ApplicationEnvironmentRegistry:
         self._session_closure_external_stores = tuple(session_closure_stores)
         self._knowledge_store = knowledge_store
         self._environments: dict[str, runtime_records.RegisteredEnvironment] = {}
+        # Raised by every change of the registered environments and rebuilders.
+        self.revision = 0
         # Allocations shared by the sessions of one allocation scope, and each
         # registration's default scope.
         self.shared_allocations = SharedEnvironmentAllocations(session_store=session_store)
@@ -142,6 +144,7 @@ class ApplicationEnvironmentRegistry:
             self._session_closure = closure
         if default:
             self._default_environment_name = registration.spec.name
+        self.revision += 1
 
     def register(
         self,
@@ -357,6 +360,7 @@ class ApplicationEnvironmentRegistry:
         if environment_name == self._default_environment_name:
             raise ValueError(f"The default environment cannot be unregistered: {environment_name}")
         del self._environments[environment_name]
+        self.revision += 1
         self.shared_allocations.clear_default_scope(environment_name)
         self._rebuild_records.pop(environment_name, None)
         lock = self._rebuild_locks.get(environment_name)
@@ -374,6 +378,7 @@ class ApplicationEnvironmentRegistry:
         if kind in self._rebuilders:
             raise ValueError(f"Environment rebuilder already registered: {kind}")
         self._rebuilders[kind] = rebuilder
+        self.revision += 1
         return rebuilder
 
     @property

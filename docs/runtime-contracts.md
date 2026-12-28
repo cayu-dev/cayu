@@ -7036,6 +7036,14 @@ that a worker cannot start depends on why:
 | It names its session by a public alias of a key that is not accepted now, for example one retired since | Leaves it in the queue: the session may still be there, and may have run it. This worker asks for it again only when it accepts the key, which takes a restart with the key in its keyring |
 | Any other error, such as a store that did not answer | Puts it back, and tries it again after what was queued before that, or when it finds nothing else to claim in that queue |
 
+This is kept for each `CayuApp` by itself. When one dispatcher serves several, what
+one of them cannot start is still offered to the others, once to each. They must share
+the session store: to one with another store, the session is deleted. A dispatch that a
+`CayuApp` left to another worker is also offered to it again after it registers an
+agent, a provider, an environment or an environment rebuilder, after a refresh of its
+MCP tools changed them, and after its budget policy or its configuration changed. To
+notice that, an idle look compares a few values in memory and reads nothing more.
+
 The order is kept by the task store. `claim_task` gives out only the earliest
 unfinished dispatch of a session, by the time it was queued, whatever its task
 type: a dispatch that names its tools is in a queue of its own, and so are those
@@ -7178,6 +7186,12 @@ cohort to its minimum delay. Empty maintenance scans, skipped turns, and ordinar
 timeouts do not. A compatible content-free admission hint resets the delay and
 makes its selected worker immediately eligible, but that worker must still win
 the ordinary atomic store claim.
+
+Workers of a queued dispatcher join one cohort only when they also serve the same
+`CayuApp`, because what one application cannot start may fit another one. Each further
+application in a process therefore polls by itself, as a further process would. Cohorts
+may share a `DurableWorkerMetrics`: their counts add up, so `active_pollers` can be as
+high as the number of cohorts, and `current_idle_backoff_s` is what the last one said.
 
 The base queued dispatcher rotates one protocol namespace after every ordinary
 empty audit instead of querying all namespaces in one poller turn. Its

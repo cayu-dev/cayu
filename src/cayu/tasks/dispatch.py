@@ -132,7 +132,12 @@ from cayu.tasks._execution_settlement import (
     TaskExecutionSettlement,
     has_task_execution_settlement_pending,
 )
-from cayu.tasks._held_dispatches import HeldDispatches
+from cayu.tasks._held_dispatches import (
+    HeldByApplication,
+    HeldDispatches,
+    application_of,
+    made_of,
+)
 from cayu.tasks._schedule_wakeup import next_schedule_wake_at
 from cayu.tasks._task_run_settlement import release_drained_claim
 from cayu.tasks._terminalization import _terminalize_claimed_task_or_detect_peer_winner
@@ -1017,7 +1022,6 @@ class TaskStoreDispatcher(Dispatcher):
             self._task_type + EXACT_FORK_DISPATCH_TASK_TYPE_SUFFIX,
             "exact_fork_task_type",
         )
-        self._next_claim_task_type_index = 0
         self._lease_seconds = lease_seconds
         # Horizon after which a conflicting live-status session is considered stranded
         # by a crashed worker (defaults to the task lease: a healthy run whose lease
@@ -1027,7 +1031,7 @@ class TaskStoreDispatcher(Dispatcher):
             if recover_stalled_sessions_after_seconds is None
             else recover_stalled_sessions_after_seconds
         )
-        self._held = HeldDispatches(self._recover_stalled_after_seconds)
+        self._held = HeldByApplication(self._recover_stalled_after_seconds)
         self._terminal_receipt_reconciliation_cursor: tuple[str, str] | None = None
         self._terminal_receipt_reconciliation_cycle_settled = True
         self._terminal_receipt_reconciliation_task: asyncio.Task[bool] | None = None
@@ -1440,6 +1444,7 @@ class TaskStoreDispatcher(Dispatcher):
                     not reconciliation_complete
                     or reconciliation_generation != self._terminal_receipt_reconciliation_generation
                 )
+        held = self._held.of(durable_runtime)
         claim_task_types = self._claim_task_types()
         loop = asyncio.get_running_loop()
         poller_context = _RUN_WORKER_DEMAND_POLLER.get()
@@ -1456,9 +1461,9 @@ class TaskStoreDispatcher(Dispatcher):
             await self._group_maintenance.advance(self._tasks, now=loop.time())
 
         async def claim_next_task() -> tuple[Task, str, _DispatchLeaseAuthority, float] | None:
-            await self._held.look_again(durable_runtime, self._tasks)
+            await held.look_again(durable_runtime, self._tasks)
             claim_start_index = (
-                self._next_claim_task_type_index
+                held.next_queue
                 if demand_poller is None
                 else demand_poller.reserve_claim_query_index(len(claim_task_types))
             )
@@ -1468,7 +1473,7 @@ class TaskStoreDispatcher(Dispatcher):
                 while True:
                     # Each namespace remains FIFO. Alternate successful claims so a
                     # continuously busy queue cannot starve the other protocol.
-                    query = self._held.claim_query(
+                    query = held.claim_query(
                         TaskQuery(type=candidate_task_type, order_by=TaskOrder.CREATED_AT_ASC)
                     )
                     claim_started_monotonic = loop.time()
@@ -1476,17 +1481,15 @@ class TaskStoreDispatcher(Dispatcher):
                         worker_id, query, lease_seconds=self._lease_seconds
                     )
                     if candidate is not None:
-                        self._held.claimed(candidate, query)
-                    elif self._held.retry_put_back(candidate_task_type):
+                        held.claimed(candidate, query)
+                    elif held.retry_put_back(candidate_task_type):
                         if demand_poller is not None:
                             demand_poller.metrics.claim_completed(claimed=False)
                         continue
                     break
                 if candidate is None:
                     if demand_poller is None and claim_type_limit == 1:
-                        self._next_claim_task_type_index = (candidate_index + 1) % len(
-                            claim_task_types
-                        )
+                        held.next_queue = (candidate_index + 1) % len(claim_task_types)
                     elif demand_poller is not None and offset + 1 < claim_type_limit:
                         # The poller records the final empty or successful store call.
                         # Preserve each earlier authoritative operation in a hinted
@@ -1511,7 +1514,7 @@ class TaskStoreDispatcher(Dispatcher):
                         )
                     return None
                 if demand_poller is None:
-                    self._next_claim_task_type_index = (candidate_index + 1) % len(claim_task_types)
+                    held.next_queue = (candidate_index + 1) % len(claim_task_types)
                 return (
                     candidate,
                     candidate_task_type,
@@ -1535,6 +1538,7 @@ class TaskStoreDispatcher(Dispatcher):
         if demand_poller is not None:
             demand_poller.metrics.handler_started()
         task, claimed_task_type, lease_authority, claim_deadline_monotonic = claimed
+        tried_with = made_of(durable_runtime)
         if demand_poller is not None:
             record_task_admission_to_claim_latency(
                 demand_poller.metrics,
@@ -1593,13 +1597,13 @@ class TaskStoreDispatcher(Dispatcher):
                 worker_id=worker_id,
                 lease_authority=lease_authority,
                 failure=exc,
-                hold=unfit is None,
+                held=held if unfit is None else None,
                 status_reason=reason,
             )
             if unfit is None:
                 raise
             if released:
-                self._held.leave_to_others(task, None, alias_key=unfit.alias_key)
+                held.leave_to_others(task, None, made_of=tried_with, alias_key=unfit.alias_key)
             return self._left_to_another_worker(task, envelope, reason, released=released)
 
         try:
@@ -1622,6 +1626,7 @@ class TaskStoreDispatcher(Dispatcher):
                 worker_id=worker_id,
                 lease_authority=lease_authority,
                 failure=exc,
+                held=held,
             )
             raise
         try:
@@ -1944,13 +1949,12 @@ class TaskStoreDispatcher(Dispatcher):
                             error=rejection,
                             envelope=envelope,
                         )
-                    session = await self._held.read_refusing(durable_runtime, request.session_id)
+                    session = await held.read_refusing(durable_runtime, request.session_id)
                     released = await self._release_drained_dispatch_claim(
                         task=task,
                         worker_id=worker_id,
                         lease_authority=lease_authority,
                         failure=failure,
-                        hold=False,
                     )
                     if not released:
                         return self._handle(
@@ -1961,7 +1965,7 @@ class TaskStoreDispatcher(Dispatcher):
                             reclaimed=True,
                             recovered_session=recovery.recovered,
                         )
-                    self._held.refused(task, session)
+                    held.refused(task, session)
                     return self._handle(
                         request,
                         DispatchStatus.SUBMITTED,
@@ -2097,6 +2101,7 @@ class TaskStoreDispatcher(Dispatcher):
                             task,
                             worker_id,
                             unfit,
+                            tried_with=tried_with,
                             envelope=envelope,
                             lease_authority=lease_authority,
                         )
@@ -2105,6 +2110,7 @@ class TaskStoreDispatcher(Dispatcher):
                         worker_id=worker_id,
                         failure=failure,
                         lease_authority=lease_authority,
+                        held=held,
                     )
                     return None
 
@@ -2369,7 +2375,7 @@ class TaskStoreDispatcher(Dispatcher):
             lease_authority=lease_authority,
             failure=None,
             # A worker that leaves gives it back; nothing says that it can't go on.
-            hold=keep_waiting(),
+            held=self._held.of(runtime) if keep_waiting() else None,
         )
         return self._handle(
             envelope.request,
@@ -2483,25 +2489,22 @@ class TaskStoreDispatcher(Dispatcher):
         worker_id: str,
         failure: _QueuedDispatchNeedsAnotherWorker,
         *,
+        tried_with: tuple[Any, ...] | None,
         envelope: _QueuedDispatchEnvelope,
         lease_authority: _DispatchLeaseAuthority,
     ) -> DispatchHandle:
+        held = self._held.of(runtime)
         reason = _no_worker_fits(runtime, failure)
-        unfit = (
-            None
-            if failure.session is None
-            else await self._held.read_unfit(runtime, failure.session)
-        )
+        unfit = None if failure.session is None else await held.read_unfit(runtime, failure.session)
         released = await self._release_drained_dispatch_claim(
             task=task,
             worker_id=worker_id,
             lease_authority=lease_authority,
             failure=failure,
-            hold=False,
             status_reason=reason,
         )
         if released:
-            self._held.leave_to_others(task, unfit, alias_key=failure.alias_key)
+            held.leave_to_others(task, unfit, made_of=tried_with, alias_key=failure.alias_key)
         return self._left_to_another_worker(task, envelope, reason, released=released)
 
     def _left_to_another_worker(
@@ -2533,13 +2536,13 @@ class TaskStoreDispatcher(Dispatcher):
         release_failure_message: str = (
             "Queued dispatch pre-admission failure and task release both failed."
         ),
-        hold: bool = True,
+        held: HeldDispatches | None = None,
         status_reason: str | None = None,
     ) -> bool:
         """Make work with no handler left to drain reclaimable, through the claim exit table.
 
-        This worker then claims what is behind it first. With ``hold=False`` the caller
-        records why it waits.
+        With ``held``, its application then claims what is behind it first. Without, the
+        caller records why it waits, if it does.
         Returning ``False`` records that this worker no longer holds the claim;
         callers that are requeueing then return a reclaimed handle.
         """
@@ -2557,8 +2560,8 @@ class TaskStoreDispatcher(Dispatcher):
             release_failure_message=release_failure_message,
             status_reason=status_reason,
         )
-        if released and hold:
-            self._held.put_back(task)
+        if released and held is not None:
+            held.put_back(task)
         return released
 
     async def _release_claimed_task(
@@ -2624,7 +2627,11 @@ class TaskStoreDispatcher(Dispatcher):
                 failure=None,
                 # A worker's loop claims it again next, and keeps that claim until the
                 # run's cleanup is done.
-                hold=not settlement.awaiting_release or _RUN_WORKER_KEPT_CLAIMS.get() is None,
+                held=(
+                    self._held.of(runtime)
+                    if not settlement.awaiting_release or _RUN_WORKER_KEPT_CLAIMS.get() is None
+                    else None
+                ),
             ):
                 return self._handle(
                     request,
@@ -3697,7 +3704,9 @@ class TaskStoreDispatcher(Dispatcher):
                 or (
                     handle.metadata.get("requeued")
                     # The next claim passes over a dispatch that waits for a busy session.
-                    and not self._held.lets_others_pass(handle.metadata.get("queue_task_id"))
+                    and not self._held.of(durable_runtime).lets_others_pass(
+                        handle.metadata.get("queue_task_id")
+                    )
                 )
             )
             if not should_wait:
@@ -3740,6 +3749,8 @@ class TaskStoreDispatcher(Dispatcher):
             claim_queries,
             demand_policy,
             clock=loop.time,
+            # What one application can't start may fit another one.
+            application=application_of(durable_runtime),
         )
         try:
             if metrics is not None:

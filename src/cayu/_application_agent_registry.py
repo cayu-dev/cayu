@@ -166,6 +166,8 @@ class ApplicationAgentRegistry:
         self._tool_timeout_seconds = tool_timeout_seconds
         self._mcp_manifest_policy = mcp_manifest_policy
         self._agents: dict[str, runtime_records.RegisteredAgentState] = {}
+        # Raised by every change of the registered agents and their tools.
+        self.revision = 0
         self.standing_defaults: dict[tuple[str, StandingScope], StandingDeployment] = {}
         self.standing_registrations: dict[tuple[str, StandingScope], StandingDeployment | None] = {}
         self._agent_thinking_sources: dict[str, CayuConfigSource] = {}
@@ -240,6 +242,7 @@ class ApplicationAgentRegistry:
     ) -> None:
         """Install isolated replay declarations without claiming live MCP sources."""
         self._agents = registrations
+        self.revision += 1
 
     @_admitted_entrance
     async def _refresh_after_notification(self, source_key: int) -> None:
@@ -663,6 +666,7 @@ class ApplicationAgentRegistry:
                 toolset._refresh_source.release_static_owner(self._mcp_refresh_owner)
             raise
         self._agents[stored_spec.name] = registered_agent
+        self.revision += 1
         self._agent_thinking_sources[stored_spec.name] = thinking_source
         for toolset in stored_mcp_toolsets:
             self._refreshable_mcp_toolsets[_mcp_refresh_source_key(toolset)] = toolset
@@ -822,6 +826,7 @@ class ApplicationAgentRegistry:
                     next_toolsets = dict(self._refreshable_mcp_toolsets)
                     next_toolsets[source_key] = candidate
                     self._agents = next_agents
+                    self.revision += 1
                     self._refreshable_mcp_toolsets = next_toolsets
 
             await source.publish_refresh(
@@ -1180,6 +1185,7 @@ class ApplicationAgentRegistry:
             raise
         for body_name, body in bodies.items():
             self._agents[body_name] = body
+            self.revision += 1
             base_name = body.policy_agent_name
             self._agent_thinking_sources[body_name] = self._agent_thinking_sources[base_name]
         for toolset in claimed:

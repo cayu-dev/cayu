@@ -389,8 +389,13 @@ class TaskStore(ABC):
         policy: DurableWorkerDemandPolicy,
         *,
         clock: Callable[[], float],
+        application: object | None = None,
     ) -> DurableWorkerPoller:
-        """Join the fair active-poller group for one exact claim-filter cohort."""
+        """Join the fair active-poller group for one exact claim-filter cohort.
+
+        A cohort shares its claims out among its workers, so each of them must be able to
+        run what another one would. Workers that differ by ``application`` don't share.
+        """
 
         copied_queries = tuple(copy_task_query(query) for query in queries)
         if not copied_queries:
@@ -398,6 +403,7 @@ class TaskStore(ABC):
         for query in copied_queries:
             _ensure_claim_query_supported(query)
         cohort_key = (
+            application,
             policy,
             tuple(
                 sorted(

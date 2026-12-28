@@ -258,12 +258,16 @@ class DurableWorkerMetrics:
             self._event_loop_lag_max_s = max(self._event_loop_lag_max_s, seconds)
             self._current_event_loop_lag_s = seconds
 
-    def active_pollers(self, count: int) -> None:
-        if type(count) is not int or count < 0:
-            raise ValueError("active pollers must be a non-negative integer.")
+    def poller_started(self) -> None:
+        """Count one polling worker. Cohorts that share this instance add up."""
+
         with self._lock:
-            self._active_pollers = count
-            self._maximum_active_pollers = max(self._maximum_active_pollers, count)
+            self._active_pollers += 1
+            self._maximum_active_pollers = max(self._maximum_active_pollers, self._active_pollers)
+
+    def poller_finished(self) -> None:
+        with self._lock:
+            self._active_pollers -= 1
 
 
 def worker_event_loop_lag_monitor(
@@ -435,6 +439,9 @@ class DurableWorkerPollerGroup:
                 return
             if self._metrics_explicit or len(self._tokens) > 1:
                 raise ValueError("All workers in one cohort must share one metrics instance.")
+            if self._active_token is not None:
+                self._metrics.poller_finished()
+                metrics.poller_started()
             self._metrics = metrics
             self._metrics_explicit = True
 
@@ -500,6 +507,7 @@ class DurableWorkerPollerGroup:
                 expired_token = self._active_token
                 self._active_token = None
                 self._active_until = None
+                self._metrics.poller_finished()
                 self._preferred_token = self._successor_token(expired_token)
             if self._active_token is not None:
                 return False
@@ -507,7 +515,7 @@ class DurableWorkerPollerGroup:
                 return False
             self._active_token = token
             self._active_until = None if maximum_active_s is None else now + maximum_active_s
-            self._metrics.active_pollers(1)
+            self._metrics.poller_started()
             return True
 
     def _finish(
@@ -524,7 +532,7 @@ class DurableWorkerPollerGroup:
                 return
             self._active_token = None
             self._active_until = None
-            self._metrics.active_pollers(0)
+            self._metrics.poller_finished()
             if claimed:
                 # A successful claimant may execute a long-running handler before
                 # its next step. Do not hand the polling turn back to it meanwhile.
@@ -614,7 +622,7 @@ class DurableWorkerPollerGroup:
             if self._active_token == token:
                 self._active_token = None
                 self._active_until = None
-                self._metrics.active_pollers(0)
+                self._metrics.poller_finished()
             if self._preferred_token == token:
                 self._preferred_token = next(
                     (

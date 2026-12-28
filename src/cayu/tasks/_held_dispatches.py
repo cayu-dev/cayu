@@ -8,13 +8,16 @@ dispatch of a session, so the later ones wait with it. Nothing here decides on a
 Why it was put back  Not asked for until
 ===================  ========================================================================
 Its session is busy  The session's status or run epoch changes, or its run may be lost.
-Only another worker  The session's status or run epoch changes, or it is deleted.
-can start it
+Only another worker  The session's status or run epoch changes, or it is deleted, or this
+can start it         application registers something or gets other settings.
 Its session's alias  The key of that public alias is accepted. A store's keys are set when it
 can't be read here   is opened, so that is a new process, or a store that was opened again.
 Anything else        This process claimed what was queued before it put the dispatch back, or
                      finds nothing else to claim in the same queue.
 ===================  ========================================================================
+
+All of it is true for the application that was refused, and for its session store. Each
+application that one dispatcher serves has its own, as if it ran in a process of its own.
 """
 
 from __future__ import annotations
@@ -23,7 +26,8 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
@@ -70,6 +74,8 @@ class _Held:
     busy: RefusingSession | None = None
     # The session of a dispatch that this process can't start as it was sent.
     unfit: RefusingSession | None = None
+    # What this application was made of when it tried.
+    made_of: tuple[Any, ...] = ()
     # The key of the public alias that names its session, which isn't accepted here.
     alias_key: str | None = None
 
@@ -92,23 +98,47 @@ class UnfitSession:
     newest: int
 
 
-class HeldDispatches:
+class HeldByApplication:
     """What one dispatcher passes over; ``stalled_after_seconds`` is its recovery window."""
 
     def __init__(self, stalled_after_seconds: int) -> None:
         self._stalled_after = timedelta(seconds=stalled_after_seconds)
-        self._held: dict[str, _Held] = {}
-        # Its task type, and the free session that refused it once.
-        self._refused_while_free: dict[str, tuple[str, RefusingSession]] = {}
-        # The newest event when the sessions of the unfit ones were last read.
-        self._events_seen: int | None = None
-        self._unfit_after_read = 0
+        # Each goes with its application.
+        self._applications: WeakKeyDictionary[CayuApp, HeldDispatches] = WeakKeyDictionary()
+        # For a runtime that isn't one, only what depends on the queue alone is held.
+        self._others = HeldDispatches(self, self._stalled_after)
         # A custom store may not know the claim filter. Then nothing is held.
         self._store_passes_over = True
 
     @property
     def can_hold(self) -> bool:
         return self._store_passes_over
+
+    def of(self, runtime: object) -> HeldDispatches:
+        app = application_of(runtime)
+        if app is None:
+            return self._others
+        held = self._applications.get(app)
+        if held is None:
+            held = self._applications[app] = HeldDispatches(self, self._stalled_after)
+        return held
+
+
+class HeldDispatches:
+    """What one application passes over."""
+
+    def __init__(self, dispatcher: HeldByApplication, stalled_after: timedelta) -> None:
+        self._dispatcher = dispatcher
+        self._stalled_after = stalled_after
+        self._held: dict[str, _Held] = {}
+        # Its task type, and the free session that refused it once.
+        self._refused_while_free: dict[str, tuple[str, RefusingSession]] = {}
+        # The newest event when the sessions of the unfit ones were last read.
+        self._events_seen: int | None = None
+        self._unfit_after_read = 0
+        # Which queue a direct claim reads first. Applications that take turns must not
+        # share it: each could then find the same queue every time.
+        self.next_queue = 0
 
     # Putting a dispatch back.
 
@@ -119,7 +149,7 @@ class HeldDispatches:
         be read.
         """
 
-        app = _application(runtime)
+        app = application_of(runtime)
         if app is None:
             return None
         refused = RefusingSession(session.id, session.status, session.run_epoch, None)
@@ -133,16 +163,27 @@ class HeldDispatches:
         return None if now is None or refused.moved(now) else UnfitSession(refused, newest)
 
     def leave_to_others(
-        self, task: Task, unfit: UnfitSession | None, *, alias_key: str | None = None
+        self,
+        task: Task,
+        unfit: UnfitSession | None,
+        *,
+        made_of: tuple[Any, ...] | None,
+        alias_key: str | None = None,
     ) -> None:
-        """``task`` is in the queue again. This process can't start it, another one may."""
+        """``task`` is in the queue again. This process can't start it, another one may.
+
+        ``made_of`` was read before the attempt, so what is registered during it counts too.
+        """
 
         self.put_back(task)
+        if made_of is None:
+            # Not a ``CayuApp``: nothing would tell when it can start.
+            return
         held = self._held.get(task.id)
         if held is not None and alias_key is not None:
             self._held[task.id] = replace(held, alias_key=alias_key)
         if held is not None and unfit is not None:
-            self._held[task.id] = replace(held, unfit=unfit.session)
+            self._held[task.id] = replace(held, unfit=unfit.session, made_of=made_of)
             # Another worker of this process may have read a newer one meanwhile.
             seen = self._events_seen
             self._events_seen = unfit.newest if seen is None else min(seen, unfit.newest)
@@ -174,7 +215,7 @@ class HeldDispatches:
     def put_back(self, task: Task) -> None:
         """``task`` is in the queue again, and nothing says when it can start."""
 
-        if self._store_passes_over:
+        if self._dispatcher.can_hold:
             self._held[task.id] = _Held(task.type, task.updated_at)
 
     def refused(self, task: Task, session: RefusingSession | None) -> None:
@@ -208,7 +249,7 @@ class HeldDispatches:
         """The store gave out ``task``: the queue has come to what was sent before it."""
 
         if task.id in query._pass_over_ids:
-            self._store_passes_over = False
+            self._dispatcher._store_passes_over = False
             self._held.clear()
             return
         for task_id, held in tuple(self._held.items()):
@@ -233,8 +274,8 @@ class HeldDispatches:
     # Reading the sessions.
 
     async def read_refusing(self, runtime: object, session_id: str) -> RefusingSession | None:
-        app = _application(runtime)
-        if app is None or not self._store_passes_over:
+        app = application_of(runtime)
+        if app is None or not self._dispatcher.can_hold:
             return None
         try:
             private_id, _ = await app._resolve_public_session_authority(session_id)
@@ -263,8 +304,10 @@ class HeldDispatches:
         Reads nothing while no dispatch waits for a session or for another worker. For
         those that wait for another worker it reads the newest event, and their sessions
         only when there is one since: whatever closes or changes a session writes one.
+        What the application is made of is compared in memory.
         """
 
+        self._ask_again_as_made_now(runtime)
         await self._forget_settled(tasks)
         waiting = {
             task_id: held.busy for task_id, held in self._held.items() if held.busy is not None
@@ -274,7 +317,7 @@ class HeldDispatches:
         }
         if not unfit:
             self._events_seen = None
-        app = _application(runtime)
+        app = application_of(runtime)
         if app is None:
             return
         self._ask_again_for_accepted_keys(app)
@@ -309,6 +352,15 @@ class HeldDispatches:
                 del self._held[task_id]
             elif held.unfit is None:
                 self._held[task_id] = replace(held, busy=busy)
+
+    def _ask_again_as_made_now(self, runtime: object) -> None:
+        """What didn't fit an application of other parts may fit it now."""
+
+        unfit = [task_id for task_id, held in self._held.items() if held.unfit is not None]
+        now = made_of(runtime) if unfit else None
+        for task_id in unfit:
+            if self._held[task_id].made_of != now:
+                del self._held[task_id]
 
     def _ask_again_for_accepted_keys(self, app: CayuApp) -> None:
         """Compares two values in memory: the keys of an open store don't change."""
@@ -346,10 +398,28 @@ class HeldDispatches:
         return session.updated_at + self._stalled_after
 
 
-def _application(runtime: object) -> CayuApp | None:
+def application_of(runtime: object) -> CayuApp | None:
     from cayu.applications import CayuApp
 
     return runtime if isinstance(runtime, CayuApp) else None
+
+
+def made_of(runtime: object) -> tuple[Any, ...] | None:
+    """What decides whether ``runtime`` fits, and can change while it runs.
+
+    ``None`` if it isn't a ``CayuApp``.
+    """
+
+    app = application_of(runtime)
+    if app is None:
+        return None
+    return (
+        app._agent_registry.revision,
+        app._provider_registry.revision,
+        app._environment_registry.revision,
+        app._config,
+        app._budget_policy,
+    )
 
 
 async def _newest_event(app: CayuApp, after: int) -> int:

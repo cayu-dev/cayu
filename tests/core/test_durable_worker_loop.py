@@ -631,6 +631,52 @@ def test_stalled_claim_gate_expires_for_a_successor_audit() -> None:
     assert group.active_poller_count == 0
 
 
+def test_cohorts_that_share_metrics_count_every_active_poller() -> None:
+    now = 0.0
+    policy = DurableWorkerDemandPolicy(
+        dispatch_latency_s=1.0,
+        minimum_idle_delay_s=0.05,
+        maximum_idle_delay_s=1.0,
+        backoff_multiplier=2.0,
+        jitter_ratio=0.0,
+    )
+    metrics = DurableWorkerMetrics()
+    groups = [DurableWorkerPollerGroup() for _ in range(2)]
+    pollers = [group.subscribe(policy, clock=lambda: now) for group in groups]
+    for poller in pollers:
+        poller.set_metrics(metrics)
+    stalled = groups[1].subscribe(policy, clock=lambda: now)
+
+    def active() -> int:
+        return metrics.snapshot().active_pollers
+
+    async def scenario() -> None:
+        nonlocal now
+        release = asyncio.Event()
+
+        async def hold():
+            await release.wait()
+
+        claims = [
+            asyncio.create_task(poller.claim(hold, maximum_active_s=5.0)) for poller in pollers
+        ]
+        await asyncio.sleep(0)
+        assert active() == 2
+        # The gate of the second one expires, and its successor takes the turn.
+        now = 6.0
+        successor = asyncio.create_task(stalled.claim(hold, maximum_active_s=5.0))
+        await asyncio.sleep(0)
+        assert active() == 2
+        pollers[0].close()
+        assert active() == 1
+        release.set()
+        await asyncio.gather(*claims, successor, return_exceptions=True)
+        assert active() == 0
+
+    asyncio.run(scenario())
+    assert metrics.snapshot().maximum_active_pollers == 2
+
+
 def test_matching_hint_interrupts_max_backoff_and_forces_a_prompt_audit() -> None:
     now = 0.0
     attempt_times: list[float] = []
