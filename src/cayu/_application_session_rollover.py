@@ -494,8 +494,11 @@ class SessionRolloverEntrances:
             )
             return None if counted is None else counted.input_tokens
 
+        context_policy, _ = registered_agent.session_context_policies(
+            provider_name=source.provider_name, provider=provider, model=source.model
+        )
         return await successor_context_fit(
-            registered_agent.context_policy,
+            context_policy,
             runtime_context_request(
                 provider=provider,
                 request_options=request_options,

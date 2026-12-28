@@ -36,6 +36,7 @@ from cayu.execution_profiles import (
     execution_profile_with_component,
     execution_profile_with_model_failover,
 )
+from cayu.providers.base import ModelProvider
 from cayu.providers.operations import ProviderOperationMode
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _runtime_records as runtime_records
@@ -497,6 +498,7 @@ def resolve_execution_profile_identity(
             ),
             model=model,
         ),
+        provider=None if registered_provider is None else registered_provider.provider,
         runtime_version=runtime_version,
         process_identity=process_identity,
         redactor=redactor,
@@ -1474,12 +1476,18 @@ def _context_component_materials(
     *,
     registered_agent: runtime_records.RegisteredAgentState,
     request_model: _RequestModel,
+    provider: ModelProvider | None,
     runtime_version: str | None,
     process_identity: str,
     redactor: SecretRedactor,
 ) -> _ContextComponentMaterials:
+    context_policy, overflow_policy = registered_agent.session_context_policies(
+        provider_name=request_model.provider_name,
+        provider=provider,
+        model=request_model.model,
+    )
     primary = _project_context_policy(
-        registered_agent.context_policy,
+        context_policy,
         identity=registered_agent.context_policy_execution_profile_identity,
         behavior_identities=(registered_agent.context_behavior_execution_profile_identities),
         request_model=request_model,
@@ -1488,7 +1496,6 @@ def _context_component_materials(
         slot="context-policy",
         redactor=redactor,
     )
-    overflow_policy = registered_agent.context_overflow_policy
     if overflow_policy is None:
         overflow = _ContextComponentMaterials(
             selection={"kind": "none", "version": 1},

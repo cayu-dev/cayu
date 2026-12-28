@@ -64,11 +64,13 @@ BUILT_IN_UPGRADE_COMPONENTS = (
     frozenset({ExecutionProfileComponentClass.RUNTIME}),
     _PROVIDER_IDENTITY_UPGRADE_COMPONENTS,
 )
-# The context component holds the limits a context policy reads for the model, so it
-# follows the target. The caller proves that this app's registrations still give the
-# stored profile for the source model, so nothing else about the context changed.
+# The context components hold the limits a context policy reads for the model and the model
+# a compactor summarizes with, so they follow the target. The caller proves that this app's
+# registrations still give the stored profile for the source model, so nothing else about
+# the context changed.
 MODEL_TARGET_BUILT_IN_COMPONENTS = frozenset(
     {
+        ExecutionProfileComponentClass.CONTEXT_COMPACTION,
         ExecutionProfileComponentClass.CONTEXT_SELECTION,
         ExecutionProfileComponentClass.PROVIDER_ADAPTER,
         ExecutionProfileComponentClass.PROVIDER_TARGET,

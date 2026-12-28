@@ -5465,7 +5465,9 @@ models of Agents they can change; Cloud refuses a model that isn't approved
 (`model_not_approved`). The Agent reads its chosen models in the background and resolves its slot
 when a session starts, so a choice changes new sessions only; resumed sessions keep their model.
 A slot nobody chose a model for uses its declared default. If the chosen model is later no longer approved, new sessions are refused rather than moved to
-another model. `session.started` records the slot and where its model came from (`bound`,
+another model. Context compaction summarizes with the session's model too, unless the
+application names another summary model or sets `ModelCompactor(pin_model=True)`.
+`session.started` records the slot and where its model came from (`bound`,
 `default`, or `unread` when the bindings could not be read since the process started).
 
 `require_model(slot, *, default, label=None)` takes a model id as `default`, or None when the slot

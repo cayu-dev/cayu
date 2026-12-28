@@ -2919,6 +2919,14 @@ class ModelStepRun:
             else self._model_execution_selection.model
         )
 
+    def _session_context_policies(self) -> tuple[ContextPolicy, ContextPolicy | None]:
+        return self._registered_agent.session_context_policies(
+            provider_name=self._request_registered_provider.name,
+            provider=self._request_provider,
+            model=self._request_model,
+            session=self._session,
+        )
+
     @property
     def execution_profile(self) -> ExecutionProfileIdentity | None:
         """Return the exact immutable profile resolved for this invocation."""
@@ -3482,7 +3490,7 @@ class ModelStepRun:
                 context_policy=(
                     ToolCallProposalContextPolicy()
                     if type(self._request_provider) is ToolCallProposalProvider
-                    else self._registered_agent.context_policy
+                    else self._session_context_policies()[0]
                 ),
                 session_store=self._executor._session_store,
                 session=self._session,
@@ -4743,7 +4751,7 @@ class ModelStepRun:
         initial_model_attempt_identity = copy_model_attempt_identity(initial_model_attempt_identity)
         if initial_model_attempt_identity.model_step_id != model_step_identity.model_step_id:
             raise ValueError("Initial provider attempt belongs to a different model step.")
-        overflow_policy = self._registered_agent.context_overflow_policy
+        _, overflow_policy = self._session_context_policies()
         compaction = AutomaticCompactionRun(
             self._executor._automatic_compaction,
             session=self._session,

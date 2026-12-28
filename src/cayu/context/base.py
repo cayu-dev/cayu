@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import math
@@ -10,7 +11,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from pydantic import (
@@ -144,6 +145,9 @@ from cayu.sessions.requests import COMPACTION_INSTRUCTIONS_MAX_CHARS
 from cayu.tasks.handler_cancellation import refuse_model_call_after_task_cancellation
 from cayu.tools.base import ToolSpec
 from cayu.vaults.redaction import SecretRedactor
+
+if TYPE_CHECKING:
+    from cayu.context.adaptive import AdaptiveCompactionContextPolicy
 
 _COMPACTION_CHECKPOINT_KEY = "context_compaction"
 _COMPACTION_CHECKPOINT_VERSION = 2
@@ -3269,7 +3273,14 @@ def _compaction_provider_snapshot(
 
 
 class ModelCompactor(ContextCompactor):
-    """Provider-backed compactor that asks a model to summarize older context."""
+    """Provider-backed compactor that asks a model to summarize older context.
+
+    ``model`` is the summary model. For an agent on a model slot
+    (``register_agent(..., model_slot=...)``), a compactor that names the agent's own
+    model follows each session: one that runs on another model, such as the one bound to
+    the slot, is summarized, sized and identified with that model. Naming any other model
+    keeps it, and ``pin_model=True`` keeps the agent's own.
+    """
 
     def __init__(
         self,
@@ -3285,6 +3296,7 @@ class ModelCompactor(ContextCompactor):
         max_hierarchy_calls: int = 64,
         retry_policy: RetryPolicy | None = None,
         retry_empty_summaries: bool = False,
+        pin_model: bool = False,
         _usage_dialect: UsageDialect | None = None,
         _provider_snapshot: _CompactionProviderSnapshot | None = None,
     ) -> None:
@@ -3301,6 +3313,8 @@ class ModelCompactor(ContextCompactor):
             raise ValueError("max_hierarchy_calls must be at least 2.")
         if type(retry_empty_summaries) is not bool:
             raise TypeError("retry_empty_summaries must be a boolean.")
+        if type(pin_model) is not bool:
+            raise TypeError("pin_model must be a boolean.")
         if _provider_snapshot is not None and type(_provider_snapshot) is not (
             _CompactionProviderSnapshot
         ):
@@ -3333,6 +3347,7 @@ class ModelCompactor(ContextCompactor):
             "compactor",
         )
         self.model = require_durable_clean_nonblank(model, "model")
+        self.pin_model = pin_model
         self.system_prompt = require_nonblank(system_prompt, "system_prompt")
         self.options = copy_json_value({} if options is None else options, "options")
         self.max_input_chars = max_input_chars
@@ -6278,6 +6293,46 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
         )
         self.summary_prefix = require_nonblank(summary_prefix, "summary_prefix")
         self.max_attachment_results = _validate_max_attachment_results(max_attachment_results)
+        # The adaptive policy whose ``checkpoint_policy`` budgeted this one, if any.
+        self._budgeted_by: AdaptiveCompactionContextPolicy | None = None
+        # Set for a session on a model this budget isn't for: budgets each request for it.
+        self._session_sizing: AdaptiveCompactionContextPolicy | None = None
+
+    def _for_session_model(
+        self, compactor: ContextCompactor, *, agent: AgentSpec, provider: ModelProvider | None
+    ) -> CheckpointCompactionContextPolicy:
+        """This policy for requests of ``agent``, on a session's model, to ``provider``.
+
+        A policy an adaptive one budgeted takes the sizes it would have had if that model
+        had been the agent's own, so the two have one identity, or keeps its own when the
+        model can't be sized. Each request is budgeted again, with any limits its provider
+        serves, which stay out of the identity.
+        """
+
+        sizing = self._budgeted_by
+        if sizing is None and compactor is self.compactor:
+            return self
+        policy = copy.copy(self)
+        policy.compactor = compactor
+        if sizing is None:
+            return policy
+        if compactor is not sizing.compactor:
+            sizing = sizing._with_compactor(compactor)
+        budgeted = (
+            None if provider is None else sizing._budgeted_without_served_limits(agent, provider)
+        )
+        if budgeted is not None:
+            policy._take_sizes(budgeted)
+        policy._session_sizing = sizing
+        return policy
+
+    def _take_sizes(self, budgeted: CheckpointCompactionContextPolicy) -> None:
+        self.compact_after_estimated_context_tokens = (
+            budgeted.compact_after_estimated_context_tokens
+        )
+        self.max_recent_context_tokens = budgeted.max_recent_context_tokens
+        self.reserved_output_tokens = budgeted.reserved_output_tokens
+        self.reserved_summary_tokens = budgeted.reserved_summary_tokens
 
     async def build_with_checkpoint(
         self,
@@ -6285,6 +6340,18 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
         *,
         checkpoint: dict[str, Any] | None,
     ) -> ContextBuildResult:
+        if self._session_sizing is not None:
+            try:
+                budget = await self._session_sizing.aresolve_budget(request)
+            except ValueError:
+                # A model that can't be sized keeps the sizes this policy has.
+                pass
+            else:
+                # Only the sizes: the application may have changed the rest of this policy.
+                policy = copy.copy(self)
+                policy._session_sizing = None
+                policy._take_sizes(self._session_sizing.checkpoint_policy(budget))
+                return await policy.build_with_checkpoint(request, checkpoint=checkpoint)
         # Continue the same selected range, rather than reselecting against the
         # proactive trigger and accidentally accepting a still-over-target tail.
         # Explicit compaction remains a single application-requested pass.

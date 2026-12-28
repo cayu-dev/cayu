@@ -16,18 +16,21 @@ from pathlib import Path
 
 import pytest
 from tests.cli.test_scaffold_coding_reviewer import _git_repository, _write_project
+from tests.core.test_model_slots import FakeBroker
 
 import cayu.context.adaptive
 from cayu import EventType, Message, RunRequest
 from cayu.budgets import ModelCatalog, default_model_catalog
 from cayu.cli.project import project_context
 from cayu.cli.scaffold import project_files
+from cayu.connections import ModelSlots
 from cayu.context import AdaptiveCompactionContextPolicy, DefaultContextPolicy, ModelCompactor
 from cayu.evals import ScriptedModelProvider
 from cayu.memory import AutomaticRecallContextPolicy
 from cayu.providers import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.runtime import ExecutionProfileBehaviorIdentity
 from cayu.sessions import InMemorySessionStore
+from cayu.sessions.outcomes import run_to_completion
 from cayu.storage import InMemoryKnowledgeStore
 from cayu.tasks import InMemoryTaskStore
 
@@ -65,6 +68,7 @@ class _Provider(ModelProvider):
         self.name = name
         self.requests: list[ModelRequest] = []
         self.summaries = 0
+        self.summary_models: list[str] = []
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         if any(
@@ -72,6 +76,7 @@ class _Provider(ModelProvider):
             for message in request.messages
         ):
             self.summaries += 1
+            self.summary_models.append(request.model)
             yield ModelStreamEvent.text_delta(SUMMARY)
         else:
             self.requests.append(request)
@@ -234,6 +239,51 @@ def test_a_long_session_compacts_before_the_request_and_completes(
     sent = "\n".join(_text(message) for message in provider.requests[0].messages)
     assert SUMMARY in sent and "Answer the new question." in sent
     assert len(sent.encode("utf-8")) < 59_000
+
+
+@pytest.mark.parametrize("preset", ["agent", "coding"])
+def test_a_generated_project_summarizes_with_the_model_bound_to_its_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset: str
+) -> None:
+    """Its compactor names the agent's own model, which is only the slot's default."""
+
+    bound = KNOWN.model_copy(
+        update={"model": "bound-model", "context_window": 60_000, "max_output_tokens": 500}
+    )
+    catalog = ModelCatalog(catalog_version="test", generated_at="2026-01-01", models=(KNOWN, bound))
+    monkeypatch.setattr(cayu.context.adaptive, "default_model_catalog", lambda: catalog)
+    broker = FakeBroker()
+    broker.bind("primary", bound.model)
+    name = f"bound-{preset}"
+    project = _write_project(tmp_path / "consumer", project_files(name, preset=preset))
+    provider = _Provider("anthropic")
+    history = [
+        message
+        for turn in range(20)
+        for message in (
+            Message.text("user", f"Earlier question {turn}."),
+            Message.text("assistant", "word " * 1_200),
+        )
+    ]
+    with project_context(project):
+        app = _build(preset, provider, tmp_path, monkeypatch)
+        app._bind_model_slots(ModelSlots(broker))
+
+        async def run():
+            try:
+                await app.start_model_slots()
+                return await run_to_completion(
+                    app,
+                    RunRequest(agent_name=name, messages=[*history, Message.text("user", "Go.")]),
+                )
+            finally:
+                await app.aclose()
+
+        outcome = asyncio.run(run())
+
+    assert outcome.ok, outcome.error
+    assert {request.model for request in provider.requests} == {bound.model}
+    assert set(provider.summary_models) == {bound.model}
 
 
 UNLISTED = "model-the-catalog-does-not-list"

@@ -128,7 +128,7 @@ compaction: `build_compaction_policy` checks with `resolve_agent_budget` and ret
 provider set up yet), and the agent sends its whole history. Pass `model_catalog=` with a
 `ModelInfo` for an unlisted model, or cap the reply in the agent's provider options. The
 configured model is checked when the app is built; a session that runs on another model
-(one a model slot binds) is budgeted for that model, and one the policy can't budget
+(one a model slot binds) is budgeted for and summarized by that model, and one the policy can't budget
 fails before its first request.
 
 With the tasks capability (every preset but coding), `operations/completion.py`

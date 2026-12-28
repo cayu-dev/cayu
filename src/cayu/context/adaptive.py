@@ -19,6 +19,7 @@ the bound.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import math
@@ -139,6 +140,11 @@ class ContextWindowBudget:
         )
 
 
+@dataclass
+class _ServedLimits:
+    catalog: ModelCatalog | None = None
+
+
 class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
     """Compact a long session when its next request nears the active model's window.
 
@@ -228,9 +234,12 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             raise TypeError("model_catalog must be a ModelCatalog.")
         self.compactor = compactor
         self.model_catalog = ModelCatalog.model_validate(model_catalog.model_dump(mode="python"))
-        # What budgets resolve against: model_catalog, with the served limits in place of
-        # their provider's entries once they are read. Only model_catalog is identity.
-        self._budget_catalog = self.model_catalog
+        # The served limits, once read; copies for other session models share it.
+        self._served = _ServedLimits()
+        # A copy whose compactor follows a session to another model (_with_compactor).
+        self._follows_session_model = False
+        # What such a copy reserves when nothing says how long that model's summary can be.
+        self._unlisted_summary_reserve_tokens: int | None = None
         self.model_catalog_sha256 = hashlib.sha256(
             dump_model_catalog(self.model_catalog).encode("utf-8")
         ).hexdigest()
@@ -271,10 +280,52 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         )
         self._configured_summary_reserve_tokens = self.summary_reserve_tokens
 
-    def _summary_reserve(self, *, defer: bool) -> int | None:
+    @property
+    def _budget_catalog(self) -> ModelCatalog:
+        """What budgets resolve against: model_catalog, with the served limits in place of
+        their provider's entries once they are read. Only model_catalog is identity."""
+
+        return self.model_catalog if self._served.catalog is None else self._served.catalog
+
+    def _with_compactor(self, compactor: ContextCompactor) -> AdaptiveCompactionContextPolicy:
+        """This policy for a session whose model ``compactor`` summarizes with.
+
+        Only the summary reserve depends on the compactor's model. One that isn't known
+        here is resolved, or refused, where a request is budgeted.
+        """
+
+        policy = copy.copy(self)
+        policy.compactor = compactor
+        policy._follows_session_model = True
+        policy._unlisted_summary_reserve_tokens = self.fallback_max_output_tokens
+        # Served limits stay out of the identity, for this model as for the agent's own.
+        policy._configured_summary_reserve_tokens = policy._summary_reserve(
+            defer=True, catalog=self.model_catalog
+        )
+        policy.summary_reserve_tokens = policy._summary_reserve(defer=True)
+        return policy
+
+    def _budgeted_without_served_limits(
+        self, agent: AgentSpec, provider: ModelProvider
+    ) -> CheckpointCompactionContextPolicy | None:
+        """What an application gets from ``checkpoint_policy`` when it registers ``agent``,
+        whatever this process has read since; None for a model that can't be sized then."""
+
+        policy = copy.copy(self)
+        policy._served = _ServedLimits()
+        policy.summary_reserve_tokens = self._configured_summary_reserve_tokens
+        try:
+            return policy.checkpoint_policy(policy.resolve_agent_budget(agent, provider))
+        except ValueError:
+            return None
+
+    def _summary_reserve(self, *, defer: bool, catalog: ModelCatalog | None = None) -> int | None:
         compactor = self.compactor
-        bound = self._compactor_summary_bound(compactor)
+        bound = self._compactor_summary_bound(compactor, catalog or self._budget_catalog)
         if self.reserved_summary_tokens is not None:
+            if bound is not None and self._follows_session_model:
+                # The application chose the reserve for another model's summaries.
+                return max(bound, self.reserved_summary_tokens)
             if bound is not None and self.reserved_summary_tokens < bound:
                 raise ValueError(
                     f"reserved_summary_tokens={self.reserved_summary_tokens} is less than the "
@@ -286,6 +337,8 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         if type(compactor) is ModelCompactor:
             if defer:
                 return None
+            if self._unlisted_summary_reserve_tokens is not None:
+                return self._unlisted_summary_reserve_tokens
             catalog_name = self.catalog_provider_name(
                 compactor.provider.name, compactor.provider.billing_provider_name
             )
@@ -304,7 +357,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         """Read the served limits, once one read succeeds, when a budget needs them."""
 
         provider = self._served_limits_provider
-        if provider is None or self._budget_catalog is not self.model_catalog:
+        if provider is None or self._served.catalog is not None:
             return
         if (
             self.summary_reserve_tokens is not None
@@ -312,10 +365,10 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         ):
             return
         served = await provider.served_model_catalog()
-        if served is None or self._budget_catalog is not self.model_catalog:
+        if served is None or self._served.catalog is not None:
             return
         names = {info.provider_name for info in served.models}
-        self._budget_catalog = ModelCatalog(
+        self._served.catalog = ModelCatalog(
             catalog_version=f"{self.model_catalog.catalog_version}+{served.catalog_version}",
             generated_at=self.model_catalog.generated_at,
             models=(
@@ -323,17 +376,19 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
                 *served.models,
             ),
         )
-        if self.summary_reserve_tokens is None:
+        if self.summary_reserve_tokens is None or self._follows_session_model:
             self.summary_reserve_tokens = self._summary_reserve(defer=True)
 
-    def _compactor_summary_bound(self, compactor: ContextCompactor) -> int | None:
+    def _compactor_summary_bound(
+        self, compactor: ContextCompactor, catalog: ModelCatalog
+    ) -> int | None:
         provider = getattr(compactor, "provider", None)
         catalog_name = (
             ""
             if provider is None
             else self.catalog_provider_name(provider.name, provider.billing_provider_name)
         )
-        return _summary_bound(compactor, self._budget_catalog, catalog_name)
+        return _summary_bound(compactor, catalog, catalog_name)
 
     def catalog_provider_name(self, provider_name: str, billing_provider_name: str | None) -> str:
         """The model-catalog provider key for a registered provider."""
@@ -565,7 +620,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
                 retained = retained * estimated // measured
         # The checkpoint policy compares input plus the reply reserve, so its
         # trigger is the input trigger plus that reserve.
-        return CheckpointCompactionContextPolicy(
+        policy = CheckpointCompactionContextPolicy(
             compactor=self.compactor,
             compact_after_estimated_context_tokens=trigger + budget.reply_reserve_tokens,
             max_recent_context_tokens=retained,
@@ -574,6 +629,10 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             enforce_recent_context_target=False,
             max_attachment_results=self.max_attachment_results,
         )
+        # Lets an application's overflow policy, budgeted here for the agent's own model,
+        # be budgeted again for a session on another one.
+        policy._budgeted_by = self
+        return policy
 
     async def check_pressure(
         self,

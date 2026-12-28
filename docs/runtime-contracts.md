@@ -1154,8 +1154,9 @@ What it reads from the catalog enters the profile's `context_selection` like thi
   catalog too.
 
 A resume or fork that names another model therefore changes `context_selection` together
-with `provider_target` when the two models' limits differ. An explicit `ModelTarget` resume
-adopts both without a policy, as long as the application's registrations still give the
+with `provider_target` when the two models' limits differ, and `context_compaction` when the
+summary model follows the session (see `ModelCompactor` below). An explicit `ModelTarget`
+resume adopts them without a policy, as long as the application's registrations still give the
 stored profile for the model the session leaves and nothing else changes except
 `provider_adapter` or a narrowed tool ceiling. A model that changes `provider_request_policy`
 too, for example through another default output limit, still needs an explicit adoption. A
@@ -1380,6 +1381,20 @@ usage, budget, retry, and run-limit boundary, and `max_hierarchy_calls` fails
 closed instead of allowing unbounded auxiliary work. A provider-backed built-in
 cannot opt out of that boundary by declaring a deterministic (`None`) budget
 identity. Callers can tune or disable the input bound explicitly.
+
+For an agent on a model slot, a `ModelCompactor` that names the agent's own model
+(`AgentSpec.model`) follows each session. Automatic, explicit and overflow compaction then
+send the summary to the model the session's requests use, reserve room for that model's
+longest summary and record that model in the `context_compaction` profile component, as if it
+were the agent's own. The session's stored model decides, so a recovered or resumed session
+summarizes with the same model after the slot is bound to another one or the default changes.
+A failover candidate on the compactor's provider summarizes its own requests; on another
+provider, the compactor keeps the session's model. A policy from
+`AdaptiveCompactionContextPolicy.checkpoint_policy(budget)`, such as an overflow policy budgeted
+at registration, is budgeted again for the model the requests use, whichever model writes the
+summary, and keeps its sizes when that model can't be sized. These compactors keep the model they name: a compactor that names another model, one with
+`pin_model=True`, one on a provider that neither the request nor the session uses, one in an application's own policy
+or compactor class, and every compactor of an agent without a slot.
 
 Custom prompt builders must return `CompactionPrompt`, declare the contiguous
 source coverage represented by their prompt, and fit the configured bound

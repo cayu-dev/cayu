@@ -1176,7 +1176,15 @@ class SessionCompaction:
             )
 
         registered_agent = self._get_registered_agent(loaded_session.agent_name)
-        context_policy = registered_agent.context_policy
+        try:
+            session_provider = self._get_registered_provider(loaded_session.provider_name).provider
+        except KeyError:
+            session_provider = None
+        context_policy, _ = registered_agent.session_context_policies(
+            provider_name=loaded_session.provider_name,
+            provider=session_provider,
+            model=loaded_session.model,
+        )
         from cayu.context.adaptive import AdaptiveCompactionContextPolicy
         from cayu.context.plan import PlanContextPolicy
         from cayu.memory.context import AutomaticRecallContextPolicy

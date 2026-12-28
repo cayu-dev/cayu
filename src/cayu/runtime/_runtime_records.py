@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from cayu.runtime._tool_effect_reconciliation import RegisteredToolEffectReconciler
     from cayu.runtime.loop_policies import LoopPolicy
     from cayu.sessions.child_context import ChildSessionContextContributor
+    from cayu.sessions.records import Session
     from cayu.tools.catalogue import ToolCatalogSnapshot
     from cayu.tools.exposure import (
         RegisteredToolCapability,
@@ -113,6 +114,39 @@ class RegisteredAgentState:
     proposal_tool_names: frozenset[str] = frozenset()
     # Narrows the knowledge this agent's sessions read and write (``AgentKnowledgeScope``).
     knowledge_scope: AgentKnowledgeScope | None = None
+
+    def session_context_policies(
+        self,
+        *,
+        provider_name: str,
+        provider: ModelProvider | None,
+        model: str,
+        session: Session | None = None,
+    ) -> tuple[ContextPolicy, ContextPolicy | None]:
+        """The context and overflow policies a request to ``provider_name``/``model`` uses.
+
+        An agent on a model slot can run on another model than its own; its compaction
+        then summarizes with that model (``session_model_context_policy``). On a failover
+        candidate of another provider, a compactor on the session's own provider uses the
+        session's model. A candidate's profile is built without ``session``: the profile of
+        the session's own target, the first of the same failover plan, names that model.
+        """
+
+        targets = {} if session is None else {session.provider_name: session.model}
+        targets[provider_name] = model
+        if self.model_slot is None or set(targets.values()) == {self.spec.model}:
+            return self.context_policy, self.context_overflow_policy
+        from cayu.context._session_model import session_model_context_policy
+
+        request = self.spec.model_copy(update={"provider_name": provider_name, "model": model})
+
+        def follow(policy: ContextPolicy) -> ContextPolicy:
+            return session_model_context_policy(
+                policy, agent=self.spec, request=request, provider=provider, targets=targets
+            )
+
+        overflow = self.context_overflow_policy
+        return follow(self.context_policy), None if overflow is None else follow(overflow)
 
     def executable_tool(self, name: str) -> RegisteredTool | None:
         """Resolve an application or runtime-owned executable without merging catalogues."""
