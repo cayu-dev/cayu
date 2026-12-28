@@ -372,6 +372,7 @@ from cayu.resource_access import (
     runtime_stream_entrance,
 )
 from cayu.runtime import _hook_actions
+from cayu.runtime import _inline_dispatch as inline_dispatch
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime import _stored_approval as stored_approvals
@@ -748,8 +749,6 @@ from cayu.tasks.dispatch import (
     InlineDispatcher,
     _QueuedDispatchEnvelope,
     _QueuedDispatchSettlement,
-    _validate_dispatch_handle_for_request,
-    copy_dispatch_handle,
     copy_dispatch_request,
     redact_dispatch_request,
 )
@@ -7976,43 +7975,11 @@ class CayuApp(
     async def dispatch(self, request: DispatchRequest) -> DispatchHandle:
         if type(request) is not DispatchRequest:
             raise TypeError("Runtime dispatch requires a DispatchRequest.")
-        request = copy_dispatch_request(request)
-        if request.task_id is not None and self.task_store is None:
-            raise RuntimeError("task_store is required when DispatchRequest.task_id is set.")
-        # Resolve at the public boundary to reject malformed or unknown aliases. Keep
-        # the public request value across dispatcher boundaries so durable queues do
-        # not persist private session authority; dispatch_inline resolves it again in
-        # the worker that owns execution.
-        private_session_id, _ = await self._resolve_public_session_authority(request.session_id)
-        stored = await self.session_store.load(private_session_id)
-        request = self._with_application_run_defaults(request, stored)
-        if stored is not None:
-            await self._run_limit_controller.fork_lineage_budget_limits(
-                stored, price_session_caps=False
-            )
-            resumed_execution_deadline(stored.execution_deadline).require_admission("dispatch")
-        (
-            contract_rejected,
-            admission_failure,
-        ) = await self._session_engine.verifier_aware_task_execution_outcome(
-            request.task_id,
-            session_id=private_session_id,
-        )
-        if admission_failure is not None:
-            del private_session_id, request
-            raise_task_store_operation_failure(admission_failure)
-        if contract_rejected:
-            del private_session_id, request
-            raise TaskCompletionDecisionRequired(
-                "Contracted tasks require the verifier-aware execution entrance."
-            ) from None
-        handle = await self.dispatcher.submit(self, request)
-        _validate_dispatch_handle_for_request(handle=handle, request=request)
-        copied = copy_dispatch_handle(handle)
-        return copied.model_copy(
-            update={
-                "session_id": self.project_session_id_for_exposure(private_session_id),
-            },
+        submission = inline_dispatch.submit_dispatch(self, request)
+        del request  # An error's traceback must not hold it.
+        handle, private_session_id = await submission
+        return handle.model_copy(
+            update={"session_id": self.project_session_id_for_exposure(private_session_id)},
             deep=True,
         )
 
@@ -8117,13 +8084,8 @@ class CayuApp(
         session_id, store_resolved_session_id = await self._resolve_public_session_authority(
             request.session_id
         )
-        request = self._with_application_run_defaults(
-            request, await self.session_store.load(session_id)
-        )
-        request = request.model_copy(update={"session_id": session_id}, deep=True)
-        stream = self._dispatch_inline_private(
-            request,
-            store_resolved_session_id=store_resolved_session_id,
+        stream = inline_dispatch.dispatch_inline(
+            self, request, session_id, store_resolved_session_id=store_resolved_session_id
         )
         async with _close_delegated_event_stream(stream) as owned_stream:
             async for event in owned_stream:
@@ -8228,6 +8190,7 @@ class CayuApp(
         dispatch_operation_id: str | None = None,
         dispatch_terminal_event_id: str | None = None,
         queue_task_id: str | None = None,
+        start: inline_dispatch.ChosenStart | None = None,
     ) -> AsyncGenerator[Event, None]:
         if type(request) is not DispatchRequest:
             raise TypeError("Inline dispatch requires a DispatchRequest.")
@@ -8277,7 +8240,7 @@ class CayuApp(
                 }
             )
         session_stream = self._session_recovery.resume_session(
-            request=resume_request,
+            request=inline_dispatch.named_start(resume_request, start),
             task_id=request.task_id,
             start_event_payload_extra=start_event_payload_extra,
             start_task_on_enter=True,

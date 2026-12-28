@@ -503,6 +503,20 @@ class DispatchHandle(BaseModel):
         return require_durable_clean_nonblank(value, info.field_name)
 
 
+class DispatchAlreadyStarted(ValueError):
+    """An inline dispatch with this ``dispatch_id`` already started in this session.
+
+    It isn't run again. ``status`` is how that run ended its session: ``COMPLETED``,
+    ``FAILED`` or ``INTERRUPTED``. It is ``RUNNING`` until an end is stored, also when the
+    process died, and ``None`` when pruning took what would show it.
+    """
+
+    def __init__(self, dispatch_id: str, status: DispatchStatus | None) -> None:
+        self.dispatch_id = dispatch_id
+        self.status = status
+        super().__init__(f"Dispatch {dispatch_id!r} already started; it is not run again.")
+
+
 class DispatchRuntime(Protocol):
     def dispatch_inline(self, request: DispatchRequest) -> AsyncIterator[Event]:
         """Run dispatched work inline and stream runtime events."""
@@ -835,7 +849,12 @@ class Dispatcher(ABC):
 
 
 class InlineDispatcher(Dispatcher):
-    """Runs dispatched session work immediately in the current process."""
+    """Runs dispatched session work immediately in the current process.
+
+    A chosen ``dispatch_id`` that already started in the session isn't run again: the
+    handle has the status that the first one got, or ``RUNNING`` until that run has an
+    end, and its metadata has ``already_started``.
+    """
 
     backend = "inline"
 
@@ -847,9 +866,12 @@ class InlineDispatcher(Dispatcher):
         request = copy_dispatch_request(request)
         status = DispatchStatus.SUBMITTED
         event_count = 0
-        async for event in runtime.dispatch_inline(request):
-            event_count += 1
-            status = _dispatch_status_after_event(event, fallback=status)
+        try:
+            async for event in runtime.dispatch_inline(request):
+                event_count += 1
+                status = _dispatch_status_after_event(event, fallback=status)
+        except DispatchAlreadyStarted as started:
+            return self.started_handle(request, started)
         return DispatchHandle(
             dispatch_id=request.dispatch_id,
             session_id=request.session_id,
@@ -857,6 +879,23 @@ class InlineDispatcher(Dispatcher):
             backend=self.backend,
             status=status,
             metadata={"events": event_count},
+        )
+
+    @classmethod
+    def started_handle(
+        cls, request: DispatchRequest, started: DispatchAlreadyStarted
+    ) -> DispatchHandle:
+        """The handle of a dispatch that ran before, or ``started`` when its status is unknown."""
+
+        if started.status is None:
+            raise started
+        return DispatchHandle(
+            dispatch_id=request.dispatch_id,
+            session_id=request.session_id,
+            task_id=request.task_id,
+            backend=cls.backend,
+            status=started.status,
+            metadata={"events": 0, "already_started": True},
         )
 
 
@@ -3943,7 +3982,7 @@ def copy_dispatch_request(request: DispatchRequest) -> DispatchRequest:
         }
     )
     copied_fields_set = set(copied.model_fields_set)
-    for field_name in ("max_steps", "limits", "thinking"):
+    for field_name in ("max_steps", "limits", "thinking", "dispatch_id"):
         if field_name not in request.model_fields_set:
             copied_fields_set.discard(field_name)
     object.__setattr__(copied, "__pydantic_fields_set__", copied_fields_set)
