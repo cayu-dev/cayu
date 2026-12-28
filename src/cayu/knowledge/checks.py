@@ -159,6 +159,7 @@ from cayu.knowledge.activation_contracts import (
 )
 from cayu.knowledge.corrections import (
     apply_knowledge_correction,
+    check_correction_support,
     decide_knowledge_correction,
     knowledge_correction_applied,
     knowledge_correction_proposed,
@@ -207,6 +208,7 @@ from cayu.knowledge.usage import knowledge_reader_store_id
 from cayu.notices import Notice, NoticeStore, bound_text_audience
 
 if TYPE_CHECKING:
+    from cayu.knowledge._change_evidence import ChangeEvidence
     from cayu.knowledge.governance import KnowledgeActivationPolicy
 
 _LOG = logging.getLogger(__name__)
@@ -1950,15 +1952,28 @@ class _ScopedReader:
             raise NotImplementedError("This knowledge store doesn't record check renewals.")
         return await record(entry_id, access_scope=self._scope, **kwargs)
 
-    async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
-        return await self._store.create_entry(entry, chunks, access_scope=self._scope)
+    async def read_evidence(self, entry_id: str, **kwargs: Any) -> Any:
+        return await self._store.read_evidence(entry_id, access_scope=self._scope, **kwargs)
+
+    async def create_entry(self, entry: Any, chunks: Any = None, **written: Any) -> Any:
+        return await self._store.create_entry(entry, chunks, access_scope=self._scope, **written)
 
     async def append_entry_revision(
-        self, entry: Any, chunks: Any = None, *, expected_revision: int, **_: Any
+        self,
+        entry: Any,
+        chunks: Any = None,
+        *,
+        expected_revision: int,
+        evidence: Any = None,
+        **_: Any,
     ) -> Any:
         # Only a correction a knowledge check publishes is written this way, in this scope.
         return await self._store.append_entry_revision(
-            entry, chunks, expected_revision=expected_revision, access_scope=self._scope
+            entry,
+            chunks,
+            expected_revision=expected_revision,
+            evidence=evidence,
+            access_scope=self._scope,
         )
 
     def bound_access_scope(self) -> KnowledgeAccessScope | None:
@@ -2032,16 +2047,26 @@ class _LimitedReader:
         async with self._limit:
             return await record(entry_id, **kwargs)
 
-    async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
+    async def read_evidence(self, entry_id: str, **kwargs: Any) -> Any:
         async with self._limit:
-            return await self._knowledge.create_entry(entry, chunks)
+            return await self._knowledge.read_evidence(entry_id, **kwargs)
+
+    async def create_entry(self, entry: Any, chunks: Any = None, **written: Any) -> Any:
+        async with self._limit:
+            return await self._knowledge.create_entry(entry, chunks, **written)
 
     async def append_entry_revision(
-        self, entry: Any, chunks: Any = None, *, expected_revision: int, **_: Any
+        self,
+        entry: Any,
+        chunks: Any = None,
+        *,
+        expected_revision: int,
+        evidence: Any = None,
+        **_: Any,
     ) -> Any:
         async with self._limit:
             return await self._knowledge.append_entry_revision(
-                entry, chunks, expected_revision=expected_revision
+                entry, chunks, expected_revision=expected_revision, evidence=evidence
             )
 
     def bound_access_scope(self) -> Any:
@@ -3210,13 +3235,24 @@ async def _propose(
     if correction is None or checks.wrong == "withhold":
         return False
     assert verdict.reason is not None and verdict.evidence is not None
-    found = {
+    if correction.text == entry.text and correction.title in (None, entry.title):
+        # It says what the revision already says: there is nothing to write.
+        return False
+    support = await check_correction_support(
+        knowledge, entry, correction, check_id=check.id, evidence=verdict.evidence
+    )
+    if support is None:
+        return False
+    found: dict[str, Any] = {
         "reason": verdict.reason,
         "check_id": check.id,
         "evidence": verdict.evidence,
         "at": at,
+        "support": support,
     }
-    route, activation = await _correction_route(checks, knowledge, entry, check, verdict, at)
+    route, activation = await _correction_route(
+        checks, knowledge, entry, check, verdict, at, support
+    )
     if route == "correct":
         if flag is not None:
             await flag()
@@ -3290,6 +3326,7 @@ async def _correction_route(
     check: KnowledgeCheck,
     verdict: KnowledgeCheckVerdict,
     at: datetime,
+    support: ChangeEvidence,
 ) -> tuple[Literal["correct", "propose", "none"], dict[str, Any] | None]:
     """Whether to publish the verdict's correction, propose it, or write nothing, and
     what the application's rule decided when it was asked."""
@@ -3297,9 +3334,6 @@ async def _correction_route(
     correction = verdict.correction
     assert correction is not None and verdict.reason is not None
     assert verdict.evidence is not None
-    if correction.text == entry.text and correction.title in (None, entry.title):
-        # It says what the revision already says: there is nothing to write.
-        return "none", None
     reviewed = check.review_corrections or (
         checks.wrong == "propose"
         and (
@@ -3327,6 +3361,7 @@ async def _correction_route(
         at=at,
         governance=checks.governance,
         activation_policy=checks.activation_policy,
+        support=support,
     )
     if decided is None:
         return "propose", None

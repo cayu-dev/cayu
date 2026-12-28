@@ -2014,6 +2014,16 @@ writes them. Without `basis`, the corrected text rests on the sources the wrong 
 rests on, without their fingerprints, as an edit of its text would: a check looks at each
 source again. A fingerprint is never invented.
 
+What contradicts the wrong revision (evidence with the `contradicting` role) stays with the
+corrected text and keeps limiting its confidence, as it does when a model revises an entry:
+a check that looked at one source hasn't settled what another one says. A check settles a
+source by naming it, as the `source` of its evidence or as an item of the correction's
+`basis`, with the kind and reference the source is recorded under. Once none is left, a
+confidence that the evidence had limited goes with the old text. The reviewer reads how much
+spoke for and against the old text and the new one, and the application's rule finds what is
+left in `request.candidate_contradicting`. When the evidence can't be read, the correction
+isn't written and the flag stands alone.
+
 `KnowledgeChecks(wrong=...)` says what happens to a revision a check found wrong, beside
 the flag every wrong verdict raises:
 

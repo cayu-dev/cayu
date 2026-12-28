@@ -554,15 +554,22 @@ async def propose_knowledge_correction(
     evidence: KnowledgeContradictionEvidence,
     at: datetime,
     audience: str | None = None,
+    support: ChangeEvidence | None = None,
 ) -> bool:
     """Write ``correction`` of ``entry``'s revision as a proposal, through ``knowledge``
     (a store bound to the finder's scope). True when it is there now: written, or already
     proposed for this revision and reason, waiting, kept or dropped. Never raises but for
     cancellation: a proposal that can't be written is logged and the flag stands alone.
     ``audience`` is who its text may be shown to: the run's that wrote it
-    (:func:`knowledge_correction_audience`).
+    (:func:`knowledge_correction_audience`). ``support`` is what
+    :func:`check_correction_support` found, read here when it isn't given.
     """
 
+    support = support or await check_correction_support(
+        knowledge, entry, correction, check_id=check_id, evidence=evidence
+    )
+    if support is None:
+        return False
     return await _propose(
         knowledge,
         entry,
@@ -573,7 +580,42 @@ async def propose_knowledge_correction(
         at=at,
         author=CHECK_CORRECTION_AUTHOR,
         audience=audience,
+        support=support,
     )
+
+
+async def check_correction_support(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+) -> ChangeEvidence | None:
+    """The sources that contradict ``entry`` and stay with a check's ``correction``, and its
+    confidence: all but those the check's ``evidence`` or the correction's own basis names.
+    ``None`` when they can't be read: the correction isn't written then, since nobody would
+    learn what it left out."""
+
+    from cayu.knowledge._change_evidence import check_correction_evidence
+
+    try:
+        return await check_correction_evidence(
+            knowledge,
+            entry,
+            named=evidence.source,
+            basis=[(item.kind, item.reference) for item in correction.basis or ()],
+        )
+    except Exception as error:
+        _LOG.info(
+            "Knowledge check %r couldn't read the evidence of %s@%d, so its correction isn't "
+            "written: %s",
+            check_id,
+            entry.id,
+            entry.revision,
+            type(error).__name__,
+        )
+        return None
 
 
 async def _propose(
@@ -641,6 +683,7 @@ async def apply_knowledge_correction(
     at: datetime,
     activation: dict[str, Any] | None = None,
     title: str | None = None,
+    support: ChangeEvidence | None = None,
 ) -> bool:
     """Publish ``correction`` as ``entry``'s next revision at once, through ``knowledge``
     (a store bound to the finder's scope), as the check that found it: the same edit a
@@ -653,9 +696,15 @@ async def apply_knowledge_correction(
     True when it was published. Never raises but for cancellation: an edit that is refused
     (the entry changed or was archived meanwhile, a scope that can't write it, a basis the
     store requires and neither the correction nor the revision gives, a text too long) is
-    logged, and the flag stands alone.
+    logged, and the flag stands alone. ``support`` is as for
+    :func:`propose_knowledge_correction`.
     """
 
+    support = support or await check_correction_support(
+        knowledge, entry, correction, check_id=check_id, evidence=evidence
+    )
+    if support is None:
+        return False
     return await _apply(
         knowledge,
         entry,
@@ -667,6 +716,7 @@ async def apply_knowledge_correction(
         activation=activation,
         title=title,
         author=CHECK_CORRECTION_AUTHOR,
+        support=support,
     )
 
 
@@ -787,6 +837,7 @@ async def decide_knowledge_correction(
     at: datetime,
     governance: KnowledgeGovernanceConfig,
     activation_policy: KnowledgeActivationPolicy | None,
+    support: ChangeEvidence | None = None,
 ) -> tuple[KnowledgeActivationDisposition, dict[str, Any]] | None:
     """Ask the application's rule for new knowledge (``governance`` and its
     ``activation_policy``, as its knowledge tools are given them) whether ``correction``
@@ -798,9 +849,15 @@ async def decide_knowledge_correction(
     application's own code. Its scope is the finder's. Returns the disposition and what
     the edit records of it, or ``None`` when the rule couldn't be asked or failed: the
     finder's scope isn't known, the candidate can't be built, or the policy failed,
-    timed out or answered out of turn. Then the correction is proposed.
+    timed out or answered out of turn. Then the correction is proposed. ``support`` is as
+    for :func:`propose_knowledge_correction`.
     """
 
+    support = support or await check_correction_support(
+        knowledge, entry, correction, check_id=check_id, evidence=evidence
+    )
+    if support is None:
+        return None
     return await _decide(
         knowledge,
         entry,
@@ -812,6 +869,7 @@ async def decide_knowledge_correction(
         governance=governance,
         activation_policy=activation_policy,
         author=CHECK_CORRECTION_AUTHOR,
+        support=support,
     )
 
 

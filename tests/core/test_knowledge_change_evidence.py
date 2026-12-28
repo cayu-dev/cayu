@@ -275,7 +275,7 @@ async def test_a_reviewer_reads_what_spoke_for_and_against_the_old_text(stores, 
     said = {
         "revise": (
             "The old text had 1 source for it and 1 source against it (confidence 0.2); the new "
-            "text has 1 source against it (confidence 0.2). What the agent didn't answer still "
+            "text has 1 source against it (confidence 0.2). What the change didn't answer still "
             "speaks against it: 1 source against the old text."
         ),
         "retire": (

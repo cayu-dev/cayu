@@ -1,17 +1,18 @@
-"""What a model's change of a kept entry rests on, beside what the replaced text rested on.
+"""What a change of a kept entry by a model or a check rests on, beside what the old text did.
 
 New text has none of the replaced text's evidence: nobody checked that those sources say the
 new thing too. What is on record against the old text is different. If it simply went, a
 model could get rid of a contradiction, and of the confidence it had limited, by rewording
 the entry. So a contradicting source stays with the entry, and keeps limiting its
-confidence, until a call names that source itself, on either side. How much the old text had
-is recorded with the change, for whoever decides on it.
+confidence, until a call names that source itself, on either side. A check that corrects an
+entry is held to the same: it answers a source by naming it in its evidence or its basis. How
+much the old text had is recorded with the change, for whoever decides on it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from cayu.knowledge._evidence_view import (
@@ -123,10 +124,12 @@ async def change_evidence(
     entry: KnowledgeEntry,
     cited: Sequence[KnowledgeEvidence] = (),
     *,
+    answers: Callable[[KnowledgeEvidence], bool] | None = None,
     carry: bool = True,
 ) -> ChangeEvidence:
-    """What a change of ``entry``'s revision that cites ``cited`` is written with. A
-    retirement doesn't ``carry`` anything: the entry keeps its evidence when it is archived."""
+    """What a change of ``entry``'s revision that cites ``cited`` is written with.
+    ``answers`` says of a source whether the change answers it without citing it. A retirement
+    doesn't ``carry`` anything: the entry keeps its evidence when it is archived."""
 
     held = await evidence_of(store, entry)
     visible = await readable_evidence(held, entry_loader(store))
@@ -136,12 +139,15 @@ async def change_evidence(
         # It may point at a chunk of the text that goes.
         item.model_copy(update={"chunk_id": None})
         for item in held
-        if carry and item.role is _CONTRADICTING and _source(item) not in named
+        if carry
+        and item.role is _CONTRADICTING
+        and _source(item) not in named
+        and not (answers is not None and answers(item))
     ]
     return ChangeEvidence(
         rows=(*cited, *unanswered),
         seen=(*cited, *(item for item in unanswered if item.id in shown)),
-        carried=sum(item.id in shown for item in unanswered),
+        carried=_count((item for item in unanswered if item.id in shown), _CONTRADICTING),
         before={
             "supporting": _count(visible, _SUPPORTING),
             "contradicting": _count(visible, _CONTRADICTING),
@@ -203,6 +209,26 @@ def rated_confidence(
             contradicting=_count(change.seen, _CONTRADICTING),
         ),
     )
+
+
+async def check_correction_evidence(
+    store: Any, entry: KnowledgeEntry, *, named: str, basis: Iterable[tuple[str, str]]
+) -> ChangeEvidence:
+    """What a check's corrected text of ``entry`` is written with. The check answers the
+    source its evidence is from (``named``, which has no kind) and those in its ``basis``.
+    Once nothing contradicts the text, a confidence that was limited goes with the old one."""
+
+    sources = set(basis)
+
+    def answers(item: KnowledgeEvidence) -> bool:
+        references = {item.source_id, item.source_uri} - {None}
+        return named in references or any((item.source_type, one) in sources for one in references)
+
+    change = await change_evidence(store, entry, answers=answers)
+    limited = KNOWLEDGE_CONFIDENCE_METADATA_KEY in entry.metadata
+    if limited and not _count(change.rows, _CONTRADICTING):
+        return replace(change, rated=RatedConfidence(None))
+    return replace(change, rated=rated_confidence(entry, change))
 
 
 def evidence_for(
@@ -291,7 +317,7 @@ def evidence_change_note(recorded: Any, *, retires: bool = False) -> str | None:
     )
     if type(kept) is int and kept > 0:
         note += (
-            " What the agent didn't answer still speaks against it: "
+            " What the change didn't answer still speaks against it: "
             f"{_sources(kept)} against the old text."
         )
     return note
