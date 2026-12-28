@@ -35,8 +35,15 @@ REMOVALS_SQL = (
     "WHERE change_record.kind IN ('hard_deleted', 'expired') AND"
 )
 
+#: An entry's latest removal, whoever may see it, up to the condition on ``entry_id``.
+LATEST_REMOVAL_SQL = (
+    "SELECT sequence, entry_revision FROM cayu_knowledge_changes "
+    "WHERE kind IN ('hard_deleted', 'expired') AND"
+)
+
 __all__ = [
     "KNOWLEDGE_ERASURE_REVISION",
+    "LATEST_REMOVAL_SQL",
     "POSTGRES_KNOWLEDGE_ERASURE_DDL",
     "REMOVALS_SQL",
     "SQLITE_KNOWLEDGE_ERASURE_DDL",

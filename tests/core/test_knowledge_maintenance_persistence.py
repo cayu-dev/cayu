@@ -308,15 +308,6 @@ async def _assert_pending_replacement_mutation_fence(
         )
     assert soft_delete_error.value.reason == "pending_replacement_lifecycle_owned"
 
-    with pytest.raises(KnowledgeMaintenanceConflict) as hard_delete_error:
-        await store.delete_entry(
-            replacement.id,
-            expected_revision=replacement.revision,
-            access_scope=_REVIEW_SCOPE,
-            hard=True,
-        )
-    assert hard_delete_error.value.reason == "maintenance_replacement_history_owned"
-
     with pytest.raises(KnowledgeMaintenanceConflict) as publication_error:
         await store.publish_entry_revision(
             successor,
@@ -538,14 +529,6 @@ async def _assert_publication_conformance(store: Any, prefix: str) -> None:
         access_scope=_REVIEW_SCOPE,
     )
     assert active_replacement is not None
-    with pytest.raises(KnowledgeMaintenanceConflict) as approved_hard_delete_error:
-        await store.delete_entry(
-            active_replacement.id,
-            expected_revision=active_replacement.revision,
-            access_scope=_REVIEW_SCOPE,
-            hard=True,
-        )
-    assert approved_hard_delete_error.value.reason == ("maintenance_replacement_history_owned")
     archived_replacement = await store.transition_entry_status(
         active_replacement.id,
         expected_revision=active_replacement.revision,
@@ -691,14 +674,6 @@ async def _assert_publication_conformance(store: Any, prefix: str) -> None:
             to_status=KnowledgeStatus.ACTIVE,
         )
     assert reactivation_error.value.reason == "rejected_replacement_lifecycle_owned"
-    with pytest.raises(KnowledgeMaintenanceConflict) as rejected_hard_delete_error:
-        await store.delete_entry(
-            deleted_rejected.id,
-            expected_revision=deleted_rejected.revision,
-            access_scope=_PRIVILEGED,
-            hard=True,
-        )
-    assert rejected_hard_delete_error.value.reason == ("maintenance_replacement_history_owned")
     retained_rejection = await publisher.load(rejected_publication.proposal.id)
     assert retained_rejection is not None
     assert retained_rejection.outcome is (

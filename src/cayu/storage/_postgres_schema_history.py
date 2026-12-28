@@ -69,6 +69,10 @@ from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
     POSTGRES_KNOWLEDGE_LOOKUP_DDL,
 )
+from cayu.storage._knowledge_maintenance_erasure_schema import (
+    KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
+    POSTGRES_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
+)
 from cayu.storage._knowledge_order_schema import POSTGRES_KNOWLEDGE_ORDER_DDL
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
@@ -1182,6 +1186,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     BUDGET_AMOUNT_REVISION: POSTGRES_BUDGET_AMOUNT_DDL,
     # The index is built concurrently, below.
     DISPATCH_ORDER_REVISION: (),
+    # What stays of a maintenance proposal erased with its replacement.
+    KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: POSTGRES_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

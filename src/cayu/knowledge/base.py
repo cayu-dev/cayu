@@ -33,6 +33,7 @@ from cayu.knowledge.maintenance_contracts import (
     KnowledgeMaintenanceDecisionReceipt,
     KnowledgeMaintenanceProposal,
 )
+from cayu.knowledge.maintenance_erasure import KnowledgeMaintenanceErasure
 from cayu.knowledge.note_rules import KnowledgeNoteRules
 from cayu.knowledge.publication_contracts import KnowledgePublicationReceipt
 from cayu.knowledge.records import (
@@ -400,6 +401,14 @@ class KnowledgeStore(ABC):
         expiration pruning. In that case the canonical entry is already absent,
         so a successful, idempotent audit purge returns ``None``.
 
+        A maintenance proposal, its plan, its governance route and its decision repeat the
+        text of the replacement they are about, so hard deletion of the replacement erases
+        them with it, whether it was decided or not. ``read_maintenance_erasures`` says that
+        it existed, and a retry of it is refused with ``proposal_erased``. What an approval
+        did to the sources stays. A decided proposal can outlive a replacement that was
+        pruned as expired; hard deletion of the revision that was pruned erases it too, for
+        a scope that sees both the proposal and that revision.
+
         ``erased_by`` and ``reason``, allowed with ``hard`` only, are kept for
         ``read_removals``; the change feed doesn't carry them. Flags about the entry are in
         the notice store: ``cayu.knowledge.erasure.erase_knowledge_entry`` erases both.
@@ -717,6 +726,23 @@ class KnowledgeStore(ABC):
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeMaintenanceDecisionReceipt | None:
         """Load immutable maintenance application evidence in scope."""
+
+        raise NotImplementedError(
+            "This KnowledgeStore does not support reviewed knowledge maintenance."
+        )
+
+    async def read_maintenance_erasures(
+        self,
+        *,
+        entry_id: str | None = None,
+        proposal_id: str | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> list[KnowledgeMaintenanceErasure]:
+        """What is kept of the maintenance proposals that were erased with their
+        replacement ``entry_id``, or of the one that was ``proposal_id``, oldest first.
+
+        ``access_scope`` sees those whose replacement and sources it could see.
+        """
 
         raise NotImplementedError(
             "This KnowledgeStore does not support reviewed knowledge maintenance."

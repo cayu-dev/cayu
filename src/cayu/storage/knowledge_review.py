@@ -53,6 +53,7 @@ from cayu.knowledge.maintenance_contracts import (
     KnowledgeMaintenanceDecisionReceipt,
     KnowledgeMaintenanceProposal,
 )
+from cayu.knowledge.maintenance_erasure import require_maintenance_proposal_not_erased
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationReceipt,
 )
@@ -1156,6 +1157,9 @@ class KnowledgeReviewWorkflow:
                 access_scope=self.access_scope,
             )
             if entry is None:
+                await require_maintenance_proposal_not_erased(
+                    self.store, proposal.id, access_scope=self.access_scope
+                )
                 raise KeyError("A reviewed maintenance entry revision is unavailable.")
             self._require_entry_in_scope(entry)
         return await apply(

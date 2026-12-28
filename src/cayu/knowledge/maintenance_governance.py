@@ -39,6 +39,7 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_decision_receipt,
     copy_knowledge_maintenance_proposal,
 )
+from cayu.knowledge.maintenance_erasure import require_maintenance_proposal_not_erased
 from cayu.knowledge.maintenance_persistence import (
     KnowledgeMaintenanceAcceptedPlan,
     KnowledgeMaintenanceProposalPublication,
@@ -874,6 +875,9 @@ class KnowledgeMaintenanceGovernor:
             access_scope=access_scope,
         )
         if publication is None:
+            await require_maintenance_proposal_not_erased(
+                self._store, proposal_id, access_scope=access_scope
+            )
             raise KnowledgeMaintenanceGovernancePolicyError("proposal_not_found")
         request = prepare_knowledge_maintenance_governance_request(
             publication,

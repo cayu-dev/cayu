@@ -163,6 +163,14 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
+from cayu.knowledge.maintenance_erasure import (
+    PROPOSAL_ERASED,
+    KnowledgeMaintenanceErasure,
+    erased_maintenance_proposal_from_json,
+    erasures_in_order,
+    may_erase_left_proposals,
+    require_one_erasure_key,
+)
 from cayu.knowledge.note_rules import (
     KnowledgeNoteRules,
     note_checks,
@@ -265,10 +273,14 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
-from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION, REMOVALS_SQL
+from cayu.storage._knowledge_erasure_schema import LATEST_REMOVAL_SQL, REMOVALS_SQL
 from cayu.storage._knowledge_evidence_schema import (
     SQLITE_ALL_EVIDENCE,
     evidence_by_table,
+)
+from cayu.storage._knowledge_maintenance_erasure_schema import (
+    KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
+    PROPOSAL_TABLES,
 )
 from cayu.storage._knowledge_note_rules import note_check_sql, rejected_sql
 from cayu.storage._knowledge_rejection import records_only_a_rejection
@@ -284,7 +296,7 @@ _EVIDENCE_ID_LOOKUP_BATCH_SIZE = 400
 # Lists drive from cayu_knowledge_entry_order.
 # What revisions rest on, and their confirmations, live in revision-166 tables.
 # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
-_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_ERASURE_REVISION
+_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_MAINTENANCE_ERASURE_REVISION
 
 
 class SQLiteKnowledgeStore(KnowledgeStore):
@@ -688,6 +700,11 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 return None
             retirement = self._load_activation_retirement_unlocked(clean_id)
             if retirement is None:
+                if self._may_erase_left_proposals_unlocked(
+                    clean_id, expected_revision=expected_revision, scope=scope
+                ):
+                    self._erase_maintenance_proposals_unlocked(clean_id)
+                    self._insert_erasure_unlocked(clean_id, note)
                 return None
             _require_knowledge_activation_retirement_access(
                 scope,
@@ -716,6 +733,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 "DELETE FROM cayu_knowledge_activation_retirements WHERE entry_id = ?",
                 (clean_id,),
             )
+            self._erase_maintenance_proposals_unlocked(clean_id)
             self._insert_erasure_unlocked(clean_id, note)
             return None
         if self._load_activation_retirement_unlocked(clean_id) is not None:
@@ -728,11 +746,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 actual_revision=entry.revision,
             )
         if hard:
-            self._require_maintenance_replacement_mutation_allowed_unlocked(
-                current=entry,
-                successor=None,
-                operation="delete_entry",
-            )
+            self._erase_maintenance_proposals_unlocked(entry.id)
             self._insert_change_unlocked(
                 before_entry=entry,
                 after_entry=None,
@@ -1818,6 +1832,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         _require_knowledge_entry_access(scope, copied_entry, operation=operation)
         async with self._lock:
             with sqlite_connection._transaction(self._connection):
+                if self._maintenance_proposal_was_erased_unlocked(
+                    copied_proposal.id, access_scope=scope, operation=operation
+                ):
+                    raise KnowledgeMaintenanceProposalPublicationConflict(PROPOSAL_ERASED)
                 existing = self._load_maintenance_proposal_record_unlocked(
                     operation_id,
                     access_scope=scope,
@@ -2030,6 +2048,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         proposal = copied.request.proposal
         async with self._lock:
             with sqlite_connection._transaction(self._connection):
+                if self._maintenance_proposal_was_erased_unlocked(
+                    proposal.id, access_scope=scope, operation="record_maintenance_governance_route"
+                ):
+                    raise KnowledgeMaintenanceConflict(PROPOSAL_ERASED)
                 publication = self._load_maintenance_proposal_record_unlocked(
                     copied.request.publication_operation_id,
                     access_scope=scope,
@@ -2270,6 +2292,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         operation = "apply_maintenance_decision"
         async with self._lock:
             with sqlite_connection._transaction(self._connection):
+                if self._maintenance_proposal_was_erased_unlocked(
+                    proposal.id, access_scope=scope, operation=operation
+                ):
+                    raise KnowledgeMaintenanceConflict(PROPOSAL_ERASED)
                 publication_rows = self._connection.execute(
                     "SELECT operation_id FROM cayu_knowledge_maintenance_proposals "
                     "WHERE proposal_id = ? OR replacement_entry_id = ? "
@@ -4366,12 +4392,12 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         self,
         *,
         current: KnowledgeEntry,
-        successor: KnowledgeEntry | None,
+        successor: KnowledgeEntry,
         operation: str,
         material: tuple[list[KnowledgeChunk], list[KnowledgeEvidence]] | None = None,
     ) -> None:
-        """Refuse a change that a maintenance proposal owns. ``successor`` is ``None`` for a
-        hard delete; ``material`` is the chunks and evidence a publication brings."""
+        """Refuse a change that a maintenance proposal owns. ``material`` is the chunks and
+        evidence a publication brings."""
 
         row = self._connection.execute(
             "SELECT proposal.proposal_id, proposal.replacement_revision, "
@@ -4387,8 +4413,6 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         ).fetchone()
         if row is None:
             return
-        if successor is None:
-            raise KnowledgeMaintenanceConflict("maintenance_replacement_history_owned")
         replacement_revision = int(row["replacement_revision"])
         decision_operation_id = row["decision_operation_id"]
         if decision_operation_id is None:
@@ -4573,7 +4597,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             self._connection.execute(
                 "INSERT INTO cayu_knowledge_erasures (change_sequence, erased_by, reason) "
                 "SELECT MAX(sequence), ?, ? FROM cayu_knowledge_changes WHERE entry_id = ? "
-                "HAVING MAX(sequence) IS NOT NULL",
+                "HAVING MAX(sequence) IS NOT NULL ON CONFLICT DO NOTHING",
                 (*note, entry_id),
             )
 
@@ -4909,6 +4933,109 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 sqlite_records.format_datetime(receipt.committed_at),
                 json.dumps(snapshots, ensure_ascii=False, separators=(",", ":")),
             ),
+        )
+
+    def _maintenance_proposals_of_unlocked(self, entry_id: str) -> list[sqlite3.Row]:
+        """The published proposals whose replacement is ``entry_id``, then the decided ones."""
+
+        return self._connection.execute(
+            "SELECT proposal_id, proposal_json, NULL AS decision_json, NULL AS receipt_json, "
+            "access_snapshot_json FROM cayu_knowledge_maintenance_proposals "
+            "WHERE replacement_entry_id = ? "
+            "UNION ALL "
+            "SELECT proposal_id, proposal_json, decision_json, receipt_json, "
+            "access_snapshot_json FROM cayu_knowledge_maintenance_decisions "
+            "WHERE json_extract(proposal_json, '$.replacement.entry_id') = ?",
+            (entry_id, entry_id),
+        ).fetchall()
+
+    def _may_erase_left_proposals_unlocked(
+        self, entry_id: str, *, expected_revision: int, scope: KnowledgeAccessScope
+    ) -> bool:
+        removed = self._connection.execute(
+            f"{LATEST_REMOVAL_SQL} entry_id = ? ORDER BY sequence DESC LIMIT 1", (entry_id,)
+        ).fetchone()
+        return may_erase_left_proposals(
+            entry_id,
+            (
+                _parse_knowledge_maintenance_access_snapshot_json(row["access_snapshot_json"])
+                for row in self._maintenance_proposals_of_unlocked(entry_id)
+            ),
+            removed_revision=None if removed is None else int(removed["entry_revision"]),
+            removal_visible=removed is not None
+            and self._load_change_in_scope_unlocked(int(removed["sequence"]), scope) is not None,
+            expected_revision=expected_revision,
+            scope=scope,
+        )
+
+    def _erase_maintenance_proposals_unlocked(self, entry_id: str) -> None:
+        """Erase every proposal whose replacement is ``entry_id``, and keep that it existed."""
+
+        rows = self._maintenance_proposals_of_unlocked(entry_id)
+        erased_at = self._clock()
+        # The decision of a published proposal comes after it and has more to say.
+        for row in {str(row["proposal_id"]): row for row in rows}.values():
+            erasure = erased_maintenance_proposal_from_json(
+                row["proposal_json"],
+                row["decision_json"],
+                row["receipt_json"],
+                erased_at=erased_at,
+            )
+            for table in PROPOSAL_TABLES:
+                self._connection.execute(
+                    f"DELETE FROM {table} WHERE proposal_id = ?", (erasure.proposal_id,)
+                )
+            self._connection.execute(
+                "INSERT INTO cayu_knowledge_maintenance_erasures "
+                "(proposal_id, replacement_entry_id, erasure, access_snapshot) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(proposal_id) DO UPDATE SET "
+                "replacement_entry_id = excluded.replacement_entry_id, "
+                "erasure = excluded.erasure, access_snapshot = excluded.access_snapshot",
+                (
+                    erasure.proposal_id,
+                    entry_id,
+                    erasure.model_dump_json(),
+                    row["access_snapshot_json"],
+                ),
+            )
+
+    def _maintenance_proposal_was_erased_unlocked(
+        self, proposal_id: str, *, access_scope: KnowledgeAccessScope, operation: str
+    ) -> bool:
+        row = self._connection.execute(
+            "SELECT access_snapshot FROM cayu_knowledge_maintenance_erasures WHERE proposal_id = ?",
+            (proposal_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        snapshot = _parse_knowledge_maintenance_access_snapshot_json(row["access_snapshot"])
+        if not _knowledge_scope_allows_maintenance_access_snapshot(access_scope, snapshot):
+            raise KnowledgeAccessDenied(operation)
+        return True
+
+    @runtime_knowledge_operation("read")
+    async def read_maintenance_erasures(
+        self,
+        *,
+        entry_id: str | None = None,
+        proposal_id: str | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> list[KnowledgeMaintenanceErasure]:
+        scope = self._operation_access_scope(access_scope)
+        column, value = require_one_erasure_key(entry_id=entry_id, proposal_id=proposal_id)
+        async with self._lock:
+            rows = self._connection.execute(
+                "SELECT erasure, access_snapshot FROM cayu_knowledge_maintenance_erasures "
+                f"WHERE {column} = ?",
+                (value,),
+            ).fetchall()
+        return erasures_in_order(
+            KnowledgeMaintenanceErasure.model_validate_json(row["erasure"])
+            for row in rows
+            if _knowledge_scope_allows_maintenance_access_snapshot(
+                scope, _parse_knowledge_maintenance_access_snapshot_json(row["access_snapshot"])
+            )
         )
 
     def _load_maintenance_proposal_record_unlocked(

@@ -11,8 +11,8 @@ the flags about an entry are notices, which quote it and live in another store.
     )
 
 What it can't reach: the sessions that wrote the entry or read it, a flag about another
-entry that quotes this one, a maintenance proposal's rationale, exports, backups, logs and
-the model provider. A model that still has the text in a session may propose it again, since
+entry that quotes this one, a maintenance proposal about another entry, exports, backups,
+logs and the model provider. A model that still has the text in a session may propose it again, since
 what a store remembers of a rejected entry is erased too.
 
 The database's files can hold the old bytes after the rows are gone
@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict
 
 from cayu.knowledge.flags import StoreFlags
+from cayu.knowledge.maintenance_erasure import KnowledgeMaintenanceErasure
 from cayu.knowledge.records import KnowledgeRevisionConflict
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import NoticeStore
@@ -44,6 +45,10 @@ class KnowledgeErasureResult(BaseModel):
     entry_erased: bool
     #: How many flags about the entry this call erased.
     flags_erased: int
+    #: The maintenance proposals that went with the entry, by this call or an earlier one,
+    #: because it was their replacement. Their ``sources`` stay and may hold the same text;
+    #: ``archived_sources`` are the ones an approval took out of use.
+    proposals: tuple[KnowledgeMaintenanceErasure, ...] = ()
     #: Whether files of the stores may still hold the text (``leaves_erased_bytes``).
     old_copies_may_remain: bool
 
@@ -103,9 +108,22 @@ async def erase_knowledge_entry(
         entry_id=entry_id,
         entry_erased=erased is not None,
         flags_erased=0 if flags is None else await flags.erase(entry_id),
+        proposals=await _erased_proposals(store, entry_id, access_scope),
         old_copies_may_remain=store.leaves_erased_bytes
         or (notices is not None and notices.leaves_erased_bytes),
     )
+
+
+async def _erased_proposals(
+    store: KnowledgeStore, entry_id: str, access_scope: KnowledgeAccessScope | None
+) -> tuple[KnowledgeMaintenanceErasure, ...]:
+    try:
+        return tuple(
+            await store.read_maintenance_erasures(entry_id=entry_id, access_scope=access_scope)
+        )
+    except NotImplementedError:
+        # A store without maintenance proposals has none to erase.
+        return ()
 
 
 __all__ = ["KnowledgeErasureResult", "erase_knowledge_entry"]

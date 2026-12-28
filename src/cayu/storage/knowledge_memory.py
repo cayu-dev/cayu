@@ -119,6 +119,14 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
+from cayu.knowledge.maintenance_erasure import (
+    PROPOSAL_ERASED,
+    KnowledgeMaintenanceErasure,
+    erased_maintenance_proposal,
+    erasures_in_order,
+    may_erase_left_proposals,
+    require_one_erasure_key,
+)
 from cayu.knowledge.note_rules import (
     KnowledgeNoteRules,
     _Match,
@@ -379,6 +387,9 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             str, _KnowledgeMaintenanceAccessSnapshot
         ] = {}
         self._maintenance_governance_route_by_proposal: dict[str, str] = {}
+        self._maintenance_erasures: dict[
+            str, tuple[KnowledgeMaintenanceErasure, _KnowledgeMaintenanceAccessSnapshot]
+        ] = {}
         self._semantic_watch_receipts: dict[str, KnowledgeSemanticWatchReceipt] = {}
         self._semantic_watch_receipt_access: dict[str, KnowledgeAccessScope] = {}
         self._changes: list[KnowledgeChange] = []
@@ -641,8 +652,14 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         if entry is None:
             if not hard:
                 return None
+            proposals = self._maintenance_proposals_to_erase(clean_id)
             retirement = self._activation_retirements.get(clean_id)
             if retirement is None:
+                if self._may_erase_left_proposals(
+                    clean_id, proposals, expected_revision=expected_revision, scope=scope
+                ):
+                    self._erase_maintenance_proposals(proposals)
+                    self._keep_erasure(clean_id, note)
                 return None
             _require_knowledge_activation_retirement_access(
                 scope,
@@ -667,6 +684,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._activation_access.pop(operation_id, None)
             self._activation_entry_ids.discard(clean_id)
             self._activation_retirements.pop(clean_id)
+            self._erase_maintenance_proposals(proposals)
             self._keep_erasure(clean_id, note)
             return None
         if clean_id in self._activation_retirements:
@@ -679,7 +697,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 actual_revision=entry.revision,
             )
         if hard:
-            self._require_maintenance_replacement_history_preserved(clean_id)
+            proposals = self._maintenance_proposals_to_erase(clean_id)
             change = self._prepare_change(entry, kind=KnowledgeChangeKind.HARD_DELETED)
             self._drop_relations_for_entry(clean_id)
             activation_operation_ids = [
@@ -703,6 +721,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._confirmations.pop(key, None)
             for key in [key for key in self._check_renewals if key[0] == clean_id]:
                 self._check_renewals.pop(key, None)
+            self._erase_maintenance_proposals(proposals)
             self._record_change(change, before_entry=entry, after_entry=None)
             self._keep_erasure(clean_id, note)
             return copy_knowledge_entry(entry)
@@ -1135,6 +1154,10 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         )
         operation = "publish_maintenance_proposal"
         _require_knowledge_entry_access(scope, copied_entry, operation=operation)
+        if self._maintenance_proposal_was_erased(
+            copied_proposal.id, access_scope=scope, operation=operation
+        ):
+            raise KnowledgeMaintenanceProposalPublicationConflict(PROPOSAL_ERASED)
         existing_record = self._maintenance_proposal_publications.get(operation_id)
         if existing_record is not None:
             snapshot = self._maintenance_proposal_publication_access.get(operation_id)
@@ -1369,9 +1392,123 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             raise KnowledgeMaintenanceConflict("rejected_replacement_lifecycle_owned")
         raise KnowledgeMaintenanceConflict("pending_replacement_lifecycle_owned")
 
-    def _require_maintenance_replacement_history_preserved(self, entry_id: str) -> None:
-        if entry_id in self._maintenance_proposal_replacement_revisions:
-            raise KnowledgeMaintenanceConflict("maintenance_replacement_history_owned")
+    def _maintenance_proposals_to_erase(
+        self, entry_id: str
+    ) -> list[tuple[KnowledgeMaintenanceErasure, _KnowledgeMaintenanceAccessSnapshot]]:
+        """The records that replace the proposals whose replacement is ``entry_id``."""
+
+        records = []
+        for proposal in self._maintenance_proposals.values():
+            if proposal.replacement.entry_id != entry_id:
+                continue
+            publication = self._maintenance_proposal_operation_by_id.get(proposal.id)
+            operation = self._maintenance_operation_by_proposal.get(proposal.id)
+            decision = None if operation is None else self._maintenance_decisions.get(operation)
+            receipt = None if operation is None else self._maintenance_receipts.get(operation)
+            snapshot = (
+                self._maintenance_proposal_publication_access.get(publication)
+                if publication is not None
+                else None
+                if operation is None
+                else self._maintenance_access.get(operation)
+            )
+            if snapshot is None or (operation is not None and (decision is None or not receipt)):
+                raise KnowledgeMaintenanceConflict("malformed_proposal_publication")
+            records.append(
+                (
+                    erased_maintenance_proposal(
+                        proposal,
+                        None if decision is None or receipt is None else (decision, receipt),
+                        erased_at=self._clock(),
+                    ),
+                    snapshot,
+                )
+            )
+        return records
+
+    def _may_erase_left_proposals(
+        self,
+        entry_id: str,
+        proposals: list[tuple[KnowledgeMaintenanceErasure, _KnowledgeMaintenanceAccessSnapshot]],
+        *,
+        expected_revision: int,
+        scope: KnowledgeAccessScope,
+    ) -> bool:
+        removed = next(
+            (
+                change
+                for change in reversed(self._changes)
+                if change.entry_id == entry_id
+                and change.kind in (KnowledgeChangeKind.HARD_DELETED, KnowledgeChangeKind.EXPIRED)
+            ),
+            None,
+        )
+        return may_erase_left_proposals(
+            entry_id,
+            [snapshot for _, snapshot in proposals],
+            removed_revision=None if removed is None else removed.entry_revision,
+            removal_visible=removed is not None
+            and _knowledge_scope_allows_change(
+                scope, removed, self._change_access.get(removed.sequence, ())
+            ),
+            expected_revision=expected_revision,
+            scope=scope,
+        )
+
+    def _erase_maintenance_proposals(
+        self,
+        records: list[tuple[KnowledgeMaintenanceErasure, _KnowledgeMaintenanceAccessSnapshot]],
+    ) -> None:
+        for erasure, snapshot in records:
+            proposal_id = erasure.proposal_id
+            self._maintenance_proposals.pop(proposal_id, None)
+            publication = self._maintenance_proposal_operation_by_id.pop(proposal_id, None)
+            if publication is not None:
+                self._maintenance_proposal_publications.pop(publication, None)
+                self._maintenance_proposal_publication_access.pop(publication, None)
+                self._maintenance_proposal_replacement_revisions.pop(
+                    erasure.replacement.entry_id, None
+                )
+                self._maintenance_proposal_id_by_replacement_entry.pop(
+                    erasure.replacement.entry_id, None
+                )
+            route = self._maintenance_governance_route_by_proposal.pop(proposal_id, None)
+            if route is not None:
+                self._maintenance_governance_routes.pop(route, None)
+                self._maintenance_governance_route_access.pop(route, None)
+            decision = self._maintenance_operation_by_proposal.pop(proposal_id, None)
+            if decision is not None:
+                self._maintenance_decisions.pop(decision, None)
+                self._maintenance_receipts.pop(decision, None)
+                self._maintenance_access.pop(decision, None)
+            self._maintenance_erasures[proposal_id] = (erasure, snapshot)
+
+    def _maintenance_proposal_was_erased(
+        self, proposal_id: str, *, access_scope: KnowledgeAccessScope, operation: str
+    ) -> bool:
+        erased = self._maintenance_erasures.get(proposal_id)
+        if erased is None:
+            return False
+        if not _knowledge_scope_allows_maintenance_access_snapshot(access_scope, erased[1]):
+            raise KnowledgeAccessDenied(operation)
+        return True
+
+    @runtime_knowledge_operation("read")
+    async def read_maintenance_erasures(
+        self,
+        *,
+        entry_id: str | None = None,
+        proposal_id: str | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> list[KnowledgeMaintenanceErasure]:
+        scope = self._operation_access_scope(access_scope)
+        require_one_erasure_key(entry_id=entry_id, proposal_id=proposal_id)
+        return erasures_in_order(
+            erasure
+            for erasure, snapshot in self._maintenance_erasures.values()
+            if (erasure.replacement.entry_id == entry_id or erasure.proposal_id == proposal_id)
+            and _knowledge_scope_allows_maintenance_access_snapshot(scope, snapshot)
+        )
 
     def _append_revision(
         self,
@@ -1482,7 +1619,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             return
         change = next((c for c in reversed(self._changes) if c.entry_id == entry_id), None)
         if change is not None:
-            self._erasures[change.sequence] = note
+            self._erasures.setdefault(change.sequence, note)
 
     def _prepare_change(
         self,
@@ -2398,6 +2535,10 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         if scope != copied.request.access_scope:
             raise KnowledgeAccessDenied("record_maintenance_governance_route")
         proposal = copied.request.proposal
+        if self._maintenance_proposal_was_erased(
+            proposal.id, access_scope=scope, operation="record_maintenance_governance_route"
+        ):
+            raise KnowledgeMaintenanceConflict(PROPOSAL_ERASED)
         publication_operation = self._maintenance_proposal_operation_by_id.get(proposal.id)
         if publication_operation != copied.request.publication_operation_id:
             raise KnowledgeMaintenanceConflict("proposal_publication_mismatch")
@@ -2611,6 +2752,10 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             decision,
         )
         operation = "apply_maintenance_decision"
+        if self._maintenance_proposal_was_erased(
+            proposal.id, access_scope=scope, operation=operation
+        ):
+            raise KnowledgeMaintenanceConflict(PROPOSAL_ERASED)
         publication_operations: set[str] = set()
         publication_operation = self._maintenance_proposal_operation_by_id.get(proposal.id)
         if publication_operation is not None:

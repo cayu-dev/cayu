@@ -60,6 +60,10 @@ from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
     SQLITE_KNOWLEDGE_LOOKUP_DDL,
 )
+from cayu.storage._knowledge_maintenance_erasure_schema import (
+    KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
+    SQLITE_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
+)
 from cayu.storage._knowledge_order_schema import SQLITE_KNOWLEDGE_ORDER_DDL
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
@@ -960,6 +964,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     # The latest amount Cayu Cloud gave a limit that reserves.
     BUDGET_AMOUNT_REVISION: SQLITE_BUDGET_AMOUNT_DDL,
     DISPATCH_ORDER_REVISION: SQLITE_DISPATCH_ORDER_DDL,
+    # What stays of a maintenance proposal erased with its replacement.
+    KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: SQLITE_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

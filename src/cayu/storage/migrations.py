@@ -42,6 +42,9 @@ from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION
 from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
+from cayu.storage._knowledge_maintenance_erasure_schema import (
+    KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
+)
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
     KNOWLEDGE_CONFIRMER_REVISION,
@@ -974,6 +977,15 @@ REVISIONS: tuple[Revision, ...] = (
     # older binary doesn't use it, and claims a session's dispatches as it did before.
     Revision(
         revision=DISPATCH_ORDER_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_knowledge_maintenance_erasures keeps that a maintenance proposal existed after it
+    # was erased with its replacement. Older binaries never read it and keep working: they
+    # refuse to erase a published replacement, as before, and triggers refuse their retry of
+    # an erased proposal. The floor stays at revision 161's. Knowledge stores require it.
+    Revision(
+        revision=KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

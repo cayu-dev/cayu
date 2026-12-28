@@ -863,7 +863,18 @@ The entry goes first with every revision, chunk, evidence record and relation, t
 about it, settled ones included. The two stores share no transaction: if the call is cut short
 in between, calling it again with the same arguments removes the flags that are left. An entry
 that changed since `expected_revision` stays, with its flags, and raises
-`KnowledgeRevisionConflict`. The replacement entry of a maintenance proposal is refused.
+`KnowledgeRevisionConflict`.
+
+A maintenance proposal repeats the text of the replacement entry it is about, in its plan and
+often in its rationale and the reviewer's reason. Erasing that entry erases the proposal, its
+governance route and its decision in the same transaction, decided or not. What stays is a
+record without text (`read_maintenance_erasures`, also in `result.proposals`): the ids, who
+proposed and decided, and when. A retry of the proposal or its decision is refused with
+`proposal_erased`; from an older release that still uses the database, the database refuses it.
+A decided proposal can outlive a replacement that was pruned as expired, and erasing the pruned
+revision erases it too; the scope must see both the proposal and the entry as it was pruned.
+A refused erasure changes nothing. The sources stay as an approval left them, archived, and are
+listed in `archived_sources`: if the text came from one of them, erase that entry too.
 
 `read_removals(entry_id)` says when an entry was erased or pruned as expired, and who erased it
 and why. The change feed says only that it went, because it reaches every reader whose scope
@@ -874,7 +885,9 @@ What stays:
 
 - the sessions that wrote the entry or read it, which hold its text; delete those too if it must
   be gone, and a session that is running keeps it in its context;
-- flags about other entries, and maintenance proposals, that quote it;
+- flags and maintenance proposals about other entries that quote it;
+- the names in `erased_by`, `proposed_by` and `reviewer`, which the application sets: give
+  them an identifier, never a text;
 - receipts and the change line. They hold no text, but they can hold hashes made from it, and
   someone who can guess a short text can confirm the guess with one;
 - exports, backups, logs, and what the model provider keeps.
@@ -3852,7 +3865,8 @@ other entry operation can activate, archive, mutate, delete, or prune it. Reject
 keeps the replacement pending and unlocks only explicit forward retirement:
 pending to archived or deleted, and archived to deleted. The rejected replacement
 cannot be reactivated or content-mutated, and its exact audit revision cannot be
-hard-deleted or pruned. These fences apply to replacements created by this durable
+pruned. A hard delete erases a replacement for good whatever its state, and the proposal with
+it ([Erasing an entry for good](#erasing-an-entry-for-good)). These fences apply to replacements created by this durable
 publisher; directly constructed maintenance proposals do not acquire publication
 ownership merely by being reviewed.
 
