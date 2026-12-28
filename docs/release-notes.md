@@ -1,5 +1,555 @@
 # Release notes
 
+## v0.36.0
+
+Upgrade: Run `cayu storage migrate`: storage moves from revision 175 to 183,
+also for a task store or budget ledger in a database of its own. The eight new
+revisions add columns, tables, indexes and, for erased knowledge proposals,
+triggers; the compatibility floor stays at 161. Update every worker before you
+use what they hold: notices with a role, an agent, a link, fields or a question,
+error codes in a `RetryPolicy`, a structured-output check argument,
+`no_outside_content` on a tool result, or a budget limit that settles at the
+reported charge. A stored execution profile names the Runtime version, so before
+upgrading or rolling back, let turns queued through `TaskStoreDispatcher` and
+parents waiting in the foreground for a subagent finish on the version that
+started them. With an `ExecutionProfilePolicy`, also let sessions that sleep or
+wait for an answer finish, and pass `profile_adoption` on the `ResumeRequest` or
+`DispatchRequest` that continues a session of the other version. If a
+`BudgetPolicy` limit has a `reservation`, do both without such a policy too:
+0.36.0 refuses every session 0.35.0 started under one until it is adopted
+(Breaking changes). Before upgrading, also let resolved tool approvals finish
+and recover incomplete sessions, with one exception: with
+`TaintAwareToolPolicy`, leave approvals nobody has decided waiting, upgrade, and
+decide them there, because 0.35.0 can run a protected call its inbox doesn't
+show. A waiting round that would start a subagent or use a targeted tool grant
+can't be approved across the upgrade: deny it there and let the agent ask again.
+Also finish or repeat interrupted session rollovers, and finish sessions that
+use `AdaptiveCompactionContextPolicy` with the bundled model catalog or adopt
+their changed profile once. After that, a deploy can be rolled back to 0.35.0 by
+redeploying it; read Rolling back first, because 0.35.0 can't read some records
+that 0.36.0 writes for new features. Server contract stays 95 and app manifest
+schema stays 20. Read Breaking changes if a `BudgetPolicy` limit has a
+`reservation`, if you use `TaintAwareToolPolicy`, if you pass a `dispatch_id` to
+inline dispatches or queue several dispatches for one session, if you keep a
+custom session, task, notice, knowledge or event watcher store, if a browser
+page on another origin writes with `BasicAuth`, if your code depends on how a
+stopped, failed or timed-out run or task ends, if you use `BedrockProvider` or
+switch off a `RetryPolicy` retry, or if you use `KnowledgeReviewWorkflow` or
+`FlagKnowledgeTool`.
+
+### Breaking changes
+
+- A `BudgetPolicy` limit with a `reservation` is recorded in a session's profile
+  without its amount. Any session that 0.35.0 started under one, finished or
+  paused, is refused with `ExecutionProfileMismatchError`
+  (`application_budget_policy`, `runtime`) when it continues. Configure an
+  `ExecutionProfilePolicy` that returns `ADOPT` with
+  `authority_decision=AUTHORIZED` and pass `profile_adoption` on the
+  `ResumeRequest` or `ToolApprovalRequest`, once per session. Sessions waiting
+  for an answer or asleep can't adopt: finish them before upgrading, or dismiss
+  them.
+- Approving a round that 0.35.0 stored raises
+  `ToolApprovalProfileAdoptionRefused` when a protected call follows a taint
+  source that waited for approval. It runs nothing, and the approval stays
+  pending. If nobody had decided it, deny it: the agent can make the calls
+  again, but with an `ExecutionProfilePolicy` that doesn't adopt the change the
+  denial ends the session. If it was approved on 0.35.0 and cut short, denying
+  is refused too: calls that finished before stay done, and you end the session
+  with `close_session`.
+- After an upgrade, denying any approval that was already approved raises
+  `ToolApprovalProfileAdoptionRefused` instead of ending the stream with
+  `session.interrupted`. Approve it again to finish it, or end the session with
+  `close_session`.
+- A chosen `dispatch_id` runs once per session with `InlineDispatcher` (the
+  default) or `dispatch_inline`, also when the first run failed: use a new id
+  for each piece of work and each retry. With a chosen id, a dispatch raises
+  `RuntimeError` while the session has model or tool work left open: finish that
+  turn, or send it without an id, which goes on with the turn. A dispatcher of
+  your own that calls `dispatch_inline` again after a crash gets
+  `DispatchAlreadyStarted`: recover the session with
+  `recover_incomplete_session`.
+- Dispatches queued for one session through `TaskStoreDispatcher` run in the
+  order sent, across queues. One in a queue without a worker holds up that
+  session's later ones: start a worker for that queue, or free them with `cayu
+  task cancel`. A dispatch whose request contradicts its session, such as one
+  naming a tool the session gave up, fails once instead of being retried without
+  end: correct it and send it again.
+- `delete_entry(hard=True)` on a maintenance proposal's replacement erases it
+  with the proposal and its decision, instead of raising
+  `KnowledgeMaintenanceConflict`. Export the decision first if you must keep its
+  reason. A custom `KnowledgeStore` that keeps proposals should do the same and
+  implement `read_maintenance_erasures`.
+- `resume` and `send_turn` raise `SessionToolEffectPending` while a tool's
+  outside effect is unknown: settle it (`reconcile_tool_effect`, `cayu inbox
+  recover`) and resend, or queue the message with `admit_idle=True`. A call
+  whose tool has no reconciler can only be dismissed (`cayu inbox dismiss`),
+  which ends the session.
+- Catch `SessionClosedConflict` on closed sessions. After `app.delete_session`,
+  `run_once` and `run_tool_call_once` raise `RunOnceSessionDeleted` (catch
+  `RunOnceRefused`) and reusing the id raises `SessionIdRetired`, or a plain
+  `ValueError` with a task store (catch `ValueError`). Retention and a direct
+  `SessionStore.delete_session` keep no receipt, so the id is free again and
+  repeating the request repeats its effects.
+- A stop closes the open tool round and its approval, unless a call's outside
+  effect is unknown, and a failed setup ends like any failure, failing its
+  linked task: update code that matches old events or errors. Reconnect streams
+  from runtime events, not `emit_event` ones.
+- A stop during copy-back keeps a completed turn's files; discard them yourself.
+  If `close_session` or `interrupt_session` refuses over owed copy-back, run
+  `recover_incomplete_session` where the environment is registered.
+- `delete_session` refuses while a parked sandbox can't be saved or closed (fix
+  and repeat, or `release_session_closure`) or another session uses a child's
+  context view. If `drain_environment_cleanups` or
+  `discard_parked_egress_allocations` returns `False`, call again.
+  `select_context_view` refuses new pins until a deletion ends or is released.
+- Finish rollovers before upgrading: repeating an older one with its successor
+  id raises `ForkRequestConflict`, and without one makes a second successor.
+  Read the earlier successor before using it, or use a new id. Upgrade the CLI
+  for `cayu session rollover`. `SessionRollover.summarized_through` can be
+  `None`.
+- Before upgrading, finish `AdaptiveCompactionContextPolicy` sessions on the
+  bundled catalog, or adopt `context_selection` and `runtime` with an
+  `ExecutionProfilePolicy` and `profile_adoption`. Let model-switch policies
+  accept `context_selection`.
+- Repeating a closed approval may raise `SessionStatusConflict`: call
+  `recover_incomplete_session`, then repeat. A repeat after expiry can run the
+  call; `finish_tool_approval` refuses. Treat `unsettled` proposals as
+  unfinished too. `run_tool_call_once` can raise `SessionExecutionInProgress`.
+- After-tool hooks can run twice after a crash: make them safe to repeat, keyed
+  on `idempotency_key`. Without a static secret scope, people's reasons are
+  published in events: tell approvers not to type secrets.
+- Timed-out tasks end `failed` (`ExecutionDeadlineExceeded`), not `cancelled`
+  with `task_handler_timeout`, and retry if they have a retry policy: check that
+  is safe. Restartable tasks whose lease expired still get
+  `task_handler_timeout`. A stray `CancelledError` fails a task without a retry
+  policy with `task_handler_cancelled`, and no longer ends `run_task_worker`.
+  `cayu task cancel` blocks new model calls; handlers calling `stream`
+  themselves must watch `current_task_cancellation()`.
+- Workers with a `query` recover only matching hand-offs: keep
+  `recover_interrupted_handoffs` on for one per query, or run one without. An
+  `evidence_id` can't start with `planned-stop:` or `restart-limit-reached:`.
+  For `TASK_STEP_RESULT_MAX_BYTES`, now gone, catch `TaskStepResultTooLarge`.
+- A `RetryPolicy` switch that is off is final for errors whose status isn't in
+  `retry_on_status_codes` (429 and 504 are there by default), and timeouts
+  follow `retry_on_timeout`: turn `retry_on_connection_error` off too to stop
+  both. Retry evidence says `"timeout"`. `BedrockProvider`'s own client drops
+  SDK retries: raise `max_attempts`. `GatewayProvider` no longer resends after
+  partial tool-call or reasoning output: retry yourself.
+- `run_external_agent` raises `ExternalAgentError`, not `CancelledError`, when
+  anything but its caller's own cancellation stops it.
+  `ExternalWaitHost.service_once()` reports a wait's error in `failures`. Add
+  `EventType.ENVIRONMENT_ALLOCATION` to exhaustive matches.
+- For one agent and scope, explicit `StandingDeployment` values must be the same
+  object and match an installed default; `"strict"` stays independent, and no
+  `deployment` means the default or, without one, native admission. If a thread
+  can't take changed tools, keep its build or start a new one.
+- With `source_conflict_policy="require_revision"`, a copy-back raises
+  `SyncBindingSourceConflictError` when an earlier write of a new file got no
+  answer and the run has changed its file since: move the source's file away to
+  use the run's version, or rename or delete the run's to keep the source's,
+  then repeat. A reused brokered sandbox is destroyed after the failure, with
+  the run's version. Email tools refuse attachments with a replaced secret:
+  attach a file without it.
+- `BasicAuth` refuses cross-origin writes and WebSockets unless
+  `same_origin_writes=False`, which lifts it for every origin, so restrict
+  origins yourself; with `ServerSettings`, set
+  `CAYU_SERVER_ACCESS__MODE=external`, unset the other `CAYU_SERVER_ACCESS__`
+  variables and call
+  `to_config(access=AuthenticatedAccess(dependency=BasicAuth(...)))`. Read fork
+  controller conflicts from `detail.code`; other errors keep a text `detail`.
+  Sum rollup `failure_kinds`.
+- `KnowledgeReviewWorkflow.reject` replaces `reject_reviewed`: it requires
+  `expected_revision`, `operation_id`, `reviewer_identity` and
+  `reviewer_version` and returns a `KnowledgeReviewRejection`. An identical
+  repeat with the same operation id replays; otherwise a missing entry raises
+  `KnowledgePublicationConflict`, a settled one that or
+  `KnowledgeRevisionConflict` (catch both), and a retirement already kept raises
+  `ValueError`. If `keep` raises `ValueError` for an unreadable note, drop the
+  proposal. `FlagKnowledgeTool` only flags and proposes: it loses
+  `correct_directly`, `governance`, `activation_policy` and `allow_archive`; for
+  edits register `ReviseKnowledgeTool` and `RetireKnowledgeTool`.
+- Send knowledge dates as ISO 8601 with a timezone and check stored ones. Read a
+  review decision from its own revision. Edits to line endings or trailing
+  whitespace alone don't count. Accept evidence and confidence on replacement
+  notes. In bulk SQLite hard deletes, pass `merge_index=False` for all but the
+  last.
+- Custom stores: `SessionStore.transition_status_and_checkpoint` needs the
+  `materialize_deferred_input` argument, and a store with closure receipts needs
+  `is_session_id_retired` and `last_retired_session_number`; `KnowledgeStore`
+  needs `publish_entry_revision`, `read_removals`, the new `delete_entry`
+  arguments and, for the publisher, `get_entry` and `read_evidence`;
+  `NoticeStore` needs `delete_notice` and a two-argument `_change` callback;
+  `EventWatcherStore.claim_event` needs `read_after` and `releases`; task stores
+  with `supports_interrupted_task_handoffs` must apply `query` before `limit`,
+  and `TaskStore.claim_task` must give out only the earliest unfinished task per
+  `concurrency_key` that starts with `cayu.dispatch/session:`
+  (`assert_dispatch_order_conformance` in the repository's
+  `tests/core/task_store_conformance.py` checks it).
+- `cayu eval compare` refuses cases with different trial settings: rerun the
+  baseline. Direct `cayu eval run` JSON has `admission_count`, not `admissions`.
+  A target's `trial_policy` must be an `EvalSuiteTrialPolicyV1`.
+- On `MANDATORY_CONTROL_NOT_GATED`, run `cayu inspect --tool-routes` and fix
+  `approval_gate`, require approval there, or give the remembering policy a
+  control on that gate. If `ProjectImprovementDeclaration.allows_body_path` now
+  refuses a file you want edited, protect the modules in a folder by name
+  instead of the whole folder.
+- Coding runs can end `patch_ready_for_delivery` with `no_effect_calls`, or
+  `human_input_required` on `ask_user`: update branches. A coding-product run on
+  `BrokeredSandboxCodingEnvironmentFactory` refuses `sync_back="never"`: use
+  `"on_success"` or `"always"`.
+- On `GitHubLookupIncomplete` from `comment_once`, call again later, or raise
+  `max_pages` if the message says the page limit was reached. Use
+  `GitHubRestTransport(transport=...)`, not a client. A Git push can return
+  `ambiguous` instead of raising: check it and rerun.
+- `cayu cloud gateway models status` is gone: use `show` or `list`. Drop
+  `--allow-model-runs` and `--fork-budget-usd` from `compass enroll`. `compound
+  watch --until waiting` returns earlier; `completed` waits for the end.
+
+### Added
+
+- `run_once(attempts=N)` returns the first completed attempt, or the last failed
+  or interrupted one, so check `outcome.ok`. Tools can repeat effects;
+  continuing a replaced one raises `SessionClosedConflict`.
+- `RetryPolicy(retry_on_error_codes=(RetryErrorCode(...),))` retries requests
+  the provider provably refused before running; anyone who may start a run on
+  the server can set it. `RepeatedToolCallPolicy`, built on
+  `LoopPolicy.before_tool_round`, stops repeated tool calls.
+- `CayuApp.propose_tool_call_once` keeps one current approval per `subject`,
+  `finish_tool_approval` finishes a decided call after a crash or raises
+  `ToolApprovalFinishRefused`, and `inspect_decided_approval` reads its
+  arguments if your human review policy allows it. `approval.calls` lists every
+  call an inbox approval settles; when it is absent, approving may run more than
+  the call named.
+- `ctx.tools.run(..., at=ToolPlace(...))` runs tools listed in `Tool.runs_tools`
+  that declare `runs_in_place`, in a workspace the tool built. Calls needing
+  approval are refused; `ToolPlaceUnsettledError` means work may not have
+  stopped.
+- `ToolResult(no_outside_content=True)` adds no taint label. `dict(result)`
+  always has the new key, so compare or store results with `model_dump()`.
+- `StructuredOutputSpec.check_argument` reaches checks registered with
+  `with_context=True`, in `StructuredOutputCheckContext`; HTTP callers can set
+  it, so don't trust it.
+- Hooks take `create_task_once` and `idempotency_key` on `emit_custom_event`; a
+  `RuntimeHookRuntime` stand-in needs `task_store` and that key on
+  `emit_hook_event`.
+- `roll_over_session` takes `seed` and `metadata`, `cayu session rollover` takes
+  `--seed-file`, and `WebFetchTool(links=True)` lists a page's links.
+- The catalog and price book add `claude-opus-5-6`, `claude-sonnet-5-6` and
+  `claude-fable-5-2` for the direct Anthropic API. `GatewayProvider` takes
+  `api="responses"`; stored sessions can't switch APIs.
+- `TieredPricing.per_request` and `ModelPrice.fixed(per_request=...)` add
+  request fees; set `ModelProvider.may_repeat_requests` if your adapter retries.
+  `BudgetReservation(settle="reported")` settles at the provider's charge; it
+  needs `request_charge` on `ChatCompletionsProvider` or
+  `reports_request_charge=True` on `GatewayProvider`. `BudgetLedger` adds
+  `total_reservations(scope=..., key=...)` and `list_reservations(...)` for one
+  budget key; they check no access, so check the key is the caller's.
+- Notices take `role`, `agent`, `link`, `fields` and a `NoticeQuestion`,
+  answered with `answer_notice`, `cayu inbox answer` or the dashboard; a late or
+  different answer raises `NoticeConflict`. Handoff receivers opt in with
+  `notice_details` and `notice_questions`. `get_notice_occurrence` and
+  `list_earlier_notices` check no access, so check role and audience before
+  showing one. `delete_notice` and `delete_notices_with_prefix` erase notices.
+- `remember_knowledge` takes `supporting` and `contradicting` sources, and
+  `confidence` with `EvidenceConfidence`. `ReviseKnowledgeTool` and
+  `RetireKnowledgeTool` propose changes, or make them at once when your
+  activation policy activates them, and `erase_knowledge_entry` erases an entry
+  for good. If the entry is a maintenance proposal's replacement, the proposal,
+  its route and its decision go too, and `result.proposals` and
+  `read_maintenance_erasures` keep only ids, times and who proposed and decided.
+  The sources stay and may hold the same text, so erase those too if it must be
+  gone. `RememberKnowledgePolicy` takes `SimilarNoteRule`, `PendingNoteCap` and
+  `require_change_evidence`; activation policies see `candidate_validity`, and
+  `dropped_before` marks a dropped proposal made again.
+- `cayu.app_database` runs an application's SQL on PostgreSQL or SQLite with
+  `AppDatabase`, `SharedDatabase`, `migrate`, `lock` and `try_lock`; a lost
+  commit answer raises `CommitOutcomeUnknown`. `cayu[sqlalchemy]` and
+  `cayu[alembic]` add `create_app_engine` and `run_migrations`. `WholeDataMove`
+  and `cayu data-move run` fill tables in one transaction. Stop servers that
+  write them; the PostgreSQL lock in `docs/data-moves.md` is enough only for
+  servers that read and write in one transaction.
+- `create_task_unless_active` keeps one unfinished task per key.
+  `run_event_watchers_until_idle` delivers pending events and returns. Before
+  `cayu storage watchers --forget`, take the watcher out of the application and
+  restart, or it starts again from the first event.
+- `peer_message_tool` messages a standing agent; `run_standing_worker` serves
+  several. To pick up approved tool changes, call `register_standing_deployment`
+  in every worker before the first handler, from the thread's first turn.
+- `ForkController(max_forks=...)` or `CAYU_FORK_CONTROLLER_MAX_FORKS` limits
+  forks. A fork resume with an `Idempotency-Key` runs at most once.
+- `BearerTokenAuth` checks tokens against SHA-256 digests. On Cayu's own server
+  a token is a full operator login, whatever role it claims, unless `fallback`
+  has role rules (`ProxyIdentityAuth`).
+- `session_activity`, `tool_failure_owner` and `cayu session rollup` say who
+  must act on tool failures, `environment_evidence` and `cayu session
+  environments` which sandboxes are gone, and `describe_tool_routes` and `cayu
+  inspect --tool-routes` which tools need approval.
+- `build_coding_product_application(workspace_root=clone, repository=True)`
+  works on any clone. It needs the `cayu-cloud` backend and, with a
+  `package.json`, a Node image in `CAYU_CODING_REPOSITORY_IMAGE`;
+  `fallback_revision`, a full commit id you trust, allows conflict markers in
+  manifests and locks.
+- `SyncBinding` and `BrokeredSandboxCodingEnvironmentFactory` take
+  `copy_back_pattern` and `source_conflict_policy="writes_win"`, which needs
+  `copy_back_scope="changed"` and a finite `max_total_bytes`.
+- `LocalRevisionStore` keeps folder copies until you delete them and raises on
+  Windows. Where containers or a network disk don't share its file locks, call
+  `delete_leftovers()` only when nothing else uses the store. `GitRevision`
+  reads files at a full commit id, and
+  `WorkspaceInstructionsConfig(revision=...)` reads instructions from one.
+- `cayu.connectors.github` adds `keep_issue_current` (can overwrite concurrent
+  edits), `commit_to_pull_request_once` (raises `GitHubHeadMoved`),
+  `checkout_commit`, `merge_base_into_checkout` (needs Git 2.38),
+  `read_review_threads` and `read_commit_checks`; `connections_from_environment`
+  takes `api_url`. `GitHubSlotCredentials` and `RemoteGitSlotCredentials` use a
+  connection slot, which can't push files over about 3.75 MiB and needs the
+  App's `workflows` permission to change workflows. In new `github-delivery`
+  projects `build_github_connector` takes `credentials`, not `token_ref`.
+- `EvalPlan(trial_policy=...)` and `cayu eval run --trials` repeat cases.
+  `agent_run_eval_target` takes `structured_output` and `build_request`, which
+  requires `implementation_revision` (see `source_files_revision`);
+  `editing_scope_allows_path` checks a candidate's path. `cayu.testing` adds
+  `try_tool_call` and `ScriptedModelProvider`.
+- `cayu cloud bundle` writes the deploy bundle offline. `cayu cloud compound
+  obstacles` lists mission obstacles and needs a Cayu Cloud that serves it.
+- New projects with organizations have an `/inbox` page. To add it to an old
+  one, copy the generated web and HTTP folders and inbox tests from a new
+  project of the same name and options (keep your own files). In
+  `integrations/http/__init__.py` pass `inbox=True` to `create_resource_router`,
+  `may_decide=True` to `Person` and `inbox_page="/inbox"` to
+  `build_generated_router`. In `web/src/agent/index.tsx` add `inboxArea` and set
+  `operatorLinks: false` in `shell`. Call `/app/resources/inbox` instead of
+  `/app/inbox`, and rebuild.
+- Custom stores opt in: notices with `keeps_details` and `keeps_earlier`,
+  knowledge with `enforces_note_rules`, sessions with
+  `load_last_numbered_session`, `supports_controller_fork_limit` and
+  `supports_queued_dispatch_receipt_sessions`. Task, budget and snapshot stores
+  (`list_snapshot_pins`) raise `NotImplementedError` without the new reads.
+- Repeating an inline dispatch, for example from a hook called twice after a
+  crash, returns the first run's status with `metadata["already_started"]`;
+  `dispatch_inline` raises `cayu.tasks.DispatchAlreadyStarted` with that
+  `status`. `running` can mean that its process died. If pruned events leave the
+  status unknown, it is `None` and `dispatch` raises too.
+
+### Changed
+
+- A closed runner raises `RunnerClosedError`, a `RuntimeError`; update alerts
+  that match the failure kind `RuntimeError`.
+- `LocalWorkspace` and `RunnerWorkspace` raise `WorkspacePathExcludedError`, a
+  `ValueError`, for a path they leave out; `write_file`, `edit_file`,
+  `delete_file` and `apply_patch` return `path_excluded`. `find_write_obstacle`
+  returns what would refuse a set of writes.
+- An explicit `ModelTarget` resume may change `context_selection`. Events from
+  `emit_event` after a provider fallback retry reach the run's stream.
+- Behind the Cayu Gateway, `error_code` is always the Gateway's own code; name
+  those codes in `RetryPolicy(retry_on_error_codes=...)`.
+- Saved task step results lose the 256 KiB and 50,000-value limits; one the
+  database can't hold raises `TaskStepResultTooLarge`. Don't change a value
+  before `run` or `save` returns. For cheap listing, a custom `TaskStepStore`
+  overrides `list_step_sizes`.
+- Storage retention keeps sessions an event watcher still waits for, and
+  `app.apply_storage_retention(...)` registers declared watchers, even in a dry
+  run. Remove retired ones with `cayu storage watchers`.
+- `ExternalWaitHost.run()` retries a failed wait after 30 seconds, then twice as
+  long each time up to an hour, and at once when the wait changes.
+- `KnowledgeEvidenceRole` gains `CONTRADICTING`; code matching every role needs
+  a case for it. Every rejected knowledge proposal records its reviewer.
+- `CodingProductRunner.run()` raises `CodingProductAdmissionError` and records
+  `failed` before any model call if the execution profile changed since
+  admission; start again with new ids.
+- `str(request.url)` of a signed link is `https://<host>/[signed]`; custom
+  `transport` code and `FakeSandboxBroker` tests should read
+  `request.url.raw_path`. `FakeGitHub` tree ids match Git's; update pinned ones.
+- New projects with organizations have `/app/resources/inbox`, not `/app/inbox`;
+  only a conversation's owner decides there. `--with app-database` calls
+  `cayu.app_database`. Coding agents use the model slot `primary`.
+- `cayu cloud compound changes approve --acknowledge-unverified` lets a
+  signed-in person at a terminal approve when Cloud can't verify review rules.
+- In Cayu Cloud, changing `budget.<name>.max_estimated_cost` for a
+  `BudgetPolicy` limit with a `reservation` holds for the next model call
+  without a restart, on every worker that shares the `SQLiteBudgetLedger` or
+  `PostgresBudgetLedger`, once one of them has read it. Limits without a
+  reservation and `budget.ceiling.*` still apply at a restart, and a
+  `BudgetLedger` that replaces `reserve` or `reserve_batch` follows each
+  process's own reads. A paused session resumes under the new amount with
+  nothing to adopt, also when your code changed it.
+- The external-agents guide says that a tool a coding CLI calls over MCP still
+  runs if you approve it after the CLI gave up, while the run goes on, as in
+  0.35.0. Deny such a late approval, since the model may have called the tool
+  again, and raise the CLI's MCP time limit if people approve your tools.
+
+### Fixed
+
+- A session no longer stays `interrupting` when a stop meets a failing setup, a
+  dead worker or a waiting stream consumer, and a message held behind a stopped
+  tool round no longer blocks later runs.
+- Approvals can be answered however their run ended, unless a stop retired them;
+  after a failure or lost worker, call `recover_incomplete_session` first. A
+  stream closed after the request interrupts with `tool_approval_required`.
+- Repeating `approve_and_grant` finishes the call even past expiry, never
+  recreates a lost grant, and is refused once the grant is revoked. A
+  `tool.call.approval_denied` that ends the session keeps its metadata.
+- `read_tool_call_proposal` no longer shows decided proposals as pending, nor
+  `CayuApp.tool_terminal_publication_status()` published results as waiting.
+- File changes through `call_tool` no longer fail the session with "Workspace
+  capture changed the authoritative tool outcome." If one already failed, check
+  its workspace, where the change did happen, and start a new session.
+- Tool results stored before a crash can be published after a Cayu update or
+  when long enough to become artifacts. `reconcile_tool_effect` no longer
+  replaces a stored user answer under a static secret scope.
+- `SyncBinding` copy-back settles a partly failed pass first and no longer
+  deletes files others created. Recovery copies back files a dead worker owed:
+  `source_conflict_policy="overwrite"`, the default, replaces source edits made
+  meanwhile; `"require_revision"` refuses.
+- A producer with a message queued behind it keeps its answer and edits if the
+  save succeeds. Producers work with `LocalWorkspaceEnvironmentFactory`.
+- With an egress adoption handler, `sync_back="on_success"` copies edits back
+  before parking the sandbox, which stays adoptable if an optional save fails.
+  Custom bindings must not match the old private outcome string for a completed
+  session with a parked sandbox.
+- `AdaptiveCompactionContextPolicy` sessions resume after catalog changes to
+  models they don't use; `failover` still needs an adoption after an upgrade.
+- Compaction and rollover no longer lose the user's original task, and a crash
+  can't leave a rollover successor without its summary.
+- Identical concurrent forks return the same child, and an unfinished fork no
+  longer blocks its source; after a crash, resume the source before compacting.
+- Task workers with a `query` no longer recover lost tasks it doesn't match, and
+  workers no longer stop on a briefly slow or busy store. `TaskClaimLost` and
+  `CompletionVerificationClaimLost` are no longer raised for stored results, nor
+  `TaskGroupInvocationSettlementPending` for a slow store.
+- Queued dispatches for a closed session fail once with `SessionClosedConflict`;
+  `reconcile_abandoned_tasks` leaves reclaimed tasks alone.
+- Timers that fire during a pause no longer leave inbox messages pending.
+- Event watchers no longer stop when a pending event's session is deleted or
+  their query changes; the event becomes a dead letter if it is gone or no
+  longer matches. While two versions run side by side, set `lease_seconds` above
+  the time between two passes.
+- `ExternalWaitHost.run()` survives a wait it can't service, and interrupting an
+  external agent run no longer ends the worker. Claude Code approvals can take
+  as long as the run has left (`cayu guide external-agents`).
+- A side session whose worker died as its result was kept is deletable after
+  recovery. For one already stuck, before deleting the waiting session, call
+  `app.inspect_clarification_services(ticket, context=ctx)`, then
+  `app.reconcile_clarification_service(item.recovery, context=ctx)` for the
+  matching item; `ctx` is a `CollaborationAccessContext` whose principal your
+  access policy grants `request_readback` and `request_control` for the whole
+  scope.
+- `LocalRunner` and direct MCP stdio servers stop all processes of a cancelled
+  launch, and zombie processes no longer count as failed cleanup.
+- The Anthropic Messages provider retries `overloaded_error` on HTTP 503, and
+  `ModelSlots.start()` works across `asyncio.run()` calls.
+- SQLite loads task graphs of more than 129 tasks, `sqlite_url(path)` names
+  Windows files, a read-only `PostgresSessionStore` verifies receipts, and
+  `PostgresMemberships` accepts an application engine's `raw_connection`.
+- Overlapping deliveries of one `remember_knowledge` call return the stored
+  note, and dates outside years 1 to 9999 are refused clearly (HTTP 422).
+- GitHub: `plain_text` stops mentions written as character references,
+  `comment_once` no longer posts twice after a restart, and pull request writes
+  GitHub answers unusably are `ambiguous` and looked up, not `failed`.
+- Signed links no longer appear in httpx's request log.
+- `cayu eval run` checks `--output` and `--html-output` before the first trial;
+  if a later write fails it exits 2, and JSON that can't reach `--output` goes
+  to standard output.
+- `watchInbox` and `watchSessions` notice changes under the same id.
+- Newly generated projects accept list and map settings, a blank `CAYU_PROVIDER`
+  and an ignored `data/` directory; existing ones keep their files.
+- `TaintAwareToolPolicy` counts a source that waits for approval, for example
+  behind `ApprovalFloorToolPolicy`, when it judges the later calls of the same
+  round. Before, one approval ran the source and also a protected call after it
+  that the policy would have denied or asked about. One decision still settles
+  the whole round, and a protected call that must be asked about is listed in it
+  as waiting.
+- With a `human_review_policy`, a parent whose reviewed approval or answer
+  started a subagent goes on when that subagent has waited for a person and
+  finished; it stayed `interrupted`. This doesn't free parents that 0.35.0
+  started: end each with `close_session` and start the work again. A decision
+  accepted before you set a policy still doesn't go on.
+- Large metadata no longer pushes a business approval's outcome, condition,
+  approver and tiers out of its event, where `business_approval_audit` reads
+  them. Your own metadata is cut first, to 12 KB in all with
+  `metadata_truncated`; only a condition that is itself over 12 KB is shortened.
+  Events stored earlier stay as they are.
+- When a run fails and its worker dies before cleaning up,
+  `reconcile_orphaned_sessions` copies its files back, if `sync_back` is
+  `"always"`, and removes the sandbox, also when the run worked on a task. This
+  doesn't cover sandboxes another process can't reattach to, such as those of
+  `BrokeredSandboxCodingEnvironmentFactory`: files not yet copied are lost with
+  them. Runs lost on 0.35.0 stay as they are.
+- A queued dispatch that can't start yet no longer keeps a worker from other
+  sessions' dispatches.
+
+### Known issues
+
+- With `source_conflict_policy="overwrite"`, the default, a worker that lost its
+  session can copy its old files over newer ones in the source, as in 0.35.0.
+  Set `"require_revision"` where that matters.
+- Deleting a session while a worker starts its queued dispatch can stop
+  `run_worker` with `KeyError: Session not found`, as in 0.35.0. Cancel or
+  finish its dispatches before deleting a session. If it happens, restart the
+  worker; the other work goes on, and `cayu task fenced` lists the dispatch left
+  `claimed`.
+
+### Rolling back
+
+0.35.0 opens a database that 0.36.0 migrated. Most of what follows applies only
+once a new feature has been used.
+
+- 0.35.0 can `resume` ordinary 0.36.0 sessions, except under a `BudgetPolicy`
+  limit with a `reservation`, but its `recover_incomplete_session` refuses them.
+  It refuses to continue sessions with `check_argument` or `api="responses"`,
+  and, until you adopt `context_selection` and `runtime`, even completed
+  `AdaptiveCompactionContextPolicy` sessions on the bundled catalog.
+- 0.35.0 refuses a `RetryPolicy` with `retry_on_error_codes`, a budget limit
+  with `settle="reported"` or any fee in its price book, coding-product results
+  with `no_effect_calls` or from a clone of another repository, and rebuilding a
+  `ToolResult` with `no_outside_content`. It won't save a step result over its
+  limits, and listing that task's steps answers 422 until the step is forgotten.
+- Before rolling back, finish sessions whose price book has a fee, deliveries
+  through a credential slot and `writes_win` copy-backs. Decide proposed
+  knowledge retirements: keeping one on 0.35.0 republishes the entry.
+- Update every worker before using `retry_on_error_codes`, `no_outside_content`,
+  notice questions, or notices with a role, agent, link or fields. Don't use
+  `check_argument` while you may still roll back.
+- Standing enrollment: before switching writers, finish pending work, publish
+  staged completions under the old build and drain workers that don't track
+  `excluded`. A 0.35.0 worker can lose exclusions or advance across a gap.
+- 0.35.0 shows a notice question as a plain notice; raising it again there with
+  other words or as a new occurrence removes the question.
+- 0.35.0 doesn't check fork resume keys, so a key may run twice, and it may
+  repeat a copy-back that has nothing left to copy.
+- 0.35.0 can redeliver an event given up on because its watcher's query changed.
+  Watcher queries of 0.35.0 processes beside 0.36.0 don't protect sessions.
+- 0.35.0 hides contradicting knowledge evidence and omits it from new revisions;
+  its retention can delete a session or artifact only that evidence names.
+- After 0.35.0 deletes a `create_task_unless_active` task with `allow_repeat`,
+  the key's next call on 0.36.0 raises an error naming the row to delete.
+- 0.35.0 reports answers with `turn_completed` as `stopped` and shows
+  `counts_as_request: false` steps as unpriced.
+- 0.35.0 refuses sessions that 0.36.0 started under a `BudgetPolicy` limit with
+  a `reservation`, in the same way as on the upgrade: adopt with
+  `profile_adoption`, and finish waiting and sleeping ones first. 0.35.0
+  workers, also beside 0.36.0 ones, keep the budget amount they started with, so
+  a lowered cap doesn't hold for them.
+- 0.35.0 ignores a chosen `dispatch_id` on inline dispatches, so a repeat runs
+  the work again; an id that ran on 0.35.0 also runs once more after the
+  upgrade. 0.35.0 doesn't keep the order of one session's dispatches across
+  queues. Dispatches still waiting when you switch versions, in either
+  direction, fail once: let them finish first, or send them again.
+- Before rolling back, call `recover_incomplete_session` for each session
+  stopped on 0.36.0 that still owes a copy-back: `cayu recovery plan --status
+  interrupted` shows `completion_finalization_pending` under
+  `environment_recovery`. 0.35.0 refuses to recover or resume one whose turn had
+  completed; there, `close_session` still copies its files back while the
+  sandbox exists, but ends the session.
+- 0.35.0 again runs a protected call that follows a waiting taint source in one
+  round, and its inbox names only the first call. Before approving there, run
+  `cayu session tools SESSION_ID --limit 1000` and read on with `--offset` to
+  the last page, because calls come oldest first: deny if a protected tool is
+  listed as `approval_pending`. End with `close_session` any session whose
+  approval 0.36.0 refused: approving it on 0.35.0 runs the protected call.
+- 0.35.0 still refuses to erase a published proposal's replacement, and
+  publishing an erased proposal again there fails with a database error,
+  `proposal_erased`.
 ## v0.35.0
 
 Upgrade: Run `cayu storage migrate`: storage moves from revision 173 to 175.
