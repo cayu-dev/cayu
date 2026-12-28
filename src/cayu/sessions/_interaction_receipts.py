@@ -465,6 +465,10 @@ class InteractionEndedAfterRelease(SessionRunFenced):
     """
 
 
+class InteractionAdmissionMissing(RuntimeError):
+    """The event that admitted this invocation's interaction is no longer stored."""
+
+
 def _load_interaction_transition_receipt(record: object) -> _InteractionTransitionReceipt:
     try:
         receipt = _InteractionTransitionReceipt.model_validate(record)

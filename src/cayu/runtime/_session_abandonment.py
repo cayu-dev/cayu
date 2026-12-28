@@ -29,6 +29,7 @@ from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
+from cayu.runtime._terminal_evidence_reader import ended_before_pruning
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
 from cayu.sessions._abandonment_checkpoint import (
     ABANDONED_SESSION_CHECKPOINT_KEY,
@@ -1919,9 +1920,8 @@ class SessionAbandonment:
     async def _unfinished_abandonment(self, session: Session) -> dict[str, Any] | None:
         """The abandonment record of a failed session still missing its evidence, if any."""
 
-        record = abandoned_session_from_checkpoint(
-            await self._session_store.load_checkpoint(session.id)
-        )
+        checkpoint = await self._session_store.load_checkpoint(session.id)
+        record = abandoned_session_from_checkpoint(checkpoint)
         if record is None:
             return None
         # One abandoned after it failed keeps that failure as its terminal evidence.
@@ -1934,7 +1934,11 @@ class SessionAbandonment:
                     limit=1,
                 )
             ) or [None]
-            if failure is None or failure.event.payload.get("error_type") != "SessionAbandoned":
+            if failure is None:
+                # Pruning keeps an open interaction, so that one is still looked for below.
+                if not await ended_before_pruning(self._session_store, session, checkpoint):
+                    return record
+            elif failure.event.payload.get("error_type") != "SessionAbandoned":
                 return record
         [latest] = await self._session_store.query_events(
             EventQuery(
@@ -2347,9 +2351,9 @@ class SessionAbandonment:
                     limit=1,
                 )
             )
-            return not failures or failures[0].event.payload.get("error_type") != (
-                "SessionAbandoned"
-            )
+            if not failures:
+                return not await ended_before_pruning(self._session_store, session, checkpoint)
+            return failures[0].event.payload.get("error_type") != "SessionAbandoned"
         pending_round = _abandonable_tool_round(checkpoint)
         if pending_round is None:
             return False

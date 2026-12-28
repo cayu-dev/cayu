@@ -63,6 +63,7 @@ from cayu.sessions.records import (
     SessionStatus,
 )
 from cayu.sessions.store import SessionStore
+from cayu.sessions.terminal_evidence import _ended_before_pruning
 from cayu.vaults.redaction import SecretRedactor
 
 _TERMINAL_EVENT_TYPE_BY_STATUS = {
@@ -111,6 +112,25 @@ class _TerminalEvidenceInspection:
     pending_action_interrupt_payload: dict[str, Any] | None
     run_operation: _SessionRunOperation | None
     terminal_event_required: bool
+
+
+async def ended_before_pruning(
+    store: SessionStore, session: Session, checkpoint: dict[str, Any] | None
+) -> bool:
+    """Whether the last run ended, and pruning then took every boundary event."""
+
+    evidence = await store.query_events(
+        EventQuery(session_id=session.id, event_types=TERMINAL_EVIDENCE_EVENT_TYPES, limit=1)
+    )
+    read_chain = getattr(store, "read_event_chain_head", None)
+    if evidence or read_chain is None:
+        return False
+    return _ended_before_pruning(
+        session=session,
+        checkpoint=checkpoint,
+        evidence_events=(),
+        events_pruned=(await read_chain(session.id)).pruned_through is not None,
+    )
 
 
 class TerminalEvidenceReader:
@@ -306,7 +326,13 @@ class TerminalEvidenceReader:
                 run_operation is not None
                 or pending_interrupt_payload is not None
                 or pending_action_interrupt_payload is not None
-                or classification.latest_lifecycle_event_type != EventType.SESSION_FORKED
+                or (
+                    classification.latest_lifecycle_event_type != EventType.SESSION_FORKED
+                    and not (
+                        not evidence_records
+                        and await ended_before_pruning(self._session_store, session, checkpoint)
+                    )
+                )
             ),
         )
 

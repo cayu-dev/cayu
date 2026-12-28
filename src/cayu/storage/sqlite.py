@@ -3113,6 +3113,8 @@ class SQLiteSessionStore(
             session=session,
             checkpoint=checkpoint,
             evidence_events=[sqlite_records.event_from_row(row) for row in terminal_evidence_rows],
+            events_pruned=event_chain.sqlite_pruned_through(self._connection, session_id)
+            is not None,
         )
         if terminal_publication_block is not None:
             raise ValueError(

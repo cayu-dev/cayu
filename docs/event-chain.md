@@ -48,6 +48,10 @@ hash of the last pruned event, so the events after it still verify; events at
 or before that point that pruning kept are reported as before the chain's
 start.
 
+`EventChainHead.pruned_through` is that last pruned event's sequence, and None for a
+session whose start nothing was pruned from. Events without a hash (streamed text and
+thinking deltas, and those from before chaining) leave no such record when they are pruned.
+
 Events written before the store reached the chain's storage revision carry no
 hash. A session's chain starts at its first event written after the revision,
 and verification reports the earlier events as before that start.

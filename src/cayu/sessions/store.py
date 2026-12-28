@@ -1867,7 +1867,7 @@ class SessionStore(ABC):
             )
         )
         if not admission_records:
-            raise RuntimeError(
+            raise interaction_receipts.InteractionAdmissionMissing(
                 "Active invocation authority has no durable interaction admission event."
             )
         records = await self.query_events(

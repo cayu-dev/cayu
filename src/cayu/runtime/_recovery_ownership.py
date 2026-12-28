@@ -74,7 +74,10 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     checkpoint_with_active_invocation_execution_profile,
 )
-from cayu.sessions._interaction_receipts import InteractionEndedAfterRelease
+from cayu.sessions._interaction_receipts import (
+    InteractionAdmissionMissing,
+    InteractionEndedAfterRelease,
+)
 from cayu.sessions._invocation_lifecycle import (
     InvocationLifecycleCommandConflict,
     InvocationMutationResult,
@@ -1176,6 +1179,10 @@ class RecoveryOwnership:
                 except InteractionEndedAfterRelease:
                     # This claim took a run that was released already. Its own evidence
                     # below releases it again.
+                    settlement = None
+                except InteractionAdmissionMissing:
+                    # An invocation is admitted with this event, so pruning took it. This
+                    # claim's own evidence below decides.
                     settlement = None
                 if settlement is not None and not (
                     settlement.to_status is session.status

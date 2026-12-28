@@ -23,7 +23,7 @@ from typing import Any
 
 from cayu._validation import MAX_SESSION_ID_BYTES
 from cayu.cli._cloud_agent_api import MAX_RESPONSE_BYTES
-from cayu.storage._event_chain import CHAIN_GENESIS
+from cayu.storage._event_chain import CHAIN_GENESIS, pruned_through
 
 #: The most bytes one listed head takes as JSON: a session id of at most
 #: MAX_SESSION_ID_BYTES, each byte escaped to at most two (ids hold no control
@@ -52,6 +52,12 @@ class EventChainHead:
     starts_after_sequence: int | None
     fork_parent_session_id: str | None
     fork_parent_sequence: int | None
+
+    @property
+    def pruned_through(self) -> int | None:
+        """The sequence of the last chained event that pruning took, or None if it took none."""
+
+        return pruned_through(self.start_hash, self.starts_after_sequence)
 
 
 @dataclass(frozen=True, slots=True)

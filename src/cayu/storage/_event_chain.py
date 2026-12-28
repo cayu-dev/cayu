@@ -354,6 +354,28 @@ def sqlite_restart_pruned_chains(
     )
 
 
+def sqlite_pruned_through(connection: sqlite3.Connection, session_id: str) -> int | None:
+    """``pruned_through`` of a stored session, for a caller inside its own transaction."""
+
+    row = connection.execute(
+        "SELECT start_hash, start_after_sequence FROM cayu_event_chains WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    return None if row is None else pruned_through(row[0], row[1])
+
+
+def pruned_through(start_hash: str, starts_after_sequence: int | None) -> int | None:
+    """The sequence of the last chained event that pruning took, or None if it took none.
+
+    Only pruning moves a chain's start to an event's hash. A chain whose session has events
+    from before chaining also starts after a sequence, but from ``CHAIN_GENESIS``, and a fork's
+    starts from its parent's hash, but after no sequence. An event without a chain hash leaves
+    no trace when it is pruned: a streamed delta, or one written before chaining.
+    """
+
+    return None if start_hash == CHAIN_GENESIS else starts_after_sequence
+
+
 def _chain_row(row: Any) -> _ChainRow | None:
     if row is None:
         return None

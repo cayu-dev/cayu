@@ -23,6 +23,7 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -586,6 +587,42 @@ def test_reconciliation_finishes_an_abandonment_that_stopped_before_its_evidence
         assert payload["reason"] == "orphaned_session_reconciled"
         assert await _latest_interaction_event(store, "scan") is EventType.INTERACTION_FAILED
         assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+        await reader.aclose()
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_pruned_abandonment_still_settles_its_open_interaction(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "sessions.sqlite"
+    _orphan(path, "scan", crash="setup")
+
+    async def scenario() -> None:
+        store = SQLiteSessionStore(path)
+        stopped = _application(store)
+
+        async def stop(session_id):
+            raise RuntimeError("stopped before the interaction settled")
+
+        # The run is released and session.failed is stored; then the process stops.
+        monkeypatch.setattr(stopped._session_recovery, "settle_released_open_interaction", stop)
+        await stopped.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        assert (await _failure(store, "scan"))["reason"] == "orphaned_session_reconciled"
+
+        # Pruning takes session.failed and keeps the beginning of the open interaction.
+        await store.prune_events(before=datetime.now(UTC) + timedelta(seconds=1))
+        [left] = await store.load_events("scan")
+        assert left.type is EventType.INTERACTION_STARTED
+
+        reader = _application(store)
+        [finished] = await reader.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        assert IncompleteSessionRecoveryAction.FAILED not in finished.actions, finished.message
+        assert [event.type for event in await store.load_events("scan")] == [
+            EventType.INTERACTION_STARTED,
+            EventType.INTERACTION_FAILED,
+        ]
+        assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+        await stopped.aclose()
         await reader.aclose()
         await store.close()
 

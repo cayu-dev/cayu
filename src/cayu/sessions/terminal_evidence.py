@@ -1054,17 +1054,51 @@ _TERMINAL_PENDING_ACTION_CHECKPOINT_KEYS = frozenset(
 )
 
 
+def _ended_before_pruning(
+    *,
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    evidence_events: Sequence[Event],
+    events_pruned: bool,
+) -> bool:
+    """Whether the session's last run ended, and pruning then took every boundary event.
+
+    A run is released only after its end was settled. Its release receipt is of the last
+    run: a later one takes a new epoch, which this receipt doesn't answer for.
+    """
+
+    active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if evidence_events or active is None or not events_pruned:
+        return False
+    from cayu.sessions._invocation_lifecycle import _require_released_invocation_command_receipt
+    from cayu.sessions.authority import SessionRunFenced
+
+    try:
+        release = _require_released_invocation_command_receipt(
+            session,
+            checkpoint,
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            active_profile=active,
+        )
+    except SessionRunFenced:
+        return False
+    return release.result_session.status is session.status
+
+
 def _terminal_publication_delete_block_reason(
     *,
     session: Session,
     checkpoint: dict[str, Any] | None,
     evidence_events: Sequence[Event],
+    events_pruned: bool = False,
 ) -> str | None:
     """Return why deletion would erase repairable current-run terminal evidence.
 
     ``evidence_events`` must contain the newest lifecycle/terminal events in
     descending session-sequence order, bounded by
-    ``_TERMINAL_PUBLICATION_EVIDENCE_QUERY_LIMIT``.
+    ``_TERMINAL_PUBLICATION_EVIDENCE_QUERY_LIMIT``. ``events_pruned`` says whether any event
+    of the session was pruned, read in the same transaction.
     """
 
     active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
@@ -1104,7 +1138,15 @@ def _terminal_publication_delete_block_reason(
     terminal_event_required = (
         run_operation is not None
         or pending_action
-        or classification.latest_lifecycle_event_type != EventType.SESSION_FORKED
+        or (
+            classification.latest_lifecycle_event_type != EventType.SESSION_FORKED
+            and not _ended_before_pruning(
+                session=session,
+                checkpoint=checkpoint,
+                evidence_events=evidence_events,
+                events_pruned=events_pruned,
+            )
+        )
     )
     if terminal_event_required and not terminal_events:
         return "terminal publication evidence is incomplete"
