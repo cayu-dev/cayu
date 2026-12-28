@@ -298,6 +298,17 @@ def add_compound_parser(
         ),
     )
     add_output_argument(obstacles, render_obstacles)
+    results = actions.add_parser(
+        "production-results",
+        help="What production measured of your Organization's promoted changes.",
+        description=(
+            "What production measured of your Organization's promoted changes, one item for "
+            "each check of a change's Release, the latest check first. Each names its Agent, "
+            "mission, change and Release, and result holds the measurement with its verdict."
+        ),
+    )
+    results.add_argument("--application", help="Only this Agent's results.")
+    results.add_argument("--mission", metavar="MISSION_ID", help="Only this mission's results.")
     actions.add_parser(
         "status",
         help="One mission.",
@@ -547,6 +558,8 @@ def compound_command(
         return _answer(action, client.request("GET", path, query=query))
     if action == "obstacles":
         return _obstacles(client, arguments, application_id)
+    if action == "production-results":
+        return _production_results(client, arguments, application_id)
     mission = _mission(arguments.mission_id)
     if action == "status":
         detail = client.request("GET", mission)
@@ -709,13 +722,34 @@ def _obstacles_unavailable(exc: CloudApiError) -> CloudApiError | None:
     Such a Cloud takes `obstacles` for the name of one of its older lists, so it refuses the
     path's own `resource`, which this command never sends and the route itself doesn't have."""
 
-    older = exc.status_code == 422 and any(
-        field == "path.resource" for field, _ in exc.rejected_fields
-    )
-    if not older and not _route_missing(exc):
+    if not _list_missing(exc):
         return None
     message = "This Cayu Cloud can't list what got in the way of missions yet."
     return _reworded(exc, message, category="compound_obstacles_unavailable")
+
+
+def _list_missing(exc: CloudApiError) -> bool:
+    """Whether Cloud is from before the `/v1/compound/...` list this command reads."""
+
+    older = exc.status_code == 422 and any(
+        field == "path.resource" for field, _ in exc.rejected_fields
+    )
+    return older or _route_missing(exc)
+
+
+def _production_results(
+    client: CloudApiClient, arguments: argparse.Namespace, application_id: str | None
+) -> dict[str, Any]:
+    query = _query(application_id=application_id, mission=arguments.mission)
+    try:
+        result = client.request("GET", "/v1/compound/production-results", query=query)
+    except CloudApiError as exc:
+        if _list_missing(exc):
+            message = "This Cayu Cloud can't list what production measured of changes yet."
+            category = "compound_production_results_unavailable"
+            raise _reworded(exc, message, category=category) from None
+        raise _invalid_here(exc) or exc from None
+    return _answer("production-results", result)
 
 
 def render_obstacles(output: Mapping[str, Any]) -> str:

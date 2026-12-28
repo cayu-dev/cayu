@@ -87,6 +87,7 @@ def test_help_lists_every_mission_command(capsys: pytest.CaptureFixture[str]) ->
         "list",
         "at-a-glance",
         "obstacles",
+        "production-results",
         "status",
         "watch",
         "steer",
@@ -1346,6 +1347,100 @@ def test_obstacles_reports_a_refusal(
 
     assert main(["cloud", "compound", "obstacles"]) == 2
     assert capsys.readouterr().err == f"Error: {message}\n"
+
+
+_RESULTS = "/v1/compound/production-results"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "query"),
+    [
+        ([], ""),
+        (["--application", "Month-end close"], "?application_id=month-end-close"),
+        (["--mission", "m-example"], "?mission=m-example"),
+        (
+            ["--application", "Month-end close", "--mission", "m-example"],
+            "?application_id=month-end-close&mission=m-example",
+        ),
+    ],
+)
+def test_production_results_sends_each_option_and_prints_clouds_answer(
+    cloud, capsys: pytest.CaptureFixture[str], arguments: list[str], query: str
+) -> None:
+    item = {
+        "application_id": "month-end-close",
+        "change_id": "chg_1",
+        "filed_at": "2026-10-18T10:05:01+00:00",
+        "mission_id": "m-example",
+        "release_id": "rel_2",
+        "result": {
+            "previous_release_id": "rel_1",
+            "target": "cost",
+            "verdict": "holds",
+            "checked_at": "2026-10-18T10:05:00Z",
+        },
+    }
+    answer = {"items": [item]}
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _RESULTS + query): httpx.Response(200, json=answer),
+        }
+    )
+
+    code, output = _run(["production-results", *arguments], capsys)
+
+    assert code == 0, output
+    assert output == {"ok": True, "operation": "compound.production-results", "result": answer}
+
+
+_NO_RESULTS_ROUTE = "This Cayu Cloud can't list what production measured of changes yet."
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "category", "code", "message"),
+    [
+        (
+            404,
+            {"code": "compound_record_not_found", "message": "No such mission."},
+            "api_request_rejected",
+            "compound_record_not_found",
+            "Cayu Cloud API returned HTTP 404: No such mission.",
+        ),
+        # An older Cloud takes `production-results` for the name of one of its older lists.
+        (
+            422,
+            _refused(["path", "resource"], "literal_error", "Input should be 'changes'"),
+            "compound_production_results_unavailable",
+            None,
+            _NO_RESULTS_ROUTE,
+        ),
+        (404, "Not Found", "compound_production_results_unavailable", None, _NO_RESULTS_ROUTE),
+        (
+            422,
+            _refused(["query", "mission"], "string_too_long", "Input should be shorter"),
+            "api_request_rejected",
+            None,
+            "Cayu Cloud refused the request (query.mission): Input should be shorter",
+        ),
+    ],
+)
+def test_production_results_reports_a_refusal(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    detail: object,
+    category: str,
+    code: str | None,
+    message: str,
+) -> None:
+    cloud({("GET", _RESULTS): httpx.Response(status, json={"detail": detail})})
+
+    exit_code, output = _run(["production-results"], capsys)
+
+    assert exit_code == 2
+    assert output["error"].get("code") == code
+    assert (output["error"]["category"], output["error"]["message"]) == (category, message)
 
 
 def test_evaluation_set_replaces_the_settings_and_refuses_a_repeated_name(

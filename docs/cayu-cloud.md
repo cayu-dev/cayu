@@ -6169,6 +6169,7 @@ cayu cloud compound start --application my-agent --brief brief.json --budget bud
 cayu cloud compound status MISSION_ID
 cayu cloud compound at-a-glance --application my-agent
 cayu cloud compound obstacles --application my-agent --since 7d
+cayu cloud compound production-results --application my-agent
 cayu cloud compound approve-plan MISSION_ID --plan PLAN_FINGERPRINT
 cayu cloud compound watch MISSION_ID
 cayu cloud compound requests list MISSION_ID
@@ -6268,6 +6269,17 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   `cost_microunits` in millionths of a US dollar. A Compound from before obstacles were
   recorded is refused with `compound_obstacles_unsupported`, and a Cloud without this route
   with the category `compound_obstacles_unavailable`.
+- **What production measured.** After a change is promoted, Compass compares its Release with
+  the one before it on the Agent's real work. `production-results` lists what it measured for
+  the Organization, the latest check first; `--application` and `--mission MISSION_ID` narrow
+  it. There is one item for each check of a Release, each with `application_id`,
+  `mission_id`, `change_id`, `release_id`, `filed_at` (when it was first filed) and `result`:
+  the measurement as Compass filed it, with its `verdict` (`holds`, `rollback_recommended`,
+  `inconclusive` or `insufficient_data`), the `target` it was judged on and `checked_at`. An
+  empty list means Cloud has kept none yet. It reads Cloud's own records, so it doesn't wait
+  for a sleeping Compound. A mission Cloud has no record of is refused with
+  `compound_record_not_found`, and a Cloud without this route with the category
+  `compound_production_results_unavailable`.
 - **A failing root.** A running mission whose root's turns fail (its model calls never
   complete, its provider refuses them, or a limit stops a turn before its first step) stays
   `running` and tries again after a backoff. Its `hosted.root_failure` says why: the last
