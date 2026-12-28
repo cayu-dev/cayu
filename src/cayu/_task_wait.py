@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar, cast
 
@@ -451,19 +451,31 @@ async def run_thread_to_completion(
     it dispatched has finished: owners that wait for that task, such as
     application shutdown, then also wait for the thread. The result of a
     cancelled call is discarded and the caller's cancellation is re-raised.
+
+    This also holds while the event loop shuts down, which cancels every task. So
+    nothing here is a task that would end before its thread does.
     """
 
-    thread_task = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
-    outcome = await await_shielded_task_outcome(thread_task)
+    def run() -> tuple[_ResultT | None, BaseException | None]:
+        # Returned, because a future can't carry StopIteration: on Python 3.11 it would
+        # stay pending, and the caller with it.
+        try:
+            return func(*args, **kwargs), None
+        except BaseException as error:
+            return None, error
+
+    future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, run)
+    outcome = await await_shielded_task_outcome(future)
+    result, failure = outcome.result or (None, outcome.error)
     if outcome.cancellation is not None:
         await redeliver_task_cancellation(
             outcome.cancellation_requests_consumed,
             cancellation=outcome.cancellation,
         )
         raise outcome.cancellation
-    if outcome.error is not None:
-        raise outcome.error
-    return cast("_ResultT", outcome.result)
+    if failure is not None:
+        raise failure
+    return cast("_ResultT", result)
 
 
 async def cancel_and_join(

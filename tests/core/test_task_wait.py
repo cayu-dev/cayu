@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 
 import pytest
@@ -523,6 +524,49 @@ def test_a_timeout_around_a_shielded_wait_does_not_cancel_the_callers_next_await
         await asyncio.sleep(0)
 
     asyncio.run(run())
+
+
+def test_a_loop_that_shuts_down_waits_for_the_running_thread() -> None:
+    started, order = threading.Event(), []
+
+    def work() -> None:
+        started.set()
+        # Long enough for the owner to clean up, if it doesn't wait.
+        time.sleep(0.3)
+        order.append("thread finished")
+
+    async def owner() -> None:
+        try:
+            await run_thread_to_completion(work)
+        finally:
+            order.append("owner cleans up")
+
+    async def fail() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0)
+        raise ValueError("other work failed")
+
+    async def main() -> None:
+        # ``asyncio.run`` then cancels every task there is, not only the owner.
+        await asyncio.gather(owner(), fail())
+
+    with pytest.raises(ValueError, match="other work failed"):
+        asyncio.run(main())
+    assert order == ["thread finished", "owner cleans up"]
+
+
+def test_a_thread_may_raise_what_a_future_cannot_carry() -> None:
+    def stop() -> None:
+        raise StopIteration("nothing left")
+
+    async def run() -> None:
+        async with asyncio.timeout(5):
+            await run_thread_to_completion(stop)
+
+    # A coroutine turns StopIteration into a RuntimeError, wherever it comes from.
+    with pytest.raises(RuntimeError, match="StopIteration") as caught:
+        asyncio.run(run())
+    assert isinstance(caught.value.__cause__, StopIteration)
 
 
 def test_redelivered_cancellation_keeps_its_request_count_and_message() -> None:
