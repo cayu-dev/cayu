@@ -86,6 +86,7 @@ from cayu.storage._sqlite_session_queries import SQL_DIALECT
 
 if TYPE_CHECKING:
     from cayu.sessions._invocation_configuration import InvocationConfiguration
+    from cayu.sessions._source_ending import SourceEnding
 
 
 async def create(
@@ -529,6 +530,7 @@ async def create_fork(
     checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
     operation_initializer: SessionOperationInitializer | None = None,
     max_controller_forks: int | None = None,
+    source_ending: SourceEnding | None = None,
     lock: Lock,
     store_now: Callable[[], datetime],
     require_authority_configuration: Callable[[sqlite3.Connection], None],
@@ -710,6 +712,29 @@ async def create_fork(
                 fork,
                 operation_initializer,
             )
+            if source_ending is not None:
+                [last] = connection.execute(
+                    "SELECT MAX(sequence) FROM cayu_events WHERE session_id = ?",
+                    (source_session_id,),
+                ).fetchone()
+                ended = source_ending.checkpoint(
+                    source_session, load_checkpoint(source_session_id), last, fork.id
+                )
+                connection.execute(
+                    "INSERT INTO cayu_checkpoints (session_id, state_json, updated_at, "
+                    "pending_action_source_bytes, pending_action_tool_call_count, "
+                    "pending_action_flags, pending_action_metrics_ready) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json, "
+                    "updated_at = excluded.updated_at, "
+                    "pending_action_source_bytes = excluded.pending_action_source_bytes, "
+                    "pending_action_tool_call_count = excluded.pending_action_tool_call_count, "
+                    "pending_action_flags = excluded.pending_action_flags, "
+                    "pending_action_metrics_ready = excluded.pending_action_metrics_ready",
+                    sqlite_records.checkpoint_row(
+                        connection, source_session_id, ended, store_now()
+                    ),
+                )
 
             if scoped:
                 with _as_taken_session_id(fork.id):

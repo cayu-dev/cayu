@@ -141,6 +141,7 @@ if TYPE_CHECKING:
         ZeroWorkInterruptionRequest,
     )
     from cayu.sessions._access_rules import SessionReadBounds, _SessionAccessBounds
+    from cayu.sessions._source_ending import SourceEnding
     from cayu.sessions._temporary_continuation import TemporaryServiceAdmission
     from cayu.sessions.exports import SessionExportLimits, SessionExportSnapshot
     from cayu.sessions.tool_usage import ToolCallHeads, ToolUsageTally
@@ -718,6 +719,7 @@ class PostgresSessionStore(
     supports_supervision_events: ClassVar[bool] = True
     supports_fork_controller_reads: ClassVar[bool] = True
     supports_controller_fork_limit: ClassVar[bool] = True
+    supports_fork_source_ending: ClassVar[bool] = True
     child_session_notification_version: ClassVar[int | None] = 1
     supports_incremental_terminal_evidence: ClassVar[bool] = True
     supports_terminal_session_evidence: ClassVar[bool] = True
@@ -1661,6 +1663,7 @@ class PostgresSessionStore(
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
         max_controller_forks: int | None = None,
+        source_ending: SourceEnding | None = None,
     ) -> ProfiledSessionForkResult:
         relationship, copied_events = _copy_profiled_fork_authority(
             fork=fork,
@@ -1681,6 +1684,7 @@ class PostgresSessionStore(
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
             max_controller_forks=max_controller_forks,
+            source_ending=source_ending,
         )
         return ProfiledSessionForkResult(session=created, events=tuple(copied_events))
 
@@ -1700,6 +1704,7 @@ class PostgresSessionStore(
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
         max_controller_forks: int | None = None,
+        source_ending: SourceEnding | None = None,
     ) -> Session:
         return await creation_ops.create_fork(
             self._connection,
@@ -1716,6 +1721,7 @@ class PostgresSessionStore(
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
             max_controller_forks=max_controller_forks,
+            source_ending=source_ending,
             ensure_ready=self._ensure_ready,
             store_now=self._session_store_now,
             lock_closure_lineage=self._lock_closure_lineage,
@@ -1734,6 +1740,7 @@ class PostgresSessionStore(
             supports_model_failover=self._supports_model_failover_stage_protocol,
             unique_violation=UniqueViolation,
             checkpoint_values=_checkpoint_row_values,
+            upsert_checkpoint=self._upsert_checkpoint,
         )
 
     async def load(self, session_id: str) -> Session | None:

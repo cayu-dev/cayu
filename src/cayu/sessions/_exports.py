@@ -595,6 +595,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "TranscriptSearchQuery": ("cayu.sessions.transcript_queries", "TranscriptSearchQuery"),
     "TranscriptSearchResult": ("cayu.sessions.transcript_queries", "TranscriptSearchResult"),
     "TranscriptSnapshot": ("cayu.sessions.transcript_queries", "TranscriptSnapshot"),
+    "UnknownToolCall": ("cayu.sessions.rollover", "UnknownToolCall"),
     "UsageRollupQuery": ("cayu.sessions.usage", "UsageRollupQuery"),
     "SUPERVISION_EVENT_MAX_CURSOR_BYTES": (
         "cayu.sessions.supervision_events",
@@ -1097,6 +1098,7 @@ PUBLIC_NAMES = [
     "TranscriptSearchQuery",
     "TranscriptSearchResult",
     "TranscriptSnapshot",
+    "UnknownToolCall",
     "UsageRollupQuery",
     "SUPERVISION_EVENT_MAX_CURSOR_BYTES",
     "SUPERVISION_EVENT_MAX_LIMIT",

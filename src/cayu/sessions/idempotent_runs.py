@@ -269,14 +269,14 @@ async def _run_attempts(
                     if ran is not None and ran.session_id == name and ran.events and ran.error:
                         refused.add_note(f"This call's own run of it raised: {ran.error}")
                     raise
+                next_name = run_once_attempt_id(session_id, following)
                 if (
                     outcome.ok
                     or used >= attempts
                     or request.execution_deadline.expired
-                    or not await ended_by_itself(app, newest, events)
+                    or not await ended_by_itself(app, newest, events, next_name)
                 ):
                     return outcome
-                next_name = run_once_attempt_id(session_id, following)
                 try:
                     if not await close_for_next(app, newest, last_sequence, next_name):
                         continue  # Somebody continued or messaged it meanwhile.

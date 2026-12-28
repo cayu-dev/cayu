@@ -266,15 +266,15 @@ def test_rollover_refuses_without_a_summary_or_a_compacting_policy() -> None:
     asyncio.run(scenario())
 
 
-def test_rollover_refuses_a_session_that_is_not_completed() -> None:
+def test_rollover_refuses_a_session_that_still_runs() -> None:
     async def scenario() -> None:
         provider = ScriptedModelProvider(
             [_answer("monday ok"), _answer("tuesday ok"), _answer("wednesday ok")], name="fake"
         )
         app = _app(provider)
         source_id = await _compacted_source(app)
-        await app.session_store.update_status(source_id, SessionStatus.FAILED)
-        with pytest.raises(ValueError, match="Only a completed session"):
+        await app.session_store.update_status(source_id, SessionStatus.RUNNING)
+        with pytest.raises(ValueError, match="Only a completed or failed or interrupted session"):
             await app.roll_over_session(source_id)
 
     asyncio.run(scenario())
@@ -566,12 +566,21 @@ async def _compact(app: CayuApp, session_id: str, key: str) -> None:
     )
 
 
-def test_an_adaptive_rollover_compacts_a_source_past_its_trigger_first() -> None:
+@pytest.mark.parametrize(
+    "ending", [SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.INTERRUPTED]
+)
+def test_an_adaptive_rollover_compacts_a_source_past_its_trigger_first(
+    ending: SessionStatus,
+) -> None:
     async def scenario() -> None:
         app = await _adaptive_source("the work so far")
+        await app.session_store.update_status("daily-check", ending)
         before = (await app.session_store.load_checkpoint("daily-check"))["context_compaction"]
 
-        rollover = await app.roll_over_session("daily-check", successor_session_id="next")
+        # The clock is the real one: each plan is made at another time.
+        rollover = await asyncio.wait_for(
+            app.roll_over_session("daily-check", successor_session_id="next"), 60
+        )
 
         assert rollover.compacted_source
         assert rollover.context_bound_source == "model_catalog"

@@ -15,6 +15,7 @@ from cayu.session_metadata import SummaryTone
 if TYPE_CHECKING:
     from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineRenewal
     from cayu.sessions._invocation_lifecycle import InvocationLifecycleCommand
+    from cayu.sessions._source_ending import SourceEnding
 from uuid import uuid4
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, compact_json_utf8_size
@@ -527,6 +528,7 @@ class SessionStore(ABC):
     # Declared on the class itself: a subclass that overrides a read must redeclare it.
     supports_fork_controller_reads: ClassVar[bool] = False
     supports_controller_fork_limit: ClassVar[bool] = False
+    supports_fork_source_ending: ClassVar[bool] = False
     child_session_notification_version: ClassVar[int | None] = None
     supports_public_authority_aliases: ClassVar[bool] = False
     supports_targeted_tool_grants: ClassVar[bool] = False
@@ -1099,6 +1101,7 @@ class SessionStore(ABC):
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
         max_controller_forks: int | None = None,
+        source_ending: SourceEnding | None = None,
     ) -> ProfiledSessionForkResult:
         """Atomically create a child and its immutable profile evidence.
 
@@ -1106,6 +1109,10 @@ class SessionStore(ABC):
         the controller its overlay names already has that many fork sessions
         (``ForkRefusalReason.MAX_FORKS_REACHED``). It is passed only to a store
         that declares ``supports_controller_fork_limit``.
+
+        ``source_ending`` closes the source for good in the same transaction, in favour of
+        ``fork``, if the source hasn't moved: it gives the source's new checkpoint. It is
+        passed only to a store that declares ``supports_fork_source_ending``.
         """
 
         raise NotImplementedError(
@@ -6657,7 +6664,9 @@ class SessionStore(ABC):
 
         ``record`` is its abandonment record. The status stays as it is, and no event is
         written. Returns whether the session was there; one that already has a record keeps
-        it. Without this method ``run_once`` never starts a further attempt.
+        it and only gets the name of the next session. One whose record names another next
+        session, such as a rollover's successor, isn't closed. Without this method
+        ``run_once`` never starts a further attempt.
         """
 
         raise NotImplementedError("This SessionStore can't close an ended session.")

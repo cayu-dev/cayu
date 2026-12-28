@@ -29,7 +29,7 @@ from cayu.sessions._abandonment_checkpoint import (
     SessionPosition,
     next_session_of,
 )
-from cayu.sessions._environment_evidence import evidence_from_events
+from cayu.sessions._environment_evidence import SessionEnvironmentEvidence, evidence_from_events
 from cayu.sessions._page_reads import MAX_PAGE_READ_SESSIONS
 from cayu.sessions._pending_tool_round import PENDING_TOOL_ROUND_CHECKPOINT_KEY
 from cayu.sessions._pending_tool_round_reader import pending_tool_round_from_checkpoint
@@ -89,7 +89,9 @@ _ENDED_REQUESTS = frozenset(
 )
 
 
-async def ended_by_itself(app: CayuApp, session: Session, events: Sequence[Event]) -> bool:
+async def ended_by_itself(
+    app: CayuApp, session: Session, events: Sequence[Event], next_session_id: str
+) -> bool:
     """Whether ``session`` ended by itself, received only its request and left nothing open.
 
     ``events`` are all it has. The reads are separate, so ``close_for_next`` checks in its
@@ -99,8 +101,11 @@ async def ended_by_itself(app: CayuApp, session: Session, events: Sequence[Event
     store = app.session_store
     checkpoint = await store.load_checkpoint(session.id) or {}
     record = abandoned_session_from_checkpoint(checkpoint)
-    if next_session_of(record) is not None:
-        return True  # Decided before, by a caller that may have stopped right after.
+    following = next_session_of(record)
+    if following is not None:
+        # Decided before: by a caller that may have stopped right after, or by a rollover,
+        # whose successor does the work.
+        return following == next_session_id
     ending = next(event for event in reversed(events) if event.type in TERMINAL_EVENT_TYPES)
     if record is not None:
         if not _lost_its_worker(record):
@@ -112,7 +117,7 @@ async def ended_by_itself(app: CayuApp, session: Session, events: Sequence[Event
         and held_work(checkpoint) <= _READ_BELOW
         and _its_environments_are_gone(checkpoint, events)
         and await _tool_effects_are_known(store, session, checkpoint)
-        and await _model_request_ended(store, session)
+        and await model_request_ended(store, session)
         # Queued work of the session's own: a dispatched resume, a wake, a subagent's task.
         and await app._session_abandonment.tasks_are_terminal(session.id)
         and await _descendants_completed(app, session)
@@ -127,15 +132,24 @@ async def close_for_next(
     return await app.session_store.close_ended_session(
         session.id,
         position=SessionPosition.of(session, last_event_sequence),
-        record=abandoned_session_record(
-            reason="superseded",
-            metadata={},
-            tool_round={},
-            unknown_tool_calls=[],
-            # Its own ending stays its last event; nothing is owed.
-            after_failure={"abandoned_at": app._clock().isoformat()},
-            next_session_id=next_session_id,
-        ),
+        record=superseded_record(app, next_session_id),
+    )
+
+
+def superseded_record(app: CayuApp, next_session_id: str | None = None) -> dict[str, Any]:
+    """The record of a session whose work goes on in another.
+
+    A rollover leaves the name out: the write that creates the successor adds it.
+    """
+
+    return abandoned_session_record(
+        reason="superseded",
+        metadata={},
+        tool_round={},
+        unknown_tool_calls=[],
+        # Its own ending stays its last event; nothing is owed.
+        after_failure={"abandoned_at": app._clock().isoformat()},
+        next_session_id=next_session_id,
     )
 
 
@@ -147,6 +161,10 @@ def _received_only_its_request(events: Sequence[Event]) -> bool:
 
 
 def _its_environments_are_gone(checkpoint: dict[str, Any], events: Sequence[Event]) -> bool:
+    return environments_are_gone(checkpoint, evidence_from_events("", events))
+
+
+def environments_are_gone(checkpoint: dict[str, Any], evidence: SessionEnvironmentEvidence) -> bool:
     """Every sandbox a factory made for the session has its removal on record.
 
     A superseded session can't be resumed or closed, so nothing would free what it still
@@ -163,7 +181,6 @@ def _its_environments_are_gone(checkpoint: dict[str, Any], events: Sequence[Even
         # It owns a sandbox that maybe only a session below it was given. The key goes with
         # the last of them.
         return False
-    evidence = evidence_from_events("", events)
     return all(allocation.disposal != "unknown" for allocation in evidence.allocations)
 
 
@@ -242,7 +259,7 @@ async def _tool_effects_are_known(
     return True
 
 
-async def _model_request_ended(store: SessionStore, session: Session) -> bool:
+async def model_request_ended(store: SessionStore, session: Session) -> bool:
     """The latest model request can't still be running at its provider.
 
     One in the background goes on without its worker, and a resume can still collect it. A

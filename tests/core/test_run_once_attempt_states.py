@@ -146,6 +146,7 @@ class _World:
         # The tests of a module share one PostgreSQL database.
         self.name = f"verify-{uuid4().hex}"
         self.tasks: list[asyncio.Task] = []
+        self.context_policy = None
 
     def build(
         self, *steps: str, effect="external", policy=None, script=_Script, post=_Post, **app
@@ -169,6 +170,7 @@ class _World:
             AgentSpec(name="writer", model="scripted-model"),
             tools=[self.post, UserInputTool(), *extra],
             tool_policy=policy,
+            context_policy=self.context_policy,
         )
         self.app.register_agent(
             AgentSpec(name="child", model="scripted-model"), tools=[UserInputTool()]

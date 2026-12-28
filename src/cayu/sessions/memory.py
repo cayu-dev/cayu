@@ -320,6 +320,7 @@ if TYPE_CHECKING:
         CompletedTurnSnapshot,
         ContextViewPublicationSource,
     )
+    from cayu.sessions._source_ending import SourceEnding
     from cayu.sessions._temporary_continuation import TemporaryServiceAdmission
     from cayu.sessions.context_views import ContextViewLifecycleEvent as _ContextViewLifecycleEvent
     from cayu.sessions.context_views import ContextViewManifest as _ContextViewManifest
@@ -819,6 +820,7 @@ class InMemorySessionStore(
     supports_supervision_events: ClassVar[bool] = True
     supports_fork_controller_reads: ClassVar[bool] = True
     supports_controller_fork_limit: ClassVar[bool] = True
+    supports_fork_source_ending: ClassVar[bool] = True
     child_session_notification_version: ClassVar[int | None] = 1
     supports_public_authority_aliases: ClassVar[bool] = True
     supports_targeted_tool_grants: ClassVar[bool] = True
@@ -2217,6 +2219,7 @@ class InMemorySessionStore(
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
         max_controller_forks: int | None = None,
+        source_ending: SourceEnding | None = None,
     ) -> ProfiledSessionForkResult:
         relationship, copied_events = session_fork_rules._copy_profiled_fork_authority(
             fork=fork,
@@ -2237,6 +2240,7 @@ class InMemorySessionStore(
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
             max_controller_forks=max_controller_forks,
+            source_ending=source_ending,
         )
         return ProfiledSessionForkResult(session=created, events=tuple(copied_events))
 
@@ -2256,6 +2260,7 @@ class InMemorySessionStore(
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
         max_controller_forks: int | None = None,
+        source_ending: SourceEnding | None = None,
     ) -> Session:
         return await memory_session_creation.create_fork(
             self._session_creation_state,
@@ -2272,6 +2277,7 @@ class InMemorySessionStore(
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
             max_controller_forks=max_controller_forks,
+            source_ending=source_ending,
         )
 
     async def load(self, session_id: str) -> Session | None:

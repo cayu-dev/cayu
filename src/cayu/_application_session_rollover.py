@@ -20,12 +20,25 @@ from cayu.providers.base import ModelRequest
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
 from cayu.runtime._context_request import agent_request_options, runtime_context_request
 from cayu.runtime._model_execution_selection import _session_agent_spec
+from cayu.runtime._own_ending import superseded_record
+from cayu.runtime._rollover_source import (
+    read_below,
+    require_work_not_elsewhere,
+    source_refusal,
+    unknown_calls_of,
+)
 from cayu.runtime._session_fork import generated_fork_session_id
 from cayu.runtime._session_request_boundary import prepare_fork_session_request_with_identity
 from cayu.runtime._task_execution_admission import require_unretired_task_session_identity
 from cayu.runtime.application_lifecycle import _admitted_entrance
+from cayu.sessions._abandonment_checkpoint import (
+    ABANDONED_SESSION_CHECKPOINT_KEY,
+    SessionPosition,
+)
 from cayu.sessions._checkpoint_secret_validation import require_secret_free_durable_object
+from cayu.sessions._source_ending import ENDED_FOR_ANOTHER_STATUSES, SourceEnding
 from cayu.sessions._successor_seed import SuccessorSeed, started_by_an_earlier_release
+from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.forks import ForkRequestConflict, session_fork_profile_relationship
 from cayu.sessions.records import Session
 from cayu.sessions.requests import (
@@ -39,6 +52,7 @@ from cayu.sessions.rollover import (
     SESSION_ROLLOVER_METADATA_KEY,
     SessionRollover,
     SuccessorContextTooLarge,
+    UnknownToolCall,
 )
 from cayu.sessions.transcript_queries import TranscriptSnapshot
 
@@ -58,6 +72,7 @@ class _Plan:
     """The fork that starts one successor, from one reading of its source.
 
     ``exists`` is true when that very fork already started ``successor_id``.
+    ``closed`` is true when the source was closed for good, so nothing can compact it.
     """
 
     source: Session
@@ -66,6 +81,8 @@ class _Plan:
     request: ForkSessionRequest
     successor_id: str
     exists: bool
+    unknown_calls: tuple[UnknownToolCall, ...]
+    closed: bool
 
 
 def _started_by_request(
@@ -121,10 +138,20 @@ class SessionRolloverEntrances:
         seed: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> SessionRollover:
-        """Start a fresh successor of a completed session from its summary or your seed.
+        """Start a fresh successor of an ended session from its summary or your seed.
 
-        The source must be ``completed`` and must not be waiting on anything: an
-        approval, a person's answer, a tool round or a sleep. Its agent must use
+        The source must be ``completed``, ``failed`` or ``interrupted`` and must not be
+        waiting on anything: an approval, a person's answer, a tool round or a sleep.
+        One that didn't complete must have no open model request and no unread message
+        either, and every session below it must have ended, except forks. An interrupted
+        one that still keeps a sandbox is closed first (``close_session``). Such a source
+        is closed for good in the write that starts the successor: any start of it, and
+        another successor, raise ``SessionClosedConflict``, naming the first one. A session
+        below it that has ended can still be resumed by hand. The successor's context and
+        the result's ``unknown_tool_calls`` name the calls of unknown outcome that a closed
+        source, or a closed session below it, has left. A session that ``run_once`` followed
+        with another attempt raises ``SessionClosedConflict``, and one that was rolled over
+        gets no further attempt. The source's agent must use
         ``CheckpointCompactionContextPolicy`` or ``AdaptiveCompactionContextPolicy``
         and its checkpoint must hold a compaction summary (``compact_session`` makes
         one). The successor is an ordinary fork with the source's agent, execution
@@ -153,7 +180,7 @@ class SessionRolloverEntrances:
         workload secret is refused, not redacted: the model would otherwise start from
         a text nobody checked. ``metadata`` is the successor's own session metadata.
 
-        Apart from that compaction the source is left as it was. A successor belongs
+        Apart from that compaction and that closing the source is left as it was. A successor belongs
         to the source's exact position (its instance, run epoch, transcript length and
         summary, or your seed) and is created together with its context, so it never
         exists without it:
@@ -191,6 +218,12 @@ class SessionRolloverEntrances:
                     f"{_over_bound(fit)} Compacting the source can't shorten a seed the "
                     "application wrote: give a shorter one, or run the agent on a model with a "
                     "larger context window."
+                )
+            if planned.closed:
+                raise SuccessorContextTooLarge(
+                    f"{_over_bound(fit)} The source is closed for good, so it can't be compacted: "
+                    "give the successor a shorter seed of your own, or run the agent on a model "
+                    "with a larger context window."
                 )
             # The successor would start past what its policy lets a request hold, and
             # its seed alone can't be compacted there. Compact the source the way the
@@ -259,6 +292,7 @@ class SessionRolloverEntrances:
             context_tokens=None if fit is None else fit.input_tokens,
             context_bound_tokens=None if fit is None else fit.bound_tokens,
             context_bound_source=None if fit is None else fit.bound_source,
+            unknown_tool_calls=planned.unknown_calls,
         ).with_session_ids(self.project_session_id_for_exposure)
 
     async def _rollover_compaction_key(
@@ -317,9 +351,22 @@ class SessionRolloverEntrances:
             if successor_session_id is None
             else await self.session_store.load(successor_session_id)
         )
+        # Read before all else, so whatever happens to the source from here on shows in the
+        # write that ends it.
+        latest = await self.session_store.query_events(
+            EventQuery(session_id=source_id, order_by=EventOrder.SEQUENCE_DESC, limit=1)
+        )
         source, checkpoint = await load_runtime_session_checkpoint_snapshot(
             self._runtime_session_store, source_id
         )
+        if (
+            source.status in ENDED_FOR_ANOTHER_STATUSES
+            and not self.session_store.supports_fork_source_ending
+        ):
+            raise ValueError(
+                "This SessionStore can only roll over a completed session: it can't end the "
+                "source in the write that starts the successor (supports_fork_source_ending)."
+            )
         if source.status not in ROLLOVER_SOURCE_STATUSES:
             endings = " or ".join(status.value for status in ROLLOVER_SOURCE_STATUSES)
             raise ValueError(
@@ -330,17 +377,25 @@ class SessionRolloverEntrances:
         await self._session_fork.preflight_fork_source_checkpoint_state(source, checkpoint)
         transcript = await self.session_store.load_transcript_snapshot(source_id)
         messages = [record.message for record in transcript.records]
+        own_unknown = tuple(unknown_calls_of(source_id, checkpoint))
+        below_refusal, unknown_below = await read_below(self, source)
+        refusal = await source_refusal(self, source, checkpoint) or below_refusal
+        unknown_calls = (*own_unknown, *unknown_below)
         try:
             context = successor_context_seed(
                 self._get_registered_agent(source.agent_name).context_policy,
                 messages,
                 checkpoint,
                 application_seed=seed,
+                unknown_calls=unknown_calls,
             )
         except NoSummaryToCarry as error:
+            require_work_not_elsewhere(checkpoint)
             if successor_session_id is not None:
                 # Without a summary there is no request that could have started it.
                 _started_by_request(taken, successor_session_id, source_id, (), cause=error)
+            if refusal is not None:
+                raise refusal from None
             raise
         # Before anything counts, stores or quotes the seed.
         require_secret_free_durable_object(
@@ -355,6 +410,15 @@ class SessionRolloverEntrances:
             context.checkpoint,
             transcript_cursor=transcript.cursor,
             from_application=seed is not None,
+            source_unknown_calls=own_unknown,
+            ending=(
+                SourceEnding(
+                    superseded_record(self),
+                    SessionPosition.of(source, latest[0].sequence if latest else None),
+                )
+                if source.status in ENDED_FOR_ANOTHER_STATUSES
+                else None
+            ),
         )
         request = ForkSessionRequest(
             source_session_id=source_id,
@@ -375,10 +439,18 @@ class SessionRolloverEntrances:
             taken = await self.session_store.load(successor_id)
         else:
             successor_id = successor_session_id
-        exists = _started_by_request(
-            taken, successor_id, source_id, prepared.accepted_request_sha256s
-        )
+        try:
+            exists = _started_by_request(
+                taken, successor_id, source_id, prepared.accepted_request_sha256s
+            )
+        except ForkRequestConflict:
+            # Another successor id wouldn't help where one session follows for good.
+            require_work_not_elsewhere(checkpoint)
+            raise
         if not exists:
+            require_work_not_elsewhere(checkpoint)
+            if refusal is not None:
+                raise refusal
             await require_unretired_task_session_identity(
                 successor_id, task_store=self._task_store, redactor=self._secret_redactor
             )
@@ -389,6 +461,8 @@ class SessionRolloverEntrances:
             request=request.model_copy(update={"source_session_id": public_source_id}),
             successor_id=successor_id,
             exists=exists,
+            unknown_calls=unknown_calls,
+            closed=ABANDONED_SESSION_CHECKPOINT_KEY in (checkpoint or {}),
         )
 
     async def _successor_fit(self: CayuApp, planned: _Plan) -> SuccessorContextFit | None:

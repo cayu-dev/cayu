@@ -126,6 +126,7 @@ from cayu.runtime._model_step_executor import (
     _tool_capability_ceiling_exposure,
 )
 from cayu.runtime._recovery_ownership import RecoveryOwnership
+from cayu.runtime._rollover_source import require_rollover_checkpoint
 from cayu.runtime._session_tool_discovery import (
     _require_tool_discovery_view,
     _tool_discovery_operation_initializer,
@@ -2294,6 +2295,7 @@ class SessionFork:
                 prompt_workflow.require_prepared_intent(source_checkpoint)
             if seed is not None:
                 seed.require_source(current_source)
+                require_rollover_checkpoint(current_source, source_checkpoint, seed)
                 return seed.checkpoint()
             if not request.copy_checkpoint:
                 # Nothing is copied, so a pending approval stays with the source.
@@ -2925,6 +2927,7 @@ class SessionFork:
                     events=[copy_event(event) for event in prepared_events],
                     transcript_validator=transcript_validator,
                     operation_initializer=tool_discovery_initializer,
+                    source_ending=None if seed is None else seed.ending,
                     max_controller_forks=(
                         None
                         if verified_controller is None

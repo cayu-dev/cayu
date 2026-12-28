@@ -14,15 +14,29 @@ SESSION_ROLLOVER_CHECKPOINT_REASON = "session_rollover"
 #: Successor metadata naming the source position and seed it was started from.
 SESSION_ROLLOVER_METADATA_KEY = "cayu:session_rollover"
 #: How a source may have ended. Every check of a rollover's source reads this list.
-ROLLOVER_SOURCE_STATUSES = (SessionStatus.COMPLETED,)
+ROLLOVER_SOURCE_STATUSES = (
+    SessionStatus.COMPLETED,
+    SessionStatus.FAILED,
+    SessionStatus.INTERRUPTED,
+)
 
 
 class SuccessorContextTooLarge(ValueError):
     """A successor's seed is over what its first request may hold, even after compacting."""
 
 
+class UnknownToolCall(BaseModel):
+    """An external call of a closed session that may or may not have taken effect."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: str
+    tool_name: str
+    tool_call_id: str
+
+
 class SessionRollover(BaseModel):
-    """A successor started from a completed session's summary or the application's seed.
+    """A successor started from an ended session's summary or the application's seed.
 
     ``successor_session_id`` is a fork of ``source_session_id`` (its
     ``parent_session_id``, with a ``session.forked`` event naming the source) that
@@ -44,6 +58,10 @@ class SessionRollover(BaseModel):
     ``application`` it is the text given to ``roll_over_session``: ``summary_chars``
     is its length with Cayu's opening lines, ``carried_message_count`` is 0, and
     ``summarized_through`` is ``None``, since only the application knows what it covers.
+
+    ``unknown_tool_calls`` names the calls that nobody knows the outcome of: those a source
+    closed for good, or a session below it, had left open. The successor's context names
+    them too.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -59,6 +77,7 @@ class SessionRollover(BaseModel):
     context_tokens: StrictInt | None = Field(default=None, ge=0, le=MAX_DURABLE_JSON_INTEGER)
     context_bound_tokens: StrictInt | None = Field(default=None, ge=1, le=MAX_DURABLE_JSON_INTEGER)
     context_bound_source: str | None = None
+    unknown_tool_calls: tuple[UnknownToolCall, ...] = ()
 
     def with_session_ids(self, project: Callable[[str], str]) -> SessionRollover:
         """Return a copy with both session ids passed through ``project``."""
@@ -67,5 +86,9 @@ class SessionRollover(BaseModel):
             update={
                 "source_session_id": project(self.source_session_id),
                 "successor_session_id": project(self.successor_session_id),
+                "unknown_tool_calls": tuple(
+                    call.model_copy(update={"session_id": project(call.session_id)})
+                    for call in self.unknown_tool_calls
+                ),
             }
         )

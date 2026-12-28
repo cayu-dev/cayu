@@ -627,6 +627,12 @@ doesn't, the session is compacted first, and when it still doesn't, the rollover
 is refused with `SuccessorContextTooLarge` naming the bound.
 To start the successor from text your application wrote and checked instead of the
 summary, pass `seed=` (`--seed-file PATH` in the CLI).
+A failed or interrupted session can be rolled over too, once nothing of it is open: no
+approval, question, unfinished tool call or unread message, and no session below it that
+hasn't ended. It then has that one successor and never starts again. Close it first
+(`app.close_session`) when it was interrupted and still keeps a sandbox, or when nobody knows
+whether one of its calls took effect: the successor then starts with the names of those calls,
+and `unknown_tool_calls` lists them.
 Deep guide: [session forks](https://github.com/cayu-dev/cayu/blob/main/docs/session-forks.md).
 
 ## Recurring work on a schedule

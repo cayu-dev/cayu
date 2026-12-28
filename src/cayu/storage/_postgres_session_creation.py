@@ -78,6 +78,7 @@ from cayu.sessions.transcript_queries import (
 from cayu.storage import _creation_fence
 from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_event_delivery as event_delivery_ops
+from cayu.storage import _postgres_locked_reads as locked_reads
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage import _postgres_transcript as transcript_ops
 from cayu.storage import _postgres_transcript_content as transcript_content
@@ -87,6 +88,7 @@ from cayu.storage._session_store_sql import controller_fork_count_sql
 
 if TYPE_CHECKING:
     from cayu.sessions._invocation_configuration import InvocationConfiguration
+    from cayu.sessions._source_ending import SourceEnding
 
 
 async def create(
@@ -513,6 +515,7 @@ async def create_fork(
     checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
     operation_initializer: SessionOperationInitializer | None = None,
     max_controller_forks: int | None = None,
+    source_ending: SourceEnding | None = None,
     ensure_ready: Callable[[], Awaitable[None]],
     store_now: Callable[[Any], Awaitable[datetime]],
     lock_closure_lineage: Callable[[Any], Awaitable[None]],
@@ -528,6 +531,7 @@ async def create_fork(
     supports_model_failover: Callable[[], bool],
     unique_violation: type[Exception],
     checkpoint_values: Callable[[str, dict[str, Any], datetime], tuple[object, ...]],
+    upsert_checkpoint: Callable[[Any, str, dict[str, Any], datetime], Awaitable[None]],
 ) -> Session:
     source_session_id, fork, allowed_statuses, transcript_cursor = _prepare_session_fork_request(
         source_session_id=source_session_id,
@@ -706,6 +710,18 @@ async def create_fork(
                     operation_initializer,
                 )
 
+                if source_ending is not None:
+                    # Everything that moves a session holds the row that is locked above.
+                    read = locked_reads.last_event_sequence(source_session_id)
+                    await cur.execute(read.query, read.parameters)
+                    last = read.decode(await cur.fetchall())
+                    ended = source_ending.checkpoint(
+                        source_session,
+                        await load_checkpoint(cur, source_session_id),
+                        last,
+                        fork.id,
+                    )
+                    await upsert_checkpoint(cur, source_session_id, ended, await store_now(cur))
                 if scoped:
                     with _as_taken_session_id(fork.id):
                         await require_available_closure_identity(cur, fork.id)

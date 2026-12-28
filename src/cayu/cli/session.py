@@ -615,9 +615,10 @@ def add_session_parser(subparsers: Any) -> None:
 
     rollover_parser = commands.add_parser(
         "rollover",
-        help="Continue a completed long-lived session in a fresh successor.",
+        help="Continue a long-lived session that has ended in a fresh successor.",
         description=(
-            "Start a successor of a completed session from its context summary: a fork "
+            "Start a successor of a session that has ended, also in a failure or an "
+            "interruption, from its context summary: a fork "
             "that keeps only the system prompt and starts from the session's compaction "
             "summary followed by the messages after it. The agent must use "
             "AdaptiveCompactionContextPolicy or CheckpointCompactionContextPolicy and the "
@@ -626,7 +627,10 @@ def add_session_parser(subparsers: Any) -> None:
             "one it works out from the model's context window); when it doesn't, the "
             "session is compacted first, and when it still doesn't, the rollover is "
             "refused naming the bound. A session waiting on an approval, an answer, a tool "
-            "round or a sleep, or holding peer content, is refused. Apart from that "
+            "round or a sleep, or holding peer content, is refused, and so is one that didn't "
+            "complete and has a model request or a session below it open, or was interrupted "
+            "and still keeps a sandbox: close that one first (cayu session close). One that "
+            "didn't complete is closed for good and gets this one successor. Apart from that "
             "compaction the source is left as it was; continue the successor instead. With "
             "--application NAME it rolls over a Cayu Cloud Agent's session through the "
             "Agent's API (developer or admin). Without it, it opens the project's "
@@ -940,6 +944,16 @@ def _roll_over_session(args: argparse.Namespace) -> int:
             f"{'summary' if rollover.seed_source == 'summary' else 'seed'} is "
             f"{rollover.summary_chars} characters."
             + (" The session was compacted first." if rollover.compacted_source else "")
+            + (
+                " Nobody knows whether these calls took effect: "
+                + ", ".join(
+                    terminal_safe(f"{call.tool_name} ({call.tool_call_id})")
+                    for call in rollover.unknown_tool_calls
+                )
+                + "."
+                if rollover.unknown_tool_calls
+                else ""
+            )
             + (
                 " Its policy sets no size bound."
                 if rollover.context_bound_tokens is None

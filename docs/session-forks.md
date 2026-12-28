@@ -81,8 +81,9 @@ labels and task, and names the source as its `parent_session_id`. The successor'
 `session.checkpointed` event with `reason: "session_rollover"` marks it as a rollover, and
 the source's direct children (`session_lineage`) list it.
 
-- The source must be `completed`, with nothing pending: an approval, a person's answer, an
-  unsettled tool round or a sleep is refused, as for any fork.
+- The source must be `completed`, `failed` or `interrupted`, with nothing pending: an
+  approval, a person's answer, an unsettled tool round or a sleep is refused, as for any fork.
+  "After a failure or an interruption" below says what else counts there.
 - Its agent must use `AdaptiveCompactionContextPolicy` or
   `CheckpointCompactionContextPolicy`, and its checkpoint must hold a summary.
   `compact_session` makes one on request. Under size-based compaction (always, for the
@@ -115,8 +116,8 @@ the source's direct children (`session_lineage`) list it.
   provider's context window applies to the successor's first request, as to any other.
 - A session holding peer content is refused: the policy keeps that content typed under the
   source's disclosure authority, and a summary in another session can't carry it.
-- Apart from that compaction the source is left as it was. Continue the successor; resuming
-  the source continues the old line of work beside it.
+- Apart from that compaction a completed source is left as it was. Continue the successor;
+  resuming the source continues the old line of work beside it.
 - A successor belongs to the source's exact position: its run epoch, transcript length and
   the seed built from them, recorded in the successor's `cayu:session_rollover` metadata.
   Rolling over again from the same position returns the same successor; once the source
@@ -134,6 +135,59 @@ the source's direct children (`session_lineage`) list it.
   Rolling the source over again with that successor's id is refused with
   `ForkRequestConflict` and leaves the successor as it is. Read it to decide whether to use
   it, or roll the source over under another id.
+
+### After a failure or an interruption
+
+A session that failed, was cancelled, stopped by a person or reached a limit can be rolled
+over like a completed one. The old session could still be continued, so the rollover closes
+it for good in the write that starts the successor: the work goes on in that one only.
+Nothing may be open that would go on beside it:
+
+| The source | A successor |
+| --- | --- |
+| Failed, or was interrupted by a limit, a shutdown, a cancellation or a person, and nothing is open | yes |
+| Was closed or abandoned (`close_session`, `abandon_session`) | yes, also with calls of unknown outcome |
+| Was interrupted and still keeps a sandbox | no: close it first (below) |
+| Waits for an approval, an answer, a child session or a wake | no: answer it, let it wake, or close it |
+| Holds a tool round that isn't finished, or an external call of unknown outcome | no: resume, recover or close it |
+| Has a background model request, or a queued message no run has read | no: resume it, or withdraw the message |
+| Has a session below it that is pending, running or interrupted, a fork not counted | no: let that one end, or close it |
+| Was stopped before its files were copied back from its environment | no: recover it first, which copies them |
+| Still runs, or lost its worker and wasn't settled yet | no: wait, or let `reconcile_orphaned_sessions` settle it |
+| Was followed by another attempt of `run_once` | no: `SessionClosedConflict` names the attempt |
+
+- **The first successor is the only one.** The same call finds it again. Another successor
+  id, seed or metadata raises `SessionClosedConflict`, which names the successor. To go on
+  from the source in a second place, fork it by hand (`fork_session`). Deleting the successor
+  doesn't free the source. A completed source isn't closed: it can be resumed, and rolled over
+  more than once.
+- **A sandbox is released by closing the source first.** An interrupted session keeps its
+  sandbox for a resume that won't come any more. `close_session` (`cayu session close`)
+  releases it, marks the session as failed and closes its open child sessions, and theirs;
+  then roll it over. That close also ends the unfinished forks of the source, so let a
+  fork that you still need finish before.
+- Nothing is written on the sessions below the source. One that has completed can still be
+  resumed, by hand or by a dispatch that waits in a queue, as below any session that is closed
+  for good. Its result then reaches neither the source nor the successor.
+- A queued dispatch for the source itself isn't cancelled by the rollover. The worker that
+  claims it fails its task with the same `SessionClosedConflict`, and doesn't try it again.
+- Closing a session settles calls that nobody knows the outcome of by recording them as
+  unknown. The successor's context starts by naming each such call, also one of a session
+  below the source, and tells the model to check before it repeats one. The result lists
+  them in `unknown_tool_calls`, with the session each belongs to.
+- **`run_once(attempts=N)` and a rollover never both follow one session.** Both ask under the
+  source's lock when they write, and the first one to write wins. After a rollover, `run_once`
+  returns the source's own outcome and starts no further attempt, also when the successor has
+  completed: read the successor. After a further attempt, the rollover is refused.
+- A closed source can't be compacted, so a summary that doesn't fit is refused with
+  `SuccessorContextTooLarge` at once. Give a seed of your own.
+- A budget that is used up doesn't stop the rollover, but the successor is charged to the
+  same application, agent and causal budgets, so its first model call is refused as long as
+  one of them is. The same goes for the model call of a compaction that the seed needs. A
+  limit on one session (`RunLimits`) starts again in the successor. To cap the whole work, put
+  the cap on its `causal_budget_id`.
+- A source whose execution deadline has passed can't be rolled over: the deadline covers what
+  is forked from it too.
 
 ### Start the successor from your own seed
 
@@ -188,7 +242,8 @@ written after it, and the summary's length; who wrote what it starts from
 (`compacted_source`); and the successor's first-request reading (`context_tokens`), its
 bound (`context_bound_tokens`) and the bound's source (`context_bound_source`:
 `model_catalog` or `fallback` for the adaptive policy's window, `policy_setting` for a fixed
-trigger, `None` under turn-based selection). From the terminal, against the project's
+trigger, `None` under turn-based selection), and the calls of unknown outcome
+(`unknown_tool_calls`). From the terminal, against the project's
 application, or with `--application NAME` against a Cayu Cloud Agent, through the Agent's
 `POST /api/sessions/{session_id}/rollover` (a developer or admin; the route answers 404
 for an unknown session and 409 with the reason for one it refuses):

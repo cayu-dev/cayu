@@ -24565,7 +24565,7 @@ export type SessionQueuedMessage = {
 /**
  * SessionRollover
  *
- * A successor started from a completed session's summary or the application's seed.
+ * A successor started from an ended session's summary or the application's seed.
  *
  * ``successor_session_id`` is a fork of ``source_session_id`` (its
  * ``parent_session_id``, with a ``session.forked`` event naming the source) that
@@ -24587,6 +24587,10 @@ export type SessionQueuedMessage = {
  * ``application`` it is the text given to ``roll_over_session``: ``summary_chars``
  * is its length with Cayu's opening lines, ``carried_message_count`` is 0, and
  * ``summarized_through`` is ``None``, since only the application knows what it covers.
+ *
+ * ``unknown_tool_calls`` names the calls that nobody knows the outcome of: those a source
+ * closed for good, or a session below it, had left open. The successor's context names
+ * them too.
  */
 export type SessionRollover = {
     /**
@@ -24633,6 +24637,10 @@ export type SessionRollover = {
      * Transcript Cursor
      */
     transcript_cursor: number;
+    /**
+     * Unknown Tool Calls
+     */
+    unknown_tool_calls?: Array<UnknownToolCall>;
 };
 
 /**
@@ -27998,6 +28006,26 @@ export type TrialRequestSpec = {
      * Trials
      */
     trials?: number;
+};
+
+/**
+ * UnknownToolCall
+ *
+ * An external call of a closed session that may or may not have taken effect.
+ */
+export type UnknownToolCall = {
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**

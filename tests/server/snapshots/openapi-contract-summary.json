@@ -33200,7 +33200,7 @@
     },
     "SessionRollover": {
       "additionalProperties": false,
-      "description": "A successor started from a completed session's summary or the application's seed.\n\n``successor_session_id`` is a fork of ``source_session_id`` (its\n``parent_session_id``, with a ``session.forked`` event naming the source) that\nholds only ``transcript_cursor`` of the source's messages and starts from a\n``context_compaction`` summary of the rest. ``summarized_through`` is where the\nsource's own summary ended, ``carried_message_count`` how many later source\nmessages were written into the successor's summary after it, and\n``summary_chars`` that summary's length.\n\n``context_bound_tokens`` is the input the successor's first request may hold\nbefore its policy would compact it, ``context_bound_source`` where that comes\nfrom (``model_catalog`` or ``fallback`` for the adaptive policy's context window,\n``policy_setting`` for a fixed trigger), and ``context_tokens`` that request's\nreading, below the bound. All three are ``None`` under turn-based selection,\nwhich sets no bound. ``compacted_source`` is true when the source had to be\ncompacted first for the seed to fit.\n\n``seed_source`` says who wrote what the successor starts from. For\n``application`` it is the text given to ``roll_over_session``: ``summary_chars``\nis its length with Cayu's opening lines, ``carried_message_count`` is 0, and\n``summarized_through`` is ``None``, since only the application knows what it covers.",
+      "description": "A successor started from an ended session's summary or the application's seed.\n\n``successor_session_id`` is a fork of ``source_session_id`` (its\n``parent_session_id``, with a ``session.forked`` event naming the source) that\nholds only ``transcript_cursor`` of the source's messages and starts from a\n``context_compaction`` summary of the rest. ``summarized_through`` is where the\nsource's own summary ended, ``carried_message_count`` how many later source\nmessages were written into the successor's summary after it, and\n``summary_chars`` that summary's length.\n\n``context_bound_tokens`` is the input the successor's first request may hold\nbefore its policy would compact it, ``context_bound_source`` where that comes\nfrom (``model_catalog`` or ``fallback`` for the adaptive policy's context window,\n``policy_setting`` for a fixed trigger), and ``context_tokens`` that request's\nreading, below the bound. All three are ``None`` under turn-based selection,\nwhich sets no bound. ``compacted_source`` is true when the source had to be\ncompacted first for the seed to fit.\n\n``seed_source`` says who wrote what the successor starts from. For\n``application`` it is the text given to ``roll_over_session``: ``summary_chars``\nis its length with Cayu's opening lines, ``carried_message_count`` is 0, and\n``summarized_through`` is ``None``, since only the application knows what it covers.\n\n``unknown_tool_calls`` names the calls that nobody knows the outcome of: those a source\nclosed for good, or a session below it, had left open. The successor's context names\nthem too.",
       "properties": {
         "carried_message_count": {
           "maximum": 9.223372036854776e+18,
@@ -33291,6 +33291,14 @@
           "minimum": 0.0,
           "title": "Transcript Cursor",
           "type": "integer"
+        },
+        "unknown_tool_calls": {
+          "default": [],
+          "items": {
+            "$ref": "#/components/schemas/UnknownToolCall"
+          },
+          "title": "Unknown Tool Calls",
+          "type": "array"
         }
       },
       "required": [
@@ -38602,6 +38610,31 @@
         "monotonic_seconds"
       ],
       "title": "TrialAdmission",
+      "type": "object"
+    },
+    "UnknownToolCall": {
+      "additionalProperties": false,
+      "description": "An external call of a closed session that may or may not have taken effect.",
+      "properties": {
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "tool_call_id": {
+          "title": "Tool Call Id",
+          "type": "string"
+        },
+        "tool_name": {
+          "title": "Tool Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "tool_name",
+        "tool_call_id"
+      ],
+      "title": "UnknownToolCall",
       "type": "object"
     },
     "UpdateSessionLabelsBody": {

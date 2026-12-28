@@ -39,11 +39,41 @@ def preserve_abandonment_checkpoint(
 ) -> None:
     key = ABANDONED_SESSION_CHECKPOINT_KEY
     if current is not None and key in current:
+        if _PUBLICATION_ALLOWED.get() and _only_names_the_next_session(
+            current[key], replacement.get(key)
+        ):
+            return
         # Once selected, even the abandonment owner cannot rewrite the reason
         # or the retained uncertain call identities.
         replacement[key] = copy_durable_json_object(current[key], key)
     elif not _PUBLICATION_ALLOWED.get():
         replacement.pop(key, None)
+
+
+def _only_names_the_next_session(current: Any, replacement: Any) -> bool:
+    return (
+        type(replacement) is dict
+        and next_session_of(replacement) is not None
+        and NEXT_SESSION_FIELD not in current
+        and {k: v for k, v in replacement.items() if k != NEXT_SESSION_FIELD} == current
+    )
+
+
+def continued_elsewhere(
+    checkpoint: dict[str, Any] | None, record: dict[str, Any], next_session_id: str
+) -> dict[str, Any]:
+    """``checkpoint`` of a session whose work goes on in ``next_session_id``.
+
+    A record that is already there stays as it is and only gets the name, once: whichever
+    session is named first is the only one that follows. ``record`` is for a session without
+    one. The caller has checked that no other session is named.
+    """
+
+    kept = (checkpoint or {}).get(ABANDONED_SESSION_CHECKPOINT_KEY, record)
+    return {
+        **(checkpoint or {}),
+        ABANDONED_SESSION_CHECKPOINT_KEY: {**kept, NEXT_SESSION_FIELD: next_session_id},
+    }
 
 
 class SessionPosition(NamedTuple):
@@ -73,9 +103,16 @@ class ClosingAt:
         # Imported here: checkpoint rules load without the runtime, which this pulls in.
         from cayu.sessions._pending_tool_round import PENDING_TOOL_ROUND_CHECKPOINT_KEY
 
-        self.closed = SessionPosition.of(session, last_event_sequence) == self.position
-        if not self.closed or ABANDONED_SESSION_CHECKPOINT_KEY in (checkpoint or {}):
+        following = next_session_of(self.record)
+        kept = (checkpoint or {}).get(ABANDONED_SESSION_CHECKPOINT_KEY)
+        # A successor that a rollover started first keeps the session.
+        self.closed = SessionPosition.of(
+            session, last_event_sequence
+        ) == self.position and next_session_of(kept) in {None, following}
+        if not self.closed or next_session_of(kept) is not None:
             return None
+        if kept is not None:
+            return None if following is None else continued_elsewhere(checkpoint, kept, following)
         closed = {**(checkpoint or {}), ABANDONED_SESSION_CHECKPOINT_KEY: self.record}
         tool_round = closed.pop(PENDING_TOOL_ROUND_CHECKPOINT_KEY, None)
         if tool_round is not None:

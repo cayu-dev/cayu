@@ -105,6 +105,7 @@ from cayu.budgets.usage_costs import build_usage_cost_report
 from cayu.configuration import DEFAULT_MAX_STEPS, MAX_STEPS
 from cayu.context.structured_output import StructuredOutputSpec
 from cayu.context.thinking import ThinkingConfig
+from cayu.deadlines import ExecutionDeadlineExceeded
 from cayu.evals.corpus import pricing_profile_identity
 from cayu.evals.execution import evaluation_target_identity
 from cayu.evals.memory_reporting import (
@@ -9243,17 +9244,19 @@ def create_router(
         "/sessions/{session_id}/rollover",
         response_model=SessionRollover,
         dependencies=protected,
-        summary="Continue a completed long-lived session in a fresh successor",
+        summary="Continue a long-lived session that has ended in a fresh successor",
     )
     async def roll_over_session(session_id: NonBlankString, body: RollOverSessionBody):
-        """Start a successor of a completed session from its context summary, as
+        """Start a successor of an ended session from its context summary, as
         ``CayuApp.roll_over_session`` does: a fork that starts from the session's
         compaction summary and the messages after it, or from the ``seed`` the caller
         wrote instead, linked to the source. Sending it again from the same source
         position returns the same successor; another seed or other metadata under the
-        same ``successor_session_id`` is refused with 409. So is a session that isn't
-        completed, waits on anything, or has neither a summary nor a seed, and a
-        successor that can't fit its first request.
+        same ``successor_session_id`` is refused with 409. So is a session that still
+        runs, waits on anything, didn't complete and has something open, was followed by
+        another attempt, or has neither a summary nor a seed, and a successor that can't
+        fit its first request. ``unknown_tool_calls`` names the calls a closed session left
+        without a known outcome.
         """
 
         try:
@@ -9271,7 +9274,7 @@ def create_router(
                 seed=body.seed,
                 metadata=body.metadata,
             )
-        except (KeyError, RuntimeError, ValueError) as exc:
+        except (KeyError, RuntimeError, ValueError, ExecutionDeadlineExceeded) as exc:
             detail = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
             raise HTTPException(status_code=409, detail=cayu_app.redact_json(str(detail))) from exc
 

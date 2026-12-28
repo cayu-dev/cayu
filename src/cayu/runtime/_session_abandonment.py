@@ -25,6 +25,7 @@ from cayu.events import (
     event_with_runtime_payload_authority,
 )
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
+from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
@@ -538,8 +539,17 @@ def _no_operation_is_active(value: Any) -> bool:
     return type(value) is dict and value.get("active_operation_id", value) is None
 
 
+def _submissions_are_settled(value: Any) -> bool:
+    # A submission that reached its queue, or was refused, stays as a receipt.
+    return type(value) is dict and all(
+        type(record) is dict and record.get("record_type") == DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
+        for record in value.values()
+    )
+
+
 # At rest or not by what the record says.
 _AT_REST_WHEN: dict[str, Callable[[Any], bool]] = {
+    "durable_subagent_submissions": _submissions_are_settled,
     "session_operations": _no_operation_is_active,
     "workspace_checkpoints": _workspace_revisions_are_durable,
 }
@@ -581,7 +591,6 @@ _WORK_CHECKPOINT_KEYS = frozenset(
         "browser_controls",
         "cayu:egress_authority_transition",
         "durable_subagent_submission_seeds",
-        "durable_subagent_submissions",
         "execution_snapshots",
         "producer_output_owner",
         "prompt_anatomy_transition_intents",
@@ -1078,7 +1087,7 @@ class SessionAbandonment:
                 "in this application, and the session has child sessions that haven't "
                 "ended; end them first."
             )
-        if await self._foreground_parent_waits(session):
+        if await self.foreground_parent_waits(session):
             raise SessionStatusConflict(
                 "This subagent's parent session waits on it; end the parent session instead."
             )
@@ -1482,7 +1491,7 @@ class SessionAbandonment:
                 "Session has a task that is not finished; cancel it first "
                 "(`cayu task cancel`), then close the session."
             )
-        if not from_parent and await self._foreground_parent_waits(session):
+        if not from_parent and await self.foreground_parent_waits(session):
             raise SessionStatusConflict(
                 "This subagent's parent session waits on it; close the parent session "
                 "instead, which closes this one too."
@@ -1512,7 +1521,7 @@ class SessionAbandonment:
                 child, await self._session_store.load_checkpoint(child.id), from_parent=True
             )
 
-    async def _foreground_parent_waits(self, session: Session) -> bool:
+    async def foreground_parent_waits(self, session: Session) -> bool:
         """Whether a parent that hasn't ended waits on this session as a foreground child."""
 
         if session.parent_session_id is None:

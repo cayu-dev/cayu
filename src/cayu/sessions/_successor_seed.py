@@ -31,9 +31,11 @@ from cayu.sessions.rollover import (
     ROLLOVER_SOURCE_STATUSES,
     SESSION_ROLLOVER_CHECKPOINT_REASON,
     SESSION_ROLLOVER_METADATA_KEY,
+    UnknownToolCall,
 )
 
 if TYPE_CHECKING:
+    from cayu.sessions._source_ending import SourceEnding
     from cayu.sessions.forks import SessionForkProfileRelationship
 
 _SEED_CHECKPOINT_KEY = "context_compaction"
@@ -52,6 +54,10 @@ class SuccessorSeed:
     source_run_epoch: int
     source_transcript_cursor: int
     from_application: bool = False
+    # The source's own calls among those the seed names as unknown.
+    source_unknown_calls: tuple[UnknownToolCall, ...] = ()
+    # What the fork writes on a source that did not complete.
+    ending: SourceEnding | None = None
 
     @classmethod
     def build(
@@ -61,6 +67,8 @@ class SuccessorSeed:
         *,
         transcript_cursor: int,
         from_application: bool = False,
+        source_unknown_calls: tuple[UnknownToolCall, ...] = (),
+        ending: SourceEnding | None = None,
     ) -> SuccessorSeed:
         return cls(
             checkpoint_json=canonical_durable_json_bytes(checkpoint, "seed").decode("utf-8"),
@@ -68,6 +76,8 @@ class SuccessorSeed:
             source_run_epoch=source.run_epoch,
             source_transcript_cursor=transcript_cursor,
             from_application=from_application,
+            source_unknown_calls=source_unknown_calls,
+            ending=ending,
         )
 
     def checkpoint(self) -> dict[str, Any]:
@@ -97,10 +107,7 @@ class SuccessorSeed:
             or source.run_epoch != self.source_run_epoch
             or _fork_source_session_instance_fingerprint(source) != self.source_instance_fingerprint
         ):
-            raise SessionRunFenced(
-                "The source session changed while it was rolled over; no successor was "
-                "created. Roll it over again from where it is now."
-            )
+            raise source_moved()
 
     @property
     def compacted_transcript_cursor(self) -> int:
@@ -123,6 +130,13 @@ class SuccessorSeed:
         return event_with_runtime_envelope_authority(
             event_with_runtime_generated_id(event), "session_id"
         )
+
+
+def source_moved() -> SessionRunFenced:
+    return SessionRunFenced(
+        "The source session changed while it was rolled over; no successor was "
+        "created. Roll it over again from where it is now."
+    )
 
 
 def _seed_event_payload(

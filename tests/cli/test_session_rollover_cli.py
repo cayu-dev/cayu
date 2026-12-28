@@ -116,14 +116,14 @@ def test_rollover_on_a_cloud_agent(tmp_path: Path, monkeypatch, capsys) -> None:
         assert refused["code"] == "SESSION_ROLLOVER_FAILED"
         assert "not found" in refused["message"].lower()
 
-    _store_call(database, lambda store: store.update_status("daily-check", SessionStatus.FAILED))
+    _store_call(database, lambda store: store.update_status("daily-check", SessionStatus.RUNNING))
     with TestClient(rollover_server(database), base_url="http://127.0.0.1") as client:
         monkeypatch.setattr(client, "close", lambda: None)
         monkeypatch.setattr("cayu.cli._cloud_agent_api.httpx.Client", lambda **_: client)
         # The Agent's refusal is passed through.
         assert main([*argv, "--json"]) == 1
         refused = json.loads(capsys.readouterr().out)["error"]
-        assert "Only a completed session" in refused["message"]
+        assert "interrupted session can be rolled over" in refused["message"]
 
     # --context selects a Cloud, so it needs --application.
     local = ["session", "rollover", "daily-check", "--context", "c.json", "--json"]

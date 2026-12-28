@@ -548,6 +548,7 @@ from cayu.sessions.requests import ResumeRequest as ResumeRequest
 from cayu.sessions.requests import RunRequest as RunRequest
 from cayu.sessions.rollover import SessionRollover as SessionRollover
 from cayu.sessions.rollover import SuccessorContextTooLarge as SuccessorContextTooLarge
+from cayu.sessions.rollover import UnknownToolCall as UnknownToolCall
 from cayu.sessions.store import SessionStore as SessionStore
 from cayu.sessions.summaries import EventSummary as EventSummary
 from cayu.sessions.summaries import SessionOperationalSnapshot as SessionOperationalSnapshot
@@ -992,6 +993,7 @@ __all__ = [
     "TranscriptSearchResult",
     "TranscriptSnapshot",
     "TurnRequest",
+    "UnknownToolCall",
     "UsageRollupQuery",
     "active_seconds",
     "active_time_limit",

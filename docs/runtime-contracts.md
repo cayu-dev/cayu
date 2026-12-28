@@ -11310,7 +11310,8 @@ two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
 - An attempt that left something open is returned too: a waiting approval, answer, child or
   wake; an external call without a final effect record; a background model request that was
   cut off; an unfinished task; a session below it, a fork included, that didn't complete; a
-  workspace copy-back that is owed; or a sandbox from an environment factory whose removal
+  workspace copy-back that is owed; a successor that a rollover started from it; or a
+  sandbox from an environment factory whose removal
   isn't on record. The `custom.cayu.environment.allocation` events are that record. They
   cover what the session's own factory allocates recoverably, so an attempt that was given a
   shared or brokered sandbox, or one from a factory without recoverable allocation, is
@@ -11322,7 +11323,8 @@ two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
   into the record's `tool_round`. The status and the last event stay as they were, and no
   event is added.
   `SessionStore.close_ended_session` writes it only if the session's instance, status, run
-  epoch and last event sequence are the ones the decision was read from; otherwise the
+  epoch and last event sequence are the ones the decision was read from, and its record
+  names no other session, such as a rollover's successor; otherwise the
   decision starts over. A store without that method gets no further attempt.
 - Whoever tries to continue or message the closed session gets a `SessionClosedConflict`
   that names the next one. Cayu's stores themselves refuse to set a session `running` that

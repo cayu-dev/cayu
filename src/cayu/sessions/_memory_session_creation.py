@@ -76,6 +76,7 @@ from cayu.storage._creation_fence import validate_replay
 
 if TYPE_CHECKING:
     from cayu.sessions._invocation_configuration import InvocationConfiguration
+    from cayu.sessions._source_ending import SourceEnding
     from cayu.sessions.context_views import (
         ContextViewSelectionReceipt,
         ParticipantSessionBinding,
@@ -717,6 +718,7 @@ async def create_fork(
     checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
     operation_initializer: SessionOperationInitializer | None = None,
     max_controller_forks: int | None = None,
+    source_ending: SourceEnding | None = None,
 ) -> Session:
     source_session_id, fork, allowed_statuses, transcript_cursor = (
         session_fork_rules._prepare_session_fork_request(
@@ -880,6 +882,17 @@ async def create_fork(
             operation_initializer,
         )
 
+        if source_ending is not None:
+            recorded = state.session_event_records[source_session_id]
+            state.store_checkpoint(
+                source_session_id,
+                source_ending.checkpoint(
+                    source_session,
+                    state.checkpoints.get(source_session_id),
+                    recorded[-1].sequence if recorded else None,
+                    fork.id,
+                ),
+            )
         state.register_private_authority_alias(
             fork.id,
             field_name="session_id",

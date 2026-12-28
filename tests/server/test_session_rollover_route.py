@@ -8,6 +8,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from tests.core.test_session_rollover import _answer, _app, _compacted_source
 
+from cayu import CayuApp
+from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
 from cayu.evals import ScriptedModelProvider
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import BasicAuth
@@ -117,7 +119,7 @@ def test_rollover_route_refuses_a_running_session(tmp_path: Path) -> None:
     with TestClient(rollover_server(database)) as client:
         refused = client.post("/api/sessions/daily-check/rollover", json={}, auth=_AUTH)
         assert refused.status_code == 409, refused.text
-        assert "Only a completed session" in refused.json()["detail"]
+        assert "interrupted session can be rolled over" in refused.json()["detail"]
         assert "running" in refused.json()["detail"]
 
     async def read(store):
@@ -151,3 +153,16 @@ def test_rollover_route_starts_from_the_callers_seed_and_refuses_another(tmp_pat
 
     successor = _store_call(database, lambda store: store.load("daily-check-2"))
     assert successor.metadata["job"] == "checks"
+
+
+def test_rollover_route_refuses_a_source_past_its_deadline(tmp_path: Path, monkeypatch) -> None:
+    async def expired(self, *_args, **_kwargs):
+        raise ExecutionDeadlineExceeded(ExecutionDeadline.after(1), "session rollover")
+
+    monkeypatch.setattr(CayuApp, "roll_over_session", expired)
+    database = tmp_path / "cayu.db"
+    seed_compacted_source(database)
+    with TestClient(rollover_server(database)) as client:
+        refused = client.post("/api/sessions/daily-check/rollover", json={}, auth=_AUTH)
+        assert refused.status_code == 409, refused.text
+        assert "deadline" in refused.json()["detail"]

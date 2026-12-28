@@ -38,6 +38,7 @@ from tests.core.test_recorded_stop_recovery import (
     _recover,
     _resume,
 )
+from tests.core.test_session_rollover_endings import _policy
 from tests.environments.test_docker_lost_model_call_recovery import _app as _docker_app
 from tests.environments.test_docker_lost_model_call_recovery import _identity as _docker_identity
 from tests.environments.test_docker_lost_model_call_recovery import _LocalContainer
@@ -455,6 +456,15 @@ def test_a_copy_back_that_fails_after_the_stop_stays_owed(stored, tmp_path) -> N
                 await fresh.close_session(session_id, reason="nobody needs it")
             with pytest.raises((RuntimeError, ValueError)):
                 await _resume(fresh, session_id)
+            # Nor does a successor follow it: its files are still to come.
+            later.context_policy = _policy()
+            rolling, _ = later.app(_place(tmp_path, "on_success"))
+            later.context_policy = None
+            with pytest.raises(ValueError, match="pending_completion_finalization"):
+                await rolling.roll_over_session(
+                    session_id, successor_session_id="next", seed="Go on"
+                )
+            await rolling.aclose()
             assert await _state(later, [], session_id) == before
             assert (tmp_path / "target" / "work.txt").read_text() == "the turn's work"
             assert _REPAIRED in (await _recover(fresh, session_id)).actions
