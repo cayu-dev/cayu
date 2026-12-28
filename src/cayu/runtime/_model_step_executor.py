@@ -14,7 +14,6 @@ import contextlib
 import logging
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -57,6 +56,7 @@ from cayu.artifacts.base import InvalidArtifactIdError, copy_artifact_read_resul
 from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
+    BudgetReservation,
     BudgetReservationResult,
     budget_limits_for_session,
     copy_request_budget_limits,
@@ -84,6 +84,7 @@ from cayu.context.base import (
     _context_recall_telemetry_publisher_scope,
     _context_secret_redactor_scope,
     _ContextCountAuthorityError,
+    _counted_prefix,
     _defer_billing_identity_cancellation_scope,
     _file_attachments_in_part,
     _strip_old_file_attachments,
@@ -115,12 +116,11 @@ from cayu.context.structured_output import (
     StructuredOutputStrategy,
     copy_structured_output_spec,
     require_secret_free_structured_output_spec,
-    structured_output_spec_payload,
     structured_output_tool_instruction,
     structured_output_tool_spec,
 )
 from cayu.context.structured_output_checks import StructuredOutputChecks
-from cayu.context.thinking import ThinkingConfig, thinking_config_payload
+from cayu.context.thinking import ThinkingConfig
 from cayu.deadlines import current_execution_deadline
 from cayu.events import (
     Event,
@@ -224,8 +224,7 @@ from cayu.runtime._environment_exposure import (
 )
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._fork_cap_requests import (
-    bound_fork_cap_request,
-    bound_reserved_output_request,
+    call_size,
     reserved_output_tokens,
 )
 from cayu.runtime._invocation_lifecycle import InvocationContext
@@ -331,6 +330,11 @@ from cayu.runtime._session_control import (
     SessionControl,
     SessionInterruptedByRequest,
     interrupt_run_of_stopped_task,
+)
+from cayu.runtime._step_request import (
+    held_step_request,
+    sent_provider_options,
+    step_request_options,
 )
 from cayu.runtime._tool_call_proposals import (
     ToolCallProposalContextPolicy,
@@ -1462,42 +1466,22 @@ class ModelStepExecutor:
                 ", ".join(sorted(unresolvable_prompt_ids)),
             )
 
-        provider_options = copy_json_value(
-            registered_agent.spec.provider_options,
-            "provider_options",
-        )
-        if type(provider_options) is not dict:
-            raise AssertionError("Agent provider options copied as a non-object.")
         answering = only_answers(session.metadata)
-        if finishing or answering:
-            # The final request owns its remaining output mechanism. A forced
-            # ordinary tool (or a blanket prohibition) must not survive withdrawal.
-            for protocol_options in provider_options.values():
-                if type(protocol_options) is dict:
-                    protocol_options.pop("tool_choice", None)
-                    protocol_options.pop("function_call", None)
-        agent_metadata = deepcopy(registered_agent.spec.metadata)
-        environment_metadata = (
-            deepcopy(registered_environment.spec.metadata)
-            if registered_environment is not None
-            else {}
+        provider_options = sent_provider_options(
+            registered_agent.spec, answers_only=finishing or answering
         )
-        structured_output_payload = (
-            structured_output_spec_payload(structured_output)
-            if structured_output is not None
-            else None
+        request_options = step_request_options(
+            registered_agent.spec,
+            provider_options,
+            environment_metadata=(
+                {} if registered_environment is None else registered_environment.spec.metadata
+            ),
+            step=step,
+            structured_output=structured_output,
+            thinking=thinking,
         )
-        thinking_payload = thinking_config_payload(thinking) if thinking is not None else None
-        request_options: dict[str, Any] = {
-            **provider_options,
-            "agent_metadata": agent_metadata,
-            "environment_metadata": environment_metadata,
-            "step": step,
-            "structured_output": structured_output_payload,
-            RESOLVED_FILE_ATTACHMENTS_OPTION: resolved_attachments,
-        }
-        if thinking_payload is not None:
-            request_options["thinking"] = thinking_payload
+        thinking_payload = request_options["thinking"] if thinking is not None else None
+        request_options[RESOLVED_FILE_ATTACHMENTS_OPTION] = resolved_attachments
         if callable_tool_names is not None:
             request_options[CALLABLE_TOOL_NAMES_OPTION] = callable_tool_names
         if targeted_tool_projection_kind is TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS:
@@ -1551,8 +1535,8 @@ class ModelStepExecutor:
             )
         for field_name, untyped_value in (
             ("provider_options", provider_options),
-            ("agent_metadata", agent_metadata),
-            ("environment_metadata", environment_metadata),
+            ("agent_metadata", request_options["agent_metadata"]),
+            ("environment_metadata", request_options["environment_metadata"]),
         ):
             self._secret_redactor.require_no_secret_keys(
                 untyped_value,
@@ -1653,7 +1637,7 @@ class ModelStepExecutor:
         record_model_completion: Callable[[Event], Awaitable[Event]],
         record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         prepare_provider_dispatch: Callable[
-            [ModelAttemptIdentity],
+            [ModelRequest, ModelAttemptIdentity],
             Awaitable[tuple[list[Event], BudgetReservationResult | None, BaseException | None]],
         ],
         before_provider_dispatch: Callable[[ModelAttemptIdentity], Awaitable[None]],
@@ -1683,15 +1667,13 @@ class ModelStepExecutor:
             raise TypeError("Prior model effect observation must be a boolean.")
         # Every attempt, including recovery and failover attempts, stays inside a
         # capped fork's reservation: output clamped, oversized input refused.
-        model_request = bound_fork_cap_request(
+        # It also reserves against the step's budget limits, so its output stays
+        # within what those reservations price.
+        model_request = held_step_request(
             model_request,
             provider,
             await self._run_limit_controller.fork_lineage_budget_limits(session),
-        )
-        # Each attempt reserves against the same budget limits, so its output
-        # stays within what those reservations price.
-        model_request = bound_reserved_output_request(
-            model_request, provider, reserved_output_tokens
+            reserved_output_tokens,
         )
         provider_effect_observed = prior_provider_effect_observed
         if context_overflow is not None:
@@ -1937,7 +1919,7 @@ class ModelStepExecutor:
                     reservation_events,
                     reservation_failure,
                     preparation_error,
-                ) = await prepare_provider_dispatch(model_attempt_identity)
+                ) = await prepare_provider_dispatch(model_request, model_attempt_identity)
             except Exception as accounting_exc:
                 reservation_events = []
                 reservation_failure = None
@@ -2898,6 +2880,7 @@ class ModelStepRun:
             ),
             *fork_lineage_limits,
             *self._request_budget_limits,
+            *self._executor._run_limit_controller.ceilings(),
         )
         self._contextual_limits = contextual_limits
         self._deferred_contextual_price = any(
@@ -3763,7 +3746,7 @@ class ModelStepRun:
     ) -> AsyncIterator[tuple[Event | None, ModelStepFlowOutcome | None]]:
         model_step_identity = copy_model_step_identity(model_step_identity)
         # Bound the request before the step reserves against a fork's cap.
-        model_request = bound_fork_cap_request(
+        model_request = held_step_request(
             model_request,
             self._request_provider,
             await self._executor._run_limit_controller.fork_lineage_budget_limits(self._session),
@@ -3897,21 +3880,41 @@ class ModelStepRun:
         # Every reservation this step and its retries take comes from these
         # limits, so hold the request to their output figure before reserving:
         # a request that can't be held fails here, with nothing reserved.
+        step_limits = (
+            *await controller.provider_reservation_limits(
+                session=self._session,
+                agent_name=self._registered_agent.spec.name,
+                budget_policy=self._budget_policy,
+                request_budget_limits=self._request_budget_limits,
+            ),
+            *(() if resolved_budget_binding is None else resolved_budget_binding.limits),
+        )
         step_reserved_output_tokens = reserved_output_tokens(
-            limit.reservation
-            for limit in (
-                *await controller.provider_reservation_limits(
-                    session=self._session,
-                    agent_name=self._registered_agent.spec.name,
-                    budget_policy=self._budget_policy,
-                    request_budget_limits=self._request_budget_limits,
-                ),
-                *(() if resolved_budget_binding is None else resolved_budget_binding.limits),
+            limit.reservation for limit in step_limits
+        )
+        model_request = held_step_request(model_request, self._request_provider, step_limits)
+
+        async def size_of_call(request: ModelRequest) -> BudgetReservation:
+            usage = await _context_usage_state_for_session(
+                session_store=self._executor._session_store, session_id=self._session.id
             )
-        )
-        model_request = bound_reserved_output_request(
-            model_request, self._request_provider, step_reserved_output_tokens
-        )
+            counted = _counted_prefix(
+                usage,
+                request.messages,
+                provider_name=self._request_registered_provider.name,
+                model=request.model,
+            )
+            if counted is not None:
+                # The answer comes back as input, also the part only the provider keeps.
+                counted = (counted[0] + (usage.last_output_tokens or 0), counted[1])
+            return await call_size(
+                self._request_provider,
+                self._request_provider.billing_provider_name
+                or self._request_registered_provider.name,
+                request,
+                counted,
+            )
+
         reservation_setup = await controller.reserve_for_model_step(
             session=self._session,
             agent_name=self._registered_agent.spec.name,
@@ -3933,6 +3936,7 @@ class ModelStepRun:
             hosted_tools=model_request.hosted_tools,
             may_repeat_requests=self._request_provider.may_repeat_requests,
             reports_request_charge=self._request_provider.reports_request_charge,
+            size=partial(size_of_call, model_request),
         )
         budget_reservations = list(reservation_setup.reservations)
         try:
@@ -4018,6 +4022,7 @@ class ModelStepRun:
             return settlement_events, None
 
         async def prepare_provider_dispatch(
+            attempt_model_request: ModelRequest,
             model_attempt_identity: ModelAttemptIdentity,
         ) -> tuple[
             list[Event],
@@ -4055,6 +4060,7 @@ class ModelStepRun:
                 hosted_tools=model_request.hosted_tools,
                 may_repeat_requests=self._request_provider.may_repeat_requests,
                 reports_request_charge=self._request_provider.reports_request_charge,
+                size=partial(size_of_call, attempt_model_request),
             )
             if retry_setup.error is not None:
                 return settlement_events + list(retry_setup.events), None, retry_setup.error
@@ -4715,7 +4721,7 @@ class ModelStepRun:
         record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         settle_provider_dispatch: Callable[[], Awaitable[tuple[list[Event], Exception | None]]],
         prepare_provider_dispatch: Callable[
-            [ModelAttemptIdentity],
+            [ModelRequest, ModelAttemptIdentity],
             Awaitable[tuple[list[Event], BudgetReservationResult | None, BaseException | None]],
         ],
         before_provider_dispatch: Callable[[ModelAttemptIdentity], Awaitable[None]],
@@ -6104,26 +6110,16 @@ def _context_pressure_overhead(
             else structured_output_instruction + "\n" + gateway_instruction
         )
 
-    request_options: dict[str, Any] = {
-        **copy_json_value(
-            registered_agent.spec.provider_options,
-            "provider_options",
+    request_options = step_request_options(
+        registered_agent.spec,
+        sent_provider_options(registered_agent.spec, answers_only=False),
+        environment_metadata=(
+            {} if registered_environment is None else registered_environment.spec.metadata
         ),
-        "agent_metadata": deepcopy(registered_agent.spec.metadata),
-        "environment_metadata": (
-            deepcopy(registered_environment.spec.metadata)
-            if registered_environment is not None
-            else {}
-        ),
-        "step": step,
-        "structured_output": (
-            structured_output_spec_payload(structured_output)
-            if structured_output is not None
-            else None
-        ),
-    }
-    if thinking is not None:
-        request_options["thinking"] = thinking_config_payload(thinking)
+        step=step,
+        structured_output=structured_output,
+        thinking=thinking,
+    )
     return ContextPressureOverhead(
         tools=tools,
         structured_output_instruction=structured_output_instruction,

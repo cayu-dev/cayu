@@ -546,7 +546,7 @@ def test_a_runtime_session_compacts_once_and_continues_after_restart():
         assert len(compactions) == 1
         # No request went out that could exceed the window beside the reply.
         for request in provider.requests:
-            bound = request_input_token_upper_bound(request)
+            bound = request_input_token_upper_bound(request, provider)
             assert bound is not None and bound + 500 <= 59_000
         # The third request (about 60,000 bytes uncompacted) went out compacted.
         summarized = provider.requests[-1].messages

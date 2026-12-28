@@ -448,9 +448,14 @@ so no single step can cost more than it reserved:
   cannot run a capped fork: the step fails before any request.
 - Input is bounded by the request's serialized size in bytes, which is at least
   its token count for text. A request larger than the reservation's
-  `max_input_tokens` fails before dispatch, as does one with files or other
-  non-text input that bytes cannot bound. Reserve input for the fork's whole
-  context, measured in bytes.
+  `max_input_tokens` fails before dispatch. Files, a conversation the provider
+  keeps and provider options that only name input (`conversation`, `prompt`,
+  `data_sources`, `cached_content`) count as the model's whole context window,
+  so the reservation has to hold that much; without a known window the request
+  fails. Options that let a service run its own tools (`mcp_servers`,
+  `container`, `web_search_options`, `plugins`) have no bound and fail, as
+  hosted tools do. Otherwise reserve input for the fork's whole context,
+  measured in bytes.
 - A provider-backed compactor's requests are checked the same way but are not
   rewritten, so a capped fork's compactor must set its own output cap within
   the reservation, for example `ModelCompactor(options={"anthropic":

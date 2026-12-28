@@ -22,7 +22,9 @@ from cayu._validation import (
 from cayu.budgets._run_limit_accounting import has_run_limit_accounting_authority
 from cayu.budgets.base import (
     BudgetLimit,
+    BudgetReservation,
     BudgetReservationRecoveryContext,
+    _is_ceiling,
     budget_reservation_authority_sha256,
 )
 from cayu.budgets.billing import BillingIdentity, copy_billing_identity, resolved_billing_identity
@@ -548,7 +550,7 @@ class AuxiliaryInferenceOwner:
             request_budget_limits=budget_limits,
         )
         for limit in budget_limits:
-            if limit.action != "interrupt":
+            if limit.action != "interrupt" or _is_ceiling(limit):
                 continue
             reservation = limit.reservation
             if reservation is None:
@@ -561,6 +563,13 @@ class AuxiliaryInferenceOwner:
             ):
                 raise ValueError("Auxiliary request exceeds its hard-budget reservation envelope.")
         provider = invocation.registered_provider.provider
+
+        async def size() -> BudgetReservation:
+            return BudgetReservation(
+                max_input_tokens=request_limits.max_input_tokens,
+                max_output_tokens=request_limits.max_output_tokens,
+            )
+
         return await self._run_limit_controller.reserve_operation_budgets(
             budget_limits=budget_limits,
             session_id=session.id,
@@ -575,6 +584,7 @@ class AuxiliaryInferenceOwner:
             billing_identity=billing_identity,
             may_repeat_requests=provider.may_repeat_requests,
             reports_request_charge=provider.reports_request_charge,
+            size=size,
             registered_provider=binding.provider_name,
             binding=budget_binding,
             rejection_release_reason="Auxiliary inference admission was rejected before dispatch.",

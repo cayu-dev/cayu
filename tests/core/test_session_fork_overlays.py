@@ -298,6 +298,7 @@ def _host_app(
     total_budget_limit: BudgetLimit | None = None,
     total_budget_epoch: str | None = None,
     total_budget_period=None,
+    provider_options: dict[str, Any] | None = None,
     **app_options: Any,
 ) -> tuple[CayuApp, PostJournal]:
     if enroll and allow_model_runs and "budget_ledger" not in app_options:
@@ -308,7 +309,12 @@ def _host_app(
         app.register_environment(environment, default=True)
     journal = PostJournal()
     app.register_agent(
-        AgentSpec(name=HOST_AGENT, model="fake-model", system_prompt="Close the books."),
+        AgentSpec(
+            name=HOST_AGENT,
+            model="fake-model",
+            system_prompt="Close the books.",
+            provider_options=provider_options or {},
+        ),
         tools=[journal, *extra_tools],
         **({"hosted_tools": hosted_tools} if hosted_tools else {}),
     )

@@ -1329,6 +1329,9 @@ class BudgetLimit(BaseModel):
 _BUDGET_LIMIT_FIELDS = set(BudgetLimit.model_fields)
 #: The identity namespace of an application's ``BudgetPolicy`` limits.
 _APP_POLICY_NAMESPACE = "app_policy"
+#: That of the spending ceilings an operator sets in Cayu Cloud. A ceiling is configured
+#: without a reservation and gets one for each call, sized by that call.
+_CEILING_NAMESPACE = "managed_ceiling"
 
 
 class _BudgetLimitDigests(NamedTuple):
@@ -1341,7 +1344,7 @@ class _BudgetLimitDigests(NamedTuple):
 # Validated budget limits and their digests, by a hash of the limit's JSON form
 # and how its book counts; see _budget_limit_digests.
 _DEFINITION_DIGESTS: OrderedDict[
-    tuple[str, bool, int | None], tuple[_BudgetLimitDigests, BudgetLimit]
+    tuple[str, bool, bool, int | None], tuple[_BudgetLimitDigests, BudgetLimit]
 ] = OrderedDict()
 _DEFINITION_DIGESTS_LOCK = Lock()
 _DEFINITION_DIGESTS_MAX = 64
@@ -4372,6 +4375,18 @@ def _with_managed_amount(
     )
 
 
+def _is_ceiling(limit: BudgetLimit) -> bool:
+    return type(limit) is _EffectiveBudgetLimit and limit.identity_namespace == _CEILING_NAMESPACE
+
+
+def _ceiling_for_call(
+    ceiling: _EffectiveBudgetLimit, reservation: BudgetReservation
+) -> _EffectiveBudgetLimit:
+    """A ceiling that reserves what one call can use, in the same ledger entry as every call."""
+
+    return ceiling.model_copy(update={"reservation": copy_budget_reservation(reservation)})
+
+
 def _limit_at_stored_amount(
     limit: _EffectiveBudgetLimit, stored: tuple[ManagedAmountAnswer, ...], *, now: datetime
 ) -> _EffectiveBudgetLimit:
@@ -4488,9 +4503,15 @@ def _budget_limit_digests(limit: BudgetLimit, *, namespace: str) -> _BudgetLimit
     keeps the exact book its run or operation recorded. The amount of a policy's cap
     that reserves stays out of its ledger digest: whoever changes it still means the
     same budget, and what that budget has used counts against the new amount.
+    A ceiling leaves out its amount and what each call reserves under it.
     """
 
-    app_policy = namespace == _APP_POLICY_NAMESPACE
+    ceiling = namespace == _CEILING_NAMESPACE
+    if ceiling and limit.reservation is not None:
+        fields = _copy_budget_limit_fields(limit)
+        fields["reservation"] = None
+        limit = BudgetLimit(**fields)
+    app_policy = ceiling or namespace == _APP_POLICY_NAMESPACE
     # Recomputing the digest revalidates and walks the whole price book, and a
     # model step copies its limits many times. A limit equal to one validated
     # earlier has that one's digest.
@@ -4499,10 +4520,10 @@ def _budget_limit_digests(limit: BudgetLimit, *, namespace: str) -> _BudgetLimit
             limit.model_dump_json(include=_BUDGET_LIMIT_FIELDS, warnings=False).encode()
         ).hexdigest()
     except Exception:
-        return _computed_budget_limit_digests(limit, app_policy=app_policy)[0]
+        return _computed_budget_limit_digests(limit, app_policy=app_policy, ceiling=ceiling)[0]
     # The same limit counts differently in a policy, and there the same prices do in
     # a book built on the bundled one.
-    key = (content, app_policy, limit.pricing._own_prices if app_policy else None)
+    key = (content, app_policy, ceiling, limit.pricing._own_prices if app_policy else None)
     with _DEFINITION_DIGESTS_LOCK:
         cached = _DEFINITION_DIGESTS.get(key)
         if cached is not None:
@@ -4512,7 +4533,9 @@ def _budget_limit_digests(limit: BudgetLimit, *, namespace: str) -> _BudgetLimit
         for name in _BUDGET_LIMIT_FIELDS
     ):
         return cached[0]
-    digests, configured = _computed_budget_limit_digests(limit, app_policy=app_policy)
+    digests, configured = _computed_budget_limit_digests(
+        limit, app_policy=app_policy, ceiling=ceiling
+    )
     with _DEFINITION_DIGESTS_LOCK:
         _DEFINITION_DIGESTS[key] = (digests, configured)
         while len(_DEFINITION_DIGESTS) > _DEFINITION_DIGESTS_MAX:
@@ -4521,7 +4544,7 @@ def _budget_limit_digests(limit: BudgetLimit, *, namespace: str) -> _BudgetLimit
 
 
 def _computed_budget_limit_digests(
-    limit: BudgetLimit, *, app_policy: bool
+    limit: BudgetLimit, *, app_policy: bool, ceiling: bool = False
 ) -> tuple[_BudgetLimitDigests, BudgetLimit]:
     configured = BudgetLimit(**_copy_budget_limit_fields(limit))
     identified = (
@@ -4534,7 +4557,7 @@ def _computed_budget_limit_digests(
     semantic_value = _semantic_budget_identity_value(python_value, json_value)
     definition = _budget_limit_digest(semantic_value)
     ledger = definition
-    if app_policy and configured.reservation is not None:
+    if ceiling or (app_policy and configured.reservation is not None):
         del semantic_value["max_estimated_cost"]
         ledger = _budget_limit_digest(semantic_value)
     return _BudgetLimitDigests(definition=definition, ledger=ledger), configured

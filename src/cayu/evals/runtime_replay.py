@@ -1373,7 +1373,7 @@ def _require_candidate_billing_evidence(
             provider_name=commercial_provider,
             model=session.model,
         )
-        for limit in limits
+        for limit in (*limits, *app._run_limit_controller.ceilings())
     )
     if requires_identity and any(
         identity is None for identity in evidence.request_billing_identities

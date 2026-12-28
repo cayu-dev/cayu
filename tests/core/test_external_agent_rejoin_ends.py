@@ -28,13 +28,16 @@ if os.name != "posix":
 
 from tests.core.external_agent_rejoin_support import dollar_steps, request
 from tests.core.test_task_deferral import _hold_handler_clock
+from tests.runtime.test_live_budget_amount import Channel, Cloud
 
 from cayu import CayuApp
-from cayu.budgets.base import BudgetLimit, InMemoryBudgetStore
+from cayu.budgets import default_price_book, estimate_session_cost
+from cayu.budgets.base import BudgetLimit, InMemoryBudgetStore, SessionBudgetStore
 from cayu.deadlines import ExecutionDeadlineExceeded
 from cayu.events import Event, EventType
 from cayu.external_agents import (
     ClaudeAgentAdapter,
+    ExternalAgentBudgetExceeded,
     ExternalAgentError,
     _keeper,
     _kept,
@@ -47,6 +50,7 @@ from cayu.external_agents import (
 )
 from cayu.external_agents._kept import CliEnd, RunClaim, RunLog, RunRecord
 from cayu.external_agents.base import ExternalAgentEvent
+from cayu.managed_settings import ManagedSettings
 from cayu.observability.events import EventSink
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
@@ -66,6 +70,8 @@ def _limits() -> tuple[BudgetLimit, ...]:
 class _Cli:
     """The CLI and its keeper: what the log holds, what is still to come, and who stops it."""
 
+    model = "chosen"
+
     def __init__(self, *, ended: bool) -> None:
         said = ExternalAgentEvent
         first, second, third = (
@@ -75,7 +81,7 @@ class _Cli:
         # Each step ends with its usage. Between them there is one of every other kind.
         self.says = [
             [
-                said("model", {"model": "chosen"}, "init"),
+                said("model", {"model": self.model}, "init"),
                 said("text", {"text": "one"}, "t1"),
                 first,
             ],
@@ -1015,5 +1021,78 @@ def test_a_worker_whose_time_limit_comes_while_its_handler_rejoins(
         while await limited_at(turn):
             turn += 3  # Each one is a whole rejoin.
         assert turn > 100 and crashed.left_running == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("budget_store", ["the session's", "its own", "a new one"])
+@pytest.mark.parametrize(
+    ("steps", "then", "exceeded"),
+    [
+        (2.5, 2.5, True),  # What the dead process stored counts,
+        (3.5, 3.5, False),  # and once: the run has three steps.
+        (3.5, 2.5, True),
+        (2.5, None, False),
+    ],
+)
+def test_a_rejoined_run_is_checked_at_the_spending_ceiling_set_now(
+    crashed: _Crashed,
+    monkeypatch: pytest.MonkeyPatch,
+    budget_store: str,
+    steps: float,
+    then: float | None,
+    exceeded: bool,
+) -> None:
+    """A ceiling worth so many of the CLI's steps is set, and changed before the third."""
+
+    # The run has no limit of its own, and a model that the ceiling has a price for.
+    monkeypatch.setattr(_Cli, "model", "claude-sonnet-4-6")
+    monkeypatch.setitem(globals(), "_limits", tuple)
+
+    async def scenario() -> None:
+        await crashed.crash()
+        left = crashed.again(ended=False)
+        [stored] = [
+            event
+            for event in await left.session_store.load_events(crashed.session_id)
+            if event.payload.get("usage", {}).get("output_tokens")
+        ]
+        step = estimate_session_cost(
+            session_id=crashed.session_id, events=[stored], pricing=default_price_book()
+        ).total_cost
+        assert step
+
+        def ceiling(worth: float | None) -> dict[str, float]:
+            return {} if worth is None else {"budget.ceiling.app-month": float(step) * worth}
+
+        cloud = Cloud(values=ceiling(steps))
+
+        class Change(EventSink):
+            async def emit(self, event: Event) -> None:
+                if event.payload.get("text") == "three":
+                    cloud.values = ceiling(then)
+                    cloud.revision += 1
+                    await crashed.app.managed_settings_controller.poll_once()
+
+        crashed.app = CayuApp(
+            session_store=left.session_store,
+            task_store=left.task_store,
+            budget_store={
+                "the session's": SessionBudgetStore(left.session_store),
+                "its own": left.budget_store,
+                "a new one": InMemoryBudgetStore(),
+            }[budget_store],
+            managed_settings=ManagedSettings(Channel(cloud)),
+            event_sinks=[Change()],
+            enable_logging=False,
+        )
+        if exceeded:
+            with pytest.raises(ExternalAgentBudgetExceeded):
+                await crashed.rejoin()
+        else:
+            await crashed.rejoin()
+        session, _, _, paid = await crashed.left()
+        assert session.status is (SessionStatus.FAILED if exceeded else SessionStatus.COMPLETED)
+        assert paid == 3
 
     asyncio.run(scenario())

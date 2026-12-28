@@ -58,15 +58,18 @@ from cayu.budgets.base import (
     BudgetSettlementFallback,
     BudgetSettlementRecord,
     BudgetStore,
+    InMemoryBudgetLedger,
     RequestChargeMissing,
     _budget_limit_with_pricing,
     _budget_reservation_amount,
     _budget_settlement_record,
+    _ceiling_for_call,
     _copy_effective_budget_limit,
     _effective_budget_limit_id,
     _effective_budget_limits,
     _EffectiveBudgetLimit,
     _expired_reservation_reason,
+    _is_ceiling,
     _is_expired_reservation_reason,
     _is_reserved_session_cap,
     _operation_budget_limits_for_session,
@@ -144,7 +147,9 @@ from cayu.providers._credential_boundary import provider_cancellation_failures
 from cayu.providers.base import ModelProvider
 from cayu.providers.hosted import HostedTool
 from cayu.runtime._cost_accounting import CostAccountingSnapshot
+from cayu.runtime._environment_exit_ownership import session_store_survives_restart
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._fork_cap_requests import CallSizeUnknown
 from cayu.runtime._pending_request_charges import PendingRequestCharges
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.runtime.stop_policy import (
@@ -1481,6 +1486,10 @@ class OperationAllowance:
     unbounded_web_search: bool = False
 
 
+#: Works out the most one call can use, when a ceiling needs to know.
+CallSize = Callable[[], Awaitable[BudgetReservation]]
+
+
 class OperationAllowanceRefused(ValueError):
     """A limit that must price an operation's allowance can't."""
 
@@ -1515,6 +1524,31 @@ def _require_priced_allowance(
             price(limit, provider_name, model)
         except ValueError as exc:
             raise OperationAllowanceRefused(str(exc)) from exc
+
+
+#: The least a call can use, priced to learn whether its price says what a call can cost.
+_ONE_TOKEN_EACH = BudgetReservation(max_input_tokens=1, max_output_tokens=1)
+
+
+def _dearest(
+    reservation: BudgetReservation, price: Callable[[BudgetReservation], Decimal]
+) -> BudgetReservation:
+    """``reservation``, with its input held as cache writes where those cost more."""
+
+    if reservation.max_cache_read_input_tokens or reservation.max_cache_write_input_tokens:
+        return reservation
+    amount = price(reservation)
+    writes = reservation.model_copy(
+        update={
+            "max_input_tokens": 0,
+            "max_cache_write_input_tokens": reservation.max_input_tokens,
+        }
+    )
+    try:
+        return writes if price(writes) > amount else reservation
+    except ValueError:
+        # The price has no rate for cache writes, so none can be counted for the call.
+        return reservation
 
 
 def _with_web_searches(limit: BudgetLimit, calls: int) -> BudgetReservation | None:
@@ -1737,10 +1771,17 @@ class RunLimitController:
         fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
         policy_prices: PolicyPrices | None = None,
         managed_amount: Callable[[_EffectiveBudgetLimit], ManagedAmount | None] | None = None,
+        ceilings: Callable[[], tuple[_EffectiveBudgetLimit, ...]] = tuple,
         provider: Callable[[str], ModelProvider | None] | None = None,
     ) -> None:
         self._session_store = session_store
         self._pending_charges = PendingRequestCharges(budget_ledger, provider)
+        # The spending ceilings set in Cayu Cloud now. They are no part of a run's budget
+        # policy, and every model call reserves the most it can use against each.
+        self.ceilings = ceilings
+        self._warned_of_ceilings: set[str] = set()
+        # What the last check of each ceiling saw spent, and the start of its window then.
+        self._ceiling_spend: dict[str, tuple[datetime | None, Decimal]] = {}
         # What the application knows now of a policy limit's managed amount.
         self._managed_amount = managed_amount
         # The Gateways' prices, for the application limits that take them.
@@ -2789,15 +2830,22 @@ class RunLimitController:
         """Total an application limit, with a Gateway's prices where it takes and needs them."""
 
         if self._policy_prices is None:
-            return PricedCost(await read_cost(limit.pricing))
-        return await self._policy_prices.cost(
-            limit,
-            read_cost,
-            provider_name=provider_name,
-            model=model,
-            billing_identity_state=billing_identity_state,
-            effective_at=effective_at,
-        )
+            cost = PricedCost(await read_cost(limit.pricing))
+        else:
+            cost = await self._policy_prices.cost(
+                limit,
+                read_cost,
+                provider_name=provider_name,
+                model=model,
+                billing_identity_state=billing_identity_state,
+                effective_at=effective_at,
+            )
+        if _is_ceiling(limit):
+            self._ceiling_spend[_effective_budget_limit_id(limit)] = (
+                limit.window.bounds(effective_at)[0],
+                cost.summary.total_cost,
+            )
+        return cost
 
     async def evaluate_operation_budgets(
         self,
@@ -3138,6 +3186,7 @@ class RunLimitController:
                 )
             ),
             *await self.fork_lineage_budget_limits(session),
+            *await self._at_managed_amounts(self.ceilings()),
         )
         if usage_tracker is not None:
             await usage_tracker.retain_cost_scopes(
@@ -3163,7 +3212,10 @@ class RunLimitController:
                 additional_events=additional_events,
                 usage_tracker=usage_tracker,
             )
-            if limit.reservation is not None and cost.pricing not in (None, limit.pricing):
+            if (limit.reservation is not None or _is_ceiling(limit)) and cost.pricing not in (
+                None,
+                limit.pricing,
+            ):
                 admitted_pricing[_effective_budget_limit_id(limit)] = cost.pricing
             summary = cost.summary
             deferred_contextual_check = (
@@ -3384,6 +3436,107 @@ class RunLimitController:
         )
         return amount, book
 
+    async def _ceilings_for_call(
+        self,
+        ceilings: tuple[_EffectiveBudgetLimit, ...],
+        size: CallSize | BudgetReservation | None,
+        *,
+        price: Callable[[_EffectiveBudgetLimit, BudgetReservation], Decimal],
+        model_attempt_identity: ModelAttemptIdentity,
+    ) -> tuple[tuple[_EffectiveBudgetLimit, ...], BudgetReservationResult | None]:
+        """Each ceiling with the reservation of this call, or the refusal of the call.
+
+        A call without a known price is refused, never counted as free. So is one that could
+        cost more than its last check left: the ledger adds up only what was held under the
+        ceiling, and this call isn't in what the check saw spent. Nothing is held for a call
+        whose size nothing bounds, or by a ledger that forgets its reservations while the
+        sessions stay: the ceiling is only checked then, and a warning says so once.
+        """
+
+        if not ceilings:
+            return (), None
+        if size is None:
+            raise RuntimeError(
+                "A model call under a spending ceiling must say how much it can use."
+            )
+        ceilings = await self._at_managed_amounts(ceilings)
+
+        def refusal(
+            ceiling: _EffectiveBudgetLimit, message: str, *, requested: Decimal, actual: Decimal
+        ) -> BudgetReservationResult:
+            return BudgetReservationResult(
+                accepted=False,
+                budget_limit_id=ceiling.budget_limit_id,
+                model_step_id=model_attempt_identity.model_step_id,
+                model_attempt_id=model_attempt_identity.model_attempt_id,
+                scope=ceiling.scope,
+                key=ceiling.key,
+                window=ceiling.window,
+                currency=ceiling.currency,
+                maximum=ceiling.max_estimated_cost,
+                action=ceiling.action,
+                requested=requested,
+                actual=actual,
+                message=message,
+            )
+
+        reservation: BudgetReservation | None = None
+        if type(self._budget_ledger) is InMemoryBudgetLedger and session_store_survives_restart(
+            self._session_store
+        ):
+            self._warn_only_checked(
+                "The session store is durable and the budget ledger is kept in memory. Pass "
+                "CayuApp(budget_ledger=...) a durable one."
+            )
+        else:
+            try:
+                reservation = size if isinstance(size, BudgetReservation) else await size()
+            except CallSizeUnknown as unknown:
+                self._warn_only_checked(str(unknown))
+        held: list[_EffectiveBudgetLimit] = []
+        for ceiling in ceilings:
+            try:
+                # Also a call that is only checked needs a price that says what it can cost.
+                dearest = _dearest(reservation or _ONE_TOKEN_EACH, partial(price, ceiling))
+                amount = price(ceiling, dearest)
+            except ValueError as exc:
+                return (), refusal(
+                    ceiling,
+                    f"The spending ceiling can't hold what this call may cost. {exc}",
+                    requested=Decimal("0"),
+                    actual=Decimal("0"),
+                )
+            if reservation is None:
+                continue
+            since, spent = self._ceiling_spend.get(ceiling.budget_limit_id, (None, Decimal(0)))
+            if (
+                since == ceiling.window.bounds(self._clock())[0]
+                and spent + amount > ceiling.max_estimated_cost
+            ):
+                return (), refusal(
+                    ceiling,
+                    f"This call may cost {amount} {ceiling.currency}, and {spent} of the spending "
+                    f"ceiling of {ceiling.max_estimated_cost} is spent.",
+                    requested=amount,
+                    actual=spent,
+                )
+            held.append(_ceiling_for_call(ceiling, dearest))
+        return tuple(held), None
+
+    def with_current_ceilings(self, limits: Iterable[BudgetLimit]) -> tuple[BudgetLimit, ...]:
+        """``limits`` with the ceilings set now, for work that collected them when it began."""
+
+        return (*(limit for limit in limits if not _is_ceiling(limit)), *self.ceilings())
+
+    def _warn_only_checked(self, why: str) -> None:
+        if why not in self._warned_of_ceilings:
+            self._warned_of_ceilings.add(why)
+            logger.warning(
+                "A spending ceiling is only checked before a model call, so calls that run at "
+                "once can pass it together. %s",
+                why,
+            )
+
     def _seen_prices(self) -> PriceBook | None:
         return None if self._policy_prices is None else self._policy_prices.seen
 
@@ -3409,6 +3562,7 @@ class RunLimitController:
         hosted_tools: tuple[HostedTool, ...] = (),
         may_repeat_requests: bool = False,
         reports_request_charge: bool | None = None,
+        size: CallSize | None = None,
     ) -> BudgetReservationSetup:
         """Reserve one model step against every limit that applies to it.
 
@@ -3419,6 +3573,8 @@ class RunLimitController:
         ``hosted_tools`` are the request's own. The searches they can bill are held on
         top of each limit's reservation, and every limit that stops work must be able
         to price them, whether or not it reserves.
+
+        ``size`` is the most the step can use, held against the spending ceilings.
         """
 
         effective_model = require_clean_nonblank(session.model if model is None else model, "model")
@@ -3483,6 +3639,7 @@ class RunLimitController:
                         preserve_effective=True,
                     ),
                     *limits,
+                    *self.ceilings(),
                 ),
                 provider_name=provider_name,
                 model=effective_model,
@@ -3499,6 +3656,46 @@ class RunLimitController:
                     allowance=searches,
                 ),
             )
+        if not runtime_tool_step:
+            held_at = self._clock()
+            ceilings, refusal = await self._ceilings_for_call(
+                self.ceilings(),
+                size,
+                price=lambda limit, reservation: self._reservation_amount(
+                    limit,
+                    provider_name=provider_name,
+                    model=effective_model,
+                    effective_at=held_at,
+                    billing_identity=billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
+                    allowance=_with_web_searches(
+                        _ceiling_for_call(limit, reservation), web_search_calls
+                    )
+                    or reservation,
+                    may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
+                )[0],
+                model_attempt_identity=model_attempt_identity,
+            )
+            if refusal is not None:
+                event = await self._event_writer.emit(
+                    _event_with_budget_authority(
+                        Event(
+                            type=EventType.BUDGET_RESERVATION_FAILED,
+                            session_id=session.id,
+                            agent_name=agent_name,
+                            environment_name=environment_name,
+                            payload=budget_reservation_payload(refusal),
+                        ),
+                        execution_identity=model_attempt_identity,
+                        execution_profile_fingerprint=execution_profile_fingerprint,
+                        additional_fields=("budget_limit_id",),
+                    )
+                )
+                return BudgetReservationSetup((), refusal, (event,), None)
+            limits = (*limits, *ceilings)
+            base_limits = (*base_limits, *ceilings)
         if not limits:
             return BudgetReservationSetup((), None, (), None)
         if binding is not None:
@@ -3845,6 +4042,7 @@ class RunLimitController:
             ),
             *await self.fork_lineage_budget_limits(session),
             *effective_request_limits,
+            *self.ceilings(),
         )
 
     async def keep_pending_charges(
@@ -5551,6 +5749,7 @@ class RunLimitController:
         ]
         | None = None,
         on_pre_provider_dispatch_failure: Callable[[BaseException], Awaitable[None]] | None = None,
+        size: CallSize | None = None,
     ) -> (
         BudgetedOperationSucceeded[_OperationResultT]
         | BudgetedOperationRejected
@@ -5637,6 +5836,7 @@ class RunLimitController:
                 environment_name=environment_name,
                 may_repeat_requests=may_repeat_requests,
                 reports_request_charge=reports_request_charge,
+                size=size,
                 registered_provider=registered_provider,
                 billing_identity=billing_identity,
                 execution_profile_fingerprint=execution_profile_fingerprint,
@@ -6061,6 +6261,7 @@ class RunLimitController:
         web_search_calls: int = 0,
         may_repeat_requests: bool = False,
         reports_request_charge: bool | None = None,
+        size: CallSize | None = None,
         registered_provider: str | None = None,
     ) -> OperationReservationSetup:
         """Reserve one operation against its limits, or release what it took and say why.
@@ -6070,6 +6271,8 @@ class RunLimitController:
         it, whether or not it reserves; ``OperationAllowanceRefused`` says which can't,
         before anything is reserved. ``web_search_calls`` are the provider's searches a
         model step can bill, held on top of each limit's configured reservation.
+        ``size`` is the most the operation can use, held against the spending ceilings
+        when it states no allowance.
         """
 
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
@@ -6119,6 +6322,48 @@ class RunLimitController:
                     allowance=reserved_allowance,
                 ),
             )
+        if provider_name is not None and model is not None:
+            call_provider, call_model, held_at = provider_name, model, self._clock()
+            ceilings, refusal = await self._ceilings_for_call(
+                tuple(
+                    limit
+                    for limit in effective_limits
+                    if _is_ceiling(limit) and limit.reservation is None
+                ),
+                size if reserved_allowance is None else reserved_allowance,
+                price=lambda limit, reservation: self._reservation_amount(
+                    limit,
+                    provider_name=call_provider,
+                    model=call_model,
+                    effective_at=held_at,
+                    billing_identity=billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
+                    allowance=reservation,
+                    may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
+                )[0],
+                model_attempt_identity=model_attempt_identity,
+            )
+            if refusal is not None:
+                event = (
+                    Event(
+                        type=EventType.BUDGET_RESERVATION_FAILED,
+                        session_id=session_id,
+                        agent_name=agent_name,
+                        payload=budget_reservation_payload(refusal),
+                    )
+                    if reservation_event_factory is None
+                    else reservation_event_factory(refusal)
+                )
+                event = _event_with_budget_authority(
+                    event,
+                    execution_identity=model_attempt_identity,
+                    execution_profile_fingerprint=execution_profile_fingerprint,
+                    additional_fields=("budget_limit_id",),
+                )
+                return OperationReservationSetup((), (refusal,), (event,), (), refusal, None)
+            limits = (*limits, *ceilings)
         if not limits or provider_name is None or model is None:
             return OperationReservationSetup((), (), (), (), None, None)
 

@@ -42,6 +42,7 @@ from cayu.context.base import (
     RuntimeManagedContextPolicy,
     TranscriptDigestCompactor,
     _attach_context_build_termination_diagnostics,
+    _counted_prefix,
     _estimate_model_facing_context_pressure,
     _provider_counted_estimate,
     _ProviderCountOutcome,
@@ -795,32 +796,25 @@ def _input_token_upper_bound(
     estimator = ObservedDeltaContextEstimator()
     usage = request.context_usage
     provider_name = request.agent.provider_name or request.session.provider_name
-    anchored = None
-    if (
-        anchor
-        and usage.last_provider_name == provider_name
-        and usage.last_requested_model == request.agent.model
-    ):
-        anchored = estimator.estimate(
-            usage=usage,
-            messages=projected,
-            image_min_tokens=overhead.image_min_tokens,
-            document_min_tokens=overhead.document_min_tokens,
-            document_bytes_per_token=overhead.document_bytes_per_token,
-        )
+    counted = (
+        _counted_prefix(usage, projected, provider_name=provider_name, model=request.agent.model)
+        if anchor
+        else None
+    )
     overhead_bytes = (
         compact_json_utf8_size(overhead.tools)
         + compact_json_utf8_size(overhead.request_options)
         + len((overhead.structured_output_instruction or "").encode("utf-8"))
     )
-    if anchored is not None:
-        tail = projected[len(projected) - anchored.estimated_message_count :]
+    if counted is not None:
+        counted_tokens, counted_messages = counted
+        tail = projected[counted_messages:]
         current_overhead = estimator.estimate_full_request(
             usage=usage, messages=[], overhead=overhead
         ).estimated_request_overhead_input_tokens
         overhead_unchanged = usage.last_context_overhead_input_tokens == current_overhead
         return (
-            anchored.observed_context_input_tokens
+            counted_tokens
             + _messages_upper_bound(estimator, tail, request)
             + (0 if overhead_unchanged else overhead_bytes)
         )

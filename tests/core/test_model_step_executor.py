@@ -556,7 +556,7 @@ def test_model_step_executor_retries_synchronous_stream_construction_failure() -
         model_step_identity = new_model_step_identity()
         initial_model_attempt_identity = model_step_identity.new_attempt()
 
-        async def prepare_provider_dispatch(_model_attempt_identity):
+        async def prepare_provider_dispatch(_model_request, _model_attempt_identity):
             nonlocal preparation_calls
             preparation_calls += 1
             return [], None, None

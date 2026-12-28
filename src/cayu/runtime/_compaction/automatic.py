@@ -29,6 +29,7 @@ from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
     BudgetReservationResult,
+    _is_ceiling,
     budget_limits_for_session,
     has_deferred_contextual_price,
 )
@@ -98,7 +99,7 @@ from cayu.runtime import _context_events
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._compaction import identity as _compaction_identity
 from cayu.runtime._event_writer import RuntimeEventWriter
-from cayu.runtime._fork_cap_requests import require_fork_cap_request
+from cayu.runtime._fork_cap_requests import call_size, require_fork_cap_request
 from cayu.runtime._live_model_attempt import (
     _deadline_with_runtime_recovery_authority,
     _model_request_fingerprint,
@@ -2707,7 +2708,7 @@ class AutomaticCompactionRun:
         limits = tuple(
             limit
             for limit in all_limits
-            if limit.reservation is not None or limit in contextual_limits
+            if limit.reservation is not None or _is_ceiling(limit) or limit in contextual_limits
         )
         if not uses_dispatch_boundary and (
             has_accounting_limits or self._owner._request_footprint.enabled
@@ -2749,6 +2750,8 @@ class AutomaticCompactionRun:
             dispatch: Callable[[], Awaitable[tuple[str, dict[str, Any]]]],
         ) -> tuple[str, dict[str, Any]]:
             del actual_usage_dialect
+            # A compaction can make several calls, and a ceiling can change between them.
+            call_limits = controller.with_current_ceilings(limits)
             await self._refresh_live_model_semantics()
             require_fork_cap_request(
                 model_request,
@@ -2882,7 +2885,7 @@ class AutomaticCompactionRun:
                     raise stopped
                 budget_events.extend(limit_evaluation.events)
                 deadline_admission = ProviderStreamDeadlineAdmission(provider.stream_deadlines)
-                if not limits:
+                if not call_limits:
                     await self._refresh_live_model_semantics()
                     await record_compaction_footprint(
                         provider=provider,
@@ -2975,7 +2978,7 @@ class AutomaticCompactionRun:
                     completed_events=completed_events,
                     prior_completion_events=prior_completion_events,
                     operation_parent_model_step_id=model_step_identity.model_step_id,
-                    budget_limits=limits,
+                    budget_limits=call_limits,
                     session=self._session,
                     agent_name=self._registered_agent.spec.name,
                     environment_name=self._environment_name,
@@ -2986,6 +2989,7 @@ class AutomaticCompactionRun:
                     pricing_provider_name=pricing_provider_name,
                     may_repeat_requests=provider.may_repeat_requests,
                     reports_request_charge=provider.reports_request_charge,
+                    size=lambda: call_size(provider, actual_pricing_provider_name, model_request),
                     registered_provider=actual_provider_name,
                     authoritative_failure_types=(ContextBuildError,),
                     execution_profile_fingerprint=(

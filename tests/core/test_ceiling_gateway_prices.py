@@ -26,7 +26,7 @@ from tests.core.test_managed_settings_controller import RELEASE, FakeCloud, _con
 import cayu.providers.gateway as gateway_module
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
 from cayu._policy_prices import PolicyPrices
-from cayu.budgets import BudgetLimit, BudgetWindow
+from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetWindow
 from cayu.budgets.base import _effective_budget_limits
 from cayu.budgets.billing import UNRESOLVED_BILLING_IDENTITY
 from cayu.budgets.pricing import PriceBook, SessionCostTotals, default_price_book
@@ -183,13 +183,14 @@ def test_a_ceiling_admits_and_counts_gateway_runs() -> None:
     asyncio.run(scenario())
 
 
-def test_a_ceiling_refuses_the_step_past_it() -> None:
+def test_a_ceiling_refuses_the_step_past_it(clock) -> None:
     async def scenario() -> None:
         upstream = Gateway()
-        # 10 input tokens now cost more than the whole ceiling.
-        upstream.rows = [listed(MODEL, input_nano_usd=1_000_000_000)]
         app = _app(upstream)
-        await _run(app, "s")
+        assert _completed(await _run(app, "s"))
+        # 10 input tokens now cost more than the whole ceiling, and so does the first run.
+        upstream.rows = [listed(MODEL, input_nano_usd=1_000_000_000)]
+        clock.now += 301
         refused = await _run(app, "t")
         assert refused[-1].type is EventType.SESSION_INTERRUPTED and upstream.posts == 1
         assert _checks(refused)[0]["message"].startswith("Budget reached")
@@ -508,18 +509,17 @@ def test_the_policy_and_its_identity_stay_as_they_are_without_a_gateway() -> Non
         app = _app(upstream)
         month = BudgetWindow.calendar(period="month")
         plain = BudgetLimit.usd(5, scope="app", window=month)
-        before = app.budget_policy
-        assert before is not None and before.limits == (plain,)
+        assert app.budget_policy is None
         ran = await _run(app, "s")
         assert _completed(ran)
-        assert app.budget_policy == before
+        assert app.budget_policy is None
         without = await _run(_app(None), "s", OPENAI)
         assert _checks(ran)[0]["budget_limit_id"] == _checks(without)[0]["budget_limit_id"]
 
-        # Another app given a copy of the policy, as a replay's isolated app is, has a
+        # Another app with the same amount in its own policy has a
         # plain limit, priced from its own Gateways and never from this app's.
         own = Gateway()
-        copied = CayuApp(enable_logging=False, budget_policy=app.budget_policy)
+        copied = CayuApp(enable_logging=False, budget_policy=BudgetPolicy(limits=(plain,)))
         copied.register_provider(own.provider, default=True)
         copied.register_agent(AgentSpec(name="assistant", model=MODEL))
         reads = upstream.reads
@@ -531,8 +531,6 @@ def test_the_policy_and_its_identity_stay_as_they_are_without_a_gateway() -> Non
 
 def test_a_code_limit_with_a_book_of_its_own_keeps_it() -> None:
     """A book the code chose isn't extended with the Gateway's prices."""
-
-    from cayu.budgets import BudgetPolicy
 
     async def scenario() -> None:
         upstream = Gateway()
@@ -582,6 +580,8 @@ def test_a_stalled_catalog_ends_at_the_runs_deadline() -> None:
 
 
 def _compacting(upstream: Gateway, **options: Any) -> CayuApp:
+    # The compactor sets no output cap, so its calls are held at the Gateway's limit.
+    upstream.rows[0]["cayu"].update(max_input_tokens=1_000_000, max_output_tokens=1_000)
     policy = CheckpointCompactionContextPolicy(
         compactor=ModelCompactor(provider=upstream.provider, model=MODEL),
         max_user_turns=1,
@@ -756,5 +756,62 @@ def test_processes_on_one_database_count_each_others_gateway_spend(open_store) -
         finally:
             for store in stores:
                 await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("agent", ["assistant", "uncapped"])
+@pytest.mark.parametrize("repeats", [False, True])
+def test_a_fee_per_request_is_held_unless_the_client_may_send_it_again(repeats, agent) -> None:
+    """Also for a call that is only checked, since nothing says how much it can use."""
+
+    async def scenario() -> None:
+        upstream = Gateway()
+        fee = {"schema_version": 1, "dimension": "requests", "nano_usd": 10**9, "per_units": 1}
+        upstream.rows[0]["cayu"]["components"].append(fee)
+        upstream.provider.may_repeat_requests = repeats
+        app = _app(upstream)
+        app.register_agent(AgentSpec(name="uncapped", model=MODEL))
+        request = RunRequest(
+            session_id="s", agent_name=agent, messages=[Message.text("user", "Hi")]
+        )
+        events = [event async for event in app.run(request)]
+        if not repeats and agent == "uncapped":
+            assert _completed(events)
+            assert not [e for e in events if e.type is EventType.BUDGET_RESERVED]
+            return
+        if not repeats:
+            [held] = [e.payload for e in events if e.type is EventType.BUDGET_RESERVED]
+            # The fee is one dollar.
+            assert 1 < Decimal(held["requested"]) < Decimal("1.1")
+            assert _completed(events)
+            return
+        [failed] = [e.payload for e in events if e.type is EventType.BUDGET_RESERVATION_FAILED]
+        assert "has a fee per request" in failed["message"]
+        assert events[-1].type is EventType.SESSION_INTERRUPTED and upstream.posts == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("limit", [None, 64])
+def test_output_is_held_at_the_gateways_limit_when_the_request_sets_no_cap(limit, caplog) -> None:
+    async def scenario() -> None:
+        upstream = Gateway()
+        if limit is not None:
+            upstream.rows[0]["cayu"].update(max_input_tokens=1_000_000, max_output_tokens=limit)
+        app = _app(upstream)
+        app.register_agent(AgentSpec(name="uncapped", model=MODEL))
+        request = RunRequest(
+            session_id="s", agent_name="uncapped", messages=[Message.text("user", "Hi")]
+        )
+        events = [event async for event in app.run(request)]
+        assert _completed(events)
+        assert upstream.posts == 1 and upstream.reads == 1
+        held = any(e.type is EventType.BUDGET_RESERVED for e in events)
+        assert held is (limit is not None)
+        # Nothing says how much the call can use: the ceiling is only checked, and the log
+        # says for which model, and what gives it a bound.
+        assert (f"{MODEL} has no known output limit" in caplog.text) is not held
+        assert ("cayu_gateway.max_completion_tokens" in caplog.text) is not held
 
     asyncio.run(scenario())

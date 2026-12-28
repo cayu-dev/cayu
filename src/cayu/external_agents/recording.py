@@ -338,7 +338,9 @@ class ExternalAgentRecorder:
     async def _judge(self) -> None:
         # Under ``usage_lock``, as is all usage that is stored.
         checking, exceeded = self._usage_count, False
-        for limit in self.limits:
+        # The ceilings set now, not those of the run's start. They are checked only: the
+        # CLI sends the model calls, so nothing can hold them first.
+        for limit in (*self.limits, *self.app._run_limit_controller.ceilings()):
             budget_now = self.app._clock()
             if limit.scope in {"session", "run"}:
                 events = events_for_budget_window(
@@ -762,6 +764,7 @@ async def run_external_agent(
             agent_name=request.agent_name,
             causal_budget_id=request.task_id or "external-preflight",
         ),
+        *app._run_limit_controller.ceilings(),
     )
     if any(limit.reservation is not None for limit in applicable_limits):
         raise ValueError("External agents do not support model spend reservations.")

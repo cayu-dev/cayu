@@ -780,8 +780,6 @@ def test_cloud_run_ceilings_cap_requests_and_readings_show_their_source():
 
 
 def test_budget_ceilings_apply_with_or_without_a_code_policy():
-    from cayu.budgets.base import budget_limits_for_session
-
     cloud = FakeCloud()
     cloud.values = {"budget.ceiling.app-day": 3, "budget.ceiling.app-month": 0}
 
@@ -793,23 +791,20 @@ def test_budget_ceilings_apply_with_or_without_a_code_policy():
             budget_policy=policy,
         )
 
-    app = build(None)
-    (limit,) = app.budget_policy.limits
-    assert (limit.scope, limit.window.period, limit.max_estimated_cost) == ("app", "day", 3)
-    month = app.read_managed_setting("budget.ceiling.app-month")
-    assert month.source == "default" and month.refused is not None
-    assert _outcomes({"settings": app._managed_outcomes()})["budget.ceiling.app-month"][0] == (
-        "refused"
+    code = BudgetPolicy(
+        limits=[BudgetLimit.usd(10, scope="app", window=BudgetWindow.calendar(period="day"))]
     )
-
-    code = BudgetLimit.usd(10, scope="app", window=BudgetWindow.calendar(period="day"))
-    app = build(BudgetPolicy(limits=[code]))
-    limits = budget_limits_for_session(
-        policy=app.budget_policy, agent_name="assistant", causal_budget_id="c"
-    )
-    # Every limit is enforced, so the lower amount wins and the code can't loosen it.
-    assert sorted(item.max_estimated_cost for item in limits) == [3, 10]
-    assert app.read_managed_setting("budget.ceiling.app-day").source == "cloud"
+    for policy in (None, code):
+        app = build(policy)
+        # Beside the code's limits, which can't loosen it, and out of the policy.
+        assert app.budget_policy == policy
+        (limit,) = app._run_limit_controller.ceilings()
+        assert (limit.scope, limit.window.period, limit.max_estimated_cost) == ("app", "day", 3)
+        assert app.read_managed_setting("budget.ceiling.app-day").source == "cloud"
+        month = app.read_managed_setting("budget.ceiling.app-month")
+        assert month.source == "default" and month.refused is not None
+        outcomes = _outcomes({"settings": app._managed_outcomes()})
+        assert outcomes["budget.ceiling.app-month"][0] == "refused"
 
 
 def test_a_participant_keeps_its_admitted_controls_when_cloud_changes_the_ceiling():

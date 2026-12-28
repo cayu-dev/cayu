@@ -36,7 +36,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cayu._validation import (
     canonical_durable_json_bytes,
-    copy_json_value,
     require_clean_nonblank,
     require_finite,
 )
@@ -82,9 +81,9 @@ from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
 from cayu.knowledge.relations import KnowledgeRelationKind
 from cayu.knowledge.scopes import KnowledgeAccessScope, copy_knowledge_access_scope
 from cayu.messages import Message
-from cayu.providers.base import ModelRequest
 from cayu.runtime._budget_preview import first_step_refusal
 from cayu.runtime._model_stage_inspection import model_calls_sent
+from cayu.runtime._step_request import step_request_without_messages
 from cayu.runtime.stop_policy import StopLimit
 from cayu.sessions.idempotent_runs import (
     RunOnceSessionNotFinished,
@@ -466,7 +465,6 @@ class _AgentQuestions:
             except Exception:
                 cap = None  # The run says that its cap can't be priced.
         target = self.app.resolve_run_model_target(request)
-        options = self.app._get_registered_agent(self.agent_name).spec.provider_options
         why = await first_step_refusal(
             self.app._run_limit_controller,
             policy=self.app.budget_policy,
@@ -476,10 +474,12 @@ class _AgentQuestions:
             causal_budget_id=self.budget,
             provider=self.app.get_provider(target.provider_name),
             provider_name=target.provider_name,
-            request=ModelRequest(
+            request=step_request_without_messages(
+                self.app._get_registered_agent(self.agent_name).spec,
                 model=target.model,
-                messages=[],
-                options=copy_json_value(options, "provider_options"),
+                structured_output=request.structured_output,
+                thinking=request.thinking,
+                answers_only=True,
             ),
         )
         if why is not None:

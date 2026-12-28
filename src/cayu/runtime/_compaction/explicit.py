@@ -39,6 +39,7 @@ from cayu.budgets.base import (
     BudgetPolicy,
     BudgetReservationResult,
     _effective_budget_limit_id,
+    _is_ceiling,
     budget_check_payload,
     budget_limits_for_session,
     budget_reservation_payload,
@@ -132,7 +133,7 @@ from cayu.runtime._durable_tool_round import _environment_name
 from cayu.runtime._event_writer import (
     RuntimeEventWriter,
 )
-from cayu.runtime._fork_cap_requests import require_fork_cap_request
+from cayu.runtime._fork_cap_requests import call_size, require_fork_cap_request
 from cayu.runtime._fork_simulation import session_simulated_tools, session_stand_in_tools
 from cayu.runtime._model_execution_selection import _session_agent_spec
 from cayu.runtime._recovery_ownership import (
@@ -145,6 +146,7 @@ from cayu.runtime._run_limits import (
     BudgetReservationLeaseLost,
     BudgetReservationLeaseLostBeforeModelDispatch,
     BudgetStepReservation,
+    CallSize,
     RunLimitController,
     add_budget_failure_note,
 )
@@ -1256,6 +1258,7 @@ class SessionCompaction:
                 causal_budget_id=loaded_session.causal_budget_id,
             ),
             *await self._run_limit_controller.fork_lineage_budget_limits(loaded_session),
+            *self._run_limit_controller.ceilings(),
         )
         candidate_request_budget_limits = request_budget_limits_for_session(
             limits=request.budget_limits,
@@ -1332,11 +1335,19 @@ class SessionCompaction:
         else:
             app_policy_budget_limits = candidate_app_policy_budget_limits
             budget_limits = (*app_policy_budget_limits, *candidate_request_budget_limits)
+
+        def current_ceilings(limits: tuple[BudgetLimit, ...]) -> tuple[BudgetLimit, ...]:
+            # A compaction can make several calls, and a ceiling can change between them.
+            if compactor_provider_name is None:
+                return limits
+            return self._run_limit_controller.with_current_ceilings(limits)
+
         dispatch_settlement_budget_limits = tuple(
             limit
             for limit in budget_limits
             if (
                 limit.reservation is not None
+                or _is_ceiling(limit)
                 or has_deferred_contextual_price(
                     limit.pricing,
                     provider_name=compactor_provider_name,
@@ -2476,8 +2487,8 @@ class SessionCompaction:
                 budget_operation_event_count = len(budget_operation_events)
                 budget_error = await self._enforce_compaction_budget_limits(
                     session=loaded_session,
-                    budget_limits=budget_limits,
-                    app_policy_budget_limits=app_policy_budget_limits,
+                    budget_limits=current_ceilings(budget_limits),
+                    app_policy_budget_limits=current_ceilings(app_policy_budget_limits),
                     attempt_events=budget_operation_events,
                     reached_budget_keys=reached_budget_keys,
                     request=request,
@@ -2501,7 +2512,7 @@ class SessionCompaction:
                     session=loaded_session,
                     registered_agent=registered_agent,
                     environment_name=environment_name,
-                    budget_limits=dispatch_settlement_budget_limits,
+                    budget_limits=current_ceilings(dispatch_settlement_budget_limits),
                     provider_name=actual_pricing_provider_name,
                     model=actual_model,
                     model_attempt_identity=model_attempt_identity,
@@ -2514,6 +2525,7 @@ class SessionCompaction:
                     billing_identity=billing_identity,
                     may_repeat_requests=provider.may_repeat_requests,
                     reports_request_charge=provider.reports_request_charge,
+                    size=lambda: call_size(provider, actual_pricing_provider_name, model_request),
                     registered_provider=actual_provider_name,
                     reservation_identity_guard=reservation_identity_guard,
                     execution_profile_fingerprint=(compaction_execution_profile.fingerprint),
@@ -2969,8 +2981,8 @@ class SessionCompaction:
             final_budget_operation_event_count = len(final_budget_operation_events)
             budget_error = await self._enforce_compaction_budget_limits(
                 session=loaded_session,
-                budget_limits=budget_limits,
-                app_policy_budget_limits=app_policy_budget_limits,
+                budget_limits=current_ceilings(budget_limits),
+                app_policy_budget_limits=current_ceilings(app_policy_budget_limits),
                 attempt_events=final_budget_operation_events,
                 reached_budget_keys=reached_budget_keys,
                 request=request,
@@ -4523,6 +4535,7 @@ class SessionCompaction:
         reports_request_charge: bool | None = None,
         registered_provider: str | None = None,
         execution_profile_fingerprint: str | None = None,
+        size: CallSize | None = None,
     ) -> BudgetReservationResult | None:
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
         setup = await self._run_limit_controller.reserve_operation_budgets(
@@ -4535,6 +4548,7 @@ class SessionCompaction:
             model_attempt_identity=model_attempt_identity,
             may_repeat_requests=may_repeat_requests,
             reports_request_charge=reports_request_charge,
+            size=size,
             registered_provider=registered_provider,
             environment_name=environment_name,
             settlement_event_payload=self._event_writer.prepare_budget_settlement_template(

@@ -542,7 +542,7 @@ def test_candidate_retry_exhaustion_retains_prior_output_through_real_provider(
         events = []
         attempt_identities = []
 
-        async def reserve(identity):
+        async def reserve(_request, identity):
             nonlocal attempt
             attempt = identity
             return [], None, None

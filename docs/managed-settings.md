@@ -246,8 +246,11 @@ gets the ceiling. Two budget ceilings are declared whether or not the code has a
 budget policy, with no default: `budget.ceiling.app-day` and
 `budget.ceiling.app-month`, the most the whole Agent may spend in a calendar day
 or month (UTC), in US dollars priced with `default_price_book()`. One that is set
-adds an application limit to the budget policy, beside the code's own limits, so
-the lower amount wins. They apply at `restart`. Changing the application's
+holds beside the code's own limits, so the lower amount wins. It isn't part of
+`app.budget_policy` or the execution profile. They are `live`: a worker follows a new or
+lower ceiling once it has read it, which it does every 25 seconds by default, so
+setting one doesn't stop work at once. See [What a ceiling
+holds](#what-a-ceiling-holds). Changing the application's
 budget limits changes the execution profile, so a session started before the
 change is refused on resume like after any other budget policy change.
 The amount of a limit with a `reservation` is the exception: it isn't in the profile.
@@ -274,10 +277,48 @@ the catalog. Limits your code sets are priced the same way when they have no boo
 their own, with a `reservation` or without; one with its own book keeps it (the
 providers guide, "Optional catalog-priced local budgets").
 
+### What a ceiling holds
+
+Each model call first holds the most it can cost under every ceiling that is set, and
+settles at what it did cost. Calls that run at the same time, on any number of workers
+sharing a budget ledger, can't pass the ceiling together. This covers model steps, their
+retries and failovers, context compaction, `ctx.inference` and `BudgetCharges`.
+
+- **What is held.** The whole request at the input price, one token for each byte, and the
+  most output the call can return: the output cap it sends, or else the model's own limit.
+  In a session's later steps, what the provider counted for the messages it already got
+  stands for their bytes, which is about a quarter for ordinary text. Input that isn't in
+  the request is held at the model's context window: files until the provider has counted
+  them, and always a conversation or prompt the options name and the results of hosted
+  tools. A service that calls its tools several times in one answer can count more. `ctx.inference` holds the limits the tool gave it, and
+  `BudgetCharges` its allowance.
+- **A low ceiling refuses earlier.** A call is refused when what is left is less than it
+  could cost, also when it would have cost much less. Most of what a
+  call holds is usually its maximum output, so set an output cap in the agent's
+  `provider_options` (`{"openai": {"max_output_tokens": 8000}}`), above all when many calls
+  run at once, or raise the ceiling.
+- **A call without a known price is refused**, never counted as free: a model without a
+  price, or one with a fee per request when the provider's client may repeat a request.
+- **A call whose size nothing bounds is only checked**, and a warning names the model and
+  the setting that gives it a bound: a model without a known output limit or context window
+  when the request sets no output cap, or such input without a known window.
+- **A call whose end is unknown** counts at all it held.
+- **What was spent before the ceiling was set** counts in the check before each call, but
+  isn't in the ledger under it. A call that could cost more than that check left is refused.
+  For the rest of that day or month, calls that run at once can still pass the ceiling
+  together, by what they cost.
+- **The budget ledger has to be as durable as the sessions**, which `open_application_stores`
+  takes care of. With a durable session store and a ledger kept in memory, a ceiling is
+  only checked before each call, and a warning says so.
+- **External agents are only checked.** Their CLI sends the model calls, so a ceiling can
+  refuse to start or continue a run, but the calls in between aren't held. A changed
+  ceiling counts from the next check.
+  That also holds for a run that another process goes on with after a restart.
+
 ### Change a budget while work runs
 
-A limit with a `reservation` reads its amount each time a model call reserves, so a
-change needs no restart:
+A limit with a `reservation`, and a ceiling, reads its amount each time a model call
+reserves, so a change needs no restart:
 
 - **How soon.** Each process reads Cloud's settings every 25 seconds by default, and at
   most every 30. The first one that knows the new amount and is about to check a budget
@@ -289,7 +330,8 @@ change needs no restart:
   above a lowered amount stay and count, and the next call is refused until it fits. A
   retry is a new reservation, so it can be refused too.
 - **Paused sessions** resume under the amount the limit has then, with nothing to adopt.
-- **Clear the value** and the code's amount applies again.
+- **Clear the value** and the code's amount applies again. A worker keeps a cleared ceiling
+  until its own next read.
 - **During a deploy**, a worker on a Cayu version without this keeps the amount it
   started with.
 
@@ -307,7 +349,7 @@ answer has expired, which takes at most 5 minutes.
   that resume, keep the values they started with.
 - `live`: read whenever the application asks for the value. Use it only for settings
   that are safe to change while a session runs. Of Cayu's own, the amount of a budget
-  limit with a `reservation` and `inbox.ask_tools` are live.
+  limit with a `reservation`, the budget ceilings and `inbox.ask_tools` are live.
 
 ### Scaffolded projects
 

@@ -795,6 +795,27 @@ def test_a_capped_fork_request_stays_inside_its_reservation(session_store_case):
     assert len(provider.requests) == 2
 
 
+@pytest.mark.parametrize("option", ["conversation", "mcp_servers", "web_search_options"])
+@pytest.mark.parametrize("capped", [True, False])
+def test_only_a_capped_fork_refuses_options_that_add_unseen_input(tmp_path, capped, option):
+    async def scenario(store):
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider([_completed("closed"), _completed("ran")])
+        app, _journal = _host_app(
+            store, provider, enroll=False, provider_options={"fake": {option: "example"}}
+        )
+        _enroll_caps(app, toolset, **({"fork_budget_limit": fork_budget_limit()} if capped else {}))
+        await _run_trunk(app)
+        controller = app.fork_controller_access(SUBJECT)
+        await _drain(controller.fork(_fork_request(CHILD)))
+        return await _drain(controller.resume(_invocation(CHILD))), provider
+
+    events, provider = _in_store(("memory", tmp_path, None), scenario)
+    ended = EventType.SESSION_FAILED if capped else EventType.SESSION_COMPLETED
+    assert events[-1].type is ended
+    assert len(provider.requests) == (1 if capped else 2)
+
+
 def test_a_provider_that_cannot_cap_output_cannot_run_a_capped_fork(session_store_case):
     class UncappedProvider(ScriptedProvider):
         def output_token_option_path(self) -> None:

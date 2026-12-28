@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.runtime.test_live_budget_amount import Channel, Cloud
 
 from cayu import AgentSpec, CayuApp
 from cayu.budgets.base import BudgetLimit, BudgetPolicy, BudgetReservation
@@ -39,12 +40,20 @@ from cayu.knowledge.maintenance_planning import (
     KnowledgeMaintenancePlanningWorkflow,
 )
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
+from cayu.managed_settings import ManagedSettings
 from cayu.messages import Message
-from cayu.providers import ModelRequest, ModelStreamEvent, UsageDialect
+from cayu.providers import ModelRequest, ModelStreamEvent, UsageDialect, _output_caps
+from cayu.providers._output_caps import bundled_model_catalog
 from cayu.providers.deadlines import ProviderStreamCapacityExhausted
 from cayu.providers.hosted import OpenAIWebSearch
 from cayu.providers.request_controls import ModelRequestControls
-from cayu.runtime import ExecutionProfileBehaviorIdentity, RequireFinalTool
+from cayu.runtime import (
+    ExecutionProfileBehaviorIdentity,
+    RequireFinalTool,
+    _budget_preview,
+    _model_step_executor,
+)
+from cayu.runtime._fork_cap_requests import call_size
 from cayu.session_metadata import KNOWLEDGE_MAINTENANCE_RUN_METADATA_KEY
 from cayu.sessions.queries import SessionQuery
 from cayu.sessions.records import SessionStatus
@@ -52,6 +61,7 @@ from cayu.sessions.requests import ForkSessionRequest, RunRequest
 from cayu.storage import (
     InMemoryKnowledgeStore,
     KnowledgeAccessScope,
+    SQLiteBudgetLedger,
     SQLiteKnowledgeStore,
     SQLiteSessionStore,
 )
@@ -547,6 +557,95 @@ async def test_an_answer_after_a_refusal_is_read_back_whatever_attempts_is(tmp_p
     assert len(provider.requests) == 2
 
 
+class _Catalog:
+    """The bundled model catalog, without what one test says a model doesn't publish."""
+
+    def __init__(self, known: str) -> None:
+        self.known, self.catalog = known, bundled_model_catalog()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.catalog, name)
+
+    def resolve(self, **asked: Any) -> Any:
+        found = self.catalog.resolve(**asked)
+        if found is None or self.known == "output limit":
+            return found
+        return (
+            None
+            if self.known == "nothing"
+            else found.model_copy(update={"max_output_tokens": None})
+        )
+
+
+@pytest.mark.parametrize("known", ["output limit", "context window", "nothing"])
+@pytest.mark.parametrize("funded_by", ["nothing", "cap", "policy", "both"])
+async def test_a_spending_ceiling_refuses_before_a_run_what_it_refuses_in_it(
+    monkeypatch, funded_by, known
+) -> None:
+    """Both size the same request: as it is sent, with the output its reservations fund."""
+
+    said: list[str | None] = []
+    sizes: list[tuple[ModelRequest, BudgetReservation]] = []
+    ask = agent_maintenance.first_step_refusal
+
+    async def asked(*args: Any, **options: Any) -> None:
+        said.append(await ask(*args, **options))  # The run starts whatever it says.
+
+    async def sized(provider: Any, name: str, request: ModelRequest, *counted: Any) -> Any:
+        sizes.append((request, size := await call_size(provider, name, request, *counted)))
+        return size
+
+    monkeypatch.setattr(agent_maintenance, "first_step_refusal", asked)
+    monkeypatch.setattr(_budget_preview, "call_size", sized)
+    monkeypatch.setattr(_model_step_executor, "call_size", sized)
+    catalog = _Catalog(known)
+    monkeypatch.setattr(_output_caps, "bundled_model_catalog", lambda: catalog)
+    limits: dict[str, Any] = {}
+    asks: dict[str, Any] = {}
+    if funded_by in ("cap", "both"):
+        asks["cap"] = BudgetLimit.usd("100", reservation=STEP)
+    if funded_by in ("policy", "both"):
+        fewer = STEP.model_copy(update={"max_output_tokens": 1_000})
+        limit = BudgetLimit.usd("100", scope="causal", key=BUDGET, reservation=fewer)
+        limits["budget_policy"] = BudgetPolicy(limits=(limit,))
+    refused = []
+    for ceiling in (0.00001, 0.01, 100):
+        for output in (None, 5_000):
+            provider = _scripted({"outcome": "leave", "reason": "No."})
+            section, option = provider.output_token_option_path()
+            sent = {"tool_choice": "required"} | ({} if output is None else {option: output})
+            app = CayuApp(
+                enable_logging=False,
+                managed_settings=ManagedSettings(
+                    Channel(Cloud(values={"budget.ceiling.app-month": ceiling}))
+                ),
+                **limits,
+            )
+            _APPS.append(app)
+            app.register_provider(provider, default=True)
+            app.register_agent(
+                AgentSpec(name="merger", model="gpt-6-luna", provider_options={section: sent})
+            )
+            said.clear()
+            sizes.clear()
+            result = await _plan(app, await _store(), **asks)
+            [why] = said
+            assert (why is not None) == (result.outcome is _REFUSED), (ceiling, output, why)
+            assert len(provider.requests) == (0 if why else 1)
+            refused.append(why is not None)
+            if sizes:
+                (before, held), (during, reserved) = sizes
+                assert held.max_output_tokens == reserved.max_output_tokens
+                assert held.max_input_tokens <= reserved.max_input_tokens
+                assert before.options[section] == during.options[section]
+    # The model's own 128,000 tokens cost 0.064, and the 2,000 of a reservation 0.001.
+    # A call that nothing bounds isn't sized, so its ceiling is only checked.
+    unbounded = known == funded_by == "nothing"
+    assert refused[:2] == [not unbounded, True] and refused[-2:] == [False, False]
+    if known == "output limit":
+        assert refused[2:4] == [funded_by == "nothing", False]
+
+
 async def test_failures_and_refusals_in_turn_count_only_the_failures(tmp_path, monkeypatch) -> None:
     one_pass = _Passes(tmp_path)
     failed, sessions = await one_pass(_unscripted(_Broken), 1)
@@ -780,6 +879,7 @@ async def _later() -> None:
         # Refused before there is a session.
         ("budget", [_REFUSED] * 5, 0, 0),
         ("cap", [_REFUSED] * 5, 0, 0),
+        ("spending ceiling", [_REFUSED] * 5, 0, 0),
         # Not asked: no attempt, and the one session is replaced.
         ("budget gone by then", [_REFUSED] * 5, 0, 1),
         ("no stream free", [_FAILED] * 5, 0, 1),
@@ -806,6 +906,12 @@ async def test_whether_the_model_was_asked_decides_what_a_session_counts(
         provider = _unscripted(_OutOfTime)
     elif ending == "budget":
         options = {"budget_policy": _NO_MONEY}
+    elif ending == "spending ceiling":
+        cloud = Cloud(values={"budget.ceiling.app-month": 0.001})
+        options = {
+            "managed_settings": ManagedSettings(Channel(cloud)),
+            "budget_ledger": SQLiteBudgetLedger(tmp_path / "sessions.db"),
+        }
     elif ending == "budget gone by then":
         options = {"budget_policy": _NO_MONEY}
 

@@ -1517,6 +1517,7 @@ class CayuApp(
             fork_tool_call_limits=lambda: self._agent_registry.fork_tool_call_limits,
             policy_prices=self._policy_prices,
             managed_amount=self._managed_budget_amount,
+            ceilings=lambda: self._managed_ceilings,
             provider=lambda name: (
                 registered.provider
                 if (registered := self._provider_registry.registrations.get(name)) is not None

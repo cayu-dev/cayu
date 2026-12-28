@@ -6625,6 +6625,7 @@ class SessionEngine(BeforeStopPolicies):
                 agent_name=registered_agent.spec.name,
                 causal_budget_id=outcome_state.session.causal_budget_id,
             ),
+            *self._run_limit_controller.ceilings(),
         )
         if any(
             tool.billed_search_ceiling is None for tool in registered_agent.hosted_tools

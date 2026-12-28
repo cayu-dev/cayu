@@ -23,11 +23,13 @@ from pydantic import ValidationError
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.budgets._managed_amounts import ManagedAmount, ManagedAmountAnswer
 from cayu.budgets.base import (
+    _CEILING_NAMESPACE,
     BudgetLimit,
     BudgetPolicy,
     BudgetWindow,
     _effective_budget_limit_id,
     _effective_budget_limits,
+    _EffectiveBudgetLimit,
 )
 from cayu.configuration import MAX_STEPS, CayuConfig, CayuConfigSource, cayu_config_data
 from cayu.context.thinking import ThinkingConfig
@@ -259,15 +261,16 @@ def budget_ceiling_settings() -> tuple[ManagedSetting, ...]:
             owner="budget:ceiling",
             type="number",
             minimum=_MIN_BUDGET_AMOUNT,
-            applies="restart",
+            applies="live",
             label=f"Most the Agent may spend per {period} (USD)",
             description=(
                 f"The most the whole Agent may spend in one calendar {period} (UTC), in US "
-                "dollars estimated from usage with Cayu's default price book and, for models "
-                "served through the Cayu Gateway, the Gateway's own prices. It is added to "
-                "any budget the Agent's code sets, so the code can't spend past it, and runs "
-                "on models without a price are refused while it is set. Applies when the "
-                "service restarts. When Not set, there is no ceiling."
+                "dollars at Cayu's default price book and, for the Cayu Gateway's models, the "
+                "Gateway's prices. It adds to any budget in the Agent's code, and calls "
+                "without a price are refused while it is set. Each call first holds the most "
+                "it could cost, so a low ceiling can refuse one before that much is spent. "
+                "Running work follows a change when its worker next reads it, every 25 "
+                "seconds by default. When Not set, there is no ceiling."
             ),
         )
         for name, period in BUDGET_CEILINGS.items()
@@ -369,11 +372,9 @@ def _managed_amount(setting: ManagedSetting, value: Any, refused: dict[str, str]
 def managed_budget_policy(
     policy: BudgetPolicy | None, values: Mapping[str, Any], live: Mapping[str, Any]
 ) -> tuple[BudgetPolicy | None, dict[str, str]]:
-    """The budget policy with Cloud's amounts and ceilings, and the values it refused.
+    """The budget policy with Cloud's amounts, and the values it refused.
 
     ``values`` are those of the build, ``live`` the latest, for the limits that reserve.
-
-    A ceiling is one more application limit, so the code's limits can't loosen it.
     """
 
     settings = {setting.key: setting for setting in budget_settings(policy)}
@@ -388,15 +389,30 @@ def managed_budget_policy(
             if amount is not None:
                 limit = limit.model_copy(update={"max_estimated_cost": amount})
         limits.append(limit)
+    return None if policy is None else BudgetPolicy(limits=tuple(limits)), refused
+
+
+def managed_budget_ceilings(
+    live: Mapping[str, Any],
+) -> tuple[tuple[tuple[ManagedSetting, _EffectiveBudgetLimit], ...], dict[str, str]]:
+    """The ceilings set in Cloud now, with their settings, and the values refused.
+
+    They stay out of the budget policy, which a run keeps from its start and its execution
+    profile records: a ceiling holds as it is now. The code's limits can't loosen it.
+    """
+
+    ceilings: list[tuple[ManagedSetting, _EffectiveBudgetLimit]] = []
+    refused: dict[str, str] = {}
     for setting, period in zip(budget_ceiling_settings(), BUDGET_CEILINGS.values(), strict=True):
-        value = values.get(setting.key)
+        value = live.get(setting.key)
         amount = None if value is None else _managed_amount(setting, value, refused)
         if amount is not None:
-            window = BudgetWindow.calendar(period=period)
-            limits.append(BudgetLimit.usd(amount, scope="app", window=window))
-    if policy is None and not limits:
-        return None, refused
-    return BudgetPolicy(limits=tuple(limits)), refused
+            limit = BudgetLimit.usd(
+                amount, scope="app", window=BudgetWindow.calendar(period=period)
+            )
+            (ceiling,) = _effective_budget_limits((limit,), identity_namespace=_CEILING_NAMESPACE)
+            ceilings.append((setting, ceiling))
+    return tuple(ceilings), refused
 
 
 def _live_budget(policy: BudgetPolicy | None) -> Mapping[str, tuple[ManagedSetting, Decimal]]:
@@ -444,6 +460,8 @@ class ManagedSettingsEntrances:
     _managed_code_budget: tuple[BudgetPolicy | None] | None = None
     # Each limit whose amount is read at its reservations: its setting and the code's amount.
     _managed_live_budget: Mapping[str, tuple[ManagedSetting, Decimal]] = MappingProxyType({})
+    # The ceilings set in Cloud now, which every model call reserves against.
+    _managed_ceilings: tuple[_EffectiveBudgetLimit, ...] = ()
     _managed_refusals: Mapping[str, str] = MappingProxyType({})
     _managed_model_checks: Mapping[tuple[str, str], str | None] = MappingProxyType({})
     # Effective configs this process has used, newest first, so a session admitted
@@ -633,17 +651,29 @@ class ManagedSettingsEntrances:
             _serve_gateway_prices(self, policy)
             return policy
         self._managed_code_budget = (policy,)
-        self._managed_live_budget = _live_budget(policy)
-        managed, refused = managed_budget_policy(
-            policy, self._managed_values(restart=True), self._managed_values(restart=False)
+        live = self._managed_values(restart=False)
+        managed, refused = managed_budget_policy(policy, self._managed_values(restart=True), live)
+        ceilings, refused_ceilings = managed_budget_ceilings(live)
+        self._managed_ceilings = tuple(limit for _, limit in ceilings)
+        self._managed_live_budget = MappingProxyType(
+            {
+                **_live_budget(policy),
+                # A worker that hasn't read yet that a ceiling was cleared keeps its own amount.
+                **{
+                    limit.budget_limit_id: (setting, limit.max_estimated_cost)
+                    for setting, limit in ceilings
+                },
+            }
         )
         self._managed_refusals = MappingProxyType(
             {
                 **{k: v for k, v in self._managed_refusals.items() if not k.startswith("budget.")},
                 **refused,
+                **refused_ceilings,
             }
         )
         _serve_gateway_prices(self, managed)
+        self._policy_prices.cover(self._managed_ceilings)
         return managed
 
     def managed_setting_value(self: CayuApp, key: str) -> Any:

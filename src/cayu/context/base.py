@@ -372,6 +372,26 @@ def copy_context_usage_state(state: ContextUsageState) -> ContextUsageState:
     return ContextUsageState(**state.model_dump())
 
 
+def _counted_prefix(
+    usage: ContextUsageState, messages: list[Message], *, provider_name: str, model: str
+) -> tuple[int, int] | None:
+    """The input tokens a provider counted for the first messages, and how many those are.
+
+    ``None`` unless its last count was for this provider and model and covers an exact
+    prefix of ``messages``. The count includes the tools and options sent with it.
+    """
+
+    if usage.last_provider_name != provider_name or usage.last_requested_model != model:
+        return None
+    anchored = ObservedDeltaContextEstimator().estimate(usage=usage, messages=messages)
+    if anchored is None:
+        return None
+    return (
+        anchored.observed_context_input_tokens,
+        len(messages) - anchored.estimated_message_count,
+    )
+
+
 class ObservedDeltaContextEstimator:
     """Estimates context pressure from actual usage plus a local tail estimate."""
 
