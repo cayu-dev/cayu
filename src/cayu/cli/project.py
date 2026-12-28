@@ -16,6 +16,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from cayu.cli._targets import TargetResolutionError, load_target
+from cayu.runtime._session_drives import cut_off_drives
 from cayu.runtime.application_lifecycle import DEFAULT_APPLICATION_SHUTDOWN_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
@@ -373,6 +374,7 @@ async def close_project_app(
     """Close a project application, warning on stderr when work was left unsettled."""
 
     outcome = await app.aclose(timeout_s=timeout_s)
+    await cut_off_drives(app)
     if not outcome.settled:
         print(f"warning: {outcome.summary()}", file=sys.stderr, flush=True)
 

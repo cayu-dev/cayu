@@ -4340,6 +4340,17 @@
             ],
             "title": "Attention Id"
           },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingActionDecision"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What was decided about a tool approval that is decided already, whose call hasn't run yet; absent otherwise."
+          },
           "delegated_action": {
             "anyOf": [
               {
@@ -39127,6 +39138,43 @@
           "provenance_sha256"
         ],
         "title": "PeerContentPart",
+        "type": "object"
+      },
+      "PendingActionDecision": {
+        "additionalProperties": false,
+        "description": "A stored decision whose call hasn't run: its process was lost or is at work.",
+        "properties": {
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ToolApprovalDecision"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "PendingActionDecision",
         "type": "object"
       },
       "PendingActionKind": {

@@ -226,6 +226,7 @@ class ServerLifecycleSettings(BaseModel):
         DEFAULT_ORPHANED_SESSION_RECONCILE_INTERVAL_SECONDS
     )
     orphaned_session_inactive_after_seconds: int = DEFAULT_ORPHANED_SESSION_INACTIVE_AFTER_SECONDS
+    finish_stored_approvals: bool = True
     event_side_effect_startup_timeout_seconds: float = (
         DEFAULT_EVENT_SIDE_EFFECT_STARTUP_TIMEOUT_SECONDS
     )
@@ -765,6 +766,7 @@ class ServerSettings(BaseSettings):
                 orphaned_session_inactive_after_seconds=(
                     self.lifecycle.orphaned_session_inactive_after_seconds
                 ),
+                finish_stored_approvals=self.lifecycle.finish_stored_approvals,
                 event_side_effect_startup_timeout_seconds=(
                     self.lifecycle.event_side_effect_startup_timeout_seconds
                 ),

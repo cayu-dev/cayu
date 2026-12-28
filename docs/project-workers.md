@@ -329,7 +329,9 @@ A large population can make a pass take
 longer than a minute; queries are paged in groups of at most 1000 sessions. The worker does this too because a deployed web process may sleep while the
 worker runs, as a Cayu Cloud Agent's does. Only the first of several processes
 reconciles (`CAYU_WORKER_INDEX` `0`), and a run until idle finishes the pass it
-started before it exits. Change the times with
+started before it exits. The same pass finishes approvals that were decided before a
+process was lost and whose call hadn't started, each once, and a run until idle waits
+for those too. Change the times with
 `--orphaned-session-reconcile-interval-seconds SECONDS` (`off` turns it off) and
 `--orphaned-session-inactive-after-seconds SECONDS`. A worker started another way
 runs `run_orphaned_session_reconciliation(app, stop)` from

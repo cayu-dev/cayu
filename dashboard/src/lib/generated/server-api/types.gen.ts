@@ -2241,6 +2241,10 @@ export type ApiPendingAction = {
      * Attention Id
      */
     attention_id?: string | null;
+    /**
+     * What was decided about a tool approval that is decided already, whose call hasn't run yet; absent otherwise.
+     */
+    decision?: PendingActionDecision | null;
     delegated_action?: DelegatedActionReference | null;
     /**
      * Detail
@@ -19483,6 +19487,23 @@ export type PeerContentPart = {
      * Type
      */
     type?: 'peer_content';
+};
+
+/**
+ * PendingActionDecision
+ *
+ * A stored decision whose call hasn't run: its process was lost or is at work.
+ */
+export type PendingActionDecision = {
+    /**
+     * Decided At
+     */
+    decided_at?: string | null;
+    /**
+     * Decided By
+     */
+    decided_by?: string | null;
+    decision: ToolApprovalDecision;
 };
 
 /**

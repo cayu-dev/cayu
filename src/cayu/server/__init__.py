@@ -46,6 +46,7 @@ from cayu.project_control_plane import (
     ResolvedProjectControlPlaneContext,
     resolve_project_control_plane_context,
 )
+from cayu.runtime._session_drives import cut_off_drives
 from cayu.runtime.loop_policies import LoopPolicy
 from cayu.runtime.orphaned_sessions import run_orphaned_session_reconciliation
 from cayu.server._event_side_effect_health import EventSideEffectRecoveryLoop
@@ -1241,7 +1242,9 @@ async def _shutdown_cayu_app(app: CayuApp, *, timeout_s: float) -> None:
     except Exception as error:
         # Content-free: an exception message can carry secrets.
         logger.error("Failed to shut down the Cayu application (%s).", type(error).__qualname__)
+        await cut_off_drives(app)
         return
+    await cut_off_drives(app)
     for step in outcome.steps:
         subject = _SHUTDOWN_STEP_LOG_SUBJECTS.get(step.subsystem, step.subsystem)
         if step.status == "failed":
@@ -1582,21 +1585,31 @@ def _start_storage_growth_report(app: CayuApp) -> asyncio.Task[None] | None:
     return asyncio.create_task(report(), name="cayu-storage-growth-report")
 
 
+async def _finish_stored_approvals(app: CayuApp) -> None:
+    try:
+        await app.finish_stored_approvals()
+    except Exception:
+        logger.exception("Finishing the stored decisions failed; the next start tries again.")
+
+
 def _start_orphaned_session_reconciliation(
     app: CayuApp, lifecycle: ServerLifecycleConfig
 ) -> asyncio.Task[None] | None:
     """Run ``CayuApp.reconcile_orphaned_sessions`` at startup and every configured
-    interval, if any; shutdown cancels it."""
+    interval, if any, and finish stored decisions; shutdown cancels it."""
 
     interval = lifecycle.orphaned_session_reconcile_interval_seconds
     if interval is None:
-        return None
+        if not lifecycle.finish_stored_approvals:
+            return None
+        return asyncio.create_task(_finish_stored_approvals(app), name="cayu-stored-approvals")
     return asyncio.create_task(
         run_orphaned_session_reconciliation(
             app,
             asyncio.Event(),
             interval_seconds=interval,
             inactive_for_seconds=lifecycle.orphaned_session_inactive_after_seconds,
+            finish_stored_approvals=lifecycle.finish_stored_approvals,
         ),
         name="cayu-orphaned-session-reconciliation",
     )

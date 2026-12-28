@@ -210,6 +210,7 @@ from cayu.runtime._session_control import (
     SessionInterruptedByRequest,
     clear_current_task_cancellation,
 )
+from cayu.runtime._session_drives import cut_off_by_shutdown
 from cayu.runtime._stopped_turn_copy_back import copy_back_is_done
 from cayu.runtime._stored_approval import closed_with_grant
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
@@ -325,6 +326,7 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
     _SESSION_RUN_OPERATION_ID_PAYLOAD_KEY,
+    INTERRUPTION_REASON_APPLICATION_SHUTDOWN,
     INTERRUPTION_REASON_TASK_CANCELLED,
     _event_with_session_run_operation,
     _session_run_operation_from_checkpoint,
@@ -1323,6 +1325,12 @@ async def _provider_operation_owns_model_completion(
 
 
 _ABANDONED_RUN_REASON = "event_stream_closed"
+
+
+def _cut_off_reason(session: Session) -> str:
+    if cut_off_by_shutdown(session):
+        return INTERRUPTION_REASON_APPLICATION_SHUTDOWN
+    return _ABANDONED_RUN_REASON
 
 
 def _abandonable_statuses(run_publishes_stop: bool) -> set[SessionStatus]:
@@ -5660,7 +5668,7 @@ class SessionFinalization:
             "reason": (
                 INTERRUPTION_REASON_TASK_CANCELLED
                 if _enclosing_task_cancelled()
-                else _ABANDONED_RUN_REASON
+                else _cut_off_reason(request.session)
             ),
             "abandoned": True,
         }
@@ -6166,7 +6174,7 @@ class SessionFinalization:
                 environment_name=finalized.environment_name,
                 payload={
                     "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
-                    "reason": _ABANDONED_RUN_REASON,
+                    "reason": _cut_off_reason(finalized),
                     "abandoned": True,
                 },
             )

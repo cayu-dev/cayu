@@ -6699,6 +6699,7 @@ class IncompleteSessionRecovery:
         copied.pop(pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
         copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY, None)
         copied.pop(pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY, None)
+        copied.pop(pending_approval_reader.APPROVAL_AUTOMATIC_ATTEMPT_CHECKPOINT_KEY, None)
         return copied, durable_round
 
     def _checkpoint_without_pending_user_input_round(

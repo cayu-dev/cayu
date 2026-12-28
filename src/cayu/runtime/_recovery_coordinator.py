@@ -313,6 +313,7 @@ from cayu.runtime._run_limits import (
 from cayu.runtime._session_control import (
     SessionControl,
 )
+from cayu.runtime._session_drives import decision_settled
 from cayu.runtime._session_engine import SessionEngine
 from cayu.runtime._session_finalization import (
     SessionFinalization,
@@ -2534,7 +2535,7 @@ class RecoveryCoordinator:
             ):
                 raise HumanReviewConflict()
             if stored is not None:
-                stored.require_claimable(loaded_session, checkpoint, self)
+                checkpoint = stored.claim(loaded_session, checkpoint, self)
             elif foreground_gate is None or not accepted_request:
                 # A finished child continues the decision that was accepted before the
                 # child started. Under a review policy that is a reviewed one only.
@@ -5943,6 +5944,7 @@ class RecoveryCoordinator:
                 )
             )
             pending_approval_cleared = True
+            decision_settled(session.id)
             materialized = await self._deferred_input.materialize_expected(
                 session.id,
                 deferred_messages,

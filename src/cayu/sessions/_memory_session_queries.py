@@ -29,6 +29,7 @@ from cayu.runtime._child_session_notifications import (
 from cayu.sessions import _child_lifecycle_rules as child_lifecycle_rules
 from cayu.sessions import queries as session_query_rules
 from cayu.sessions import usage as session_usage_rules
+from cayu.sessions._decided_approvals import DecidedApproval, decided_approval
 from cayu.sessions._terminal_evidence import (
     QueuedDispatchTerminalReceipt,
     QueuedDispatchTerminalReceiptQuery,
@@ -431,6 +432,17 @@ async def aggregate_usage(
                 state.sessions[session_id].metadata.get("cayu:title"),
             ),
         )
+
+
+async def list_decided_approvals(read: LockedSessionQuery) -> list[DecidedApproval]:
+    async with read() as state:
+        found = [
+            decided
+            for session_id, checkpoint in state.checkpoints.items()
+            if (session := state.sessions.get(session_id)) is not None
+            and (decided := decided_approval(session, checkpoint)) is not None
+        ]
+    return sorted(found)
 
 
 async def list_queued_dispatch_terminal_receipts(

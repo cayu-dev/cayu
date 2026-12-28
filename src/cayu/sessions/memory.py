@@ -123,6 +123,7 @@ from cayu.sessions._checkpoint_mutations import (
     RuntimePublicationMutation,
     SessionRuntimePublicationConflict,
 )
+from cayu.sessions._decided_approvals import DecidedApproval
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
 from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
 from cayu.sessions._execution_profile_rules import SessionModelTransition
@@ -7126,6 +7127,9 @@ class InMemorySessionStore(
         return await memory_session_queries.list_sessions(
             self._read_session_query_state, query, checkpoint_marker="invocation_terminal_decision"
         )
+
+    async def list_decided_approvals(self) -> list[DecidedApproval]:
+        return await memory_session_queries.list_decided_approvals(self._read_session_query_state)
 
     async def list_queued_dispatch_terminal_receipts(
         self,

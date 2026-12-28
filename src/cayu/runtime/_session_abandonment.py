@@ -40,6 +40,7 @@ from cayu.sessions._abandonment_checkpoint import (
 from cayu.sessions._completion_finalization import (
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
 )
+from cayu.sessions._decided_approvals import DecidedApproval, decided_approval
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_is_released,
@@ -511,6 +512,7 @@ _AT_REST_CHECKPOINT_KEYS = frozenset(
         "pending_tool_approval_knowledge",
         "approval_resolution_knowledge",
         "approval_resolution_request",
+        "approval_automatic_attempt",
         # Its environments. A sandbox may be kept for a resume, but these keys can't say:
         # they stay when it is removed. Who ends a session for good frees it, or reads in the
         # events that it is gone (``_own_ending``). The rest is for recovery, which cleans up
@@ -795,6 +797,8 @@ class SessionAbandonment:
         resolve_action_linkage: Callable[..., Awaitable[str]],
     ) -> None:
         self._resolve_action_linkage = resolve_action_linkage
+        #: The decisions the latest ``reconcile_orphaned`` met in the checkpoints it read.
+        self.decided_approvals: list[DecidedApproval] = []
         self._incomplete_recovery = incomplete_recovery
         self._agent_registered = agent_registered
         self._session_store = session_store
@@ -1711,6 +1715,7 @@ class SessionAbandonment:
 
         if type(inactive_for_seconds) is not int or inactive_for_seconds < 0:
             raise ValueError("inactive_for_seconds must be a non-negative integer.")
+        self.decided_approvals = []
         results: list[IncompleteSessionRecoveryResult] = []
         attempted: set[tuple[str, str]] = set()
         terminal_cutoff = datetime.now(UTC) - _UNFINISHED_TERMINAL_LOOKBACK
@@ -1995,6 +2000,8 @@ class SessionAbandonment:
                 if _sandbox_discard.discard_is_unfinished(checkpoint):
                     return await self._finish_discard(session)
                 if _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY not in (checkpoint or {}):
+                    if (decided := decided_approval(session, checkpoint)) is not None:
+                        self.decided_approvals.append(decided)
                     return None
                 if owed_decision_of_status(checkpoint, session.status) is not None:
                     # An owed decision takes the terminal-decision recovery, which

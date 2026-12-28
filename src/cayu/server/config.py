@@ -584,6 +584,9 @@ class ServerLifecycleConfig(BaseModel):
         DEFAULT_ORPHANED_SESSION_RECONCILE_INTERVAL_SECONDS
     )
     orphaned_session_inactive_after_seconds: int = DEFAULT_ORPHANED_SESSION_INACTIVE_AFTER_SECONDS
+    # Whether the server finishes the decisions that a lost process left before their call
+    # started (``CayuApp.finish_stored_approvals``), when it starts and as it finds them.
+    finish_stored_approvals: bool = True
     event_side_effect_startup_timeout_seconds: float = (
         DEFAULT_EVENT_SIDE_EFFECT_STARTUP_TIMEOUT_SECONDS
     )
@@ -853,6 +856,7 @@ class ServerConfig(BaseModel):
                 "orphaned_session_inactive_after_seconds": (
                     self.lifecycle.orphaned_session_inactive_after_seconds
                 ),
+                "finish_stored_approvals": self.lifecycle.finish_stored_approvals,
                 "event_side_effect_startup_timeout_seconds": (
                     self.lifecycle.event_side_effect_startup_timeout_seconds
                 ),

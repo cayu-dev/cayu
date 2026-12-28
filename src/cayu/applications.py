@@ -486,6 +486,7 @@ from cayu.runtime._session_closure_projection import (
 from cayu.runtime._session_control import (
     SessionControl,
 )
+from cayu.runtime._session_drives import decision_under_way
 from cayu.runtime._session_engine import (
     SessionEngine,
     _environment_name,
@@ -9258,7 +9259,9 @@ class CayuApp(
         application need not store, and when to keep the request, is under ``ToolApprovalRequest``.
         """
         request = copy_public_tool_approval_request(request)
+        decision_under_way(request.session_id)
         session_id = await self._resolve_public_session_id(request.session_id)
+        decision_under_way(session_id)
         await self._recovery_coordinator.require_human_review_resolution_authority(
             session_id,
             request.review_reference,

@@ -39,6 +39,11 @@ from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
 from cayu.sessions import _tool_call_evidence as tool_call_evidence
+from cayu.sessions._decided_approvals import (
+    DECIDED_APPROVAL_FLAG,
+    STORED_DECISION_KEY,
+    stored_decision,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
@@ -49,6 +54,7 @@ from cayu.sessions.pending_action_contracts import (
     MAX_PENDING_ACTION_TOOL_CALLS,
     PENDING_ACTION_EVENT_TYPE_VALUES,
     DelegatedActionReference,
+    PendingActionDecision,
     PendingActionQuery,
     PendingActionRecord,
     PendingApprovalCall,
@@ -379,6 +385,8 @@ def project_pending_action_checkpoint(
         for key in PENDING_ACTION_CHECKPOINT_KEYS
         if checkpoint.get(key) is not None
     }
+    if projected and (decision := stored_decision(checkpoint)) is not None:
+        projected[STORED_DECISION_KEY] = decision
     return projected or None
 
 
@@ -432,7 +440,11 @@ def pending_action_checkpoint_metrics(
         | (8 if checkpoint.get("foreground_child_wait") is not None else 0)
         | (16 if wake else 0)
         # An approval whose decision is stored: a process that starts looks for these.
-        | (32 if checkpoint.get("pending_tool_approval") is not None and decided else 0)
+        | (
+            DECIDED_APPROVAL_FLAG
+            if checkpoint.get("pending_tool_approval") is not None and decided
+            else 0
+        )
     )
     projected = {
         key: checkpoint[key]
@@ -998,6 +1010,7 @@ def _action_from_record(
     wake_id: str | None = None,
     wake_at: datetime | None = None,
     approval_context: ApprovalContext | None = None,
+    decision: PendingActionDecision | None = None,
     approval_calls: tuple[PendingApprovalCall, ...] | None = None,
 ) -> PendingActionRecord:
     # Pending actions are public control-plane projections. Their private
@@ -1036,6 +1049,7 @@ def _action_from_record(
         wake_id=wake_id,
         wake_at=wake_at,
         approval_context=approval_context,
+        decision=decision,
         approval_calls=approval_calls,
     )
 
@@ -1629,6 +1643,7 @@ def _current_action_from_records(
                             policy_evidence=checkpoint_call.get("policy_evidence"),
                             arguments=_object_payload(checkpoint_call.get("arguments")) or {},
                             approval_context=checkpoint_call.get("approval_context"),
+                            decision=(checkpoint or {}).get(STORED_DECISION_KEY),
                             approval_calls=checkpoint_call.get("approval_calls"),
                         )
 
@@ -1755,6 +1770,7 @@ def _current_action_from_records(
                             tool_call_id=_optional_payload_string(checkpoint_call, "tool_call_id"),
                             arguments=_object_payload(checkpoint_call.get("arguments")) or {},
                             approval_context=checkpoint_call.get("approval_context"),
+                            decision=(checkpoint or {}).get(STORED_DECISION_KEY),
                             approval_calls=checkpoint_call.get("approval_calls"),
                         )
 

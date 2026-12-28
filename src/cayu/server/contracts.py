@@ -231,7 +231,7 @@ from cayu.sessions.invocation import (
     TaskExecutionSource,
 )
 from cayu.sessions.overview import SessionOverviewStatus, SessionStartSeries
-from cayu.sessions.pending_action_contracts import DelegatedActionReference
+from cayu.sessions.pending_action_contracts import DelegatedActionReference, PendingActionDecision
 from cayu.sessions.queries import SessionAggregateFilter
 from cayu.sessions.summaries import SessionOperationalSnapshot
 from cayu.sessions.supervision_events import (
@@ -2795,6 +2795,14 @@ class ApiPendingAction(ApiBaseModel):
             "A tool approval's declared tool effect, which policy asked, the matched taint "
             "labels and the calls whose results added them (by event_sequence); null for "
             "other kinds."
+        ),
+    )
+    decision: PendingActionDecision | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What was decided about a tool approval that is decided already, whose call hasn't "
+            "run yet; absent otherwise."
         ),
     )
     execution_deadline: ExecutionDeadlineReport | None = Field(

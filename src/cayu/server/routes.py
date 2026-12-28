@@ -144,6 +144,7 @@ from cayu.runtime._event_projection import (
     public_event_sequence,
 )
 from cayu.runtime._model_stage_inspection import ActiveModelStageInspection, inspect_model_stage
+from cayu.runtime._session_drives import drive_session, observe_drive_cancellation
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.runtime.human_attention import (
     AttentionKind,
@@ -1856,6 +1857,7 @@ def _start_detached_event_stream_response(
                     # resume through wrapper yield boundaries first. Cancellation is
                     # then delivered at the runtime's next real await (factory,
                     # binding, provider stream, or interruption status check).
+                    observe_drive_cancellation()
                     if current_task.cancelling():
                         current_task.uncancel()
 
@@ -1956,7 +1958,7 @@ def _start_detached_event_stream_response(
     from cayu.sessions.execution import execution_owner_kind
 
     with execution_owner_kind("server_stream"):
-        pump_task = asyncio.create_task(pump())
+        pump_task = drive_session(cayu_app, pump())
     _detached_event_pumps.add(pump_task)
     pump_task.add_done_callback(_detached_event_pumps.discard)
 
@@ -2736,6 +2738,8 @@ def _serialize_pending_action(
         # into a value their schema refuses. Labels and tool names stay redacted.
         payload["approval_context"]["tool_effect"] = action.approval_context.tool_effect
         payload["approval_context"]["policy"] = action.approval_context.policy
+    if action.decision is not None:
+        payload["decision"]["decision"] = action.decision.decision.value  # Closed too.
     if action.delegated_action is not None:
         # This is navigation to the child-owned action, not a copied resolution
         # authority. Use the same session alias as the child inspection routes;

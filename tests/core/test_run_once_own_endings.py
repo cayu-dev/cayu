@@ -103,6 +103,7 @@ ENDINGS = [
     ),
     _interrupted("event_stream_closed", NEXT, abandoned=True),
     _interrupted("task_cancellation_requested", NEXT, abandoned=True),
+    _interrupted("application_shutdown", NEXT, abandoned=True),
     _interrupted("orphaned_session_reconciled", NEXT, recovered=True, orphan_reconciled=True),
     # The same words from whoever recovered it by hand.
     _interrupted("orphaned_session_reconciled", SAME, recovered=True),

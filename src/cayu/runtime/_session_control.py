@@ -13,6 +13,7 @@ from cayu._task_wait import note_consumed_cancellation
 from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.events import Event, EventType, copy_event
 from cayu.runtime import _runtime_records as runtime_records
+from cayu.runtime._session_drives import note_driven_run
 from cayu.runtime._session_execution_presence import SessionExecutionPresence
 from cayu.sessions._terminal_evidence import (
     INTERRUPTION_REASON_PRODUCER_COMPLETED,
@@ -422,6 +423,8 @@ class SessionControl(Generic[UsageTrackerT]):
             forwarded.run = active_run if forwarded.carries_run else None
             if run_identity is not None:
                 forwarded.name_run(run_identity)
+        if run_identity is not None:
+            note_driven_run(session_id, run_identity, task)
         if self._session_store.supports_session_execution:
             self.execution_presence.bind(session_id)
         return active_run
@@ -437,6 +440,7 @@ class SessionControl(Generic[UsageTrackerT]):
         for forwarded in self._forwarded_streams.get(session_id, ()):
             if forwarded.advanced_by is task:
                 forwarded.name_run(run_identity)
+        note_driven_run(session_id, run_identity, task)
 
     def unregister_active_task(
         self,

@@ -31,6 +31,10 @@ APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY = "approval_resolution_intent"
 # The redacted request of that decision, for finishing it after its process was lost. It is
 # outside the intent because a release that doesn't know it refuses a changed intent.
 APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY = "approval_resolution_request"
+# Names the approval that a process began to finish by itself, in the claim, before anything of
+# the round runs. So a call that kills its process is tried once and not at every start. It is
+# outside the request because a release that doesn't know it refuses a changed request.
+APPROVAL_AUTOMATIC_ATTEMPT_CHECKPOINT_KEY = "approval_automatic_attempt"
 
 
 def tool_round_secret_resolution_scope(

@@ -2346,7 +2346,7 @@ It acts only on positive evidence and otherwise raises `ToolApprovalFinishRefuse
 
 | `refusal` | Meaning | What the application can do |
 | --- | --- | --- |
-| `not_stopped_by_recovery` | A person, a limit, an error or the caller closing the stream stopped the session. A person's stop is never undone. | Send an equal request, or `close_session`. |
+| `not_stopped_by_recovery` | A person, a limit, an error or the caller closing the stream stopped the session, not a lost process or a closing application. A person's stop is never undone. | Send an equal request, or `close_session`. |
 | `already_started` | A call of the round has a started event or an effect record and no recorded outcome. | `recover_tool_approval`, or reconcile the external effect. |
 | `expired` | The approval has expired by now. The call doesn't run, although the person approved in time. A denial stored in time is finished and stays the person's, and an approval that came too late is finished as the expiry's denial. | `close_session`, or an equal request, which still carries out what was decided in time. |
 | `request_held_secret` | The request held a secret in its metadata or settings, which isn't stored, so tools or later turns would get something else than was sent. A denial is refused too, since later turns get its metadata. | Send an equal request. |
@@ -2881,6 +2881,22 @@ startup with `ServerLifecycleConfig.orphaned_session_reconcile_interval_seconds`
 same names (`--orphaned-session-reconcile-interval-seconds off` turns it off), since a
 deployed web process may sleep while the worker runs. An application that mounts Cayu
 into its own server, or runs its workers another way, runs the loop itself.
+
+The same loop finishes the decisions that lost processes left before their call started, also those without an expiry, however old they are. After its first pass it reads the store once for decided approvals, on an index that holds only sessions with something pending. Later passes take the ones they meet in the checkpoints they read anyway, so nothing more is polled. It works as `finish_tool_approval` does (below), with these rules:
+
+- The oldest decision starts first, and none waits for another. A call that takes long or hangs, in an access rule, its environment's setup, its tool or its model, holds up neither the rest nor the start of the server. It shows as a log line "Finishing the stored decision of session ..." without a second one that says "Finished".
+- How many run at once isn't bounded. They share the process with everything else it does, so while many start together other answers take longer, as they do when many people approve at once.
+- Budgets, limits and deadlines apply as they do to the request. As when several people send requests at once, runs that overlap can together go over a budget that is only checked before each model call. When a cap must hold, give its `BudgetLimit` a `reservation`: the most a call can cost is then reserved before it, and a call that doesn't fit is refused.
+- Each process takes what it finds, and the claim lets one of them run a call.
+- Each decision gets one attempt that nobody asked for, marked in the claim before the environment is set up. When that process is lost too, the decision waits for a person, an equal request or `finish_tool_approval`. A shutdown that cut it off doesn't use the attempt up.
+- It leaves alone, with one log line, what `finish_tool_approval` refuses, a session attached to a task, which the task's own recovery continues, and a session that needs an access context. It skips a session whose agent isn't registered in that process.
+- Only a stop by recovery and a run that the shutdown itself cut off count as a lost process. The second has `reason: "application_shutdown"` in its `session.interrupted` event. The server and `cayu worker` write it when `app.aclose()` has waited long enough and they then end what still runs, and only for runs in tasks that Cayu drives alone: a decision made over HTTP, and one that this loop finishes. A client that disconnects doesn't stop its run, so it changes nothing here.
+- Every other end has `reason: "event_stream_closed"`, counts as stopped by the caller and waits for a person: a caller that cancels the call, closes its stream, breaks out of it or runs out of time, before or during a shutdown, and also the end of an event loop that still had the call.
+- So a call that an application awaits itself, with `resolve_tool_approval` in its own code, isn't finished automatically after an orderly shutdown. Such an application sends the same request again after its restart, which carries out what was decided, or lets its decisions go through the server. `app.aclose()` doesn't cancel work, so in a host of its own that closes the application the same goes for the runs this loop started.
+- One case can't be told apart: a caller cancels the call and the process is killed before that is stored. The store then shows only a lost process, and the call is finished, as `finish_tool_approval` would do too.
+- When the loop is cancelled, the runs it started go on until `app.aclose()` has waited for them.
+
+`ServerLifecycleConfig(finish_stored_approvals=False)` turns it off for the server, and `run_orphaned_session_reconciliation(..., finish_stored_approvals=False)` for a loop of your own. A server whose reconciliation interval is `None` still reads the store once when it starts. A host without either calls `await app.finish_stored_approvals()` once when it starts. An older release that writes a decided session's checkpoint drops the mark the first read looks for; a later pass can still find that decision. A pending approval that is already decided shows `decision` (which, by whom and when) in `query_pending_actions`.
 
 `CayuApp.close_session(session_id, reason=..., closed_by=...)` ends any pending or
 interrupted session as abandoned, including one paused on an approval or a question

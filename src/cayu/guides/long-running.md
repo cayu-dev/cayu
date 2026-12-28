@@ -56,7 +56,9 @@ have its arguments; `app.inspect_decided_approval(...)` reads them back (below),
 with a vault only the ones your review policy attests.
 
 A process can also die after the decision is stored and before the tool starts. Then the
-call waits, decided and not run, until you finish it. You don't need the request again:
+call waits, decided and not run. `cayu serve` and `cayu worker` finish it when they next
+start, once, also weeks later; an approval that shouldn't run that late needs an expiry.
+Otherwise finish it yourself. You don't need the request again:
 
 ```python
 from cayu.approvals import ToolApprovalFinishRefused

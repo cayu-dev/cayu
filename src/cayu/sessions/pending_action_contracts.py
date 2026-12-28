@@ -27,7 +27,7 @@ from cayu._validation import (
 )
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu._validation import require_durable_nonblank as require_nonblank
-from cayu.approvals.tools import ApprovalContext, ToolPolicyEvidence
+from cayu.approvals.tools import ApprovalContext, ToolApprovalDecision, ToolPolicyEvidence
 from cayu.sessions import records as session_record_rules
 from cayu.sessions.records import (
     EventRecord,
@@ -265,6 +265,17 @@ class _PendingActionSourceLinkage(BaseModel):
         )
 
 
+class PendingActionDecision(BaseModel):
+    """A stored decision whose call hasn't run: its process was lost or is at work."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    decision: ToolApprovalDecision
+    #: The subject of who decided; ``None`` when nobody was named.
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+
+
 class PendingApprovalCall(BaseModel):
     """One of the calls a decision on a tool approval settles, as people are shown it."""
 
@@ -308,6 +319,11 @@ class PendingActionRecord(BaseModel):
     wake_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     # A tool approval's effect and why it was asked (``ApprovalContext``).
     approval_context: ApprovalContext | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # A tool approval that a person has decided already. Nobody is asked again: a process
+    # finishes it, or ``CayuApp.finish_tool_approval`` says why it can't be finished.
+    decision: PendingActionDecision | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

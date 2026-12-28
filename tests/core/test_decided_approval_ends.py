@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 from datetime import timedelta
 
 import pytest
@@ -78,10 +79,10 @@ def _host(store, names, gated, now):
     return _Delegating(store, [*turns, *done], now=now, expires=60, gated=gated)
 
 
-async def _die_after(host, request, writes: int, case) -> bool:
-    """Lose the process ``writes`` writes after the stored decision; False once it resumed."""
+def _lose_after(host, writes: int, case):
+    """Lose the process ``writes`` writes after the stored decision; returns how to do it now."""
 
-    left = [writes]
+    left, host.writes = [writes], []
 
     async def lose() -> None:
         host.dead = True
@@ -90,10 +91,12 @@ async def _die_after(host, request, writes: int, case) -> bool:
         raise _Died
 
     def cut(write):
+        @functools.wraps(write)
         async def cut_after(*args, **kwargs):
             if host.dead:
                 raise _Died
             result = await write(*args, **kwargs)
+            host.writes.append(write.__name__)
             if DECISION in (await host.store.load_checkpoint(SESSION) or {}):
                 if left[0] == 0:
                     await lose()
@@ -108,7 +111,13 @@ async def _die_after(host, request, writes: int, case) -> bool:
     ):
         for name in names:
             setattr(store, name, cut(getattr(store, name)))
-    resumed = False
+    return lose
+
+
+async def _die_after(host, request, writes: int, case) -> bool:
+    """Decide in a process that is lost ``writes`` writes later; False once it resumed."""
+
+    lose, resumed = _lose_after(host, writes, case), False
     try:
         async with contextlib.aclosing(host.app.resolve_tool_approval(request)) as events:
             async for event in events:

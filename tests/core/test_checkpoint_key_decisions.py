@@ -57,6 +57,7 @@ NOT_CHECKPOINT_KEYS = frozenset(
         # In a pending action's projection.
         "__cayu_pending_source_linkage__",
         "__cayu_terminal_result_valid__",
+        "stored_decision",
         # In a session's, an event's or a tool policy's metadata, or a task's failure.
         "cayu:approval_gate",
         "cayu:approved_arguments_reauthorization",

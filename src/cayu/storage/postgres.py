@@ -47,6 +47,13 @@ from cayu.sessions._closure_records import (
     closure_size_chunks,
     ranked_closure_statement,
 )
+from cayu.sessions._decided_approvals import (
+    POSTGRES_DECIDED_APPROVALS_SQL,
+    POSTGRES_STORED_DECISION_SQL,
+    STORED_DECISION_KEY,
+    DecidedApproval,
+    decided_approvals,
+)
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
 from cayu.sessions._external_content import (
     ExternalContentOwnerKind,
@@ -7472,6 +7479,11 @@ class PostgresSessionStore(
             self._ready_connection, query, checkpoint_marker="invocation_terminal_decision"
         )
 
+    async def list_decided_approvals(self) -> list[DecidedApproval]:
+        async with self._ready_connection() as conn, conn.cursor() as cur:
+            await cur.execute(POSTGRES_DECIDED_APPROVALS_SQL)
+            return decided_approvals(await cur.fetchall())
+
     async def list_queued_dispatch_terminal_receipts(
         self,
         query: QueuedDispatchTerminalReceiptQuery | None = None,
@@ -7727,7 +7739,7 @@ class PostgresSessionStore(
         )
         # A root the checkpoint lacks is null here. Never strip nulls: that would drop
         # them from a call's arguments too, which are compared with its event's.
-        selected_candidate_sql = """
+        selected_candidate_sql = f"""
             SELECT
                 cayu_checkpoints.session_id AS id,
                 jsonb_build_object(
@@ -7740,7 +7752,9 @@ class PostgresSessionStore(
                     'foreground_child_wait',
                     cayu_checkpoints.state -> 'foreground_child_wait',
                     'pending_wake',
-                    cayu_checkpoints.state -> 'pending_wake'
+                    cayu_checkpoints.state -> 'pending_wake',
+                    '{STORED_DECISION_KEY}',
+                    {POSTGRES_STORED_DECISION_SQL}
                 ) AS pending_state
             FROM cayu_checkpoints
             WHERE cayu_checkpoints.session_id = ANY(%s)

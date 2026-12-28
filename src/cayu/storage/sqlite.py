@@ -47,6 +47,13 @@ from cayu.sessions._closure_records import (
     closure_record_result,
     closure_size_chunks,
 )
+from cayu.sessions._decided_approvals import (
+    SQLITE_DECIDED_APPROVALS_SQL,
+    SQLITE_STORED_DECISION_SQL,
+    STORED_DECISION_KEY,
+    DecidedApproval,
+    decided_approvals,
+)
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
 from cayu.sessions._external_content import (
     ExternalContentOwnerKind,
@@ -7977,6 +7984,12 @@ class SQLiteSessionStore(
             checkpoint_marker="invocation_terminal_decision",
         )
 
+    async def list_decided_approvals(self) -> list[DecidedApproval]:
+        rows = await self._run_read(
+            lambda connection: connection.execute(SQLITE_DECIDED_APPROVALS_SQL).fetchall()
+        )
+        return decided_approvals(rows)
+
     async def list_queued_dispatch_terminal_receipts(
         self,
         query: QueuedDispatchTerminalReceiptQuery | None = None,
@@ -8258,7 +8271,7 @@ class SQLiteSessionStore(
             ORDER BY cayu_sessions.updated_at DESC, cayu_sessions.id ASC
             LIMIT ?
         """
-        selected_candidate_sql = """
+        selected_candidate_sql = f"""
             SELECT
                 cayu_checkpoints.session_id AS id,
                 json_object(
@@ -8286,7 +8299,9 @@ class SQLiteSessionStore(
                     json_extract(
                         cayu_checkpoints.state_json,
                         '$.pending_wake'
-                    )
+                    ),
+                    '{STORED_DECISION_KEY}',
+                    {SQLITE_STORED_DECISION_SQL}
                 ) AS pending_state_json
             FROM cayu_checkpoints
             WHERE cayu_checkpoints.session_id IN (

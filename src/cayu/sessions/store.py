@@ -15,6 +15,7 @@ from cayu.session_metadata import SummaryTone
 
 if TYPE_CHECKING:
     from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineRenewal
+    from cayu.sessions._decided_approvals import DecidedApproval
     from cayu.sessions._invocation_lifecycle import InvocationLifecycleCommand
     from cayu.sessions._source_ending import SourceEnding
 from uuid import uuid4
@@ -6051,6 +6052,15 @@ class SessionStore(ABC):
         raise NotImplementedError(
             "This SessionStore does not support unsettled terminal-decision discovery."
         )
+
+    async def list_decided_approvals(self) -> list[DecidedApproval]:
+        """Every approval whose decision is stored and not carried out, the oldest first.
+
+        A process reads this once, when it starts. Implementations should filter at the
+        storage layer, on an index that holds only sessions with something pending.
+        """
+
+        raise NotImplementedError("This SessionStore does not support decided approvals.")
 
     async def list_queued_dispatch_terminal_receipts(
         self,

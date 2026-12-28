@@ -82,6 +82,7 @@ PRIVATE_EXECUTION_ENTRANCES = frozenset(
         "_compact_session_private",
         "_dispatch_queued",
         "_execute_work_attempt",
+        "_finish_stored_approval",
         "_recover_claimed_work_attempt",
         "_recover_expired_attached_task_session",
         "_recover_incomplete_session_private",

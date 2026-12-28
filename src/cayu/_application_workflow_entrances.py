@@ -341,6 +341,49 @@ class WorkflowEntrances:
             async for event in events:
                 yield await self._project_emitted_event_for_public_api(event)
 
+    @_admitted_entrance
+    async def _finish_stored_approval(
+        self: CayuApp, session_id: str, approval_id: str
+    ) -> AsyncIterator[Event]:
+        """One private ``finish_tool_approval`` that nobody asked for (see below)."""
+        from cayu.runtime._stored_approval import finish_tool_approval
+
+        stream = finish_tool_approval(
+            self,
+            session_id,
+            approval_id=approval_id,
+            task_worker_id=None,
+            task_handoff_id=None,
+            loop_policies=(),
+            context=None,
+            automatic=True,
+        )
+        async with aclosing(stream) as events:
+            async for event in events:
+                yield event
+
+    @_tracked_entrance
+    async def finish_stored_approvals(self: CayuApp) -> None:
+        """Finish the decisions that lost processes left, and wait for their runs.
+
+        A process calls this once, when it starts. ``cayu serve``, ``cayu worker`` and
+        ``run_orphaned_session_reconciliation`` do it by themselves. It reads the store
+        once, then finishes what it finds as ``finish_tool_approval`` does. The oldest
+        decision starts first and none waits for another, so one that hangs or takes long
+        doesn't hold up the rest.
+
+        Each decision gets one such attempt, whatever process makes it. A
+        shutdown of the server or the worker that cuts it off doesn't use it up. What it
+        leaves alone is logged: what
+        ``finish_tool_approval`` refuses, a session attached to a task, which the task's
+        own recovery continues, and one that needs an access context.
+        """
+        from cayu.runtime._stored_approval_finisher import StoredApprovalFinisher
+
+        finisher = StoredApprovalFinisher(self)
+        await finisher.read_store()
+        await finisher.settle()
+
     @_tracked_entrance
     async def preview_tool_call(
         self: CayuApp,
