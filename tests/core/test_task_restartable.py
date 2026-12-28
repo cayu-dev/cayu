@@ -22,6 +22,8 @@ from cayu.tasks import (
     run_task_worker,
     terminalize_task_with_retry,
 )
+from cayu.tasks import worker as task_worker
+from cayu.tasks._process_stop import process_stop
 from cayu.tasks.records import TaskClaimLost
 from cayu.tasks.terminalization import TaskTerminalizationConflict
 
@@ -647,8 +649,17 @@ def test_legacy_custom_task_store_keeps_ordinary_cleanup_admission():
     asyncio.run(scenario())
 
 
+async def _heartbeat_sees_nothing(_store, _task_id, _worker_id, _lease, stop, **_options):
+    await stop.wait()
+    return task_worker._TaskHeartbeatOutcome.STOPPED
+
+
+@pytest.mark.parametrize("stopped_by", ["cancellation", "process"])
+@pytest.mark.parametrize("seen_by_heartbeat", [True, "during_the_read", False])
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_shutdown_preserves_restartable_post_terminal_cleanup(backend, tmp_path):
+def test_shutdown_preserves_restartable_post_terminal_cleanup(
+    backend, seen_by_heartbeat, stopped_by, tmp_path, monkeypatch
+):
     import threading
 
     async def scenario():
@@ -659,6 +670,40 @@ def test_shutdown_preserves_restartable_post_terminal_cleanup(backend, tmp_path)
         created = await store.create_task(TaskCreate(type="job", restartable=True))
         started, release, finished = threading.Event(), threading.Event(), threading.Event()
         callback_cancelled = []
+        seen, stopping = asyncio.Event(), asyncio.Event()
+
+        if seen_by_heartbeat == "during_the_read":
+            asked, answered = asyncio.Event(), asyncio.Event()
+            load = store.load_task
+
+            async def late(*_args, **_options):
+                await asked.wait()
+                answered.set()
+                return task_worker._TaskHeartbeatOutcome.TERMINAL
+
+            async def failing_read(_task_id):
+                monkeypatch.setattr(store, "load_task", load)
+                asked.set()
+                await answered.wait()
+                raise ConnectionError("The store is away.")
+
+            monkeypatch.setattr(task_worker, "_heartbeat_until", late)
+        elif seen_by_heartbeat:
+            heartbeat = task_worker._heartbeat_until
+
+            async def observed(*args, **options):
+                outcome = await heartbeat(*args, **options)
+                if outcome is task_worker._TaskHeartbeatOutcome.TERMINAL:
+                    seen.set()
+                return outcome
+
+            async def not_asked(*_args):
+                raise AssertionError("The heartbeat has already seen the end of the task.")
+
+            monkeypatch.setattr(task_worker, "_heartbeat_until", observed)
+            monkeypatch.setattr(task_worker, "_claim_ended_since_heartbeat", not_asked)
+        else:
+            monkeypatch.setattr(task_worker, "_heartbeat_until", _heartbeat_sees_nothing)
 
         def external_cleanup():
             started.set()
@@ -673,6 +718,154 @@ def test_shutdown_preserves_restartable_post_terminal_cleanup(backend, tmp_path)
                 callback_cancelled.append(True)
                 raise
 
+        with process_stop(stopping):
+            worker = asyncio.create_task(
+                run_task_worker(
+                    app,
+                    store,
+                    handler,
+                    worker_id="owner",
+                    max_tasks=1,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                )
+            )
+        try:
+            assert await asyncio.to_thread(started.wait, 30)
+            if seen_by_heartbeat == "during_the_read":
+                monkeypatch.setattr(store, "load_task", failing_read)
+            elif seen_by_heartbeat:
+                await asyncio.wait_for(seen.wait(), 30)
+            if stopped_by == "process":
+                stopping.set()
+            else:
+                worker.cancel("shutdown")
+            done, _ = await asyncio.wait({worker}, timeout=0.2)
+            assert not done and not callback_cancelled
+            if stopped_by == "cancellation":
+                worker.cancel("repeated shutdown")
+                done, _ = await asyncio.wait({worker}, timeout=0.2)
+                assert not done and not callback_cancelled
+            assert not finished.is_set()
+            release.set()
+            if stopped_by == "process":
+                await asyncio.wait_for(worker, 30)
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(worker, 30)
+            assert finished.is_set() and not callback_cancelled
+            current = await store.load_task(created.id)
+            assert current.status is TaskStatus.COMPLETED
+            assert current.result == {"ok": True}
+            assert current.restart_count == 0
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            await asyncio.to_thread(finished.wait, 5)
+            await app.aclose()
+            if backend == "sqlite":
+                await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stopped_by", ["cancellation", "process"])
+@pytest.mark.parametrize("given_up", ["held", "back_to_the_queue"])
+def test_shutdown_settles_nothing_for_a_claim_its_handler_gave_up(
+    given_up, stopped_by, monkeypatch, caplog
+):
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = CayuApp(task_store=store, enable_logging=False)
+        created = await store.create_task(TaskCreate(type="job", restartable=True))
+        held, release, stopping = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        finished = []
+        monkeypatch.setattr(task_worker, "_heartbeat_until", _heartbeat_sees_nothing)
+
+        async def handler(_app, task, _worker_id):
+            if given_up == "held":
+                await store.pause_task(task.id, reason="needs a person")
+            else:
+                await store.restart_task(task.id, "owner", claim_generation=task.claim_generation)
+            held.set()
+            await release.wait()
+            finished.append(task.id)
+
+        with process_stop(stopping):
+            worker = asyncio.create_task(
+                run_task_worker(
+                    app,
+                    store,
+                    handler,
+                    worker_id="owner",
+                    max_tasks=1,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                )
+            )
+        try:
+            await asyncio.wait_for(held.wait(), 30)
+            if stopped_by == "process":
+                stopping.set()
+            else:
+                worker.cancel("shutdown")
+            if given_up == "held":
+                # Nobody else has the task, so the handler finishes its cleanup.
+                done, _ = await asyncio.wait({worker}, timeout=0.2)
+                assert not done
+                release.set()
+            if stopped_by == "process":
+                await asyncio.wait_for(worker, 30)
+            else:
+                with pytest.raises(asyncio.CancelledError) as stop:
+                    await asyncio.wait_for(worker, 30)
+                assert stop.value.__cause__ is None
+            assert finished == ([created.id] if given_up == "held" else [])
+            current = await store.load_task(created.id)
+            assert current.status is (
+                TaskStatus.PAUSED if given_up == "held" else TaskStatus.PENDING
+            )
+        finally:
+            release.set()
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            await app.aclose()
+
+    asyncio.run(scenario())
+    assert [record.getMessage() for record in caplog.records] == []
+
+
+@pytest.mark.parametrize("read", ["running", "fails", "is_silent", "shows_another_claim"])
+def test_shutdown_stops_a_handler_whose_task_is_not_known_to_have_ended(read, monkeypatch):
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = CayuApp(task_store=store, enable_logging=False)
+        created = await store.create_task(TaskCreate(type="job", restartable=True))
+        started, answer, let_go = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        load, reads = store.load_task, []
+        monkeypatch.setattr(task_worker, "_heartbeat_until", _heartbeat_sees_nothing)
+
+        async def first_read(task_id):
+            monkeypatch.setattr(store, "load_task", load)
+            reads.append(task_id)
+            if read == "fails":
+                raise ConnectionError("The store is away.")
+            if read == "is_silent":
+                await answer.wait()
+            task = await load(task_id)
+            if read == "shows_another_claim":
+                return task.model_copy(
+                    update={
+                        "status": TaskStatus.COMPLETED,
+                        "claim_generation": task.claim_generation + 1,
+                    }
+                )
+            return task
+
+        async def handler(_app, _task, _worker_id):
+            started.set()
+            await let_go.wait()
+
         worker = asyncio.create_task(
             run_task_worker(
                 app,
@@ -685,31 +878,19 @@ def test_shutdown_preserves_restartable_post_terminal_cleanup(backend, tmp_path)
             )
         )
         try:
-            assert await asyncio.to_thread(started.wait, 5)
-            # Allow the one-second heartbeat to observe durable completion.
-            await asyncio.sleep(1.2)
+            await asyncio.wait_for(started.wait(), 30)
+            monkeypatch.setattr(store, "load_task", first_read)
             worker.cancel("shutdown")
-            done, _ = await asyncio.wait({worker}, timeout=0.2)
-            assert not done and not callback_cancelled
-            worker.cancel("repeated shutdown")
-            done, _ = await asyncio.wait({worker}, timeout=0.2)
-            assert not done and not callback_cancelled
-            assert not finished.is_set()
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(worker, 5)
-            assert finished.is_set()
-            current = await store.load_task(created.id)
-            assert current.status is TaskStatus.COMPLETED
-            assert current.result == {"ok": True}
-            assert current.restart_count == 0
+            done, _ = await asyncio.wait({worker}, timeout=30)
+            assert done and worker.cancelled()
+            assert reads == [created.id]
+            assert (await store.load_task(created.id)).status is TaskStatus.PENDING
         finally:
-            release.set()
+            answer.set()
+            let_go.set()
+            worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
-            await asyncio.to_thread(finished.wait, 5)
             await app.aclose()
-            if backend == "sqlite":
-                await store.close()
 
     asyncio.run(scenario())
 

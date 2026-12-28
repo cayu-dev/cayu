@@ -86,6 +86,7 @@ from cayu.runtime._durable_worker_loop import (
     DurableWorkerMetrics,
     DurableWorkerPollerGroup,
     DurableWorkerStep,
+    lease_heartbeat_interval,
     record_task_admission_to_claim_latency,
     run_durable_lease_heartbeat,
     run_durable_worker_loop,
@@ -3477,6 +3478,69 @@ async def _hand_back_at_process_stop(
         )
 
 
+class _TaskClaimState(StrEnum):
+    """What a task's row says about one worker's claim on it."""
+
+    #: The claim still owns the task: its worker settles it.
+    OWNED = "owned"
+    #: The task ended or was held under this claim. Nobody else has it, so the handler may
+    #: finish its cleanup, and nothing is left to settle.
+    ENDED = "ended"
+    #: The task was given back or claimed again since. Nothing in it is this worker's.
+    HANDED_OVER = "handed_over"
+
+
+def _task_claim_state(
+    task: Task, worker_id: str, lease_authority: _TaskLeaseAuthority
+) -> _TaskClaimState:
+    """Whether this claim still owns ``task``. The lease's time isn't looked at: the store
+    checks that when the worker settles."""
+
+    if task.claim_generation != lease_authority.claim_generation:
+        return _TaskClaimState.HANDED_OVER
+    if task.status in _TERMINAL_TASK_STATUSES | _HELD_TASK_STATUSES:
+        return _TaskClaimState.ENDED
+    if task.worker_id != worker_id:
+        return _TaskClaimState.HANDED_OVER
+    return _TaskClaimState.OWNED
+
+
+async def _claim_ended_since_heartbeat(
+    task_store: TaskStore,
+    worker_id: str,
+    handler_task: asyncio.Future[Any],
+    lease_authority: _TaskLeaseAuthority,
+    lease_seconds: int,
+) -> bool:
+    """Whether a running handler's task has ended or was held under this claim.
+
+    The handler can settle its task and then clean up, and only the next heartbeat would
+    see that. A store that doesn't answer within one heartbeat proves nothing: the
+    handler is then stopped as one that is still at work.
+    """
+
+    assert lease_authority.task_id is not None
+    read = asyncio.create_task(task_store.load_task(lease_authority.task_id))
+    try:
+        await asyncio.wait(
+            {read, handler_task},
+            timeout=lease_heartbeat_interval(
+                lease_seconds, maximum_s=_MAX_TASK_HEARTBEAT_INTERVAL_S
+            ),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        if not read.done():
+            _retain_abandoned_task_lease_operation(read)
+    if not read.done() or read.cancelled() or read.exception() is not None:
+        return False
+    current = read.result()
+    return (
+        current is not None
+        and _task_claim_state(current, worker_id, lease_authority) is _TaskClaimState.ENDED
+    )
+
+
 async def _restart_task_handler_after_shutdown(
     task_store: TaskStore,
     task: Task,
@@ -3551,7 +3615,8 @@ async def _restart_task_handler_after_shutdown(
             current = await task_store.load_task(task.id)
             if current is None:
                 raise TaskClaimLost("Restartable task disappeared during shutdown.")
-            if current.status in _TERMINAL_TASK_STATUSES:
+            claim = _task_claim_state(current, worker_id, lease_authority)
+            if claim is not _TaskClaimState.OWNED:
                 return
             if not _task_cancellation_requested(current):
                 try:
@@ -3580,17 +3645,29 @@ async def _restart_task_handler_after_shutdown(
         # Lease renewal continues until cancellation cleanup has fully joined.
         # A handler suppressing cancellation retains ownership until it returns.
         # A terminal heartbeat rules out a restart, but cleanup may still be live.
-        terminal_heartbeat = (
-            heartbeat_task.done()
-            and not heartbeat_task.cancelled()
-            and heartbeat_task.exception() is None
-            and heartbeat_task.result() is _TaskHeartbeatOutcome.TERMINAL
+        def heartbeat_saw_the_end() -> bool:
+            return (
+                heartbeat_task.done()
+                and not heartbeat_task.cancelled()
+                and heartbeat_task.exception() is None
+                and heartbeat_task.result() is _TaskHeartbeatOutcome.TERMINAL
+            )
+
+        claim_ended = heartbeat_saw_the_end() or (
+            not handler_task.done()
+            and (
+                await _claim_ended_since_heartbeat(
+                    task_store, worker_id, handler_task, lease_authority, lease_seconds
+                )
+                # The heartbeat may have seen it while that read waited or failed.
+                or heartbeat_saw_the_end()
+            )
         )
         # The callback can finish or its timer can fire while cleanup is queued.
         # Only a shutdown interrupt replaces the timer. Post-terminal cleanup
         # still needs its deadline, and a finished callback may be acknowledging.
         stopped = _deferrable_root(task) and cancellation.stopped_before_interrupt()
-        if not terminal_heartbeat and not handler_task.done() and cancellation.may_interrupt():
+        if not claim_ended and not handler_task.done() and cancellation.may_interrupt():
             interrupted = cancel_owned_task(handler_task)
             if interrupted and cancellation.time_limit is not None:
                 cancellation.time_limit._disarm_cancellation()
@@ -6330,6 +6407,10 @@ def _sqlite_heartbeat_budget(task_store: TaskStore) -> ContextVar[_HeartbeatAtte
     return task_store._sqlite_heartbeat_budget
 
 
+# How long a worker may take to see that its task was cancelled or has ended.
+_MAX_TASK_HEARTBEAT_INTERVAL_S = 1.0
+
+
 async def _heartbeat_until(
     task_store: TaskStore,
     task_id: str,
@@ -6563,7 +6644,7 @@ async def _heartbeat_until(
         lease_seconds=lease_seconds,
         stop=stop,
         stopped_outcome=_TaskHeartbeatOutcome.STOPPED,
-        maximum_interval_s=1.0,
+        maximum_interval_s=_MAX_TASK_HEARTBEAT_INTERVAL_S,
         after_heartbeat=inspect_heartbeat,
         on_failure=on_heartbeat_failure,
         wait=_wait_or_stop,
