@@ -31,6 +31,7 @@ from cayu.providers._credential_boundary import (
     detach_provider_stream_traceback,
 )
 from cayu.providers._http import (
+    _PUBLIC_PROVIDER_REQUEST_ID,
     MAX_PROVIDER_ERROR_BODY_BYTES,
     _is_retryable_transport_error,
     _trusted_sse_retry_after_s,
@@ -99,11 +100,18 @@ _LOOKUP_RETRY_POLICY = RetryPolicy()
 # tier each asks for: "fast" is its other name for priority. "auto" and "default" ask
 # for the default tier, and the Gateway refuses any other value.
 _PRICED_SERVICE_TIERS = {"flex": "flex", "priority": "priority", "fast": "priority"}
+# Runs again, as a new request, one whose outcome the Gateway doesn't know. It takes the lost
+# request's id, with the same Idempotency-Key and body.
+_REDISPATCH_HEADER = "Cayu-Redispatch-Of"
 _Read = TypeVar("_Read")
 _RESPONSE_UNAVAILABLE_MESSAGE = (
     "Gateway already ran this request under the same Idempotency-Key and cannot return "
     "its response (response_unavailable). It is not sent again; read its outcome with "
     "get_generation(request_id) where a request id is available."
+)
+_LOST_ANSWER_MESSAGE = (
+    "Gateway lost this request's answer (outcome_unknown). The model may have run it, and "
+    "only a redispatch can run it again."
 )
 
 
@@ -212,6 +220,12 @@ def _apply_gateway_answer(failure: ModelProviderError, response: httpx.Response)
     error = decoded.get("error") if decoded is not None else None
     _apply_gateway_verdict(failure, error, should_retry_header(response))
     _apply_gateway_refusal(failure, error)
+    # The Gateway's own id, over the one a proxy may add to the response.
+    failure.request_id = (
+        optional_error_string(error.get("request_id") if isinstance(error, Mapping) else None)
+        or optional_error_string(response.headers.get("x-cayu-request-id"))
+        or failure.request_id
+    )
     # Only the Gateway's own code says whether the request may have run.
     failure._request_refused = _gateway_code(error) in _NOTHING_RAN_GATEWAY_CODES
 
@@ -301,15 +315,54 @@ class GatewayStream:
 
     ``code`` is the code of the error that ended the stream, which decides whether the
     request may be sent again.
+
+    ``lost`` is the provider's record of requests to redispatch: the lost request's id by
+    Idempotency-Key, so by step and exact body. While a key has one, every attempt names it.
+    The Gateway runs a request again at most once by its id and answers a repeat with that
+    run, so a step's attempts together redispatch once, however many of them there are.
     """
 
-    def __init__(self, transport: Any) -> None:
+    def __init__(self, transport: Any, lost: dict[str, str]) -> None:
         self._transport = transport
+        self._lost = lost
+        self._key: str | None = None
+        self._redispatch_of: str | None = None
+        self._request_id: str | None = None
         self.started = False
         self.code: str | None = None
 
     def stream_chat_completions(self, **request: Any) -> AsyncIterator[Mapping[str, Any]]:
-        return self._read(self._transport.stream_chat_completions(**request))
+        return self._read(self._transport.stream_chat_completions(**self._addressed(request)))
+
+    def _addressed(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The transport's arguments, naming the lost request when this is its redispatch."""
+        self._key = request["headers"].get("Idempotency-Key")
+        self._redispatch_of = None if self._key is None else self._lost.get(self._key)
+        if self._redispatch_of is None:
+            return request
+        return request | {
+            "headers": {**request["headers"], _REDISPATCH_HEADER: self._redispatch_of}
+        }
+
+    def redispatch_next(self) -> bool:
+        """Whether the step's next attempt redispatches this request, whose outcome is unknown.
+
+        Not without the key and id the Gateway asks for, and not when this was a redispatch.
+        """
+        if (
+            self.code != "outcome_unknown"
+            or self._key is None
+            or self._redispatch_of is not None
+            or self._request_id is None
+            or _PUBLIC_PROVIDER_REQUEST_ID.fullmatch(self._request_id) is None
+        ):
+            return False
+        self._lost[self._key] = self._request_id
+        return True
+
+    def forget_lost(self) -> None:
+        if self._key is not None:
+            self._lost.pop(self._key, None)
 
     async def _read(
         self, events: AsyncIterator[Mapping[str, Any]]
@@ -321,6 +374,7 @@ class GatewayStream:
                     yield event
         except ModelProviderError as failure:
             self.code = failure.error_code
+            self._request_id = failure.request_id
             raise
 
     async def _classified(
@@ -398,6 +452,11 @@ class GatewayProvider(ChatCompletionsProvider):
     retryable once the response has started: its first stream event starts it, whatever
     the event's type (``GatewayStream``).
 
+    The exception is ``outcome_unknown`` before any output was passed on: it is retryable
+    once, and the step's next attempt redispatches the lost request instead of replaying it.
+    The resend is an attempt of its own, not a second request inside this one, because the
+    lost request may be billed too: each then has its own budget reservation and events.
+
     ``reports_request_charge=True`` declares that this key's answers carry what each
     request cost, as those of a key with a spending limit of its own do. A budget limit
     with ``BudgetReservation(settle="reported")`` then settles at that. Another key's
@@ -473,6 +532,10 @@ class GatewayProvider(ChatCompletionsProvider):
         self._served_limits: ModelCatalog | None = None
         self._served_limits_read = False
         self._served_limits_failure_logged = False
+        # Lost requests that a step's next attempt redispatches (``GatewayStream``). An entry
+        # goes when an answer begins or a failure is final; a step abandoned between the two
+        # leaves its entry, two short strings.
+        self._lost_requests: dict[str, str] = {}
 
     def preflight_native_structured_output_schema(self, json_schema: dict[str, Any]) -> None:
         from cayu.providers.openai import preflight_openai_native_structured_output_schema
@@ -606,17 +669,28 @@ class GatewayProvider(ChatCompletionsProvider):
         # A copy that reads through this stream's own ``GatewayStream``: a provider runs many
         # streams at once, and each has its own ``started``.
         if self._responses is None:
-            answer = GatewayStream(self.transport)
+            answer = GatewayStream(self.transport, self._lost_requests)
             adapter = copy.copy(self)
             adapter.transport = answer
             events = super(GatewayProvider, adapter).stream(request)
         else:
-            events, answer = self._responses.stream_answer(request)
+            events, answer = self._responses.stream_answer(request, self._lost_requests)
+        passed_on = False
         async with aclosing_provider_stream(events):
             async for event in events:
+                again = False
                 if event.type is ModelStreamEventType.ERROR:
                     event = _gateway_error_event(
-                        event, keyed=keyed, started=answer.started, code=answer.code
+                        event,
+                        keyed=keyed,
+                        started=answer.started,
+                        code=answer.code,
+                        redispatch=not passed_on and answer.redispatch_next(),
+                    )
+                    # A redispatch the supplier was too busy for is over: the Gateway only takes
+                    # the key without the header after it. Without a verdict the runtime decides.
+                    again = event.payload.get("retryable") is not False and (
+                        answer.code != "upstream_overloaded"
                     )
                 elif event.type is ModelStreamEventType.COMPLETED and self.reports_request_charge:
                     event = event.model_copy(
@@ -624,6 +698,9 @@ class GatewayProvider(ChatCompletionsProvider):
                             "payload": with_request_charge(event.payload, gateway_request_charge)
                         }
                     )
+                if not passed_on and not again:
+                    answer.forget_lost()
+                passed_on = True
                 yield event
 
     @property
@@ -1035,7 +1112,12 @@ async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.
 
 
 def _gateway_error_event(
-    event: ModelStreamEvent, *, keyed: bool, started: bool, code: str | None
+    event: ModelStreamEvent,
+    *,
+    keyed: bool,
+    started: bool,
+    code: str | None,
+    redispatch: bool,
 ) -> ModelStreamEvent:
     """Keep ``retryable`` only where another POST cannot become a second charge.
 
@@ -1044,11 +1126,20 @@ def _gateway_error_event(
     is absent when a Gateway code came without one.
 
     ``code`` is the Gateway's own code, and never a supplier's.
+
+    With ``redispatch`` another POST can be a second charge. It is sent because the answer
+    comes no other way, once: the Gateway redispatches a request it gave up on at most once.
+    A lost answer is a connection failure to a ``RetryPolicy``, so ``retry_on_connection_error``
+    alone allows it: the event has no status, in a field or its text, for another rule to match.
     """
     payload = dict(event.payload)
     verdict = payload.get("retryable")
     ran_nothing = code in _RETRYABLE_GATEWAY_CODES
-    if started:
+    if redispatch:
+        payload["error"] = _LOST_ANSWER_MESSAGE
+        payload.pop("status_code", None)
+        retryable = True
+    elif started:
         # The answer began, so the Gateway admitted and ran the request.
         retryable = False
     elif keyed:

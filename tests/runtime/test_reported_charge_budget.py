@@ -696,6 +696,32 @@ def test_an_attempt_without_an_answer_in_time_counts_in_full_beside_its_retry(
             await run.provider.aclose()
 
 
+def test_a_lost_gateway_request_counts_in_full_beside_its_redispatch(tmp_path) -> None:
+    # Both may be billed, so each is an attempt with a reservation of its own.
+    configured = gateway_chat(REPORTED)
+    transport = configured.transport._client._client._transport
+    answered, requests = transport.handler, []
+    error = {"code": "outcome_unknown", "message": "Gateway error.", "request_id": "req_lost"}
+
+    def lost_once(request: httpx.Request) -> httpx.Response:
+        requests.append(request.headers.get("cayu-redispatch-of"))
+        return (
+            httpx.Response(409, json={"error": error}) if len(requests) == 1 else answered(request)
+        )
+
+    transport.handler = lost_once
+
+    @with_run(tmp_path, configured, limit(pricing=prices("cayu_gateway")))
+    async def scenario(run: Run) -> None:
+        try:
+            events = await run.run(retry_policy=RetryPolicy(initial_delay_s=0.0, jitter_s=0.0))
+            assert events[-1].type is EventType.SESSION_COMPLETED
+            assert requests == [None, "req_lost"]
+            assert [amount for amount, _ in await run.settled()] == [RESERVED, Decimal("0.0015")]
+        finally:
+            await run.provider.aclose()
+
+
 def test_the_declaration_belongs_to_the_configured_instance() -> None:
     plain = {"api_key": "fake", "base_url": "https://gateway.example/v1"}
     assert GatewayProvider(**plain).reports_request_charge is False

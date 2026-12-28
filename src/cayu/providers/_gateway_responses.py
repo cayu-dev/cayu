@@ -56,7 +56,7 @@ class GatewayResponsesStream(GatewayStream):
     """``GatewayStream`` for the events of the Responses API."""
 
     def stream_response_events(self, **request: Any) -> AsyncIterator[Mapping[str, Any]]:
-        return self._read(self._transport.stream_response_events(**request))
+        return self._read(self._transport.stream_response_events(**self._addressed(request)))
 
     def _fails(self, event: Mapping[str, Any]) -> bool:
         return event.get("type") in {"error", "response.failed"}
@@ -125,10 +125,10 @@ class GatewayResponsesAdapter(OpenAIProvider):
         return headers
 
     def stream_answer(
-        self, request: ModelRequest
+        self, request: ModelRequest, lost: dict[str, str]
     ) -> tuple[AsyncIterator[ModelStreamEvent], GatewayStream]:
         """Stream one request, with the ``GatewayStream`` that reads its raw events."""
-        answer = GatewayResponsesStream(self.transport)
+        answer = GatewayResponsesStream(self.transport, lost)
         adapter = copy.copy(self)
         adapter.transport = cast("OpenAITransport", answer)
         return adapter.stream(request), answer

@@ -916,8 +916,11 @@ async def stream_sse_json_events(
             ):
                 envelope = _TrustedSseJsonEvent(event, retry_after_s=retry_after_s)
                 envelope._error_redactor = error_redactor
-                envelope._request_id = response.headers.get("x-request-id") or response.headers.get(
-                    "request-id"
+                # The Cayu Gateway's own header first: a proxy may add an ``x-request-id``.
+                envelope._request_id = (
+                    response.headers.get("x-cayu-request-id")
+                    or response.headers.get("x-request-id")
+                    or response.headers.get("request-id")
                 )
                 if structure is not None:
                     structure.record(event)

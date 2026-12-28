@@ -611,6 +611,16 @@ Gateway already completed returns its stored response, or fails with
 (a direct `provider.stream(...)` call) carries no key, and then only those three
 codes are retryable, never when the Gateway says not to retry.
 
+`outcome_unknown` says the Gateway lost the model's answer, which a replay can't bring
+back. When none of the answer was passed on, the step's next attempt sends the same key
+and body with `Cayu-Redispatch-Of: <the lost request's id>`, and the Gateway runs it as a
+new request. It redispatches a request at most once, so a redispatch that is lost too is
+final. While the lost request may still be running the Gateway answers `outcome_pending`,
+and the redispatch is sent again after the wait it asks for. Both requests may be
+charged, so each is a model attempt with its own reservation, and the lost one's id is in
+its `model.error`. A `RetryPolicy` with `max_attempts=1` or `retry_on_connection_error=False`
+never redispatches.
+
 ### The Responses API
 
 `GatewayProvider` sends model requests as Chat Completions. Pass `api="responses"` to
