@@ -14,6 +14,7 @@ import sys
 import tarfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -57,6 +58,7 @@ from cayu.sandbox_broker import (
     sandbox_capability_claims,
     validate_egress_hosts,
     validate_git_repositories,
+    validate_npm_packages,
 )
 from cayu.sandbox_broker import client as client_module
 from cayu.sandbox_broker import runner as runner_module
@@ -755,6 +757,101 @@ def test_factory_from_env_reads_git_repositories(tmp_path: Path) -> None:
         source_workspace=source, environ={**_ENV, "CAYU_CLOUD_SANDBOX_EGRESS": "public_web"}
     )
     assert unset.git_repositories is None
+
+
+def test_npm_packages_are_scoped_names_on_a_registry() -> None:
+    assert validate_npm_packages(
+        ["NPM.pkg.github.com/@example/ui", "npm.pkg.github.com/@example/ui"]
+    ) == ("npm.pkg.github.com/@example/ui",)
+    for value in (
+        "https://npm.pkg.github.com/@example/ui",
+        "npm.pkg.github.com/ui",
+        "npm.pkg.github.com/example/ui",
+        "npm.pkg.github.com/@example/ui@1.0.0",
+        "npm.pkg.github.com/@Example/ui",
+        "npm.pkg.github.com/@example/..",
+        "*.pkg.github.com/@example/ui",
+        "npm.pkg.github.com:443/@example/ui",
+    ):
+        with pytest.raises(
+            ValueError, match="isn't a sandbox npm package|isn't a sandbox egress host"
+        ):
+            validate_npm_packages([value])
+    with pytest.raises(ValueError, match="1 to 50"):
+        validate_npm_packages([])
+    with pytest.raises(TypeError, match="not one string"):
+        validate_npm_packages("npm.pkg.github.com/@example/ui")
+
+
+def test_the_client_asks_for_npm_packages_in_the_contracts_shape(tmp_path: Path) -> None:
+    broker = FakeBroker(tmp_path / "cloud")
+    broker.npm_bindings = {"npm.pkg.github.com/@example/ui"}
+    broker.git_bindings = {"github.com/example/app"}
+
+    async def scenario():
+        client = broker.client()
+
+        async def create(key: str, **options: Any) -> Any:
+            return await client.create(
+                idempotency_key=key,
+                image="coding-python",
+                lease_seconds=60,
+                **{"egress_mode": "public_web", **options},
+            )
+
+        record = await create(
+            "npm",
+            egress_mode="allowlist",
+            egress_hosts=["github.com", "npm.pkg.github.com"],
+            git_repositories=["github.com/example/app"],
+            npm_packages=["NPM.pkg.github.com/@example/ui"],
+        )
+        assert record.npm is not None and record.git is not None
+        assert record.npm.packages == ("npm.pkg.github.com/@example/ui",)
+        assert (await create("plain")).npm is None
+        # Refused before anything is sent: no way to the registry, or one host for both.
+        for options in (
+            {"egress_mode": "none"},
+            {"egress_mode": "allowlist", "egress_hosts": ["registry.npmjs.org"]},
+            {"git_repositories": ["npm.pkg.github.com/example/app"]},
+        ):
+            with pytest.raises(ValueError, match="egress|can't serve both"):
+                await create("x", npm_packages=["npm.pkg.github.com/@example/ui"], **options)
+        with pytest.raises(SandboxBrokerRefusedError) as unbound:
+            await create("unbound", npm_packages=["npm.pkg.github.com/@example/other"])
+        assert unbound.value.code == "npm_packages_unbound"
+        broker.npm_credentials = False
+        with pytest.raises(SandboxBrokerRefusedError) as unsupported:
+            await create("off", npm_packages=["npm.pkg.github.com/@example/ui"])
+        assert unsupported.value.code == "npm_packages_unsupported"
+        await client.aclose()
+
+    asyncio.run(scenario())
+    posted = [
+        json.loads(request.content).get("npm")
+        for request in broker.requests
+        if request.method == "POST" and request.url.path.endswith("/sandboxes")
+    ]
+    assert posted[:2] == [{"packages": ["npm.pkg.github.com/@example/ui"]}, None]
+
+
+def test_a_factory_fingerprints_its_npm_packages_and_reads_them_from_env(tmp_path: Path) -> None:
+    source = LocalWorkspace(tmp_path)
+    environ = {
+        **_ENV,
+        "CAYU_CLOUD_SANDBOX_EGRESS": "allowlist",
+        "CAYU_CLOUD_SANDBOX_EGRESS_HOSTS": "npm.pkg.github.com",
+    }
+    plain, named = (
+        BrokeredSandboxCodingEnvironmentFactory.from_env(
+            source_workspace=source, environ={**environ, **extra}
+        )
+        for extra in ({}, {"CAYU_CLOUD_SANDBOX_NPM_PACKAGES": "npm.pkg.github.com/@example/ui"})
+    )
+    assert plain.npm_packages is None
+    assert named.npm_packages == ("npm.pkg.github.com/@example/ui",)
+    assert named.execution_profile_identity != plain.execution_profile_identity
+    assert named.with_source_workspace(source).npm_packages == named.npm_packages
 
 
 # Allocation and use ----------------------------------------------------------

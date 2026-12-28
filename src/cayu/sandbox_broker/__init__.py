@@ -50,6 +50,7 @@ from cayu.sandbox_broker.client import (
     SandboxMemoryUnsupportedError,
     SandboxNotFoundError,
     SandboxNotReadyError,
+    SandboxNpm,
     SandboxOrganizationCapacity,
     SandboxPlacesKeptFreeError,
     SandboxProvenance,
@@ -63,6 +64,7 @@ from cayu.sandbox_broker.client import (
     SandboxStdoutChunk,
     validate_egress_hosts,
     validate_git_repositories,
+    validate_npm_packages,
 )
 from cayu.sandbox_broker.coding import (
     BROKERED_SANDBOX_EGRESS_ENV,
@@ -70,6 +72,7 @@ from cayu.sandbox_broker.coding import (
     BROKERED_SANDBOX_GIT_REPOSITORIES_ENV,
     BROKERED_SANDBOX_IMAGE_ENV,
     BROKERED_SANDBOX_LEASE_ENV,
+    BROKERED_SANDBOX_NPM_PACKAGES_ENV,
     BrokeredCodingBackendOptions,
     BrokeredSandboxCodingBinding,
     BrokeredSandboxCodingEnvironmentFactory,
@@ -91,6 +94,7 @@ __all__ = [
     "BROKERED_SANDBOX_GIT_REPOSITORIES_ENV",
     "BROKERED_SANDBOX_IMAGE_ENV",
     "BROKERED_SANDBOX_LEASE_ENV",
+    "BROKERED_SANDBOX_NPM_PACKAGES_ENV",
     "BROKER_API_URL_ENV",
     "BROKER_APPLICATION_ID_ENV",
     "BROKER_REQUEST_TIMEOUT_ENV",
@@ -132,6 +136,7 @@ __all__ = [
     "SandboxMemoryUnsupportedError",
     "SandboxNotFoundError",
     "SandboxNotReadyError",
+    "SandboxNpm",
     "SandboxOrganizationCapacity",
     "SandboxPlacesKeptFreeError",
     "SandboxProvenance",
@@ -148,4 +153,5 @@ __all__ = [
     "sandbox_capability_claims",
     "validate_egress_hosts",
     "validate_git_repositories",
+    "validate_npm_packages",
 ]

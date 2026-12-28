@@ -13,8 +13,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
@@ -58,6 +59,11 @@ _MAX_PACKAGE_JSON_BYTES = 1024 * 1024
 #: A Python the image lacks can't be downloaded: its host is no package registry.
 #: npm's update notice would crowd the error out of a failure's last lines.
 _INSTALL_ENVIRONMENT = {"NPM_CONFIG_UPDATE_NOTIFIER": "false", "UV_PYTHON_DOWNLOADS": "never"}
+#: The one package registry that serves nothing without a token, public packages included.
+_TOKEN_REGISTRY = "npm.pkg.github.com"
+_TOKEN_REGISTRY_TARBALL = re.compile(
+    rf"https://{re.escape(_TOKEN_REGISTRY)}/(?:download/)?(@[^/\s]+/[^/\s]+)/"
+)
 
 
 #: Reads, or removes, what an install wrote: the project's ``.venv`` or every
@@ -159,11 +165,19 @@ def _admitted_files(
 class CodingDependencyInstaller:
     """What one sandbox has installed for a ``repository_locks`` profile."""
 
-    def __init__(self, profile: CodingToolchainProfile, *, timeout_s: int) -> None:
+    def __init__(
+        self,
+        profile: CodingToolchainProfile,
+        *,
+        timeout_s: int,
+        npm_packages: Sequence[str] = (),
+    ) -> None:
         if profile.dependency_mode != "repository_locks":
             raise ValueError("Only a repository_locks profile installs dependencies.")
         self._profile = profile
         self._timeout_s = timeout_s
+        #: The private packages (``host/@scope/name``) the sandbox can read without a token.
+        self._npm_packages = frozenset(npm_packages)
         self._lock = asyncio.Lock()
         self._installed: dict[tuple[str, str], _Installed] = {}
         #: Each path of the repository an install changed, with its state before
@@ -237,7 +251,7 @@ class CodingDependencyInstaller:
                 self._before_install = _states(before)
                 try:
                     for project in pending:
-                        await self._install(project, files, runner)
+                        await self._install(project, files, workspace, runner)
                 finally:
                     # A failed install can have written into the repository too.
                     with contextlib.suppress(CodingToolchainError):
@@ -374,7 +388,11 @@ class CodingDependencyInstaller:
         )
 
     async def _install(
-        self, project: CodingDependencyProject, files: Mapping[str, str], runner: Runner
+        self,
+        project: CodingDependencyProject,
+        files: Mapping[str, str],
+        workspace: Workspace,
+        runner: Runner,
     ) -> None:
         key = (project.path, project.manager)
         previous = self._installed.pop(key, None)
@@ -389,7 +407,7 @@ class CodingDependencyInstaller:
                 for name in sorted(refreshed)
                 for argument in ("--refresh-package", name, "--reinstall-package", name)
             )
-            await self._run_install(project, (*project.install_argv, *arguments), runner)
+            await self._run_install(project, (*project.install_argv, *arguments), workspace, runner)
             tree, local = await self._tree(project, runner)
             if set(local) <= refreshed:
                 break
@@ -402,7 +420,11 @@ class CodingDependencyInstaller:
         self._installed[key] = _Installed(_inputs(project, files, local), tree, local)
 
     async def _run_install(
-        self, project: CodingDependencyProject, argv: tuple[str, ...], runner: Runner
+        self,
+        project: CodingDependencyProject,
+        argv: tuple[str, ...],
+        workspace: Workspace,
+        runner: Runner,
     ) -> None:
         label = f"Installing the locked dependencies of {project.lock_path}"
         try:
@@ -420,11 +442,49 @@ class CodingDependencyInstaller:
             ) from None
         if result.exit_code != 0 or result.timed_out or result.cancelled:
             message = setup_command_failure_message(label, result, timeout_s=self._timeout_s)
+            message = message.replace("\0", "").strip()
+            unnamed = await self._unnamed_npm_packages(project, workspace)
+            if unnamed:
+                message += (
+                    f"\n{project.lock_path} locks {', '.join(unnamed[:5])}"
+                    f"{f' and {len(unnamed) - 5} more' if len(unnamed) > 5 else ''} from "
+                    f"{_TOKEN_REGISTRY}, which serves no package without a token. Bind a token "
+                    "to each in Cayu Cloud and name each in npm_packages, as "
+                    f"{_TOKEN_REGISTRY}/{unnamed[0]}."
+                )
             raise CodingToolchainError(
                 DEPENDENCY_INSTALL_FAILED,
-                message.replace("\0", "").strip(),
+                message,
                 paths=(project.lock_path,),
             )
+
+    async def _unnamed_npm_packages(
+        self, project: CodingDependencyProject, workspace: Workspace
+    ) -> list[str]:
+        """The packages the lock takes from a registry that always wants a token, which this
+        sandbox wasn't given: why npm's install failed, though it only says 401."""
+
+        if project.manager != "npm":
+            return []
+        try:
+            whole = await read_whole_file(
+                workspace, project.lock_path, max_bytes=MAX_CODING_DEPENDENCY_INPUT_BYTES
+            )
+            lock = {} if whole is None else json.loads(whole[0])
+            # A version 1 lock nests each package's own dependencies instead.
+            pending = list((lock.get("packages") or lock.get("dependencies") or {}).values())
+            found: set[str] = set()
+            while pending:
+                item = pending.pop()
+                if "packages" not in lock:
+                    pending.extend((item.get("dependencies") or {}).values())
+                if match := _TOKEN_REGISTRY_TARBALL.match(str(item.get("resolved"))):
+                    found.add(match[1])
+        except Exception:
+            return []  # Only a hint: what npm said is reported all the same.
+        return sorted(
+            name for name in found if f"{_TOKEN_REGISTRY}/{name}" not in self._npm_packages
+        )
 
     async def _tree(
         self, project: CodingDependencyProject, runner: Runner

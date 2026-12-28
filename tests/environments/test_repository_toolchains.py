@@ -42,6 +42,7 @@ from cayu.sandbox_broker import (
     BrokeredCodingBackendOptions,
     BrokeredSandboxCodingBinding,
     BrokeredSandboxCodingEnvironmentFactory,
+    SandboxBrokerRefusedError,
 )
 from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN, FakeSandboxBroker
 
@@ -157,11 +158,11 @@ def _web_clone(tmp_path: Path) -> Path:
     )
 
 
-def _broker(tmp_path: Path, *, uv: str = _UV) -> FakeSandboxBroker:
+def _broker(tmp_path: Path, *, uv: str = _UV, npm: str = _NPM) -> FakeSandboxBroker:
     broker = FakeSandboxBroker(tmp_path / "cloud")
     broker.guarantees_version = 2
     broker.catalog.add("coding-generic")
-    for name, script in (("uv", uv), ("npm", _NPM), ("node", "#!/bin/sh\necho v0\n")):
+    for name, script in (("uv", uv), ("npm", npm), ("node", "#!/bin/sh\necho v0\n")):
         path = tmp_path / "tools" / name
         path.parent.mkdir(exist_ok=True)
         path.write_text(script.replace("PYTHON", sys.executable), encoding="utf-8")
@@ -170,12 +171,12 @@ def _broker(tmp_path: Path, *, uv: str = _UV) -> FakeSandboxBroker:
     return broker
 
 
-def _backend(broker: FakeSandboxBroker, profile: CodingToolchainProfile):
+def _backend(broker: FakeSandboxBroker, profile: CodingToolchainProfile, **options: Any):
     return select_coding_backend(
         toolchain_profile=profile,
         options={
             "cayu-cloud": BrokeredCodingBackendOptions(
-                broker=broker.client(), image="coding-generic"
+                broker=broker.client(), image="coding-generic", **options
             )
         },
         environ={
@@ -357,6 +358,153 @@ def test_a_change_that_adds_a_dependency_installs_it(tmp_path: Path, manager: st
     assert _installs(broker, install) == (4 if manager == "uv" else 2)
     assert candidate.git_status is not None
     assert [entry.path for entry in candidate.git_status.entries] == changed
+
+
+# npm's own answer when a registry wants a token and the request has none.
+_NPM_401 = _NPM.replace(
+    """    assert "--ignore-scripts" in args
+""",
+    """    sys.exit("npm error 401 Unauthorized - authentication token not provided")
+""",
+)
+_PRIVATE = ("@example/ui", "@example/icons")
+
+
+def _private_web_clone(tmp_path: Path) -> Path:
+    """A web app whose lock takes two packages from GitHub's registry, one under an alias."""
+
+    host = "https://npm.pkg.github.com/download"
+    packages = {
+        "node_modules/react": {"resolved": "https://registry.npmjs.org/react/-/react-19.0.0.tgz"},
+        "node_modules/@local/ui": {
+            "name": "@example/ui",
+            "resolved": f"{host}/@example/ui/1.2.0/{'a' * 40}",
+        },
+        "node_modules/@example/icons": {
+            "resolved": f"{host}/@example/icons/2.0.0/{'b' * 40}",
+        },
+        "node_modules/linked": {"resolved": "packages/linked", "link": True},
+    }
+    return _clone(
+        tmp_path,
+        {
+            "web/package.json": json.dumps(_PACKAGE),
+            "web/package-lock.json": json.dumps(
+                {"dependencies": _PACKAGE["dependencies"], "packages": packages}
+            ),
+            "web/.npmrc": (
+                "@example:registry=https://npm.pkg.github.com\n"
+                "//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n"
+            ),
+            "README.md": "old\n",
+        },
+    )
+
+
+async def _bind(factory: Any) -> list[str]:
+    """Open one session's sandbox, dependencies installed; the files its workspace holds."""
+
+    created = await factory.create(
+        EnvironmentFactoryRequest(
+            session_id="private", agent_name="coder", environment_name="coding"
+        )
+    )
+    try:
+        environment = created.environment
+        bound = await environment.binding.bind(
+            environment.workspace, environment.runner, session_id="private"
+        )
+        listed = await bound.workspace.list_git_entries(limit=100)
+        await environment.binding.finalize(bound, outcome="completed")
+        return [entry.path for entry in listed.entries]
+    finally:
+        await created.release(EnvironmentFactoryReleaseAction.DISCARD)
+
+
+def test_a_lock_with_private_npm_packages_installs_with_no_token(tmp_path: Path) -> None:
+    clone = inspect_coding_repository(_private_web_clone(tmp_path))
+    broker = _broker(tmp_path)
+    named = [f"npm.pkg.github.com/{name}" for name in _PRIVATE]
+    broker.npm_bindings = set(named)
+    backend = _backend(broker, clone.toolchain_profile, npm_packages=named)
+    factory = backend.build_factory(clone.source_workspace(workspace_id="project"))
+
+    files = asyncio.run(_bind(factory))
+
+    # The .npmrc only refers to a token, so the sandbox gets it, and the token stays unset.
+    assert "web/.npmrc" in files
+    (sandbox,) = broker.sandboxes.values()
+    assert sandbox.body["npm"] == {"packages": sorted(named)}
+    assert {"npm.pkg.github.com", "pkg-npm.githubusercontent.com"} <= set(
+        sandbox.body["egress"]["hosts"]
+    )
+    assert _installs(broker, "ci") == 1
+    assert not any(b"NODE_AUTH_TOKEN" in request.content for request in broker.requests)
+
+
+@pytest.mark.parametrize("named", [(), ("@example/ui",)])
+@pytest.mark.parametrize("lock_version", [1, 3])
+def test_an_install_that_misses_a_private_package_says_which(
+    tmp_path: Path, named: tuple[str, ...], lock_version: int
+) -> None:
+    root = _private_web_clone(tmp_path)
+    if lock_version == 1:
+        # Version 1 has no `packages`: a package's own dependencies are nested in it.
+        host = "https://npm.pkg.github.com/download"
+        icons = {"resolved": f"{host}/@example/icons/2.0.0/{'b' * 40}"}
+        ui = {
+            "resolved": f"{host}/@example/ui/1.2.0/{'a' * 40}",
+            "dependencies": {"@example/icons": icons},
+        }
+        lock = json.dumps({"lockfileVersion": 1, "dependencies": {"@example/ui": ui}})
+        (root / "web/package-lock.json").write_text(lock, encoding="utf-8")
+        _git(root, "commit", "--all", "--quiet", "--message", "an older lock")
+    clone = inspect_coding_repository(root)
+    broker = _broker(tmp_path, npm=_NPM_401)
+    packages = [f"npm.pkg.github.com/{name}" for name in named]
+    broker.npm_bindings = set(packages)
+    backend = _backend(broker, clone.toolchain_profile, npm_packages=packages or None)
+    factory = backend.build_factory(clone.source_workspace(workspace_id="project"))
+
+    with pytest.raises(CodingToolchainError) as refused:
+        asyncio.run(_bind(factory))
+
+    assert refused.value.code == "dependency_install_failed"
+    message = str(refused.value)
+    assert "401 Unauthorized" in message
+    missing = "@example/icons" if named else "@example/icons, @example/ui"
+    assert f"web/package-lock.json locks {missing} from npm.pkg.github.com" in message
+    assert "npm_packages, as npm.pkg.github.com/@example/icons." in message
+
+
+def test_a_private_package_no_binding_covers_is_refused_before_a_sandbox(tmp_path: Path) -> None:
+    clone = inspect_coding_repository(_private_web_clone(tmp_path))
+    broker = _broker(tmp_path)
+    backend = _backend(
+        broker, clone.toolchain_profile, npm_packages=["npm.pkg.github.com/@example/ui"]
+    )
+    factory = backend.build_factory(clone.source_workspace(workspace_id="project"))
+
+    with pytest.raises(SandboxBrokerRefusedError, match="covers npm.pkg.github.com/@example/ui"):
+        asyncio.run(_bind(factory))
+
+    assert broker.sandboxes == {}
+
+
+def test_only_a_repository_locks_backend_on_an_allowed_registry_takes_npm_packages(
+    tmp_path: Path,
+) -> None:
+    clone = inspect_coding_repository(_web_clone(tmp_path))
+    with pytest.raises(ValueError, match="add npm.example.com"):
+        _backend(
+            _broker(tmp_path),
+            clone.toolchain_profile,
+            npm_packages=["npm.example.com/@example/ui"],
+        )
+    options = BrokeredCodingBackendOptions.from_env(
+        {"CAYU_CLOUD_SANDBOX_NPM_PACKAGES": "npm.pkg.github.com/@example/ui"}
+    )
+    assert options.npm_packages == ("npm.pkg.github.com/@example/ui",)
 
 
 def test_a_disallowed_host_fails_the_first_install_before_any_model_call(tmp_path: Path) -> None:

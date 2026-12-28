@@ -13,6 +13,9 @@ directory in a command's output back to ``/workspace``, as the guest's mount wou
 ``egress_deny_by_default`` on ``none`` and ``allowlist`` sandboxes, never on ``public_web``.
 ``egress_modes`` is what the install offers; ``allowlist`` hosts are validated and returned
 in canonical form as Cloud does.
+A create may name ``git`` repositories that ``git_bindings`` holds and ``npm`` packages that
+``npm_bindings`` holds; nothing authenticates them. ``git_credentials = False`` and
+``npm_credentials = False`` are an install that brokers none.
 ``guest_paths`` maps further guest path prefixes (an image's ``/opt/...`` toolchain)
 to host directories the same way, and ``image_identities`` gives a catalog image
 the identity a broker reports for an image it built.
@@ -61,6 +64,7 @@ from cayu.sandbox_broker import (
     SandboxEgressMode,
     validate_egress_hosts,
     validate_git_repositories,
+    validate_npm_packages,
 )
 
 TOKEN = "cayu_sbx_test_token"
@@ -194,6 +198,7 @@ class FakeSandbox:
             ),
             "guarantees": {"version": self.guarantees_version, "items": list(self.guarantees)},
             "git": self.body.get("git"),
+            "npm": self.body.get("npm"),
             "provenance": None
             if self.body.get("provenance") is None
             else {
@@ -239,6 +244,9 @@ class FakeSandboxBroker:
         # bindings cover.
         self.git_credentials = True
         self.git_bindings: set[str] = set()
+        # Likewise the npm packages (``host/@scope/name``).
+        self.npm_credentials = True
+        self.npm_bindings: set[str] = set()
         self.catalog = {"coding-python"}
         # What new sandboxes offer for staged copies; None offers none.
         self.staged_copies: dict[str, int] | None = dict(STAGED_COPIES)
@@ -714,6 +722,22 @@ class FakeSandboxBroker:
             if unbound:
                 return _error(422, "git_repositories_unbound", {"repositories": unbound})
             body = {**body, "git": {"repositories": list(repositories)}}
+        if body.get("npm") is not None:
+            if not self.npm_credentials:
+                return _error(422, "npm_packages_unsupported")
+            try:
+                packages = validate_npm_packages(body["npm"]["packages"])
+            except (KeyError, TypeError, ValueError):
+                return _error(400, "sandbox_invalid")
+            unbound = [item for item in packages if item not in self.npm_bindings]
+            if unbound:
+                return _error(
+                    422,
+                    "npm_packages_unbound",
+                    {"packages": unbound},
+                    message=f"No credential of this Agent covers {unbound[0]}.",
+                )
+            body = {**body, "npm": {"packages": list(packages)}}
         key = body["idempotency_key"]
         if key in self.by_key:
             existing = self.sandboxes[self.by_key[key]]

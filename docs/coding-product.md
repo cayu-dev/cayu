@@ -214,7 +214,15 @@ npm scripts run offline, so `npx` can't fetch a tool the lock doesn't have.
 The sandbox reaches PyPI, npm and GitHub's npm registry
 (`PACKAGE_REGISTRY_HOSTS`) for the whole session, over the broker's `allowlist`
 egress, and nothing else. It holds no credential, so a private package installs
-only where the broker authenticates the fetch. A repository whose locks name
+only where the broker authenticates the fetch. For an npm package, bind a token to
+it in Cayu Cloud and name it in
+`BrokeredCodingBackendOptions(npm_packages=["npm.pkg.github.com/@example/ui"])`, or in
+`CAYU_CLOUD_SANDBOX_NPM_PACKAGES`
+([how it works](environment-factories.md#coding-in-a-sandbox-brokered-by-cayu-cloud)).
+GitHub's registry wants a token for public packages too, so name every package a lock
+takes from it; an install that fails for one that isn't named says which. The
+repository's `.npmrc` can name the registry and refer to a token as
+`${NODE_AUTH_TOKEN}`, which stays unset. A repository whose locks name
 another host, such as a private index or a Git dependency, fails its install.
 
 The sandbox image is generic. It needs `/usr/bin/git`, `/usr/local/bin/uv` with a

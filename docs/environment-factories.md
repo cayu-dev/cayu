@@ -613,6 +613,7 @@ started later, go on working: the client just keeps no connection between reques
 | `CAYU_CLOUD_SANDBOX_EGRESS` | `none` (no outbound network), `public_web` (the open internet through Cloud's logging proxy) or `allowlist` (only the hosts in `CAYU_CLOUD_SANDBOX_EGRESS_HOSTS`, through the same proxy). Required by `from_env`. |
 | `CAYU_CLOUD_SANDBOX_EGRESS_HOSTS` | With `allowlist`, and only with it: the hosts the sandbox may reach, separated by commas or spaces, for example `pypi.org,files.pythonhosted.org,*.githubusercontent.com`. |
 | `CAYU_CLOUD_SANDBOX_GIT_REPOSITORIES` | Optional: repositories the sandbox's git fetches with the Agent's brokered git credentials, `host/path` separated by commas or spaces, for example `github.com/example/app.git`. Needs `public_web`, or `allowlist` naming each host. |
+| `CAYU_CLOUD_SANDBOX_NPM_PACKAGES` | Optional: private npm packages the sandbox installs with the Agent's brokered npm credentials, `host/@scope/name` separated by commas or spaces, for example `npm.pkg.github.com/@example/ui`. Needs the same egress. The `cayu-cloud` coding backend reads it too, for a `repository_locks` profile, and ignores it for an image-bound one. |
 | `CAYU_CLOUD_SANDBOX_IMAGE` | Catalog image, default `coding-python`. `SandboxBrokerClient.list_images()` lists what the install offers. |
 | `CAYU_CLOUD_SANDBOX_LEASE_SECONDS` | Lease length, 60 to 3600, default 900. |
 | `CAYU_CLOUD_SANDBOX_REQUEST_TIMEOUT_SECONDS` | Timeout for one broker request, default 45. A read that waits (`wait_seconds`) gets its wait on top. |
@@ -755,6 +756,24 @@ the path is compared exactly, case and `.git` included. The sandbox record's
 identity. A Cloud that doesn't broker git credentials refuses the create with
 `git_credentials_unsupported`, and a repository no binding covers with
 `git_repositories_unbound`.
+
+Private npm packages work the same way, where the install brokers npm packages.
+Bind the token to the packages (`PUT
+/v1/applications/{id}/sandbox-git-credentials/npm.pkg.github.com` with
+`{"secret": "NPM_READ_TOKEN", "packages": ["@example/ui"]}`), then pass
+`npm_packages=["npm.pkg.github.com/@example/ui"]` (or set
+`CAYU_CLOUD_SANDBOX_NPM_PACKAGES`) and allow the registry's host and the one it
+serves files from: `npm.pkg.github.com` and `pkg-npm.githubusercontent.com` for
+GitHub Packages. `npm ci` then works in the sandbox with no token there: Cloud
+adds it to reads of those packages, and refuses publishes, every other package
+and every other request to that registry. So don't name a package of a registry
+the sandbox also needs public packages from, such as `registry.npmjs.org`,
+without naming those too. The project's `.npmrc` stays as it is. A token it refers
+to, as `${NODE_AUTH_TOKEN}`, can stay unset. The record's `npm` reports the
+packages, and they are part of both identities. A package no binding covers is
+refused with `npm_packages_unbound`, and a Cloud that doesn't broker npm packages
+refuses the create with `npm_packages_unsupported`, or as an unknown field `npm`
+if it predates them.
 
 The parts work on their own too. An Agent that clones a private repository
 itself can hand the sandbox the checkout, `.git` included, without the
@@ -1103,8 +1122,9 @@ A profile with `dependency_mode="repository_locks"`, which
 session then installs the clone's locked dependencies after copy-in, and the
 command tools install again when a lock changed; see
 [A clone of any repository](coding-product.md#a-clone-of-any-repository). The
-`cayu-cloud` backend sets that egress by itself. The rest of this section is
-about the default, an image-bound profile.
+`cayu-cloud` backend sets that egress by itself, and takes `npm_packages` in its
+`BrokeredCodingBackendOptions` for locks that name private npm packages. The rest
+of this section is about the default, an image-bound profile.
 
 An image-bound profile prohibits the network and installing packages at run time, so the
 factory requires `egress="none"` (an allowlist is still network) and refuses `setup_commands` and

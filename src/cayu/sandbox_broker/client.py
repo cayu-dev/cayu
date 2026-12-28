@@ -60,6 +60,7 @@ __all__ = [
     "MAX_EGRESS_HOSTS",
     "MAX_GIT_REPOSITORIES",
     "MAX_LEASE_SECONDS",
+    "MAX_NPM_PACKAGES",
     "MAX_PROVENANCE_ID_CHARS",
     "MAX_QUEUE_SECONDS",
     "MAX_STDIO_CHUNK_BYTES",
@@ -93,6 +94,7 @@ __all__ = [
     "SandboxMemoryUnsupportedError",
     "SandboxNotFoundError",
     "SandboxNotReadyError",
+    "SandboxNpm",
     "SandboxOrganizationCapacity",
     "SandboxPlacesKeptFreeError",
     "SandboxProvenance",
@@ -108,6 +110,8 @@ __all__ = [
     "validate_egress_hosts",
     "validate_git_egress",
     "validate_git_repositories",
+    "validate_npm_egress",
+    "validate_npm_packages",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -149,6 +153,8 @@ MAX_STDIO_CHUNK_BYTES = 1024 * 1024
 MAX_EGRESS_HOSTS = 50
 #: The most repositories one sandbox fetches with the Agent's brokered git credentials.
 MAX_GIT_REPOSITORIES = 50
+#: The most npm packages one sandbox reads with the Agent's brokered npm credentials.
+MAX_NPM_PACKAGES = 50
 #: How long one broker request may take. On Cayu Cloud a request crosses the portal
 #: (35 s), API Gateway (30 s) and the broker's own wait (up to 20 s, inside the gateway's
 #: bound), so the client waits longer than the slowest hop and gets that hop's answer
@@ -189,6 +195,7 @@ _SPECIAL_USE_LABELS = frozenset(
 )
 _GIT_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _MAX_GIT_PATH_SEGMENTS = 10
+_NPM_PACKAGE = re.compile(r"@[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}")
 _RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
 #: The pause between attempts once a call retries a broker outage past its quick retries.
 _OUTAGE_RETRY_SECONDS = 1.0
@@ -232,6 +239,8 @@ _KNOWN_CODES = frozenset(
         "stdout_offset_mismatch",
         "git_credentials_unsupported",
         "git_repositories_unbound",
+        "npm_packages_unsupported",
+        "npm_packages_unbound",
     }
 )
 
@@ -556,6 +565,23 @@ class SandboxProvenance(BaseModel):
         return self.model_dump(exclude_none=True) or None
 
 
+class SandboxNpm(BaseModel):
+    """The npm packages a sandbox reads with the Agent's brokered npm credentials, as its
+    record reports them (``host/@scope/name``)."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    packages: tuple[str, ...] = ()
+
+    @field_validator("packages", mode="before")
+    @classmethod
+    def _packages(cls, value: Any) -> Any:
+        # As with git: a shape this client doesn't understand reports none.
+        if isinstance(value, list | tuple) and all(type(item) is str for item in value):
+            return tuple(value)
+        return ()
+
+
 class SandboxGit(BaseModel):
     """The repositories a sandbox fetches with the Agent's brokered git credentials, as its
     record reports them (``host/path``, the host lowercased, the path exactly as named)."""
@@ -679,6 +705,9 @@ class SandboxRecord(BaseModel):
     #: The repositories the sandbox fetches with brokered git credentials; ``None`` without
     #: them, and from a broker that predates them.
     git: SandboxGit | None = None
+    #: The npm packages the sandbox reads with brokered npm credentials; ``None`` without
+    #: them, and from a broker that predates them.
+    npm: SandboxNpm | None = None
     #: The Release, session and task its create named; ``None`` when it named none, and from
     #: a broker that predates them.
     provenance: SandboxProvenance | None = None
@@ -704,6 +733,13 @@ class SandboxRecord(BaseModel):
         if isinstance(value, SandboxGit) or value is None:
             return value
         return SandboxGit.model_validate(dict(value)) if isinstance(value, Mapping) else None
+
+    @field_validator("npm", mode="before")
+    @classmethod
+    def _npm_or_none(cls, value: Any) -> Any:
+        if isinstance(value, SandboxNpm) or value is None:
+            return value
+        return SandboxNpm.model_validate(dict(value)) if isinstance(value, Mapping) else None
 
     @field_validator("image_identity", mode="before")
     @classmethod
@@ -1196,18 +1232,80 @@ def validate_git_egress(
 ) -> None:
     """Git needs a way to its hosts: ``public_web``, or an ``allowlist`` naming each exactly."""
 
+    _validate_relayed_egress(
+        repositories, egress_mode, egress_hosts, what="git repositories", host="git host"
+    )
+
+
+def validate_npm_packages(packages: Sequence[str]) -> tuple[str, ...]:
+    """Check the packages a sandbox reads with brokered npm credentials, as Cloud does, and
+    return their canonical form.
+
+    1 to ``MAX_NPM_PACKAGES`` entries, each ``host/@scope/name`` without a scheme or a
+    version (``npm.pkg.github.com/@example/design``): the registry's public DNS host, no
+    wildcard, and a scoped package in lowercase. The result is deduplicated and sorted,
+    which is how Cloud's record returns it.
+    """
+
+    if isinstance(packages, str | bytes) or not isinstance(packages, Sequence):
+        raise TypeError("Sandbox npm packages must be a sequence, not one string.")
+    if not 1 <= len(packages) <= MAX_NPM_PACKAGES:
+        raise ValueError(f"Sandbox npm packages must name 1 to {MAX_NPM_PACKAGES} packages.")
+    canonical: set[str] = set()
+    for item in packages:
+        if type(item) is not str:
+            raise TypeError("Each sandbox npm package must be a string such as host/@scope/name.")
+        host, _, name = item.strip().partition("/")
+        if host.strip().startswith("*.") or _NPM_PACKAGE.fullmatch(name) is None:
+            raise ValueError(
+                f"{item!r} isn't a sandbox npm package: name it as host/@scope/name, such as "
+                "npm.pkg.github.com/@example/design, in lowercase, without a scheme or version."
+            )
+        canonical.add(f"{_egress_host(host)}/{name}")
+    return tuple(sorted(canonical))
+
+
+def validate_npm_egress(
+    packages: tuple[str, ...],
+    egress_mode: str,
+    egress_hosts: tuple[str, ...] | None,
+    *,
+    git_repositories: tuple[str, ...] | None = None,
+) -> None:
+    """npm needs a way to its registries, as git does to its hosts, and none of them can be a
+    git host of the same sandbox."""
+
+    _validate_relayed_egress(
+        packages, egress_mode, egress_hosts, what="npm packages", host="npm registry"
+    )
+    shared = sorted(_relayed_hosts(packages) & _relayed_hosts(git_repositories or ()))
+    if shared:
+        raise ValueError(
+            f"{shared[0]} can't serve both the git repositories and the npm packages of a sandbox."
+        )
+
+
+def _relayed_hosts(names: tuple[str, ...]) -> set[str]:
+    return {item.split("/", 1)[0] for item in names}
+
+
+def _validate_relayed_egress(
+    names: tuple[str, ...],
+    egress_mode: str,
+    egress_hosts: tuple[str, ...] | None,
+    *,
+    what: str,
+    host: str,
+) -> None:
     if egress_mode not in {"public_web", "allowlist"}:
         raise ValueError(
-            "Sandbox git repositories need egress 'allowlist' (or 'public_web') to reach their "
-            "host."
+            f"Sandbox {what} need egress 'allowlist' (or 'public_web') to reach their host."
         )
     if egress_mode == "allowlist":
-        unlisted = sorted(
-            {item.split("/", 1)[0] for item in repositories} - set(egress_hosts or ())
-        )
+        unlisted = sorted(_relayed_hosts(names) - set(egress_hosts or ()))
         if unlisted:
             raise ValueError(
-                f"Sandbox egress hosts must name each git host exactly: add {unlisted[0]}."
+                f"Sandbox egress hosts must name each {host} exactly: add {unlisted[0]}."
             )
 
 
@@ -1430,6 +1528,7 @@ class SandboxBrokerClient:
         keep_free: int = 0,
         memory_mib: int | None = None,
         git_repositories: Sequence[str] | None = None,
+        npm_packages: Sequence[str] | None = None,
         provenance: SandboxProvenance | None = None,
         agent_broker: SandboxAgentBrokerListener | None = None,
     ) -> SandboxRecord:
@@ -1469,6 +1568,13 @@ class SandboxBrokerClient:
         create with ``git_repositories_unbound``; an install that doesn't broker
         git credentials refuses it with ``git_credentials_unsupported``.
 
+        ``npm_packages`` does the same for private npm packages the sandbox
+        installs (see ``validate_npm_packages``): the token stays in Cloud, which
+        adds it to reads of exactly those packages. A package no binding covers is
+        refused with ``npm_packages_unbound``, and an install that doesn't broker
+        npm packages refuses it with ``npm_packages_unsupported``; a Cloud that
+        predates them refuses ``npm`` as an unknown field.
+
         ``provenance`` names the session and task the sandbox is for; its Release is
         the settings' ``release_id`` unless it names one, so ``SandboxProvenance()``
         names only the Release. Cloud records them on the sandbox, so one left behind
@@ -1491,13 +1597,16 @@ class SandboxBrokerClient:
             raise ValueError("Sandbox image must name a catalog entry.")
         egress: dict[str, Any]
         git: dict[str, Any] | None = None
+        npm: dict[str, Any] | None = None
         if egress_mode == "agent_broker" or agent_broker is not None:
-            # ``agent_broker`` egress sends the Agent's own listener; git isn't offered with it.
+            # ``agent_broker`` egress sends the Agent's own listener; neither git nor npm is
+            # offered with it.
             if (
                 egress_mode != "agent_broker"
                 or type(agent_broker) is not SandboxAgentBrokerListener
                 or egress_hosts is not None
                 or git_repositories is not None
+                or npm_packages is not None
             ):
                 raise ValueError(
                     "Sandbox egress 'agent_broker' takes only its SandboxAgentBrokerListener."
@@ -1508,10 +1617,15 @@ class SandboxBrokerClient:
             egress = {"mode": mode}
             if hosts is not None:
                 egress["hosts"] = list(hosts)
+            repositories = None
             if git_repositories is not None:
                 repositories = validate_git_repositories(git_repositories)
                 validate_git_egress(repositories, mode, hosts)
                 git = {"repositories": list(repositories)}
+            if npm_packages is not None:
+                packages = validate_npm_packages(npm_packages)
+                validate_npm_egress(packages, mode, hosts, git_repositories=repositories)
+                npm = {"packages": list(packages)}
         validate_queue_seconds(queue_seconds)
         validate_keep_free(keep_free, queue_seconds=queue_seconds)
         validate_memory_mib(memory_mib)
@@ -1534,6 +1648,8 @@ class SandboxBrokerClient:
             payload["memory_mib"] = memory_mib
         if git is not None:
             payload["git"] = git
+        if npm is not None:
+            payload["npm"] = npm
         if provenance is not None and type(provenance) is not SandboxProvenance:
             raise TypeError("Sandbox provenance must be a SandboxProvenance.")
         # Only when asked for, so a create without it sends the body older Runtimes did and

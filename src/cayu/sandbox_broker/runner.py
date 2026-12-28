@@ -1911,6 +1911,9 @@ def _fingerprint(runner: BrokeredSandboxRunner) -> str:
     if sandbox.git is not None and sandbox.git.repositories:
         # Only records with git repositories carry them; the others keep their fingerprint.
         identity["git_repositories"] = list(sandbox.git.repositories)
+    if sandbox.npm is not None and sandbox.npm.packages:
+        # Likewise for npm packages.
+        identity["npm_packages"] = list(sandbox.npm.packages)
     if sandbox.image_identity is not None:
         # Records without an image identity keep their earlier fingerprint.
         identity["image_identity"] = sandbox.image_identity.model_dump(mode="json")

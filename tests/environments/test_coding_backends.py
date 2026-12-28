@@ -264,6 +264,13 @@ def test_cloud_backend_runs_the_neutral_profile_at_the_brokers_bar(tmp_path: Pat
         BrokeredCodingBackendOptions.from_env({"CAYU_CLOUD_SANDBOX_EGRESS": "allowlist"})
     with pytest.raises(ValueError, match="CAYU_CLOUD_SANDBOX_EGRESS_HOSTS"):
         BrokeredCodingBackendOptions.from_env({"CAYU_CLOUD_SANDBOX_EGRESS_HOSTS": "pypi.org"})
+    # This profile is image-bound: it installs nothing, so what the process names for clones
+    # stays out of its sandboxes, which have no network.
+    unused = select_coding_backend(
+        toolchain_profile=profile,
+        environ={**_CLOUD, "CAYU_CLOUD_SANDBOX_NPM_PACKAGES": "npm.pkg.github.com/@example/ui"},
+    ).build_factory(LocalWorkspace(tmp_path))
+    assert (unused.egress, unused.npm_packages) == ("none", None)
     from_env = select_coding_backend(toolchain_profile=profile, environ=_CLOUD)
     assert from_env.metadata["sandbox_image"] == "coding-python"
 

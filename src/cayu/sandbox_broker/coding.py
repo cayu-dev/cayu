@@ -124,6 +124,8 @@ from cayu.sandbox_broker.client import (
     validate_labels,
     validate_lease_seconds,
     validate_memory_mib,
+    validate_npm_egress,
+    validate_npm_packages,
     validate_queue_seconds,
 )
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
@@ -156,6 +158,7 @@ __all__ = [
     "BROKERED_SANDBOX_GIT_REPOSITORIES_ENV",
     "BROKERED_SANDBOX_IMAGE_ENV",
     "BROKERED_SANDBOX_LEASE_ENV",
+    "BROKERED_SANDBOX_NPM_PACKAGES_ENV",
     "BrokeredCodingBackendOptions",
     "BrokeredSandboxCodingBinding",
     "BrokeredSandboxCodingEnvironmentFactory",
@@ -175,6 +178,9 @@ BROKERED_SANDBOX_EGRESS_HOSTS_ENV = "CAYU_CLOUD_SANDBOX_EGRESS_HOSTS"
 #: Optional: repositories the sandbox's git fetches with the Agent's brokered git credentials,
 #: ``host/path`` separated by commas or whitespace (``github.com/example/app.git``).
 BROKERED_SANDBOX_GIT_REPOSITORIES_ENV = "CAYU_CLOUD_SANDBOX_GIT_REPOSITORIES"
+#: Optional: private npm packages the sandbox reads with the Agent's brokered npm credentials,
+#: ``host/@scope/name`` separated by commas or whitespace (``npm.pkg.github.com/@example/ui``).
+BROKERED_SANDBOX_NPM_PACKAGES_ENV = "CAYU_CLOUD_SANDBOX_NPM_PACKAGES"
 #: Lease length in seconds, 60 to 3600 (default 900).
 BROKERED_SANDBOX_LEASE_ENV = "CAYU_CLOUD_SANDBOX_LEASE_SECONDS"
 
@@ -882,6 +888,12 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     ``egress="allowlist"`` naming each host, or ``"public_web"``; name each
     repository the way the clone URL spells it.
 
+    ``npm_packages`` (``host/@scope/name``, such as
+    ``npm.pkg.github.com/@example/ui``) does the same for private npm packages
+    the sandbox installs: the token stays in Cloud's broker, which adds it to
+    reads of exactly those packages and refuses every other request to their
+    registry. Its egress terms are ``git_repositories``'.
+
     ``none`` and ``allowlist`` sandboxes can be admitted for
     ``ExecutionRequirements.untrusted()`` (``network_access="deny_by_default"``)
     when their record carries the guarantee items behind it; ``public_web``
@@ -998,6 +1010,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         egress: SandboxEgressMode,
         egress_hosts: Sequence[str] | None = None,
         git_repositories: Sequence[str] | None = None,
+        npm_packages: Sequence[str] | None = None,
         image: str = DEFAULT_IMAGE,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         labels: Mapping[str, str] | None = None,
@@ -1053,6 +1066,12 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         if git_repositories is not None:
             owned_repositories = validate_git_repositories(git_repositories)
             validate_git_egress(owned_repositories, egress, owned_hosts)
+        owned_packages = None
+        if npm_packages is not None:
+            owned_packages = validate_npm_packages(npm_packages)
+            validate_npm_egress(
+                owned_packages, egress, owned_hosts, git_repositories=owned_repositories
+            )
         if type(image) is not str or not image.strip():
             raise ValueError("image must name a sandbox catalog entry.")
         # Without explicit limits, the largest file follows what each sandbox's
@@ -1113,6 +1132,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.egress_hosts: tuple[str, ...] | None = owned_hosts
         #: The canonical repositories fetched with brokered git credentials, or ``None``.
         self.git_repositories: tuple[str, ...] | None = owned_repositories
+        #: The canonical packages read with brokered npm credentials, or ``None``.
+        self.npm_packages: tuple[str, ...] | None = owned_packages
         self.image = image
         self.lease_seconds = validate_lease_seconds(lease_seconds)
         self.labels = validate_labels(labels or {})
@@ -1185,6 +1206,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             "egress": self.egress,
             "egress_hosts": self.egress_hosts,
             "git_repositories": self.git_repositories,
+            "npm_packages": self.npm_packages,
             "image": self.image,
             "lease_seconds": self.lease_seconds,
             "labels": dict(self.labels),
@@ -1321,6 +1343,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             egress=mode,
             egress_hosts=hosts,
             git_repositories=_env_list(env, BROKERED_SANDBOX_GIT_REPOSITORIES_ENV),
+            npm_packages=_env_list(env, BROKERED_SANDBOX_NPM_PACKAGES_ENV),
             image=env.get(BROKERED_SANDBOX_IMAGE_ENV, "").strip() or DEFAULT_IMAGE,
             lease_seconds=lease_seconds,
             **options,
@@ -1361,8 +1384,9 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                         self.egress,
                         # Only allowlist names hosts; the other modes keep their fingerprint.
                         *(() if self.egress_hosts is None else self.egress_hosts),
-                        # Likewise, only a factory with git repositories names them.
+                        # Likewise, only a factory with git repositories or npm packages names them.
                         *(() if self.git_repositories is None else ("git", *self.git_repositories)),
+                        *(() if self.npm_packages is None else ("npm", *self.npm_packages)),
                     )
                 ).encode()
             ).hexdigest()
@@ -1408,7 +1432,11 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         installer = None
         if profile is not None and profile.dependency_mode == "repository_locks":
             # The sandbox installs whatever the source locks, so no source is stale.
-            installer = CodingDependencyInstaller(profile, timeout_s=self.setup_command_timeout_s)
+            installer = CodingDependencyInstaller(
+                profile,
+                timeout_s=self.setup_command_timeout_s,
+                npm_packages=self.npm_packages or (),
+            )
         elif profile is not None:
             # Like Docker: a stale source fails before any sandbox is allocated.
             verify_local_coding_toolchain_dependencies(profile, self.source_workspace.root)
@@ -1804,6 +1832,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             egress_mode=self.egress,
             egress_hosts=self.egress_hosts,
             git_repositories=self.git_repositories,
+            npm_packages=self.npm_packages,
             lease_seconds=self.lease_seconds,
             labels=labels,
             queue_seconds=self.queue_seconds,
@@ -2214,6 +2243,8 @@ def _configuration_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory)
         material["egress_hosts"] = list(factory.egress_hosts)
     if factory.git_repositories is not None:
         material["git_repositories"] = list(factory.git_repositories)
+    if factory.npm_packages is not None:
+        material["npm_packages"] = list(factory.npm_packages)
     if factory.memory_mib is not None:
         # Left out when not asked for, so such a factory keeps its earlier fingerprint.
         material["memory_mib"] = factory.memory_mib
@@ -2260,6 +2291,7 @@ def _sandbox_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory) -> st
         "git_repositories": (
             None if factory.git_repositories is None else list(factory.git_repositories)
         ),
+        "npm_packages": None if factory.npm_packages is None else list(factory.npm_packages),
         "lease_seconds": factory.lease_seconds,
         "renew_every_s": factory.renew_every_s,
         "setup_commands_sha256": setup_commands_sha256(factory.setup_commands),
@@ -2303,6 +2335,11 @@ class BrokeredCodingBackendOptions:
     reuse: BrokeredSandboxReuse | None = None
     #: The memory each sandbox asks for, in MiB (see the factory); ``None`` leaves it to Cloud.
     memory_mib: int | None = None
+    #: Private npm packages a ``repository_locks`` install reads with the Agent's credentials
+    #: in Cloud, ``host/@scope/name`` (see the factory); ``None`` when it needs none. An
+    #: image-bound profile installs nothing and ignores it, since one process, with one
+    #: ``CAYU_CLOUD_SANDBOX_NPM_PACKAGES``, may build a backend for each kind.
+    npm_packages: Sequence[str] | None = None
 
     def __post_init__(self) -> None:
         if type(self.image) is not str or not self.image.strip():
@@ -2314,12 +2351,15 @@ class BrokeredCodingBackendOptions:
             raise TypeError("git_baseline must be a bool.")
         validate_queue_seconds(self.queue_seconds)
         validate_memory_mib(self.memory_mib)
+        if self.npm_packages is not None:
+            object.__setattr__(self, "npm_packages", validate_npm_packages(self.npm_packages))
         if self.reuse is not None and type(self.reuse) is not BrokeredSandboxReuse:
             raise TypeError("reuse must be a BrokeredSandboxReuse or None.")
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> BrokeredCodingBackendOptions:
-        """Read ``CAYU_CLOUD_SANDBOX_IMAGE`` and ``CAYU_CLOUD_SANDBOX_LEASE_SECONDS``.
+        """Read ``CAYU_CLOUD_SANDBOX_IMAGE``, ``CAYU_CLOUD_SANDBOX_LEASE_SECONDS`` and
+        ``CAYU_CLOUD_SANDBOX_NPM_PACKAGES``.
 
         ``CAYU_CLOUD_SANDBOX_EGRESS``, when set, must be ``none``, and
         ``CAYU_CLOUD_SANDBOX_EGRESS_HOSTS`` must be unset: the toolchain prohibits
@@ -2351,6 +2391,7 @@ class BrokeredCodingBackendOptions:
         return cls(
             image=env.get(BROKERED_SANDBOX_IMAGE_ENV, "").strip() or DEFAULT_IMAGE,
             lease_seconds=lease_seconds,
+            npm_packages=_env_list(env, BROKERED_SANDBOX_NPM_PACKAGES_ENV),
         )
 
 
@@ -2410,6 +2451,10 @@ def brokered_coding_backend(context: Any) -> Any:
         )
     egress: SandboxEgressMode = "allowlist" if repository_locks else "none"
     egress_hosts = profile.registry_hosts if repository_locks else None
+    npm_packages = None
+    if repository_locks and options.npm_packages is not None:
+        npm_packages = tuple(options.npm_packages)
+        validate_npm_egress(npm_packages, egress, egress_hosts)
     _brokered_toolchain_profile(
         profile,
         egress=egress,
@@ -2447,6 +2492,7 @@ def brokered_coding_backend(context: Any) -> Any:
             toolchain_profile=profile,
             queue_seconds=options.queue_seconds,
             memory_mib=options.memory_mib,
+            npm_packages=npm_packages,
             reuse=options.reuse,
             knowledge_store=knowledge_store,
             knowledge_access_scope=knowledge_access_scope,
