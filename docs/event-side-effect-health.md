@@ -43,6 +43,14 @@ On SQLite and PostgreSQL a claim can still commit after its caller stopped waiti
 for example when the disk is slow. The store then returns the delivery to `pending` and
 counts no attempt.
 
+`CayuApp.recover_persisted_event_side_effects()`, and with it the server, claims an
+event again when its claim took longer than a second: after the other events of the
+sweep, and for as long as the store itself allows (on SQLite its busy timeout). If the
+store still can't, the call raises the store's error. Events that it delivered before
+stay delivered, and the others can still be claimed; the server counts a failed sweep
+and tries again at its next interval. The short sweep that ends a run or a resolution
+leaves such an event to a later sweep, so that it doesn't hold up the caller.
+
 A claim timeout leaves the durable record available for a later recovery sweep;
 it does not mean the original model or tool operation must run again. A timeout
 for the same event again on this process, a recovery exception,

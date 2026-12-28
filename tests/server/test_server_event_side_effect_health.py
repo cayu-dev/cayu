@@ -5,8 +5,13 @@ import asyncio
 from fastapi.testclient import TestClient
 
 from cayu.applications import CayuApp
+from cayu.events import Event
+from cayu.runtime import _event_writer
 from cayu.server import BasicAuth, DashboardConfig, ServerConfig, create_server
 from cayu.server._event_side_effect_health import EventSideEffectRecoveryLoop
+from cayu.sessions.memory import InMemorySessionStore
+from cayu.sessions.records import SessionIdentity
+from cayu.sessions.requests import RunRequest
 
 
 def test_operational_health_requires_auth_and_is_read_only():
@@ -156,3 +161,41 @@ def test_saturation_counter_survives_drain_idle_and_failure(monkeypatch):
         )
 
     asyncio.run(run())
+
+
+def test_a_store_that_gives_up_on_a_claim_fails_the_sweep_once(monkeypatch):
+    """The sweep waits for its next interval, though the event can be claimed at once."""
+    import cayu.server as module
+
+    async def run():
+        store = InMemorySessionStore()
+        await store.create(
+            RunRequest(session_id="slow", agent_name="agent", messages=[]),
+            identity=SessionIdentity(provider_name="test", model="test"),
+        )
+        await store.append_event("slow", Event(type="custom.wake", session_id="slow"))
+        claims = 0
+
+        async def give_up(**_kwargs):
+            nonlocal claims
+            claims += 1
+            if claims == 1:
+                await asyncio.Event().wait()
+            raise TimeoutError("the store gave up")
+
+        monkeypatch.setattr(
+            _event_writer, "_PERSISTED_SIDE_EFFECT_RECOVERY_CLAIM_TIMEOUT_SECONDS", 0.05
+        )
+        monkeypatch.setattr(store, "claim_persisted_event_side_effect", give_up)
+        app = CayuApp(session_store=store, enable_logging=False)
+        status = EventSideEffectRecoveryLoop(interval_seconds=30, batch_limit=100)
+        await module._recover_persisted_event_side_effects_during_startup(
+            app, timeout_s=30, status=status
+        )
+        assert claims == 2
+        assert (status.sweep_attempts, status.sweep_failures, status.sweep_successes) == (1, 1, 0)
+        assert status.consecutive_failures == 1
+        assert await store.list_persisted_event_side_effect_deliveries(claimable_only=True)
+        await app.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 60))

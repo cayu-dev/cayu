@@ -7924,8 +7924,12 @@ class CayuApp(
         Delivery is at-least-once and returns only events whose configured
         budget and sink side effects completed during this sweep. Failed and
         dead-lettered deliveries remain inspectable through ``session_store``.
+        An event whose claim is slow is claimed again after the others, so an
+        empty result doesn't hide it; if the store still can't, its error is raised.
         """
-        return await self._event_writer.recover_persisted_side_effects(limit=limit)
+        return await self._event_writer.recover_persisted_side_effects(
+            limit=limit, finish_slow_claims=True
+        )
 
     @_admitted_entrance
     @execution_owned_by("recovery")

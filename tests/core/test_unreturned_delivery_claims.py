@@ -3,16 +3,19 @@
 import asyncio
 import os
 import socket
+import sqlite3
 from uuid import uuid4
 
 import psycopg
 import pytest
 
 import cayu.runtime._event_writer as event_writer_module
+from cayu.applications import CayuApp
 from cayu.budgets.base import InMemoryBudgetStore
 from cayu.events import Event
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.sessions.event_delivery import PersistedEventSideEffectStatus
+from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import RunRequest
 from cayu.storage import _postgres_event_delivery as delivery_ops
@@ -176,6 +179,68 @@ def test_a_store_that_closes_first_gives_back_a_cancelled_claim(
         assert (returned.status, returned.attempts) == (PersistedEventSideEffectStatus.PENDING, 0)
 
     asyncio.run(_with_pending_delivery(backend, tmp_path, request, check))
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [None, sqlite3.OperationalError("database is locked"), TimeoutError("the store gave up")],
+    ids=["delivered", "store-error", "store-timeout"],
+)
+def test_one_recovery_call_comes_back_to_a_slow_claim(refusal, monkeypatch, caplog) -> None:
+    """After the others, and with the store's own error if it still can't."""
+
+    async def scenario() -> None:
+        # Without a disk, only the claim that never answers can be slow.
+        store = InMemorySessionStore()
+        await store.create(
+            RunRequest(session_id="slow", agent_name="agent", messages=[]),
+            identity=SessionIdentity(provider_name="test", model="test"),
+        )
+        first, second, other = (Event(type="custom.wake", session_id="slow") for _ in range(3))
+        await store.append_events("slow", [first, second, other])
+        claim, claimed = store.claim_persisted_event_side_effect, []
+
+        async def claim_slowly(**kwargs):
+            event_id = kwargs["event_id"]
+            claimed.append(event_id)
+            if event_id != other.id and claimed.count(event_id) == 1:
+                await asyncio.Event().wait()
+            if refusal is not None and claimed.count(first.id) == 2:
+                raise refusal
+            return await claim(**kwargs)
+
+        monkeypatch.setattr(store, "claim_persisted_event_side_effect", claim_slowly)
+        app = CayuApp(session_store=store, enable_logging=False)
+        if refusal is None:
+            delivered = await app.recover_persisted_event_side_effects()
+            assert [event.id for event in delivered] == [
+                "cayu_event_3",
+                "cayu_event_1",
+                "cayu_event_2",
+            ]
+            assert claimed == [first.id, second.id, other.id, first.id, second.id]
+            assert "recovered=3 pending=0 skipped=0 claim_timeouts=2" in caplog.text
+        else:
+            with pytest.raises(type(refusal), match=str(refusal)):
+                await app.recover_persisted_event_side_effects()
+            assert claimed == [first.id, second.id, other.id, first.id]
+            # What was delivered stays so, and the rest can be claimed, also what came after.
+            left = await store.list_persisted_event_side_effect_deliveries(claimable_only=True)
+            assert [(item.event_id, item.attempts) for item in left] == [
+                (first.id, 0),
+                (second.id, 0),
+            ]
+            assert "recovered=1 pending=2 skipped=0 claim_timeouts=2; inspect" in caplog.text
+            monkeypatch.setattr(store, "claim_persisted_event_side_effect", claim)
+            again = await app.recover_persisted_event_side_effects()
+            assert [event.id for event in again] == ["cayu_event_1", "cayu_event_2"]
+        await app.aclose()
+
+    monkeypatch.setattr(
+        event_writer_module, "_PERSISTED_SIDE_EFFECT_RECOVERY_CLAIM_TIMEOUT_SECONDS", 0.05
+    )
+    caplog.set_level("INFO", logger="cayu.runtime._event_writer")
+    asyncio.run(asyncio.wait_for(scenario(), 60))
 
 
 async def _until(condition) -> None:

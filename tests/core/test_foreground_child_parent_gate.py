@@ -1,10 +1,12 @@
 """A resolved parent gate may itself dispatch a child that needs a human."""
 
 import asyncio
+import logging
 import os
 import select
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -238,7 +240,22 @@ def _run_case(
 
                 app._runtime_session_store.publish_runtime_publication = stop_after_close
             if phase == "recover-close":
-                await app.recover_persisted_event_side_effects()
+                started = time.monotonic()
+                recovered = await app.recover_persisted_event_side_effects()
+                took = time.monotonic() - started
+                parent = await store.load("parent")
+                if parent.status not in {"interrupted", "completed"}:
+                    # The child's end didn't reach the parent: say how far the recovery got.
+                    unfinished = [
+                        (d.session_id, d.event_sequence, d.status.value, d.attempts, d.last_error)
+                        for d in await store.list_persisted_event_side_effect_deliveries(limit=100)
+                        if d.status.value != "delivered"
+                    ]
+                    pytest.fail(
+                        f"parent is {parent.status} after a recovery of {took:.2f} s that "
+                        f"delivered {[(e.session_id, str(e.type)) for e in recovered]}; "
+                        f"unfinished: {unfinished}"
+                    )
             else:
                 if change_policy:
                     loop_policies[0].version = "replacement"
@@ -548,6 +565,9 @@ def _crash_case(tmp_path, parent_gate, child_gate, boundary, *, child_count=1, p
 
 if __name__ == "__main__":
     phase = sys.argv[5]
+    if phase.startswith("recover"):
+        # A recovery reports the deliveries it puts off at this level.
+        logging.basicConfig(level=logging.INFO)
     policy = int(sys.argv[7])
     _run_case(
         Path(sys.argv[1]),

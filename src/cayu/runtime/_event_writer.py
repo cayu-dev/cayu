@@ -510,8 +510,17 @@ class RuntimeEventWriter:
             raise RuntimeError("First event delivery returned conflicting claim authority.")
         await self._deliver_persisted_side_effect_claim(claim)
 
-    async def recover_persisted_side_effects(self, *, limit: int = 100) -> list[Event]:
-        """Deliver a bounded batch of committed event side effects after a crash."""
+    async def recover_persisted_side_effects(
+        self, *, limit: int = 100, finish_slow_claims: bool = False
+    ) -> list[Event]:
+        """Deliver a bounded batch of committed event side effects after a crash.
+
+        A claim that takes longer than a second gives way to the other events. With
+        ``finish_slow_claims`` it is made again after them, for as long as the store itself
+        allows, and any error of the store, its own timeout too, ends the sweep and reaches
+        the caller. What wasn't claimed by then stays claimable. Without it a later sweep
+        retries.
+        """
 
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000.")
@@ -551,24 +560,43 @@ class RuntimeEventWriter:
         for identity, timed_out_at in tuple(self._recovery_claim_timeouts.items()):
             if now - timed_out_at >= _RECOVERY_TIMEOUT_MEMORY_TTL_SECONDS:
                 self._recovery_claim_timeouts.pop(identity, None)
-        for candidate in candidates:
+        # A claim that was too slow is added again at the end, without this limit.
+        attempts: list[tuple[PersistedEventSideEffectDelivery, float | None]] = [
+            (candidate, _PERSISTED_SIDE_EFFECT_RECOVERY_CLAIM_TIMEOUT_SECONDS)
+            for candidate in candidates
+        ]
+        for candidate, claim_limit in attempts:
             identity = (candidate.session_id, candidate.event_id)
             summary = summaries.setdefault(candidate.session_id, _SideEffectRecoverySummary())
+            claim_timeout = asyncio.timeout(claim_limit)
             try:
-                async with asyncio.timeout(_PERSISTED_SIDE_EFFECT_RECOVERY_CLAIM_TIMEOUT_SECONDS):
+                async with claim_timeout:
                     claim = await self._session_store.claim_persisted_event_side_effect(
                         session_id=candidate.session_id,
                         event_id=candidate.event_id,
                     )
-            except TimeoutError:
+            except Exception as exc:
+                if not isinstance(exc, TimeoutError) or (
+                    finish_slow_claims and not claim_timeout.expired()
+                ):
+                    # The store's own error, or its own time limit: it ends the sweep.
+                    summary.pending += claim_limit is not None
+                    summary.needs_attention = True
+                    self._log_recovery_batches(summaries)
+                    raise
                 summary.pending += 1
                 summary.claim_timeouts += 1
+                if finish_slow_claims:
+                    attempts.append((candidate, None))
+                    continue
                 summary.needs_attention |= identity in self._recovery_claim_timeouts
                 self._recovery_claim_timeouts.pop(identity, None)
                 self._recovery_claim_timeouts[identity] = asyncio.get_running_loop().time()
                 while len(self._recovery_claim_timeouts) > _RECOVERY_TIMEOUT_MEMORY_LIMIT:
                     self._recovery_claim_timeouts.pop(next(iter(self._recovery_claim_timeouts)))
                 continue
+            if claim_limit is None:
+                summary.pending -= 1
             if claim is None:
                 # Another worker may have claimed or delivered this candidate.
                 summary.skipped += 1
@@ -607,6 +635,10 @@ class RuntimeEventWriter:
             else:
                 summary.pending += 1
                 summary.needs_attention |= candidate.status is PersistedEventSideEffectStatus.FAILED
+        self._log_recovery_batches(summaries)
+        return recovered
+
+    def _log_recovery_batches(self, summaries: dict[str, _SideEffectRecoverySummary]) -> None:
         for session_id, summary in summaries.items():
             public_session_id = session_id
             if self._secret_redactor.redact_text(session_id) != session_id:
@@ -627,7 +659,6 @@ class RuntimeEventWriter:
                 summary.claim_timeouts,
                 "; inspect event-side-effect health" if summary.needs_attention else "",
             )
-        return recovered
 
     async def _deliver_persisted_side_effect_claim(
         self,
