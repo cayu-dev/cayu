@@ -357,10 +357,26 @@ def test_what_the_browser_tests_are_answered(serve) -> None:
             ("unavailable", "Send it", {"decision": "approve"}),
         ):
             item = wait(text)
+            path = f"/app/resources/inbox/{item['id']}"
             stop(item)
+            if name == "unavailable":
+                # Stopping the conversation dismissed it. Only while that can't be read does
+                # nothing say what became of it.
+                conflict = settle(item, **decision).json()["detail"]
+                assert conflict["code"] == "already_settled"
+                assert conflict["item"]["settlement"]["decision"] == "dismiss"
+                store = serve.state.app.session_store
+                query = store.query_events
+
+                async def without_the_stop(asked):
+                    records = await query(asked)
+                    return [r for r in records if r.event.payload.get("reason") != "Stopped."]
+
+                store.query_events = without_the_stop
             refused(name, settle(item, **decision), name)
-            recorded["states"][name] = read(f"/app/resources/inbox/{item['id']}")
+            recorded["states"][name] = read(path)
             assert recorded["states"][name]["status"] == name
+        store.query_events = query
         updated = wait("Send it")
     serve.state.version = "2"
     with serve("--identity-proxy", "--as", "carol", "--org", "acme") as client:

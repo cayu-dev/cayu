@@ -264,13 +264,16 @@ Pass `HumanAttentionReceiver(url=..., token=...)` to name a receiver in code.
 | --- | --- |
 | `active` | The exact incarnation-bound pending action is currently queryable; inspect again before deciding |
 | `resolved` | Exact user-input/approval closure or matching definite manual-recovery evidence (including an operator-confirmed failed outcome); suppress future reminders |
-| `cancelled` | Confirmed denied approval or blocked manual recovery; no execution grant is implied |
+| `cancelled` | Confirmed denied approval, an approval whose session was closed or stopped before anybody decided, or blocked manual recovery; no execution grant is implied |
 | `superseded` | Runtime's exact user-input supersession evidence, including an operator interruption; it is not an answer |
 | `expired` | Runtime committed approval expiry and closure; the consumer did not invent a deadline |
 | `unavailable` | Read failed, incarnation/session changed, query incomplete, or terminal evidence is absent; preserve and retry |
 
-The inspector bounds terminal-event inspection at 100 records and returns
-`unavailable` when that bound prevents proof. It does not expose receipt bodies or
+The inspector looks for what ended the pause among at most 100 terminal events and returns
+`unavailable` when that bound prevents proof. For an approval it then reads the
+decision events between the request and that ending, 100 at a time, up to the
+approval's own. If none is there, it reads those before the request, because a
+request can pause again after its decision. It does not expose receipt bodies or
 source events. User-input closure and supersession use the existing exact durable
 receipts/evidence. A committed manual-recovery failure resolves the attention
 request even though the tool failed. Synthetic failures marked outcome-unknown or requiring manual

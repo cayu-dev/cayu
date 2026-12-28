@@ -68,8 +68,12 @@ async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
     events = await _public_events(app, session_id)
     outcome = ToolCallProposalOutcome.from_events(events)
     pending = outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
-    if outcome.status is not ToolCallProposalStatus.UNSETTLED and (
-        outcome.abandoned or session.status is SessionStatus.COMPLETED
+    # Who denied it is in the record, when the denial's own event isn't written yet.
+    unnamed = outcome.status is ToolCallProposalStatus.DENIED and outcome.decided_at is None
+    if (
+        outcome.status is not ToolCallProposalStatus.UNSETTLED
+        and not unnamed
+        and (outcome.abandoned or session.status is SessionStatus.COMPLETED)
     ):
         # The events tell all of it: what a settled call ordinarily reads as.
         return outcome

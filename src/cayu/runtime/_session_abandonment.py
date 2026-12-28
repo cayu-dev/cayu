@@ -10,6 +10,7 @@ from uuid import UUID, uuid5
 
 from cayu._application_provider_registry import ProviderNotRegistered
 from cayu._validation import copy_durable_metadata
+from cayu.approvals._recorded_decision import CLOSED_APPROVAL_DECISION_FIELD
 from cayu.approvals.actors import ResolutionActor, resolution_actor_payload
 from cayu.approvals.user_input import (
     PENDING_USER_INPUT_CHECKPOINT_KEY,
@@ -142,6 +143,7 @@ def abandoned_session_record(
     published_tool_calls: list[dict[str, str]] | None = None,
     denied_approval: dict[str, Any] | None = None,
     closed: dict[str, Any] | None = None,
+    approval_decision: dict[str, Any] | None = None,
     model_call: dict[str, Any] | None = None,
     provider_operation_disposition: dict[str, Any] | None = None,
     after_failure: dict[str, str] | None = None,
@@ -169,6 +171,11 @@ def abandoned_session_record(
     if closed is not None:
         # A person closed the session while it waited; names what it waited on.
         record["closed"] = closed
+    if approval_decision is not None:
+        # Somebody had decided the approval that ``closed`` names, and nothing had
+        # published that yet. Beside it, because an earlier release refuses a field it
+        # doesn't know inside ``closed``.
+        record[CLOSED_APPROVAL_DECISION_FIELD] = approval_decision
     if model_call is not None:
         # The model call the lost run was making, abandoned with it: its stage and
         # purpose, whether it reached the provider, and how it settled (``outcome``:
@@ -238,6 +245,7 @@ def abandoned_session_from_checkpoint(
         )
         or ("denied_approval" in record and not _valid_denied_approval(record["denied_approval"]))
         or ("closed" in record and not _valid_closed(record["closed"]))
+        or type(record.get(CLOSED_APPROVAL_DECISION_FIELD, {})) is not dict
         or ("model_call" in record and not _valid_model_call(record["model_call"]))
         or (
             "provider_operation_disposition" in record
@@ -399,6 +407,9 @@ def abandoned_session_failure_payload(record: dict[str, Any]) -> dict[str, Any]:
             "reason": record["reason"],
             "metadata": copy_durable_metadata(record["metadata"]),
             **record["closed"],
+            **{
+                key: dict(record[key]) for key in (CLOSED_APPROVAL_DECISION_FIELD,) if key in record
+            },
             "tool_effect_outcome_unknown": [dict(call) for call in record["unknown_tool_calls"]],
             **_model_call_payload(record),
             "recovered": True,

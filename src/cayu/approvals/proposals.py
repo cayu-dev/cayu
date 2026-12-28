@@ -34,6 +34,12 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from cayu._validation import copy_durable_json_object
+from cayu.approvals._recorded_decision import (
+    ApprovalDecision,
+    approval_ended_with_session,
+    closed_approval_decision,
+    recorded_approval_decision,
+)
 from cayu.approvals.actors import ResolutionActor
 from cayu.events import Event, EventType
 from cayu.messages import TextPart
@@ -98,6 +104,11 @@ _TERMINAL_STATUS: dict[str, ToolCallProposalStatus] = {
 
 # What a session's own ending explains; any other status is the call's own.
 _NOT_SETTLED = frozenset({ToolCallProposalStatus.UNSETTLED, ToolCallProposalStatus.CLOSED})
+# A call whose session was closed before its own event said that it was turned down.
+_TURNED_DOWN: dict[ApprovalDecision | None, ToolCallProposalStatus] = {
+    "denied": ToolCallProposalStatus.DENIED,
+    "expired": ToolCallProposalStatus.EXPIRED,
+}
 _DECISION_EVENTS = frozenset(
     {
         EventType.TOOL_CALL_APPROVED,
@@ -120,7 +131,7 @@ def _actor(value: object) -> ResolutionActor | None:
 def _decision_reason(event: Event) -> str | None:
     """The reason a person gave with the decision. An expiry's reason is Cayu's own."""
 
-    if event.type == EventType.TOOL_CALL_APPROVAL_EXPIRED or event.payload.get("expired") is True:
+    if recorded_approval_decision(event) == "expired":
         return None
     reason = event.payload.get("reason")
     return reason if type(reason) is str else None
@@ -134,12 +145,15 @@ def _decision(event: Event) -> dict[str, Any]:
     }
 
 
-def _records_a_decision(event: Event) -> bool:
-    """Whether the session continued to carry out a decision on the call's approval."""
+def _closed_decision(closed: dict[str, Any]) -> dict[str, Any]:
+    """The same, of a decision that only the close tells."""
 
-    return event.type == EventType.SESSION_RESUMED and (
-        type(event.payload.get("approval_id")) is str and type(event.payload.get("decision")) is str
-    )
+    decided_at, reason = closed.get("decided_at"), closed.get("reason")
+    return {
+        "decided_by": _actor(closed.get("resolved_by")),
+        "decided_at": datetime.fromisoformat(decided_at) if type(decided_at) is str else None,
+        "decision_reason": reason if type(reason) is str else None,
+    }
 
 
 def _is_deliberate_close(payload: Mapping[str, Any]) -> bool:
@@ -158,7 +172,8 @@ class ToolCallProposalOutcome(BaseModel):
 
     ``decided_by`` and ``decided_at`` say who answered the approval and when, on an
     approved call too, whatever became of it. An expiry is decided by a ``SYSTEM``
-    actor. ``decided_by`` is ``None`` when the decision named nobody. ``decision_reason``
+    actor. ``decided_by`` is ``None`` when the decision named nobody, and all of them are
+    when a denial ended the session and its own event isn't stored. ``decision_reason``
     is the reason a person gave with the approval or denial, when the event has it; it stays
     beside the ``reason`` of a call that was approved and then failed. An ``unsettled``
     call with ``decided_at`` was answered, and stopped before the answer was carried out
@@ -224,6 +239,10 @@ class ToolCallProposalOutcome(BaseModel):
         fields: dict[str, Any] = {}
         session_error: str | None = None
         started = False
+        # What was decided on the approval that the call last waited for, by whichever
+        # event says so first, and who decided it.
+        decided: ApprovalDecision | None = None
+        decision_fields: dict[str, Any] = {}
         # What the session's latest failure says, until a later call event supersedes it.
         ending: dict[str, Any] = {}
         for event in events:
@@ -238,7 +257,13 @@ class ToolCallProposalOutcome(BaseModel):
                 if status is ToolCallProposalStatus.PENDING_APPROVAL:
                     # A failed (for example closed) session no longer waits
                     # for anyone, so nobody can answer its approval.
-                    status = ToolCallProposalStatus.UNSETTLED
+                    # A close says below what was decided before it.
+                    status = (
+                        ToolCallProposalStatus.UNSETTLED
+                        if approval_ended_with_session(event) is not None
+                        or recorded_approval_decision(event) is None
+                        else ToolCallProposalStatus.DENIED
+                    )
                 ending = {"abandoned": payload.get("abandoned") is True}
                 if status in _NOT_SETTLED and _is_deliberate_close(payload):
                     metadata = payload.get("metadata")
@@ -248,8 +273,14 @@ class ToolCallProposalOutcome(BaseModel):
                     reason = close.get("reason")
                     if type(reason) is str:
                         session_error = reason
+                    if decided is None and (told := closed_approval_decision(event)) is not None:
+                        decided, decision_fields = told["decision"], _closed_decision(told)
+                    fields.update(decision_fields)
                     if not started and not payload.get("tool_effect_outcome_unknown"):
-                        status = ToolCallProposalStatus.CLOSED
+                        # A call that was turned down would not have run without the close.
+                        status = _TURNED_DOWN.get(decided, ToolCallProposalStatus.CLOSED)
+                        if status is not ToolCallProposalStatus.CLOSED:
+                            fields["reason"] = decision_fields["decision_reason"]
                 continue
             waits = status is ToolCallProposalStatus.PENDING_APPROVAL
             if (
@@ -260,23 +291,23 @@ class ToolCallProposalOutcome(BaseModel):
                 # Someone stopped the session, which ended the approval with it.
                 status = ToolCallProposalStatus.UNSETTLED
                 continue
-            if waits and _records_a_decision(event):
+            decision = recorded_approval_decision(event)
+            if waits and decision is not None and event.type == EventType.SESSION_RESUMED:
                 # The call's own events follow; a run limit can stop them from coming.
                 status = ToolCallProposalStatus.UNSETTLED
-                if payload.get("expired") is not True:
-                    fields.update(_decision(event))
+                decided, decision_fields = decision, _decision(event)
+                if decision != "expired":
+                    fields.update(decision_fields)
                 continue
             if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED:
                 status = ToolCallProposalStatus.PENDING_APPROVAL
+                decided, decision_fields = None, {}
                 # A call asked about again has no answer yet.
                 for name in _decision(event):
                     fields.pop(name, None)
             elif terminal is not None:
                 # Expiry closes the round with a denial marked expired.
-                expired = event.type == EventType.TOOL_CALL_APPROVAL_DENIED and (
-                    payload.get("expired") is True
-                )
-                status = ToolCallProposalStatus.EXPIRED if expired else terminal
+                status = ToolCallProposalStatus.EXPIRED if decision == "expired" else terminal
                 result = payload.get("result")
                 if type(result) is dict:
                     fields["result"] = ToolResult.model_validate(result)

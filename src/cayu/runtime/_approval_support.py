@@ -12,6 +12,7 @@ from cayu._validation import (
     copy_durable_metadata,
     copy_durable_record,
 )
+from cayu.approvals._recorded_decision import ApprovalDecision
 from cayu.approvals.actors import expiry_resolution_actor, recovery_resolution_actor
 from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_METADATA_KEY
 from cayu.approvals.revisions import (
@@ -1158,6 +1159,49 @@ def decided_too_late(
 
     decided_at = None if intent is None else intent.pause_resolved_at
     return pending_approval_expired(approval, decided_at or now)
+
+
+def claimed_approval_decision(
+    approval: PendingToolApproval,
+    intent: pending_approval_reader.ApprovalResolutionIntent,
+    now: datetime,
+) -> ApprovalDecision:
+    """What the stored decision on ``approval`` says, before any event does."""
+
+    if decided_too_late(approval, intent, now):
+        return "expired"
+    return "approved" if intent.decision is ToolApprovalDecision.APPROVE else "denied"
+
+
+def claimed_decision_record(
+    approval: PendingToolApproval, checkpoint: dict[str, Any] | None, now: datetime
+) -> dict[str, Any] | None:
+    """The stored decision on ``approval`` for the close that ends it, if there is one."""
+
+    intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(checkpoint)
+    if intent is None:
+        return None
+    decision = claimed_approval_decision(approval, intent, now)
+    # Kept redacted beside the decision. A decision stored without it names nobody.
+    stored = (checkpoint or {}).get(
+        pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY
+    )
+    request = stored.get("request") if type(stored) is dict else None
+    request = request if type(request) is dict else {}
+    actor = request.get("resolved_by")
+    if type(actor) is dict:
+        # Events never carry an actor's claims, which are kept empty here anyway.
+        actor = {key: value for key, value in actor.items() if key != "claims"}
+    expired = decision == "expired"
+    return {
+        "decision": decision,
+        "decided_at": (
+            None if intent.pause_resolved_at is None else intent.pause_resolved_at.isoformat()
+        ),
+        "resolved_by": (resolution_actor_payload(expiry_resolution_actor()) if expired else actor),
+        "reason": None if expired else request.get("reason"),
+        "changed_by_approver": intent.approved_arguments is not None,
+    }
 
 
 def claim_stores_denial(

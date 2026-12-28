@@ -32,6 +32,13 @@ from cayu._application_provider_registry import ProviderNotRegistered
 from cayu._command_summary import merged_command_summary, stored_command_summary
 from cayu._event_schema import private_event_linkage_value
 from cayu._notice_details import shown_details
+from cayu.approvals._recorded_decision import (
+    APPROVAL_DECISION_EVENT_TYPES,
+    ApprovalDecision,
+    approval_ended_with_session,
+    closed_approval_decision,
+    recorded_approval_decision,
+)
 from cayu.approvals.actors import (
     RESOLUTION_DECISION_DIGEST_FIELD,
     ResolutionActor,
@@ -96,6 +103,7 @@ from cayu.runtime.human_attention import (
     AttentionKind,
     HumanAttentionReference,
     HumanAttentionRequest,
+    approval_decision_record,
     manual_recovery_settlement,
     observe_human_attention,
 )
@@ -225,6 +233,11 @@ _RESOLVED_DECISIONS: dict[str, InboxSettledDecision] = {
     "approval": "approve",
     "question": "answer",
     "recovery": "recover",
+}
+_APPROVAL_DECISIONS: dict[ApprovalDecision, InboxSettledDecision] = {
+    "approved": "approve",
+    "denied": "deny",
+    "expired": "expire",
 }
 # A pause is resolved once, so the resumption that claimed it is the first
 # matching one after the pause; a bounded scan finds it without reading history.
@@ -1303,13 +1316,9 @@ def inbox_operations(
             )
             if item.kind == "recovery"
             # A denial that ended its session after a profile change has no
-            # resumption; its denial event is the decision. Closing the session
-            # while it waited dismisses the item.
-            else (
-                EventType.SESSION_RESUMED,
-                EventType.TOOL_CALL_APPROVAL_DENIED,
-                EventType.SESSION_FAILED,
-            )
+            # resumption; its denial event is the decision. Closing or stopping the
+            # session while it waited dismisses the item.
+            else (*APPROVAL_DECISION_EVENT_TYPES, EventType.SESSION_INTERRUPTED)
             if item.kind == "approval"
             else (EventType.SESSION_RESUMED, EventType.SESSION_FAILED)
         )
@@ -1325,14 +1334,24 @@ def inbox_operations(
             for record in records:
                 payload = record.event.payload
                 decision: InboxSettledDecision | None = None
-                if record.event.type is EventType.SESSION_FAILED:
+                if item.kind == "approval":
+                    if payload.get("approval_id") == reference.action_id:
+                        recorded = recorded_approval_decision(record.event)
+                        decision = None if recorded is None else _APPROVAL_DECISIONS[recorded]
+                    if (
+                        decision is None
+                        and approval_ended_with_session(record.event) == reference.action_id
+                    ):
+                        # The request may have paused again after its decision.
+                        earlier = await approval_decision_record(
+                            session_store, reference, after=None, before=reference.source_sequence
+                        )
+                        if earlier is not None:
+                            return earlier[0], _APPROVAL_DECISIONS[earlier[1]]
+                        decision = "dismiss"
+                elif record.event.type is EventType.SESSION_FAILED:
                     if abandonment_settles(payload, reference):
                         decision = "dismiss"
-                elif item.kind == "approval" and payload.get("approval_id") == reference.action_id:
-                    if payload.get("expired") is True:
-                        decision = "expire"
-                    else:
-                        decision = "approve" if payload.get("decision") == "approve" else "deny"
                 elif (
                     item.kind == "question"
                     and payload.get("input_id") == reference.action_id
@@ -1359,13 +1378,31 @@ def inbox_operations(
             return await failed_round_dismissal(item) if item.kind == "recovery" else None
         record, decision = claimed
         attribution = record.event.payload
-        if record.event.type is EventType.SESSION_FAILED:
+        decider = "resolved_by"
+        decided_at = record.event.timestamp
+        closed = closed_approval_decision(record.event) if item.kind == "approval" else None
+        if record.event.type is EventType.SESSION_INTERRUPTED:
+            decider = "requested_by"
+        elif closed is not None:
+            # Decided before the close, by somebody whose decision no other event names.
+            attribution = closed
+            if type(closed.get("decided_at")) is str:
+                decided_at = datetime.fromisoformat(closed["decided_at"])
+        elif record.event.type is EventType.SESSION_FAILED and decision == "deny":
+            # The denial ended its session, and its own event was never written.
+            attribution = (
+                stranded_approval_denial(
+                    await session_store.load_checkpoint(item.session.id), item.reference.action_id
+                )
+                or {}
+            )
+        elif record.event.type is EventType.SESSION_FAILED:
             metadata = attribution.get("metadata")
             attribution = metadata if isinstance(metadata, dict) else {}
         return InboxSettlement(
             decision=decision,
-            decided_by=_decider(cayu_app.redact_json(attribution.get("resolved_by"))),
-            decided_at=record.event.timestamp,
+            decided_by=_decider(cayu_app.redact_json(attribution.get(decider))),
+            decided_at=decided_at,
             reason=cayu_app.redact_json(attribution.get("reason"))
             if type(attribution.get("reason")) is str
             else None,

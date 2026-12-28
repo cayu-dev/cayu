@@ -2301,6 +2301,8 @@ A close and a decision are fenced by the session's checkpoint, so one of them wi
 
 The outcome's `decided_by` and `decided_at` come from the latest `tool.call.approved`, `tool.call.approval_denied` or `tool.call.approval_expired` event: its `resolved_by` (subject, tenant and source, never claims) and its time. They stay set whatever an approved call came to, and an expiry names the runtime's `system` actor. A session that `close_session` ended before the call settled sets `closed_by`, `closed_at` and the close's own `reason`; the status is `closed` when the call had not started and no tool outcome is unknown, and `unsettled` otherwise, because the call may have had its effect. `abandoned` is true when the session ended without finishing its work and is never continued. For a call that still waits, `read_tool_call_proposal` (not `from_events`) compares the session's stored execution profile with the reading application's, as `cayu execution-profile compare` does, and `approval_refusal` says why an approval without `profile_adoption` would be refused there. It is `None` when nothing changed, when only classes the approved call never reads changed, and when only Cayu itself changed and no `ExecutionProfilePolicy` is configured. It is also `None` when the answer needs more than a read: an environment this process has not registered, or strictly narrower egress under a configured policy, which is not asked. A process that registers the tools differently from the worker gets the answer for itself, and a tool without an `execution_profile_identity` matches only the application instance that proposed the call.
 
+When the process died before it wrote such an event, `decided_by`, `decided_at` and `decision_reason` come from the decision that the close kept. A call that was denied, or whose approval expired, reads `denied` or `expired` after the close too, not `closed`.
+
 The outcome's `decision_reason` is the reason the person gave with that approval or denial, when the event has it. It is `None` for an expiry and separate from `reason`. An approved call that failed has a `reason` only when Cayu says why; what the tool itself said is in `result`. All of this goes when the session is deleted; `cayu guide long-running` shows how to keep an outcome longer.
 
 Some sessions stop before the call's own events say so, and these rules decide what a proposal reads as then:
@@ -2868,7 +2870,10 @@ abandoned as below. Otherwise the paused round, its approval or question and any
 claim to resolve it leave resumable work in the same store transition that fails
 the session with an immutable abandonment record whose `reason` is
 `"session_closed"`, whose `metadata` holds the person's `reason` and `resolved_by`,
-and whose `closed` names the `tool_round_id` and `approval_id` or `input_id`. The
+and whose `closed` names the `tool_round_id` and `approval_id` or `input_id`. If a
+decision of the approval was claimed before the close, the record's
+`approval_decision` keeps it: `decision`, `decided_at`, `resolved_by`, `reason` and
+`changed_by_approver`, never the arguments. The
 transition commits only from `pending` or `interrupted` at the run epoch it read,
 after the same terminal task-set claim abandonment makes, so a resumption or answer
 admitted first wins and one admitted later is refused as for any abandoned session.
@@ -12583,7 +12588,11 @@ count. Every event-derived item carries its stable source event id and sequence.
 Task and session ids are themselves the owning durable-record identities.
 
 `RuntimeEvidenceApproval.decision` is `pending`, `approved`, `denied`, `expired`,
-or `blocked`. `denied` means the approval was answered with a denial; `expired`
+`cancelled` or `blocked`. `cancelled` means that the session was closed or stopped
+before anybody decided, so nobody can any more. A decision counts from its first
+stored event, which can be the `session.resumed` that carries it, or the
+`session.failed` of a denial that ended its session; what follows doesn't change it.
+`denied` means the approval was answered with a denial; `expired`
 means no answer arrived before the approval's deadline. An expiry closes its call
 through the ordinary denial path, so the last approval event of an expired call
 is a `tool.call.approval_denied`. The projection reports `expired` when that

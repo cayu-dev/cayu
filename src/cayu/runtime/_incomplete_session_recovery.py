@@ -7030,6 +7030,14 @@ class IncompleteSessionRecovery:
                 tool_round=durable_round,
                 unknown_tool_calls=unknown_tool_calls,
                 closed=closed,
+                # Decided by a person whose process was lost before an event said so.
+                approval_decision=(
+                    None
+                    if pending_approval is None
+                    else approval_support.claimed_decision_record(
+                        pending_approval, current, self._clock()
+                    )
+                ),
             )
             return copied
 

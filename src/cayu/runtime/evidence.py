@@ -30,6 +30,10 @@ from cayu._validation import (
     require_clean_nonblank,
 )
 from cayu.applications import CayuApp
+from cayu.approvals._recorded_decision import (
+    approval_ended_with_session,
+    recorded_approval_decision,
+)
 from cayu.budgets.pricing import PriceBook, estimate_model_step_cost
 from cayu.budgets.usage import AggregateCount, UsageMetrics, usage_metrics_from_event_payload
 from cayu.events import EventType
@@ -85,7 +89,7 @@ _EVIDENCE_DECIMAL_CONTEXT = Context(
 _MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 _ToolCallStatus = Literal["started", "completed", "failed", "blocked"]
-_ApprovalDecision = Literal["pending", "approved", "denied", "expired", "blocked"]
+_ApprovalDecision = Literal["pending", "approved", "denied", "expired", "blocked", "cancelled"]
 _PolicyDecision = Literal["allow", "deny", "require_approval", "ambiguous"]
 
 _WORKSPACE_REVISION_DETAIL_CODES = frozenset(
@@ -1162,7 +1166,6 @@ class _ApprovalRecord:
     tool_round_id: str
     policy_decision: _PolicyDecision | None = None
     decision: _ApprovalDecision = "pending"
-    expiry_recorded: bool = False
     source_refs: list[RuntimeEvidenceSourceRef] = field(default_factory=list)
 
 
@@ -2586,25 +2589,33 @@ def _project_approvals(
     records: tuple[EventRecord, ...],
     warnings: list[RuntimeEvidenceWarning],
 ) -> tuple[RuntimeEvidenceApproval, ...]:
-    decisions: dict[EventType, _ApprovalDecision] = {
-        EventType.TOOL_CALL_APPROVAL_REQUESTED: "pending",
-        EventType.TOOL_CALL_APPROVED: "approved",
-        EventType.TOOL_CALL_APPROVAL_DENIED: "denied",
-        EventType.TOOL_CALL_APPROVAL_EXPIRED: "expired",
+    approval_events = {
+        EventType.TOOL_CALL_APPROVAL_REQUESTED,
+        EventType.TOOL_CALL_APPROVED,
+        EventType.TOOL_CALL_APPROVAL_DENIED,
+        EventType.TOOL_CALL_APPROVAL_EXPIRED,
     }
     builders: dict[str, _ApprovalRecord] = {}
     for record in records:
         event_type = record.event.type
-        if event_type not in decisions and event_type != EventType.TOOL_CALL_BLOCKED:
-            continue
         payload = record.event.payload
+        recorded = recorded_approval_decision(record.event)
+        if event_type not in approval_events and event_type != EventType.TOOL_CALL_BLOCKED:
+            # The session's own events: a decision that resumed or ended it, or an ending
+            # after which nobody can decide any more.
+            ended = approval_ended_with_session(record.event)
+            known = builders.get(payload["approval_id"] if recorded else ended or "")
+            if known is not None and known.decision == "pending":
+                known.decision = recorded or "cancelled"
+                known.source_refs.append(_source_ref(record))
+            continue
         nested = payload.get("approval")
         nested_payload = nested if type(nested) is dict else {}
         approval_id = _optional_text(
             payload.get("approval_id") or nested_payload.get("approval_id")
         )
         if approval_id is None:
-            if event_type in decisions:
+            if event_type in approval_events:
                 warnings.append(
                     RuntimeEvidenceWarning(
                         code=RuntimeEvidenceWarningCode.MALFORMED_APPROVAL,
@@ -2653,20 +2664,13 @@ def _project_approvals(
         raw_policy = payload.get("policy_decision") or nested_payload.get("policy_decision")
         if raw_policy in {"allow", "deny", "require_approval", "ambiguous"}:
             existing.policy_decision = raw_policy
-        if event_type == EventType.TOOL_CALL_APPROVAL_EXPIRED:
-            existing.expiry_recorded = True
-        if event_type == EventType.TOOL_CALL_APPROVAL_DENIED and (
-            existing.expiry_recorded or payload.get("expired") is True
-        ):
-            # An expiry closes its call through the ordinary denial path: the
-            # expiry marker comes first and the denial that follows carries
-            # ``expired: true``. Either signal means the approval ran out, so
-            # the denial's own event type must not decide the outcome.
-            existing.decision = "expired"
-        else:
-            existing.decision = (
-                decisions[EventType(event_type)] if event_type in decisions else "blocked"
-            )
+        if existing.decision == "pending":
+            # The first record of a decision wins; the events after it carry it out, and
+            # a policy may still block a call that a person approved.
+            if event_type == EventType.TOOL_CALL_BLOCKED:
+                existing.decision = "blocked"
+            elif recorded is not None:
+                existing.decision = recorded
         existing.source_refs.append(_source_ref(record))
     return tuple(
         RuntimeEvidenceApproval(

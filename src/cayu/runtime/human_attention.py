@@ -8,18 +8,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cayu import EventType
+from cayu.approvals._recorded_decision import (
+    APPROVAL_DECISION_EVENT_TYPES,
+    APPROVAL_END_EVENT_TYPES,
+    ApprovalDecision,
+    approval_ended_with_session,
+    recorded_approval_decision,
+)
 from cayu.approvals.user_input import (
     USER_INPUT_SUPERSESSION_INTENT_KEY,
     UserInputSupersessionIntent,
 )
 from cayu.events import Event
-from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.event_queries import EventQuery, EventRecord
 from cayu.sessions.pending_action_contracts import PendingActionQuery, PendingActionRecord
 from cayu.sessions.records import PendingActionKind
 from cayu.sessions.store import SessionStore
@@ -27,6 +35,12 @@ from cayu.tools.base import ToolResult
 
 AttentionKind = Literal["user_input", "tool_approval", "manual_recovery"]
 AttentionState = Literal["active", "resolved", "cancelled", "superseded", "expired", "unavailable"]
+
+_DECIDED: dict[ApprovalDecision, AttentionState] = {
+    "approved": "resolved",
+    "denied": "cancelled",
+    "expired": "expired",
+}
 
 AttentionReason = Literal[
     "current_action",
@@ -197,33 +211,7 @@ async def _terminal_state(
             ):
                 return "superseded", "durable_supersession"
     elif ref.kind == "tool_approval":
-        receipt = await store.load_runtime_publication_receipt(
-            ref.session_id, f"approval-close:{ref.action_id}"
-        )
-        if (
-            receipt is not None
-            and receipt.kind == "approval-close"
-            and receipt.intent.get("approval_id") == ref.action_id
-        ):
-            # Expiry is a Runtime decision, not a notification-service clock rule.
-            # It gates the first grant; an in-window grant can recover after expiry.
-            expired = await store.query_events(
-                EventQuery(
-                    session_id=ref.session_id,
-                    event_type=EventType.TOOL_CALL_APPROVAL_EXPIRED,
-                    after_sequence=ref.source_sequence,
-                    limit=100,
-                )
-            )
-            if any(row.event.payload.get("approval_id") == ref.action_id for row in expired):
-                return "expired", "durable_closure"
-            if len(expired) == 100:
-                return "unavailable", "incomplete_query"
-            decision = receipt.intent.get("decision")
-            if decision == "approve":
-                return "resolved", "durable_closure"
-            if decision == "deny":
-                return "cancelled", "durable_closure"
+        return await _approval_state(store, ref)
     else:
         rows = await store.query_events(
             EventQuery(
@@ -253,18 +241,100 @@ async def _terminal_state(
     return await _ended_with_session(store, ref) or ("unavailable", "no_terminal_evidence")
 
 
+async def _approval_state(
+    store: SessionStore, ref: HumanAttentionReference
+) -> tuple[AttentionState, AttentionReason]:
+    """What was decided about an approval that has ended, or that it ended undecided."""
+
+    from cayu.runtime._session_abandonment import stranded_approval_denial
+
+    checkpoint = await store.load_checkpoint(ref.session_id)
+    if stranded_approval_denial(checkpoint, ref.action_id) is not None:
+        # It ended its session, maybe before its events were written.
+        return _DECIDED["denied"], "durable_closure"
+    receipt = await store.load_runtime_publication_receipt(
+        ref.session_id, f"approval-close:{ref.action_id}"
+    )
+    closed = (
+        receipt is not None
+        and receipt.kind == "approval-close"
+        and receipt.intent.get("approval_id") == ref.action_id
+    )
+    if not closed:
+        endings = await store.query_events(
+            EventQuery(
+                session_id=ref.session_id,
+                event_types=APPROVAL_END_EVENT_TYPES,
+                after_sequence=ref.source_sequence,
+                limit=100,
+            )
+        )
+        ended = next(
+            (row for row in endings if approval_ended_with_session(row.event) == ref.action_id),
+            None,
+        )
+        if ended is None:
+            incomplete = len(endings) == 100
+            return "unavailable", "incomplete_query" if incomplete else "no_terminal_evidence"
+    # The decision follows the request and comes before the ending, or is in the ending
+    # itself. Only a request that paused again after its decision comes after both.
+    decided = await approval_decision_record(
+        store, ref, after=ref.source_sequence, before=None if closed else ended.sequence + 1
+    ) or await approval_decision_record(store, ref, after=None, before=ref.source_sequence)
+    if decided is not None:
+        return _DECIDED[decided[1]], "durable_closure"
+    return ("unavailable", "no_terminal_evidence") if closed else ("cancelled", "durable_closure")
+
+
+async def approval_decision_record(
+    store: SessionStore, ref: HumanAttentionReference, *, after: int | None, before: int | None
+) -> tuple[EventRecord, ApprovalDecision] | None:
+    """The first event between ``after`` and ``before`` that decides ``ref``'s approval."""
+
+    async for row in _events(
+        store, ref.session_id, APPROVAL_DECISION_EVENT_TYPES, after=after, before=before
+    ):
+        if row.event.payload.get("approval_id") == ref.action_id:
+            decision = recorded_approval_decision(row.event)
+            if decision is not None:
+                return row, decision
+    return None
+
+
+async def _events(
+    store: SessionStore,
+    session_id: str,
+    event_types: tuple[EventType, ...],
+    *,
+    after: int | None,
+    before: int | None,
+) -> AsyncIterator[EventRecord]:
+    query = EventQuery(
+        session_id=session_id,
+        event_types=event_types,
+        after_sequence=after,
+        before_sequence=before,
+        limit=100,
+    )
+    while True:
+        rows = await store.query_events(query)
+        for row in rows:
+            yield row
+        if len(rows) < 100:
+            return
+        query = query.model_copy(update={"after_sequence": rows[-1].sequence})
+
+
 async def _ended_with_session(
     store: SessionStore, ref: HumanAttentionReference
 ) -> tuple[AttentionState, AttentionReason] | None:
-    """How ``ref`` settled when its session ended before the round could close: the session was
-    closed or abandoned, or a denial ended it because its changed profile couldn't continue."""
+    """How ``ref`` settled when its session was closed or abandoned before the round could close."""
 
     from cayu.runtime._session_abandonment import (
         abandoned_after_failure,
         abandoned_session_failure_payload,
         abandoned_session_from_checkpoint,
         abandonment_settles,
-        stranded_approval_denial,
     )
 
     failed = await store.query_events(
@@ -277,18 +347,14 @@ async def _ended_with_session(
     )
     for row in failed:
         if abandonment_settles(row.event.payload, ref):
-            # A person may have decided before the work was cut short: their decision stands.
-            return await _decided_before(store, ref, row.sequence) or (
+            # A person may have answered before the work was cut short: their answer stands.
+            return await _answered_before(store, ref, row.sequence) or (
                 "cancelled",
                 "durable_closure",
             )
-    checkpoint = await store.load_checkpoint(ref.session_id)
-    if ref.kind == "tool_approval":
-        if stranded_approval_denial(checkpoint, ref.action_id):
-            return "cancelled", "durable_closure"
-    elif ref.kind == "manual_recovery":
+    if ref.kind == "manual_recovery":
         # A session that had already failed publishes no second failure: its record names the call.
-        record = abandoned_session_from_checkpoint(checkpoint)
+        record = abandoned_session_from_checkpoint(await store.load_checkpoint(ref.session_id))
         if (
             record is not None
             and abandoned_after_failure(record)
@@ -298,41 +364,25 @@ async def _ended_with_session(
     return ("unavailable", "incomplete_query") if len(failed) == 100 else None
 
 
-async def _decided_before(
+async def _answered_before(
     store: SessionStore, ref: HumanAttentionReference, close_sequence: int
 ) -> tuple[AttentionState, AttentionReason] | None:
-    """The decision recorded for this action before the close, if any.
+    """The answer recorded for this question before the close, if any.
 
-    It is looked for from the session's start: a request that paused again after its decision
+    It is looked for from the session's start: a request that paused again after its answer
     is the same request, and its reference then names the later pause.
     """
 
-    if ref.kind == "manual_recovery":
+    if ref.kind != "user_input":
         return None
-    field = "approval_id" if ref.kind == "tool_approval" else "input_id"
-    after: int | None = None
-    while True:
-        rows = await store.query_events(
-            EventQuery(
-                session_id=ref.session_id,
-                event_type=EventType.SESSION_RESUMED,
-                after_sequence=after,
-                before_sequence=close_sequence,
-                limit=100,
-            )
-        )
-        for row in rows:
-            payload = row.event.payload
-            if payload.get(field) != ref.action_id:
-                continue
-            if payload.get("expired") is True:
-                return "expired", "durable_closure"
-            if ref.kind == "tool_approval" and payload.get("decision") != "approve":
-                return "cancelled", "durable_closure"
-            return "resolved", "durable_closure"
-        if len(rows) < 100:
-            return None
-        after = rows[-1].sequence
+    async for row in _events(
+        store, ref.session_id, (EventType.SESSION_RESUMED,), after=None, before=close_sequence
+    ):
+        event = row.event
+        if event.payload.get("input_id") == ref.action_id:
+            expired = event.payload.get("expired") is True
+            return "expired" if expired else "resolved", "durable_closure"
+    return None
 
 
 def manual_recovery_settlement(event: Event) -> Literal["resolved", "cancelled"] | None:
