@@ -143,6 +143,8 @@ from cayu.workspaces.git_revisions import GitRevision as GitRevision
 from cayu.workspaces.git_revisions import GitRevisionFile as GitRevisionFile
 from cayu.workspaces.git_revisions import GitRevisionFileProblem as GitRevisionFileProblem
 from cayu.workspaces.local import LocalWorkspace as LocalWorkspace
+from cayu.workspaces.local_branch_seals import LocalBranchDraft as LocalBranchDraft
+from cayu.workspaces.local_branch_seals import LocalBranchSeal as LocalBranchSeal
 from cayu.workspaces.local_branches import LocalBranch as LocalBranch
 from cayu.workspaces.local_branches import LocalBranchChange as LocalBranchChange
 from cayu.workspaces.local_branches import LocalBranchExistsError as LocalBranchExistsError

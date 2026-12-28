@@ -44,7 +44,7 @@ _FORMAT = "format-1"
 _FOLDERS = ("revisions", "staging", "locks")
 _RESERVED = (*_FOLDERS, "branches")
 _ID = re.compile(r"sha256:([0-9a-f]{64})")
-_STAGED = re.compile(r"(import|branch|delete)-([0-9a-f]{32})")
+_STAGED = re.compile(r"(import|branch|seal|delete)-([0-9a-f]{32})")
 
 # The points at which a killed process leaves a different state behind.
 _ADD_STEPS = (

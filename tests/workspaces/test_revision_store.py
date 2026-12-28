@@ -71,6 +71,22 @@ async def once(action):
     if action == "changes":
         branch = await store.open_branch("b")
         return [change.path for change in await branch.changes()]
+    if action == "seal":
+        def check(draft):
+            if job.get("mark"):
+                (store.root.parent / "checked").open("a").write("x")
+        branch = await store.open_branch(job.get("branch", "b"))
+        revision_id = job.get("revision")
+        if revision_id is None:
+            try:
+                revision_id = (await store.add_revision(branch.path)).id
+            except FileNotFoundError as error:
+                # Only the branch's own folder may be gone: another process deleted it.
+                if error.filename != str(branch.path):
+                    raise
+                raise module.LocalRevisionNotFoundError("The branch was deleted.") from None
+        sealed = await branch.seal(revision_id, check=check)
+        return [sealed.revision.id, sealed.already_sealed]
     if action == "delete-branch":
         return await store.delete_branch("b")
     return (await store.delete_leftovers()).deleted

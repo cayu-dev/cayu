@@ -18916,9 +18916,12 @@ On a network disk the store doesn't promise more than the disk does:
   `delete_leftovers()` holds on every network disk.
 - Another machine may see a new revision, or the end of a deleted one, only after its
   cached folder listing expires. "Not found" can be out of date for that long.
-- The second read of a folder can't notice another machine's write that this machine
-  doesn't see yet. Add a folder on the machine that wrote it.
-- The disk has to rename folders atomically and sync them on request.
+- `add_revision` can leave out files that another machine has just written, and nothing
+  reports it: both of its reads use this machine's old listing. Add a folder on the machine
+  that wrote it. [Whose files a revision has](#whose-files-a-revision-has) says who that is
+  for a branch.
+- The disk has to rename folders atomically and sync them on request. Sealing also needs
+  hard links.
 
 ### Branches: working folders made from a revision
 
@@ -18964,7 +18967,10 @@ of a `Workspace` is something else: an overlay that belongs to a session and exp
   `deleted`. Entries a revision can't hold are refused, as in `add_revision`. Each file is
   read once, so the answer is exact only while nobody writes; a file or folder that
   disappears during the read raises `LocalRevisionRetryError`.
+  On a shared disk, ask on the machine that did the work: another one can leave out its
+  last changes, and nothing can notice that.
 - **`add_revision(branch.path)`** turns the files into a new revision. The branch stays.
+  `branch.seal(revision.id)`, below, records one as the branch's result, after a check.
 - **`list_branches()`** goes by name, as `list_revisions()` does. A branch whose record is
   damaged is listed and never replaced; only `delete_branch` removes it.
 - **`delete_branch(id)`** deletes the branch and the work in it, so end that work first. The
@@ -18976,6 +18982,77 @@ of a `Workspace` is something else: an overlay that belongs to a session and exp
 
 Nothing locks a branch. Two processes that open one work in the same folder; an application
 that wants one writer at a time decides that itself.
+
+### Whose files a revision has
+
+When several machines, pods or containers share the store's disk, each of them may keep old
+folder listings and file attributes for a while. `add_revision(branch.path)` stores what the
+machine it runs on sees. So the process that ran the work calls it, on that same machine,
+after the work has ended: the process that started the shell or the editor, not one that is
+told about it elsewhere. If another machine calls it, whole files and folders that were just
+made can be missing from the revision. Nothing can notice that. There is no error, and both
+reads of the folder agree. Syncing the folder first doesn't help, and how long an old listing
+is kept depends on how the disk is mounted.
+
+From there on only the revision's id travels, for example in a task's result. The id is the
+digest of the files, so a machine that doesn't see all of them yet gets an error and never
+other files. Two containers count as two machines here when each has a file cache of its own,
+as some sandboxes do, even on one host.
+
+### Sealing a branch as its one result
+
+`seal` records one stored revision as the branch's result, after a check of your own. Store
+the files first, where the work was done. The seal may run on any machine.
+
+```python
+def only_prompts(draft):
+    for change in draft.changes:
+        if not change.path.startswith("prompts/"):
+            raise PermissionError(f"{change.path} is outside prompts/")
+
+# On the machine that did the work, after its end:
+revision = await store.add_revision(branch.path)
+
+# There or on another machine, with the id:
+sealed = await branch.seal(revision.id, check=only_prompts)
+print(sealed.revision.id, sealed.already_sealed)
+```
+
+[`examples/local_branch_seals.py`](../examples/local_branch_seals.py) runs this.
+
+- **The id** says which files are meant. `seal` reads them from the revision, checks them
+  against the id and never reads the branch's folder, so nothing written there later gets in.
+  When the store has no such revision it raises `LocalRevisionNotFoundError`. Another machine
+  can get that error for a revision that was stored a moment ago; call again.
+- **`check(draft)`** is a plain function, run in a worker thread, or an async one, run in
+  your event loop. `draft` has `path`, `changes`, `revision_id` and `parent_id`. The path is
+  the revision's own read-only folder. A check that needs to write makes a copy: one that
+  changes the files damages the revision, and `seal` raises `LocalRevisionDamagedError`.
+- **Any revision of the store is accepted.** Nothing records which folder a revision was made
+  from. An id that belongs to other work shows only in `draft.changes`, so the check has to
+  notice it.
+- **To refuse, raise.** What the check raises reaches the caller as it is, and the branch
+  stays open. The revision stays in the store until you delete it. Returning anything raises
+  `TypeError`, so that a returned `False` isn't taken for a yes.
+- **What `add_revision` left out** with `ignore` is `deleted` in `draft.changes` if the parent
+  has it, so it can't hide an edit from the check.
+- **The first result stays.** Every later call returns it with `already_sealed=True` and
+  doesn't ask the check, whatever id it names. It reads the record, not the files;
+  `sealed.revision.verify()` reads those. To go on, make a new branch from the revision.
+  `branch.sealed` is the revision's id, or `None` if the branch was open, as far as this
+  machine saw, when this object was made.
+- **The check can run more than once.** It runs again after a refusal, after a
+  `LocalRevisionRetryError` and when an earlier call was killed. When several calls seal one
+  branch at the same time, each of them runs it. Allow for that when a check costs money or
+  has effects of its own.
+- **Calls at the same time.** One records its result. The others get that same revision with
+  `already_sealed=True`, also when their own check accepted other files. A machine that
+  doesn't see the other's record yet raises `LocalRevisionRetryError` instead.
+- **A killed or cancelled call** leaves the branch either open or sealed with a whole
+  revision, never in between. Call `seal` again to learn which.
+- **Deleting.** The parent may be gone before the seal. Deleting the sealed revision leaves
+  the record: `seal` still names it, and `open_revision` reports "not found". A sealed branch
+  stays until `delete_branch`.
 
 ## Workspace
 

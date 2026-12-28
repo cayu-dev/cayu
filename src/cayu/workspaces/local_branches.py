@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from cayu._task_wait import run_thread_to_completion
 from cayu.workspaces import revision_store
@@ -38,20 +38,26 @@ from cayu.workspaces.revision_store import (
     _read_regular,
     _read_source,
     _remove,
+    _revision_id,
     _seal_folder,
     _write_file,
 )
 from cayu.workspaces.revision_store import _label as _revision_label
+
+if TYPE_CHECKING:
+    from cayu.workspaces.local_branch_seals import LocalBranchSeal, SealCheck
 
 # One branch in the store's folder:
 #
 #   branches/<id>/branch.json  its id and its parent's id
 #                 parent.json  the parent's manifest, so the parent may be deleted
 #                 tree/        the working folder
+#                 sealed.json  the revision it was sealed as, see ``local_branch_seals``
 #
 # Nothing here locks a branch. Two processes that make one id both make a copy, and
 # one rename wins; what is written in ``tree`` afterwards is up to the application.
 _BRANCHES = "branches"
+_SEALED = "sealed.json"
 
 # The points at which a killed process leaves a different state behind.
 _CREATE_STEPS = (
@@ -86,11 +92,16 @@ class LocalBranchChange:
 
 @dataclass(frozen=True)
 class LocalBranch:
-    """One working folder. ``path`` is an ordinary folder to read, write and run in."""
+    """One working folder. ``path`` is an ordinary folder to read, write and run in.
+
+    ``sealed`` is the id of the revision it was sealed as, or None if it wasn't sealed
+    when this object was made.
+    """
 
     id: str
     path: Path
     parent_id: str
+    sealed: str | None
     _store: LocalRevisionStore = field(repr=False, compare=False)
 
     async def changes(self, *, ignore: IgnoreRule | None = None) -> tuple[LocalBranchChange, ...]:
@@ -101,10 +112,36 @@ class LocalBranch:
         so one like it here is ``created`` unless it is ignored again. A file of the
         parent that is ignored here is ``deleted``. Empty folders don't count.
 
-        Each file is read once, so the answer is exact only while nobody writes.
+        Each file is read once, so the answer is exact only while nobody writes. On a
+        shared disk, ask on the machine that did the work: another one can miss its last
+        changes, and nothing can notice that.
         """
 
         return await run_thread_to_completion(_changes, self, ignore)
+
+    async def seal(self, revision_id: str, *, check: SealCheck | None = None) -> LocalBranchSeal:
+        """Record a stored revision, once, as the branch's result.
+
+        Store the files first, with ``add_revision(branch.path)`` on the machine that did
+        the work. The seal itself may run on any machine: it reads that revision and never
+        the branch's folder.
+
+        ``check(draft)``, a plain or an async function, gets the revision's files and how
+        they differ from the parent. It refuses by raising: what it raises reaches the
+        caller and the branch stays open. The seal doesn't know which folder a revision was
+        made from. Any revision of the store is accepted, so an id that belongs to other
+        work has to be noticed by the check.
+
+        Only the first result counts. Every later call returns it, with ``already_sealed``
+        and without a check, whatever id it names. The check runs again when an earlier
+        call was killed, and in each of several calls at the same time, so its own effects
+        have to allow for that. One of those calls records its result and the others return
+        that one, not their own. A cancelled call may still have sealed it.
+        """
+
+        from cayu.workspaces.local_branch_seals import seal_branch
+
+        return await seal_branch(self, revision_id, check)
 
 
 @dataclass(frozen=True)
@@ -120,6 +157,7 @@ class _Record:
     id: str
     parent: str
     files: tuple[LocalRevisionFile, ...]
+    sealed: tuple[LocalRevisionFile, ...] | None
 
 
 def checked_branch_id(branch_id: str) -> str:
@@ -148,21 +186,22 @@ def create_branch(
             if branches is None:
                 raise _not_found(_revision_label(parent))
             revision_store._reached("branches_ready")
-            if not _exists(branches, branch_id, parent):
+            found: list[_Record] = []
+
+            def find() -> None:
+                found.append(_require(branches, branch_id, parent))
+
+            with suppress(LocalRevisionNotFoundError):
+                find()
+            if not found:
                 with store._staged(folders, "branch") as name:
                     _make(store, folders, name, branch_id, parent, prepare)
-                    store._publish(
-                        folders,
-                        name,
-                        branches,
-                        branch_id,
-                        lambda: _require(branches, branch_id, parent),
-                    )
+                    store._publish(folders, name, branches, branch_id, find)
                 revision_store._reached("branch_published")
             # Also for a branch that was there: its maker may have been killed before this.
             folders.sync(branches, "The branch is stored")
             revision_store._reached("branch_synced")
-    return _branch(store, branch_id, parent)
+    return _branch(store, branch_id, parent, found[0].sealed if found else None)
 
 
 def open_branch(store: LocalRevisionStore, branch_id: str) -> LocalBranch:
@@ -172,7 +211,7 @@ def open_branch(store: LocalRevisionStore, branch_id: str) -> LocalBranch:
         record = _load(branches, branch_id)
         if record.id != branch_id:
             raise _not_found(_label(branch_id))
-        return _branch(store, branch_id, record.parent)
+        return _branch(store, branch_id, record.parent, record.sealed)
 
 
 def list_branches(store: LocalRevisionStore) -> LocalBranchList:
@@ -213,10 +252,7 @@ def _changes(branch: LocalBranch, ignore: IgnoreRule | None) -> tuple[LocalBranc
 
     # Both from one open entry, so the files and the parent are the same branch's.
     def read(entry: int, branches: int) -> tuple[_Record, tuple[LocalRevisionFile, ...]]:
-        record = _read_record(entry, branches, branch.id)
-        if (record.id, f"sha256:{record.parent}") != (branch.id, branch.parent_id):
-            # This branch was deleted and its id used again. The files aren't its own.
-            raise _not_found(f"{_label(branch.id)} made from {branch.parent_id}")
+        record = _read_own_record(entry, branches, branch)
         with _noticing("tree"):
             tree = os.open("tree", _OPEN_FOLDER, dir_fd=entry)
         try:
@@ -230,7 +266,13 @@ def _changes(branch: LocalBranch, ignore: IgnoreRule | None) -> tuple[LocalBranc
         record, files = _load_entry(
             branches, branch.id, _label(branch.id), lambda entry: read(entry, branches)
         )
-    before = {file.path: file for file in record.files}
+    return _compare(record.files, files)
+
+
+def _compare(
+    parent: tuple[LocalRevisionFile, ...], files: tuple[LocalRevisionFile, ...]
+) -> tuple[LocalBranchChange, ...]:
+    before = {file.path: file for file in parent}
     after = {file.path: file for file in files}
     changes = []
     for path in sorted(before.keys() | after.keys()):
@@ -313,16 +355,8 @@ def _sync(folder: int, name: str, flags: int) -> None:
         os.close(descriptor)
 
 
-def _exists(branches: int, branch_id: str, parent: str) -> bool:
-    try:
-        _require(branches, branch_id, parent)
-    except LocalRevisionNotFoundError:
-        return False
-    return True
-
-
-def _require(branches: int, branch_id: str, parent: str) -> None:
-    """Raise unless the branch is there and has that parent."""
+def _require(branches: int, branch_id: str, parent: str) -> _Record:
+    """Return the branch's record. Raise unless it is there and has that parent."""
 
     record = _load(branches, branch_id)
     if record.id != branch_id:
@@ -333,6 +367,7 @@ def _require(branches: int, branch_id: str, parent: str) -> None:
         raise LocalBranchExistsError(
             f"The {_label(branch_id)} exists with the parent sha256:{record.parent}."
         )
+    return record
 
 
 def _load(branches: int, branch_id: str) -> _Record:
@@ -342,6 +377,14 @@ def _load(branches: int, branch_id: str) -> _Record:
         _label(branch_id),
         lambda entry: _read_record(entry, branches, branch_id),
     )
+
+
+def _read_own_record(entry: int, branches: int, branch: LocalBranch) -> _Record:
+    record = _read_record(entry, branches, branch.id)
+    if (record.id, f"sha256:{record.parent}") != (branch.id, branch.parent_id):
+        # This branch was deleted and its id used again. The files aren't its own.
+        raise _not_found(f"{_label(branch.id)} made from {branch.parent_id}")
+    return record
 
 
 def _read_record(entry: int, branches: int, branch_id: str) -> _Record:
@@ -361,20 +404,52 @@ def _read_record(entry: int, branches: int, branch_id: str) -> _Record:
     with _noticing("tree"):
         if not stat.S_ISDIR(os.stat("tree", dir_fd=entry, follow_symlinks=False).st_mode):
             raise _EntryUnsupported("tree is not a folder")
-    files = tuple(
+    return _Record(stored, parent, _files(json.loads(manifest)), _read_sealed(entry))
+
+
+def _read_sealed(entry: int) -> tuple[LocalRevisionFile, ...] | None:
+    if _lstat(entry, _SEALED) is None:
+        return None
+    content = _read_regular(entry, _SEALED)
+    try:
+        files = _files(json.loads(content)["files"])
+        # Comparing the bytes checks that the files are the ones the id names.
+        whole = _sealed_bytes(files) == content
+    except (ValueError, KeyError, TypeError):
+        whole = False
+    if not whole:
+        raise _EntryUnsupported(f"{_SEALED} isn't the record of a seal")
+    return files
+
+
+def _files(manifest: list[dict]) -> tuple[LocalRevisionFile, ...]:
+    return tuple(
         LocalRevisionFile(file["path"], file["sha256"], file["bytes"], file["git_mode"])
-        for file in json.loads(manifest)
+        for file in manifest
     )
-    return _Record(stored, parent, files)
 
 
 def _record_bytes(branch_id: str, parent: str) -> bytes:
     return json.dumps({"id": branch_id, "parent": f"sha256:{parent}"}).encode()
 
 
-def _branch(store: LocalRevisionStore, branch_id: str, parent: str) -> LocalBranch:
-    path = store.root / _BRANCHES / branch_id / "tree"
-    return LocalBranch(id=branch_id, path=path, parent_id=f"sha256:{parent}", _store=store)
+def _sealed_bytes(files: tuple[LocalRevisionFile, ...]) -> bytes:
+    return b'{"revision": "%s", "files": %s}' % (_revision_id(files).encode(), _manifest(files))
+
+
+def _branch(
+    store: LocalRevisionStore,
+    branch_id: str,
+    parent: str,
+    sealed: tuple[LocalRevisionFile, ...] | None,
+) -> LocalBranch:
+    return LocalBranch(
+        id=branch_id,
+        path=store.root / _BRANCHES / branch_id / "tree",
+        parent_id=f"sha256:{parent}",
+        sealed=None if sealed is None else _revision_id(sealed),
+        _store=store,
+    )
 
 
 def _label(branch_id: str) -> str:
