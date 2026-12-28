@@ -145,12 +145,17 @@ class _ExternalExecutionToWait:
             runtime_checkpoint_session_store(self.waits.store), native.ticket.session_id
         )
         writer, _ = continuation_writer_frontier(native)
-        if (
-            current.instance_id != native.ticket.session_instance_id
-            or current.run_epoch != writer + 1
-            or not _continuation_writer_was_released(current, checkpoint)
+        if current.instance_id != native.ticket.session_instance_id or (
+            not _continuation_writer_was_released(current, checkpoint)
         ):
             return False
+        if current.run_epoch != writer + 1:
+            # Another recovery already stopped the turn and released it: it is at rest.
+            return (
+                self._cleanup_requested(retained)
+                and current.status is SessionStatus.INTERRUPTED
+                and current.run_epoch > writer + 1
+            )
         try:
             require_released_wait_invocation(
                 native.ticket,
@@ -533,10 +538,19 @@ class _ExternalExecutionToWait:
         return records[0] if records else None
 
     @staticmethod
-    def _cleanup_requested(retained):
+    def _stop_requested(retained):
         return retained.execution_retirement is not None or (
             retained.outcome is not None and retained.outcome.kind in {"cancelled", "unavailable"}
         )
+
+    @classmethod
+    def _cleanup_requested(cls, retained):
+        """Whether recovery only brings the turn to rest, and runs none of it again.
+
+        A deadline that leaves the session decides that too, but it doesn't stop a turn
+        that is still running: that one goes on to its wait.
+        """
+        return cls._stop_requested(retained) or retained.left_on_timeout
 
     async def recovery_cleanup_requested(self, invocation):
         """Read a terminal control for this already authenticated recovered writer."""
@@ -755,7 +769,10 @@ class _ExternalExecutionToWait:
             )
         if invocation.profile.fingerprint != execution.intent.profile_sha256:
             raise ExternalWaitConflict("External recovery changed the retained execution profile.")
-        if self._cleanup_requested(retained):
+        # A turn that prepared before it was stopped still parks: its service then stops it.
+        if cleanup_only or (
+            self._stop_requested(retained) and self._prepared_invocation is not invocation
+        ):
             if (
                 not cleanup_only
                 or invocation.recovery_claim_id is None

@@ -1850,7 +1850,8 @@ class IncompleteSessionRecovery:
                     ),
                 )
 
-        if execution_to_wait is None:
+        # Finishing an interruption someone already asked for runs nothing of the turn.
+        if execution_to_wait is None and session.status is not SessionStatus.INTERRUPTING:
             from cayu.external_wait_tasks import turn_held_by_task_wait
 
             held_by = await turn_held_by_task_wait(

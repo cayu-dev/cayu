@@ -80,6 +80,7 @@ def elected_external_latch(record: ExternalWaitRecord) -> ContinuationLatch:
         or record.continuation is None
         or record.outcome is None
         or record.outcome.kind not in {"event", "timeout"}
+        or record.left_on_timeout
         or record.projection_json is None
         or record.handoff not in {"pending", "settled"}
     ):

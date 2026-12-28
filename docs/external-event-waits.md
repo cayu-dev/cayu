@@ -325,6 +325,11 @@ different deadline conflicts.
   it: the worker reports it once, stops servicing it, and the wait stays pending,
   counting toward its scope generation's correlation capacity. Reserve later waits
   in a new generation if that capacity runs out.
+- **A deadline that leaves the session.** With `on_timeout="leave"` (see
+  [below](#leave-the-session-at-the-deadline)) the task fails at the deadline, under the
+  same claim, and its session stays interrupted.
+- **A retry policy.** A task with a `retry_policy` can't own a session, so it can't
+  wait: its handler's `run_to_wait` fails before any model call.
 - **Interrupting** the session stops its wait, and the worker then hands the task
   back unparked to its recovered-task handler. A root session's wait is unchanged
   by an interruption, as before. The interruption is refused while the event is
@@ -564,6 +569,53 @@ cleanup can finish.
 Do not interpret a pending inspection or `ExternalWaitUnavailable` as permission
 to repeat the original execution or allocate a replacement job.
 
+## Leave the session at the deadline
+
+By default a deadline that passes continues the session: the projector's timeout input
+starts one more turn, in which the model reads that nothing came. When nothing is left
+for the model to do then, register the wait with `on_timeout="leave"`:
+
+```python
+registration = ExternalWaitRegistration(
+    correlation=correlation,
+    operation_key="wait-video-42",
+    projector_id="json",
+    projector_version=1,
+    on_timeout="leave",
+)
+```
+
+An event that arrives in time continues the session as usual. At the deadline the wait
+is retired instead: no model call is made, no projector runs, the outcome stays
+`timeout` with the handoff `excluded`, and the session stays interrupted with its whole
+transcript. A later event is kept and starts nothing. A deadline that passed while no
+worker ran is settled the same way by the next one, and one that passes before the turn
+has parked is settled once it parks.
+
+- **The event.** The write that retires the wait also appends one
+  `custom.cayu.external_wait.timed_out` event to the session
+  (`EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE`), so event sinks and watchers get it once it is
+  true. Its payload has `wait_id`, `application_scope`, `generation`, `source`,
+  `correlation_key`, `deadline`, `on_timeout`, and `task_id` for a task's session. A
+  worker lost after that write leaves the event to the usual delivery recovery.
+- **What comes next is yours.** A person or the application can resume the session, or
+  park it on a new wait with a new correlation, once the wait is retired; a resume
+  before that is refused with a conflict. Cayu doesn't close the session. To end it,
+  close it when you see the event.
+  A task's session can be resumed the same way, on its own: its failed task stays failed.
+- **Inside a task.** The task fails with `ExternalWaitTimedOut`, before its wait is
+  retired, so no worker runs its session again. The failure isn't retried, and a
+  `restartable` task isn't restarted. A task series goes on with its next occurrence.
+  Interrupting the session or retiring the wait after the deadline changes nothing: the
+  task fails and isn't handed back. A task cancelled first stays cancelled. In each case
+  the event says that the deadline passed.
+  The same holds for a turn whose worker died, or that was stopped, before it parked:
+  once the deadline has passed, its task fails instead of being handed back.
+- **Releases.** A registration that names another value than the default can't be read by
+  a release without this option: it refuses the wait, and it refuses listing the waits
+  of that scope and source. Update every process that shares the store before you
+  register one. The event and the session stay readable there.
+
 ## Election, early input, and exact retries
 
 Memory and SQLite use the configured ownership clock; PostgreSQL samples its
@@ -620,6 +672,7 @@ native retirement completed, while `settled` means continuation admission won.
 The host discovers pending retirement after restart and completes the native
 retirement/acknowledgement handoff without recovering the original model turn.
 No automatic retirement is inferred merely because an accepted event is old.
+Only a wait registered with `on_timeout="leave"` is retired by its deadline.
 
 ## Projection and bounds
 

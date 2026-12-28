@@ -1,4 +1,8 @@
-"""How a turn that didn't reach its external wait ends, whoever comes for it."""
+"""How a turn that didn't reach its external wait ends, whoever comes for it.
+
+Both values of ``on_timeout`` go through one recovery: they differ only once the
+deadline has passed.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,7 @@ from typing import NamedTuple
 import pytest
 from tests.core.test_external_wait_hosting import WORKER, _delivery, _reserve
 from tests.core.test_external_wait_hosting import _park as _park_root
-from tests.core.test_external_waits_in_tasks import _JOB, _job, _session_id, _WorkerDied
+from tests.core.test_external_waits_in_tasks import _JOB, _drain, _job, _session_id, _WorkerDied
 from tests.core.test_external_waits_in_tasks_edges import _die
 from tests.core.test_external_waits_in_tasks_recovery import (
     _answer,
@@ -35,12 +39,18 @@ from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.session_external_waits import SessionExternalWaitAdapter
 from cayu.sessions import ResumeRequest
 from cayu.sessions._session_continuation import ContinuationConflict
-from cayu.sessions.external_waits import ExternalWaitConflict, ExternalWaitUnavailable
+from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.external_waits import (
+    EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE,
+    ExternalWaitConflict,
+    ExternalWaitUnavailable,
+)
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.tasks import (
     TaskCreate,
     TaskHandlerOutcome,
+    TaskStatus,
     complete_managed_task,
     run_task_worker_until_idle,
 )
@@ -50,6 +60,7 @@ _SESSION = _session_id(_TASK)
 
 #: How far the turn got. "later" is its second model call, after a tool round.
 _TURNS = [
+    "running",
     "stopped",
     "cancelled",
     "stopped later",
@@ -67,6 +78,7 @@ class _End(NamedTuple):
     outcome: str | None
     #: Model calls after somebody came.
     calls: int
+    timeouts: int
     task: str | None
 
 
@@ -96,12 +108,19 @@ async def _interrupt_it(app, hosting, registration):
         pass
 
 
+async def _timeouts(app, session_id):
+    records = await app.session_store.query_events(
+        EventQuery(session_id=session_id, event_type=EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE)
+    )
+    return [record.event for record in records]
+
+
 async def _event(app, hosting, registration):
     await hosting.deliver(_delivery(registration.correlation), context=WORKER)
     await _host(app, hosting, registration)
 
 
-async def _end(backend, tmp_path, request, *, turn, late, comes, in_task) -> _End:
+async def _end(backend, tmp_path, request, *, turn, mode, late, comes, in_task) -> _End:
     later = turn.endswith("later")
     provider = (
         _lookup_then_answers() if later else ScriptedModelProvider([_answer() for _ in range(4)])
@@ -114,10 +133,16 @@ async def _end(backend, tmp_path, request, *, turn, late, comes, in_task) -> _En
         _,
     ):
         correlation, registration = await _reserve(
-            hosting, scope, key=_TASK, deadline=clock() + timedelta(days=1)
+            hosting,
+            scope,
+            key=_TASK,
+            # A turn that still runs is overtaken by a near one, within its task's lease.
+            deadline=clock()
+            + (timedelta(seconds=30) if late and turn == "running" else timedelta(days=1)),
         )
+        registration = registration.model_copy(update={"on_timeout": mode})
         await hosting.register(registration, context=WORKER)
-        reached, stream, seen = asyncio.Event(), provider.stream, []
+        reached, go_on, stream, seen = asyncio.Event(), asyncio.Event(), provider.stream, []
 
         async def model(model_request):
             seen.append(model_request)
@@ -125,7 +150,7 @@ async def _end(backend, tmp_path, request, *, turn, late, comes, in_task) -> _En
                 raise RuntimeError("the model is broken")
             if len(seen) == (2 if later else 1) and turn not in {"answered", "parked"}:
                 reached.set()
-                await asyncio.Event().wait()
+                await go_on.wait()
             async for event in stream(model_request):
                 yield event
 
@@ -165,22 +190,34 @@ async def _end(backend, tmp_path, request, *, turn, late, comes, in_task) -> _En
             )
 
         provider.stream = model
+        live = None
         with pytest.MonkeyPatch.context() as patched:
             if turn == "answered":
                 patched.setattr(_ExternalExecutionToWait, "park", before_parking)
             if in_task:
                 await app.task_store.create_task(TaskCreate(task_id=_TASK, type=_JOB))
+            if turn == "running":
+                live = asyncio.create_task(
+                    worker() if in_task else _park_root(hosting, registration, _SESSION)
+                )
+                await asyncio.wait_for(reached.wait(), 60)
+            elif in_task:
                 await _die(app, lost)
             else:
                 await ends(_park_root(hosting, registration, _SESSION))
-        # Past every lease and inactivity interval.
-        clock.advance(3600)
+        if live is None:
+            # Past every lease and inactivity interval.
+            clock.advance(3600)
+        if late:
+            clock.advance(24 * 3600 if live is None else 31)
         calls = len(seen)
         if late:
-            clock.advance(24 * 3600)
             await hosting.waits.observe(correlation, context=WORKER)
         with suppress(ContinuationConflict, ExternalWaitConflict, ExternalWaitUnavailable):
             await comes(app, hosting, registration)
+        go_on.set()
+        if live is not None:
+            await live
         for _ in range(3):
             clock.advance(3600)
             await worker()
@@ -194,6 +231,7 @@ async def _end(backend, tmp_path, request, *, turn, late, comes, in_task) -> _En
             ticket=native.ticket.state,
             outcome=None if wait.outcome is None else wait.outcome.kind,
             calls=len(seen) - calls,
+            timeouts=len(await _timeouts(app, _SESSION)),
             task=None
             if task is None
             else (task.error or {}).get("error") or f"{task.status.value} {task.result}",
@@ -204,7 +242,7 @@ async def _end(backend, tmp_path, request, *, turn, late, comes, in_task) -> _En
 _HANDED_BACK = "completed {'back': True}"
 
 
-def _expected(*, turn, late, comes, in_task) -> _End:
+def _expected(*, turn, mode, late, comes, in_task) -> _End:
     """The rules, in place of a table of every case."""
     failed = turn.startswith("failed")
     session = "failed" if failed else "interrupted"
@@ -212,29 +250,33 @@ def _expected(*, turn, late, comes, in_task) -> _End:
     def task(ends):
         return None if not in_task else "failed None" if failed else ends
 
+    if late and mode == "leave":
+        # The deadline decides, wherever the turn stood and whoever comes.
+        return _End(session, "RETIRED", "timeout", 0, 1, task("ExternalWaitTimedOut"))
     if late and comes is _retire:
-        return _End(session, "RETIRED", "timeout", 0, task(_HANDED_BACK))
+        return _End(session, "RETIRED", "timeout", 0, 0, task(_HANDED_BACK))
 
+    # From here on, both values of ``on_timeout`` do the same.
     outcome = "timeout" if late else "event" if comes is _event else None
     # A cancelled turn goes on after its tool round, but not without its task's claim.
     goes_on = turn == "cancelled later" and not in_task
-    if turn in {"answered", "parked"} or goes_on:
+    if turn in {"running", "answered", "parked"} or goes_on:
         if comes is _retire and turn in {"answered", "cancelled later"}:
             # Refused before the deadline, and nobody else brings the turn to its wait: a
             # worker stops the wait of a turn that was interrupted before it parked.
             if in_task:
-                return _End(session, "RETIRED", "cancelled", 0, _HANDED_BACK)
-            return _End(session, "ARMING", None, 0, None)
+                return _End(session, "RETIRED", "cancelled", 0, 0, _HANDED_BACK)
+            return _End(session, "ARMING", None, 0, 0, None)
         if outcome is None:
-            return _End(session, "WAITING", None, int(goes_on), task("running None"))
+            return _End(session, "WAITING", None, int(goes_on), 0, task("running None"))
         done = {"session_id": _SESSION, "agent_name": "root", "environment_name": None}
         calls = 1 + int(goes_on)
-        return _End("completed", "CONSUMED", outcome, calls, task(f"completed {done}"))
+        return _End("completed", "CONSUMED", outcome, calls, 0, task(f"completed {done}"))
     if in_task and not failed:
         # The turn can't reach its wait: that is stopped, and the task handed back.
-        return _End(session, "RETIRED", outcome or "cancelled", 0, _HANDED_BACK)
+        return _End(session, "RETIRED", outcome or "cancelled", 0, 0, _HANDED_BACK)
     # At rest, and nothing claimed it: an operator decides about the wait.
-    return _End(session, "ARMING", outcome, 0, task(None))
+    return _End(session, "ARMING", outcome, 0, 0, task(None))
 
 
 _ARRIVALS = {
@@ -255,24 +297,70 @@ def test_each_turn_ends_as_its_state_and_the_deadline_say(
     backend, comes, turn, in_task, late, tmp_path, request
 ):
     async def scenario():
-        case = {"turn": turn, "late": late, "comes": comes, "in_task": in_task}
-        assert await _end(backend, tmp_path, request, **case) == _expected(**case)
+        for mode in ("continue", "leave"):
+            case = {"turn": turn, "mode": mode, "late": late, "comes": comes, "in_task": in_task}
+            path = tmp_path / mode
+            path.mkdir()
+            assert (await _end(backend, path, request, **case), mode) == (_expected(**case), mode)
 
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("mode", ["continue", "leave"])
+def test_a_person_who_stops_a_running_turn_decides_how_its_task_fails(
+    mode, late, tmp_path, request
+):
+    """Its worker is alive, so its handler fails with the turn, whatever the deadline says."""
+
+    async def scenario():
+        async with hosted("memory", tmp_path, request) as (clock, app, hosting, scope, provider):
+            correlation, registration = await _reserve(
+                hosting, scope, key=_TASK, deadline=clock() + timedelta(seconds=30)
+            )
+            registration = registration.model_copy(update={"on_timeout": mode})
+            await hosting.register(registration, context=WORKER)
+            await app.task_store.create_task(TaskCreate(task_id=_TASK, type=_JOB))
+            answering = asyncio.Event()
+
+            async def slow(model_request):
+                answering.set()
+                await asyncio.Event().wait()
+                yield
+
+            provider.stream = slow
+            worker = asyncio.create_task(_drain(app, _job(hosting, registration)))
+            await asyncio.wait_for(answering.wait(), 60)
+            if late:
+                clock.advance(31)
+                await hosting.waits.observe(correlation, context=WORKER)
+            await _interrupt_it(app, hosting, registration)
+            await worker
+            task = await app.task_store.load_task(_TASK)
+            assert (task.status, task.error["error"]) == (
+                TaskStatus.FAILED,
+                "ExternalWaitUnavailable",
+            )
+            session = await app.session_store.load(_SESSION)
+            assert session.status is SessionStatus.INTERRUPTED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["continue", "leave"])
 @pytest.mark.parametrize(
     ("comes", "late"),
     [(_event, False), (_host, True), (_retire, True)],
     ids=["event", "deadline", "retired"],
 )
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_nothing_reopens_a_closed_session(backend, comes, late, tmp_path, request):
+def test_nothing_reopens_a_closed_session(backend, comes, late, mode, tmp_path, request):
     async def scenario():
         async with hosted(backend, tmp_path, request) as (clock, app, hosting, scope, provider):
             correlation, registration = await _reserve(
                 hosting, scope, key=_TASK, deadline=clock() + timedelta(days=1)
             )
+            registration = registration.model_copy(update={"on_timeout": mode})
             await hosting.register(registration, context=WORKER)
             await _park_root(hosting, registration, _SESSION)
             await app.close_session(_SESSION, reason="No longer needed.")
@@ -285,6 +373,7 @@ def test_nothing_reopens_a_closed_session(backend, comes, late, tmp_path, reques
             session = await app.session_store.load(_SESSION)
             assert session.status is SessionStatus.FAILED
             assert len(provider.requests) == 1
+            assert await _timeouts(app, _SESSION) == []
 
     asyncio.run(scenario())
 
@@ -316,7 +405,7 @@ def _script(answer):
 
 
 @asynccontextmanager
-async def _answering(answer, tmp_path, request):
+async def _answering(answer, mode, tmp_path, request):
     """A root turn whose first model step ends as ``answer`` says."""
     provider = ScriptedModelProvider(
         [_script(answer), _script("native") if answer.endswith("native") else _answer()],
@@ -332,6 +421,7 @@ async def _answering(answer, tmp_path, request):
         _correlation, registration = await _reserve(
             hosting, scope, key=_TASK, deadline=clock() + timedelta(days=1)
         )
+        registration = registration.model_copy(update={"on_timeout": mode})
         await hosting.register(registration, context=WORKER)
         spec = StructuredOutputSpec(
             json_schema={
@@ -367,13 +457,14 @@ async def _answering(answer, tmp_path, request):
         yield app, hosting, registration, provider, clock, turn, state
 
 
+@pytest.mark.parametrize("mode", ["continue", "leave"])
 @pytest.mark.parametrize("ends", ["failed", "stopped"])
 @pytest.mark.parametrize("answer", ["native", "output_tool", "final_tool"])
 def test_a_complete_answer_reaches_its_wait_however_the_parking_ended(
-    answer, ends, tmp_path, request
+    answer, ends, mode, tmp_path, request
 ):
     async def scenario():
-        async with _answering(answer, tmp_path, request) as (
+        async with _answering(answer, mode, tmp_path, request) as (
             app,
             hosting,
             registration,
@@ -408,13 +499,14 @@ def test_a_complete_answer_reaches_its_wait_however_the_parking_ended(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("mode", ["continue", "leave"])
 @pytest.mark.parametrize("ends", ["failed", "stopped"])
 @pytest.mark.parametrize("answer", ["paused", "invalid native", "invalid output_tool"])
-def test_a_turn_that_asked_for_another_step_is_not_run_again(answer, ends, tmp_path, request):
+def test_a_turn_that_asked_for_another_step_is_not_run_again(answer, ends, mode, tmp_path, request):
     """It ended in that step, though the step before it published an answer of its own."""
 
     async def scenario():
-        async with _answering(answer, tmp_path, request) as (
+        async with _answering(answer, mode, tmp_path, request) as (
             app,
             hosting,
             registration,
@@ -460,7 +552,7 @@ def test_an_answer_that_was_not_checked_yet_is_checked_before_a_persons_stop_dec
     """A valid one is complete. For an invalid one recovery would call the model again."""
 
     async def scenario():
-        async with _answering(answer, tmp_path, request) as (
+        async with _answering(answer, "continue", tmp_path, request) as (
             app,
             hosting,
             registration,
@@ -509,7 +601,7 @@ def test_a_turn_that_failed_without_an_answer_is_left_alone(answer, tmp_path, re
     """Its last step is published, but nothing in it can be recovered."""
 
     async def scenario():
-        async with _answering(answer, tmp_path, request) as (
+        async with _answering(answer, "continue", tmp_path, request) as (
             app,
             hosting,
             registration,
@@ -545,7 +637,7 @@ def test_an_earlier_turns_answer_is_not_taken_for_this_ones(tmp_path, request):
     """The session keeps an earlier turn's last step until the next one has its own."""
 
     async def scenario():
-        async with _answering("final_tool", tmp_path, request) as (
+        async with _answering("final_tool", "continue", tmp_path, request) as (
             app,
             hosting,
             registration,
@@ -707,7 +799,7 @@ def test_a_host_that_lacks_what_a_stopped_turn_ran_with_leaves_it_alone(
 
 def test_an_answer_waits_for_a_process_that_has_its_final_tool(tmp_path, request, monkeypatch):
     async def scenario():
-        async with _answering("final_tool", tmp_path, request) as (
+        async with _answering("final_tool", "continue", tmp_path, request) as (
             app,
             hosting,
             registration,

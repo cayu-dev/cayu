@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import aclosing
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
@@ -9,8 +10,11 @@ from uuid import NAMESPACE_URL, uuid5
 from cayu.external_wait_tasks import (
     CHILD_SESSION_REFUSAL,
     ended_during_delivery,
+    fail_timed_out_task,
+    is_handed_off,
     service_under_task,
     task_ended,
+    timed_out_event,
 )
 from cayu.external_waits import (
     ExternalEventWaits,
@@ -31,6 +35,7 @@ from cayu.sessions.external_waits import (
     _Value,
     external_wait_digest,
 )
+from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import ResumeRequest, RunRequest, copy_resume_request, copy_run_request
 from cayu.tasks.parked_continuation import declares_parked_handoffs
 
@@ -38,7 +43,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from cayu.applications import CayuApp
+    from cayu.events import Event
     from cayu.runtime.loop_policies import LoopPolicy
+
+_logger = logging.getLogger(__name__)
 
 
 class SessionExternalWaitReceipt(_Value):
@@ -104,7 +112,11 @@ class SessionExternalWaitAdapter:
         context: ExternalWaitContext,
         inactive_for_seconds: int = EXTERNAL_RECOVERY_INACTIVITY_S,
     ) -> SessionExternalWaitReceipt:
-        """Recover an admitted unfinished turn through the native recovery owner."""
+        """Recover an admitted unfinished turn through the native recovery owner.
+
+        What is stored decides first. A turn whose wait is being retired, or timed out
+        and leaves its session, is only brought to rest: no part of it runs again.
+        """
         from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 
         if type(inactive_for_seconds) is not int or inactive_for_seconds < 0:
@@ -112,6 +124,9 @@ class SessionExternalWaitAdapter:
         registration = _snapshot(registration, ExternalWaitRegistration)
         context = _snapshot(context, ExternalWaitContext)
         self.waits._authorize(registration.correlation.request, context, "service")
+        if registration.on_timeout == "leave":
+            # A deadline that has passed decides before anything of the turn runs again.
+            await self.waits.observe(registration.correlation, context=context)
         retained = await self.waits.store._read_external_wait(
             registration.correlation.request.scope,
             registration.correlation.request.correlation_key,
@@ -138,9 +153,13 @@ class SessionExternalWaitAdapter:
                 session_id=session_id,
                 wait=await self.waits.inspect(registration.correlation, context=context),
             )
+        interrupting = session.status is SessionStatus.INTERRUPTING
         await self.app._session_recovery.recover_incomplete_session(
             recovery_request,
-            execution_to_wait=boundary,
+            # An interruption already asked for is finished as itself, not decided again.
+            execution_to_wait=None
+            if interrupting and boundary._cleanup_requested(retained)
+            else boundary,
         )
         current = await self.waits.store._read_external_wait(
             registration.correlation.request.scope,
@@ -233,18 +252,23 @@ class SessionExternalWaitAdapter:
             or retained.continuation is None
         ):
             raise ExternalWaitUnavailable("External retirement has no native continuation binding.")
-        command = self.waits._command(
-            "prepare_retirement",
-            correlation,
-            registration=registration,
-            continuation=retained.continuation,
-            operation_key=operation_key,
-        )
-        self.waits._authorize(correlation.request, context, "service")
-        with settlement_scope(command):
-            await self.waits._mutate(command)
+        native = None
+        if retained.left_on_timeout and retained.execution_retirement is None:
+            native = await load_prepared_continuation(self.waits.store, retained.continuation)
+        if native is None or native.ticket.state != "RETIRED":
+            command = self.waits._command(
+                "prepare_retirement",
+                correlation,
+                registration=registration,
+                continuation=retained.continuation,
+                operation_key=operation_key,
+            )
+            self.waits._authorize(correlation.request, context, "service")
+            with settlement_scope(command):
+                await self.waits._mutate(command)
+        # Else its timeout already retired it, and only the acknowledgement is left.
         await self.service_wait(registration, context=context)
-        return await self.waits.inspect(correlation, context=context)
+        return await self.waits.inspect(registration.correlation, context=context)
 
     @external_wait_entrance
     async def run_to_wait(
@@ -445,8 +469,17 @@ class SessionExternalWaitAdapter:
                 if retained.service is None:
                     raise ExternalWaitUnavailable("External admission lost its exact service.")
                 retire_requested = False
-        if retire_requested or (
-            retained.outcome is not None and retained.outcome.kind in {"cancelled", "unavailable"}
+        events: tuple[Event, ...] = ()
+        if retained.left_on_timeout and not retained.retirement_complete:
+            # The deadline already decided: no turn, whoever retires the wait.
+            events = (self.app._event_writer.prepare(timed_out_event(retained)),)
+        if (
+            retire_requested
+            or retained.left_on_timeout
+            or (
+                retained.outcome is not None
+                and retained.outcome.kind in {"cancelled", "unavailable"}
+            )
         ):
             if not retained.retirement_complete:
                 native = await load_prepared_continuation(self.waits.store, retained.continuation)
@@ -457,6 +490,11 @@ class SessionExternalWaitAdapter:
                     and native.consumption is None
                     and not native.services
                 ):
+                    if events:
+                        # A timeout that leaves the session ends in this order, whoever
+                        # comes and wherever an earlier one stopped: the task fails, the
+                        # session rests, the wait is retired.
+                        await self._fail_task_of_timed_out_turn(retained, handed_off=True)
                     # Reconcile writer release through ordinary native interruption
                     # recovery. Its live-owner, claim and effect cleanup gates still
                     # arbitrate takeover; terminal control cannot grant dispatch.
@@ -469,7 +507,20 @@ class SessionExternalWaitAdapter:
                         if self.waits.store.supports_session_execution
                         else EXTERNAL_RECOVERY_INACTIVITY_S,
                     )
-            await receiver.retire_released(boundary.owner)
+                    if events:
+                        if not await boundary.recovery_is_settled(retained):
+                            raise ExternalWaitUnavailable(
+                                "External service has not reached its parked boundary."
+                            )
+                        # A lost worker's task is handed off once its session rests.
+                        await self._fail_task_of_timed_out_turn(retained)
+            await receiver.retire_released(
+                boundary.owner,
+                task_ended=lambda task_id, session: task_ended(self.app, task_id, session),
+                events=events,
+            )
+            if events:
+                await self._deliver_retirement_events(events)
         else:
             await self.waits.project(registration, context=context)
             retained = await self.waits.store._read_external_wait(
@@ -553,6 +604,40 @@ class SessionExternalWaitAdapter:
             session_id=session_id,
             wait=await self.waits.inspect(registration.correlation, context=context),
         )
+
+    async def _fail_task_of_timed_out_turn(
+        self, retained: ExternalWaitRecord, *, handed_off: bool = False
+    ) -> None:
+        """Fail the task of a turn whose wait timed out and leaves its session.
+
+        With ``handed_off``, only a task no worker holds: it needs nothing of the session.
+        """
+        assert retained.continuation is not None and retained.registration is not None
+        task_id = None if retained.execution is None else retained.execution.intent.task_id
+        if task_id is None:
+            return
+        session_id = retained.continuation.intent.session_id
+        if await task_ended(self.app, task_id, session_id):
+            return
+        if handed_off and not await is_handed_off(self.app, session_id):
+            return
+        await fail_timed_out_task(self.app, retained.registration, session_id)
+
+    async def _deliver_retirement_events(self, events: tuple[Event, ...]) -> None:
+        """Hand a retirement's stored events to sinks and watchers, best effort.
+
+        They are durable with their delivery owed, so whatever fails here is
+        delivered by the ordinary recovery of event deliveries.
+        """
+        try:
+            await self.app._event_writer.fan_out_persisted(list(events))
+        except Exception as exc:
+            _logger.warning(
+                "Delivering the timeout event of session %s failed (%s); event delivery "
+                "recovery retries it.",
+                self.app.redact_json(events[0].session_id),
+                type(exc).__name__,
+            )
 
     async def _waiting_turn_task_id(
         self, retained: ExternalWaitRecord, *, context: ExternalWaitContext

@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from types import FunctionType, MethodType
@@ -456,6 +457,10 @@ def _continuation_writer_was_released(
 
 
 _Answer = TypeVar("_Answer")
+
+
+class _ContinuationAlreadyRetired(Exception):
+    """A retirement that carries events found the ticket already retired the same way."""
 
 
 class SessionStore(ABC):
@@ -4141,8 +4146,14 @@ class SessionStore(ABC):
             raise ContinuationUnavailable("Continuation consumption was not durably readable.")
         return record
 
-    async def retire_continuation(self, retirement: ContinuationRetirement) -> ContinuationRecord:
-        """Atomically retire a ticket, losing only to an already committed consume."""
+    async def retire_continuation(
+        self, retirement: ContinuationRetirement, *, events: tuple[Event, ...] = ()
+    ) -> ContinuationRecord:
+        """Atomically retire a ticket, losing only to an already committed consume.
+
+        ``events`` are appended in the retirement's own write; a call that finds the
+        ticket already retired the same way appends nothing.
+        """
 
         from cayu.collaboration._preparation import prepare_contract
         from cayu.sessions._session_continuation import (
@@ -4206,6 +4217,8 @@ class SessionStore(ABC):
                 require_ticket_identity(existing.ticket, retirement.ticket)
                 replay = existing.model_copy(update={"ticket": retirement.ticket})
                 if replay == retirement:
+                    if events:
+                        raise _ContinuationAlreadyRetired
                     updated = record
                 else:
                     raise ContinuationConflict("Continuation was retired differently.")
@@ -4288,12 +4301,14 @@ class SessionStore(ABC):
                 operation_records={key: updated.model_dump(mode="json")},
             )
 
-        await self._publish_continuation_operation(
-            ticket.session_id,
-            idempotency_key=key,
-            operation_transform=transform,
-            events=[],
-        )
+        # The replay's write is given up before it commits, and its events with it.
+        with suppress(_ContinuationAlreadyRetired):
+            await self._publish_continuation_operation(
+                ticket.session_id,
+                idempotency_key=key,
+                operation_transform=transform,
+                events=list(events),
+            )
         record = await self.load_continuation_ticket(
             ticket.session_id,
             registration_key=ticket.registration_key,

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from cayu.collaboration._preparation import contract_bytes, prepare_contract
+from cayu.events import Event
 from cayu.external_waits import ExternalEventWaits, ExternalWaitContext, _snapshot
 from cayu.runtime._external_wait_binding import load_prepared_continuation
 from cayu.sessions._external_wait_records import elected_external_latch
@@ -25,6 +27,7 @@ from cayu.sessions.external_waits import (
 
 if TYPE_CHECKING:
     from cayu.runtime._session_continuation_owner import SessionContinuationOwner
+    from cayu.sessions._session_continuation import ContinuationRecord
 
 
 class ExternalWaitLatchReceiver(RetainedContinuationLatchReceiver):
@@ -76,8 +79,20 @@ class ExternalWaitLatchReceiver(RetainedContinuationLatchReceiver):
         with settlement_scope(command):
             return await self._waits._mutate(command)
 
-    async def retire_released(self, owner: SessionContinuationOwner) -> ExternalWaitRecord:
-        """Reconstruct exact cleanup; never cancel a live external job or invocation."""
+    async def retire_released(
+        self,
+        owner: SessionContinuationOwner,
+        *,
+        task_ended: Callable[[str, str], Awaitable[bool]] | None = None,
+        events: tuple[Event, ...] = (),
+    ) -> ExternalWaitRecord:
+        """Reconstruct exact cleanup; never cancel a live external job or invocation.
+
+        ``events`` are appended by the write that retires the wait, and only by it.
+        ``task_ended`` says whether the task of a session ended, by their ids. A wait
+        that leaves its session at the deadline is retired only once it did, whoever
+        asks: without its wait, a running task would be handed back and run the model.
+        """
         from cayu.runtime._continuation_wait_settlement import acknowledge_retirement
         from cayu.sessions._session_continuation import (
             ContinuationReleasedRetirement,
@@ -97,6 +112,7 @@ class ExternalWaitLatchReceiver(RetainedContinuationLatchReceiver):
             or (
                 record.execution_retirement is None
                 and record.outcome.kind not in {"cancelled", "unavailable"}
+                and not record.left_on_timeout
             )
             or owner.store is not self._waits.store
             or owner.receiver is not self
@@ -124,6 +140,8 @@ class ExternalWaitLatchReceiver(RetainedContinuationLatchReceiver):
             ),
             reason="cancelled"
             if control is None and record.outcome.kind == "cancelled"
+            else "expired"
+            if control is None and record.left_on_timeout
             else "unavailable",
             retired_at=datetime.fromtimestamp(
                 (record.outcome.selected_at_ms if control is None else control.prepared_at_ms)
@@ -137,17 +155,54 @@ class ExternalWaitLatchReceiver(RetainedContinuationLatchReceiver):
         # receipt; do not try to rewrite that decision under the new control.
         retired = native
         if native.ticket.state != "RETIRED":
-            retired = await owner.retire_released(
-                ContinuationReleasedRetirement(
-                    retirement=retirement,
-                    permit_operation=None,
-                    permit_commitment=None,
+            task_id = None if record.execution is None else record.execution.intent.task_id
+            # A task that ended stays ended, so this still holds when the write commits.
+            if (
+                record.left_on_timeout
+                and task_id is not None
+                and (
+                    task_ended is None
+                    or not await task_ended(task_id, record.continuation.intent.session_id)
                 )
-            )
+            ):
+                raise ExternalWaitUnavailable(
+                    "The task of a wait that timed out has to fail before the wait is retired."
+                )
+            if await self._writer_overtaken(native):
+                # Another recovery stopped the turn, so its own release can't be shown.
+                retired = await owner.retire(
+                    retirement.model_copy(update={"reason": "superseded"}), events=events
+                )
+            else:
+                retired = await owner.retire_released(
+                    ContinuationReleasedRetirement(
+                        retirement=retirement,
+                        permit_operation=None,
+                        permit_commitment=None,
+                    ),
+                    events=events,
+                )
         await self.reconcile_handoff()
         if retired.released_retirement is not None:
             await acknowledge_retirement(owner, self._registration, retired)
         return await self.reconcile_handoff()
+
+    async def _writer_overtaken(self, native: ContinuationRecord) -> bool:
+        """Whether a later writer than the wait's own took the session over and let go."""
+        from cayu.runtime._checkpoint_store import (
+            load_runtime_session_checkpoint_snapshot,
+            runtime_checkpoint_session_store,
+        )
+        from cayu.sessions._session_continuation import continuation_writer_frontier
+        from cayu.sessions.store import _continuation_writer_was_released
+
+        session, checkpoint = await load_runtime_session_checkpoint_snapshot(
+            runtime_checkpoint_session_store(self._waits.store), native.ticket.session_id
+        )
+        writer, released = continuation_writer_frontier(native)
+        return session.run_epoch > writer + (not released) and _continuation_writer_was_released(
+            session, checkpoint
+        )
 
     async def authenticate_continuation_retirement(self, registration, candidate) -> str:
         from cayu.runtime._continuation_wait_settlement import retirement_receipt

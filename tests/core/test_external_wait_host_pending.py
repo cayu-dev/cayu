@@ -228,7 +228,7 @@ def test_host_preserves_receiving_authority_failures(failure_type, monkeypatch):
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
 def test_cancelled_live_writer_does_not_stop_later_waits(backend, tmp_path, request):
-    from cayu.sessions.external_waits import ExternalWaitUnavailable
+    from cayu import SessionStatus
 
     async def scenario():
         async with stores(backend, tmp_path, request, [datetime.now(UTC)]) as (store, reopen):
@@ -332,8 +332,10 @@ def test_cancelled_live_writer_does_not_stop_later_waits(backend, tmp_path, requ
                 assert provider.dispatches == 3
             finally:
                 release.set()
-                with pytest.raises(ExternalWaitUnavailable):
-                    await running
+                # The turn parks as usual, though its wait was cancelled meanwhile.
+                receipt = await asyncio.wait_for(running, 60)
+                assert receipt.wait.outcome.kind == "cancelled"
+                assert (await store.load(session_id)).status is SessionStatus.INTERRUPTED
                 await app.aclose()
                 await other_app.aclose()
                 await waits.aclose()

@@ -360,6 +360,7 @@ def transition(
             or current.outcome is None
             or current.outcome != command.expected_outcome
             or current.outcome.kind not in {"event", "timeout"}
+            or current.left_on_timeout
             or command.projection_json is None
         ):
             raise ExternalWaitConflict("External projection lacks its exact registered outcome.")

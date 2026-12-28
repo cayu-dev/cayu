@@ -1601,6 +1601,11 @@ class SessionTaskLifecycle:
                     raise TaskClaimLost(
                         "Attached task failure replay lost its session incarnation."
                     )
+                if task_worker_id is None and await self._left_by_timed_out_wait(task):
+                    # Its failure is complete and says nothing about the session, which
+                    # goes on without a task, as after a task that completed.
+                    await self.task_store.require_unretired_task_session(session_id)
+                    return None, None
                 await self.require_linked_continuation_task_authority(
                     task_id=task.id,
                     task_worker_id=task_worker_id,
@@ -1650,6 +1655,24 @@ class SessionTaskLifecycle:
             session_instance_id=live_session.instance_id,
         )
         return task.id, live_session.instance_id
+
+    async def _left_by_timed_out_wait(self, task: Task) -> bool:
+        """Whether a failed task ended because its external wait left the session.
+
+        The wait's event proves it: the write that retires the wait appends it, after
+        the task has failed. Before that the wait still holds the session.
+        """
+        from cayu.sessions.external_waits import (
+            EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE,
+            ExternalWaitTimedOut,
+        )
+
+        if (task.error or {}).get("error") != ExternalWaitTimedOut.__name__:
+            return False
+        records = await self.session_store.query_events(
+            EventQuery(session_id=task.session_id, event_type=EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE)
+        )
+        return any(record.event.payload.get("task_id") == task.id for record in records)
 
     async def require_linked_continuation_task_authority(
         self,

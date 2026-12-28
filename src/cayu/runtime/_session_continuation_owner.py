@@ -93,6 +93,7 @@ from cayu.vaults.redaction import SecretRedactor
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.collaboration.access import CollaborationAccessContext
+    from cayu.events import Event
 
 LATCH_FAMILY = FamilyVersion(family="session.continuation.latch", version=1)
 T = TypeVar("T")
@@ -495,7 +496,11 @@ class SessionContinuationOwner:
         )
 
     async def retire(
-        self, candidate: ContinuationRetirement, *, invocation: InvocationContext | None = None
+        self,
+        candidate: ContinuationRetirement,
+        *,
+        invocation: InvocationContext | None = None,
+        events: tuple[Event, ...] = (),
     ) -> ContinuationRecord:
         """Retire with writer authority, or exclude an overtaken unconsumed wait.
 
@@ -516,7 +521,7 @@ class SessionContinuationOwner:
 
         async def publish() -> ContinuationRecord:
             with retirement_scope(retirement, invocation):
-                return await self.store.retire_continuation(retirement)
+                return await self.store.retire_continuation(retirement, events=events)
 
         return await self._observe(
             publish,
@@ -544,7 +549,7 @@ class SessionContinuationOwner:
         return await self.retire(retirement, invocation=invocation)
 
     async def retire_released(
-        self, candidate: ContinuationReleasedRetirement
+        self, candidate: ContinuationReleasedRetirement, *, events: tuple[Event, ...] = ()
     ) -> ContinuationRecord:
         """Retire only through native release and acknowledged service evidence."""
         from cayu.sessions._session_continuation_scope import released_retirement_scope
@@ -584,7 +589,7 @@ class SessionContinuationOwner:
 
         async def retire():
             with released_retirement_scope(expected):
-                return await self.store.retire_continuation(expected.retirement)
+                return await self.store.retire_continuation(expected.retirement, events=events)
 
         return await self._observe(
             retire,

@@ -97,8 +97,8 @@ def test_explicit_retirement_preserves_event_and_reconstructs_exact_cleanup(
             mutate = waits._mutate
             native_committed = asyncio.Event()
 
-            async def lose_native_ack(owner, candidate):
-                await native_retire(owner, candidate)
+            async def lose_native_ack(owner, candidate, **kwargs):
+                await native_retire(owner, candidate, **kwargs)
                 native_committed.set()
                 if lost_ack == "cancel_native":
                     await asyncio.Event().wait()
@@ -209,11 +209,11 @@ def test_explicit_control_reconciles_automatic_retirement_that_lost_acknowledgem
             entered = [asyncio.Event(), asyncio.Event()]
             release = [asyncio.Event(), asyncio.Event()]
 
-            async def pause_retirement(owner, candidate):
+            async def pause_retirement(owner, candidate, **kwargs):
                 index = int(candidate.retirement.control_id.startswith("external-retire-control:"))
                 entered[index].set()
                 await release[index].wait()
-                result = await native_retire(owner, candidate)
+                result = await native_retire(owner, candidate, **kwargs)
                 if index == 0:
                     raise RuntimeError("automatic retirement acknowledgement lost")
                 return result
@@ -302,10 +302,10 @@ def test_retirement_and_inflight_service_use_the_native_decision(
                 await admit_release.wait()
                 return await native_admit(owner, candidate, command, invocation=invocation)
 
-            async def pause_retirement(owner, candidate):
+            async def pause_retirement(owner, candidate, **kwargs):
                 retirement_entered.set()
                 await retire_release.wait()
-                return await native_retire(owner, candidate)
+                return await native_retire(owner, candidate, **kwargs)
 
             async def interrupt_prepared_admission(native_store, consumption, command):
                 await native_store.consume_continuation(consumption)

@@ -293,7 +293,11 @@ class ExternalEventWaits:
             )
         if current.projection_json is not None:
             return _view(current)
-        if current.outcome is None or current.outcome.kind not in {"event", "timeout"}:
+        if (
+            current.outcome is None
+            or current.outcome.kind not in {"event", "timeout"}
+            or current.left_on_timeout
+        ):
             raise ExternalWaitUnavailable("External wait has no outcome eligible for continuation.")
         projector = self._projectors.get(
             (registration.projector_id, registration.projector_version)

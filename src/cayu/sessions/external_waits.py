@@ -41,6 +41,12 @@ EXTERNAL_RECOVERY_INACTIVITY_S = 60
 Identifier = Annotated[StrictStr, Field(min_length=1, max_length=256)]
 Digest = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")]
 OutcomeKind = Literal["event", "timeout", "cancelled", "unavailable"]
+#: What a wait whose deadline passed does with its session: ``continue`` runs one more
+#: turn with the timeout as its input; ``leave`` starts nothing and leaves the session
+#: interrupted.
+OnTimeout = Literal["continue", "leave"]
+#: The session event of a wait that timed out and left its session as it was.
+EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE = "custom.cayu.external_wait.timed_out"
 
 
 class ExternalWaitConflict(ValueError):
@@ -49,6 +55,10 @@ class ExternalWaitConflict(ValueError):
 
 class ExternalWaitUnavailable(RuntimeError):
     """No positive receiving evidence is available; this is not exclusion."""
+
+
+class ExternalWaitTimedOut(RuntimeError):
+    """A task's external wait passed its deadline and left its session as it was."""
 
 
 class ExternalWaitCapacityExceeded(RuntimeError):
@@ -114,6 +124,9 @@ class ExternalWaitRegistration(_Value):
     operation_key: Identifier
     projector_id: Identifier
     projector_version: StrictInt = Field(ge=1, le=9007199254740991)
+    #: Left out of the stored registration at its default, so a wait that continues on
+    #: its timeout keeps the identity it always had.
+    on_timeout: OnTimeout = Field(default="continue", exclude_if=lambda value: value == "continue")
 
 
 class ExternalWaitRetirementRequest(_Value):
@@ -301,6 +314,16 @@ class ExternalWaitRecord(_Value):
             or (self.handoff == "excluded" and not self.retirement_complete)
         )
 
+    @property
+    def left_on_timeout(self) -> bool:
+        """Its deadline won, and it was registered to leave the session then."""
+        return (
+            self.outcome is not None
+            and self.outcome.kind == "timeout"
+            and self.registration is not None
+            and self.registration.on_timeout == "leave"
+        )
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def strict_schema_version(cls, value: object) -> object:
@@ -402,6 +425,7 @@ class ExternalWaitRecord(_Value):
                 self.registration is None
                 or self.outcome is None
                 or self.outcome.kind not in {"event", "timeout"}
+                or self.left_on_timeout
             ):
                 raise ValueError("External projection has no eligible registered outcome.")
             canonical_payload(self.projection_json, self.correlation.limits.projection_bytes)

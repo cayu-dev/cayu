@@ -9,6 +9,9 @@ task with that same wait and continues the session under it; the task then
 completes, fails or is handed off again with its session. Nothing else continues
 the session: deliveries and sweeps only schedule the service task.
 
+A wait registered with ``on_timeout="leave"`` that reaches its deadline fails its task
+with ``ExternalWaitTimedOut``, under the same claim, and is then retired: no turn runs.
+
 A wait whose task ended is retired instead of continued. Interrupting the session
 retires its wait, and the worker then hands the task back unparked. Deleting it is
 refused while its task runs.
@@ -24,8 +27,10 @@ from weakref import WeakKeyDictionary
 
 from cayu.sessions.external_waits import (
     EXTERNAL_RECOVERY_INACTIVITY_S,
+    EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE,
     ExternalWaitRegistration,
     ExternalWaitScope,
+    ExternalWaitTimedOut,
     ExternalWaitUnavailable,
     external_wait_digest,
 )
@@ -43,6 +48,7 @@ from cayu.tasks.queries import TaskQuery
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.events import Event
     from cayu.external_wait_hosting import ExternalWaitHosting
     from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
     from cayu.session_external_waits import SessionExternalWaitAdapter
@@ -90,6 +96,8 @@ class ParkedExternalWait(NamedTuple):
     #: Its event's delivery is already admitting the continuation; only that
     #: service may settle it now.
     delivering: bool
+    #: Its turn hasn't parked on it: it still runs, or it died or was stopped before.
+    arming: bool
 
 
 async def parked_external_wait(
@@ -188,6 +196,7 @@ async def _held_wait(
             ),
             source_key=target.object_id,
             delivering=continuation.consumption is not None,
+            arming=ticket.state == "ARMING",
         )
     return None
 
@@ -199,10 +208,35 @@ async def external_parked_wait(app: CayuApp, session_id: str) -> TaskParkedWait 
     still sees the task parked and never hands it to a generic continuation.
     """
 
-    parked = await parked_external_wait(app, session_id)
-    if parked is None or await _registration(app, parked) is None:
+    parked = await parked_external_wait(app, session_id, states=_HELD)
+    if parked is None:
+        return None
+    if parked.arming:
+        # Its turn died before it parked. Only a wait whose deadline then leaves the
+        # session keeps the task: its service fails it, and nothing else may run it.
+        if await _left_registration(app, parked) is None:
+            return None
+    elif await _registration(app, parked) is None:
         return None
     return TaskParkedWait(kind="external_wait", wait_id=parked.wait_id)
+
+
+async def _left_registration(
+    app: CayuApp, held: ParkedExternalWait
+) -> ExternalWaitRegistration | None:
+    """The registration of a held wait whose deadline won and leaves its session, if so."""
+
+    record: ExternalWaitRecord | None = await app.session_store._read_external_wait(
+        held.scope, held.source_key
+    )
+    if (
+        record is None
+        or not record.left_on_timeout
+        or record.registration is None
+        or external_wait_digest(record.registration) != held.wait_id
+    ):
+        return None
+    return record.registration
 
 
 async def _registration(
@@ -375,6 +409,117 @@ async def service_under_task(
         raise ExternalWaitOwnerBusy(owner.id)
 
 
+def timed_out_event(retained: ExternalWaitRecord) -> Event:
+    """The event of a wait that timed out and left its session as it was.
+
+    Its id comes from the wait, so every servicing names the same event.
+    """
+
+    from cayu.events import (
+        Event,
+        event_with_runtime_envelope_authority,
+        event_with_runtime_generated_id,
+    )
+
+    assert retained.registration is not None and retained.continuation is not None
+    request = retained.correlation.request
+    assert request.deadline is not None
+    wait_id = external_wait_digest(retained.registration)
+    payload: dict[str, object] = {
+        "wait_id": wait_id,
+        "application_scope": request.scope.application_scope,
+        "generation": request.scope.generation,
+        "source": request.source,
+        "correlation_key": request.correlation_key,
+        "deadline": request.deadline.isoformat(),
+        "on_timeout": retained.registration.on_timeout,
+    }
+    if retained.execution is not None and retained.execution.intent.task_id is not None:
+        payload["task_id"] = retained.execution.intent.task_id
+    event = event_with_runtime_generated_id(
+        Event(
+            type=EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE,
+            id="external-wait-timed-out:" + wait_id,
+            session_id=retained.continuation.intent.session_id,
+            payload=payload,
+        )
+    )
+    return event_with_runtime_envelope_authority(event, "session_id")
+
+
+async def is_handed_off(app: CayuApp, session_id: str) -> bool:
+    """Whether no worker holds the session's task, and its session is interrupted."""
+
+    owner = await owning_task(app, session_id)
+    session = await app.session_store.load(session_id)
+    return (
+        owner is not None
+        and owner.worker_id is None
+        and owner.interrupted_handoff_id is not None
+        and session is not None
+        and session.status is SessionStatus.INTERRUPTED
+    )
+
+
+async def fail_timed_out_task(
+    app: CayuApp, registration: ExternalWaitRegistration, session_id: str
+) -> None:
+    """Fail the task parked on a wait that timed out and leaves its session.
+
+    The elected deadline decides, whoever retires the wait: its own service, an operator
+    or an interruption of the session. The task fails under the claim that would have
+    continued it, so only a cancellation of the task comes first. A handler's failure
+    ends its task for good: nothing starts it again, which would run the model.
+    """
+
+    owner = await owning_task(app, session_id)
+    if owner is None:
+        # It ended since it was read.
+        return
+    wait_id = external_wait_digest(registration)
+    handed_off = await handed_off_owner(
+        app,
+        owner,
+        parked=TaskParkedWait(kind="external_wait", wait_id=wait_id),
+        still_waiting=True,
+        busy=ExternalWaitOwnerBusy,
+    )
+    if handed_off is None:
+        if await task_ended(app, owner.id, session_id):
+            # Another servicing failed it, or someone ended it.
+            return
+        raise ExternalWaitUnavailable("The waiting session's task is parked on another trigger.")
+    owner, presented = handed_off
+    assert owner.session_id is not None and owner.session_instance_id is not None
+    assert owner.interrupted_handoff_id is not None
+    request = registration.correlation.request
+    assert request.deadline is not None
+    message = (
+        f"No event of source {request.source} arrived for {request.correlation_key} before "
+        f"{request.deadline.isoformat()}. The wait leaves session {session_id} interrupted, "
+        "without another turn."
+    )
+
+    async def fail(owned_app: CayuApp, claimed: Task, claimed_by: str):
+        raise ExternalWaitTimedOut(message)
+
+    await run_under_parked_claim(
+        app,
+        task_id=owner.id,
+        session_id=owner.session_id,
+        session_instance_id=owner.session_instance_id,
+        handoff_id=owner.interrupted_handoff_id,
+        parked=presented,
+        operation=f"cayu.external-wait-timeout.v1:{wait_id}",
+        worker_id=f"external-wait-{uuid4().hex[:12]}{continuation_suffix(wait_id)}",
+        lease_seconds=_CONTINUATION_LEASE_SECONDS,
+        step=fail,
+    )
+    if not await task_ended(app, owner.id, session_id):
+        # Another servicing holds the claim, or the failure wasn't recorded: retried.
+        raise ExternalWaitOwnerBusy(owner.id)
+
+
 async def stop_wait(
     hosting: ExternalWaitHosting, registration: ExternalWaitRegistration, operation_key: str
 ) -> None:
@@ -492,8 +637,14 @@ async def stop_wait_left_arming(app: CayuApp, session_id: str) -> None:
     if hosting is None:
         return
     held = await parked_external_wait(app, session_id, states=_ARMING)
-    registration = None if held is None else await _registration(app, held)
+    if held is None:
+        return
+    registration = await _registration(app, held)
     if registration is None:
+        return
+    current = await hosting.waits.observe(registration.correlation, context=hosting.context)
+    if current.outcome is not None and await _left_registration(app, held) is not None:
+        # The deadline decided: the task is handed off parked, and its service fails it.
         return
     _logger.warning(
         "The turn of session %s was interrupted before its external wait parked; its wait "
