@@ -7981,11 +7981,21 @@ def project_runtime_managed_context_checkpoint(
     store/runtime authority. A generic context policy may carry ordinary
     checkpoint state forward, but it must neither observe those records nor
     acquire their provenance by returning identically named objects.
+
+    The indexes of a session's external waits, exports and producer outputs are private
+    too. A store refuses a write that brings one of them without its owner's authority, and
+    keeps the stored one when the write leaves it out.
     """
+
+    from cayu.collaboration._session_export_store import ROOT_KEY as SESSION_EXPORTS_KEY
+    from cayu.sessions._producer_checkpoint import ROOT_KEY as PRODUCER_OUTPUTS_KEY
+    from cayu.sessions._session_continuation_store import ROOT_KEY as CONTINUATIONS_KEY
 
     if checkpoint is None:
         return None
     projected = copy_durable_record(checkpoint, "checkpoint")
+    for owned_index in (CONTINUATIONS_KEY, SESSION_EXPORTS_KEY, PRODUCER_OUTPUTS_KEY):
+        projected.pop(owned_index, None)
     projected.pop(INVOCATION_CONFIGURATION_CHECKPOINT_KEY, None)
     projected.pop(INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY, None)
     projected.pop(INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY, None)

@@ -384,6 +384,9 @@ def test_context_projection_hides_terminal_decision_authority() -> None:
         "invocation_configuration": {"private": "admitted"},
         INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY: {"private": "active"},
         SETTLED_INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY: {"private": "settled"},
+        "session_continuations": {"private": "external waits"},
+        "session_exports": {"private": "exports"},
+        "producer_output_owner": {"private": "outputs"},
     }
 
     assert project_runtime_managed_context_checkpoint(source) == ordinary_checkpoint
