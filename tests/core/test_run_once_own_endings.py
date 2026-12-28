@@ -323,7 +323,7 @@ def test_an_abandonment_record_must_say_that_nobody_asked_for_a_stop() -> None:
     assert _lost_its_worker(record())
     assert not _lost_its_worker(record(stop_requested=True))
     assert not _lost_its_worker(record(stop_requested=None))  # Written by an older release.
-    assert not _lost_its_worker(record(closed={}))  # Closed by a person.
+    assert not _lost_its_worker(record(closed={}, open_below=[]))  # Closed by a person.
     assert not _lost_its_worker(record(unknown_tool_calls=[{"tool_call_id": "call-1"}]))
 
 

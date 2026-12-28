@@ -573,7 +573,7 @@ def test_repeating_a_parent_close_that_stopped_closes_the_remaining_children(
     asyncio.run(scenario())
 
 
-def test_retry_preflights_all_children_before_mutating_any(monkeypatch) -> None:
+def test_a_retry_checks_all_that_is_left_before_it_closes_any(monkeypatch) -> None:
     import asyncio
 
     from cayu.sessions.records import SessionIdentity
@@ -588,22 +588,33 @@ def test_retry_preflights_all_children_before_mutating_any(monkeypatch) -> None:
             return await original(session_id, **options)
 
         try:
+            for name, agent_name in (("second", "child"), ("third", "parent")):
+                await app.session_store.create(
+                    RunRequest(
+                        agent_name=agent_name,
+                        session_id=name,
+                        parent_session_id="parent",
+                        messages=[Message.text("user", "child")],
+                    ),
+                    identity=SessionIdentity(provider_name="test", model="test"),
+                )
             monkeypatch.setattr(app._incomplete_recovery, "close_waiting_session", stop_child)
             with pytest.raises(RuntimeError, match="stopped cascade"):
                 await app.close_session("parent", reason="Stop.")
             monkeypatch.setattr(app._incomplete_recovery, "close_waiting_session", original)
-            await app.session_store.create(
-                RunRequest(
-                    agent_name="missing",
-                    session_id="later",
-                    parent_session_id="parent",
-                    messages=[Message.text("user", "child")],
-                ),
-                identity=SessionIdentity(provider_name="test", model="test"),
-            )
+            agent = app._agent_registry._agents.pop("child")
             with pytest.raises(SessionStatusConflict, match="isn't registered"):
                 await app.close_session("parent", reason="Retry.")
-            assert (await app.session_store.load(child.id)).status is SessionStatus.INTERRUPTED
+            for name, status in (
+                (child.id, SessionStatus.INTERRUPTED),
+                ("second", SessionStatus.PENDING),
+                ("third", SessionStatus.PENDING),
+            ):
+                assert (await app.session_store.load(name)).status is status
+            app._agent_registry._agents["child"] = agent
+            await app.close_session("parent", reason="Retry.")
+            for name in (child.id, "second", "third"):
+                assert (await app.session_store.load(name)).status is SessionStatus.FAILED
         finally:
             await app.aclose()
 
@@ -719,10 +730,10 @@ def test_parent_close_retry_crosses_an_already_closed_child(monkeypatch) -> None
 
             monkeypatch.setattr(app._session_abandonment, "_finish", count_finish)
             await app.close_session("parent", reason="Retry.")
-            assert sorted(finished) == sorted(["parent", child.id, "grandchild"])
+            assert finished == ["grandchild", "parent"]
             finished.clear()
             await app.close_session("parent", reason="Replay finished cascade.")
-            assert sorted(finished) == sorted(["parent", child.id, "grandchild"])
+            assert finished == ["parent"]
             assert (await app.session_store.load("grandchild")).status is SessionStatus.FAILED
             events = await app.session_store.load_events("grandchild")
             [failed] = [event for event in events if event.type is EventType.SESSION_FAILED]
@@ -824,7 +835,7 @@ def test_the_sweep_finishes_a_nested_close_from_its_closed_root(monkeypatch) -> 
             [result] = await app.recover_abandoned_sessions(inactive_for_seconds=0)
             # Resumed from the closed root, so the parent's own cleanup finishes too.
             assert result.session_id == "parent"
-            assert sorted(finished) == sorted(["parent", child.id, "grandchild"])
+            assert finished == ["grandchild", "parent"]
             [failed] = _failures(await app.session_store.load_events("grandchild"))
             assert failed.payload["metadata"]["reason"] == "Nobody will approve it."
         finally:
@@ -833,7 +844,7 @@ def test_the_sweep_finishes_a_nested_close_from_its_closed_root(monkeypatch) -> 
     asyncio.run(scenario())
 
 
-def test_a_running_child_stops_the_sweep_from_finishing_a_close(monkeypatch) -> None:
+def test_a_child_started_since_then_does_not_stop_the_sweep(monkeypatch) -> None:
     import asyncio
 
     from cayu.sessions import IncompleteSessionRecoveryAction
@@ -843,30 +854,29 @@ def test_a_running_child_stops_the_sweep_from_finishing_a_close(monkeypatch) -> 
         app, child = await _parent_waiting_on_subagent()
         try:
             await _stopped_parent_close(app, child, monkeypatch)
-            await app.session_store.create(
-                RunRequest(
-                    agent_name="child",
-                    session_id="running",
-                    parent_session_id="parent",
-                    messages=[Message.text("user", "work")],
-                ),
-                identity=SessionIdentity(provider_name="test", model="test"),
-            )
-            await app.session_store.update_status("running", SessionStatus.RUNNING)
-            [skipped] = await app._session_abandonment.resume_stopped_closes(inactive_for_seconds=0)
-            assert skipped.session_id == "parent"
-            assert skipped.actions == (IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,)
-            assert "still running" in skipped.message
-            # None of the remaining children is closed while one runs.
-            assert (await app.session_store.load(child.id)).status is SessionStatus.INTERRUPTED
-            assert (await app.session_store.load("running")).status is SessionStatus.RUNNING
-            assert _failures(await app.session_store.load_events(child.id)) == []
-            # Once it is interrupted, the next sweep closes them all.
-            await app.session_store.update_status("running", SessionStatus.INTERRUPTED)
+            for name, status in (
+                ("running", SessionStatus.RUNNING),
+                ("stopped", SessionStatus.INTERRUPTED),
+            ):
+                await app.session_store.create(
+                    RunRequest(
+                        agent_name="child",
+                        session_id=name,
+                        parent_session_id="parent",
+                        messages=[Message.text("user", "work")],
+                    ),
+                    identity=SessionIdentity(provider_name="test", model="test"),
+                )
+                await app.session_store.update_status(name, status)
             [result] = await app._session_abandonment.resume_stopped_closes(inactive_for_seconds=0)
+            assert result.session_id == "parent"
             assert IncompleteSessionRecoveryAction.CLOSED in result.actions
-            for session_id in (child.id, "running"):
-                assert (await app.session_store.load(session_id)).status is SessionStatus.FAILED
+            assert (await app.session_store.load(child.id)).status is SessionStatus.FAILED
+            # The close didn't find them, so they go on.
+            assert (await app.session_store.load("running")).status is SessionStatus.RUNNING
+            assert (await app.session_store.load("stopped")).status is SessionStatus.INTERRUPTED
+            # Nor do they lead a further sweep back to the close.
+            assert not await app._session_abandonment.resume_stopped_closes(inactive_for_seconds=0)
         finally:
             await app.aclose()
 

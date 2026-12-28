@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -667,6 +667,7 @@ class SessionRecovery:
         participant_context: CollaborationAccessContext | None = None,
         execution_to_wait: _ExternalExecutionToWait | None = None,
         abandon_unknown_tool_effects: bool = False,
+        open_below: Sequence[dict[str, Any]] | None = None,
         recover_abandoned_models: bool = False,
     ) -> IncompleteSessionRecoveryResult:
         request = copy_incomplete_session_recovery_request(request)
@@ -728,6 +729,7 @@ class SessionRecovery:
                 participant_context=participant_context,
                 execution_to_wait=execution_to_wait,
                 abandon_unknown_tool_effects=abandon_unknown_tool_effects,
+                open_below=open_below,
                 recover_abandoned_models=recover_abandoned_models,
             )
         finally:
@@ -795,6 +797,7 @@ class SessionRecovery:
         participant_context: CollaborationAccessContext | None = None,
         execution_to_wait: _ExternalExecutionToWait | None = None,
         abandon_unknown_tool_effects: bool = False,
+        open_below: Sequence[dict[str, Any]] | None = None,
         recover_abandoned_models: bool = False,
     ) -> IncompleteSessionRecoveryResult:
         retained_invocation_context: InvocationContext | None = None
@@ -823,6 +826,7 @@ class SessionRecovery:
             request,
             execution_to_wait=execution_to_wait,
             abandon_unknown_tool_effects=abandon_unknown_tool_effects,
+            open_below=open_below,
             # A lost ordinary model call settles as unknown, as the abandoned sweep does.
             recover_abandoned_model=(settle_abandoned_model if recover_abandoned_models else None),
             before_mutation=before_mutation,

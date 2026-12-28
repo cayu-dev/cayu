@@ -34,7 +34,7 @@ from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.external_waits import ExternalWaitScope, ExternalWaitUnavailable
 from cayu.sessions.memory import InMemorySessionStore
-from cayu.sessions.records import SessionStatus, SessionStatusConflict
+from cayu.sessions.records import SessionIdentity, SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskStatus
 from cayu.tools.base import Tool, ToolEffect, ToolSpec
@@ -338,6 +338,92 @@ def test_a_waiting_task_is_seen_or_the_close_is_refused(backend, tmp_path, reque
                 assert (await app.task_store.load_task(job)).status is TaskStatus.COMPLETED
             for closer in (blind, other, seeing):
                 await closer.aclose()
+
+    asyncio.run(scenario())
+
+
+async def _below(store, session_id):
+    """A finished child, an open session below it, and a finished child with nothing below."""
+
+    parent = await store.load(session_id)
+    identity = SessionIdentity(provider_name=parent.provider_name, model=parent.model)
+    for name, above, ends in (
+        (f"{session_id}-finished", session_id, True),
+        (f"{session_id}-open", f"{session_id}-finished", False),
+        (f"{session_id}-also-finished", session_id, True),
+    ):
+        await store.create(
+            RunRequest(
+                agent_name=parent.agent_name,
+                session_id=name,
+                parent_session_id=above,
+                messages=[Message.text("user", "go on")],
+            ),
+            identity=identity,
+        )
+        for before, after in ends * (
+            (SessionStatus.PENDING, SessionStatus.RUNNING),
+            (SessionStatus.RUNNING, SessionStatus.COMPLETED),
+        ):
+            await store.transition_status(name, from_statuses={before}, to_status=after)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("closer", ["with the task store", "without a task store"])
+@pytest.mark.parametrize("in_a_task", [False, True])
+def test_what_is_below_finished_children_goes_with_the_wait(
+    in_a_task, closer, backend, tmp_path, request
+):
+    """From a process that hosts no waits. A refused close changes neither."""
+
+    async def scenario():
+        async with clocked(backend, tmp_path, request) as (_, app, _, hosting, scope, _provider):
+            if in_a_task:
+                job, correlation, _, _handler = await _park_task(app, hosting, scope)
+                session_id = _session_id(job)
+            else:
+                correlation, registration = await _reserve(hosting, scope)
+                await hosting.register(registration, context=WORKER)
+                session_id = _video()
+                await _park(hosting, registration, session_id)
+            store = app.session_store
+            await _below(store, session_id)
+            other = CayuApp(
+                session_store=store,
+                task_store=app.task_store if closer == "with the task store" else None,
+                enable_logging=False,
+            )
+            other.register_provider(ScriptedModelProvider([]), default=True)
+            other.register_agent(AgentSpec(name="root", model="model"))
+
+            async def now():
+                wait = await hosting.waits.inspect(correlation, context=WORKER)
+                return (
+                    wait.outcome and wait.outcome.kind,
+                    (await store.load(session_id)).status,
+                    (await store.load(f"{session_id}-open")).status,
+                )
+
+            untouched = (None, SessionStatus.INTERRUPTED, SessionStatus.PENDING)
+            assert await now() == untouched
+            if in_a_task:
+                with pytest.raises(SessionStatusConflict, match="cancel"):
+                    await _close(other, session_id)
+                assert await now() == untouched
+                await app.task_store.cancel_task(job)
+                if closer == "without a task store":
+                    with pytest.raises(SessionStatusConflict, match="task store"):
+                        await _close(other, session_id)
+                    assert await now() == untouched
+                    await other.aclose()
+                    return
+            await _close(other, session_id)
+            assert await now() == ("cancelled", SessionStatus.FAILED, SessionStatus.FAILED)
+            record = (await store.load_checkpoint(session_id))["abandoned_session"]
+            assert record["open_below"] == []
+            finished = await store.load(f"{session_id}-finished")
+            assert finished.status is SessionStatus.COMPLETED
+            await other.aclose()
 
     asyncio.run(scenario())
 

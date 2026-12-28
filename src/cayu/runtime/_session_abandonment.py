@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5
@@ -37,6 +37,8 @@ from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions._abandonment_checkpoint import (
     ABANDONED_SESSION_CHECKPOINT_KEY,
     NEXT_SESSION_FIELD,
+    OPEN_BELOW_FIELD,
+    abandonment_checkpoint_publication,
     next_session_of,
 )
 from cayu.sessions._completion_finalization import (
@@ -158,8 +160,9 @@ def abandoned_session_record(
     after_failure: dict[str, str] | None = None,
     stop_requested: bool | None = None,
     next_session_id: str | None = None,
+    open_below: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    record = {
+    record: dict[str, Any] = {
         "schema_version": 1,
         "reason": reason,
         "metadata": metadata,
@@ -178,6 +181,8 @@ def abandoned_session_record(
         # execution deadline had passed (``reason`` says which).
         record["denied_approval"] = denied_approval
     if closed is not None:
+        if open_below is None:
+            raise ValueError("The record of a close names what is open below the session.")
         # A person closed the session while it waited; names what it waited on.
         record["closed"] = closed
     if approval_decision is not None:
@@ -205,6 +210,10 @@ def abandoned_session_record(
         # The session where the work goes on. Only ``run_once`` writes it: ``reason`` and
         # ``metadata`` are a caller's own words, so nothing is decided from them.
         record[NEXT_SESSION_FIELD] = next_session_id
+    if open_below is not None:
+        # What this close owes: the sessions that were open below it, as they were when it
+        # began. It's emptied once each is closed or was taken up again.
+        record[OPEN_BELOW_FIELD] = [dict(one) for one in open_below]
     return record
 
 
@@ -263,6 +272,7 @@ def abandoned_session_from_checkpoint(
         or ("after_failure" in record and not _valid_after_failure(record["after_failure"]))
         or type(record.get("stop_requested", False)) is not bool
         or (NEXT_SESSION_FIELD in record and next_session_of(record) is None)
+        or not _valid_open_below(record.get(OPEN_BELOW_FIELD, []))
     ):
         raise RuntimeError("Session retains malformed abandonment evidence.")
     return record
@@ -300,6 +310,18 @@ def _moved(current: Session, read: Session) -> bool:
         read.instance_id,
         read.run_epoch,
         read.status,
+    )
+
+
+def _valid_open_below(below: Any) -> bool:
+    return type(below) is list and all(
+        type(one) is dict
+        and set(one) == {"session_id", "instance_id", "run_epoch", "last_start"}
+        and type(one["session_id"]) is str
+        and type(one["instance_id"]) in {str, type(None)}
+        and type(one["run_epoch"]) is int
+        and type(one["last_start"]) is int
+        for one in below
     )
 
 
@@ -693,16 +715,33 @@ _ORPHAN_STATUSES = (
 
 
 class _ClosedSessionChildRunning(SessionStatusConflict):
-    """A closed session's remaining child runs again, so none of them is closed yet."""
+    """What a closed session still owes below it runs, so its close can't be finished yet."""
+
+
+def _where_below(session: Session, session_id: str) -> str:
+    return "a child session" if session.parent_session_id == session_id else "below the session"
+
+
+class _NamedRefusal(SessionStatusConflict):
+    """A refusal that already names the session below that it is about."""
 
 
 def _close_record(checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
     """The abandonment record of a session ``close`` ended, if it has one."""
 
     record = abandoned_session_from_checkpoint(checkpoint)
-    if record is None or record["reason"] != SESSION_CLOSED_REASON or "closed" not in record:
-        return None
-    return record
+    if record is not None and (
+        OPEN_BELOW_FIELD in record  # Only a close names what it owes.
+        or (record["reason"] == SESSION_CLOSED_REASON and "closed" in record)
+    ):
+        return record
+    return None
+
+
+def _owed_below(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a close still owes. Its own write named that: nothing adds to it later."""
+
+    return record.get(OPEN_BELOW_FIELD, [])
 
 
 def _recorded_close(record: dict[str, Any]) -> tuple[str, ResolutionActor | None]:
@@ -817,8 +856,10 @@ class SessionAbandonment:
         incomplete_recovery: IncompleteSessionRecovery,
         agent_registered: Callable[[str], bool],
         resolve_action_linkage: Callable[..., Awaitable[str]],
+        expose_session_id: Callable[[str], str],
         external_waits: ClosingWaits,
     ) -> None:
+        self._expose_session_id = expose_session_id
         self._external_waits = external_waits
         self._resolve_action_linkage = resolve_action_linkage
         #: The decisions the latest ``reconcile_orphaned`` met in the checkpoints it read.
@@ -1092,6 +1133,7 @@ class SessionAbandonment:
         metadata: dict[str, Any],
         inactive_for_seconds: int,
         closed: dict[str, str] | None,
+        open_below: Sequence[dict[str, Any]] | None = None,
     ) -> IncompleteSessionRecoveryResult:
         """Fail a running session whose owner is gone, where its environment or provider isn't.
 
@@ -1122,6 +1164,7 @@ class SessionAbandonment:
             metadata=metadata,
             inactive_for_seconds=inactive_for_seconds,
             closed=closed,
+            open_below=open_below,
         )
         retired = await self._incomplete_recovery.finish_abandoned_workspace_observations(
             session.id
@@ -1200,17 +1243,20 @@ class SessionAbandonment:
         reason: str,
         closed_by: ResolutionActor | None,
         waiting_on: str | None = None,
-        _from_parent: bool = False,
     ) -> IncompleteSessionRecoveryResult:
         """End a non-running session, including one waiting on a person, as abandoned.
 
         A session stopped on an unknown tool outcome is abandoned as by ``abandon``.
         Any other pending or interrupted session is failed by
-        ``IncompleteSessionRecovery.close_waiting_session``, then its pending or
-        interrupted children, forks excepted, are closed the same way. A second, ordinary
+        ``IncompleteSessionRecovery.close_waiting_session``. A second, ordinary
         recovery pass then publishes the terminal evidence and releases the
-        environment binding. Repeating the call after a close finishes that cleanup,
-        and so does ``resume_stopped_closes``, which the abandonment sweep runs.
+        environment binding.
+
+        All that was open below it when the close began, forks excepted, is closed too. It is
+        read once, before anything is checked, and the write that ends the session records it
+        (``_found_below``). Each is then closed by itself (``_close_found``), and only what
+        that list names. Repeating the call after a close goes on with the list and finishes
+        the cleanup, and so does ``resume_stopped_closes``, which the abandonment sweep runs.
         """
 
         if type(reason) is not str or not reason.strip():
@@ -1238,10 +1284,10 @@ class SessionAbandonment:
                 and await self._private_waiting_on(session_id, waiting_on) not in closed_ids
             ):
                 raise SessionStatusConflict("Session ended without that approval or question.")
-            if "closed" in record:
-                # A close fails the parent before its children, so one that stopped in
-                # between left children open; repeating it closes the rest.
-                await self._close_remaining_children(session_id, record)
+            if _close_record(checkpoint) is not None:
+                # A close ends the session before what is below it, so one that stopped in
+                # between left some of that open; repeating it closes the rest.
+                await self._go_on_below(session, record)
             return await self._finish(session, metadata=metadata, passes=[])
         if waiting_on is not None:
             waiting_on = await self._private_waiting_on(session_id, waiting_on)
@@ -1249,10 +1295,10 @@ class SessionAbandonment:
             raise SessionStatusConflict(
                 f"Session already {session.status.value}; there is nothing to close."
             )
-        # Every refusal, the children's included, comes before anything is closed.
+        # Every refusal, that of a session below included, comes before anything is closed.
         # What this and ``session`` say is what is closed: anything newer is refused.
-        found_wait = await self._require_closable(
-            session, checkpoint, from_parent=_from_parent, waiting_on=waiting_on
+        found_wait, below = await self._require_all_closable(
+            session, checkpoint, waiting_on=waiting_on
         )
         passes: list[IncompleteSessionRecoveryResult] = []
         if session.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
@@ -1279,6 +1325,7 @@ class SessionAbandonment:
                         # With a wait, this only brings the session to rest: the wait is
                         # stopped next, and the close below ends the unknown call.
                         abandon_unknown_tool_effects=found_wait is None,
+                        open_below=below,
                     )
                 )
             except (KeyError, ExecutionProfileMismatchError) as missing:
@@ -1303,6 +1350,13 @@ class SessionAbandonment:
                     metadata=metadata,
                     inactive_for_seconds=0,
                     closed={},
+                    open_below=below,
+                )
+                await self._close_below(
+                    session_id,
+                    below,
+                    reason=reason,
+                    closed_by=closed_by,
                 )
                 if environment_unregistered:
                     return abandoned
@@ -1332,6 +1386,7 @@ class SessionAbandonment:
                         metadata=metadata,
                         waiting_on=waiting_on,
                         as_found=current,
+                        open_below=below,
                     )
                     break
                 except SessionStatusConflict:
@@ -1353,12 +1408,10 @@ class SessionAbandonment:
                         reason=reason,
                         closed_by=closed_by,
                         waiting_on=waiting_on,
-                        _from_parent=_from_parent,
                     )
-            # The parent closes first, so a refused parent never closes its children;
-            # each child was checked above and is closable now that its parent ended.
-            for child in await self._open_children(session_id):
-                await self.close(child.id, reason=reason, closed_by=closed_by, _from_parent=True)
+            # The session closes first, so a refused one never closes anything below it;
+            # each was checked above and is closable now that its parent ended.
+            await self._close_below(session_id, below, reason=reason, closed_by=closed_by)
             passes.append(
                 IncompleteSessionRecoveryResult(
                     session_id=session_id,
@@ -1367,6 +1420,14 @@ class SessionAbandonment:
                     actions=(IncompleteSessionRecoveryAction.CLOSED,),
                     message="Closed the session; it can no longer continue.",
                 )
+            )
+        else:
+            # The recovery ended the session itself, and its record names these.
+            await self._close_below(
+                session_id,
+                below,
+                reason=reason,
+                closed_by=closed_by,
             )
         return await self._finish(session, metadata=metadata, passes=passes)
 
@@ -1427,69 +1488,40 @@ class SessionAbandonment:
         metadata = {"reason": reason, "resolved_by": resolution_actor_payload(closed_by)}
         if waiting_on is not None:
             waiting_on = await self._private_waiting_on(session.id, waiting_on)
+        below = await self._require_all_found_closable(
+            session, *await self._found_below(session.id)
+        )
         await self._incomplete_recovery.close_waiting_session(
             session.id,
             reason=SESSION_CLOSED_REASON,
             metadata=metadata,
             waiting_on=waiting_on,
             unanswered_at_run_epoch=session.run_epoch,
+            open_below=below,
         )
+        await self._close_below(session.id, below, reason=reason, closed_by=closed_by)
         await self._finish(session, metadata=metadata, passes=[])
 
-    async def _close_remaining_children(self, session_id: str, record: dict[str, Any]) -> None:
-        """Close the open children a closed session left, as its own close would have.
+    async def _go_on_below(self, session: Session, record: dict[str, Any]) -> None:
+        """Close what a closed session still owes below it, with the reason and person it had.
 
-        They are closed with the reason and person the parent's close recorded. A child
-        that runs again is refused before any other child is closed.
+        Everything is checked again before any of it is closed.
         """
 
-        remaining = await self._remaining_close_descendants(session_id, record)
-        if any(child.status in _CLOSE_BLOCKING_STATUSES for child, _ in remaining):
-            raise _ClosedSessionChildRunning(
-                "The session is closed, but a child session is still running; interrupt "
-                "it, then repeat the close to close the rest."
-            )
-        for child, _ in remaining:
-            if child.status is SessionStatus.FAILED:
-                continue
-            await self._require_closable(
-                child, await self._session_store.load_checkpoint(child.id), from_parent=True
-            )
-        for child, close_record in remaining:
-            # The full tree was preflighted above. Recurse only through direct
-            # children so each descendant and finalization is executed once.
-            if child.parent_session_id != session_id:
-                continue
-            reason, closed_by = _recorded_close(close_record)
-            await self.close(child.id, reason=reason, closed_by=closed_by, _from_parent=True)
+        reason, closed_by = _recorded_close(record)
+        found = _owed_below(record)
+        for one in found:
+            owed = await self._owed(session.id, one)
+            if owed is not None and owed.status in _CLOSE_BLOCKING_STATUSES:
+                raise self._runs_below(owed.id)
+        await self._require_found_closable(session.id, found)
+        await self._close_below(session.id, found, reason=reason, closed_by=closed_by)
 
-    async def _remaining_close_descendants(
-        self, session_id: str, record: dict[str, Any]
-    ) -> list[tuple[Session, dict[str, Any]]]:
-        """Find descendants needing closure or finalization after a stopped cascade."""
-
-        pending = [(session_id, record)]
-        seen = {session_id}
-        remaining: list[tuple[Session, dict[str, Any]]] = []
-        while pending:
-            parent_id, close_record = pending.pop()
-            for child in await self._open_children(parent_id, include_failed=True):
-                if child.id in seen:
-                    raise SessionStatusConflict("Session ancestry contains a repeated child.")
-                seen.add(child.id)
-                inherited = close_record
-                if child.status is SessionStatus.FAILED:
-                    child_record = abandoned_session_from_checkpoint(
-                        await self._session_store.load_checkpoint(child.id)
-                    )
-                    if child_record is None or "closed" not in child_record:
-                        continue
-                    inherited = child_record
-                # Retain closed ancestors too: replay must publish their terminal
-                # evidence and release environments after finishing descendants.
-                remaining.append((child, inherited))
-                pending.append((child.id, inherited))
-        return remaining
+    def _runs_below(self, session_id: str) -> _ClosedSessionChildRunning:
+        return _ClosedSessionChildRunning(
+            f"The session is closed, but session {self._expose_session_id(session_id)!r} below "
+            "it is still running; interrupt it, then repeat the close to close the rest."
+        )
 
     async def _private_waiting_on(self, session_id: str, waiting_on: str) -> str:
         """The private approval or input ID for ``waiting_on``, which may be a public alias.
@@ -1506,13 +1538,250 @@ class SessionAbandonment:
             field_name="approval_id" if waiting_on.endswith(":approval_id") else "input_id",
         )
 
-    async def _open_children(
-        self, session_id: str, *, include_failed: bool = False
-    ) -> list[Session]:
-        """List children across every page, optionally retaining failed ancestors.
+    async def _open_children(self, session_id: str) -> list[Session]:
+        """List open children across every page."""
 
-        A fork isn't one: it is work of its own, and nothing waits on it.
+        return [
+            child
+            for child in await self._children(session_id)
+            if child.status not in {SessionStatus.COMPLETED, SessionStatus.FAILED}
+            and not await self.superseded(child)
+        ]
+
+    async def _open_below(self, session_id: str) -> list[Session]:
+        """All that is open below a session, at any depth, each before what is below it.
+
+        A session whose own close stopped part way is among them, and stands for what that
+        close still owes: that has a reason and a person of its own.
         """
+
+        found: list[Session] = []
+        owed_by_others: set[str] = set()
+        pending = [session_id]
+        seen = {session_id}
+        while pending:
+            for child in await self._children(pending.pop()):
+                if child.id in seen:
+                    raise SessionStatusConflict("Session ancestry contains a repeated child.")
+                seen.add(child.id)
+                if child.status in {
+                    SessionStatus.COMPLETED,
+                    SessionStatus.FAILED,
+                } or await self.superseded(child):
+                    if await self._close_unfinished(child):
+                        found.append(child)
+                        record = _close_record(await self._session_store.load_checkpoint(child.id))
+                        for one in _owed_below(record or {}):
+                            if await self._owed(child.id, one) is not None:
+                                owed_by_others.add(one["session_id"])
+                else:
+                    found.append(child)
+                pending.append(child.id)
+        return [session for session in found if session.id not in owed_by_others]
+
+    async def _close_unfinished(self, session: Session) -> bool:
+        """Whether a close ended this session and stopped before it had finished."""
+
+        if session.status is not SessionStatus.FAILED:
+            return False
+        record = _close_record(await self._session_store.load_checkpoint(session.id))
+        if record is None:
+            return False
+        if await self._retained(session):
+            return True
+        for one in _owed_below(record):
+            if await self._owed(session.id, one) is not None:
+                return True
+        return False
+
+    async def _found_below(self, session_id: str) -> tuple[list[dict[str, Any]], Session | None]:
+        """All that is open below a session, each as it was at one moment, and one that runs.
+
+        A close reads this once, before it checks anything, and judges all that happens later
+        against it. Each was at rest then, so a turn that began since has a start event after
+        ``last_start``.
+        """
+
+        found: list[dict[str, Any]] = []
+        running = None
+        for session in await self._open_below(session_id):
+            if session.status in _CLOSE_BLOCKING_STATUSES:
+                running = running or session
+                continue
+            latest = await self._session_store.query_events(
+                EventQuery(
+                    session_id=session.id,
+                    event_types=_START_EVENT_TYPES,
+                    order_by=EventOrder.SEQUENCE_DESC,
+                    limit=1,
+                )
+            )
+            current = await self._session_store.load(session.id)
+            if current is not None and _moved(current, session):
+                raise SessionStatusConflict(
+                    f"Session {self._expose_session_id(session.id)!r}, below the session, "
+                    "changed before it was closed; repeat the close."
+                )
+            found.append(
+                {
+                    "session_id": session.id,
+                    "instance_id": session.instance_id,
+                    "run_epoch": session.run_epoch,
+                    "last_start": latest[0].sequence if latest else 0,
+                }
+            )
+        return found, running
+
+    async def _close_below(
+        self,
+        session_id: str,
+        found: Sequence[dict[str, Any]],
+        *,
+        reason: str,
+        closed_by: ResolutionActor | None,
+    ) -> None:
+        """Close what was open below a session when its close began, and still is."""
+
+        for one in found:
+            await self._close_found(session_id, one, reason=reason, closed_by=closed_by)
+        await self._settle_below(session_id, found)
+
+    async def _close_found(
+        self,
+        session_id: str,
+        one: dict[str, Any],
+        *,
+        reason: str,
+        closed_by: ResolutionActor | None,
+    ) -> None:
+        """Close one session that the close of ``session_id`` owes, unless it owes it no more.
+
+        Only that session: what is below it is on the same list.
+        """
+
+        while (session := await self._owed(session_id, one)) is not None:
+            if session.status in _CLOSE_BLOCKING_STATUSES:
+                return  # Still owed. ``_settle_below`` says so once the others are closed.
+            metadata = {"reason": reason, "resolved_by": resolution_actor_payload(closed_by)}
+            checkpoint = await self._session_store.load_checkpoint(session.id)
+            try:
+                if session.status is SessionStatus.FAILED:
+                    # A close of its own goes on. One by this close owes nothing below it.
+                    record = _close_record(checkpoint)
+                    if record is None:
+                        return
+                    await self._go_on_below(session, record)
+                    metadata = record["metadata"]
+                else:
+                    await self._require_closable(session, checkpoint, from_parent=True)
+                    await self._incomplete_recovery.close_waiting_session(
+                        session.id,
+                        reason=SESSION_CLOSED_REASON,
+                        metadata=metadata,
+                        open_below=[],
+                        as_found=session,
+                    )
+                await self._finish(session, metadata=metadata, passes=[])
+                return
+            except (SessionStatusConflict, KeyError):
+                current = await self._session_store.load(session.id)
+                if current is not None and not _moved(current, session):
+                    raise
+                # It moved in between: a release, or somebody took it up. Judge it again.
+
+    async def _owed(self, session_id: str, one: dict[str, Any]) -> Session | None:
+        """The session ``one`` names, if the close of ``session_id`` still has to end or finish it.
+
+        One that runs is owed until its turn has written its start, which shows that
+        somebody took it up. Until then it can't be closed, and the close isn't finished.
+        """
+
+        session = await self._session_store.load(one["session_id"])
+        if session is None:
+            return None
+        if not await self._settled_below(session_id, one, session) or (
+            session.instance_id == one["instance_id"] and await self._close_unfinished(session)
+        ):
+            return session
+        return None
+
+    async def _settled_below(
+        self, session_id: str, one: dict[str, Any], session: Session | None
+    ) -> bool:
+        """Whether the close of ``session_id`` owes ``one`` nothing any more.
+
+        It is gone, or its ID is another session's by now; it has ended; or it was taken up
+        again: a turn began after the close had found it. That the run epoch moved doesn't
+        say so, since releasing a paused turn and a recovery's claim move it as well.
+        """
+
+        if (
+            session is None
+            or session.instance_id != one["instance_id"]
+            or session.status in {SessionStatus.COMPLETED, SessionStatus.FAILED}
+            or await self.superseded(session)
+            or not await self._is_below(session, session_id)
+        ):
+            return True
+        if session.run_epoch == one["run_epoch"]:
+            return False
+        started = await self._session_store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_types=_START_EVENT_TYPES,
+                after_sequence=one["last_start"],
+                limit=1,
+            )
+        )
+        if started:
+            return True
+        # Read last: a prune takes an event and moves this in one write.
+        if not await nothing_pruned_since(self._session_store, session.id, one["last_start"]):
+            raise SessionStatusConflict(
+                f"Session {self._expose_session_id(session.id)!r} was open below the session "
+                "when its close began. Its events have been pruned since, so "
+                "whether somebody took it up again can't be told; close it by itself to end it."
+            )
+        return False
+
+    async def _settle_below(self, session_id: str, found: Sequence[dict[str, Any]]) -> None:
+        """Empty the list of what a close owed below, once nothing of it is left.
+
+        Raises while something is, so no close reports that it's done before that. Until then
+        the record leads each abandonment sweep back here, whether or not the closed session's
+        own end is complete.
+        """
+
+        if not found:
+            return
+        for one in found:
+            session = await self._session_store.load(one["session_id"])
+            if not await self._settled_below(session_id, one, session):
+                raise self._runs_below(one["session_id"])
+
+        def settled(_session: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+            record = (checkpoint or {}).get(ABANDONED_SESSION_CHECKPOINT_KEY)
+            if type(record) is not dict or record.get(OPEN_BELOW_FIELD) != list(found):
+                return None
+            changed = {**record, OPEN_BELOW_FIELD: []}
+            return {**(checkpoint or {}), ABANDONED_SESSION_CHECKPOINT_KEY: changed}
+
+        with abandonment_checkpoint_publication():
+            await self._session_store.transform_checkpoint(session_id, settled)
+
+    async def _is_below(self, session: Session, session_id: str) -> bool:
+        seen = {session.id}
+        parent_id = session.parent_session_id
+        while parent_id is not None and parent_id not in seen:
+            if parent_id == session_id:
+                return True
+            seen.add(parent_id)
+            parent = await self._session_store.load(parent_id)
+            parent_id = None if parent is None else parent.parent_session_id
+        return False
+
+    async def _children(self, session_id: str) -> list[Session]:
+        """All children. A fork isn't one: it is work of its own, and nothing waits on it."""
 
         children: list[Session] = []
         cursor: str | None = None
@@ -1529,9 +1798,6 @@ class SessionAbandonment:
                 child
                 for child in page.sessions
                 if child.invocation.source is not SessionExecutionSource.FORK
-                and child.status is not SessionStatus.COMPLETED
-                and (include_failed or child.status is not SessionStatus.FAILED)
-                and not await self.superseded(child)
             ]
             if page.next_cursor is None:
                 return children
@@ -1564,9 +1830,63 @@ class SessionAbandonment:
                 raise SessionStatusConflict(
                     f"it is {session.status.value}; interrupt it or close it by itself first."
                 )
-            await self._require_closable(
-                session, await self._session_store.load_checkpoint(session_id), from_parent=False
+            await self._require_all_closable(
+                session, await self._session_store.load_checkpoint(session_id)
             )
+
+    async def _require_all_closable(
+        self,
+        session: Session,
+        checkpoint: dict[str, Any] | None,
+        *,
+        waiting_on: str | None = None,
+    ) -> tuple[ExternalWaitRegistration | None, list[dict[str, Any]]]:
+        """Refuse a close that couldn't finish.
+
+        Returns the external wait that the session holds, and what is open below it. None of
+        those can hold such a wait: a session with a parent is refused one.
+
+        That is read first, so a session that ran then refuses the close, even if it has
+        stopped by the time of the checks.
+        """
+
+        found, running = await self._found_below(session.id)
+        external_wait = await self._require_closable(
+            session, checkpoint, from_parent=False, waiting_on=waiting_on
+        )
+        return external_wait, await self._require_all_found_closable(session, found, running)
+
+    async def _require_all_found_closable(
+        self, session: Session, found: list[dict[str, Any]], running: Session | None
+    ) -> list[dict[str, Any]]:
+        if running is not None:
+            raise _NamedRefusal(
+                f"Session {self._expose_session_id(running.id)!r}, "
+                f"{_where_below(running, session.id)}, is still running; interrupt it first, "
+                "then repeat the close."
+            )
+        await self._require_found_closable(session.id, found)
+        return found
+
+    async def _require_found_closable(
+        self, session_id: str, found: Iterable[dict[str, Any]], where: str | None = None
+    ) -> None:
+        for one in found:
+            session = await self._owed(session_id, one)
+            if session is None:
+                continue
+            if session.status is not SessionStatus.FAILED:
+                await self._require_closable_below(
+                    session, where or _where_below(session, session_id)
+                )
+                continue
+            record = _close_record(await self._session_store.load_checkpoint(session.id))
+            if record is not None:
+                await self._require_found_closable(
+                    session.id,
+                    _owed_below(record),
+                    "left open by an earlier close",
+                )
 
     async def _require_closable(
         self,
@@ -1576,7 +1896,7 @@ class SessionAbandonment:
         from_parent: bool,
         waiting_on: str | None = None,
     ) -> ExternalWaitRegistration | None:
-        """Refuse a close that couldn't finish, checking every open descendant too.
+        """Refuse to close this session if that couldn't finish, whatever is below it.
 
         Returns the external wait that the session holds in ``checkpoint``.
         """
@@ -1616,15 +1936,20 @@ class SessionAbandonment:
                 waiting_on=waiting_on,
                 check_only=True,
             )
-        for child in await self._open_children(session.id):
-            if child.status in _CLOSE_BLOCKING_STATUSES:
-                raise SessionStatusConflict(
-                    "Session has child sessions that are still running; interrupt them first."
-                )
-            await self._require_closable(
-                child, await self._session_store.load_checkpoint(child.id), from_parent=True
-            )
         return external_wait
+
+    async def _require_closable_below(self, session: Session, where: str) -> None:
+        """Refuse a session below the closed one by its own name, not by one above it."""
+
+        name = f"Session {self._expose_session_id(session.id)!r}, {where},"
+        if session.status in _CLOSE_BLOCKING_STATUSES:
+            raise _NamedRefusal(f"{name} is still running; interrupt it first.")
+        try:
+            await self._require_closable(
+                session, await self._session_store.load_checkpoint(session.id), from_parent=True
+            )
+        except SessionStatusConflict as refused:
+            raise _NamedRefusal(f"{name} can't be closed: {refused}") from refused
 
     async def foreground_parent_waits(self, session: Session) -> bool:
         """Whether a parent that hasn't ended waits on this session as a foreground child."""
@@ -2187,7 +2512,10 @@ class SessionAbandonment:
         """
 
         results: list[IncompleteSessionRecoveryResult] = []
-        visited: set[str] = set()
+        # The parents of open children this pass looked at, and the closes it went on with.
+        # A closed parent that owes its children nothing may still have its own cleanup left.
+        looked_at: set[str] = set()
+        resumed: set[str] = set()
         for status in (*_OPEN_STATUSES, SessionStatus.FAILED):
             cursor: str | None = None
             while True:
@@ -2202,14 +2530,17 @@ class SessionAbandonment:
                 for candidate in page.sessions:
                     if candidate.status is not SessionStatus.FAILED and (
                         candidate.parent_session_id is None
-                        or candidate.parent_session_id in visited
+                        or candidate.parent_session_id in looked_at
                         or candidate.invocation.source is SessionExecutionSource.FORK
                     ):
                         continue
-                    if candidate.status is SessionStatus.FAILED and candidate.id in visited:
+                    if candidate.status is SessionStatus.FAILED and candidate.id in resumed:
                         continue
                     result = await self._resume_stopped_close(
-                        candidate, visited, inactive_for_seconds=inactive_for_seconds
+                        candidate,
+                        looked_at,
+                        resumed,
+                        inactive_for_seconds=inactive_for_seconds,
                     )
                     if result is not None:
                         results.append(result)
@@ -2219,26 +2550,30 @@ class SessionAbandonment:
         return results
 
     async def _resume_stopped_close(
-        self, child: Session, visited: set[str], *, inactive_for_seconds: int
+        self,
+        child: Session,
+        looked_at: set[str],
+        resumed: set[str],
+        *,
+        inactive_for_seconds: int,
     ) -> IncompleteSessionRecoveryResult | None:
         """Finish the close of ``child``'s closed parent; a failure is reported, not raised.
 
-        ``visited`` collects the sessions this pass already looked at.
+        ``looked_at`` and ``resumed`` collect what this pass needn't look at again.
         """
 
         failed_candidate = child.status is SessionStatus.FAILED
         session_id = child.id if failed_candidate else child.parent_session_id
         assert session_id is not None
         try:
-            if failed_candidate and (
-                _close_record(await self._session_store.load_checkpoint(child.id)) is None
-                or not await self._retained(child)
-            ):
-                return None
-            root = await self._closed_ancestor(session_id)
+            if failed_candidate:
+                own = _close_record(await self._session_store.load_checkpoint(child.id))
+                if own is None or not (own.get(OPEN_BELOW_FIELD) or await self._retained(child)):
+                    return None
+            root = await self._closed_ancestor(session_id, itself=failed_candidate)
             if root is None:
-                # The parent wasn't closed, so its other children needn't look again.
-                visited.add(session_id)
+                # No close above it owes anything, so its other children needn't look again.
+                looked_at.add(session_id)
                 return None
             current = await self._session_store.load(child.id)
             if (
@@ -2252,11 +2587,11 @@ class SessionAbandonment:
             ):
                 # Closed (or resumed) since it was listed; a sibling may still be open.
                 return None
-            visited.add(session_id)
-            if root[0] in visited and root[0] != session_id:
+            looked_at.add(session_id)
+            if root[0] in resumed:
                 return None
             session_id, record = root
-            visited.add(session_id)
+            resumed.add(session_id)
             owner = await self._session_store.load(session_id)
             if (
                 owner is None
@@ -2302,10 +2637,13 @@ class SessionAbandonment:
             }
         )
 
-    async def _closed_ancestor(self, session_id: str) -> tuple[str, dict[str, Any]] | None:
-        """The topmost closed session in the closed chain from ``session_id`` up.
+    async def _closed_ancestor(
+        self, session_id: str, *, itself: bool
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The topmost session in the closed chain from ``session_id`` up whose close owes more.
 
-        Resuming there also finishes the closed ancestors a nested close left.
+        Resuming there also finishes what is closed below it. ``itself`` says that
+        ``session_id`` has something left to finish, whatever its record names.
         """
 
         found: tuple[str, dict[str, Any]] | None = None
@@ -2319,7 +2657,8 @@ class SessionAbandonment:
             record = _close_record(await self._session_store.load_checkpoint(current))
             if record is None:
                 return found
-            found = (current, record)
+            if _owed_below(record) or (itself and current == session_id):
+                found = (current, record)
             if session.invocation.source is SessionExecutionSource.FORK:
                 return found
             current = session.parent_session_id

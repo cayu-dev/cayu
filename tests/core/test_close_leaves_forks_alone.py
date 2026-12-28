@@ -11,6 +11,7 @@ from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest, SessionStat
 from cayu.budgets import RunLimits
 from cayu.context.base import CheckpointCompactionContextPolicy
 from cayu.providers import ModelProvider, ModelStreamEvent
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import ForkSessionRequest, ResumeRequest, SessionStatusConflict
 from cayu.sessions.bulk_deletion import delete_sessions
 from cayu.sessions.queries import SessionQuery
@@ -26,12 +27,19 @@ ARGUMENTS = {
 }
 
 
+# The same in each application, so that a further one can go on with a session.
+IDENTITY = ExecutionProfileBehaviorIdentity(
+    name="close-tests", behavior_version="1", implementation_version="1"
+)
+
+
 class _Look(Tool):
     spec = ToolSpec(
         name="look",
         description="d",
         input_schema={"type": "object", "properties": {}},
         effect=ToolEffect.NONE,
+        execution_profile_identity=IDENTITY,
     )
 
     async def run(self, ctx, args):
@@ -40,6 +48,7 @@ class _Look(Tool):
 
 class _Script(ModelProvider):
     name = "script"
+    execution_profile_identity = IDENTITY
 
     def __init__(self):
         self.steps, self.calls = [], 0
@@ -63,10 +72,10 @@ class _Script(ModelProvider):
 
 
 class _World:
-    def __init__(self, store):
+    def __init__(self, store, *tools, clock=None):
         self.store, self.model = store, _Script()
         self.app = CayuApp(
-            session_store=store, task_store=InMemoryTaskStore(), enable_logging=False
+            session_store=store, task_store=InMemoryTaskStore(), enable_logging=False, clock=clock
         )
         self.app.register_provider(self.model, default=True)
         self.app.register_agent(
@@ -76,7 +85,12 @@ class _World:
                 _Look(),
                 UserInputTool(),
                 SleepUntilTool(),
-                SubagentTool(self.app, agents={"writer": SubagentSpec(agent_name="writer")}),
+                *tools,
+                SubagentTool(
+                    self.app,
+                    agents={"writer": SubagentSpec(agent_name="writer")},
+                    execution_profile_identity=IDENTITY,
+                ),
             ],
         )
 

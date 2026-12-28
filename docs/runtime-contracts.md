@@ -2978,6 +2978,23 @@ descendant's included, is checked before anything changes, then the parent close
 and its children after it. A close that stopped after the parent closed is
 finished by repeating it: the retry closes the children still open, with the
 reason and person the parent's close recorded, before it reports the close.
+A session that is open below a child that has ended is checked too, at any depth. Every refusal
+names the session that blocks. Before it checks anything, the close reads once all that is open below
+the session, at any depth, and it records them as they were. Each is then closed by itself, and
+nothing that isn't on that list is. It is refused if one of them ran then, even when that
+one has stopped since. That list is what the close still owes, also when a child in between ends by
+itself before its turn comes: it stays in the record until each has ended, is gone, or was taken up
+again, and until then a repeated close and every `recover_abandoned_sessions` sweep go on with it,
+also after the closed session's own `session.failed` is published. A session was
+taken up again when a turn began there after it was read; that its run was released or
+recovered doesn't count. While one runs and its turn isn't recorded yet, the close isn't finished: it
+raises, and names it. If events were pruned that could tell, it is left open and named, and closing
+it by itself settles it. One that starts below the session later goes on, and so does one that was
+given the ID of a deleted one. The write that ends the session names the list, also when the session
+was running, its owner is gone and the recovery of that run ends it. So a close that stops at any
+point has either changed nothing yet or left all it owes on record. A session
+there whose own close had stopped part way is finished from the list of that
+close, with its reason and person.
 A fork of the session, and what is below that fork, is neither closed nor checked: it is
 work of its own. Bulk deletion takes forks too, so it checks them before it closes anything,
 refuses while one of them runs (also when its owner is gone; close that one by itself first),
@@ -2987,7 +3004,8 @@ the sweep's `inactive_for_seconds` window. It reads pending and interrupted
 sessions, plus failed sessions to find retained terminal publication or cleanup
 work even after the last child closes. Completed close records are skipped. It
 repeats the close from the topmost closed ancestor, reporting `closed` among the
-result's actions. An explicit zero window permits an immediate retry. While a remaining child runs again, neither the retry nor the
+result's actions. An explicit zero window permits an immediate retry. While a remaining child runs and its turn isn't
+recorded yet, neither the retry nor the
 sweep closes any of them; the sweep reports `skipped_active` with the reason, and
 reports `skipped_execution_owner` when another process holds the closed session's
 recovery claim. Closers that race (two sweeps, or a sweep and a person repeating the

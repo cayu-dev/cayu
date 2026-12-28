@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 ABANDONED_SESSION_CHECKPOINT_KEY = "abandoned_session"
 # The record's field for the session where the work goes on.
 NEXT_SESSION_FIELD = "next_session_id"
+# The record's field for the sessions that the close still owes a close.
+OPEN_BELOW_FIELD = "open_below"
 
 _PUBLICATION_ALLOWED: ContextVar[bool] = ContextVar(
     "abandonment_checkpoint_publication", default=False
@@ -39,8 +41,9 @@ def preserve_abandonment_checkpoint(
 ) -> None:
     key = ABANDONED_SESSION_CHECKPOINT_KEY
     if current is not None and key in current:
-        if _PUBLICATION_ALLOWED.get() and _only_names_the_next_session(
-            current[key], replacement.get(key)
+        if _PUBLICATION_ALLOWED.get() and (
+            _only_names_the_next_session(current[key], replacement.get(key))
+            or _only_settles_what_is_owed_below(current[key], replacement.get(key))
         ):
             return
         # Once selected, even the abandonment owner cannot rewrite the reason
@@ -56,6 +59,16 @@ def _only_names_the_next_session(current: Any, replacement: Any) -> bool:
         and next_session_of(replacement) is not None
         and NEXT_SESSION_FIELD not in current
         and {k: v for k, v in replacement.items() if k != NEXT_SESSION_FIELD} == current
+    )
+
+
+def _only_settles_what_is_owed_below(current: Any, replacement: Any) -> bool:
+    return (
+        type(current) is dict
+        and type(replacement) is dict
+        # Named by the write that ended the session, and emptied once nothing of it is left.
+        and OPEN_BELOW_FIELD in current
+        and {**current, OPEN_BELOW_FIELD: []} == replacement
     )
 
 

@@ -8,7 +8,7 @@ import contextlib
 import functools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -991,6 +991,7 @@ class IncompleteSessionRecovery:
         _work_attempt: WorkAttemptInvocationAuthority | None = None,
         execution_to_wait: _ExternalExecutionToWait | None = None,
         abandon_unknown_tool_effects: bool = False,
+        open_below: Sequence[dict[str, Any]] | None = None,
         recover_abandoned_model: AbandonedModelRecoveryHook | None = None,
     ) -> IncompleteSessionRecoveryResult:
         """Repair incomplete state, including an exact post-close child continuation.
@@ -1045,6 +1046,7 @@ class IncompleteSessionRecovery:
         recovered = await self.recover_incomplete_session_scoped(
             execution_to_wait=execution_to_wait,
             abandon_unknown_tool_effects=abandon_unknown_tool_effects,
+            open_below=open_below,
             recover_abandoned_model=recover_abandoned_model,
             participant_context=participant_context,
             _work_attempt=_work_attempt,
@@ -1776,6 +1778,7 @@ class IncompleteSessionRecovery:
         execution_to_wait: _ExternalExecutionToWait | None = None,
         recover_abandoned_model: AbandonedModelRecoveryHook | None = None,
         abandon_unknown_tool_effects: bool = False,
+        open_below: Sequence[dict[str, Any]] | None = None,
         read_only_environment: bool = False,
         on_unvalidated_recorded_stop: Callable[[], None] | None = None,
     ) -> IncompleteSessionRecoveryResult:
@@ -1853,6 +1856,7 @@ class IncompleteSessionRecovery:
                 approval_hook_events=hook_events,
                 recover_abandoned_model=recover_abandoned_model,
                 abandon_unknown_tool_effects=abandon_unknown_tool_effects,
+                open_below=open_below,
                 execution_to_wait=execution_to_wait,
                 _work_attempt=_work_attempt,
                 preserve_interaction_id=preserve_interaction_id,
@@ -2136,6 +2140,7 @@ class IncompleteSessionRecovery:
         execution_to_wait: _ExternalExecutionToWait | None = None,
         recover_abandoned_model: AbandonedModelRecoveryHook | None = None,
         abandon_unknown_tool_effects: bool = False,
+        open_below: Sequence[dict[str, Any]] | None = None,
         on_unvalidated_recorded_stop: Callable[[], None] | None = None,
     ) -> IncompleteSessionRecoveryResult:
 
@@ -3810,6 +3815,7 @@ class IncompleteSessionRecovery:
                 recovered = await self._recover_incomplete_session(
                     recover_abandoned_model=recover_abandoned_model,
                     abandon_unknown_tool_effects=abandon_unknown_tool_effects,
+                    open_below=open_below,
                     external_cleanup=external_cleanup,
                     retain_cleanup_context=retain_cleanup_context,
                     preserve_interaction_id=preserve_interaction_id,
@@ -5056,6 +5062,7 @@ class IncompleteSessionRecovery:
         preserve_interaction_id: str | None = None,
         recover_abandoned_model: AbandonedModelRecoveryHook | None = None,
         abandon_unknown_tool_effects: bool = False,
+        open_below: Sequence[dict[str, Any]] | None = None,
     ) -> IncompleteSessionRecoveryResult:
         if (execution_profile_snapshot is None) != (invocation_context is None):
             raise RuntimeError(
@@ -6275,6 +6282,7 @@ class IncompleteSessionRecovery:
                         pending_round=pending_tool_round,
                         reason=reason,
                         metadata=metadata,
+                        open_below=open_below,
                     )
                     if abandoned is not None:
                         return self._abandoned_round_result(
@@ -6444,6 +6452,7 @@ class IncompleteSessionRecovery:
                     pending_approval=pending_approval,
                     reason=reason,
                     metadata=metadata,
+                    open_below=open_below,
                 )
                 if abandoned is not None:
                     return self._abandoned_round_result(
@@ -6548,6 +6557,7 @@ class IncompleteSessionRecovery:
                     pending_user_input=pending_user_input,
                     reason=reason,
                     metadata=metadata,
+                    open_below=open_below,
                 )
                 if abandoned is not None:
                     return self._abandoned_round_result(
@@ -6740,6 +6750,7 @@ class IncompleteSessionRecovery:
         pending_approval: PendingToolApproval | None = None,
         pending_user_input: PendingUserInput | None = None,
         admit: Callable[[Session, dict[str, Any] | None, datetime], None] | None = None,
+        open_below: Sequence[dict[str, Any]] | None = None,
     ) -> Session | None:
         """Fail an interrupted session whose round holds unknown tool outcomes.
 
@@ -6749,6 +6760,8 @@ class IncompleteSessionRecovery:
         terminal evidence and releases the environment binding. A round held
         by an approval or a user-input pause leaves together with that gate
         and its resolution claim, so nothing can resolve it afterwards.
+        ``open_below`` comes from a close, which this write then is: it names what the close
+        still owes, and nothing is written about that later.
         """
 
         held = pending_round if pending_user_input is None else pending_user_input
@@ -6760,6 +6773,13 @@ class IncompleteSessionRecovery:
         unknown_tool_calls = await self._unknown_tool_calls(session, tool_round_id, tool_calls)
         if not unknown_tool_calls:
             return None
+        closed: dict[str, Any] | None = None
+        if open_below is not None:
+            closed = {"tool_round_id": tool_round_id}
+            if pending_user_input is not None:
+                closed["input_id"] = pending_user_input.input_id
+            elif pending_approval is not None:
+                closed["approval_id"] = pending_approval.approval_id
 
         def abandon(
             current_session: Session,
@@ -6788,6 +6808,8 @@ class IncompleteSessionRecovery:
                 metadata=metadata,
                 tool_round=durable_round,
                 unknown_tool_calls=unknown_tool_calls,
+                closed=closed,
+                open_below=open_below,
             )
             return copied
 
@@ -6945,6 +6967,7 @@ class IncompleteSessionRecovery:
         waiting_on: str | None = None,
         check_only: bool = False,
         unanswered_at_run_epoch: int | None = None,
+        open_below: Sequence[dict[str, Any]] | None = None,
         as_found: Session | None = None,
     ) -> Session:
         """Fail a pending or interrupted session that nothing will continue.
@@ -6971,8 +6994,10 @@ class IncompleteSessionRecovery:
         continue: the session is still interrupted at that run epoch, no decision has been
         claimed, and it holds nothing except the approval ``waiting_on`` names.
 
-        ``as_found`` is the session as the close that ends it read it: one that went on
-        since isn't closed.
+        ``open_below`` names the sessions that were open below it, which the caller
+        closes next; the record keeps them for a close that stops before that, and is empty
+        if that is somebody else's to do. ``as_found``
+        is the session as a close above it read it: one that went on since isn't closed.
         """
 
         from cayu.sessions import _foreground_child_checkpoint as foreground_child_checkpoint
@@ -7127,6 +7152,7 @@ class IncompleteSessionRecovery:
                         pending_approval, current, self._clock()
                     )
                 ),
+                open_below=open_below,
             )
             return copied
 
@@ -7487,6 +7513,7 @@ class IncompleteSessionRecovery:
         metadata: dict[str, Any],
         inactive_for_seconds: int,
         closed: dict[str, str] | None = None,
+        open_below: Sequence[dict[str, Any]] | None = None,
     ) -> tuple[Session, AbandonedToolResults | None]:
         """Fail a running session whose owner is gone and whose environment isn't here.
 
@@ -7510,7 +7537,7 @@ class IncompleteSessionRecovery:
         publish is published (``publish_abandoned_tool_results``), with its result
         withheld when its after-tool hooks hadn't run. The abandonment record lists each, and
         the session fails as abandoned in the same fenced transition, which
-        ``closed`` marks as a person's close. Its terminal ``session.failed`` is
+        ``closed`` marks as a person's close, with ``open_below``, what that still owes. Its terminal ``session.failed`` is
         published under the same claim, and settling the run's interaction then
         settles the abandoned model call's stage. Abandoning continues nothing, so it
         needs neither the environment nor a model: the environment binding and any
@@ -7599,6 +7626,7 @@ class IncompleteSessionRecovery:
                     reason=reason,
                     metadata=metadata,
                     closed=closed,
+                    open_below=open_below,
                     require_undecided=require_undecided,
                 ),
             )
@@ -7892,6 +7920,7 @@ class IncompleteSessionRecovery:
         reason: str,
         metadata: dict[str, Any],
         closed: dict[str, str] | None,
+        open_below: Sequence[dict[str, Any]] | None,
         require_undecided: CheckpointTransform,
     ) -> tuple[Session, AbandonedToolResults | None]:
         """Under ``claim``, fail the fenced run as abandoned and publish its evidence."""
@@ -8018,6 +8047,7 @@ class IncompleteSessionRecovery:
                     None if tool_results is None else list(tool_results.published_tool_calls)
                 ),
                 closed=closed_record,
+                open_below=open_below,
                 model_call=(
                     None if model_call is None else model_call.record(cancellation=cancellation)
                 ),

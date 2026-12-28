@@ -1221,20 +1221,21 @@ cancellation). A background operation whose provider isn't registered with its
 background operations is refused with a message that names it and says to register
 the provider and close again. A session that is running or interrupting with a live owner or one not
 known to be gone, already completed or failed, asleep (interrupt it first, which
-cancels its wake), or has a task or a child session still running is refused. Repeating a close returns
+cancels its wake), or has a task or a child session still running is refused. A session that is open
+below a child that has ended is closed too, or refuses the close by its name when it can't be. One that
+starts or is resumed there after the close goes on: repeating the close doesn't end it. Repeating a close returns
 the closed session, and closes any child sessions a close that stopped part way
 left open, after checking every remaining child can close. A fork of the session is
 work of its own: no close ends it, and one that runs, waits or sleeps refuses none.
-Deleting a session does take its forks. A retry also traverses children
-that already recorded their close, so an interruption deeper in the cascade does
-not strand their descendants. You don't have to repeat it yourself: every
+Deleting a session does take its forks. A close reads what is open below the session
+once, when it begins, at any depth, and closes only that: a child that somebody resumed
+meanwhile, or that was started since, goes on. You don't have to repeat it yourself: every
 `recover_abandoned_sessions` sweep finishes a close that stopped part way once its
 root meets `inactive_for_seconds`, with the reason and person the close recorded.
 It also retries retained cleanup after every child is failed; an explicit zero
-window permits immediate recovery. While one of the remaining children is
-running again, the sweep closes none of them and reports `skipped_active` for the
-closed session; interrupt that child and the next sweep, or a repeated close,
-closes the rest.
+window permits immediate recovery. While one of the remaining children is taken over
+and its turn isn't recorded yet, the sweep closes none of them and reports
+`skipped_active` for the closed session; the next sweep, or a repeated close, goes on.
 
 You often don't have to close such a session yourself. `cayu serve` and `cayu
 worker` reconcile, when they start and every minute after a pass, each running session
