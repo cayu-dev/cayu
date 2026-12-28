@@ -338,7 +338,7 @@ def resolve_tool_capability_ceiling(
     capabilities = _copy_capability_sequence(registered_tools, "registered_tools")
     registered_names = tuple(capability.name for capability in capabilities)
     if len(registered_names) != len(set(registered_names)):
-        raise ValueError("registered_tools must contain unique tool names.")
+        raise missing_here(ValueError("registered_tools must contain unique tool names."))
     registered_name_set = frozenset(registered_names)
 
     if requested is not None:

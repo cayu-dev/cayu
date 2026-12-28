@@ -145,6 +145,7 @@ from cayu.tasks._lifecycle import (
     _can_attach_claimed_task_state,
     _copy_optional_status_payload,
     _copy_optional_status_reason,
+    _copy_release_reason,
     _ensure_can_hold_task,
     _ensure_can_resume_task,
     _ensure_can_transition,
@@ -493,6 +494,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
 
         return await list_events(self, group_id, after_sequence=after_sequence, limit=limit)
 
+    supports_release_reasons: ClassVar[bool] = True
     supports_task_scheduling: ClassVar[bool] = True
     supports_lease_clock: ClassVar[bool] = True
     supports_task_topology: ClassVar[bool] = True
@@ -5708,6 +5710,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         )
                         UPDATE cayu_tasks AS task
                         SET status = %s,
+                            status_reason = NULL,
                             worker_id = %s,
                             lease_expires_at = {lease_expires_sql},
                             claim_generation = task.claim_generation + 1,
@@ -6064,9 +6067,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
         defer_seconds: float | None = None,
+        status_reason: str | None = None,
     ) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
+        status_reason = _copy_release_reason(status_reason)
         presented_lease = (
             None
             if lease_expires_at is None
@@ -6131,6 +6136,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     f"""
                     UPDATE cayu_tasks
                     SET status = %s,
+                        status_reason = COALESCE(%s, status_reason),
                         worker_id = NULL,
                         lease_expires_at = NULL,
                         claim_generation = claim_generation + 1,
@@ -6147,6 +6153,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     """,
                     (
                         str(TaskStatus.PENDING),
+                        status_reason,
                         first_started_at,
                         available_at,
                         now,

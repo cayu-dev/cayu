@@ -321,6 +321,8 @@ class TaskStore(ABC):
         """Read one bounded page of durable, task-store-owned graph events."""
         raise NotImplementedError("This TaskStore does not support task graphs.")
 
+    # ``release_task`` keeps its ``status_reason``, and ``claim_task`` clears it.
+    supports_release_reasons: ClassVar[bool] = False
     supports_task_scheduling: ClassVar[bool] = False
     # True when lease_clock reads the clock this store decides lease expiry by.
     supports_lease_clock: ClassVar[bool] = False
@@ -1867,8 +1869,12 @@ class TaskStore(ABC):
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
         defer_seconds: float | None = None,
+        status_reason: str | None = None,
     ) -> Task:
         """Release the live claim ``claim_generation`` names back to pending.
+
+        ``status_reason`` says why the task waits, for whoever looks at it. The next claim
+        clears it. A store that keeps it sets ``supports_release_reasons``.
 
         With a positive finite ``defer_seconds``, require the generation and
         an ordinary unattached restartable task without a managed schedule.

@@ -59,10 +59,15 @@ _PROVIDER_IDENTITY_UPGRADE_COMPONENTS = frozenset(
         ExecutionProfileComponentClass.PROVIDER_ADAPTER,
     }
 )
+#: What an upgrade of Cayu alone changes in a profile.
+BUILT_IN_UPGRADE_COMPONENTS = (
+    frozenset({ExecutionProfileComponentClass.RUNTIME}),
+    _PROVIDER_IDENTITY_UPGRADE_COMPONENTS,
+)
 # The context component holds the limits a context policy reads for the model, so it
 # follows the target. The caller proves that this app's registrations still give the
 # stored profile for the source model, so nothing else about the context changed.
-_MODEL_TARGET_BUILT_IN_COMPONENTS = frozenset(
+MODEL_TARGET_BUILT_IN_COMPONENTS = frozenset(
     {
         ExecutionProfileComponentClass.CONTEXT_SELECTION,
         ExecutionProfileComponentClass.PROVIDER_ADAPTER,
@@ -143,6 +148,35 @@ class ExecutionProfileClassifier:
             clock=self._clock,
         )
 
+    def built_in_upgrade(
+        self,
+        changed: frozenset[ExecutionProfileComponentClass],
+        *,
+        provider_identity_supersedes_process_local: bool,
+    ) -> str | None:
+        """The rule that adopts an upgrade of Cayu by itself, or ``None``.
+
+        A configured policy decides instead, and can reject the change.
+        """
+
+        if self._execution_profile_policy is not None:
+            return None
+        # Only Cayu itself changed: the application's agent, provider target, tools,
+        # policies and environment are identical. Adopt the new runtime between
+        # invocations so an upgrade doesn't strand every session.
+        if changed == frozenset({ExecutionProfileComponentClass.RUNTIME}):
+            return _RUNTIME_UPGRADE_PROFILE_POLICY_ID
+        # Cayu changed, and the provider adapter changed only because this build
+        # gives the registered built-in provider the portable identity an earlier
+        # build could not (the caller proves the opaque-to-Cayu-versioned shape).
+        # Everything the application controls, provider target included, is equal.
+        if (
+            provider_identity_supersedes_process_local
+            and changed == _PROVIDER_IDENTITY_UPGRADE_COMPONENTS
+        ):
+            return _PROVIDER_IDENTITY_UPGRADE_PROFILE_POLICY_ID
+        return None
+
     async def classify(
         self,
         *,
@@ -193,7 +227,7 @@ class ExecutionProfileClassifier:
             target_changed
             and built_in_model_target_transition
             and ExecutionProfileComponentClass.PROVIDER_TARGET in changed_component_set
-            and changed_component_set <= _MODEL_TARGET_BUILT_IN_COMPONENTS
+            and changed_component_set <= MODEL_TARGET_BUILT_IN_COMPONENTS
         )
         built_in_model_target_adoption = model_target_only and not force_authority_review
         built_in_ceiling_narrowing = (
@@ -213,29 +247,20 @@ class ExecutionProfileClassifier:
             }
             <= changed_component_set
             and changed_component_set
-            <= _MODEL_TARGET_BUILT_IN_COMPONENTS | {ExecutionProfileComponentClass.TOOL_VIEW_GRANTS}
+            <= MODEL_TARGET_BUILT_IN_COMPONENTS | {ExecutionProfileComponentClass.TOOL_VIEW_GRANTS}
         )
-        # Only Cayu itself changed: the application's agent, provider target, tools,
-        # policies and environment are identical. Without an application policy, adopt
-        # the new runtime between invocations so an upgrade doesn't strand every
-        # session; a configured policy decides instead, and can reject it.
-        built_in_runtime_upgrade = (
-            self._execution_profile_policy is None
-            and not force_authority_review
-            and not target_changed
-            and changed_component_set == frozenset({ExecutionProfileComponentClass.RUNTIME})
+        upgrade = (
+            None
+            if force_authority_review or target_changed
+            else self.built_in_upgrade(
+                changed_component_set,
+                provider_identity_supersedes_process_local=(
+                    provider_identity_supersedes_process_local
+                ),
+            )
         )
-        # Cayu changed, and the provider adapter changed only because this build
-        # gives the registered built-in provider the portable identity an earlier
-        # build could not (the caller proves the opaque-to-Cayu-versioned shape).
-        # Everything the application controls, provider target included, is equal.
-        built_in_provider_identity_upgrade = (
-            provider_identity_supersedes_process_local
-            and self._execution_profile_policy is None
-            and not force_authority_review
-            and not target_changed
-            and changed_component_set == _PROVIDER_IDENTITY_UPGRADE_COMPONENTS
-        )
+        built_in_runtime_upgrade = upgrade == _RUNTIME_UPGRADE_PROFILE_POLICY_ID
+        built_in_provider_identity_upgrade = upgrade == _PROVIDER_IDENTITY_UPGRADE_PROFILE_POLICY_ID
         # The host authorized these tools by enrolling the controller, and the
         # authenticated controller requested them by name on this fork.
         built_in_fork_controller_overlay = (

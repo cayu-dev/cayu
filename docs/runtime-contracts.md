@@ -7017,12 +7017,15 @@ that a worker cannot start depends on why:
 | Why it did not start | What the worker does |
 | --- | --- |
 | Another run has the session, or its hooks and cleanup are not done | Puts it back unchanged and does not ask for it again until the session's status or run epoch changes, or its run may be lost: its execution lease ended, or, for a session without one, nothing was recorded for the dispatcher's recovery window |
-| Its agent, provider, environment, a tool it names or the agent's tool discovery is missing or changed here | Fails it once, with the reason in the task's error |
+| This worker lacks its agent, provider, environment or a tool, or makes another execution profile for it than the one it was sent for | Leaves it to a worker that fits, and does not ask for it again until the session's status or run epoch changes. It records nothing in the session |
+| This worker makes the same profile that it was sent for, and still lacks something | Fails it once: no other worker would fit better |
+| The session's own profile was changed after it was sent, by more than an upgrade of Cayu | Fails it once, with the reason in the task's error |
+| Its request asks for other run settings than the unfinished turn it would continue, for example `max_steps` | Fails it once, also on a worker that lacks something |
 | Its request contradicts what its session records, for example a tool that the session gave up since, a change that a pending recovery does not allow, or an adoption that already ran | Fails it once: no worker could ever start it |
 | The session is closed for good | Fails it once |
 | The store confirms that the session is deleted, also while the worker starts the dispatch | Fails it once |
 | It names its session by a public alias, and the store no longer has a session registered under it | Fails it once, and the error says so |
-| It names its session by a public alias of a key that was retired since | Puts it back, as for any other error: the session may have run it already. It can start again once the key is accepted for reading |
+| It names its session by a public alias of a key that is not accepted now, for example one retired since | Leaves it in the queue: the session may still be there, and may have run it. This worker asks for it again only when it accepts the key, which takes a restart with the key in its keyring |
 | Any other error, such as a store that did not answer | Puts it back, and tries it again after what was queued before that, or when it finds nothing else to claim in that queue |
 
 The order is kept by the task store. `claim_task` gives out only the earliest
@@ -7046,17 +7049,45 @@ once. One that a worker holds is cancelled when that worker is done with it, or
 when its lease ends if the worker is gone. Until then its run could still start,
 so the next one waits.
 
+A dispatch that no worker fits stays `pending`, and so do the later ones of its
+session. There is no time limit: it ends when a worker that fits starts it, when
+a person cancels it, or when the session is closed. After a deploy that changes
+an agent, those queued for the old one wait until a worker of the old version
+takes them or someone acts: `cayu task cancel <task-id>`, then send it again from
+the new version. What the sending process itself lacks is refused when the
+dispatch is sent: its agent, a provider of its failover, or tool grants for an
+agent without `targeted_tool_mode`.
+
+A dispatch is made for the profile of the process that sends
+it, and whether the session may change to that profile is decided as for a
+resume. An upgrade of Cayu alone needs none of this: where a resume adopts it by
+itself, without an `ExecutionProfilePolicy`, the new version also runs what was
+queued before. Each worker tries it
+once and says what it lacks in the task's `status_reason`, "No worker fits yet.
+The last one to try: Provider not registered: ...". `cayu task list --status
+pending`, `cayu task show <task-id>` and the dashboard show it. The next claim
+clears it. A worker that starts, also after a restart, tries it again.
+
+A dispatch whose session is named by an alias of a retired key waits in the same
+way, and `status_reason` names the key. Every worker of a store has the same keys,
+and a store takes them when it is opened. So nothing polls for the key: a worker
+that starts with the key accepted for reading runs the dispatch, or settles it if
+it had run. If the key is gone for good, cancel the task.
+
 What a worker does not ask for again yet is kept in its memory only. The dispatch
 stays `pending`, so any other worker may claim it, and nothing is lost when a
 worker ends. While something waits for a busy session, each look for work also
-reads the waiting sessions, in one call; otherwise it reads none.
+reads the waiting sessions, in one call. While something waits for another
+worker, it reads the newest event of the session store, and those sessions only
+when there is a new one. Otherwise it reads nothing.
 
 A custom `TaskStore` must keep this order for tasks whose `concurrency_key`
 starts with `cayu.dispatch/session:`; other keys keep no order.
 `assert_dispatch_order_conformance` in `tests/core/task_store_conformance.py`
 checks it. One whose `claim_task` builds its own query from the public
 `TaskQuery` fields also returns what a worker put back: there the oldest dispatch
-is claimed again first.
+is claimed again first, and one that the worker does not fit fails once. A store
+whose `release_task` keeps a `status_reason` sets `supports_release_reasons`.
 
 A dispatch queued by a release that set no key keeps no such order. In a session
 that has some of both, one with a key can start before an earlier one without,

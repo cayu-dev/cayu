@@ -59,6 +59,7 @@ from cayu.runtime.execution_profiles import (
     checkpoint_with_active_invocation_execution_profile,
     execution_profile_decision_payload,
     execution_profile_from_session_metadata,
+    execution_profile_with_component,
 )
 from cayu.runtime.public_authority import (
     PublicAuthorityAliasCodec,
@@ -3100,7 +3101,7 @@ def test_transient_settlement_read_releases_valid_dispatch_for_retry(
     assert len(h.provider.requests) == 2
 
 
-def test_worker_missing_required_agent_fails_dispatch_terminally() -> None:
+def test_worker_missing_required_agent_leaves_dispatch_to_another() -> None:
     store = InMemorySessionStore()
     tasks = InMemoryTaskStore()
     dispatcher = TaskStoreDispatcher(tasks)
@@ -3125,19 +3126,16 @@ def test_worker_missing_required_agent_fails_dispatch_terminally() -> None:
         producer.dispatch(_dispatch_request(session_id, "d_dispatch_missing_worker_agent"))
     )
 
-    rejected = asyncio.run(dispatcher.process_next(worker, worker_id="worker_missing_agent"))
+    left = asyncio.run(dispatcher.process_next(worker, worker_id="worker_missing_agent"))
     task = asyncio.run(tasks.load_task(submitted.metadata["queue_task_id"]))
 
-    assert rejected is not None
-    assert rejected.status is DispatchStatus.FAILED
+    assert left is not None
+    assert left.status is DispatchStatus.SUBMITTED
+    assert left.metadata["requeued"] is True
     assert task is not None
-    assert task.status is TaskStatus.FAILED
-    assert task.error is not None
-    assert task.error["error"] == "Queued dispatch required runtime component is unavailable."
-    assert (
-        task.error["required_execution_profile_fingerprint"]
-        == (submitted.metadata["required_execution_profile_fingerprint"])
-    )
+    assert task.status is TaskStatus.PENDING
+    assert task.error is None
+    assert "Agent not registered: assistant" in task.status_reason
     assert worker_provider.requests == []
     assert (
         asyncio.run(dispatcher.process_next(worker, worker_id="worker_missing_agent_retry")) is None
@@ -3174,6 +3172,8 @@ def test_operator_cancellation_wins_permanent_authority_rejection() -> None:
     )
     worker.register_provider(worker_provider, default=True)
 
+    # Fails what this worker lacks, as with a task store that can't pass over it.
+    dispatcher._held._store_passes_over = False
     session_id = "sess_operator_cancel_authority_rejection"
     _create_resumable_session(producer, session_id)
     submitted = asyncio.run(
@@ -3267,17 +3267,13 @@ def test_worker_process_cannot_substitute_changed_queued_profile() -> None:
     result = asyncio.run(dispatcher.process_next(worker, worker_id="worker_changed"))
 
     assert result is not None
-    assert result.status is DispatchStatus.FAILED
+    assert result.status is DispatchStatus.SUBMITTED
     assert worker_provider.requests == []
     task = asyncio.run(tasks.load_task(submitted.metadata["queue_task_id"]))
     assert task is not None
-    assert task.status is TaskStatus.FAILED
-    assert task.error is not None
-    assert task.error["error_type"] == "ExecutionProfileMismatchError"
-    assert (
-        task.error["required_execution_profile_fingerprint"]
-        == (submitted.metadata["required_execution_profile_fingerprint"])
-    )
+    assert task.status is TaskStatus.PENDING
+    assert task.error is None
+    assert "Another execution profile (changed: " in task.status_reason
     session = asyncio.run(store.load("sess_profile_drift"))
     assert session is not None
     assert session.status is SessionStatus.COMPLETED
@@ -3319,6 +3315,16 @@ def test_profile_rejection_diagnostic_does_not_persist_private_session_authority
         producer.dispatch(_dispatch_request(public_session_id, "d_private_profile_rejection"))
     )
 
+    result = asyncio.run(dispatcher.process_next(worker, worker_id="worker_changed_alias"))
+    waiting = asyncio.run(tasks.load_task(submitted.metadata["queue_task_id"]))
+    assert result is not None
+    assert result.metadata["requeued"] is True
+    assert waiting is not None and "Another execution profile" in waiting.status_reason
+    assert private_session_id not in waiting.status_reason
+
+    # As with a task store that can't pass over it.
+    dispatcher = TaskStoreDispatcher(tasks)
+    dispatcher._held._store_passes_over = False
     result = asyncio.run(dispatcher.process_next(worker, worker_id="worker_changed_alias"))
 
     assert result is not None
@@ -3557,7 +3563,9 @@ def test_queue_preparation_preserves_released_profile_for_pending_tool_recovery(
     h = _build([_batch("initial")])
     session_id = "sess_released_pending_profile"
     _create_resumable_session(h.app, session_id)
-    recovery_profile = build_execution_profile_identity(
+    session = asyncio.run(h.store.load(session_id))
+    assert session is not None
+    another_process = build_execution_profile_identity(
         runtime_name="cayu",
         runtime_version="queued-recovery-profile",
         runtime_build_provenance=current_runtime_build_provenance(),
@@ -3566,6 +3574,11 @@ def test_queue_preparation_preserves_released_profile_for_pending_tool_recovery(
         durable_system_prompt=None,
         direct_tools=(),
         tool_catalogue_revision=f"sha256:{'c' * 64}",
+    )
+    # The turn runs in a process with other tools, and with the settings the dispatch asks for.
+    recovery_profile = execution_profile_with_component(
+        execution_profile_from_session_metadata(session.metadata),
+        another_process.component(ExecutionProfileComponentClass.DIRECT_TOOLS),
     )
     pending_round = pending_rounds.PendingToolRound(
         model_step_id=f"mstep_{'1' * 32}",

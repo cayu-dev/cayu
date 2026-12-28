@@ -12,7 +12,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 from weakref import ReferenceType, ref
 
-from cayu._request_refusals import never_starts
+from cayu._request_refusals import missing_here, never_starts
 from cayu._validation import canonical_durable_json_bytes, revalidate_model_input
 from cayu.approvals.user_input import (
     pause_belongs_to_invocation,
@@ -2260,10 +2260,14 @@ def resolve_model_failover_execution_profile(
         if type(registered) is not runtime_records.RegisteredProvider:
             raise TypeError("Failover requires exact registered provider snapshots.")
         if registered.name != target.provider_name:
-            raise ValueError("Failover provider registration conflicts with its target.")
+            raise missing_here(
+                ValueError("Failover provider registration conflicts with its target.")
+            )
     modes = tuple(_failover_execution_mode(registered) for registered in providers)
     if len(set(modes)) != 1:
-        raise ValueError("Failover candidates must preserve the primary execution mode.")
+        raise missing_here(
+            ValueError("Failover candidates must preserve the primary execution mode.")
+        )
     profiles = _copy_failover_candidate_profiles(
         tuple(
             resolve_candidate_profile(registered, target.model)

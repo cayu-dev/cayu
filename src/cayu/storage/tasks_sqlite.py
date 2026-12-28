@@ -158,6 +158,7 @@ from cayu.tasks._lifecycle import (
     _can_attach_claimed_task_state,
     _copy_optional_status_payload,
     _copy_optional_status_reason,
+    _copy_release_reason,
     _ensure_can_hold_task,
     _ensure_can_resume_task,
     _ensure_can_transition,
@@ -635,6 +636,7 @@ class SQLiteTaskStore(TaskStore):
 
         return await list_events(self, graph_id, after_sequence=after_sequence, limit=limit)
 
+    supports_release_reasons: ClassVar[bool] = True
     supports_task_scheduling: ClassVar[bool] = True
     supports_lease_clock: ClassVar[bool] = True
     supports_task_topology: ClassVar[bool] = True
@@ -7567,6 +7569,7 @@ class SQLiteTaskStore(TaskStore):
                     """
                     UPDATE cayu_tasks
                     SET status = ?,
+                        status_reason = NULL,
                         worker_id = ?,
                         lease_expires_at = ?,
                         claim_generation = claim_generation + 1,
@@ -7861,9 +7864,11 @@ class SQLiteTaskStore(TaskStore):
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
         defer_seconds: float | None = None,
+        status_reason: str | None = None,
     ) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
+        status_reason = _copy_release_reason(status_reason)
         claim_generation = validate_claim_generation(claim_generation)
         async with self._lock:
             with self._verified_transaction_unlocked():
@@ -7913,6 +7918,7 @@ class SQLiteTaskStore(TaskStore):
                     """
                     UPDATE cayu_tasks
                     SET status = ?,
+                        status_reason = COALESCE(?, status_reason),
                         worker_id = NULL,
                         lease_expires_at = NULL,
                         claim_generation = claim_generation + 1,
@@ -7931,6 +7937,7 @@ class SQLiteTaskStore(TaskStore):
                     """,
                     (
                         str(TaskStatus.PENDING),
+                        status_reason,
                         sqlite_records.format_optional_datetime(first_started_at),
                         sqlite_records.format_optional_datetime(available_at),
                         sqlite_records.format_datetime(now),

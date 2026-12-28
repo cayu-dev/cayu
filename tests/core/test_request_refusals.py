@@ -2,8 +2,8 @@
 
 A dispatch that is put back holds up the later ones of its session. So a refusal that no
 worker and no time can lift is marked with ``never_starts``, which fails the dispatch once, and
-one about a part that isn't registered here with ``missing_here``. This walks the code between
-the two and knows every error that is raised there, with a mark or without.
+one about a part that this worker lacks with ``missing_here``, which leaves it to another. This
+walks the code between the two and knows every error raised there, with a mark or without.
 """
 
 from __future__ import annotations
@@ -48,6 +48,9 @@ WALKED = {
         "_require_expected_resume_run_epoch",
         "refuse_changes_during_recovery",
         "refuse_target_change",
+        "require_own_tools",
+        "require_sent_profile",
+        "refuse_discovery_change",
     ),
     "runtime/_session_checkpoint_admission.py": (
         "_check_resume_owner",
@@ -125,14 +128,6 @@ KNOWN = {
         "Session transcript contains a workload secret in execution authority and cannot be "
         "resumed.",
     ),
-    # Another worker, or this one after a deploy, can start it.
-    "this worker is set up differently": (
-        "Failover candidates must preserve the primary execution mode.",
-        "Failover provider registration conflicts with its target.",
-        "No model provider registered.",
-        "Tool discovery requires atomic session operation initialization.",
-        "registered_tools must contain unique tool names.",
-    ),
     "the store broke its contract": (
         "Invocation admission returned an invalid result.",
         "Task store returned a task other than the exact requested task.",
@@ -175,7 +170,7 @@ KNOWN_TYPES = {
         "SessionRunFenced",
         "SessionStatusConflict",
     ),
-    "leaves a prepared child to another worker": ("durable_subagent_worker_incompatible",),
+    "waits for a worker that fits": ("_QueuedDispatchNeedsAnotherWorker",),
     "ends when somebody acts on the session, or its claim is gone": (
         "SessionApprovalCheckpointPending",
         "TaskClaimLost",
@@ -188,6 +183,8 @@ KNOWN_TYPES = {
     # Raised from a variable: a rejected adoption, pending input, or a fence.
     "one of the above, or answered by a person": (
         "error_type",
+        "mismatch",
+        "missing_here(mismatch) if only_here else mismatch",
         "preparation.stale_deadline_fence",
         "repair_fence or SessionRunFenced('A newer run claimed the session during resume.')",
     ),
@@ -199,12 +196,21 @@ MARKED = {
     "missing_here": {
         "KeyError": ("Agent not registered: {}", "Environment not registered: {}"),
         "ProviderNotRegistered": ("provider_name",),
+        "RuntimeError": (
+            "No model provider registered.",
+            "Tool discovery requires atomic session operation initialization.",
+        ),
         "ValueError": (
             "A targeted tool grant names an unregistered tool_id.",
+            "Failover candidates must preserve the primary execution mode.",
+            "Failover provider registration conflicts with its target.",
             "Targeted tool grants require targeted_tool_mode at agent registration.",
             "The requested tool capability ceiling contains an unregistered tool.",
+            "The session's tools are registered in another order.",
             "Tool discovery view conflicts with current session authority.",
             "Tool discovery view is not initialized.",
+            "Tool of the session not registered: {}",
+            "registered_tools must contain unique tool names.",
         ),
     },
     "never_starts": {

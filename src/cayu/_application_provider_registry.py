@@ -123,7 +123,7 @@ class ApplicationProviderRegistry:
         else:
             provider_name = self._default_name
         if provider_name is None:
-            raise RuntimeError("No model provider registered.")
+            raise missing_here(RuntimeError("No model provider registered."))
         if provider_name in self._tool_call_proposal_providers:
             return self._tool_call_proposal_providers[provider_name]
         try:

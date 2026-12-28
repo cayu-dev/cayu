@@ -84,6 +84,9 @@ async def _scenario(*, authority_gone: bool = False) -> None:
 
         worker._queued_dispatch_settlement_state = authority_rejected
 
+    if not authority_gone:
+        # Fails it at once, as with a task store that can't pass over it.
+        dispatcher._held._store_passes_over = False
     result = await dispatcher.process_next(worker, worker_id="changed-worker")
     assert result is not None and result.status is DispatchStatus.FAILED
     assert worker_provider.requests == []

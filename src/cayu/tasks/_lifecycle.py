@@ -9,7 +9,12 @@ from cayu._clock import normalize_utc_datetime
 from cayu._validation import copy_durable_json_object
 from cayu._validation import require_durable_nonblank as require_nonblank
 from cayu.tasks._cancellation import _validate_ordinary_task_terminalization_against_cancellation
-from cayu.tasks.cancellation import _task_cancellation_requested, _task_retry_cancellation_requested
+from cayu.tasks.cancellation import (
+    _TASK_CANCELLATION_REQUESTED_REASON,
+    _TASK_RETRY_CANCELLATION_REQUESTED_REASON,
+    _task_cancellation_requested,
+    _task_retry_cancellation_requested,
+)
 from cayu.tasks.records import (
     _HELD_TASK_STATUSES,
     _TERMINAL_TASK_STATUSES,
@@ -23,6 +28,10 @@ from cayu.tasks.terminalization import (
     TaskTerminalizationConflict,
     TaskTerminalizationRequest,
     TaskTerminalKind,
+)
+
+_CANCELLATION_REASONS = frozenset(
+    {_TASK_CANCELLATION_REQUESTED_REASON, _TASK_RETRY_CANCELLATION_REQUESTED_REASON}
 )
 
 
@@ -378,6 +387,13 @@ def _copy_optional_status_reason(value: str | None) -> str | None:
     if value is None:
         return None
     return require_nonblank(value, "reason")
+
+
+def _copy_release_reason(value: str | None) -> str | None:
+    value = _copy_optional_status_reason(value)
+    if value in _CANCELLATION_REASONS:
+        raise ValueError("A release cannot request a task's cancellation.")
+    return value
 
 
 def _copy_optional_status_payload(value: dict[str, Any] | None) -> dict[str, Any] | None:

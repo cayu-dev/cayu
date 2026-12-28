@@ -261,6 +261,7 @@ async def release_drained_claim(
     settle_cancellation: Callable[[], Awaitable[None]],
     release_failure_message: str,
     defer_seconds: float | None = None,
+    status_reason: str | None = None,
 ) -> bool:
     """Return a claim no handler is left to drain to the queue.
 
@@ -278,7 +279,14 @@ async def release_drained_claim(
     release_error: Exception | None = None
     for _attempt in range(_DRAINED_RELEASE_ATTEMPTS):
         try:
-            if defer_seconds is None:
+            if status_reason is not None and task_store.supports_release_reasons:
+                await task_store.release_task(
+                    task_id,
+                    worker_id,
+                    claim_generation=claim_generation,
+                    status_reason=status_reason,
+                )
+            elif defer_seconds is None:
                 await task_store.release_task(task_id, worker_id, claim_generation=claim_generation)
             else:
                 await task_store.release_task(

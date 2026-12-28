@@ -24,6 +24,7 @@ from cayu.sessions import InMemorySessionStore, SessionExecutionConfig, SessionS
 from cayu.sessions import _pending_tool_round_reader as pending_rounds
 from cayu.sessions._model_failover import ModelFailoverPolicy, ModelTarget
 from cayu.sessions._pending_tool_round import PendingToolRound
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.transcript_input import DeferredInteractionInput
 from cayu.tasks import InMemoryTaskStore, TaskStatus, TaskStoreDispatcher
 from cayu.tasks import _execution_settlement as ownership
@@ -46,6 +47,19 @@ def patient(monkeypatch) -> None:
     """A step alone gives up on a store that is slow, here because the machine is busy."""
 
     monkeypatch.setattr(ownership, "_OBSERVATION_TIMEOUT_SECONDS", 30)
+
+
+class _Gone(closed_session._Provider):
+    """A provider that only some workers have."""
+
+    def __init__(self) -> None:
+        super().__init__("gone")
+
+    def preflight_portable_messages(self, **request) -> None:
+        pass
+
+
+GONE = ModelTarget(provider_name="gone", model="gone")
 
 
 async def _submit(world, session_id, name, **changes):
@@ -181,24 +195,41 @@ def test_a_busy_session_lets_others_pass_and_keeps_its_order(backend, world, uni
     world(scenario, backend)
 
 
-# What the worker changed, whether the dispatch names its tools, and how it fails.
+# What the worker changed, whether the dispatch names its tools, and what it says it lacks.
 REFUSALS = [
-    ("agent", True, "_QueuedDispatchAuthorityRejected"),
-    ("provider", True, "_QueuedDispatchAuthorityRejected"),
-    ("environment", True, "_QueuedDispatchAuthorityRejected"),
-    ("target", True, "_QueuedDispatchAuthorityRejected"),
-    ("tool", True, "ValueError"),
-    ("tool", False, "ExecutionProfileMismatchError"),
-    ("discovery", True, "ValueError"),
-    ("discovery", False, "ValueError"),
-    ("policy", False, "ExecutionProfileMismatchError"),
+    ("agent", True, "Agent not registered: root"),
+    ("provider", True, "Provider not registered: scripted"),
+    ("environment", True, "Environment not registered: box"),
+    ("target", True, "Provider not registered: gone"),
+    ("tool", True, "contains an unregistered tool"),
+    ("tool", False, "Another execution profile (changed: "),
+    ("discovery", True, "Tool discovery view"),
+    ("discovery", False, "Tool discovery view"),
+    ("policy", False, "Another execution profile (changed: "),
 ]
 
 
+async def _events(world, session_id):
+    return [
+        record.event.id
+        for record in await world.sessions.query_events(
+            EventQuery(session_id=session_id, limit=1000)
+        )
+    ]
+
+
+def _changed(world, change):
+    """A worker of another version, in a process of its own."""
+
+    dispatcher = TaskStoreDispatcher(world.tasks, task_type=world.queue)
+    app = closed_session._changed(world, change)
+    return app, dispatcher
+
+
 @every_store
-@pytest.mark.parametrize(("change", "names_tools", "error_type"), REFUSALS)
-def test_a_dispatch_this_worker_can_never_start_fails_once_and_the_next_one_runs(
-    change, names_tools, error_type, backend, world, unique
+@pytest.mark.parametrize(("change", "names_tools", "lacks"), REFUSALS)
+def test_a_dispatch_waits_for_a_worker_that_fits_and_lets_others_pass(
+    change, names_tools, lacks, backend, world, unique
 ) -> None:
     async def scenario(world):
         stuck, free = unique("stuck"), unique("free")
@@ -206,8 +237,8 @@ def test_a_dispatch_this_worker_can_never_start_fails_once_and_the_next_one_runs
         await world.run(free, "hello", agent_name="other")
         target = None
         if change == "target":
-            world.app.register_provider(closed_session._Provider("gone"))
-            target = ModelTarget(provider_name="gone", model="gone")
+            world.app.register_provider(_Gone())
+            target = GONE
         first = await _submit(
             world,
             stuck,
@@ -222,15 +253,76 @@ def test_a_dispatch_this_worker_can_never_start_fails_once_and_the_next_one_runs
             unique("behind"),
             tool_capability_ceiling=ToolCapabilityCeiling() if names_tools else None,
         )
-        world.app = closed_session._changed(world, change)
-        assert (await world.step()).status.value == "failed"
-        refused = await world.task(first)
-        assert refused.status is TaskStatus.FAILED
-        assert refused.error["error_type"] == error_type
-        assert refused.error["error"]
-        assert (await world.step()).dispatch_id == behind.dispatch_id
-        assert await _status(world, behind) is TaskStatus.COMPLETED
-        assert await world.step() is None
+        before = await _events(world, stuck)
+        generations = []
+        for number in range(2):
+            app, dispatcher = _changed(world, change)
+            worker_id = f"another-version-{number}"
+            left = await dispatcher.process_next(app, worker_id=worker_id)
+            assert left.dispatch_id == first.dispatch_id
+            assert left.metadata["requeued"] is True
+            waiting = await world.task(first)
+            assert waiting.status is TaskStatus.PENDING
+            assert waiting.status_reason.startswith("No worker fits yet. The last one to try: ")
+            assert lacks in waiting.status_reason
+            if number == 0:
+                passed = await dispatcher.process_next(app, worker_id=worker_id)
+                assert passed.dispatch_id == behind.dispatch_id
+                assert await _status(world, behind) is TaskStatus.COMPLETED
+            for _ in range(3):
+                assert await dispatcher.process_next(app, worker_id=worker_id) is None
+            generations.append((await world.task(first)).claim_generation)
+        # Each took it once, and neither left anything in the session.
+        assert generations[1] - generations[0] == generations[0]
+        assert await _events(world, stuck) == before
+        await world.step()
+        done = await world.task(first)
+        assert (done.status, done.error, done.status_reason) == (TaskStatus.COMPLETED, None, None)
+
+    world(scenario, backend)
+
+
+@every_store
+@pytest.mark.parametrize("ends", ["cancelled", "ran elsewhere", "closed", "deleted"])
+def test_a_dispatch_left_to_others_stops_holding_its_session(ends, backend, world, unique) -> None:
+    async def scenario(world):
+        session = unique("session")
+        if ends == "closed":
+            await world.cut_off(session)
+        else:
+            await world.run(session, "hello")
+        world.app.register_provider(_Gone())
+        first = await _submit(world, session, unique("first"), target=GONE)
+        second = await _submit(world, session, unique("second"))
+        app, dispatcher = _process(world)
+
+        async def step():
+            return await dispatcher.process_next(app, worker_id="here")
+
+        assert (await step()).dispatch_id == first.dispatch_id
+        # It would overtake the first.
+        assert await step() is None
+        if ends == "cancelled":
+            cancelled = await world.tasks.cancel_task(first.metadata["queue_task_id"])
+            assert "No worker fits" not in (cancelled.status_reason or "")
+            assert (await step()).dispatch_id == second.dispatch_id
+            assert await _status(world, second) is TaskStatus.COMPLETED
+        elif ends == "ran elsewhere":
+            assert (await world.step()).dispatch_id == first.dispatch_id
+            assert await _status(world, first) is TaskStatus.COMPLETED
+            assert (await step()).dispatch_id == second.dispatch_id
+        else:
+            if ends == "closed":
+                await world.close(session)
+            else:
+                await world.app.delete_session(session)
+                # That writes no event, so the worker learns of it with the next one.
+                assert await step() is None
+                await world.run(unique("elsewhere"), "hello")
+            for handle in (first, second):
+                assert (await step()).dispatch_id == handle.dispatch_id
+                assert await _status(world, handle) is TaskStatus.FAILED
+        assert await step() is None
 
     world(scenario, backend)
 
@@ -417,49 +509,9 @@ async def _repeats_its_model(world, session, unique, monkeypatch):
     return first
 
 
-async def _names_a_provider_that_is_gone(world, session, unique, monkeypatch):
-    failover = ModelFailoverPolicy(
-        fallbacks=(ModelTarget(provider_name="gone", model="gone"),), max_total_attempts=3
-    )
-    with_it, _ = _process(world)
-    with_it.register_provider(closed_session._Provider("gone"))
-    here, world.app = world.app, with_it
-    first = await _submit(world, session, unique("first"), failover=failover)
-    world.app = here
-    return first
-
-
-async def _names_it_during_another_turn(world, session, unique, monkeypatch):
-    """The policy is only looked at when the session is free."""
-
-    failover = ModelFailoverPolicy(
-        fallbacks=(ModelTarget(provider_name="gone", model="gone"),), max_total_attempts=3
-    )
-    stream, asked, answer = world.provider.stream, asyncio.Event(), asyncio.Event()
-
-    async def slow(request):
-        asked.set()
-        await answer.wait()
-        async for event in stream(request):
-            yield event
-
-    with monkeypatch.context() as patched:
-        patched.setattr(world.provider, "stream", slow)
-        turn = asyncio.create_task(_resume(world, session, "go on"))
-        await asked.wait()
-        first = await _submit(world, session, unique("first"), failover=failover)
-        answer.set()
-        await turn
-    return first
-
-
 async def _grants(world, session, unique):
     grant = TargetedToolGrant(request_id="once", tool_id="cayu:ask_user")
     return await _submit(world, session, unique("first"), tool_grants=(grant,))
-
-
-async def _grants_without_a_mode(world, session, unique, monkeypatch):
-    return await _grants(world, session, unique)
 
 
 async def _grants_a_given_up_tool(world, session, unique, monkeypatch):
@@ -536,9 +588,6 @@ async def _reuses_an_adoption_key(world, session, unique, monkeypatch):
     ("queue_it", "error_type"),
     [
         (_repeats_its_model, "ValueError"),
-        (_names_a_provider_that_is_gone, "_QueuedDispatchAuthorityRejected"),
-        (_names_it_during_another_turn, "ProviderNotRegistered"),
-        (_grants_without_a_mode, "ValueError"),
         (_grants_a_given_up_tool, "ValueError"),
         (_grants_too_much, "ValueError"),
         (_changes_its_model_with_input_left, "RuntimeError"),
@@ -582,35 +631,127 @@ def test_a_request_that_can_never_succeed_fails_once(
     world(scenario, "memory")
 
 
-@pytest.mark.parametrize(
-    ("missing", "error_type"),
-    [
-        ("agent", "KeyError"),
-        ("environment", "KeyError"),
-        ("provider", "ProviderNotRegistered"),
-    ],
-)
-def test_what_the_check_before_the_run_misses_still_fails_once(
-    missing, error_type, world, unique, monkeypatch
+@pytest.mark.parametrize("missing", ["agent", "environment", "provider"])
+def test_what_the_check_before_the_run_misses_waits_for_another_worker(
+    missing, world, unique, monkeypatch
 ) -> None:
     async def scenario(world):
         world.app.register_environment(Environment(EnvironmentSpec(name="place")))
         session = unique("session")
         await world.run(session, "hello", environment_name="place")
-        handles = [await _submit(world, session, unique(name)) for name in ("first", "second")]
-        for name in ("agent", "environment", "provider"):
-            monkeypatch.setattr(
-                world.app._queued_dispatch_coordinator, f"_get_{name}", lambda _name: None
-            )
-        registered = getattr(world.app, f"_{missing}_registry")
-        monkeypatch.setattr(registered, f"_{missing}s", {})
-        assert [(await world.step()).dispatch_id for _ in handles] == [
-            handle.dispatch_id for handle in handles
+        first = await _submit(world, session, unique("first"))
+        with monkeypatch.context() as patched:
+            for name in ("agent", "environment", "provider"):
+                patched.setattr(
+                    world.app._queued_dispatch_coordinator, f"_get_{name}", lambda _name: None
+                )
+            registered = getattr(world.app, f"_{missing}_registry")
+            patched.setattr(registered, f"_{missing}s", {})
+            assert (await world.step()).metadata["requeued"] is True
+            waiting = await world.task(first)
+            assert waiting.status is TaskStatus.PENDING
+            assert f"{missing.capitalize()} not registered: " in waiting.status_reason
+            assert await world.step() is None
+
+    world(scenario, "memory")
+
+
+def test_a_failover_provider_that_only_another_worker_has_waits(world, unique, monkeypatch) -> None:
+    failover = ModelFailoverPolicy(
+        fallbacks=(ModelTarget(provider_name="gone", model="gone"),), max_total_attempts=3
+    )
+
+    monkeypatch.setattr(
+        closed_session._Provider, "preflight_portable_messages", lambda *_, **__: None
+    )
+
+    async def scenario(world):
+        world.sessions.__class__ = InMemorySessionStore
+        session, free = unique("session"), unique("free")
+        with_it, fitting = _process(world)
+        with_it.register_provider(_Gone())
+        here, world.app = world.app, with_it
+        await world.run(session, "hello", failover=failover)
+        first = await _submit(world, session, unique("first"), failover=failover)
+        behind = await _submit(world, session, unique("behind"), failover=failover)
+        world.app = here
+        await world.run(free, "hello")
+        passes = await _submit(world, free, unique("passes"))
+        done = {(await world.step()).dispatch_id for _ in range(2)}
+        assert done == {first.dispatch_id, passes.dispatch_id}
+        assert await world.step() is None
+        waiting = await world.task(first)
+        assert waiting.status is TaskStatus.PENDING
+        assert "Provider not registered: gone" in waiting.status_reason
+        assert await _status(world, behind) is TaskStatus.PENDING
+        for handle in (first, behind):
+            assert (await fitting.process_next(with_it, worker_id="fits")) is not None
+            assert await _status(world, handle) is TaskStatus.COMPLETED
+
+    world(scenario, "memory")
+
+
+@every_store
+def test_each_worker_takes_what_it_can_run_and_leaves_the_rest(backend, world, unique) -> None:
+    async def scenario(world):
+        nobody, one_only, anyone = (unique(name) for name in ("nobody", "one", "any"))
+        for session in (nobody, one_only, anyone):
+            await world.run(session, "hello")
+        sender = world.app
+        sender.register_provider(_Gone())
+        sender.register_provider(closed_session._Provider("retired"))
+        retired = ModelTarget(provider_name="retired", model="retired")
+        first = await _submit(world, nobody, unique("first"), target=retired)
+        second = await _submit(world, one_only, unique("second"), target=GONE)
+        third = await _submit(world, anyone, unique("third"))
+        plain, plain_dispatcher = _process(world)
+        fits, fitting_dispatcher = _process(world)
+        fits.register_provider(_Gone())
+
+        async def drain(app, dispatcher, worker_id):
+            seen = []
+            while (handle := await dispatcher.process_next(app, worker_id=worker_id)) is not None:
+                seen.append(handle.dispatch_id)
+                assert len(seen) < 10
+            return seen
+
+        assert await drain(plain, plain_dispatcher, "plain") == [
+            handle.dispatch_id for handle in (first, second, third)
         ]
-        for handle in handles:
-            refused = await world.task(handle)
-            assert refused.status is TaskStatus.FAILED
-            assert refused.error["error_type"] == error_type
+        assert await _status(world, third) is TaskStatus.COMPLETED
+        assert "gone" in (await world.task(second)).status_reason
+        assert await drain(fits, fitting_dispatcher, "fits") == [
+            handle.dispatch_id for handle in (first, second)
+        ]
+        done = await world.task(second)
+        assert (done.status, done.status_reason) == (TaskStatus.COMPLETED, None)
+        # Nobody has its provider. Each asked once, and the reason stays to be seen.
+        for app, dispatcher in ((plain, plain_dispatcher), (fits, fitting_dispatcher)):
+            assert await drain(app, dispatcher, "again") == []
+        waiting = await world.task(first)
+        assert waiting.status is TaskStatus.PENDING
+        assert "Provider not registered: retired" in waiting.status_reason
+        assert waiting.error is None
+
+    world(scenario, backend)
+
+
+def test_a_store_that_cannot_pass_over_it_fails_it_once(world, unique) -> None:
+    async def scenario(world):
+        session = unique("session")
+        await world.run(session, "hello")
+        world.app.register_provider(_Gone())
+        first = await _submit(world, session, unique("first"), target=GONE)
+        second = await _submit(world, session, unique("second"))
+        app, dispatcher = _process(world)
+        dispatcher._held._store_passes_over = False
+        for _ in range(2):
+            await dispatcher.process_next(app, worker_id="here")
+        refused = await world.task(first)
+        assert refused.status is TaskStatus.FAILED
+        assert refused.error["error_type"] == "ProviderNotRegistered"
+        assert "Provider not registered: gone" in refused.error["error"]
+        assert await _status(world, second) is TaskStatus.COMPLETED
 
     world(scenario, "memory")
 
@@ -952,6 +1093,117 @@ def test_a_pass_reads_sessions_only_while_a_dispatch_waits_for_one(
             claims.clear()
             assert await world.step() is None
             assert (sessions, len(claims)) == (["load_sessions"], kinds)
+
+    world(scenario, backend)
+
+
+@every_store
+def test_a_pass_reads_one_event_while_a_dispatch_waits_for_another_worker(
+    backend, world, unique, monkeypatch
+) -> None:
+    async def scenario(world):
+        sessions = [unique(f"session-{number}") for number in range(5)]
+        for session in sessions:
+            await world.run(session, "hello")
+        world.app.register_provider(_Gone())
+        for session in sessions:
+            await _submit(world, session, f"{session}-first", target=GONE)
+        app, dispatcher = _process(world)
+
+        async def step():
+            return await dispatcher.process_next(app, worker_id="here")
+
+        checked = _count(monkeypatch, world.tasks, ["load_tasks"])
+        for _ in sessions:
+            assert (await step()).metadata["requeued"] is True
+        # After the first, the third: each time their number has more than doubled.
+        assert len(checked) == 2
+        reads = _count(
+            monkeypatch,
+            world.sessions,
+            ["load", "load_sessions", "load_checkpoint", "query_events"],
+        )
+        assert await step() is None
+        assert reads == ["query_events"]
+        reads.clear()
+        await world.run(unique("later"), "hello")
+        reads.clear()
+        assert await step() is None
+        assert reads == ["query_events", "load_sessions"]
+        reads.clear()
+        assert await step() is None
+        assert reads == ["query_events"]
+
+    world(scenario, backend)
+
+
+@pytest.mark.parametrize("before", ["before its session is read", "before it is released"])
+def test_a_session_that_closes_during_the_refusal_is_not_missed(
+    before, world, unique, monkeypatch
+) -> None:
+    async def scenario(world):
+        session = unique("session")
+        await world.cut_off(session)
+        world.app.register_provider(_Gone())
+        first = await _submit(world, session, unique("first"), target=GONE)
+        app, dispatcher = _process(world)
+        read = dispatcher._held.read_unfit
+
+        async def closing(*args):
+            if before == "before its session is read":
+                await world.close(session)
+                return await read(*args)
+            unfit = await read(*args)
+            await world.close(session)
+            return unfit
+
+        monkeypatch.setattr(dispatcher._held, "read_unfit", closing)
+        assert (await dispatcher.process_next(app, worker_id="here")).metadata["requeued"] is True
+        await dispatcher.process_next(app, worker_id="here")
+        assert await _status(world, first) is TaskStatus.FAILED
+
+    world(scenario, "memory")
+
+
+class _AnyChange(ExecutionProfilePolicy):
+    identity = "tests:any-change:v1"
+
+    async def decide(self, request):
+        raise AssertionError("A queued dispatch doesn't ask it.")
+
+
+@every_store
+@pytest.mark.parametrize("difference", ["none", "a policy", "a tool"])
+def test_the_next_version_of_cayu_runs_what_was_queued_before(
+    difference, backend, world, unique, monkeypatch
+) -> None:
+    async def scenario(world):
+        version = "cayu.runtime._execution_profile_continuation._runtime_version"
+        session = unique("session")
+        monkeypatch.setattr(version, lambda: "1.0.0")
+        await world.run(session, "hello")
+        handles = [await _submit(world, session, unique(name)) for name in ("first", "second")]
+        monkeypatch.setattr(version, lambda: "2.0.0")
+        if difference == "a tool":
+            world.tools = world.tools[:-1]
+        options = {"execution_profile_policy": _AnyChange()} if difference == "a policy" else {}
+        app, dispatcher = _process(world, **options)
+        done = await dispatcher.process_next(app, worker_id="next")
+        assert done.dispatch_id == handles[0].dispatch_id
+        if difference != "none":
+            waiting = await world.task(handles[0])
+            assert (waiting.status, waiting.error) == (TaskStatus.PENDING, None)
+            assert "No worker fits yet" in waiting.status_reason
+            assert await dispatcher.process_next(app, worker_id="next") is None
+            return
+        await dispatcher.process_next(app, worker_id="next")
+        for handle in handles:
+            assert await _status(world, handle) is TaskStatus.COMPLETED
+        decided = await world.sessions.query_events(
+            EventQuery(session_id=session, event_type="session.execution_profile.decided")
+        )
+        policies = [record.event.payload["policy_identity"] for record in decided]
+        assert policies.count("cayu:runtime-upgrade-adoption:v1") == 1
 
     world(scenario, backend)
 

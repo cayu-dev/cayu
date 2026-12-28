@@ -139,6 +139,7 @@ from cayu.tasks._lifecycle import (
     _can_attach_claimed_task,
     _copy_optional_status_payload,
     _copy_optional_status_reason,
+    _copy_release_reason,
     _ensure_active_task_lease,
     _ensure_can_hold_task,
     _ensure_can_resume_task,
@@ -546,6 +547,7 @@ class InMemoryTaskStore(TaskStore):
 
         return await list_events(self, group_id, after_sequence=after_sequence, limit=limit)
 
+    supports_release_reasons: ClassVar[bool] = True
     supports_task_scheduling: ClassVar[bool] = True
     supports_lease_clock: ClassVar[bool] = True
     supports_task_topology: ClassVar[bool] = True
@@ -4779,6 +4781,7 @@ class InMemoryTaskStore(TaskStore):
             updated = task.model_copy(
                 update={
                     "status": TaskStatus.CLAIMED,
+                    "status_reason": None,
                     "schedule": admitted_schedule(task, now=availability_now),
                     "worker_id": worker_id,
                     "lease_expires_at": now + timedelta(seconds=lease_seconds),
@@ -4893,9 +4896,11 @@ class InMemoryTaskStore(TaskStore):
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
         defer_seconds: float | None = None,
+        status_reason: str | None = None,
     ) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
+        status_reason = _copy_release_reason(status_reason)
         claim_generation = validate_claim_generation(claim_generation)
         async with self._lock:
             now = self._ownership_clock()
@@ -4948,6 +4953,7 @@ class InMemoryTaskStore(TaskStore):
             updated = task.model_copy(
                 update={
                     "status": TaskStatus.PENDING,
+                    "status_reason": status_reason or task.status_reason,
                     "worker_id": None,
                     "lease_expires_at": None,
                     "claim_generation": task.claim_generation + 1,

@@ -11,7 +11,7 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-from cayu._request_refusals import never_starts
+from cayu._request_refusals import missing_here, never_starts
 from cayu._validation import canonical_durable_json_bytes, copy_durable_json_value
 from cayu.approvals.tools import ResolutionActor
 from cayu.budgets.base import (
@@ -542,8 +542,13 @@ class ExecutionProfileContinuation:
         record_rejection: bool = True,
         tool_completion: ToolCompletionPolicy | None = None,
         deferred_component_classes: frozenset[ExecutionProfileComponentClass] = frozenset(),
+        queued_profile: ExecutionProfileIdentity | None = None,
     ) -> execution_profile_admission.ExecutionProfileContinuationPlan:
-        """Resolve a recovery continuation against its durable invocation profile."""
+        """Resolve a recovery continuation against its durable invocation profile.
+
+        ``queued_profile`` is the one that a queued dispatch was sent for. Where it agrees with
+        the turn and this process does not, another worker may fit: that leaves no event.
+        """
 
         plan, active_model_completion = await self._prepare_plan(
             session=session,
@@ -572,6 +577,7 @@ class ExecutionProfileContinuation:
             require_open_interaction=require_open_interaction,
             record_rejection=record_rejection,
             deferred_component_classes=deferred_component_classes,
+            queued_profile=queued_profile,
         )
 
     async def inspect_plan(
@@ -783,6 +789,7 @@ class ExecutionProfileContinuation:
         require_open_interaction: bool,
         record_rejection: bool,
         deferred_component_classes: frozenset[ExecutionProfileComponentClass] = frozenset(),
+        queued_profile: ExecutionProfileIdentity | None = None,
     ) -> execution_profile_admission.ExecutionProfileContinuationPlan:
         snapshot = plan.snapshot
         if snapshot.profile.model_failover is not None or plan.model_failover is not None:
@@ -828,8 +835,13 @@ class ExecutionProfileContinuation:
                 tool_completion=plan.tool_completion,
             )
 
-        if not record_rejection:
-            raise ExecutionProfileMismatchError(
+        only_here = False
+        if queued_profile is not None:
+            from cayu.runtime._queued_dispatch_fit import others_may_continue
+
+            only_here = others_may_continue(snapshot.profile, sent=queued_profile, made=candidate)
+        if only_here or not record_rejection:
+            mismatch = ExecutionProfileMismatchError(
                 session_id=session.id,
                 expected_profile_fingerprint=snapshot.profile.fingerprint,
                 candidate_profile_fingerprint=candidate.fingerprint,
@@ -838,6 +850,7 @@ class ExecutionProfileContinuation:
                 candidate_profile=candidate,
                 boundary="continuation",
             )
+            raise missing_here(mismatch) if only_here else mismatch
 
         policy_identity = "cayu:active-invocation-profile:v1"
         decision = _execution_profile_decision_event(

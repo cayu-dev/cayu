@@ -67,7 +67,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from cayu._request_refusals import never_starts
+from cayu._request_refusals import missing_here, never_starts
 from cayu.context.structured_output_checks import StructuredOutputCheckError, StructuredOutputChecks
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, ResourceSessionStream, restore_session_stream
@@ -111,6 +111,7 @@ from cayu.runtime._owed_copy_back import settled_stop_followed_closed_turn
 from cayu.runtime._peer_content_qualification import require_portable_peer_content
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._policy_wire import decode as decode_policy_evidence
+from cayu.runtime._queued_dispatch_fit import only_cayu_changed
 from cayu.runtime._recovery_ownership import (
     RecoveryOwnership,
 )
@@ -3868,15 +3869,12 @@ class SessionEngine(BeforeStopPolicies):
         )
         if registered_agent.tool_discovery_mode is not None:
             if not self.session_store.supports_atomic_session_operation_initialization:
-                raise RuntimeError(
-                    "Tool discovery requires atomic session operation initialization."
+                raise missing_here(
+                    RuntimeError("Tool discovery requires atomic session operation initialization.")
                 )
             if tool_capability_ceiling_narrowed:
-                raise never_starts(
-                    ValueError(
-                        "A tool-discovery session cannot change its durable capability ceiling; "
-                        "start a new session or fork with the narrower ceiling."
-                    )
+                await preparation.refuse_discovery_change(
+                    self.session_store, registered_agent, effective_tool_capability_ceiling
                 )
             await _require_tool_discovery_view(
                 self.session_store,
@@ -4419,6 +4417,7 @@ class SessionEngine(BeforeStopPolicies):
                 limits=request.limits,
                 retry_policy=self._effective_retry_policy(request.retry_policy),
                 invocation_semantics_available=True,
+                queued_profile=required_execution_profile,
             )
             continuing_execution_profile_snapshot = continuing_profile_resolution.snapshot
             model_failover = continuing_profile_resolution.model_failover
@@ -4506,6 +4505,8 @@ class SessionEngine(BeforeStopPolicies):
                 "A resume with an idempotency key cannot continue pending model or tool work.",
             )
         if continuing_recovery_boundary:
+            if tool_capability_ceiling_narrowed:
+                preparation.require_own_tools(loaded_session, effective_tool_capability_ceiling)
             preparation.refuse_changes_during_recovery(tool_capability_ceiling_narrowed)
         prepared_targeted_tool_grants = self._session_preparation._prepare_targeted_tool_grants(
             request.tool_grants,
@@ -4632,7 +4633,9 @@ class SessionEngine(BeforeStopPolicies):
                     )
             if required_execution_profile is not None:
                 assert source_execution_profile is not None
-                if target_changed and expected_execution_profile != source_execution_profile:
+                if target_changed and not only_cayu_changed(
+                    source_execution_profile, expected_execution_profile
+                ):
                     raise ExecutionProfileMismatchError(
                         session_id=loaded_session.id,
                         expected_profile_fingerprint=(source_execution_profile.fingerprint),
@@ -4644,18 +4647,14 @@ class SessionEngine(BeforeStopPolicies):
                         expected_profile=source_execution_profile,
                         candidate_profile=expected_execution_profile,
                     )
-                if candidate_execution_profile != required_execution_profile:
-                    raise ExecutionProfileMismatchError(
-                        session_id=loaded_session.id,
-                        expected_profile_fingerprint=(required_execution_profile.fingerprint),
-                        candidate_profile_fingerprint=(candidate_execution_profile.fingerprint),
-                        changed_component_classes=changed_execution_profile_components(
-                            required_execution_profile,
-                            candidate_execution_profile,
-                        ),
-                        expected_profile=required_execution_profile,
-                        candidate_profile=candidate_execution_profile,
-                    )
+                preparation.require_sent_profile(
+                    expected=expected_execution_profile,
+                    candidate=candidate_execution_profile,
+                    # The first run of an exact fork is frozen with the fork.
+                    classifier=None if fork_initial_profile else self._profile_classifier,
+                    provider=registered_provider,
+                    target_changed=target_changed,
+                )
             changed_profile_components = changed_execution_profile_components(
                 expected_execution_profile,
                 candidate_execution_profile,
@@ -4803,6 +4802,7 @@ class SessionEngine(BeforeStopPolicies):
                     if continuing_execution_profile_snapshot is None
                     else continuing_execution_profile_snapshot.profile
                 ),
+                queued_profile=required_execution_profile,
             )
             # Recovery continues the resolved invocation, including its recorded
             # finalization policy. Ordinary new turns retain explicit policy semantics.

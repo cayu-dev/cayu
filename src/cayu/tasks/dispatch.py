@@ -69,7 +69,6 @@ from cayu.runtime._durable_subagents import (
     copy_durable_subagent_submission_intent,
     durable_dispatch_queue_task_id,
     is_durable_subagent_authority_rejected,
-    is_durable_subagent_worker_incompatible,
 )
 from cayu.runtime._durable_worker_loop import (
     DurableWorkerCadence,
@@ -117,6 +116,7 @@ from cayu.sessions.invocation import (
     copy_session_invocation_binding,
 )
 from cayu.sessions.records import (
+    Session,
     SessionClosedConflict,
     SessionStatusConflict,
     SessionToolEffectPending,
@@ -631,6 +631,28 @@ class _QueuedDispatchAuthorityRejected(RuntimeError):
     """Permanent rejection proven by the runtime-owned dispatch boundary."""
 
 
+class _QueuedDispatchNeedsAnotherWorker(RuntimeError):
+    """This process can't start the dispatch as it was sent, and another one may.
+
+    The text says what it lacks. ``session`` is the session as it was before the refusal,
+    and ``cause`` the refusal itself. Without a session, it can't be read here: the public
+    alias that names it is signed with ``alias_key``, which isn't accepted now.
+    """
+
+    def __init__(
+        self,
+        lacks: str,
+        session: Session | None,
+        cause: Exception,
+        *,
+        alias_key: str | None = None,
+    ) -> None:
+        super().__init__(lacks)
+        self.session = session
+        self.cause = cause
+        self.alias_key = alias_key
+
+
 class _QueuedDispatchSessionGone(_QueuedDispatchAuthorityRejected):
     """The store answered that it has no session under the id or alias a dispatch names.
 
@@ -643,6 +665,7 @@ _REJECTED_DISPATCH_ERRORS = (
     _QueuedDispatchAuthorityRejected,
     TaskCompletionDecisionRequired,
 )
+_NOT_ADMITTED_DISPATCH_ERRORS = (*_REJECTED_DISPATCH_ERRORS, _QueuedDispatchNeedsAnotherWorker)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1433,7 +1456,7 @@ class TaskStoreDispatcher(Dispatcher):
             await self._group_maintenance.advance(self._tasks, now=loop.time())
 
         async def claim_next_task() -> tuple[Task, str, _DispatchLeaseAuthority, float] | None:
-            await self._held.look_again(durable_runtime)
+            await self._held.look_again(durable_runtime, self._tasks)
             claim_start_index = (
                 self._next_claim_task_type_index
                 if demand_poller is None
@@ -1563,13 +1586,21 @@ class TaskStoreDispatcher(Dispatcher):
                 envelope=envelope,
             )
         except Exception as exc:
-            await self._release_drained_dispatch_claim(
+            unfit = exc if type(exc) is _QueuedDispatchNeedsAnotherWorker else None
+            reason = None if unfit is None else _no_worker_fits(durable_runtime, unfit)
+            released = await self._release_drained_dispatch_claim(
                 task=task,
                 worker_id=worker_id,
                 lease_authority=lease_authority,
                 failure=exc,
+                hold=unfit is None,
+                status_reason=reason,
             )
-            raise
+            if unfit is None:
+                raise
+            if released:
+                self._held.leave_to_others(task, None, alias_key=unfit.alias_key)
+            return self._left_to_another_worker(task, envelope, reason, released=released)
 
         try:
             session_binding = await _load_dispatch_session_invocation(
@@ -1759,12 +1790,17 @@ class TaskStoreDispatcher(Dispatcher):
             # The rejection itself may be that the dispatch's authority is
             # gone (session, incarnation or receipt replaced). No admission can
             # exist under an authority that does not, which proves it here.
+            nonlocal returned_settlement, authority_gone
             try:
                 return await verify_dispatch_return()
             except _QueuedDispatchAuthorityRejected:
+                authority_gone = True
+                returned_settlement = _QueuedDispatchSettlement(
+                    _QueuedDispatchSettlementState.NOT_ADMITTED
+                )
                 return True
 
-        owner_leaves = worker_cancelled = False
+        owner_leaves = worker_cancelled = authority_gone = False
 
         def leave(cancelled: bool) -> None:
             nonlocal owner_leaves, worker_cancelled
@@ -1772,6 +1808,7 @@ class TaskStoreDispatcher(Dispatcher):
 
         async def put_back_unless_admitted(
             dispose: Callable[[], Awaitable[DispatchHandle | None]],
+            verify: Callable[[], Awaitable[bool]] = verify_dispatch_return,
         ) -> DispatchHandle | None:
             """Learn whether a returned dispatch was admitted; dispose of it if it wasn't.
 
@@ -1782,7 +1819,7 @@ class TaskStoreDispatcher(Dispatcher):
 
             await execution_settlement.verify_returned_execution(
                 task,
-                verify_dispatch_return,
+                verify,
                 DispatchStatus.SUBMITTED,
                 wanted=lambda: not owner_leaves,
             )
@@ -1856,7 +1893,7 @@ class TaskStoreDispatcher(Dispatcher):
                         # outer disposition handlers.
                         verify = (
                             verify_rejected_dispatch_return
-                            if isinstance(exc, _REJECTED_DISPATCH_ERRORS)
+                            if isinstance(exc, _NOT_ADMITTED_DISPATCH_ERRORS)
                             else verify_dispatch_return
                         )
                         execution_settlement.retain_returned_execution(
@@ -2010,12 +2047,9 @@ class TaskStoreDispatcher(Dispatcher):
                     # Decided by the error itself, whoever raised it: a check before the
                     # run only finds it sooner.
                     failures = exception_tree_leaves(failure)
-                    missing = bool(failures) and all(map(is_missing_here, failures))
-                    prepared_child = envelope.operation_kind == "prepared_subagent"
-                    # Includes prepared-subagent worker incompatibility: it can
-                    # requeue only after the same positive nondispatch proof.
+                    unfit = failure if type(failure) is _QueuedDispatchNeedsAnotherWorker else None
                     # A call with an unknown outside effect waits for a person. Released,
-                    # this dispatch would be claimed first again and hold up the queue.
+                    # this dispatch would hold up the later ones of its session.
                     if (
                         is_durable_subagent_authority_rejected(failure)
                         or every_failure_is(
@@ -2027,41 +2061,44 @@ class TaskStoreDispatcher(Dispatcher):
                             ),
                         )
                         or (bool(failures) and all(map(is_never_starts, failures)))
-                        or (missing and not prepared_child)
+                        # Another worker would find the same, or it had been left to one.
+                        or (
+                            envelope.operation_kind != "prepared_subagent"
+                            and bool(failures)
+                            and all(map(is_missing_here, failures))
+                        )
+                        # Its session is gone, or the task store would hand it to this
+                        # worker again and again.
+                        or (
+                            unfit is not None
+                            and (
+                                authority_gone
+                                or (
+                                    not self._held.can_hold
+                                    # A session that can't be read here may have run it.
+                                    and unfit.session is not None
+                                    and envelope.operation_kind != "prepared_subagent"
+                                )
+                            )
+                        )
                     ):
                         return await self._reject_claimed_dispatch(
                             durable_runtime,
                             task=task,
                             worker_id=worker_id,
                             lease_authority=lease_authority,
-                            error=failure,
+                            # What it was before it was read as "not here".
+                            error=failure if unfit is None else unfit.cause,
                             envelope=envelope,
                         )
-                    if is_durable_subagent_worker_incompatible(failure) or missing:
-                        released = await self._release_drained_dispatch_claim(
-                            task=task,
-                            worker_id=worker_id,
+                    if unfit is not None:
+                        return await self._leave_to_another_worker(
+                            durable_runtime,
+                            task,
+                            worker_id,
+                            unfit,
+                            envelope=envelope,
                             lease_authority=lease_authority,
-                            failure=failure,
-                            release_failure_message=(
-                                "Prepared-subagent worker incompatibility and task "
-                                "release both failed."
-                            ),
-                        )
-                        if not released:
-                            return self._handle(
-                                request,
-                                DispatchStatus.SUBMITTED,
-                                queue_task_id=task.id,
-                                envelope=envelope,
-                                reclaimed=True,
-                            )
-                        return self._handle(
-                            request,
-                            DispatchStatus.SUBMITTED,
-                            queue_task_id=task.id,
-                            envelope=envelope,
-                            requeued=True,
                         )
                     await self._release_drained_dispatch_claim(
                         task=task,
@@ -2073,7 +2110,12 @@ class TaskStoreDispatcher(Dispatcher):
 
                 try:
                     handle = await self._await_with_task_lease(
-                        put_back_unless_admitted(put_back),
+                        put_back_unless_admitted(
+                            put_back,
+                            verify_rejected_dispatch_return
+                            if isinstance(exc, _QueuedDispatchNeedsAnotherWorker)
+                            else verify_dispatch_return,
+                        ),
                         heartbeat,
                         task=task,
                         worker_id=worker_id,
@@ -2434,6 +2476,53 @@ class TaskStoreDispatcher(Dispatcher):
                 return DispatchStatus.SUBMITTED
         return DispatchStatus.SUBMITTED
 
+    async def _leave_to_another_worker(
+        self,
+        runtime: _ProfiledDispatchRuntime,
+        task: Task,
+        worker_id: str,
+        failure: _QueuedDispatchNeedsAnotherWorker,
+        *,
+        envelope: _QueuedDispatchEnvelope,
+        lease_authority: _DispatchLeaseAuthority,
+    ) -> DispatchHandle:
+        reason = _no_worker_fits(runtime, failure)
+        unfit = (
+            None
+            if failure.session is None
+            else await self._held.read_unfit(runtime, failure.session)
+        )
+        released = await self._release_drained_dispatch_claim(
+            task=task,
+            worker_id=worker_id,
+            lease_authority=lease_authority,
+            failure=failure,
+            hold=False,
+            status_reason=reason,
+        )
+        if released:
+            self._held.leave_to_others(task, unfit, alias_key=failure.alias_key)
+        return self._left_to_another_worker(task, envelope, reason, released=released)
+
+    def _left_to_another_worker(
+        self,
+        task: Task,
+        envelope: _QueuedDispatchEnvelope,
+        reason: str | None,
+        *,
+        released: bool,
+    ) -> DispatchHandle:
+        if released:
+            logger.warning("dispatch task %s waits for another worker. %s", task.id, reason)
+        return self._handle(
+            envelope.request,
+            DispatchStatus.SUBMITTED,
+            queue_task_id=task.id,
+            envelope=envelope,
+            requeued=released,
+            reclaimed=not released,
+        )
+
     async def _release_drained_dispatch_claim(
         self,
         *,
@@ -2445,6 +2534,7 @@ class TaskStoreDispatcher(Dispatcher):
             "Queued dispatch pre-admission failure and task release both failed."
         ),
         hold: bool = True,
+        status_reason: str | None = None,
     ) -> bool:
         """Make work with no handler left to drain reclaimable, through the claim exit table.
 
@@ -2465,6 +2555,7 @@ class TaskStoreDispatcher(Dispatcher):
                 task.id, worker_id, claim_generation=claim_generation
             ),
             release_failure_message=release_failure_message,
+            status_reason=status_reason,
         )
         if released and hold:
             self._held.put_back(task)
@@ -4657,6 +4748,12 @@ def redact_dispatch_request(
         thinking=request.thinking,
         loop_policies=(),
     )
+
+
+def _no_worker_fits(
+    runtime: _DurableDispatchRuntime, failure: _QueuedDispatchNeedsAnotherWorker
+) -> str:
+    return _safe_runtime_text(runtime, f"No worker fits yet. The last one to try: {failure}")
 
 
 def _safe_runtime_text(runtime: _DurableDispatchRuntime, value: str) -> str:

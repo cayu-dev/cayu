@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 from base64 import urlsafe_b64encode
 
 import pytest
 from pydantic import SecretStr
 from tests.core import test_dispatch_closed_session as closed_session
 from tests.core.test_dispatch import _dispatch_request
+from tests.core.test_held_dispatches import _count
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.runtime.public_authority import (
@@ -17,7 +20,13 @@ from cayu.runtime.public_authority import (
     PublicSessionAliasNotFound,
 )
 from cayu.sessions import InMemorySessionStore
-from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
+from cayu.storage import (
+    PostgresSessionStore,
+    PostgresTaskStore,
+    SQLiteSessionStore,
+    SQLiteTaskStore,
+)
+from cayu.storage.migrations import SchemaMode
 from cayu.tasks import DispatchStatus, InMemoryTaskStore, TaskStatus, TaskStoreDispatcher
 from cayu.tasks import _execution_settlement as ownership
 from cayu.tasks._execution_settlement import has_task_execution_settlement_pending
@@ -176,92 +185,219 @@ def test_an_alias_that_names_no_session_fails_the_dispatch_and_not_the_worker(
 
 
 class _Reopened:
-    """One SQLite database and queue, opened again with other alias keys."""
+    """One database and queue, whose session store is opened again with other alias keys."""
 
-    def __init__(self, resources, unique) -> None:
-        self.resources, self.queue = resources, unique("queue")
-        self.path = resources.path("alias.sqlite")
-        self.tasks = resources.own(SQLiteTaskStore(self.path))
+    def __init__(self, request, resources, unique, backend) -> None:
+        self.resources, self.queue, self.backend = resources, unique("queue"), backend
+        self.opened = []
+        if backend == "memory":
+            self.sessions, self.tasks = InMemorySessionStore(), InMemoryTaskStore()
+        elif backend == "sqlite":
+            self.path = resources.path("alias.sqlite")
+            self.tasks = resources.own(SQLiteTaskStore(self.path))
+        else:
+            self.dsn = request.getfixturevalue("postgres_test_dsn")
+            self.tasks = self._own(PostgresTaskStore(self.dsn, **_POOL))
 
-    def world(self, *keys):
-        sessions = SQLiteSessionStore(self.path, public_authority_alias_codec=_codec(*keys))
-        world = closed_session._World(self.resources.own(sessions), self.tasks)
-        world.dispatcher = world.app.dispatcher = TaskStoreDispatcher(
+    def _own(self, store):
+        self.opened.append(store)
+        return store
+
+    async def close(self) -> None:
+        for store in self.opened:
+            await store.close()
+
+    def world(self, *keys, dispatcher=None):
+        codec = _codec(*keys)
+        if self.backend == "memory":
+            # It lives in one process, so its keys are changed in place.
+            sessions = self.sessions
+            sessions._public_authority_alias_codec = codec
+        elif self.backend == "sqlite":
+            sessions = self.resources.own(
+                SQLiteSessionStore(self.path, public_authority_alias_codec=codec)
+            )
+        else:
+            sessions = self._own(
+                PostgresSessionStore(self.dsn, public_authority_alias_codec=codec, **_POOL)
+            )
+        world = closed_session._World(sessions, self.tasks)
+        world.dispatcher = world.app.dispatcher = dispatcher or TaskStoreDispatcher(
             self.tasks, task_type=self.queue
         )
         return world
 
 
-def test_an_alias_of_a_retired_key_is_no_proof_that_the_session_is_gone(
-    sqlite_resources, unique
+_POOL = {"min_size": 1, "max_size": 2, "schema_mode": SchemaMode.CREATE}
+
+
+@pytest.fixture
+def reopened(request, sqlite_resources, unique):
+    def run(backend, scenario):
+        async def main():
+            async with sqlite_resources as resources:
+                stores = _Reopened(request, resources, unique, backend)
+                try:
+                    await scenario(stores)
+                finally:
+                    await stores.close()
+
+        asyncio.run(asyncio.wait_for(main(), 180))
+
+    return run
+
+
+def _count_all(monkeypatch, store):
+    """Count every call of the store's public methods that may read or write something."""
+
+    names = [
+        name
+        for name in dir(type(store))
+        if not name.startswith("_") and inspect.iscoroutinefunction(getattr(type(store), name))
+    ]
+    return _count(monkeypatch, store, names)
+
+
+@every_store
+@pytest.mark.parametrize("comes_back", ["in a new process", "in this one"])
+def test_a_dispatch_of_a_retired_key_waits_until_the_key_is_accepted(
+    comes_back, backend, reopened, unique, monkeypatch, caplog
 ) -> None:
-    async def main():
-        async with sqlite_resources as resources:
-            reopened = _Reopened(resources, unique)
-            world, session = reopened.world("old"), unique("session")
-            await world.run(session, "hello")
-            (alias,) = _codec("old").aliases(session, field_name="session_id")
-            handle = await _submit(world, alias, unique("first"))
+    async def scenario(stores):
+        world, session, other = stores.world("old"), unique("session"), unique("other")
+        await world.run(session, "hello")
+        await world.run(other, "hello")
+        (alias,) = _codec("old").aliases(session, field_name="session_id")
+        first = await _submit(world, alias, unique("first"))
+        behind = await _submit(world, alias, unique("behind"))
 
-            retired = reopened.world("new")
-            for _ in range(2):
-                with pytest.raises(PublicSessionAliasNotFound):
-                    await retired.step()
-                assert await _state(retired, handle) == (TaskStatus.PENDING, None)
+        retired = stores.world("new")
+        passes = await _submit(retired, other, unique("passes"))
+        assert (await retired.step()).metadata["requeued"] is True
+        assert (await retired.step()).dispatch_id == passes.dispatch_id
+        waiting = await retired.task(first)
+        assert (waiting.status, waiting.error) == (TaskStatus.PENDING, None)
+        assert "The key 'old' of its session's public alias" in waiting.status_reason
 
-            restored = reopened.world("old", "new")
-            await restored.step()
-            assert await _state(restored, handle) == (TaskStatus.COMPLETED, None)
+        # The look after a finished dispatch also looks for receipts, once.
+        assert await retired.step() is None
+        with monkeypatch.context() as counting:
+            asked = _count_all(counting, retired.sessions)
+            claimed = _count_all(counting, retired.tasks)
+            for _ in range(5):
+                assert await retired.step() is None
+            # An idle look asks the queue, and nothing of the sessions.
+            assert asked == []
+            assert set(claimed) == {"claim_task"}
+        assert sum(first.metadata["queue_task_id"] in r.getMessage() for r in caplog.records) == 1
 
-    asyncio.run(asyncio.wait_for(main(), 120))
+        dispatcher = retired.dispatcher if comes_back == "in this one" else None
+        accepted = stores.world("old", "new", dispatcher=dispatcher)
+        for handle in (first, behind):
+            assert (await accepted.step()).dispatch_id == handle.dispatch_id
+            assert await _state(accepted, handle) == (TaskStatus.COMPLETED, None)
+
+    with caplog.at_level(logging.WARNING, logger="cayu"):
+        reopened(backend, scenario)
 
 
+@every_store
+def test_a_dispatch_of_a_retired_key_can_be_cancelled(backend, reopened, unique) -> None:
+    async def scenario(stores):
+        world, session = stores.world("old"), unique("session")
+        await world.run(session, "hello")
+        (alias,) = _codec("old").aliases(session, field_name="session_id")
+        first = await _submit(world, alias, unique("first"))
+        retired = stores.world("new")
+        behind = await _submit(retired, session, unique("behind"))
+        await retired.step()
+        assert await retired.step() is None
+        await stores.tasks.cancel_task(first.metadata["queue_task_id"])
+        assert (await retired.step()).dispatch_id == behind.dispatch_id
+        assert await _state(retired, behind) == (TaskStatus.COMPLETED, None)
+
+    reopened(backend, scenario)
+
+
+def test_sending_it_again_says_that_the_alias_is_not_found(reopened, unique) -> None:
+    async def scenario(stores):
+        world, session = stores.world("old"), unique("session")
+        await world.run(session, "hello")
+        (alias,) = _codec("old").aliases(session, field_name="session_id")
+        name = unique("first")
+        first = await _submit(world, alias, name)
+        retired = stores.world("new")
+        for _ in range(2):
+            with pytest.raises(PublicSessionAliasNotFound):
+                await _submit(retired, alias, name)
+            await retired.step()
+        assert await _state(retired, first) == (TaskStatus.PENDING, None)
+
+    reopened("memory", scenario)
+
+
+def test_a_queue_that_passes_over_nothing_still_never_fails_it(
+    reopened, unique, monkeypatch
+) -> None:
+    async def scenario(stores):
+        world, session = stores.world("old"), unique("session")
+        await world.run(session, "hello")
+        (alias,) = _codec("old").aliases(session, field_name="session_id")
+        first = await _submit(world, alias, unique("first"))
+        retired = stores.world("new")
+        monkeypatch.setattr(retired.dispatcher._held, "_store_passes_over", False)
+        for _ in range(2):
+            assert (await retired.step()).metadata["requeued"] is True
+            assert await _state(retired, first) == (TaskStatus.PENDING, None)
+
+    reopened("memory", scenario)
+
+
+@every_store
 @pytest.mark.parametrize("alias_is", ["of a retired key", "not registered"])
 def test_a_run_that_ended_settles_its_dispatch_whatever_the_alias_says(
-    alias_is, sqlite_resources, unique, monkeypatch
+    alias_is, backend, reopened, unique, monkeypatch
 ) -> None:
-    async def main():
-        async with sqlite_resources as resources:
-            reopened = _Reopened(resources, unique)
-            world, session = reopened.world("old"), unique("session")
-            await world.run(session, "hello")
-            (alias,) = _codec("old").aliases(session, field_name="session_id")
-            handle = await _submit(world, alias, unique("first"))
+    async def scenario(stores):
+        world, session = stores.world("old"), unique("session")
+        await world.run(session, "hello")
+        (alias,) = _codec("old").aliases(session, field_name="session_id")
+        handle = await _submit(world, alias, unique("first"))
 
-            async def before_it_is_stored(_runtime, task, worker_id, request, *_, **owned):
-                await world.dispatcher._release_drained_dispatch_claim(
-                    task=task,
-                    worker_id=worker_id,
-                    lease_authority=owned["lease_authority"],
-                    failure=RuntimeError("the worker ended here"),
-                )
-                return world.dispatcher._handle(
-                    request,
-                    DispatchStatus.SUBMITTED,
-                    queue_task_id=task.id,
-                    envelope=owned["envelope"],
-                    requeued=True,
-                )
+        async def before_it_is_stored(_runtime, task, worker_id, request, *_, **owned):
+            await world.dispatcher._release_drained_dispatch_claim(
+                task=task,
+                worker_id=worker_id,
+                lease_authority=owned["lease_authority"],
+                failure=RuntimeError("the worker ended here"),
+            )
+            return world.dispatcher._handle(
+                request,
+                DispatchStatus.SUBMITTED,
+                queue_task_id=task.id,
+                envelope=owned["envelope"],
+                requeued=True,
+            )
 
-            monkeypatch.setattr(world.dispatcher, "_terminalize", before_it_is_stored)
-            await world.step()
-            assert await _state(world, handle) == (TaskStatus.PENDING, None)
-            assert len(await world.sessions.list_queued_dispatch_terminal_receipts()) == 1
+        monkeypatch.setattr(world.dispatcher, "_terminalize", before_it_is_stored)
+        await world.step()
+        assert await _state(world, handle) == (TaskStatus.PENDING, None)
+        assert len(await world.sessions.list_queued_dispatch_terminal_receipts()) == 1
 
-            later = reopened.world("new" if alias_is == "of a retired key" else "old")
-            if alias_is == "not registered":
+        later = stores.world("new" if alias_is == "of a retired key" else "old")
+        if alias_is == "not registered":
 
-                async def forgotten(*_args, **_scope):
-                    return None
+            async def forgotten(*_args, **_scope):
+                return None
 
-                monkeypatch.setattr(later.sessions, "resolve_public_authority_alias", forgotten)
-            await later.step()
-            assert await _state(later, handle) == (TaskStatus.COMPLETED, None)
-            assert await later.sessions.list_queued_dispatch_terminal_receipts() == []
-            assert len(later.provider.answered) == 0
-            assert await later.app.delete_session(session, finished_only=False)
+            monkeypatch.setattr(later.sessions, "resolve_public_authority_alias", forgotten)
+        await later.step()
+        assert await _state(later, handle) == (TaskStatus.COMPLETED, None)
+        assert await later.sessions.list_queued_dispatch_terminal_receipts() == []
+        assert len(later.provider.answered) == 0
+        assert await later.app.delete_session(session, finished_only=False)
 
-    asyncio.run(asyncio.wait_for(main(), 120))
+    reopened(backend, scenario)
 
 
 @every_store
