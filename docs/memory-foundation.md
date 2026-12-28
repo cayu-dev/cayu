@@ -1653,6 +1653,18 @@ to 9999 in UTC. A `LearningCandidate` takes `basis` and `valid_until` too, and t
 writes them on the entry it proposes (see
 [Explicit reviewed knowledge curation](#explicit-reviewed-knowledge-curation)).
 
+Two prompt parts in `cayu.knowledge.upkeep` ask an agent with this tool to use it well:
+`KNOWLEDGE_REMEMBER_PROMPT` to save what a later session will need without being asked, and
+`KNOWLEDGE_UPKEEP_PROMPT`, directly after it, to give each note its `basis` and `valid_until`.
+A project `cayu new` makes with the `knowledge` capability holds both texts, or only the
+second when it has organizations; an existing project gets neither by upgrading. They are
+requests to the model. In particular, the first one's "never save a secret" is not a guard:
+nothing checks the note for one. Each note waits as a proposal until a person keeps it, unless
+the application's `RememberKnowledgePolicy` decides otherwise, so the first part means more to
+review. [The knowledge upkeep
+guide](../src/cayu/guides/knowledge-upkeep.md#have-the-agent-remember-without-being-asked) has
+its limits, and how to add it or leave it out.
+
 When `remember_knowledge` is given text the store already knows, with a basis:
 
 - the same sources (and the same or no `valid_until`) record a confirmation of the known

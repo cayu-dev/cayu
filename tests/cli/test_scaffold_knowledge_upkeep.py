@@ -19,7 +19,11 @@ from cayu.cli import main
 from cayu.cli.project import project_context
 from cayu.cli.scaffold import project_files
 from cayu.evals import ScriptedModelProvider
-from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT, count_knowledge_upkeep
+from cayu.knowledge.upkeep import (
+    KNOWLEDGE_REMEMBER_PROMPT,
+    KNOWLEDGE_UPKEEP_PROMPT,
+    count_knowledge_upkeep,
+)
 
 _NAME = "upkeep-app"
 
@@ -110,7 +114,18 @@ def test_a_project_with_knowledge_starts_with_the_upkeep_on(
     # Projects hold the text itself, so this is also what keeps it from drifting: the model
     # gets the measured wording, character for character.
     assert prompt.count(KNOWLEDGE_UPKEEP_PROMPT) == 1
-    # The tools the text names.
+    if "organizations" in options.get("with_capabilities", ()):
+        # A note waiting for review is shown to the organization's other members, also one from
+        # a conversation its owner keeps to themselves, so these agents aren't asked to save
+        # unasked.
+        assert KNOWLEDGE_REMEMBER_PROMPT not in prompt
+    else:
+        # Directly before it, the part that asks to remember unasked. The coding prompt is
+        # running text; the agent's parts are lines.
+        between = " " if options.get("preset") == "coding" else "\n"
+        assert prompt.count(KNOWLEDGE_REMEMBER_PROMPT) == 1
+        assert f"{KNOWLEDGE_REMEMBER_PROMPT}{between}{KNOWLEDGE_UPKEEP_PROMPT}" in prompt
+    # The tools the texts name.
     assert {"current_time", "remember_knowledge"} <= tools
     assert keeps_flags
 
@@ -133,15 +148,20 @@ def test_a_project_without_knowledge_gets_neither_part(
     assert not [
         path
         for path, text in files.items()
-        if "knowledge_upkeep" in text or KNOWLEDGE_UPKEEP_PROMPT in text
+        if "knowledge_upkeep" in text
+        or KNOWLEDGE_UPKEEP_PROMPT in text
+        or KNOWLEDGE_REMEMBER_PROMPT in text
     ]
-    checks, prompt, _, _ = _built(tmp_path, monkeypatch, options)
+    checks, prompt, _, tools = _built(tmp_path, monkeypatch, options)
     assert checks == []
     assert KNOWLEDGE_UPKEEP_PROMPT not in prompt
+    # The part names a tool these agents don't have.
+    assert "remember_knowledge" not in tools
+    assert KNOWLEDGE_REMEMBER_PROMPT not in prompt
 
 
 @pytest.mark.parametrize(
-    ("without", "version"), [((), "4"), (("knowledge",), "2")], ids=["knowledge", "no-knowledge"]
+    ("without", "version"), [((), "5"), (("knowledge",), "2")], ids=["knowledge", "no-knowledge"]
 )
 def test_the_docker_coding_profile_advances_only_with_the_new_prompt(
     without: tuple[str, ...], version: str
@@ -160,9 +180,11 @@ def test_an_earlier_project_adds_the_text_where_the_guide_says_and_passes_check(
     for path in ("prompts/agent.py", "prompts/coding.py"):
         if (project / path).exists():
             text = (project / path).read_text(encoding="utf-8")
-            without = text.replace(f'    "{KNOWLEDGE_UPKEEP_PROMPT}",\n', "")
-            without = without.replace(f" {KNOWLEDGE_UPKEEP_PROMPT}", "")
-            assert without != text
+            without = text
+            for part in (KNOWLEDGE_REMEMBER_PROMPT, KNOWLEDGE_UPKEEP_PROMPT):
+                assert part in without
+                without = without.replace(f'    "{part}",\n', "").replace(f" {part}", "")
+                assert part not in without
             (project / path).write_text(without, encoding="utf-8")
     agent = project / "agents/agent.py"
     source = agent.read_text(encoding="utf-8")
@@ -181,3 +203,27 @@ def test_an_earlier_project_adds_the_text_where_the_guide_says_and_passes_check(
     with project_context(project):
         prompt = importlib.import_module("agents.agent").AGENT.system_prompt
     assert prompt.count(KNOWLEDGE_UPKEEP_PROMPT) == 1
+
+
+@pytest.mark.parametrize("preset", ["agent", "coding"])
+def test_the_remember_part_can_be_left_out_and_added_where_the_guide_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, preset: str
+) -> None:
+    assert main(["new", _NAME, "--dir", str(tmp_path), "--preset", preset]) == 0
+    project = tmp_path / _NAME
+    path = project / ("prompts/coding.py" if preset == "coding" else "prompts/agent.py")
+    generated = path.read_text(encoding="utf-8")
+    if preset == "coding":
+        part, following = f"{KNOWLEDGE_REMEMBER_PROMPT} ", KNOWLEDGE_UPKEEP_PROMPT
+    else:
+        part = f'    "{KNOWLEDGE_REMEMBER_PROMPT}",\n'
+        following = f'    "{KNOWLEDGE_UPKEEP_PROMPT}",\n'
+    # Left out, the project is one made before the part existed.
+    earlier = generated.replace(part, "")
+    assert KNOWLEDGE_REMEMBER_PROMPT not in earlier and KNOWLEDGE_UPKEEP_PROMPT in earlier
+    monkeypatch.chdir(project)
+    for source in (earlier, earlier.replace(following, part + following)):
+        path.write_text(source, encoding="utf-8")
+        capsys.readouterr()
+        assert main(["check", "--json"]) == 0, capsys.readouterr().out
+    assert source == generated

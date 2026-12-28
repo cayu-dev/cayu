@@ -16,7 +16,11 @@ from cayu.cli.scaffold import project_files
 from cayu.knowledge.agent_checks import agent_knowledge_check
 from cayu.knowledge.checks import MAX_KNOWLEDGE_CHECKS_PER_USE, KnowledgeChecks
 from cayu.knowledge.records import KnowledgeEntry
-from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT, KnowledgeUpkeepCounts
+from cayu.knowledge.upkeep import (
+    KNOWLEDGE_REMEMBER_PROMPT,
+    KNOWLEDGE_UPKEEP_PROMPT,
+    KnowledgeUpkeepCounts,
+)
 
 _DOCS = "../../../docs/memory-foundation.md"
 
@@ -162,6 +166,27 @@ def test_the_guide_gives_the_current_text_and_the_tool_it_names(capsys) -> None:
     assert "record as `basis` what it checked the note against" in words
     assert "a source the user names but the agent hasn't read goes in the note's text" in words
     assert "in a Docker coding project advance `behavior_version`" in words
+
+
+def test_the_guide_gives_the_remember_text_and_says_what_it_is_not(capsys) -> None:
+    guide = _guide(capsys)
+    assert f"\n```text\n{KNOWLEDGE_REMEMBER_PROMPT}\n```\n" in guide
+    words = " ".join(guide.split())
+    for sentence in (
+        "An existing project stays as it is when you upgrade.",
+        "To leave it out of a new project, delete that text",
+        "every note the agent saves is a proposal",
+        "the agent can still open it with `read_knowledge` if it has the entry's id",
+        "is an instruction to the model, which it may not follow",
+        "`_SYSTEM_PROMPT_PARTS.append(KNOWLEDGE_REMEMBER_PROMPT)` directly before the line",
+        "A note still waiting for review can be proposed again",
+        "from cayu.knowledge.upkeep import KNOWLEDGE_REMEMBER_PROMPT, KNOWLEDGE_UPKEEP_PROMPT",
+        "can be seen by the organization's other members, whatever the conversation's sharing",
+        "repeat what an untrusted file or tool output said",
+        "How much it helps depends on the model",
+        "measure what your own agent saves",
+    ):
+        assert sentence in words
 
 
 def test_a_project_with_knowledge_points_to_the_guide_and_registers_the_upkeep() -> None:

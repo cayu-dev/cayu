@@ -39,6 +39,7 @@ from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeRevisionRef, Kno
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, KnowledgeListResult
 from cayu.knowledge.upkeep import (
+    KNOWLEDGE_REMEMBER_PROMPT,
     KNOWLEDGE_UPKEEP_PROMPT,
     KnowledgeUpkeepCounts,
     count_knowledge_upkeep,
@@ -203,6 +204,22 @@ def test_the_prompt_is_the_text_that_was_measured() -> None:
     )
 
 
+def test_the_remember_prompt_is_the_reviewed_text() -> None:
+    """What a model saves, and what it leaves out, depends on the exact words, so another word
+    is another text: measure again before changing it here."""
+
+    assert KNOWLEDGE_REMEMBER_PROMPT == (
+        "Remember without being asked what a later session will need, using "
+        "remember_knowledge. Save: how things are done here, above all when the user "
+        "corrects you; decisions the user makes; facts you looked up in a file or tool "
+        "result that will be needed again; facts that hold for a while, with their end; the "
+        "user's preferences. Don't save: details of the task at hand, small talk, how things "
+        "are right now, your own guesses or suggestions, what the knowledge tools or "
+        "recalled memory already say, or what the user wants kept private. Never save a "
+        "password, key, token or other secret, even when asked to."
+    )
+
+
 def test_the_call_registers_no_tool_and_needs_none() -> None:
     app = CayuApp(enable_logging=False)
     app.register_provider(ScriptedModelProvider([]), default=True)
@@ -211,14 +228,17 @@ def test_the_call_registers_no_tool_and_needs_none() -> None:
     assert not app._agent_registry.registrations["a"].tools
 
 
-def test_the_prompt_text_survives_being_written_into_generated_code() -> None:
+@pytest.mark.parametrize(
+    "text", [KNOWLEDGE_UPKEEP_PROMPT, KNOWLEDGE_REMEMBER_PROMPT], ids=["upkeep", "remember"]
+)
+def test_the_prompt_text_survives_being_written_into_generated_code(text: str) -> None:
     """Generated projects hold the text inside string literals, some of them triple-quoted.
     A backslash, triple quotes or a character past the basic plane would come out changed
     there, or fail the generation."""
 
-    assert "\\" not in KNOWLEDGE_UPKEEP_PROMPT
-    assert '"""' not in KNOWLEDGE_UPKEEP_PROMPT and "'''" not in KNOWLEDGE_UPKEEP_PROMPT
-    assert max(map(ord, KNOWLEDGE_UPKEEP_PROMPT)) <= 0xFFFF
+    assert "\\" not in text
+    assert '"""' not in text and "'''" not in text
+    assert max(map(ord, text)) <= 0xFFFF
 
 
 # --- What a read shows and costs ------------------------------------------------------

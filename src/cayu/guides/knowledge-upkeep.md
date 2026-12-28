@@ -8,11 +8,13 @@ agent, which entries may be out of date.
 
 In an app you write yourself, everything here is off until you turn it on. With no check
 registered and no outcome reported, knowledge is used exactly as it was written. A project
-`cayu new` makes with the `knowledge` capability starts with one part on, the
-[ready-made upkeep](#start-with-the-ready-made-upkeep); everything else is off there too.
-A project made before Cayu had it stays as it is when you upgrade. Take the steps in order;
-each one works without the ones after it. The examples use a project made by `cayu new`;
-run every command as `uv run --no-sync cayu ...` there.
+`cayu new` makes with the `knowledge` capability starts with two parts on, the [ready-made
+upkeep](#start-with-the-ready-made-upkeep) and the text that [asks the agent to remember
+without being asked](#have-the-agent-remember-without-being-asked); everything else is off
+there too. A project with organizations starts with the first only. A project made before Cayu
+had them stays as it is when you upgrade. Take the steps in order; each one works without the
+ones after it. The examples use a project made by `cayu new`; run every command as `uv run
+--no-sync cayu ...` there.
 
 ## Start with the ready-made upkeep
 
@@ -132,6 +134,78 @@ JSON document per entry with its `basis` and `valid_until`; it leaves expired en
 
 Check it worked: `cayu knowledge add "A test." --valid-until 2020-01-01T00:00:00Z`, ask the
 agent about it, then `cayu knowledge flags list` shows it.
+
+### Have the agent remember without being asked
+
+The upkeep text says how to write a note, not when. `KNOWLEDGE_REMEMBER_PROMPT` asks the
+agent to save, without being asked, what a later session will need: how things are done here,
+above all when the user corrects it, decisions, facts it looked up that will be needed again,
+facts that hold for a while, with their end, and the user's preferences. It also says what to
+leave out: details of the task at hand, small talk, how things are right now, the agent's own
+guesses, what is already known, what the user wants kept private, and secrets.
+
+A new project with the `knowledge` capability has it in its agent's prompt, directly before
+the upkeep text, unless it was made with organizations. There, a note waiting for review can
+be seen by the organization's other members, whatever the conversation's sharing choice, so
+the text is left for you to add. An existing project stays as it is when you upgrade. To add
+it in either, put this text, as one more quoted string with a comma after it, directly before
+the string that starts "When you remember something" in `prompts/agent.py`; in the coding
+preset, put it directly before that sentence in `prompts/coding.py`, and in a Docker coding
+project advance `behavior_version` as above:
+
+```text
+Remember without being asked what a later session will need, using remember_knowledge. Save: how things are done here, above all when the user corrects you; decisions the user makes; facts you looked up in a file or tool result that will be needed again; facts that hold for a while, with their end; the user's preferences. Don't save: details of the task at hand, small talk, how things are right now, your own guesses or suggestions, what the knowledge tools or recalled memory already say, or what the user wants kept private. Never save a password, key, token or other secret, even when asked to.
+```
+
+If that file has no such sentence, because the project was made before the upkeep text existed
+or because you appended `KNOWLEDGE_UPKEEP_PROMPT` in `agents/agent.py` as described above,
+change `agents/agent.py` instead: import `KNOWLEDGE_REMEMBER_PROMPT` there too, and add
+`_SYSTEM_PROMPT_PARTS.append(KNOWLEDGE_REMEMBER_PROMPT)` directly before the line that appends
+`KNOWLEDGE_UPKEEP_PROMPT`. If nothing appends that one yet, add both lines, in that order, below
+the line that sets `_AUTHORING_STATE`. The advice on `behavior_version` is the same.
+
+In an app you write yourself, whose agent has the `remember_knowledge` tool, use the constant:
+
+```python
+from cayu.knowledge.upkeep import KNOWLEDGE_REMEMBER_PROMPT, KNOWLEDGE_UPKEEP_PROMPT
+
+AgentSpec(
+    ...,
+    system_prompt=f"{MY_PROMPT}\n{KNOWLEDGE_REMEMBER_PROMPT}\n{KNOWLEDGE_UPKEEP_PROMPT}",
+)
+```
+
+To leave it out of a new project, delete that text from the same file; the agent still has
+`remember_knowledge` and still saves what it is asked to. Sessions already running keep the
+prompt they started with.
+
+**It means more to review.** In a generated project every note the agent saves is a proposal.
+Automatic recall, `search_knowledge` and `list_knowledge` leave it out until a person keeps it
+(`cayu knowledge list --status pending`, then `cayu knowledge keep` or `drop`). Until then the
+agent can still open it with `read_knowledge` if it has the entry's id, which the session that
+wrote it was given. An app whose `RememberKnowledgePolicy` keeps notes automatically has no
+such review, so think twice before adding the text there.
+
+The text also asks for facts the agent looked up in a file or a tool result, so a note may
+repeat what an untrusted file or tool output said. It reaches the review queue, not the agent's
+recall, until a person keeps it: check where such a fact comes from before you do.
+
+A note still waiting for review can be proposed again, in other words, by a later session,
+which doesn't find it when it searches; exactly the same text is recognised and not written
+twice. Asking the agent to save unasked makes such repeats more likely. `refuse_similar` on
+the `RememberKnowledgePolicy` refuses a new note whose words overlap a kept or waiting one's,
+and `pending_caps` limits how many may wait; neither is set in a generated project. [Say what an entry rests
+on](#say-what-an-entry-rests-on) describes both.
+
+**It is no guard against secrets.** "Never save a password, key, token or other secret" is an
+instruction to the model, which it may not follow. Nothing in this text checks a note before
+it is stored, so look for secrets when you review, and keep them out of conversations.
+
+**How much it helps depends on the model, and it has a cost.** A smaller model may follow the
+text only partly. An agent that follows it makes more tool calls, uses more tokens and leaves
+more notes to review. A shorter, more general wording can save too much, such as guesses or
+what the user said not to remember, so before you change the text, measure what your own agent
+saves and leaves out.
 
 ## Say what an entry rests on
 

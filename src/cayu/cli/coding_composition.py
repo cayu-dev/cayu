@@ -8234,7 +8234,7 @@ def coding_project_files(
 ) -> dict[str, str]:
     """Render the coding files from the normalized application plan."""
 
-    from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT
+    from cayu.knowledge.upkeep import KNOWLEDGE_REMEMBER_PROMPT, KNOWLEDGE_UPKEEP_PROMPT
 
     selected = frozenset(plan.capabilities)
     coding_profile = "-".join(sorted(selected)) or "minimal"
@@ -8284,7 +8284,7 @@ def coding_project_files(
                 "__CODING_KNOWLEDGE_PROMPT__",
                 (
                     " Durable knowledge writes are proposals pending review. "
-                    + KNOWLEDGE_UPKEEP_PROMPT
+                    + f"{KNOWLEDGE_REMEMBER_PROMPT} {KNOWLEDGE_UPKEEP_PROMPT}"
                     if "knowledge" in selected
                     else ""
                 ),
@@ -8300,7 +8300,7 @@ def coding_project_files(
             .replace(
                 # The knowledge prompt changed what the primary agent is told.
                 "__CODING_PRIMARY_BEHAVIOR_VERSION__",
-                "4" if "knowledge" in selected else "2",
+                "5" if "knowledge" in selected else "2",
             )
             .replace(
                 "__CODING_KNOWLEDGE_TOOL_NAMES__",

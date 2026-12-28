@@ -7,9 +7,11 @@ Two lines turn it on in an app: the call, and the text in the agent's prompt::
     knowledge_upkeep(app)
     AgentSpec(..., system_prompt=f"{MY_PROMPT}\\n{KNOWLEDGE_UPKEEP_PROMPT}")
 
-The text expects the agent to have the ``current_time`` tool, which :func:`knowledge_upkeep`
-doesn't register. An app that adds neither works as before. :func:`count_knowledge_upkeep` tells how many
-entries record what they rest on and until when they hold.
+That text expects the agent to have the ``current_time`` tool, which :func:`knowledge_upkeep`
+doesn't register. ``KNOWLEDGE_REMEMBER_PROMPT``, put directly before it, asks the agent to save
+things without being asked. An app that adds none of these works as before.
+:func:`count_knowledge_upkeep` tells how many entries record what they rest on and until when
+they hold.
 """
 
 from __future__ import annotations
@@ -42,6 +44,23 @@ KNOWLEDGE_UPKEEP_PROMPT = (
     "`for the rest of the month`). Call current_time first to work out the full date, and "
     "use the end of that day if no time is given. If you can't work out an end, leave it "
     "out. Never invent a source or an end."
+)
+
+#: The prompt part that asks an agent with ``remember_knowledge`` to save, without being
+#: asked, what a later session will need. Put it directly before
+#: :data:`KNOWLEDGE_UPKEEP_PROMPT`. It is a request too, which a model may not follow: "never
+#: save a secret" keeps nothing out of the store by itself. The wording was chosen by measuring
+#: what a model saves and leaves out with it, and a shorter, more general one can save too
+#: much: measure again before changing it.
+KNOWLEDGE_REMEMBER_PROMPT = (
+    "Remember without being asked what a later session will need, using remember_knowledge. "
+    "Save: how things are done here, above all when the user corrects you; decisions the "
+    "user makes; facts you looked up in a file or tool result that will be needed again; "
+    "facts that hold for a while, with their end; the user's preferences. Don't save: "
+    "details of the task at hand, small talk, how things are right now, your own guesses or "
+    "suggestions, what the knowledge tools or recalled memory already say, or what the user "
+    "wants kept private. Never save a password, key, token or other secret, even when asked "
+    "to."
 )
 
 _PAGE_ENTRIES = 200
@@ -173,6 +192,7 @@ def _counted(
 
 
 __all__ = [
+    "KNOWLEDGE_REMEMBER_PROMPT",
     "KNOWLEDGE_UPKEEP_PROMPT",
     "KnowledgeUpkeepCounts",
     "KnowledgeUpkeepReport",
