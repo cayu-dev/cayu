@@ -1,0 +1,1101 @@
+{
+  "AgentKnowledgeScope": [
+    "namespace",
+    "read_namespaces",
+    "required_labels"
+  ],
+  "InvocationOriginClaim": [
+    "subject",
+    "tenant"
+  ],
+  "KnowledgeAccessScope": [
+    "resource_constraints?",
+    "session_label_keys?",
+    "allowed_namespaces",
+    "allow_all_namespaces",
+    "required_labels",
+    "allowed_visibilities",
+    "allowed_source_types",
+    "allowed_source_ids",
+    "allowed_statuses",
+    "include_expired"
+  ],
+  "KnowledgeActivationAuthority": [
+    "request",
+    "decision"
+  ],
+  "KnowledgeActivationDecision": [
+    "schema_version",
+    "request_sha256",
+    "disposition",
+    "policy_identity",
+    "policy_version",
+    "code",
+    "annotations"
+  ],
+  "KnowledgeActivationReceipt": [
+    "schema_version",
+    "operation_id",
+    "entry_id",
+    "entry_revision",
+    "expected_revision",
+    "publication_request_sha256",
+    "authority",
+    "committed_at",
+    "replayed"
+  ],
+  "KnowledgeActivationRequest": [
+    "schema_version",
+    "operation_id",
+    "mode",
+    "source",
+    "candidate_entry",
+    "chunks",
+    "evidence",
+    "expected_revision",
+    "target_revision",
+    "access_scope",
+    "evaluator_identity",
+    "evaluator_result",
+    "evaluator_decision_sha256",
+    "forbidden_authority_identities"
+  ],
+  "KnowledgeBasisItem": [
+    "kind",
+    "reference",
+    "fingerprint",
+    "observed_at"
+  ],
+  "KnowledgeBasisRefresh": [
+    "kind",
+    "reference",
+    "fingerprint"
+  ],
+  "KnowledgeChange": [
+    "id",
+    "sequence",
+    "kind",
+    "entry_id",
+    "entry_revision",
+    "committed_at",
+    "operation_id",
+    "relation_id"
+  ],
+  "KnowledgeChangeClaim": [
+    "consumer_id",
+    "worker_id",
+    "claim_id",
+    "change",
+    "attempt",
+    "claimed_at",
+    "lease_expires_at"
+  ],
+  "KnowledgeCheckVerdict": [
+    "outcome",
+    "refreshed",
+    "reason",
+    "evidence",
+    "title",
+    "correction",
+    "audience"
+  ],
+  "KnowledgeChunk": [
+    "id",
+    "entry_id",
+    "entry_revision",
+    "text",
+    "chunk_index",
+    "content_hash",
+    "source_uri",
+    "metadata"
+  ],
+  "KnowledgeConfirmer": [
+    "type",
+    "identity",
+    "checks"
+  ],
+  "KnowledgeContradictionEvidence": [
+    "source",
+    "summary"
+  ],
+  "KnowledgeCorrection": [
+    "text",
+    "title",
+    "basis",
+    "session_id"
+  ],
+  "KnowledgeCoverage": [
+    "schema_version",
+    "approval_id",
+    "covered",
+    "complete",
+    "incomplete_because",
+    "approver_limited",
+    "withheld"
+  ],
+  "KnowledgeCuratorConfig": [
+    "schema_version",
+    "candidate_generator_identity",
+    "evaluator_identity",
+    "policy_identity",
+    "pipeline_version",
+    "namespace",
+    "labels",
+    "visibility",
+    "allowed_kinds",
+    "created_by",
+    "governance",
+    "max_signals",
+    "max_signal_bytes",
+    "max_batch_bytes",
+    "max_candidates",
+    "max_candidate_bytes",
+    "max_candidate_text_bytes",
+    "max_candidate_title_bytes",
+    "max_candidate_batch_bytes",
+    "max_source_references_per_signal",
+    "max_source_references_per_candidate",
+    "max_source_reference_bytes",
+    "max_metadata_bytes",
+    "max_evaluator_notes_bytes",
+    "max_evaluator_concurrency",
+    "max_in_flight_publications",
+    "candidate_generator_timeout_seconds",
+    "evaluator_timeout_seconds",
+    "candidate_policy_timeout_seconds",
+    "chunk_target_bytes",
+    "chunk_overlap_bytes",
+    "max_chunks"
+  ],
+  "KnowledgeDoubt": [
+    "store_id",
+    "entry_id",
+    "revision",
+    "doubt",
+    "current_revision"
+  ],
+  "KnowledgeEmbeddingIdentity": [
+    "entry_id",
+    "entry_revision",
+    "chunk_id",
+    "projection_type",
+    "projection_content_hash",
+    "embedding_model",
+    "dimensions",
+    "preprocessing_version",
+    "generator",
+    "generator_version",
+    "index_representation_version"
+  ],
+  "KnowledgeEnrichmentFailure": [
+    "schema_version",
+    "request_sha256",
+    "code",
+    "category",
+    "retryable",
+    "annotation"
+  ],
+  "KnowledgeEnrichmentFeedbackAuthorization": [
+    "schema_version",
+    "policy_identity",
+    "policy_version",
+    "independent_source_fingerprints"
+  ],
+  "KnowledgeEnrichmentJobResult": [
+    "schema_version",
+    "request_sha256",
+    "task_id",
+    "attempt",
+    "curation"
+  ],
+  "KnowledgeEnrichmentProfile": [
+    "schema_version",
+    "curator_configuration_fingerprint",
+    "access_scope_sha256",
+    "candidate_generator_identity",
+    "evaluator_identity",
+    "candidate_policy_identity",
+    "governance_mode",
+    "activation_policy_identity",
+    "activation_policy_version"
+  ],
+  "KnowledgeEnrichmentQueueConfig": [
+    "schema_version",
+    "task_type",
+    "max_request_bytes",
+    "max_result_bytes",
+    "max_reclaims_per_poll",
+    "retry_policy",
+    "terminalization_retry_policy"
+  ],
+  "KnowledgeEnrichmentRequest": [
+    "schema_version",
+    "operation_id",
+    "batch",
+    "trigger",
+    "profile",
+    "submitted_at",
+    "execution_source",
+    "invocation_origin",
+    "feedback_authorization"
+  ],
+  "KnowledgeEnrichmentTrigger": [
+    "schema_version",
+    "kind",
+    "source_type",
+    "source_id",
+    "source_revision",
+    "source_hash",
+    "occurred_at",
+    "includes_recalled_material",
+    "metadata"
+  ],
+  "KnowledgeEntry": [
+    "id",
+    "revision",
+    "text",
+    "namespace",
+    "labels",
+    "kind",
+    "visibility",
+    "status",
+    "created_by_type",
+    "created_by",
+    "created_at",
+    "updated_at",
+    "source_type",
+    "source_uri",
+    "source_id",
+    "source_hash",
+    "aspects",
+    "impact_targets",
+    "importance",
+    "importance_source",
+    "confidence",
+    "last_used_at",
+    "expires_at",
+    "title",
+    "metadata",
+    "basis?",
+    "valid_until?",
+    "last_confirmed_at?"
+  ],
+  "KnowledgeEvidence": [
+    "id",
+    "entry_id",
+    "entry_revision",
+    "chunk_id",
+    "role",
+    "source_type",
+    "source_id",
+    "source_uri",
+    "source_revision",
+    "source_hash",
+    "locator",
+    "disposition",
+    "created_at",
+    "metadata"
+  ],
+  "KnowledgeGovernanceConfig": [
+    "schema_version",
+    "mode",
+    "policy_identity",
+    "policy_version",
+    "policy_timeout_seconds"
+  ],
+  "KnowledgeIndexReadiness": [
+    "sequence",
+    "identity",
+    "state",
+    "attempt_id",
+    "failure_code",
+    "operation_id",
+    "published_at"
+  ],
+  "KnowledgeIndexReadinessUpdate": [
+    "identity",
+    "state",
+    "attempt_id",
+    "failure_code"
+  ],
+  "KnowledgeLineageLink": [
+    "relation_id",
+    "kind",
+    "role",
+    "counterpart",
+    "counterpart_current",
+    "counterpart_status",
+    "currentness",
+    "unresolved_contradiction",
+    "created_at"
+  ],
+  "KnowledgeLineageQuery": [
+    "reference",
+    "direction",
+    "kinds",
+    "currentnesses",
+    "counterpart_statuses",
+    "unresolved_only",
+    "limit",
+    "max_bytes",
+    "cursor"
+  ],
+  "KnowledgeListQuery": [
+    "namespace",
+    "labels",
+    "kinds",
+    "statuses",
+    "visibilities",
+    "aspects",
+    "impact_targets",
+    "source_type",
+    "source_id",
+    "basis_kind",
+    "basis_reference",
+    "rejected",
+    "include_expired",
+    "group_by",
+    "cursor",
+    "limit",
+    "max_bytes",
+    "count_total"
+  ],
+  "KnowledgeMaintenanceAcceptedPlan": [
+    "schema_version",
+    "request_id",
+    "request_fingerprint",
+    "routing_result_fingerprint",
+    "routing_configuration_fingerprint",
+    "configuration_fingerprint",
+    "planner_id",
+    "planner_version",
+    "evaluator_id",
+    "evaluator_version",
+    "deterministic_evaluator_version",
+    "plan",
+    "evaluation"
+  ],
+  "KnowledgeMaintenanceCandidateSignal": [
+    "schema_version",
+    "id",
+    "kind",
+    "references",
+    "producer_id",
+    "producer_version",
+    "reason_code",
+    "observed_at",
+    "threshold_at",
+    "relation_id",
+    "raw_score",
+    "score_kind",
+    "evidence?"
+  ],
+  "KnowledgeMaintenanceDecision": [
+    "schema_version",
+    "operation_id",
+    "proposal_id",
+    "proposal_fingerprint",
+    "kind",
+    "reviewer_type",
+    "reviewer",
+    "reason",
+    "decided_at",
+    "metadata"
+  ],
+  "KnowledgeMaintenanceDecisionReceipt": [
+    "operation_id",
+    "proposal_id",
+    "proposal_fingerprint",
+    "request_sha256",
+    "outcome",
+    "replacement",
+    "archived_revisions",
+    "relation_ids",
+    "committed_at",
+    "replayed"
+  ],
+  "KnowledgeMaintenanceErasure": [
+    "proposal_id",
+    "replacement",
+    "sources",
+    "proposed_by_type",
+    "proposed_by",
+    "proposed_at",
+    "decision",
+    "decision_operation_id",
+    "reviewer_type",
+    "reviewer",
+    "decided_at",
+    "archived_sources",
+    "erased_at"
+  ],
+  "KnowledgeMaintenanceEvaluationFinding": [
+    "kind",
+    "code",
+    "source_references",
+    "evidence_mapping_ids"
+  ],
+  "KnowledgeMaintenanceEvidenceMapping": [
+    "id",
+    "claim",
+    "source_references"
+  ],
+  "KnowledgeMaintenanceGovernanceAuthority": [
+    "schema_version",
+    "request",
+    "decision"
+  ],
+  "KnowledgeMaintenanceGovernanceDecision": [
+    "schema_version",
+    "request_sha256",
+    "disposition",
+    "policy_identity",
+    "policy_version",
+    "code",
+    "annotations"
+  ],
+  "KnowledgeMaintenanceGovernanceReceipt": [
+    "schema_version",
+    "operation_id",
+    "proposal_id",
+    "proposal_fingerprint",
+    "authority",
+    "maintenance_receipt",
+    "committed_at",
+    "replayed"
+  ],
+  "KnowledgeMaintenanceGovernanceRequest": [
+    "schema_version",
+    "operation_id",
+    "mode",
+    "proposal",
+    "publication_operation_id",
+    "publication_request_sha256",
+    "accepted_plan_fingerprint",
+    "routing_request_fingerprint",
+    "routing_result_fingerprint",
+    "routing_configuration_fingerprint",
+    "planning_configuration_fingerprint",
+    "plan_fingerprint",
+    "evaluation_fingerprint",
+    "planner_identity",
+    "planner_version",
+    "evaluator_identity",
+    "evaluator_version",
+    "access_scope",
+    "forbidden_authority_identities"
+  ],
+  "KnowledgeMaintenanceInferenceUsage": [
+    "model_calls",
+    "input_tokens",
+    "output_tokens",
+    "cost_micro_usd",
+    "model_id"
+  ],
+  "KnowledgeMaintenancePlanDraft": [
+    "schema_version",
+    "id",
+    "routing_request_fingerprint",
+    "routing_result_fingerprint",
+    "configuration_fingerprint",
+    "policy_id",
+    "source_references",
+    "replacement",
+    "relations",
+    "evidence_mappings",
+    "rationale",
+    "evidence_summary"
+  ],
+  "KnowledgeMaintenancePlanEndpoint": [
+    "kind",
+    "reference"
+  ],
+  "KnowledgeMaintenancePlanEvaluation": [
+    "deterministic_evaluator_version",
+    "plan_fingerprint",
+    "routing_result_fingerprint",
+    "configuration_fingerprint",
+    "evaluator_id",
+    "evaluator_version",
+    "evaluator_invoked",
+    "verdict",
+    "code",
+    "findings"
+  ],
+  "KnowledgeMaintenancePlannerBudget": [
+    "max_input_bytes",
+    "max_output_bytes",
+    "max_model_calls",
+    "max_cost_micro_usd",
+    "timeout_seconds",
+    "allowed_model_ids",
+    "max_evidence_mappings",
+    "max_replacement_text_bytes",
+    "max_claim_bytes"
+  ],
+  "KnowledgeMaintenancePlannerDecline": [
+    "reason",
+    "same_sources"
+  ],
+  "KnowledgeMaintenancePlannerInput": [
+    "snapshot",
+    "configuration_fingerprint",
+    "allowed_replacement_kinds",
+    "budget"
+  ],
+  "KnowledgeMaintenancePlanningConfig": [
+    "schema_version",
+    "planner_id",
+    "planner_version",
+    "evaluator_id",
+    "evaluator_version",
+    "planner_model_ids",
+    "evaluator_model_ids",
+    "allowed_replacement_kinds",
+    "max_planner_input_bytes",
+    "max_plan_bytes",
+    "max_evaluator_input_bytes",
+    "max_evaluator_output_bytes",
+    "max_revalidation_bytes",
+    "max_revalidation_concurrency",
+    "max_evidence_mappings",
+    "max_replacement_text_bytes",
+    "max_claim_bytes",
+    "max_planner_model_calls",
+    "max_evaluator_model_calls",
+    "max_planner_cost_micro_usd",
+    "max_evaluator_cost_micro_usd",
+    "max_total_cost_micro_usd",
+    "source_revalidation_timeout_seconds",
+    "planner_timeout_seconds",
+    "evaluator_timeout_seconds"
+  ],
+  "KnowledgeMaintenancePlanningResult": [
+    "schema_version",
+    "request_id",
+    "request_fingerprint",
+    "routing_result_fingerprint",
+    "configuration_fingerprint",
+    "planner_id",
+    "planner_version",
+    "evaluator_id",
+    "evaluator_version",
+    "outcome",
+    "code",
+    "plan",
+    "evaluation",
+    "planner_usage",
+    "evaluator_usage",
+    "declined",
+    "processed_at"
+  ],
+  "KnowledgeMaintenancePlanningSnapshot": [
+    "request_id",
+    "policy_id",
+    "namespace",
+    "labels",
+    "routing_request_fingerprint",
+    "routing_result_fingerprint",
+    "routing_configuration_fingerprint",
+    "candidate_payload_bytes",
+    "candidates",
+    "routed_signals"
+  ],
+  "KnowledgeMaintenanceProposal": [
+    "schema_version",
+    "id",
+    "replacement",
+    "sources",
+    "relations",
+    "access_scope",
+    "policy_id",
+    "proposed_by_type",
+    "proposed_by",
+    "created_at",
+    "rationale",
+    "evidence_summary",
+    "metadata"
+  ],
+  "KnowledgeMaintenanceProposalPublicationReceipt": [
+    "schema_version",
+    "operation_id",
+    "proposal_id",
+    "proposal_fingerprint",
+    "accepted_plan_fingerprint",
+    "request_sha256",
+    "replacement",
+    "committed_at",
+    "replayed"
+  ],
+  "KnowledgeMaintenanceProposalPublisherConfig": [
+    "schema_version",
+    "publisher_id",
+    "publisher_version",
+    "created_by",
+    "proposed_by",
+    "pipeline_version",
+    "chunk_target_bytes",
+    "chunk_overlap_bytes",
+    "max_chunks"
+  ],
+  "KnowledgeMaintenanceRelationDraft": [
+    "id",
+    "subject",
+    "object",
+    "kind",
+    "evidence_mapping_ids"
+  ],
+  "KnowledgeMaintenanceReplacementDraft": [
+    "text",
+    "title",
+    "kind",
+    "aspects",
+    "impact_targets"
+  ],
+  "KnowledgeMaintenanceRoutedCandidate": [
+    "reference",
+    "entry",
+    "signal_ids",
+    "signal_kinds"
+  ],
+  "KnowledgeMaintenanceRouterConfig": [
+    "schema_version",
+    "router_version",
+    "signal_priority",
+    "max_signals",
+    "max_candidate_reads",
+    "max_candidates",
+    "max_candidate_bytes",
+    "max_candidate_load_bytes",
+    "max_concurrency",
+    "timeout_seconds",
+    "relation_page_limit",
+    "max_relation_records_per_signal",
+    "relation_page_max_bytes",
+    "max_relation_load_bytes"
+  ],
+  "KnowledgeMaintenanceRoutingOmission": [
+    "signal_id",
+    "signal_kind",
+    "reason"
+  ],
+  "KnowledgeMaintenanceRoutingRequest": [
+    "schema_version",
+    "id",
+    "policy_id",
+    "namespace",
+    "labels",
+    "access_scope",
+    "signals",
+    "created_at"
+  ],
+  "KnowledgeMaintenanceRoutingResult": [
+    "schema_version",
+    "request_id",
+    "request_fingerprint",
+    "configuration_fingerprint",
+    "candidates",
+    "routed_signals",
+    "omissions",
+    "signal_count",
+    "loaded_reference_count",
+    "candidate_payload_bytes",
+    "relation_payload_bytes",
+    "max_candidates",
+    "max_candidate_bytes",
+    "max_relation_load_bytes",
+    "truncated"
+  ],
+  "KnowledgeOutcome": [
+    "key",
+    "kind",
+    "session_id",
+    "refs",
+    "evidence",
+    "reported_at",
+    "signal?"
+  ],
+  "KnowledgeOutcomeSignal": [
+    "signal",
+    "at",
+    "tool_call_id?",
+    "eval_result?",
+    "through_sequence?"
+  ],
+  "KnowledgePublicationReceipt": [
+    "operation_id",
+    "entry_id",
+    "entry_revision",
+    "expected_revision",
+    "request_sha256",
+    "entry_created_at",
+    "entry_updated_at",
+    "committed_at",
+    "replayed"
+  ],
+  "KnowledgeRejectionDecision": [
+    "reviewer_identity",
+    "reviewer_version",
+    "reason",
+    "annotations"
+  ],
+  "KnowledgeRelation": [
+    "id",
+    "subject",
+    "object",
+    "kind",
+    "created_by_type",
+    "created_by",
+    "policy_id",
+    "created_at",
+    "metadata"
+  ],
+  "KnowledgeRelationQuery": [
+    "reference",
+    "direction",
+    "kinds",
+    "limit",
+    "max_bytes",
+    "cursor"
+  ],
+  "KnowledgeRelationResult": [
+    "query",
+    "relations",
+    "truncated",
+    "next_cursor"
+  ],
+  "KnowledgeRelianceNow": [
+    "approval_id",
+    "revisions",
+    "complete",
+    "incomplete_because"
+  ],
+  "KnowledgeReliedOnNow": [
+    "entry_id",
+    "revision",
+    "store_id",
+    "shown_as",
+    "session_id",
+    "state",
+    "current_revision",
+    "flags"
+  ],
+  "KnowledgeRevisionRef": [
+    "entry_id",
+    "revision"
+  ],
+  "KnowledgeSemanticWatchAuthority": [
+    "schema_version",
+    "invocation",
+    "evidence",
+    "decision"
+  ],
+  "KnowledgeSemanticWatchCandidate": [
+    "reference",
+    "record_type",
+    "record_id",
+    "representation",
+    "content_hash",
+    "fused_rank",
+    "fused_score",
+    "best_rank",
+    "channel_matches"
+  ],
+  "KnowledgeSemanticWatchChannelMatch": [
+    "channel",
+    "index_version",
+    "rank",
+    "reasons",
+    "raw_score"
+  ],
+  "KnowledgeSemanticWatchDecision": [
+    "schema_version",
+    "request_sha256",
+    "disposition",
+    "policy_identity",
+    "policy_version",
+    "code",
+    "annotations"
+  ],
+  "KnowledgeSemanticWatchEvidence": [
+    "schema_version",
+    "engine_version",
+    "situation_sha256",
+    "fusion",
+    "sources",
+    "required_channels",
+    "candidates",
+    "recall_candidate_count",
+    "omitted_candidate_count",
+    "complete",
+    "truncation_reasons"
+  ],
+  "KnowledgeSemanticWatchInvocation": [
+    "schema_version",
+    "operation_id",
+    "observation_id",
+    "observation_source_type",
+    "observation_source_id",
+    "observation_sha256",
+    "observation_bytes",
+    "watch_identity",
+    "watch_version",
+    "recall_profile_identity",
+    "recall_profile_version",
+    "policy_identity",
+    "policy_version",
+    "knowledge_namespace",
+    "knowledge_aspect_groups",
+    "required_channels",
+    "max_candidates",
+    "access_scope"
+  ],
+  "KnowledgeSemanticWatchReceipt": [
+    "schema_version",
+    "operation_id",
+    "invocation_sha256",
+    "request_sha256",
+    "authority",
+    "committed_at",
+    "replayed"
+  ],
+  "KnowledgeSemanticWatchRequest": [
+    "schema_version",
+    "invocation",
+    "observation_text",
+    "recall_situation",
+    "evidence"
+  ],
+  "KnowledgeValidity": [
+    "entry_id",
+    "entry_revision",
+    "basis",
+    "valid_until",
+    "last_confirmed_at",
+    "last_confirmed_by"
+  ],
+  "LearningBatch": [
+    "schema_version",
+    "id",
+    "signals"
+  ],
+  "LearningBatchResult": [
+    "schema_version",
+    "batch_id",
+    "batch_fingerprint",
+    "configuration_fingerprint",
+    "scope",
+    "outcome",
+    "code",
+    "signal_count",
+    "candidate_count",
+    "signals",
+    "candidates",
+    "processed_at"
+  ],
+  "LearningCandidate": [
+    "schema_version",
+    "proposal_key",
+    "text",
+    "signal_ids",
+    "title",
+    "kind",
+    "aspects",
+    "impact_targets",
+    "confidence_hint",
+    "source_references",
+    "metadata",
+    "basis?",
+    "valid_until?"
+  ],
+  "LearningCandidateResult": [
+    "schema_version",
+    "proposal_key",
+    "candidate_fingerprint",
+    "outcome",
+    "code",
+    "decision",
+    "entry_id",
+    "entry_revision",
+    "entry_status",
+    "warning_code"
+  ],
+  "LearningDecision": [
+    "schema_version",
+    "verdict",
+    "code",
+    "notes",
+    "confidence",
+    "metadata"
+  ],
+  "LearningSignal": [
+    "schema_version",
+    "id",
+    "deduplication_key",
+    "kind",
+    "scope",
+    "summary",
+    "source_references",
+    "occurred_at",
+    "metadata"
+  ],
+  "LearningSignalResult": [
+    "schema_version",
+    "signal_id",
+    "signal_fingerprint",
+    "outcome",
+    "code",
+    "candidate_proposal_keys"
+  ],
+  "LearningSourceReference": [
+    "schema_version",
+    "source_type",
+    "source_id",
+    "source_uri",
+    "source_revision",
+    "source_hash",
+    "locator",
+    "role",
+    "metadata"
+  ],
+  "RecallSituation": [
+    "query_resolution_version",
+    "query",
+    "recent_conversation",
+    "recent_user_context_clipped",
+    "current_query_clipped",
+    "work_context",
+    "knowledge_access_scope",
+    "knowledge_namespace",
+    "transcript_session_ids",
+    "transcript_before_indexes",
+    "continuations",
+    "knowledge_aspect_groups",
+    "knowledge_filter_only",
+    "current_time"
+  ],
+  "RecallSourceDiagnostic": [
+    "source",
+    "required",
+    "status",
+    "channels",
+    "failure_code"
+  ],
+  "RetrievalChannelDiagnostics": [
+    "channel",
+    "index_version",
+    "candidate_limit",
+    "hit_count",
+    "unique_candidate_count",
+    "truncated",
+    "continuation_available"
+  ],
+  "RetrievalFusionDiagnostics": [
+    "strategy_version",
+    "configuration_version",
+    "configuration_sha256",
+    "channels",
+    "unique_candidate_count",
+    "returned_candidate_count",
+    "omitted_candidate_count",
+    "truncated",
+    "truncation_reasons",
+    "continuation_channels"
+  ],
+  "StructuredOutputSpec": [
+    "json_schema",
+    "name",
+    "max_retries",
+    "repair_prompt",
+    "strategy",
+    "check?",
+    "check_argument?"
+  ],
+  "TaskRetryPolicy": [
+    "max_attempts",
+    "max_elapsed_seconds",
+    "max_total_tokens",
+    "max_estimated_cost",
+    "cost_currency",
+    "initial_backoff_seconds",
+    "backoff_multiplier",
+    "max_backoff_seconds"
+  ],
+  "TaskTerminalizationRetryPolicy": [
+    "max_attempts",
+    "attempt_timeout_seconds",
+    "initial_backoff_seconds",
+    "backoff_multiplier",
+    "max_backoff_seconds"
+  ],
+  "_KnowledgeAccessSnapshot": [
+    "namespace",
+    "labels",
+    "visibility",
+    "source_type",
+    "source_id",
+    "status",
+    "expires_at"
+  ],
+  "_KnowledgeActivationRetirement": [
+    "entry_id",
+    "entry_revision",
+    "access_snapshot",
+    "retired_at"
+  ],
+  "_KnowledgeEmbeddingBackfillCursor": [
+    "version",
+    "fingerprint",
+    "importance",
+    "updated_at",
+    "entry_id",
+    "chunk_index",
+    "chunk_id"
+  ],
+  "_KnowledgeMaintenanceAccessSnapshot": [
+    "entries"
+  ],
+  "_KnowledgeRelationAccessSnapshot": [
+    "subject_exact",
+    "subject_current",
+    "object_exact",
+    "object_current"
+  ],
+  "_KnowledgeRelationCursor": [
+    "version",
+    "fingerprint",
+    "created_at",
+    "relation_id"
+  ],
+  "_PreparedCandidate": [
+    "result",
+    "publication"
+  ],
+  "_PreparedCandidatePublication": [
+    "candidate",
+    "decision",
+    "proposal_fingerprint",
+    "entry",
+    "chunks",
+    "evidence",
+    "activation_authority",
+    "expectation"
+  ],
+  "_PreparedLearningBatch": [
+    "batch",
+    "configuration_fingerprint",
+    "processed_at",
+    "candidates",
+    "prepared_candidates",
+    "terminal_result"
+  ],
+  "_PreparedPublicationExpectation": [
+    "operation_id",
+    "entry_id",
+    "entry_revision",
+    "expected_revision",
+    "request_sha256",
+    "entry_created_at",
+    "entry_updated_at"
+  ]
+}

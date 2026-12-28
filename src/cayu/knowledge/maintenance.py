@@ -22,12 +22,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    SerializerFunctionWrapHandler,
     StrictFloat,
     StrictInt,
     StrictStr,
     field_validator,
-    model_serializer,
     model_validator,
 )
 
@@ -189,15 +187,10 @@ class KnowledgeMaintenanceCandidateSignal(_RoutingModel):
     raw_score: StrictFloat | None = None
     score_kind: StrictStr | None = None
     #: Outside evidence for a single-entry contradiction; see ``validate_signal_shape``.
-    evidence: KnowledgeContradictionEvidence | None = None
-
-    @model_serializer(mode="wrap")
-    def _omit_absent_evidence(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        # Signals without evidence serialize, and so fingerprint, as they always have.
-        data = handler(self)
-        if data.get("evidence") is None:
-            data.pop("evidence", None)
-        return data
+    #: A signal without it serializes, and so fingerprints, as signals did before it existed.
+    evidence: KnowledgeContradictionEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod

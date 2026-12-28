@@ -215,6 +215,13 @@ def _require_entry_validity_not_future(entry: KnowledgeEntry) -> None:
     _require_validity_not_future(entry.basis, last_confirmed_at=entry.last_confirmed_at)
 
 
+# Digests over these records are stored (publications, activations, proposed merges), and a
+# later release takes them again from what it reads. So a field added to one of them, or to a
+# record nested in one, gets a default that means "not set" and is left out while it has it:
+#     new_field: str | None = Field(default=None, exclude_if=lambda value: value is None)
+# The release before can then also read a row that doesn't set it.
+
+
 class KnowledgeBasisItem(BaseModel):
     """One thing a knowledge revision rests on, as it was when observed.
 
