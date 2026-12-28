@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
@@ -39,6 +41,15 @@ from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._phase_timing import PostgresTimingScope
+from cayu.storage._postgres_unreturned_claims import limit_row_lock_wait
+
+
+@dataclass(frozen=True)
+class _CommittingClaim:
+    """A claim and the watcher's state that it replaces."""
+
+    before: EventWatcherState
+    claim: EventWatcherClaim
 
 
 class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherStore):
@@ -210,21 +221,68 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
         max_attempts = validate_watcher_max_attempts(max_attempts)
-        transition = await self._transition(
-            watcher_name,
-            lambda state, now, settled: claim_event_watcher_transition(
-                state,
-                record,
-                now=now,
-                lease_seconds=lease_seconds,
-                max_attempts=max_attempts,
-                read_after=read_after,
-                releases=releases,
-                settled=settled,
-            ),
-            sequence=record.sequence,
-        )
+        async with self._give_backs.claims(self._give_back_unreturned_claim) as committing:
+            transition = await self._transition(
+                watcher_name,
+                lambda state, now, settled: claim_event_watcher_transition(
+                    state,
+                    record,
+                    now=now,
+                    lease_seconds=lease_seconds,
+                    max_attempts=max_attempts,
+                    read_after=read_after,
+                    releases=releases,
+                    settled=settled,
+                ),
+                sequence=record.sequence,
+                committing=committing,
+            )
         return transition.outcome
+
+    async def _give_back_unreturned_claim(self, lost: _CommittingClaim) -> None:
+        await self._give_backs.give_back(partial(self._undo_claim, lost))
+
+    async def _undo_claim(self, lost: _CommittingClaim, *, wait: bool) -> bool:
+        """Put back what the claim replaced, so that its attempt doesn't count.
+
+        Attempts are limited, and no handler ran for this one. Another claim, or a watcher
+        that was forgotten, stays as it is. ``limit_row_lock_wait`` says why the row is
+        locked first. Return ``False`` if it stayed locked.
+        """
+
+        from psycopg.errors import LockNotAvailable
+
+        claim, before = lost.claim, lost.before
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await limit_row_lock_wait(conn, claim.lease_expires_at, wait=wait)
+            try:
+                # A watcher's first claim also inserts its row. Inserting it here waits for that.
+                state = await self._load_watcher_state_for_update(
+                    cur, claim.watcher_name, now=await self._watcher_database_now(cur)
+                )
+            except LockNotAvailable:
+                await conn.rollback()
+                return False
+            if state.pending_claim_id != claim.claim_id:
+                await conn.rollback()
+                return True
+            await self._upsert_watcher_state(
+                cur,
+                state.model_copy(
+                    update={
+                        "pending_event_id": before.pending_event_id,
+                        "pending_event_sequence": before.pending_event_sequence,
+                        "pending_attempt": before.pending_attempt,
+                        "pending_claim_id": before.pending_claim_id,
+                        "delivery_status": before.delivery_status,
+                        "lease_expires_at": before.lease_expires_at,
+                        "last_error": before.last_error,
+                        "updated_at": max(await self._watcher_database_now(cur), state.updated_at),
+                    }
+                ),
+            )
+            await conn.commit()
+        return True
 
     async def settle_pending_event(
         self,
@@ -258,9 +316,11 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         step: Callable[[EventWatcherState, datetime, bool], EventWatcherTransition],
         *,
         sequence: int | None = None,
+        committing: list[_CommittingClaim] | None = None,
     ) -> EventWatcherTransition:
         """Apply ``step``. It is told whether the event ``sequence`` has a dead letter, which
-        is looked up only when the watcher ever had one."""
+        is looked up only when the watcher ever had one. A claim is added to ``committing``
+        before it is committed."""
 
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
@@ -280,6 +340,8 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
             await self._upsert_watcher_state(cur, transition.state)
             if transition.dead_letter is not None:
                 await self._insert_dead_letter(cur, transition.dead_letter)
+            if committing is not None and isinstance(transition.outcome, EventWatcherClaim):
+                committing.append(_CommittingClaim(before=state, claim=transition.outcome))
             await conn.commit()
             return transition
 

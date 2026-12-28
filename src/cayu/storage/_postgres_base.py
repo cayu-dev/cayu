@@ -39,6 +39,7 @@ except ModuleNotFoundError as exc:
     ) from exc
 from cayu._validation import require_nonblank
 from cayu.knowledge.records import MAX_KNOWLEDGE_CHUNK_ID_BYTES, MAX_KNOWLEDGE_ENTRY_ID_BYTES
+from cayu.sessions._unreturned_claims import GiveBacks
 from cayu.sessions.transcript_queries import TRANSCRIPT_SEARCH_TOKENIZER_VERSION
 from cayu.storage import _postgres_schema_history as postgres_schema_history
 from cayu.storage import migrations as schema
@@ -733,6 +734,7 @@ class _PostgresStoreBase:
         self._open_lock = asyncio.Lock()
         self._opened = False
         self._schema_ready = False
+        self._give_backs = GiveBacks()
 
     @asynccontextmanager
     async def _bulk_lane_slot(self) -> AsyncIterator[None]:
@@ -2209,6 +2211,9 @@ class _PostgresStoreBase:
         )
 
     async def close(self) -> None:
+        # A give-back may already wait this long for a connection. psycopg has no limit of
+        # its own when it cancels a statement and the server doesn't answer.
+        await self._give_backs.close(limit_s=self._pool.timeout)
         if self._owns_pool and self._opened:
             await self._pool.close()
             self._opened = False

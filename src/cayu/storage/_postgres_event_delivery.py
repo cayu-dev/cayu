@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, nullcontext
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from datetime import datetime
 from typing import Any, LiteralString, cast
 from uuid import uuid4
@@ -33,6 +33,7 @@ from cayu.sessions.event_delivery import (
 )
 from cayu.storage import _postgres_stored_events as pg_stored_events
 from cayu.storage import _postgres_support as pg_support
+from cayu.storage._postgres_unreturned_claims import limit_row_lock_wait
 
 PostgresConnection = Callable[[], AbstractAsyncContextManager[Any]]
 
@@ -414,36 +415,25 @@ async def give_back_unreturned_claim(
 ) -> bool:
     """Defer a claim whose own transaction may still be committing on the server.
 
-    A connection can drop after the server got its COMMIT. Until that ends, other
-    connections see the delivery as it was before the claim, so a plain defer finds
-    nothing to give back and the lease appears afterwards. The claiming transaction
-    holds the delivery's row lock, so take that lock first; the next statement then
-    sees how the claim ended. This needs read committed, whatever the server's default.
-
-    Without ``wait``, return ``False`` at once if the row is locked. With it, wait for as
-    long as the lease runs: after that, recovery takes the delivery anyway.
+    ``limit_row_lock_wait`` says how that is found out. Return ``False`` if the row stayed
+    locked. After the lease recovery takes the delivery anyway.
     """
 
     from psycopg.errors import LockNotAvailable
 
-    async with connect() as conn:
-        await conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        if wait:
-            await conn.execute(
-                "SELECT set_config('lock_timeout', GREATEST(1, CEIL(1000 * "
-                "EXTRACT(EPOCH FROM %s::timestamptz - clock_timestamp())))::bigint::text, true)",
-                (claim.lease_expires_at,),
-            )
-        try:
-            await conn.execute(
-                "SELECT 1 FROM cayu_persisted_event_side_effects "
-                "WHERE session_id = %s AND event_id = %s FOR UPDATE" + ("" if wait else " NOWAIT"),
-                (claim.session_id, claim.event_id),
-            )
-        except LockNotAvailable:
-            await conn.rollback()
-            return False
-        await defer_persisted_event_side_effect(lambda: nullcontext(conn), claim)
+    with suppress(PersistedEventSideEffectClaimLost):
+        async with connect() as conn:
+            await limit_row_lock_wait(conn, claim.lease_expires_at, wait=wait)
+            try:
+                await conn.execute(
+                    "SELECT 1 FROM cayu_persisted_event_side_effects "
+                    "WHERE session_id = %s AND event_id = %s FOR UPDATE",
+                    (claim.session_id, claim.event_id),
+                )
+            except LockNotAvailable:
+                await conn.rollback()
+                return False
+            await defer_persisted_event_side_effect(lambda: nullcontext(conn), claim)
     return True
 
 

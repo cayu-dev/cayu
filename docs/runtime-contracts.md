@@ -10993,6 +10993,15 @@ dead-letters an exhausted pending event and advances its cursor without another
 handler invocation, including when every previous worker died before publishing
 failure. A pending nonterminal event prevents admission of later events.
 
+An attempt counts from the moment the store returns its claim, also when the caller is
+cancelled or its process dies before the handler starts. A claim that was committed but
+never returned, because the call was cancelled or lost its connection during the commit,
+spends no attempt: `PostgresEventWatcherStore` puts the watcher back as it was before the
+claim, unless another worker has claimed since. When the process ends during the commit
+nobody can do that, so the attempt counts and the watcher waits for the lease to end. The
+other built-in stores return a claim in the same step that commits it. A custom store
+whose commit can outlive its caller has to do the same, or it loses attempts.
+
 While an event waits for its retry it can be deleted with its session, or the watcher's query
 can be changed. A pass whose first event is another one finds out which:
 

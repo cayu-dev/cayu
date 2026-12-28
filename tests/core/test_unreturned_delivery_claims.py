@@ -151,6 +151,25 @@ def test_a_wake_both_recoveries_missed_is_delivered_once_by_the_next(
     asyncio.run(_with_pending_delivery(backend, tmp_path, request, check))
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_a_store_that_closes_first_gives_back_a_cancelled_claim(
+    backend, tmp_path, monkeypatch, request
+) -> None:
+    async def check(stores, wake) -> None:
+        store, peer = stores
+        late = _LateCommit(monkeypatch, backend, store)
+        claiming = asyncio.create_task(store.claim_persisted_event_side_effect(**wake))
+        await asyncio.wait_for(late.committed.wait(), timeout=30)
+        claiming.cancel()
+        # The claim has not seen its cancellation yet when the store begins to close.
+        await asyncio.wait_for(store.close(), timeout=30)
+        assert claiming.done()
+        returned = await peer.get_persisted_event_side_effect_delivery(**wake)
+        assert (returned.status, returned.attempts) == (PersistedEventSideEffectStatus.PENDING, 0)
+
+    asyncio.run(_with_pending_delivery(backend, tmp_path, request, check))
+
+
 async def _until(condition) -> None:
     async with asyncio.timeout(30):
         while not await condition():
@@ -223,7 +242,7 @@ def test_a_claim_still_committing_when_its_connection_drops_is_pending_again(
                 await holder.execute("SELECT pg_advisory_unlock(%s)", (lock,))
 
                 async def given_back() -> bool:
-                    return not store._late_give_backs._tasks
+                    return not store._give_backs._tasks
 
                 await _until(given_back)
                 returned = await peer.get_persisted_event_side_effect_delivery(**wake)
@@ -258,9 +277,9 @@ def test_closing_the_store_ends_a_give_back_that_still_waits(
                 (wake["session_id"], wake["event_id"]),
             )
             await asyncio.wait_for(store._give_back_unreturned_claim(claim), timeout=30)
-            assert store._late_give_backs._tasks
+            assert store._give_backs._tasks
             await asyncio.wait_for(store.close(), timeout=30)
-            assert not store._late_give_backs._tasks
+            assert not store._give_backs._tasks
         leased = await peer.get_persisted_event_side_effect_delivery(**wake)
         assert leased.claim_id == claim.claim_id
 

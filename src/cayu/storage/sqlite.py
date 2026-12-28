@@ -5,6 +5,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -54,7 +55,7 @@ from cayu.sessions._external_content import (
     require_content_read,
 )
 from cayu.sessions._fork_evidence import FORK_EVIDENCE_EVENT_SUFFIXES
-from cayu.sessions._unreturned_claims import give_back_unreturned_claims
+from cayu.sessions._unreturned_claims import GiveBacks
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
     PersistedEventSideEffectPage,
@@ -331,6 +332,7 @@ from cayu.sessions.environment_activity import (
 )
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectClaim,
+    PersistedEventSideEffectClaimLost,
     PersistedEventSideEffectDelivery,
     PersistedEventSideEffectStatus,
     _copy_optional_event_id,
@@ -1412,6 +1414,7 @@ class SQLiteSessionStore(
         # Private in-memory databases must continue sharing the writer.
         self._closed = False
         self._readers: list[tuple[asyncio.Lock, sqlite3.Connection]] = []
+        self._give_backs = GiveBacks()
         bulk_readers: list[tuple[asyncio.Lock, sqlite3.Connection]] = []
         try:
             if str(effective_db_path) == ":memory:":
@@ -5984,10 +5987,14 @@ class SQLiteSessionStore(
             touch_activity=_touch_session_activity,
         )
 
+    async def _give_back_unreturned_claim(self, claim: PersistedEventSideEffectClaim) -> None:
+        with suppress(PersistedEventSideEffectClaimLost):
+            await self.defer_persisted_event_side_effect(claim)
+
     async def claim_first_persisted_event_side_effect(
         self, expected: PersistedEventSideEffectDelivery
     ) -> PersistedEventSideEffectClaim | None:
-        async with give_back_unreturned_claims(self.defer_persisted_event_side_effect) as leased:
+        async with self._give_backs.claims(self._give_back_unreturned_claim) as leased:
             return await event_delivery_ops.claim_first_persisted_event_side_effect(
                 self._run_write,
                 expected,
@@ -6002,7 +6009,7 @@ class SQLiteSessionStore(
         event_id: str | None = None,
         lease_seconds: float = 300.0,
     ) -> PersistedEventSideEffectClaim | None:
-        async with give_back_unreturned_claims(self.defer_persisted_event_side_effect) as leased:
+        async with self._give_backs.claims(self._give_back_unreturned_claim) as leased:
             return await event_delivery_ops.claim_persisted_event_side_effect(
                 self._run_write,
                 session_id=session_id,
@@ -9612,6 +9619,7 @@ class SQLiteSessionStore(
         return _load_checkpoint_for_transform(self._connection, session_id)
 
     async def close(self) -> None:
+        await self._give_backs.close()
         self._closed = True
         async with self._lock:
             for lock, connection in self._readers:
