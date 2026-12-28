@@ -16,6 +16,7 @@ import logging
 import weakref
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterator
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
@@ -317,6 +318,7 @@ from cayu.sessions._invocation_scope import (
     _current_session_invocation_settlement_transition,
     _current_session_invocation_terminal_event,
     _current_session_run_epoch,
+    _deactivate_session_interaction,
     _deactivate_session_run_fence,
 )
 from cayu.sessions._invocation_terminal_decision import (
@@ -331,6 +333,7 @@ from cayu.sessions._terminal_evidence import (
     classify_current_terminal_evidence,
 )
 from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.cleanup import DEFAULT_RECOVERY_CLEANUP_STEP_TIMEOUT_SECONDS
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.messaging import SessionMessageDeliveryBatch
 from cayu.sessions.outcomes import failure_code_of
@@ -2505,8 +2508,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             _deactivate_session_run_fence(session_id)
             return
         if not self._has_retained_environment_cleanup(session_id, invocation_context):
-            await self._release_quiescent_invocation_fence(
-                session_id,
+            await self._finish_quiescent_invocation_release(
+                key,
                 invocation_context=invocation_context,
                 terminal_event=terminal_event,
             )
@@ -2542,6 +2545,57 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 completed,
             )
         )
+
+    async def _finish_quiescent_invocation_release(
+        self,
+        key: _RunFenceReleaseKey,
+        *,
+        invocation_context: InvocationContext | None,
+        terminal_event: Event | None,
+    ) -> None:
+        """Release the epoch even if the caller is cancelled meanwhile, then pass that on.
+
+        The outcome is already published here, so nobody would release this epoch
+        later: a run stopped between the two would leave a session that can be neither
+        continued nor deleted. A caller whose cancellation arrives waits as long as one
+        step of a cancelled run's cleanup may take; after that the release goes on with
+        the deferred ones.
+        """
+
+        session_id, _ = key
+        held_epoch = _current_session_run_epoch(session_id)
+        context = copy_context()
+        task = asyncio.create_task(
+            self._release_quiescent_invocation_fence(
+                session_id,
+                invocation_context=invocation_context,
+                terminal_event=terminal_event,
+            ),
+            name=f"cayu-run-fence-release-{session_id}",
+            context=context,
+        )
+        outcome = await await_shielded_task_outcome(
+            task,
+            timeout_after_cancellation_s=DEFAULT_RECOVERY_CLEANUP_STEP_TIMEOUT_SECONDS,
+        )
+        if outcome.timed_out:
+            self._deferred_run_fence_release_tasks[key] = task
+            task.add_done_callback(
+                lambda completed: self._harvest_deferred_run_fence_release(key, completed)
+            )
+            _deactivate_session_run_fence(session_id)
+        elif held_epoch is not None and context.run(_current_session_run_epoch, session_id) is None:
+            # The store retired this token in the release's copy of the context.
+            _deactivate_session_run_fence(session_id)
+            _deactivate_session_interaction(session_id)
+        cancellation = outcome.cancellation or outcome.subsequent_cancellation
+        if cancellation is not None:
+            await redeliver_task_cancellation(
+                outcome.cancellation_requests_consumed, cancellation=cancellation
+            )
+            raise cancellation from outcome.error
+        if outcome.error is not None:
+            raise outcome.error
 
     async def _release_quiescent_invocation_fence(
         self,

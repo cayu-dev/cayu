@@ -870,6 +870,41 @@ async def test_whether_the_model_was_asked_decides_what_a_session_counts(
     assert result.outcome is _ACCEPTED and there == asked + 2
 
 
+async def test_a_session_stopped_while_its_run_lets_go_of_it_is_replaced(
+    tmp_path, monkeypatch
+) -> None:
+    """The run has published its stop and is releasing the session when the one who asked
+    for the stop learns of it and cancels the run."""
+
+    _before_asking(monkeypatch, _out_of_time)
+    release, interrupt = SQLiteSessionStore.release_session_invocation, CayuApp.interrupt_session
+    releasing, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def held(self, command):
+        releasing.set()
+        await cancelled.wait()
+        return await release(self, command)
+
+    async def learned_late(self, request, **options):
+        async for event in interrupt(self, request, **options):
+            yield event
+        await releasing.wait()
+        # The run is cancelled as soon as this ends, before the loop's next turn.
+        asyncio.get_running_loop().call_soon(cancelled.set)
+
+    monkeypatch.setattr(SQLiteSessionStore, "release_session_invocation", held)
+    monkeypatch.setattr(CayuApp, "interrupt_session", learned_late)
+    one_pass = _Passes(tmp_path)
+    for _ in range(2):
+        releasing.clear()
+        cancelled.clear()
+        async with asyncio.timeout(60):
+            result, there = await one_pass(_scripted(), 2)
+        assert result.outcome is _TIMED_OUT
+        await _later()
+    assert there == 1
+
+
 class _FailsEverySecond(ScriptedModelProvider):
     """Gives an answer that can't be used, then fails when asked to repair it."""
 

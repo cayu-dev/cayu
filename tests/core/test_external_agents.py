@@ -16,6 +16,10 @@ from cayu.external_agents.base import (
 from cayu.external_agents.recording import run_external_agent
 from cayu.external_agents.tools import CayuToolBridge, ExternalPermissionTool
 from cayu.sessions import InterruptSessionRequest
+from cayu.sessions._invocation_terminal_decision import (
+    invocation_terminal_decision_from_checkpoint,
+)
+from cayu.sessions.records import SessionStatus
 from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
 from cayu.tasks import InMemoryTaskStore, TaskQuery, TaskStatus
 from cayu.tools.policy import AllowAllToolPolicy, StaticToolPolicy
@@ -39,6 +43,18 @@ class ScriptedAdapter:
                 yield observation
         finally:
             self.closed = True
+
+
+async def _paused(app: CayuApp, session_id: str) -> bool:
+    """Whether the run has ended for its pause and released the session. The event that asks
+    for the approval is stored before that."""
+
+    session = await app.session_store.load(session_id)
+    checkpoint = await app.session_store.load_checkpoint(session_id)
+    return (
+        session.status is SessionStatus.INTERRUPTED
+        and invocation_terminal_decision_from_checkpoint(checkpoint) is None
+    )
 
 
 def request(**kwargs):
@@ -576,7 +592,7 @@ def test_native_approval_can_resolve_live_call_but_not_revoked_call(abandon):
                         (e for e in events if e.type is EventType.TOOL_CALL_APPROVAL_REQUESTED),
                         None,
                     )
-                    if pending_event is not None:
+                    if pending_event is not None and await _paused(app, child_id):
                         break
                 await asyncio.sleep(0.01)
         approval = PendingToolApprovalEventView.from_event(pending_event)
@@ -706,7 +722,6 @@ def test_worker_restart_joins_external_harness_and_allocates_fresh_session(backe
 def test_operator_interruption_stops_only_one_external_worker_task(
     backend, cross_process, tmp_path
 ):
-    from cayu.sessions.records import SessionStatus
     from cayu.tasks import TaskCreate, run_task_worker
 
     async def scenario():
@@ -775,7 +790,7 @@ def test_abandoned_external_recovery_requires_positive_quiescence(backend, tmp_p
     from cayu.events import EventType
     from cayu.external_agents import recover_external_agent_run
     from cayu.sessions import IncompleteSessionRecoveryRequest
-    from cayu.sessions.records import SessionIdentity, SessionStatus
+    from cayu.sessions.records import SessionIdentity
     from cayu.sessions.requests import run_request_with_task_invocation
     from cayu.tasks import TaskCreate
 
@@ -860,7 +875,7 @@ def test_external_recovery_accounts_unknown_usage_in_current_budget_window(
     from cayu.events import EventType
     from cayu.external_agents import recover_external_agent_run
     from cayu.sessions import InMemorySessionStore
-    from cayu.sessions.records import SessionIdentity, SessionStatus
+    from cayu.sessions.records import SessionIdentity
     from cayu.sessions.requests import run_request_with_task_invocation
     from cayu.tasks import TaskCreate
 
@@ -951,7 +966,7 @@ def test_external_recovery_retries_after_partial_settlement(
 ):
     from cayu.events import EventType
     from cayu.external_agents import recover_external_agent_run
-    from cayu.sessions.records import SessionIdentity, SessionStatus
+    from cayu.sessions.records import SessionIdentity
     from cayu.sessions.requests import run_request_with_task_invocation
     from cayu.tasks import TaskCreate
 
@@ -1063,7 +1078,7 @@ def test_external_permission_approval_refuses_edits_and_preserves_original_call(
                                 ),
                                 None,
                             )
-                            if pending is not None:
+                            if pending is not None and await _paused(app, child_id):
                                 break
                     await asyncio.sleep(0.01)
             approval = PendingToolApprovalEventView.from_event(pending)

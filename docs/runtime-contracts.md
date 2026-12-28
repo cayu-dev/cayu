@@ -2694,6 +2694,10 @@ evidence was repaired. Fully published approval/input pauses are not selected by
 this repair. Stores without native execution keep the requested
 inactivity guard for committed-decision recovery.
 
+The sweep doesn't free an `interrupted` session whose stop is fully published but whose
+worker was lost before it released the session. Such a session refuses a new message and
+its deletion, until `recover_incomplete_session` releases it.
+
 Ordinary recovery runs in the exact selected invocation's takeover scope. Settlement
 of a lost assistant-turn or context-compaction model dispatch without a terminal response records its provider outcome
 as unknown and retains the original stage/profile identity. When no interruption
