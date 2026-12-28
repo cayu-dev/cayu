@@ -10,6 +10,7 @@ import asyncio
 from decimal import Decimal
 
 import pytest
+from tests.core.interruption_cascade_support import checkpoint_after_the_cascade
 from tests.core.test_run_once_attempt_states import (
     BACKENDS,
     STATES,
@@ -114,7 +115,9 @@ def test_a_successor_follows_a_session_with_nothing_open(name, arrange, backend,
         world.context_policy = _policy()
         await arrange(world)
         store = world.store
-        source = await store.load(world.name), await store.load_checkpoint(world.name)
+        # A stop's cascade changes the source until it is done.
+        settled = await checkpoint_after_the_cascade(store, world.name)
+        source = await store.load(world.name), settled
         rollover = await _roll_over(world)
         # The source is as it was, except that its record names the successor, and the same
         # call finds the same one.
