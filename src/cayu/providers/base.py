@@ -30,6 +30,7 @@ from cayu._validation import (
 )
 from cayu.artifacts.attachments import file_attachment_from_payload
 from cayu.budgets.billing import BillingIdentity
+from cayu.budgets.request_charges import PendingRequestCharge, RequestCharge
 from cayu.connections.models import MODEL_SLOT_PATTERN
 from cayu.context.thinking import ThinkingConfig
 from cayu.deadlines import current_execution_deadline
@@ -1589,13 +1590,28 @@ class ModelProvider(ABC):
     ``request_charge``. A budget limit that settles at the reported charge
     (``BudgetReservation(settle="reported")``) refuses a provider without it. Set it on
     the configured instance, since the same service may report for one key and not for
-    another. Each call whose answer has no charge is charged its whole reservation.
+    another. Each call whose answer has no charge is charged its whole reservation. Where
+    the service settles a request after its answer, the event carries
+    ``PendingRequestCharge(...).payload()`` instead, and ``read_request_charge`` reads it.
     """
     serves_model_limits: bool = False
     """Whether ``served_model_catalog()`` can give model limits. A context policy that
     finds no bundled limits for this provider's model waits for that read, on the
     model's first request, rather than refusing the model when it is built.
     """
+
+    async def read_request_charge(
+        self, request_id: str
+    ) -> RequestCharge | PendingRequestCharge | None:
+        """Read what the service charged for a request whose charge was still pending.
+
+        A budget calls it when a new call would be refused for lack of room.
+        ``PendingRequestCharge`` means not yet, and ``None`` never: the call then keeps
+        counting at its whole reservation. Raise when there is no answer, as for a
+        timeout or a refused key: nothing is settled then, and a later call asks again.
+        """
+
+        raise NotImplementedError(f"{type(self).__name__} doesn't read request charges.")
 
     def output_token_option_path(self) -> tuple[str, ...] | None:
         """Where this adapter reads a request's output-token cap in ``options``.

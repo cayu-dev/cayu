@@ -199,6 +199,7 @@ _POSTGRES_TABLES = (
     "cayu_persisted_event_side_effects",
     "cayu_mcp_manifest_baselines",
     "cayu_budget_settlements",
+    "cayu_budget_request_charges",
     "cayu_budget_reservations",
     "cayu_budget_reservation_identities",
     "cayu_session_usage",

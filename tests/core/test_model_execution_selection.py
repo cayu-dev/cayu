@@ -556,6 +556,9 @@ def test_candidate_retry_exhaustion_retains_prior_output_through_real_provider(
         async def publish(*_args, **_kwargs):
             raise AssertionError("Failed attempts must not publish a completion.")
 
+        async def completed(event):
+            return event
+
         async def prepare(
             model_request,
             _reference,
@@ -600,7 +603,7 @@ def test_candidate_retry_exhaustion_retains_prior_output_through_real_provider(
                 record_model_attempt_identity=attempt_identities.append,
                 retry_policy=RetryPolicy(max_attempts=2, initial_delay_s=0.0),
                 transcript_cursor_before_request=initial.successor.source_transcript_cursor,
-                record_model_completion=lambda event: event,
+                record_model_completion=completed,
                 record_refused_attempt=lambda identity: None,
                 prepare_provider_dispatch=reserve,
                 before_provider_dispatch=before_dispatch,

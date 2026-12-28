@@ -2986,6 +2986,7 @@ class AutomaticCompactionRun:
                     pricing_provider_name=pricing_provider_name,
                     may_repeat_requests=provider.may_repeat_requests,
                     reports_request_charge=provider.reports_request_charge,
+                    registered_provider=actual_provider_name,
                     authoritative_failure_types=(ContextBuildError,),
                     execution_profile_fingerprint=(
                         None

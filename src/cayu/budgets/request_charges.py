@@ -2,8 +2,11 @@
 
 A provider that reports a charge puts it in its completed event under
 ``REQUEST_CHARGE_KEY``. A budget limit with ``BudgetReservation(settle="reported")``
-settles each call at it. The readers here take the charge out of the answers of
-services that report one. A provider of your own writes ``RequestCharge(...).payload()``.
+settles each call at it. Where the service settles a request only after its answer, the
+event carries ``PendingRequestCharge(...)`` instead: the call counts in full until
+``ModelProvider.read_request_charge`` gives the charge. The readers here take the charge
+out of the answers of services that report one. A provider of your own writes
+``RequestCharge(...).payload()``.
 """
 
 from __future__ import annotations
@@ -46,16 +49,43 @@ class RequestCharge:
 
         return {"amount": format(self.amount, "f"), "currency": self.currency.strip().upper()}
 
+    def amount_in(self, currency: str) -> Decimal | None:
+        """The amount in ``currency``, or ``None`` in another. Nothing is nothing in each."""
 
-RequestChargeReader = Callable[[Mapping[str, Any]], RequestCharge | None]
+        same = self.currency.strip().upper() == currency
+        return self.amount if same or not self.amount else None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingRequestCharge:
+    """A charge the service hasn't settled yet, and the request to ask it about."""
+
+    request_id: str
+
+    def __post_init__(self) -> None:
+        if type(self.request_id) is not str or not self.request_id.strip():
+            raise ValueError("A pending request charge needs the request's ID.")
+
+    def payload(self) -> dict[str, str]:
+        """The value a provider's completed event carries under ``REQUEST_CHARGE_KEY``."""
+
+        return {"request_id": self.request_id}
+
+
+RequestChargeReader = Callable[[Mapping[str, Any]], RequestCharge | PendingRequestCharge | None]
 """Reads the charge from a completed event's payload, whose ``usage`` is what the service
-sent; ``None`` when it has none."""
+sent; ``None`` when it has none and never will."""
 
 
-def gateway_request_charge(payload: Mapping[str, Any]) -> RequestCharge | None:
-    """The Cayu Gateway's settled ``cost``. A cost still ``pending`` is no charge."""
+def gateway_request_charge(
+    payload: Mapping[str, Any],
+) -> RequestCharge | PendingRequestCharge | None:
+    """The Cayu Gateway's ``cost``, or the request to read it for while it is ``pending``."""
 
     usage = _object(payload, "usage")
+    if usage.get("cost_status") == "pending":
+        request_id = payload.get("id")
+        return PendingRequestCharge(request_id) if type(request_id) is str and request_id else None
     currency = usage.get("cost_currency")
     if usage.get("cost_status") != "reported" or type(currency) is not str:
         return None
@@ -97,6 +127,18 @@ def request_charge_from_payload(payload: Mapping[str, Any]) -> RequestCharge | N
     return _charge(amount, value["currency"]) if type(amount) is str else None
 
 
+def pending_request_charge(payload: Mapping[str, Any]) -> PendingRequestCharge | None:
+    """The request a completed event's charge is still to be read for, if it names one."""
+
+    value = payload.get(REQUEST_CHARGE_KEY)
+    if not isinstance(value, Mapping) or "amount" in value:
+        return None
+    request_id = value.get("request_id")
+    if type(request_id) is not str or not request_id.strip():
+        return None
+    return PendingRequestCharge(request_id)
+
+
 def reported_amount(payload: Mapping[str, Any], currency: str) -> Decimal | None:
     """What a completed event's charge counts for in ``currency``, or ``None`` without one.
 
@@ -104,10 +146,7 @@ def reported_amount(payload: Mapping[str, Any], currency: str) -> Decimal | None
     """
 
     charge = request_charge_from_payload(payload)
-    # Nothing is nothing in every currency.
-    if charge is None or (charge.amount and charge.currency != currency):
-        return None
-    return charge.amount
+    return None if charge is None else charge.amount_in(currency)
 
 
 def with_request_charge(payload: Mapping[str, Any], reader: RequestChargeReader) -> dict[str, Any]:

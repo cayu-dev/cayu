@@ -30,6 +30,7 @@ from cayu.budgets._batch import (
     stamp_batch,
 )
 from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
+from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge, correction
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
     BudgetBindingAllowanceExhausted,
@@ -52,6 +53,7 @@ from cayu.budgets.base import (
     _CountedReservations,
     _EffectiveBudgetLimit,
     _ensure_effective_budget_limit,
+    _exact_sum,
     _expired_before,
     _expired_reservation_reason,
     _limit_at_stored_amount,
@@ -77,11 +79,20 @@ from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage import migrations as schema
 from cayu.storage._budget_amount_schema import (
-    BUDGET_AMOUNT_REVISION,
     DELETE_SQL,
     INSERT_SQL,
     READ_SQL,
     stored_answer,
+)
+from cayu.storage._request_charge_schema import (
+    CHARGES_SQL,
+    CORRECTION_SQL,
+    ESTIMATED_SQL,
+    KEEP_SQL,
+    OLDEST_FIRST_SQL,
+    PENDING_SQL,
+    REQUEST_CHARGE_REVISION,
+    SETTLE_SQL,
 )
 
 _READ_AMOUNTS_SQL = READ_SQL.replace("?", "%s")
@@ -113,6 +124,26 @@ def _budget_advisory_lock_key(limit: _EffectiveBudgetLimit) -> int:
     return int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF
 
 
+_CHARGES_SQL = CHARGES_SQL.replace("?", "%s")
+_ESTIMATED_SQL = ESTIMATED_SQL.replace("?", "%s")
+_PENDING_CHARGES_SQL = PENDING_SQL.replace("?", "%s")
+_KEEP_CHARGE_SQL = KEEP_SQL.replace("?", "%s")
+_SETTLE_CHARGE_SQL = SETTLE_SQL.replace("?", "%s")
+
+
+def _window_sql(since: datetime | None, until: datetime | None) -> tuple[str, list[object]]:
+    """The bounds of a limit's window on when a call was settled."""
+
+    sql, params = "", []
+    if since is not None:
+        sql += " AND reservation.updated_at >= %s"
+        params.append(pg_support.to_utc(since))
+    if until is not None:
+        sql += " AND reservation.updated_at < %s"
+        params.append(pg_support.to_utc(until))
+    return sql, params
+
+
 class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     """Postgres-backed atomic budget reservation ledger for multi-worker apps.
 
@@ -124,8 +155,9 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     machinery (revision 8).
     """
 
-    _min_required_revision = BUDGET_AMOUNT_REVISION
+    _min_required_revision = REQUEST_CHARGE_REVISION
     _producer_budget_readback_version = 1
+    _keeps_pending_charges = True
     _reads_managed_amounts = True
 
     def __init__(
@@ -799,6 +831,50 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                 raise
         return reconciliation
 
+    async def _keep_pending_charge(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        provider_name: str,
+        counted_amount: Decimal,
+        estimated_amount: Decimal | None,
+    ) -> None:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute(
+                _KEEP_CHARGE_SQL,
+                (request_id, provider_name, counted_amount, estimated_amount, reservation_id),
+            )
+
+    async def _charges_in_window(
+        self, limit: _EffectiveBudgetLimit, select: str, order: str = ""
+    ) -> list[Any]:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            now = self._clock() if self._clock_is_injected else await self._budget_database_now(cur)
+            window_sql, params = _window_sql(*limit.window.bounds(now=now))
+            await cur.execute(f"{select} {window_sql} {order}", [limit.budget_limit_id, *params])
+            return await cur.fetchall()
+
+    async def _pending_charges(self, limit: _EffectiveBudgetLimit) -> tuple[PendingCharge, ...]:
+        rows = await self._charges_in_window(limit, _PENDING_CHARGES_SQL, OLDEST_FIRST_SQL)
+        return tuple(PendingCharge(*row) for row in rows)
+
+    async def _estimate_correction(self, limit: _EffectiveBudgetLimit) -> Decimal:
+        rows = await self._charges_in_window(limit, _ESTIMATED_SQL)
+        return correction((row[0], row[1]) for row in rows)
+
+    async def _settle_pending_charge(
+        self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
+    ) -> None:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            read_at = await self._budget_database_now(cur)
+            await cur.execute(
+                _SETTLE_CHARGE_SQL, (amount, outcome, read_at, reservation_id, request_id)
+            )
+
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
         await self._ensure_ready()
@@ -893,7 +969,10 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                    (SELECT settlement_json->>'settlement_kind'
                     FROM cayu_budget_settlements
                     WHERE cayu_budget_settlements.reservation_id
-                          = cayu_budget_reservations.reservation_id)
+                          = cayu_budget_reservations.reservation_id),
+                   (SELECT {CORRECTION_SQL}
+                    FROM cayu_budget_request_charges AS charge
+                    WHERE charge.reservation_id = cayu_budget_reservations.reservation_id)
             FROM cayu_budget_reservations
             WHERE reservation_id IN (
                 SELECT reservation_id FROM cayu_budget_reservations
@@ -910,7 +989,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             await cur.execute(cast("LiteralString", page), [*parameters, query.limit + 1])
             rows = await cur.fetchall()
         return ReservationRows(
-            [(self._record_from_row(row), row[-1]) for row in rows],
+            [(self._record_from_row(row), row[-2], row[-1]) for row in rows],
             accounting_now=accounting_now,
             lease_now=now,
         )
@@ -1161,6 +1240,15 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
                 expired = reserved_sum
             else:
                 reserved = reserved_sum
+        window_sql, window_params = _window_sql(since, until)
+        if recorded_as is not None:
+            window_sql += " AND reservation.budget_window = %s AND reservation.currency = %s"
+            window_params.extend(recorded_as)
+        await cur.execute(
+            f"SELECT {CORRECTION_SQL} {_CHARGES_SQL} {window_sql}",
+            [budget_limit_id, *window_params],
+        )
+        settled = _exact_sum((settled, (await cur.fetchone())[0]))
         return _CountedReservations(settled=settled, reserved=reserved, expired=expired)
 
     async def _insert_record(self, cur: Any, record: BudgetReservationRecord) -> None:

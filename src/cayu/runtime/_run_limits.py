@@ -141,9 +141,11 @@ from cayu.execution_units import (
 )
 from cayu.providers import ModelProviderError
 from cayu.providers._credential_boundary import provider_cancellation_failures
+from cayu.providers.base import ModelProvider
 from cayu.providers.hosted import HostedTool
 from cayu.runtime._cost_accounting import CostAccountingSnapshot
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._pending_request_charges import PendingRequestCharges
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.runtime.stop_policy import (
     StopDecision,
@@ -1129,6 +1131,9 @@ class BudgetStepReservation:
     #: The book the reservation was priced with and settles at, when it isn't the
     #: limit's own: a Gateway's prices beside a limit that takes them (``PolicyPrices``).
     pricing: PriceBook | None = field(default=None, repr=False)
+    #: The name of the registered provider that gets the call. The record's name is the one
+    #: its prices go by, which can be another provider's.
+    registered_provider: str | None = None
 
     @property
     def priced_limit(self) -> BudgetLimit:
@@ -1732,8 +1737,10 @@ class RunLimitController:
         fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
         policy_prices: PolicyPrices | None = None,
         managed_amount: Callable[[_EffectiveBudgetLimit], ManagedAmount | None] | None = None,
+        provider: Callable[[str], ModelProvider | None] | None = None,
     ) -> None:
         self._session_store = session_store
+        self._pending_charges = PendingRequestCharges(budget_ledger, provider)
         # What the application knows now of a policy limit's managed amount.
         self._managed_amount = managed_amount
         # The Gateways' prices, for the application limits that take them.
@@ -2758,7 +2765,13 @@ class RunLimitController:
             if tracker is not None and not operation_only
             else await read(None)
         )
-        return snapshot.totals.model_copy(update={"session_id": session_id}, deep=True)
+        total = snapshot.totals.total_cost
+        # An operation's own total has only its calls, which the ledger can't tell apart.
+        if not operation_only:
+            total = await self._pending_charges.corrected(limit, total)
+        return snapshot.totals.model_copy(
+            update={"session_id": session_id, "total_cost": total}, deep=True
+        )
 
     async def _cost_at(self, pricing: PriceBook, **scope: Any) -> SessionCostTotals:
         return await self._cost_for_budget(pricing=pricing, **scope)
@@ -3078,24 +3091,28 @@ class RunLimitController:
             effective_at=self._clock(),
         )
 
-    async def held_against(self, limit: _EffectiveBudgetLimit) -> Decimal | None:
+    async def held_against(self, limit: _EffectiveBudgetLimit, amount: Decimal) -> Decimal | None:
         """What the ledger adds the next reservation against ``limit`` to, without
-        reserving; ``None`` from a ledger that can't total its reservations."""
+        reserving; ``None`` from a ledger that can't total its reservations. When ``amount``
+        has no room beside it, pending charges are read first, as for a reservation."""
+
+        async def counted() -> Decimal:
+            total = await self._budget_ledger.total_reservations(scope=limit.scope, key=limit.key)
+            return sum(
+                (
+                    one.counted
+                    for one in total.limits
+                    if one.budget_limit_id == _effective_budget_limit_id(limit)
+                    and one.window == limit.window
+                    and one.currency == limit.currency
+                ),
+                Decimal("0"),
+            )
 
         try:
-            total = await self._budget_ledger.total_reservations(scope=limit.scope, key=limit.key)
+            return await self._pending_charges.held(limit, amount, counted)
         except NotImplementedError:
             return None
-        return sum(
-            (
-                one.counted
-                for one in total.limits
-                if one.budget_limit_id == _effective_budget_limit_id(limit)
-                and one.window == limit.window
-                and one.currency == limit.currency
-            ),
-            Decimal("0"),
-        )
 
     async def evaluate_policy_budgets(
         self,
@@ -3506,6 +3523,7 @@ class RunLimitController:
                 web_search_calls=web_search_calls,
                 may_repeat_requests=may_repeat_requests,
                 reports_request_charge=reports_request_charge,
+                registered_provider=provider_name,
             )
             try:
                 emitted_events = tuple(
@@ -3638,13 +3656,16 @@ class RunLimitController:
                 )
                 ledger_billing_identity = copy_billing_identity(authority.record.billing_identity)
                 try:
-                    if (
+                    plain = (
                         web_search_calls == 0
                         and expected_billing_identity is None
                         and ledger_billing_identity is None
                         and reservation_pricing is None
-                    ):
-                        result = await self._budget_ledger.reserve(
+                    )
+                    result = await self._pending_charges.reserve(
+                        expected_limit,
+                        partial(
+                            self._budget_ledger.reserve,
                             reservation_id=authority.reservation_id,
                             limit=ledger_limit,
                             session_id=session.id,
@@ -3659,26 +3680,17 @@ class RunLimitController:
                             ),
                             settlement_fallback=authority.record.settlement_fallback,
                             effective_at=reservation_effective_at,
-                        )
-                    else:
-                        result = await self._budget_ledger.reserve(
-                            reservation_id=authority.reservation_id,
-                            limit=ledger_limit,
-                            session_id=session.id,
-                            agent_name=agent_name,
-                            provider_name=provider_name,
-                            model=effective_model,
-                            model_attempt_identity=ledger_model_attempt_identity,
-                            environment_name=environment_name,
-                            settlement_event_payload=copy_durable_json_object(
-                                settlement_event_payload,
-                                "settlement_event_payload",
+                            **(
+                                {}
+                                if plain
+                                else {
+                                    "requested_amount": expected_requested_amount,
+                                    "billing_identity": ledger_billing_identity,
+                                }
                             ),
-                            settlement_fallback=authority.record.settlement_fallback,
-                            requested_amount=expected_requested_amount,
-                            billing_identity=ledger_billing_identity,
-                            effective_at=reservation_effective_at,
-                        )
+                        ),
+                        renew=partial(self.renew_reservations, reservations),
+                    )
                 finally:
                     _validate_ledger_limit_unchanged(
                         ledger_limit,
@@ -3711,6 +3723,7 @@ class RunLimitController:
                         record=accepted_record,
                         request_billing_identity=copy_billing_identity(expected_billing_identity),
                         pricing=reservation_pricing,
+                        registered_provider=provider_name,
                     )
                     # Once the ledger has accepted a fully validated record,
                     # retain it for pre-dispatch cleanup before constructing or
@@ -3833,6 +3846,25 @@ class RunLimitController:
             *await self.fork_lineage_budget_limits(session),
             *effective_request_limits,
         )
+
+    async def keep_pending_charges(
+        self, reservations: Iterable[BudgetStepReservation], completions: Iterable[Event]
+    ) -> None:
+        """Remember the calls whose charge the provider settles later.
+
+        It runs before a completion is stored or settled, so nothing has to find the
+        request again after a crash.
+        """
+
+        completions = tuple(completions)
+        for reservation in reservations:
+            await self._pending_charges.keep(
+                limit=reservation.limit,
+                record=reservation.record,
+                pricing=reservation.pricing,
+                provider_name=reservation.registered_provider,
+                completions=completions,
+            )
 
     async def _commit_expected_reconciliation(
         self,
@@ -4967,6 +4999,12 @@ class RunLimitController:
             dispatch_id=dispatch_id,
             request_billing_identity=request_billing_identity,
         )
+        # Every recovered completion names the registered provider.
+        registered_provider = completion_event.payload.get("provider_name")
+        await self.keep_pending_charges(
+            (replace(item, registered_provider=registered_provider) for item in reservations),
+            (completion_event,),
+        )
         prepared_event = self._event_writer.prepare(completion_event)
         reconciliations: list[BudgetReconciliation] = []
         settled_at = self._clock()
@@ -5500,6 +5538,7 @@ class RunLimitController:
         pricing_provider_name: str | None = None,
         may_repeat_requests: bool = False,
         reports_request_charge: bool | None = None,
+        registered_provider: str | None = None,
         execution_profile_fingerprint: str | None = None,
         reservation_identity_guard: BudgetReservationIdentityGuard | None = None,
         before_provider_dispatch: Callable[[], Awaitable[None]] | None = None,
@@ -5598,6 +5637,7 @@ class RunLimitController:
                 environment_name=environment_name,
                 may_repeat_requests=may_repeat_requests,
                 reports_request_charge=reports_request_charge,
+                registered_provider=registered_provider,
                 billing_identity=billing_identity,
                 execution_profile_fingerprint=execution_profile_fingerprint,
                 reservation_identity_guard=identity_guard,
@@ -5922,6 +5962,7 @@ class RunLimitController:
             raise_settlement_failure()
             return
 
+        await self.keep_pending_charges(lifecycle.reservations, completed_events)
         for reservation in list(lifecycle.reservations):
             try:
                 priced_actuals = []
@@ -6020,6 +6061,7 @@ class RunLimitController:
         web_search_calls: int = 0,
         may_repeat_requests: bool = False,
         reports_request_charge: bool | None = None,
+        registered_provider: str | None = None,
     ) -> OperationReservationSetup:
         """Reserve one operation against its limits, or release what it took and say why.
 
@@ -6185,12 +6227,16 @@ class RunLimitController:
             members = tuple(
                 BudgetBatchMember(limit, authority.record) for limit, authority in authorities
             )
-            batch = await self._budget_ledger.reserve_batch(
-                members=members,
-                binding_id=binding.binding_id,
-                binding_authority_digest=binding.authority_digest,
-                binding_allowance=binding.allowance,
-                binding_consumption_id=model_attempt_identity.model_attempt_id,
+            batch = await self._pending_charges.reserve_batch(
+                members,
+                partial(
+                    self._budget_ledger.reserve_batch,
+                    members=members,
+                    binding_id=binding.binding_id,
+                    binding_authority_digest=binding.authority_digest,
+                    binding_allowance=binding.allowance,
+                    binding_consumption_id=model_attempt_identity.model_attempt_id,
+                ),
             )
             if batch.failure is not None:
                 failure = batch.failure
@@ -6212,6 +6258,7 @@ class RunLimitController:
                     record=record,
                     request_billing_identity=copy_billing_identity(expected_billing_identity),
                     pricing=batch_pricing[authority.reservation_id],
+                    registered_provider=registered_provider,
                 )
                 for (limit, authority), record in zip(authorities, batch.records, strict=True)
             ]
@@ -6375,14 +6422,17 @@ class RunLimitController:
                 )
                 ledger_billing_identity = copy_billing_identity(authority.record.billing_identity)
                 try:
-                    if (
+                    plain = (
                         allowance is None
                         and web_search_calls == 0
                         and expected_billing_identity is None
                         and ledger_billing_identity is None
                         and reservation_pricing is None
-                    ):
-                        result = await self._budget_ledger.reserve(
+                    )
+                    result = await self._pending_charges.reserve(
+                        expected_limit,
+                        partial(
+                            self._budget_ledger.reserve,
                             reservation_id=authority.reservation_id,
                             limit=ledger_limit,
                             session_id=session_id,
@@ -6394,23 +6444,17 @@ class RunLimitController:
                             settlement_event_payload=ledger_settlement_event_payload,
                             settlement_fallback=authority.record.settlement_fallback,
                             effective_at=reservation_effective_at,
-                        )
-                    else:
-                        result = await self._budget_ledger.reserve(
-                            reservation_id=authority.reservation_id,
-                            limit=ledger_limit,
-                            session_id=session_id,
-                            agent_name=agent_name,
-                            provider_name=provider_name,
-                            model=model,
-                            model_attempt_identity=ledger_model_attempt_identity,
-                            environment_name=environment_name,
-                            settlement_event_payload=ledger_settlement_event_payload,
-                            settlement_fallback=authority.record.settlement_fallback,
-                            requested_amount=expected_requested_amount,
-                            billing_identity=ledger_billing_identity,
-                            effective_at=reservation_effective_at,
-                        )
+                            **(
+                                {}
+                                if plain
+                                else {
+                                    "requested_amount": expected_requested_amount,
+                                    "billing_identity": ledger_billing_identity,
+                                }
+                            ),
+                        ),
+                        renew=partial(self.renew_reservations, reservations),
+                    )
                 finally:
                     _validate_ledger_limit_unchanged(
                         ledger_limit,
@@ -6443,6 +6487,7 @@ class RunLimitController:
                         record=accepted_record,
                         request_billing_identity=copy_billing_identity(expected_billing_identity),
                         pricing=reservation_pricing,
+                        registered_provider=registered_provider,
                     )
                     # An accepted, validated record must remain reachable by
                     # caller-owned cleanup even if custom event construction or
@@ -6556,6 +6601,7 @@ class RunLimitController:
         completed_reason: str,
         missing_usage_reason: str,
     ) -> BudgetReconciliation:
+        await self.keep_pending_charges((reservation,), model_completed_events)
         priced_actuals = []
         missing: RequestChargeMissing | None = None
         actual_amount = Decimal("0")

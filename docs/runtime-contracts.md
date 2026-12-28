@@ -14241,6 +14241,7 @@ it settled, a conservative settlement included, while that lies inside the limit
 window. A released one counts for nothing, and so does a hold whose lease ran out
 before dispatch: the reads report it as `expired`, and leave releasing it to the next
 reservation. Totals are exact decimals read from one snapshot.
+A call whose charge came after it settled counts at that charge in both.
 
 Limits are never added together, because they can differ in currency and window, and
 a call covered by two limits of one key reserves against both. When no two limits

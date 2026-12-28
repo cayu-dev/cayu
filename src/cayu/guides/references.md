@@ -493,16 +493,35 @@ cap = BudgetLimit.usd(
 - Each call settles at the charge in its answer; zero is a charge. An answer with none,
   with a cost still pending, with one that can't be an amount or in another currency
   settles at the whole reservation. The settlement's `reason` says which it was.
+- A pending charge is corrected later. When a new call would be refused for lack of room,
+  Cayu asks the provider about the limit's pending calls, the oldest first and one at a
+  time, until the new call fits. The budget then counts each at its charge; its settlement
+  stays as written. Nothing asks before that, and nothing on a timer. After a read that
+  fails, that provider isn't asked again until the next refused call.
+- A charge that can't be read counts in full. That is so when the provider will never have
+  it, gives no answer, refuses the key (the one that made the call may be gone), or isn't
+  registered in this process any more. A refused call's `budget.reservation_failed` event
+  says in its `message` how much pending calls hold, and `list_reservations(...)` has "the
+  request charge is still pending" as the `reason` of each call that settled so, also after
+  its charge came. Cayu gives up on no call by itself: it stops counting when the limit's
+  window is over, or at its charge once the provider answers again, for example with a
+  working key. In a limit without a window it counts for good, so there the way out is a
+  higher cap. No command changes what such a call counts for.
 - A request that got no answer in time counts in full too, since it may have been billed.
   When `retry_on_timeout` sends it again, the new request settles at its own charge.
 - A provider that isn't declared is refused before the call. Declare it only where the
-  answers carry a charge, since each call without one uses up its whole reservation.
+  answers carry a charge, or it can be read later, since each call without one uses up its
+  whole reservation.
 - `xai_request_charge` reads xAI's answers; `GatewayProvider(reports_request_charge=True)`
-  is for a Gateway key that has a spending limit of its own. For another service pass a
+  is for the Cayu Gateway. A key with a spending limit of its own has the charge in each
+  answer. Another key's charge is pending at first, and only the Gateway's internal
+  address, where a deployed Agent calls it, gives it later. For another service pass a
   function that takes the completed event's payload (`payload["usage"]` is what the
   service sent) and returns a `RequestCharge` or `None`. A
   provider class of your own sets `reports_request_charge` and puts
-  `RequestCharge(...).payload()` in its completed event under `request_charge`.
+  `RequestCharge(...).payload()` in its completed event under `request_charge`, or
+  `PendingRequestCharge(request_id).payload()` with a `read_request_charge` method that
+  returns the charge, the same pending value, or `None` when there will never be one.
 - With a provider key of your own at OpenRouter, its `cost` is only its fee, so it isn't
   read as the charge.
 - The charge can be more than was reserved. It counts as it is, so size the reservation

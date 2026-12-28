@@ -24,7 +24,12 @@ import httpx
 from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.budgets.billing import BillingIdentity, PricingContext
 from cayu.budgets.pricing import ModelCatalog, PriceBook, default_price_book
-from cayu.budgets.request_charges import gateway_request_charge, with_request_charge
+from cayu.budgets.request_charges import (
+    PendingRequestCharge,
+    RequestCharge,
+    gateway_request_charge,
+    with_request_charge,
+)
 from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
     detach_provider_call_traceback,
@@ -92,6 +97,9 @@ _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "up
 _NOTHING_RAN_GATEWAY_CODES = frozenset(
     {"admission_stale", "capacity_exhausted", "gateway_unavailable"}
 )
+# The key will never read a cost for the request, or the ID can't be one of the Gateway's.
+# The public address has no such route: it answers a 404 with another code.
+_NO_SUCH_REQUEST = frozenset({(404, "request_not_found"), (400, "unsupported_request")})
 # The catalog lookup (prices and served limits) has no run, so it retries under the policy
 # a model step gets when its run sets none: the same attempts, backoff and time budget
 # (`max_retry_elapsed_s`).
@@ -457,10 +465,11 @@ class GatewayProvider(ChatCompletionsProvider):
     The resend is an attempt of its own, not a second request inside this one, because the
     lost request may be billed too: each then has its own budget reservation and events.
 
-    ``reports_request_charge=True`` declares that this key's answers carry what each
-    request cost, as those of a key with a spending limit of its own do. A budget limit
-    with ``BudgetReservation(settle="reported")`` then settles at that. Another key's
-    answers say the cost is pending, and each such call is charged its whole reservation.
+    ``reports_request_charge=True`` declares that this Gateway says what each request
+    cost, so a budget limit with ``BudgetReservation(settle="reported")`` takes it. A key
+    with a spending limit of its own has the cost in each answer. Another key's answers say
+    it is pending: the call counts at its whole reservation until ``read_request_charge``
+    reads the cost, which only the Gateway's internal address answers.
     """
 
     supports_native_structured_output = True
@@ -710,7 +719,7 @@ class GatewayProvider(ChatCompletionsProvider):
 
     @detach_provider_call_traceback
     async def _read(self, path: str, *, timeout_s: float | None = None) -> dict[str, Any]:
-        failure_status = retry_after_s = None
+        failure_status = failure_code = retry_after_s = None
         retryable = False
         cancellation = None
         try:
@@ -725,8 +734,9 @@ class GatewayProvider(ChatCompletionsProvider):
                 exc, provider_label="Gateway", credential_values=(self.api_key,)
             )
         except ModelProviderError as exc:
-            failure_status, retryable, retry_after_s = (
+            failure_status, failure_code, retryable, retry_after_s = (
                 exc.status_code,
+                exc.error_code,
                 exc.retryable,
                 exc.retry_after_s,
             )
@@ -743,6 +753,7 @@ class GatewayProvider(ChatCompletionsProvider):
             "Gateway lookup failed.",
             provider=self.name,
             status_code=failure_status,
+            error_code=failure_code,
             retryable=retryable,
             retry_after_s=retry_after_s,
         ) from None
@@ -760,6 +771,19 @@ class GatewayProvider(ChatCompletionsProvider):
                 "Gateway generation identity mismatch.", provider=self.name, retryable=False
             )
         return data
+
+    async def read_request_charge(
+        self, request_id: str
+    ) -> RequestCharge | PendingRequestCharge | None:
+        """What the Gateway charged for one of this key's requests."""
+
+        try:
+            generation = await self.get_generation(request_id)
+        except ModelProviderError as exc:
+            if (exc.status_code, exc.error_code) in _NO_SUCH_REQUEST:
+                return None
+            raise
+        return gateway_request_charge(generation)
 
     @detach_provider_call_traceback
     async def get_models(self) -> list[dict[str, Any]]:
@@ -1104,6 +1128,7 @@ async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.
         code = _gateway_code(decoded["error"])
         if code is not None:
             retryable = decoded["error"].get("retryable")
+            failure.error_code = code
     verdict = server_retry_verdict(should_retry_header(response), retryable)
     if verdict is not None:
         failure.retryable = verdict

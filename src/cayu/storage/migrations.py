@@ -57,6 +57,7 @@ from cayu.storage._notice_schema import (
     NOTICE_TEXT_AUDIENCE_REVISION,
 )
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
+from cayu.storage._request_charge_schema import REQUEST_CHARGE_REVISION
 from cayu.storage._schema_errors import SchemaError
 from cayu.storage._session_list_index_schema import (
     ENVIRONMENT_ACTIVITY_INDEX_REVISION,
@@ -986,6 +987,15 @@ REVISIONS: tuple[Revision, ...] = (
     # an erased proposal. The floor stays at revision 161's. Knowledge stores require it.
     Revision(
         revision=KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_budget_request_charges keeps the calls whose charge a provider settles after its
+    # answer, and the charge once it is read. A table of its own: older binaries never read
+    # it and count such a call in full, as its settlement says. The floor stays at revision
+    # 161's. Budget ledgers require it.
+    Revision(
+        revision=REQUEST_CHARGE_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

@@ -100,6 +100,10 @@ from cayu.storage._redundant_index_schema import (
     POSTGRES_REDUNDANT_INDEX_DDL,
     REDUNDANT_INDEX_REVISION,
 )
+from cayu.storage._request_charge_schema import (
+    POSTGRES_REQUEST_CHARGE_DDL,
+    REQUEST_CHARGE_REVISION,
+)
 from cayu.storage._retention_schema import POSTGRES_RETENTION_AUDIT_DDL
 from cayu.storage._session_closure_sql import POSTGRES_TASK_CLOSURE_GUARD_DDL
 from cayu.storage._session_execution import POSTGRES_EXECUTION_DDL
@@ -1179,6 +1183,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     EVENT_WATCHER_QUERY_REVISION: POSTGRES_EVENT_WATCHER_QUERY_DDL,
     # Each occurrence of a notice that a later one replaced.
     EARLIER_NOTICES_REVISION: POSTGRES_EARLIER_NOTICES_DDL,
+    # The calls whose charge a provider settles after its answer.
+    REQUEST_CHARGE_REVISION: POSTGRES_REQUEST_CHARGE_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),

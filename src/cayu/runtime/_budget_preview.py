@@ -37,9 +37,10 @@ async def first_step_refusal(
     is the name its session would get.
 
     It asks with the run's own functions: what each limit's window cost so far, and what the
-    step reserves on top of what the ledger already counts. It only reads, so it holds
-    nothing for the run, which can still be refused itself. What can't be told without a
-    session, such as a price that can't be read, is left to the run too.
+    step reserves on top of what the ledger already counts. Like a reservation, it asks what
+    earlier calls were charged when there is no room. It
+    holds nothing for the run, which can still be refused itself. What can't be told without
+    a session, such as a price that can't be read, is left to the run too.
     """
 
     try:
@@ -94,7 +95,7 @@ async def first_step_refusal(
             )
         except ValueError:
             continue
-        held = await controller.held_against(limit)
+        held = await controller.held_against(limit, amount)
         if held is not None and held + amount > limit.max_estimated_cost:
             return (
                 f"{held} of {limit.max_estimated_cost} {limit.currency} is used or held, and "

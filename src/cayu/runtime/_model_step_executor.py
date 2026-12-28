@@ -1650,7 +1650,7 @@ class ModelStepExecutor:
         initial_model_attempt_identity: ModelAttemptIdentity | None,
         retry_policy: RetryPolicy,
         transcript_cursor_before_request: int,
-        record_model_completion: Callable[[Event], Event],
+        record_model_completion: Callable[[Event], Awaitable[Event]],
         record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         prepare_provider_dispatch: Callable[
             [ModelAttemptIdentity],
@@ -4471,12 +4471,16 @@ class ModelStepRun:
                 next_dispatch_ordinal = dispatch_ordinal + 1
                 return dispatch
 
-        def record_model_completion(event: Event) -> Event:
-            return lifecycle.record_model_completion(
+        async def record_model_completion(event: Event) -> Event:
+            completion = lifecycle.record_model_completion(
                 event,
                 prepare_event=self._executor._event_writer.prepare,
                 settled_at=controller.budget_settlement_time(),
             )
+            await controller.keep_pending_charges(
+                lifecycle.dispatches[-1].reservations, (completion,)
+            )
+            return completion
 
         flow_outcome: ModelStepFlowOutcome | None = None
         model_step_events = self._run_with_context_overflow_recovery(
@@ -4707,7 +4711,7 @@ class ModelStepRun:
         model_step_identity: ModelStepIdentity,
         initial_model_attempt_identity: ModelAttemptIdentity,
         transcript_cursor_before_request: int,
-        record_model_completion: Callable[[Event], Event],
+        record_model_completion: Callable[[Event], Awaitable[Event]],
         record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         settle_provider_dispatch: Callable[[], Awaitable[tuple[list[Event], Exception | None]]],
         prepare_provider_dispatch: Callable[

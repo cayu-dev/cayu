@@ -42,6 +42,7 @@ _TABLES = (
     "cayu_knowledge_index_readiness_current",
     "cayu_knowledge_index_readiness_events",
     "cayu_budget_settlements",
+    "cayu_budget_request_charges",
     "cayu_budget_reservations",
     "cayu_task_terminalization_receipts",
     "cayu_completion_decision_application_receipts",

@@ -568,7 +568,7 @@ def test_model_step_executor_retries_synchronous_stream_construction_failure() -
         async def refresh_live_model_semantics() -> None:
             return None
 
-        def record_model_completion(event: Event) -> Event:
+        async def record_model_completion(event: Event) -> Event:
             completed_events.append(event)
             return event
 

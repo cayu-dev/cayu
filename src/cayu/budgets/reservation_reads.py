@@ -109,7 +109,8 @@ class BudgetReservationPage(BaseModel):
 
 
 class ReservationRows(NamedTuple):
-    rows: Sequence[tuple[BudgetReservationRecord, BudgetSettlementKind | None]]
+    #: Each with what charges read since its settlement change in the amount.
+    rows: Sequence[tuple[BudgetReservationRecord, BudgetSettlementKind | None, Decimal]]
     #: The instants the ledger judges windows and leases by.
     accounting_now: datetime
     lease_now: datetime
@@ -183,10 +184,14 @@ def reservation_page(
 ) -> BudgetReservationPage:
     expired_before = _expired_before(read.lease_now, ttl_seconds)
     entries = []
-    for record, settlement_kind in read.rows[:limit]:
+    for record, settlement_kind, correction in read.rows[:limit]:
         since, until = record.window.bounds(now=read.accounting_now)
         share, amount = _reservation_share(
-            record, since=since, until=until, expired_before=expired_before
+            record,
+            since=since,
+            until=until,
+            expired_before=expired_before,
+            correction=correction,
         )
         entries.append(
             BudgetReservationEntry(

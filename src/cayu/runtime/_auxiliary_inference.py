@@ -26,7 +26,11 @@ from cayu.budgets.base import (
 )
 from cayu.budgets.billing import BillingIdentity, copy_billing_identity, resolved_billing_identity
 from cayu.budgets.binding import BudgetBinding, copy_budget_binding
-from cayu.budgets.request_charges import REQUEST_CHARGE_KEY, request_charge_from_payload
+from cayu.budgets.request_charges import (
+    REQUEST_CHARGE_KEY,
+    pending_request_charge,
+    request_charge_from_payload,
+)
 from cayu.budgets.usage import normalize_usage_metrics, usage_metrics_payload
 from cayu.deadlines import ExecutionDeadline, execution_deadline_scope, expired_execution_deadline
 from cayu.events import (
@@ -567,6 +571,7 @@ class AuxiliaryInferenceOwner:
             billing_identity=billing_identity,
             may_repeat_requests=provider.may_repeat_requests,
             reports_request_charge=provider.reports_request_charge,
+            registered_provider=binding.provider_name,
             binding=budget_binding,
             rejection_release_reason="Auxiliary inference admission was rejected before dispatch.",
             accepted_record_error="Auxiliary inference reservation lost its durable identity.",
@@ -942,7 +947,9 @@ class AuxiliaryInferenceOwner:
                                 terminal_seen = True
                                 payload = event.payload if type(event.payload) is dict else {}
                                 raw_usage = payload.get("usage")
-                                charge = request_charge_from_payload(payload)
+                                charge = request_charge_from_payload(
+                                    payload
+                                ) or pending_request_charge(payload)
                                 metrics = normalize_usage_metrics(
                                     provider_name=provider.billing_provider_name
                                     or binding.provider_name,
@@ -1115,6 +1122,7 @@ class AuxiliaryInferenceOwner:
                 event = event_with_runtime_nested_payload_authority(
                     event, *AUXILIARY_ATTRIBUTION_AUTHORITY_PATHS
                 )
+                await self._run_limit_controller.keep_pending_charges(reservations, (event,))
                 publication = self.prepare_terminal(
                     stage=stage, event=event, reservations=reservations
                 )

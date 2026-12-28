@@ -379,7 +379,7 @@ class LiveModelAttempt:
         retry_policy: RetryPolicy,
         model_attempt_identity: ModelAttemptIdentity,
         transcript_cursor_before_request: int,
-        record_model_completion: Callable[[Event], Event],
+        record_model_completion: Callable[[Event], Awaitable[Event]],
         record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         before_provider_dispatch: Callable[[ModelAttemptIdentity], Awaitable[None]],
         validate_live_model_semantics: Callable[[], None],
@@ -1323,7 +1323,7 @@ class LiveModelAttempt:
                         )
                         yield await self._event_writer.emit(delta_event), None
                     if model_completion_publisher is None:
-                        completion_event = record_model_completion(completion_event)
+                        completion_event = await record_model_completion(completion_event)
                         yield await self._event_writer.emit(completion_event), None
                     if completion_terminal_error is not None:
                         break
@@ -2172,7 +2172,7 @@ class LiveModelAttempt:
                     transcript_cursor=completion_dispatch.stage.source_transcript_cursor,
                 )
             )
-            publication_event = record_model_completion(publication_event)
+            publication_event = await record_model_completion(publication_event)
             publication_request = ModelCompletionPublicationRequest(
                 dispatch=completion_dispatch,
                 assistant_step_result=durable_step_result,

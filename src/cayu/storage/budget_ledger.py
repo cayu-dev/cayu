@@ -24,6 +24,7 @@ from cayu.budgets._batch import (
     stamp_batch,
 )
 from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
+from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge, correction
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
     BudgetBindingAllowanceExhausted,
@@ -46,6 +47,7 @@ from cayu.budgets.base import (
     _CountedReservations,
     _EffectiveBudgetLimit,
     _ensure_effective_budget_limit,
+    _exact_sum,
     _expired_before,
     _expired_reservation_reason,
     _limit_at_stored_amount,
@@ -71,13 +73,21 @@ from cayu.execution_units import (
     copy_model_attempt_identity,
 )
 from cayu.storage._budget_amount_schema import (
-    BUDGET_AMOUNT_REVISION,
     DELETE_SQL,
     INSERT_SQL,
     READ_SQL,
     stored_answer,
 )
 from cayu.storage._phase_timing import TimedStoreLock
+from cayu.storage._request_charge_schema import (
+    CHARGES_SQL,
+    ESTIMATED_SQL,
+    KEEP_SQL,
+    OLDEST_FIRST_SQL,
+    PENDING_SQL,
+    REQUEST_CHARGE_REVISION,
+    SETTLE_SQL,
+)
 from cayu.storage.targets import require_sqlite_store_allowed
 
 from . import _sqlite_connection as sqlite_connection
@@ -85,7 +95,11 @@ from . import _sqlite_records as sqlite_records
 from . import _sqlite_support as sqlite_support
 from . import migrations as schema
 
-_SQLITE_MIN_REQUIRED_REVISION = BUDGET_AMOUNT_REVISION
+#: The bounds of a limit's window on when a call was settled.
+_WINDOW_SQL = (
+    "AND (? IS NULL OR reservation.updated_at >= ?) AND (? IS NULL OR reservation.updated_at < ?)"
+)
+_SQLITE_MIN_REQUIRED_REVISION = REQUEST_CHARGE_REVISION
 _RECORD_COLUMNS = """
     reservation_id, budget_limit_id, model_step_id, model_attempt_id,
     scope, budget_key, budget_window, currency, session_id,
@@ -111,6 +125,7 @@ class SQLiteBudgetLedger(BudgetLedger):
 
     _producer_budget_readback_version = 1
     _reads_managed_amounts = True
+    _keeps_pending_charges = True
 
     def __init__(
         self,
@@ -802,6 +817,58 @@ class SQLiteBudgetLedger(BudgetLedger):
                 self._connection.rollback()
                 raise
 
+    async def _keep_pending_charge(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        provider_name: str,
+        counted_amount: Decimal,
+        estimated_amount: Decimal | None,
+    ) -> None:
+        async with self._lock:
+            with sqlite_connection._transaction(self._connection):
+                self._connection.execute(
+                    KEEP_SQL,
+                    (
+                        request_id,
+                        provider_name,
+                        str(counted_amount),
+                        None if estimated_amount is None else str(estimated_amount),
+                        reservation_id,
+                    ),
+                )
+
+    async def _charges_in_window(
+        self, limit: _EffectiveBudgetLimit, select: str, order: str = ""
+    ) -> list[sqlite3.Row]:
+        async with self._lock:
+            since, until = limit.window.bounds(now=self._clock())
+            cutoff = sqlite_records.format_optional_datetime(since)
+            upper_cutoff = sqlite_records.format_optional_datetime(until)
+            return self._connection.execute(
+                f"{select} {_WINDOW_SQL} {order}",
+                (limit.budget_limit_id, cutoff, cutoff, upper_cutoff, upper_cutoff),
+            ).fetchall()
+
+    async def _pending_charges(self, limit: _EffectiveBudgetLimit) -> tuple[PendingCharge, ...]:
+        rows = await self._charges_in_window(limit, PENDING_SQL, OLDEST_FIRST_SQL)
+        return tuple(PendingCharge(row[0], row[1], row[2], Decimal(row[3])) for row in rows)
+
+    async def _estimate_correction(self, limit: _EffectiveBudgetLimit) -> Decimal:
+        rows = await self._charges_in_window(limit, ESTIMATED_SQL)
+        return correction((Decimal(row[0]), Decimal(row[1])) for row in rows)
+
+    async def _settle_pending_charge(
+        self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
+    ) -> None:
+        async with self._lock:
+            read_at = sqlite_records.format_datetime(self._clock())
+            with sqlite_connection._transaction(self._connection):
+                self._connection.execute(
+                    SETTLE_SQL, (str(amount), outcome, read_at, reservation_id, request_id)
+                )
+
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
         async with self._lock:
@@ -917,8 +984,27 @@ class SQLiteBudgetLedger(BudgetLedger):
                     """,
                     (*parameters, query.limit + 1),
                 ).fetchall()
+                charges: dict[str, list[tuple[Decimal, Decimal]]] = {}
+                for reservation_id, held, charged in connection.execute(
+                    f"""
+                    SELECT reservation_id, counted_amount, charged_amount
+                    FROM cayu_budget_request_charges
+                    WHERE charged_amount IS NOT NULL
+                      AND reservation_id IN ({", ".join("?" * len(rows))})
+                    """,
+                    [row["reservation_id"] for row in rows],
+                ):
+                    amounts = (Decimal(held), Decimal(charged))
+                    charges.setdefault(reservation_id, []).append(amounts)
             return ReservationRows(
-                [(self._record_from_row(row), row["settlement_kind"]) for row in rows],
+                [
+                    (
+                        self._record_from_row(row),
+                        row["settlement_kind"],
+                        correction(charges.get(row["reservation_id"], ())),
+                    )
+                    for row in rows
+                ],
                 accounting_now=now,
                 lease_now=now,
             )
@@ -1126,6 +1212,27 @@ class SQLiteBudgetLedger(BudgetLedger):
                     expired += Decimal(row["reserved_amount"])
                 else:
                     reserved += Decimal(row["reserved_amount"])
+            charges = self._connection.execute(
+                f"""
+                SELECT charge.counted_amount, charge.charged_amount {CHARGES_SQL}
+                  AND charge.charged_amount IS NOT NULL
+                  {_WINDOW_SQL}
+                  AND (? IS NULL OR (reservation.budget_window = ? AND reservation.currency = ?))
+                """,
+                (
+                    budget_limit_id,
+                    cutoff,
+                    cutoff,
+                    upper_cutoff,
+                    upper_cutoff,
+                    recorded_window,
+                    recorded_window,
+                    recorded_currency,
+                ),
+            )
+            settled = _exact_sum(
+                (settled, correction((Decimal(row[0]), Decimal(row[1])) for row in charges))
+            )
         return _CountedReservations(settled=settled, reserved=reserved, expired=expired)
 
     def _reap_expired_unlocked(

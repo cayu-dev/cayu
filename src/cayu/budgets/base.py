@@ -46,6 +46,13 @@ from cayu.budgets._managed_amounts import (
     holding_answer,
     kept_answers,
 )
+from cayu.budgets._pending_charges import (
+    ChargeOutcome,
+    KeptCharge,
+    PendingCharge,
+    correction,
+    kept_correction,
+)
 from cayu.budgets._price_book_identity import price_book_for_identity
 from cayu.budgets.billing import (
     UNRESOLVED_BILLING_IDENTITY,
@@ -73,7 +80,11 @@ from cayu.budgets.pricing import (
     resolve_price_book,
     session_cost_totals,
 )
-from cayu.budgets.request_charges import reported_amount, request_charge_from_payload
+from cayu.budgets.request_charges import (
+    pending_request_charge,
+    reported_amount,
+    request_charge_from_payload,
+)
 from cayu.budgets.usage import ModelCompletionPurpose
 from cayu.events import (
     Event,
@@ -2194,6 +2205,44 @@ class BudgetLedger(ABC):
         """
         raise NotImplementedError("This ledger does not qualify atomic batch reservation.")
 
+    # Set by a class whose own ``reserve`` counts a charge it was given later.
+    _keeps_pending_charges = False
+
+    async def _keep_pending_charge(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        provider_name: str,
+        counted_amount: Decimal,
+        estimated_amount: Decimal | None,
+    ) -> None:
+        """Remember a call whose charge is pending, before it settles at ``counted_amount``.
+
+        Keeping one again changes nothing.
+        """
+
+        raise NotImplementedError("This BudgetLedger does not keep pending charges.")
+
+    async def _pending_charges(self, limit: _EffectiveBudgetLimit) -> tuple[PendingCharge, ...]:
+        """The settled calls in the limit's current window without a charge, oldest first."""
+
+        raise NotImplementedError("This BudgetLedger does not keep pending charges.")
+
+    async def _settle_pending_charge(
+        self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
+    ) -> None:
+        """Count a call at ``amount`` from now on. The first answer stays."""
+
+        raise NotImplementedError("This BudgetLedger does not keep pending charges.")
+
+    async def _estimate_correction(self, limit: _EffectiveBudgetLimit) -> Decimal:
+        """What to add to a total of estimates over the limit's current window, so that each
+        call counts there as in ``total_reservations`` once its charge is no longer pending.
+        """
+
+        raise NotImplementedError("This BudgetLedger does not keep pending charges.")
+
     async def register_budget_binding(
         self,
         *,
@@ -2738,6 +2787,7 @@ class InMemoryBudgetLedger(BudgetLedger):
 
     _producer_budget_readback_version = 1
     _reads_managed_amounts = True
+    _keeps_pending_charges = True
 
     def __init__(
         self,
@@ -2750,6 +2800,8 @@ class InMemoryBudgetLedger(BudgetLedger):
         # The latest amount given for a managed limit, by application and limit.
         self._managed_amounts: dict[tuple[str, str], tuple[ManagedAmountAnswer, ...]] = {}
         self._settlements: dict[str, BudgetSettlementRecord] = {}
+        # A settled call's requests whose charge came, or comes, after its answer.
+        self._charges: dict[str, dict[str, KeptCharge]] = {}
         self._lock = asyncio.Lock()
         self._clock = utc_clock(clock)
         self._reservation_ttl_seconds = _validate_reservation_ttl(reservation_ttl_seconds)
@@ -2831,7 +2883,12 @@ class InMemoryBudgetLedger(BudgetLedger):
             )
             for member in members:
                 self._reap_expired_unlocked(now, limit=member.limit)
-                used = _ledger_used_amount(self._records.values(), limit=member.limit, now=now)
+                used = _ledger_used_amount(
+                    self._records.values(),
+                    limit=member.limit,
+                    now=now,
+                    kept_charges=self._charges,
+                )
                 failure = batch_failure(
                     member,
                     used,
@@ -2928,6 +2985,7 @@ class InMemoryBudgetLedger(BudgetLedger):
                 self._records.values(),
                 limit=limit,
                 now=now,
+                kept_charges=self._charges,
             )
             projected = current + request
             limit = self._at_stored_amount_unlocked(limit, now)
@@ -3159,6 +3217,67 @@ class InMemoryBudgetLedger(BudgetLedger):
             self._records[reservation_id] = released
             return reconciliation.model_copy(deep=True)
 
+    async def _keep_pending_charge(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        provider_name: str,
+        counted_amount: Decimal,
+        estimated_amount: Decimal | None,
+    ) -> None:
+        async with self._lock:
+            if reservation_id in self._records:
+                kept = self._charges.setdefault(reservation_id, {})
+                kept.setdefault(
+                    request_id, KeptCharge(provider_name, counted_amount, estimated_amount)
+                )
+
+    def _kept_charges_unlocked(
+        self, limit: _EffectiveBudgetLimit
+    ) -> Iterable[tuple[str, str, KeptCharge]]:
+        """The kept charges in the limit's current window, the oldest call first."""
+
+        since, until = limit.window.bounds(now=self._clock())
+        records = sorted(
+            (
+                record
+                for record in map(self._records.__getitem__, self._charges)
+                if _reservation_matches_limit(record, limit)
+                and _reservation_share(record, since=since, until=until, expired_before=None)[0]
+                == "settled"
+            ),
+            key=lambda record: (record.created_at, record.reservation_id),
+        )
+        for record in records:
+            for request_id, kept in sorted(self._charges[record.reservation_id].items()):
+                yield record.reservation_id, request_id, kept
+
+    async def _pending_charges(self, limit: _EffectiveBudgetLimit) -> tuple[PendingCharge, ...]:
+        async with self._lock:
+            return tuple(
+                PendingCharge(reservation_id, request_id, kept.provider_name, kept.counted_amount)
+                for reservation_id, request_id, kept in self._kept_charges_unlocked(limit)
+                if kept.charged_amount is None
+            )
+
+    async def _estimate_correction(self, limit: _EffectiveBudgetLimit) -> Decimal:
+        async with self._lock:
+            return correction(
+                (kept.estimated_amount, kept.charged_amount)
+                for _, _, kept in self._kept_charges_unlocked(limit)
+                if kept.estimated_amount is not None
+            )
+
+    async def _settle_pending_charge(
+        self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
+    ) -> None:
+        async with self._lock:
+            kept = self._charges.get(reservation_id, {}).get(request_id)
+            if kept is not None and kept.charged_amount is None:
+                kept.charged_amount = amount
+                kept.outcome = outcome
+
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
         async with self._lock:
@@ -3203,6 +3322,7 @@ class InMemoryBudgetLedger(BudgetLedger):
                     window=records[0].window,
                     now=now,
                     expired_before=_expired_before(now, self._reservation_ttl_seconds),
+                    kept_charges=self._charges,
                 )
                 for limit, records in by_limit.items()
             }
@@ -3235,7 +3355,8 @@ class InMemoryBudgetLedger(BudgetLedger):
             for record in records:
                 settled = self._settlements.get(budget_settlement_id(record.reservation_id))
                 kind = None if settled is None else settled.settlement_kind
-                rows.append((record.model_copy(deep=True), kind))
+                changed = kept_correction(self._charges.get(record.reservation_id))
+                rows.append((record.model_copy(deep=True), kind, changed))
             return ReservationRows(rows, accounting_now=now, lease_now=now)
 
     async def list_pending_settlements(
@@ -4865,11 +4986,13 @@ def budget_actual_cost_for_event(
     if settles_at_reported_charge(limit):
         amount = reported_amount(event.payload, limit.currency)
         if amount is None:
-            raise RequestChargeMissing(
-                "no request charge was reported; charged reserved amount"
-                if request_charge_from_payload(event.payload) is None
-                else "the reported charge is in another currency; charged reserved amount"
-            )
+            if request_charge_from_payload(event.payload) is not None:
+                why = "the reported charge is in another currency"
+            elif pending_request_charge(event.payload) is not None:
+                why = "the request charge is still pending"
+            else:
+                why = "no request charge was reported"
+            raise RequestChargeMissing(f"{why}; charged reserved amount")
         return _BudgetActualCost(amount, None)
     summary = estimate_session_cost(
         session_id=_budget_summary_id(limit),
@@ -4955,8 +5078,9 @@ def _budget_reservation_amount(
             f"Budget limit settles at the provider's reported charge, and {provider_name} is "
             "not declared to report one. Declare it on the provider: request_charge=... on "
             "ChatCompletionsProvider, reports_request_charge=True on GatewayProvider or on "
-            "a provider of your own. Declare it only where every answer carries its charge: "
-            "each call without one is charged its whole reservation."
+            "a provider of your own. Declare it only where every answer carries its charge, "
+            "or the charge can be read later: each call without one is charged its whole "
+            "reservation."
         )
     reserved_input_tokens = (
         reservation.max_input_tokens
@@ -5098,8 +5222,11 @@ def _reservation_share(
     since: datetime | None,
     until: datetime | None,
     expired_before: datetime | None,
+    correction: Decimal = Decimal("0"),
 ) -> tuple[Literal["settled", "reserved", "expired", "none"], Decimal]:
     """How one reservation counts against its limit, and for how much.
+
+    ``correction`` is what charges read since its settlement change in that amount.
 
     The SQL ledgers apply the same rule in ``_counted_reservations``. ``expired_before``
     is ``None`` where expired holds were already released, as admission does first.
@@ -5119,7 +5246,7 @@ def _reservation_share(
         or (until is not None and record.updated_at >= until)
     ):
         return "none", Decimal("0")
-    return "settled", record.actual_amount or Decimal("0")
+    return "settled", _exact_sum((record.actual_amount or Decimal("0"), correction))
 
 
 def _counted_reservations(
@@ -5128,13 +5255,18 @@ def _counted_reservations(
     window: BudgetWindow,
     now: datetime | None,
     expired_before: datetime | None = None,
+    kept_charges: Mapping[str, Mapping[str, KeptCharge]] | None = None,
 ) -> _CountedReservations:
     since, until = window.bounds(now=now)
     totals = dict.fromkeys(("settled", "reserved", "expired", "none"), Decimal("0"))
     with localcontext(prec=MAX_PREC):
         for record in records:
             share, amount = _reservation_share(
-                record, since=since, until=until, expired_before=expired_before
+                record,
+                since=since,
+                until=until,
+                expired_before=expired_before,
+                correction=kept_correction((kept_charges or {}).get(record.reservation_id)),
             )
             totals[share] += amount
     return _CountedReservations(totals["settled"], totals["reserved"], totals["expired"])
@@ -5157,11 +5289,13 @@ def _ledger_used_amount(
     *,
     limit: _EffectiveBudgetLimit,
     now: datetime | None = None,
+    kept_charges: Mapping[str, Mapping[str, KeptCharge]] | None = None,
 ) -> Decimal:
     return _counted_reservations(
         (record for record in records if _reservation_matches_limit(record, limit)),
         window=limit.window,
         now=now,
+        kept_charges=kept_charges,
     ).used
 
 

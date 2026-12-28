@@ -90,6 +90,10 @@ from cayu.storage._participant_bindings_schema import SQLITE_PARTICIPANT_BINDING
 from cayu.storage._pending_action_counts_sql import SQLITE_PENDING_ACTION_COUNTS_INDEX_DDL
 from cayu.storage._product_operation_schema import SQLITE_PRODUCT_OPERATION_DDL
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
+from cayu.storage._request_charge_schema import (
+    REQUEST_CHARGE_REVISION,
+    SQLITE_REQUEST_CHARGE_DDL,
+)
 from cayu.storage._retention_schema import SQLITE_RETENTION_AUDIT_DDL
 from cayu.storage._session_execution import SQLITE_EXECUTION_DDL
 from cayu.storage._session_list_index_schema import (
@@ -958,6 +962,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     EVENT_WATCHER_QUERY_REVISION: "",
     # Each occurrence of a notice that a later one replaced.
     EARLIER_NOTICES_REVISION: SQLITE_EARLIER_NOTICES_DDL,
+    # The calls whose charge a provider settles after its answer.
+    REQUEST_CHARGE_REVISION: SQLITE_REQUEST_CHARGE_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",

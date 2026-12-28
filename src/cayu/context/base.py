@@ -50,7 +50,11 @@ from cayu.artifacts.attachments import (
     file_attachment_from_payload,
 )
 from cayu.budgets.billing import BillingIdentity
-from cayu.budgets.request_charges import REQUEST_CHARGE_KEY, request_charge_from_payload
+from cayu.budgets.request_charges import (
+    REQUEST_CHARGE_KEY,
+    pending_request_charge,
+    request_charge_from_payload,
+)
 from cayu.budgets.usage import (
     ModelCompletionPurpose,
     UsageMetrics,
@@ -1437,7 +1441,7 @@ def sanitize_context_compaction_telemetry(
         payload["purpose"] = ModelCompletionPurpose.CONTEXT_COMPACTION.value
         if billing_identity is not None:
             payload["billing_identity"] = billing_identity.model_dump(mode="json")
-        charge = request_charge_from_payload(source)
+        charge = request_charge_from_payload(source) or pending_request_charge(source)
         if charge is not None:
             payload[REQUEST_CHARGE_KEY] = charge.payload()
         raw_usage, invalid_raw_usage = _compaction_raw_usage(source.get("usage"))

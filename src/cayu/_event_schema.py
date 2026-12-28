@@ -1378,7 +1378,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
             | _MODEL_BILLING_IDENTITY_NESTED_PATHS
             | _MODEL_BUDGET_SETTLEMENT_NESTED_PATHS
             | {("retry_decision", key) for key in RetryDecision.model_fields}
-            | {("request_charge", "amount"), ("request_charge", "currency")}
+            | {("request_charge", key) for key in ("amount", "currency", "request_id")}
         ),
         nested_authority_paths=(
             auxiliary_start.nested_authority_paths | _MODEL_BUDGET_SETTLEMENT_AUTHORITY_PATHS
@@ -1547,6 +1547,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
                 ("step_classification", "reason"),
                 ("request_charge", "amount"),
                 ("request_charge", "currency"),
+                ("request_charge", "request_id"),
             }
         ),
         authority_keys=_MODEL_EXECUTION_AUTHORITY_KEYS,
