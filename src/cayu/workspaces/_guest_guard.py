@@ -484,8 +484,9 @@ def workspace_source_lock(root_fd, exclusive):
         os.close(lock_fd)
 
 
-def _temporary_name(name):
-    return "." + name + ".cayu-" + os.urandom(12).hex()
+def _temporary_name():
+    # A long name leaves no room for more.
+    return ".cayu-" + os.urandom(12).hex()
 
 
 def create_guarded_regular_atomic(name, dir_fd, content):
@@ -496,7 +497,7 @@ def create_guarded_regular_atomic(name, dir_fd, content):
             raise
     else:
         raise GuardPathError("exists")
-    temp_name = _temporary_name(name)
+    temp_name = _temporary_name()
     temp_fd = None
     try:
         temp_fd = os.open(
@@ -553,7 +554,7 @@ def replace_guarded_regular_if_revision(name, dir_fd, content, expected_revision
     revision, digest, size, mode = _conditional_snapshot(name, dir_fd)
     if revision != expected_revision:
         return None, revision
-    temp_name = _temporary_name(name)
+    temp_name = _temporary_name()
     temp_fd = None
     try:
         temp_fd = os.open(

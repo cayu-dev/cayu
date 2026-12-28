@@ -710,13 +710,13 @@ def test_a_refused_change_is_answered_however_the_pass_ends(tmp_path: Path, end:
 
     async def steps() -> None:
         async def refused(change: Callable[[], Awaitable[Any]]) -> Any:
+            source.write_text("")
             if end == "excluded":
                 raise WorkspacePathExcludedError("left out")
             passes[0].cancel()
             await asyncio.sleep(0)
             return await change()
 
-        source.write_text("")
         ours.write_text("")
         _stop_the_first_change(run.source, refused)
         passes = [asyncio.create_task(run.running._copy_back_while_bound(run.bound))]
@@ -758,7 +758,7 @@ def test_checking_a_file_sent_before_holds_no_copy_of_it(
 @pytest.mark.parametrize("size", [100, 300], ids=["one-read", "larger-than-one-read"])
 @pytest.mark.parametrize("mode", [0o644, 0o755], ids=["same-mode", "other-mode"])
 @pytest.mark.parametrize("elsewhere", [False, True], ids=["same-process", "another-process"])
-def test_a_file_that_was_there_all_along_is_never_the_runs_to_delete(
+def test_a_file_that_was_there_already_is_never_the_runs_to_delete(
     tmp_path: Path, policy: str, size: int, mode: int, elsewhere: bool
 ) -> None:
     """The run made the very same file, and nothing was ever written."""
@@ -779,13 +779,22 @@ def test_a_file_that_was_there_all_along_is_never_the_runs_to_delete(
         default_read_limit_bytes=128,
     )
     theirs = run.source_root / "build.sh"
-    theirs.write_text("x" * size)
-    theirs.chmod(mode)
+
+    def there() -> None:
+        theirs.write_text("x" * size)
+        theirs.chmod(mode)
+
+    async def lost(change: Callable[[], Awaitable[Any]]) -> Any:
+        there()
+        raise OSError("lost before it arrived")
+
+    if policy != "require_revision":
+        there()  # That policy looks for it before it sends anything.
 
     async def steps() -> None:
         (run.target_root / "build.sh").write_text("x" * size)
         (run.target_root / "build.sh").chmod(0o644)
-        _stop_the_first_change(run.source, _before)
+        _stop_the_first_change(run.source, lost)
         assert "'build.sh'" in _said(await run.copy_back())
         if elsewhere:
             await run.go_on_elsewhere()
@@ -845,6 +854,166 @@ def test_a_file_that_cant_be_read_whole_stays_unsettled(
         monkeypatch.undo()
         assert await run.copy_back() is None
         assert (run.source_root / "m.txt").read_text() == "given\n"
+
+    _run(run, steps)
+
+
+def _in_the_way(source: Path, what: str) -> str:
+    """Puts something of somebody else's where the run writes ``d/new.txt``."""
+
+    if what == "file-above":
+        (source / "d").write_text("theirs\n")
+        return "d"
+    (source / "d").mkdir()
+    if what == "link":
+        (source / "d/new.txt").symlink_to("../a.txt")
+    elif what == "folder":
+        (source / "d/new.txt").mkdir()
+        (source / "d/new.txt/theirs.txt").write_text("theirs\n")
+        return "d/new.txt/theirs.txt"
+    elif what == "empty-folder":
+        (source / "d/new.txt").mkdir()
+    else:
+        (source / "d/new.txt").write_text("theirs\n")
+    return "d/new.txt"
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("what", ["file-above", "link", "folder", "empty-folder", "file"])
+@pytest.mark.parametrize("sandbox", [False, True], ids=["folder", "sandbox"])
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["same-process", "another-process"])
+def test_what_is_in_the_way_is_found_before_anything_changes(
+    tmp_path: Path, policy: str, what: str, sandbox: bool, elsewhere: bool
+) -> None:
+    run = _Run(tmp_path, policy)
+    if sandbox:
+        run.source = RunnerWorkspace(LocalRunner(run.source_root), cwd=None, workspace_id="source")
+    replaced = (what == "file" and policy != "require_revision") or (
+        what == "empty-folder" and policy == "writes_win"
+    )
+
+    async def steps() -> None:
+        (run.target_root / "a.txt").write_text("run\n")
+        (run.target_root / "d").mkdir()
+        (run.target_root / "d/new.txt").write_text("run\n")
+        if elsewhere:
+            await run.go_on_elsewhere()
+        path = _in_the_way(run.source_root, what)
+        error = await run.copy_back()
+        if replaced:
+            assert error is None and (run.source_root / "d/new.txt").read_text() == "run\n"
+            return
+        assert isinstance(error, SyncBindingSourceConflictError)
+        # Under "require_revision" the folder itself is in the way of a new file.
+        assert error.path in (path, "d/new.txt") and error.applied_paths == ()
+        assert "before any copy-back mutation" in str(error)
+        assert (run.source_root / "a.txt").read_text() == "given\n"
+
+    _run(run, steps)
+
+
+@pytest.mark.parametrize("theirs", ["edited", "deleted", "link-at-a-deleted-file"])
+def test_a_recovered_pass_finds_a_conflict_before_anything_changes(
+    tmp_path: Path, theirs: str
+) -> None:
+    run = _Run(tmp_path, "require_revision")
+
+    async def steps() -> None:
+        run.work()
+        linked = theirs == "link-at-a-deleted-file"
+        if not linked:
+            (run.target_root / "z.txt").write_text("run\n")
+        saved = run.running._completion_finalization_recovery_state(run.bound)
+        run.source.stop, run.source.path = _before, "new.txt"
+        assert await run.copy_back() is not None
+        run.running._completion_finalization_recovery_state = lambda bound: saved  # type: ignore
+        await run.go_on_elsewhere()
+        if theirs == "edited":
+            (run.source_root / "z.txt").write_text("theirs\n")
+        else:
+            (run.source_root / "z.txt").unlink()
+        if linked:
+            (run.source_root / "z.txt").symlink_to("a.txt")
+        error = await run.copy_back()
+        assert isinstance(error, SyncBindingSourceConflictError)
+        assert (error.path, error.applied_paths) == ("z.txt", ())
+        assert not (run.source_root / "new.txt").exists()
+
+    _run(run, steps)
+
+
+def test_a_retry_finds_a_new_file_where_the_run_removed_a_directory(tmp_path: Path) -> None:
+    run = _Run(tmp_path, "require_revision")
+    (run.source_root / "y").mkdir()
+    (run.source_root / "y/f").write_text("given\n")
+
+    async def steps() -> None:
+        (run.target_root / "y/f").unlink()
+        (run.target_root / "y").rmdir()
+        (run.target_root / "y").write_text("run\n")
+        run.source.stop, run.source.path = _before, "y"
+        assert await run.copy_back() is not None
+        assert not (run.source_root / "y").exists()
+        (run.source_root / "y").write_text("theirs\n")
+        (run.target_root / "a.txt").write_text("run\n")
+        error = await run.copy_back()
+        assert isinstance(error, SyncBindingSourceConflictError)
+        assert (error.path, error.applied_paths) == ("y", ())
+        assert (run.source_root / "a.txt").read_text() == "given\n"
+        assert (run.source_root / "y").read_text() == "theirs\n"
+
+    _run(run, steps)
+
+
+def test_a_recovered_pass_names_the_file_that_grew_too_large(tmp_path: Path) -> None:
+    run = _Run(tmp_path, "require_revision")
+
+    async def steps() -> None:
+        (run.target_root / "a.txt").write_text("run\n")
+        await run.go_on_elsewhere()
+        (run.source_root / "z.txt").write_text("x" * 2000)
+        error = await run.copy_back()
+        assert isinstance(error, SyncBindingSourceConflictError)
+        assert (error.path, error.applied_paths) == ("z.txt", ())
+
+    _run(run, steps)
+
+
+def test_a_recovered_pass_counts_only_what_it_changed(tmp_path: Path) -> None:
+    run = _Run(tmp_path, "require_revision")
+
+    async def steps() -> None:
+        run.work()
+        saved = run.running._completion_finalization_recovery_state(run.bound)
+        run.source.stop, run.source.path = _before, "new.txt"
+        assert await run.copy_back() is not None
+        run.running._completion_finalization_recovery_state = lambda bound: saved  # type: ignore
+        await run.go_on_elsewhere()
+        run.source.stop, run.source.path = _before, "z.txt"
+        error = await run.copy_back()
+        assert isinstance(error, SyncBindingSourceConflictError)
+        # The first attempt wrote a.txt and m.txt.
+        assert error.applied_paths == ("new.txt",)
+        assert "after 1 copy-back mutations and one without an answer" in str(error)
+
+    _run(run, steps)
+
+
+@pytest.mark.parametrize("sandbox", [False, True], ids=["folder", "sandbox"])
+def test_a_link_where_the_run_deleted_a_file_stays_and_is_named(
+    tmp_path: Path, sandbox: bool
+) -> None:
+    run = _Run(tmp_path, "overwrite")
+    if sandbox:
+        run.source = RunnerWorkspace(LocalRunner(run.source_root), cwd=None, workspace_id="source")
+
+    async def steps() -> None:
+        run.work()
+        (run.source_root / "z.txt").unlink()
+        (run.source_root / "z.txt").symlink_to("a.txt")
+        assert await run.copy_back() is None
+        assert (run.source_root / "z.txt").is_symlink() and run.kept() == ["z.txt"]
+        assert run.snapshot.metadata["deleted_files"] == 0
 
     _run(run, steps)
 

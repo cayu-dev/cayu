@@ -1674,7 +1674,7 @@ def atomic_source_write(root_fd, path, content, *, require_missing, mode):
                 pass
             else:
                 raise GuardPathError("exists")
-        temporary = _temporary_name(leaf)
+        temporary = _temporary_name()
         fd = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),

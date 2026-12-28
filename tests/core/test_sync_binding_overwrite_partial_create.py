@@ -104,7 +104,7 @@ def test_reverted_failed_create_preserves_source_directory(tmp_path: Path) -> No
         bound = await binding.bind(source, None, session_id="retry-source-directory")
         try:
             await target.write_bytes("out", b"create")
-            with pytest.raises(IsADirectoryError):
+            with pytest.raises(SyncBindingSourceConflictError):
                 await binding.finalize(bound, outcome="completed")
             await target.delete("out")
             snapshot = await binding.finalize(bound, outcome="completed")

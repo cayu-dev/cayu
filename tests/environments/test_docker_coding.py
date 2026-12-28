@@ -2213,7 +2213,8 @@ def test_revision_aware_sync_recovery_never_overwrites_concurrent_source_change(
             with pytest.raises(SyncBindingSourceConflictError) as caught:
                 await recovered_binding.finalize(recovered, outcome="completed")
             assert caught.value.path == "b.txt"
-            assert caught.value.applied_paths == ("a.txt",)
+            # The first process wrote a.txt. This one changed nothing.
+            assert caught.value.applied_paths == ()
             retried = await recovered_binding._recover_completion_finalization(
                 source,
                 None,

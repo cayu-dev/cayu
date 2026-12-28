@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import inspect
 import io
@@ -406,21 +405,28 @@ _SyncTargetDigest = tuple[str, int, str]
 
 
 class SyncBindingSourceConflictError(RuntimeError):
-    """Copy-back refused because the durable source changed concurrently."""
+    """Copy-back refused because the durable source changed concurrently.
+
+    ``unanswered``: the source never said whether the change to ``path`` arrived."""
 
     def __init__(
-        self, path: str, *, applied_paths: tuple[str, ...] = (), what_to_do: str = ""
+        self,
+        path: str,
+        *,
+        applied_paths: tuple[str, ...] = (),
+        unanswered: bool = False,
+        what_to_do: str = "",
     ) -> None:
         # A file's name may start or end with a space, or be nothing else.
         if type(path) is not str or not path:
             raise ValueError("`path` must name a file.")
         self.path = path
         self.applied_paths = tuple(applied_paths)
-        detail = (
-            "before any copy-back mutation"
-            if not applied_paths
-            else f"after {len(applied_paths)} copy-back mutations"
-        )
+        self.unanswered = unanswered
+        done = [f"{len(applied_paths)} copy-back mutations"] if applied_paths else []
+        if unanswered:
+            done.append("one without an answer")
+        detail = f"after {' and '.join(done)}" if done else "before any copy-back mutation"
         message = f"SyncBinding source revision conflict for {path!r} {detail}."
         super().__init__(f"{message} {what_to_do}".rstrip())
 
@@ -2042,7 +2048,7 @@ class SyncBinding(WorkspaceBinding):
             if (
                 self.source_conflict_policy == "writes_win"
                 and self.sync_back != "never"
-                and type(workspace).find_write_obstacle is Workspace.find_write_obstacle
+                and not _can_find_write_obstacles(workspace)
             ):
                 raise TypeError(
                     "SyncBinding 'writes_win' requires a source with find_write_obstacle."
@@ -2551,11 +2557,12 @@ class SyncBinding(WorkspaceBinding):
                 copy_back_paths, deleted_paths
             )
             given_files: dict[str, _SyncSourceRevision] = {}
+            to_delete = list(deleted_paths)
             if writes_win:
                 given_files = {item.path: item for item in state.source_revisions}
                 # Before anything changes: someone else's file, or a link, in the run's way,
                 # and what the source would refuse to write or delete.
-                to_delete: list[str] = []
+                to_delete = []
                 for path in deleted_paths:
                     given_file = await self._delete_given_file(
                         source_workspace, path, given_files.get(path)
@@ -2564,19 +2571,39 @@ class SyncBinding(WorkspaceBinding):
                         raise SyncBindingSourceConflictError(path)
                     if given_file:
                         to_delete.append(path)
-                if copy_back_paths or to_delete:
-                    obstacle, directories = await source_workspace.find_write_obstacle(
-                        copy_back_paths, removed=to_delete
+            if (copy_back_paths or to_delete) and _can_find_write_obstacles(source_workspace):
+                revisions_checked = self.source_conflict_policy == "require_revision"
+                ours = replaced_directories | state.replaced_directories
+                new_paths: set[str] = set()
+                if revisions_checked and not state.recovered:
+                    new_paths = {*copy_back_paths} - {*state.source_paths, *settled.found}
+                obstacle, directories = await source_workspace.find_write_obstacle(
+                    copy_back_paths,
+                    removed=to_delete,
+                    absent=new_paths,
+                    conditional_writes=revisions_checked,
+                    conditional_deletes=revisions_checked or writes_win,
+                    # A workspace that makes the archive itself puts the modes in it.
+                    git_modes=not writes_win
+                    and (
+                        self.preserve_git_modes
+                        or bound.workspace.bounded_tar_stream_reader() is not None
+                        or isinstance(bound.workspace, BoundedTarReader)
+                    ),
+                )
+                if not writes_win and obstacle is None:
+                    # Somebody made this one, and only "writes_win" replaces it when it's empty.
+                    obstacle = min(set(directories) - ours, default=None)
+                if obstacle is not None:
+                    raise SyncBindingSourceConflictError(
+                        obstacle,
+                        what_to_do=(
+                            "The source can't take the run's change there: it holds "
+                            "something that isn't the run's to replace, or refuses to "
+                            "write or delete at that path."
+                        ),
                     )
-                    if obstacle is not None:
-                        raise SyncBindingSourceConflictError(
-                            obstacle,
-                            what_to_do=(
-                                "The source can't take the run's change there: it holds "
-                                "something that isn't the run's to replace, or refuses to "
-                                "write or delete at that path."
-                            ),
-                        )
+                if writes_win:
                     replaced_directories = frozenset(directories)
             if self.source_conflict_policy == "require_revision":
                 copied_bytes = await self._copy_back_with_revisions(
@@ -2612,13 +2639,19 @@ class SyncBinding(WorkspaceBinding):
                     # The baseline may include a path whose target is now a
                     # directory. Copy-back owns files only; there is no file
                     # at this path left to remove.
-                    with contextlib.suppress(IsADirectoryError):
+                    try:
                         await _await_sync_mutation(
                             publication.sending(
                                 lambda: source_workspace.delete(path), {path: None}, deletes=True
                             ),
                             operation=f"SyncBinding source delete for {path!r}",
                         )
+                    except IsADirectoryError:
+                        pass
+                    except ValueError:
+                        # A workspace refuses a path that has become, or leads through, a
+                        # link. That isn't the run's file either, so it stays.
+                        kept.append(path)
                     publication.in_flight = {}
 
                 async def make_room() -> None:
@@ -2698,7 +2731,7 @@ class SyncBinding(WorkspaceBinding):
                 _LOGGER.warning(
                     "SyncBinding left %d source files it may have written.", len(settled.left)
                 )
-            if writes_win or settled.left:
+            if writes_win or kept or settled.left:
                 final_snapshot = replace(
                     final_snapshot,
                     metadata=_with_kept_paths(
@@ -3140,6 +3173,17 @@ class SyncBinding(WorkspaceBinding):
             self._states[state_key] = replace(state, replaced_directories=retained)
             return retained
 
+    async def _present_source_paths(self, source: Workspace) -> set[str] | None:
+        """The files that the source has now, or None when it doesn't list them all."""
+
+        present: set[str] = set()
+        for pattern in {self.pattern, self.copy_back_pattern or self.pattern}:
+            listed = await source.list(pattern, limit=self.max_files)
+            if listed.truncated:
+                return None
+            present.update(listed.paths)
+        return present
+
     async def _write_at(
         self,
         source: Workspace,
@@ -3190,15 +3234,37 @@ class SyncBinding(WorkspaceBinding):
         archive: _SealedTarArchive | None = None
         archive_reader: BinaryIO | None = None
         tar: tarfile.TarFile | None = None
-        # A replay finds files an earlier attempt already published or deleted, and
-        # checks those one by one. No attempt changed any other.
-        touched = {*copy_back_paths, *deleted_paths} if allow_idempotent_replay else set()
-        checked = tuple(item for item in revisions if item.path not in touched)
+
+        async def staged_member(tar: tarfile.TarFile, member: tarfile.TarInfo) -> SentFile | None:
+            """What the run has at the member's path now."""
+
+            return await _await_sync_mutation(
+                lambda: asyncio.to_thread(
+                    staged_file,
+                    tar,
+                    member,
+                    _tar_member_git_mode if self.preserve_git_modes else None,
+                ),
+                operation=f"SyncBinding revision archive check for {member.name!r}",
+            )
+
+        revision_map = {item.path: item for item in revisions}
+        checked = tuple(revision_map)
+        if allow_idempotent_replay:
+            # An earlier attempt already published or deleted some files. What it published
+            # is there, and what it deleted isn't, so only what is there can be read.
+            present = await self._present_source_paths(source)
+            touched = {*copy_back_paths, *deleted_paths}
+            checked = tuple(
+                sorted(revision_map.keys() - touched)
+                if present is None
+                else sorted((revision_map.keys() | touched) & present)
+            )
         # The source revision checks below read one source file at a time;
         # reserve the largest one measured, not the declared per-file limit.
         revision_read_limit = await _sync_revision_read_limit(
             source,
-            tuple(item.path for item in checked),
+            checked,
             max_file_bytes=max_file_bytes,
         )
         try:
@@ -3268,16 +3334,7 @@ class SyncBinding(WorkspaceBinding):
                 members = {member.name: member for member in tar}
                 for path in sorted(found):
                     # It may be somebody else's, so only the very same file goes there again.
-                    staged = await _await_sync_mutation(
-                        lambda tar=tar, member=members[path]: asyncio.to_thread(
-                            staged_file,
-                            tar,
-                            member,
-                            _tar_member_git_mode if self.preserve_git_modes else None,
-                        ),
-                        operation=f"SyncBinding revision archive check for {path!r}",
-                    )
-                    if staged != sent_before[path]:
+                    if await staged_member(tar, members[path]) != sent_before[path]:
                         raise SyncBindingSourceConflictError(
                             path,
                             what_to_do=(
@@ -3290,7 +3347,6 @@ class SyncBinding(WorkspaceBinding):
                                 "again."
                             ),
                         )
-            revision_map = {item.path: item for item in revisions}
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.COPY_BACK_CONFLICT_PREFLIGHT,
                 EnvironmentLifecycleProgressStatus.STARTED,
@@ -3300,15 +3356,33 @@ class SyncBinding(WorkspaceBinding):
             if checked:
                 # A partial publication can mix old and new files above the
                 # transfer total. Verify its retained revisions, not its total.
-                await _verify_sync_source_revisions(
-                    source,
-                    checked,
-                    max_file_bytes=max_file_bytes,
-                    max_total_bytes=None,
-                    preserve_git_modes=self.preserve_git_modes,
-                    staging_capacity=None if archive is not None else staging_capacity,
-                    max_read_bytes=revision_read_limit,
-                )
+                try:
+                    observation = await _capture_sync_source_revisions(
+                        source,
+                        checked,
+                        max_file_bytes=max_file_bytes,
+                        max_total_bytes=None,
+                        preserve_git_modes=self.preserve_git_modes,
+                        staging_capacity=None if archive is not None else staging_capacity,
+                        max_read_bytes=revision_read_limit,
+                    )
+                except Exception as exc:
+                    path = exc.path if isinstance(exc, _SyncSourceFileError) else checked[0]
+                    raise SyncBindingSourceConflictError(path) from exc
+                expected_revisions = {**found, **revision_map}
+                for now, content in zip(observation.revisions, observation.contents, strict=True):
+                    if now == expected_revisions.get(now.path):
+                        continue
+                    member = members.get(now.path) if allow_idempotent_replay else None
+                    if tar is None or member is None:
+                        raise SyncBindingSourceConflictError(now.path)
+                    # It may be what an earlier attempt wrote.
+                    staged = await staged_member(tar, member)
+                    if compare_files(staged, content) is not FileMatch.SAME:
+                        raise SyncBindingSourceConflictError(now.path)
+            gone = revision_map.keys() - {*checked, *deleted_paths}
+            if allow_idempotent_replay and present is not None and gone:
+                raise SyncBindingSourceConflictError(min(gone))
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.COPY_BACK_CONFLICT_PREFLIGHT,
                 EnvironmentLifecycleProgressStatus.COMPLETED,
@@ -3334,10 +3408,12 @@ class SyncBinding(WorkspaceBinding):
                 bytes_completed=0,
                 bytes_total=self.max_total_bytes,
             )
-            for path in operations:
+            for completed, path in enumerate(operations, start=1):
                 try:
 
                     async def mutate_and_record(path: str = path) -> None:
+                        # A replay can find a change already made.
+                        changed = True
                         if path in members:
                             if archive is None or tar is None:
                                 raise AssertionError("SyncBinding staged archive is unavailable.")
@@ -3387,7 +3463,8 @@ class SyncBinding(WorkspaceBinding):
                                 if match is not FileMatch.SAME or current.revision is None:
                                     raise
                                 revision = current.revision
-                                if path not in revision_map:
+                                changed = path not in revision_map
+                                if changed:
                                     # An earlier process wrote it, or somebody else did. Only a
                                     # write that the source answers makes a new file the run's.
                                     known = _SyncSourceRevision(path, revision, current.git_mode)
@@ -3428,6 +3505,7 @@ class SyncBinding(WorkspaceBinding):
                             except FileNotFoundError:
                                 if not allow_idempotent_replay:
                                     raise
+                                changed = False
                             except IsADirectoryError:
                                 if not allow_idempotent_replay or not any(
                                     name.startswith(f"{path}/") for name in members
@@ -3435,8 +3513,10 @@ class SyncBinding(WorkspaceBinding):
                                     raise
                                 # A prior publication deleted this file and created
                                 # descendants. Leave its directory for their replay.
+                                changed = False
                             del revision_map[path]
-                        applied.append(path)
+                        if changed:
+                            applied.append(path)
                         publication.answered(deletes=path not in members)
                         self._update_conflict_state(
                             state_key,
@@ -3462,11 +3542,12 @@ class SyncBinding(WorkspaceBinding):
                     raise SyncBindingSourceConflictError(
                         path,
                         applied_paths=tuple(applied),
+                        unanswered=bool(publication.in_flight),
                     ) from exc
                 await _report_sync_lifecycle(
                     EnvironmentLifecyclePhase.COPY_BACK_PUBLICATION,
                     EnvironmentLifecycleProgressStatus.ADVANCED,
-                    items_completed=len(applied),
+                    items_completed=completed,
                     items_total=len(operations),
                     bytes_completed=copied_bytes,
                     bytes_total=self.max_total_bytes,
@@ -4169,6 +4250,10 @@ def _validate_source_conflict_policy(value: object) -> SyncSourceConflictPolicy:
     return cast("SyncSourceConflictPolicy", value)
 
 
+def _can_find_write_obstacles(source: Workspace) -> bool:
+    return type(source).find_write_obstacle is not Workspace.find_write_obstacle
+
+
 def _given_revisions(digests: dict[str, _SyncTargetDigest]) -> tuple[_SyncSourceRevision, ...]:
     """What the target measured, in the form a binding's saved state keeps revisions in."""
 
@@ -4231,6 +4316,12 @@ async def _sync_revision_read_limit(
     return workspace.bounded_read_limit(limit)
 
 
+class _SyncSourceFileError(RuntimeError):
+    def __init__(self, path: str, message: str) -> None:
+        super().__init__(message)
+        self.path = path
+
+
 async def _capture_sync_source_revisions(
     workspace: Workspace,
     paths: tuple[str, ...],
@@ -4272,9 +4363,11 @@ async def _capture_sync_source_revisions(
         git_mode = identity.git_mode
         if truncated:
             if read_limit < declared_read_limit:
-                raise RuntimeError(f"SyncBinding source file grew while it was observed: {path}")
-            raise RuntimeError(
-                f"SyncBinding source file exceeds max_file_bytes={max_file_bytes}: {path}"
+                raise _SyncSourceFileError(
+                    path, f"SyncBinding source file grew while it was observed: {path}"
+                )
+            raise _SyncSourceFileError(
+                path, f"SyncBinding source file exceeds max_file_bytes={max_file_bytes}: {path}"
             )
         observed_bytes += total_bytes
         if max_total_bytes is not None and observed_bytes > max_total_bytes:
@@ -4282,12 +4375,13 @@ async def _capture_sync_source_revisions(
                 f"SyncBinding source files exceed max_total_bytes={max_total_bytes}."
             )
         if revision is None or identity.sha256 is None:
-            raise RuntimeError(
-                f"SyncBinding revision-aware copy-back requires source revision support: {path}"
+            raise _SyncSourceFileError(
+                path,
+                f"SyncBinding revision-aware copy-back requires source revision support: {path}",
             )
         if preserve_git_modes and git_mode is None:
-            raise RuntimeError(
-                f"SyncBinding Git-mode copy-back requires source mode support: {path}"
+            raise _SyncSourceFileError(
+                path, f"SyncBinding Git-mode copy-back requires source mode support: {path}"
             )
         observed_revision = _SyncSourceRevision(
             path=path,

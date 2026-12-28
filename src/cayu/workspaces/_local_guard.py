@@ -791,11 +791,15 @@ def find_write_obstacle(
     root_fd: int,
     paths: tuple[str, ...],
     removed: frozenset[str],
+    absent: frozenset[str],
     require_allowed: Callable[[str], None],
+    conditional_writes: bool,
+    conditional_deletes: bool,
 ) -> tuple[str | None, list[str]]:
     """What keeps files from being written at ``paths`` once ``removed`` are gone.
 
-    It asks what the writes and the deletes above ask first."""
+    At a path in ``absent``, so does a file that is there. It asks what the writes and
+    the deletes above ask first; the conditional ones read the file."""
     directories: list[str] = []
 
     def visit(parent: int, name: str, relative: str, rest: list[str] | None) -> str | None:
@@ -832,9 +836,13 @@ def find_write_obstacle(
             return look_at_nothing(parent, relative, rest)
         if stat.S_ISREG(info.st_mode):
             if relative in removed:
-                os.close(_open_regular(parent, name)[0])
-            elif rest != []:
+                reads = conditional_deletes
+            elif rest == [] and relative not in absent:
+                reads = conditional_writes
+            else:
                 return relative
+            if reads:
+                os.close(_open_regular(parent, name)[0])
             # A write here replaces the entry, as a delete does.
             return look_at_nothing(parent, relative, rest, info)
         if not stat.S_ISDIR(info.st_mode):
@@ -863,14 +871,23 @@ def find_write_obstacle(
         found = visit(root_fd, first, first, rest)
         if found is not None:
             return found, directories
+    # Only a write below a removed file can have made a directory of it.
+    above = {new[:end] for new in paths for end, char in enumerate(new) if char == "/"}
     for path in sorted(removed):
         try:
             with _open_parent_at(root_fd, path) as (parent, name):
-                leaf, info = _open_regular(parent, name)
-                os.close(leaf)
-                if _entry_is_fixed(parent, info):
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                file = stat.S_ISREG(info.st_mode)
+                made_way = stat.S_ISDIR(info.st_mode) and path in above
+                if conditional_writes and not file and not made_way:
                     return path, directories
-        except _LocalGuardPathError:
+                if conditional_deletes:
+                    os.close(_open_regular(parent, name)[0])
+                if file and _entry_is_fixed(parent, info):
+                    return path, directories
+        except (_LocalGuardPathError, FileNotFoundError) as exc:
+            if conditional_writes and getattr(exc, "status", None) == "escape":
+                return path, directories
             continue  # It's gone, or isn't that file any more.
         except OSError as exc:
             if exc.errno in _OBSTACLE_ERRNOS:

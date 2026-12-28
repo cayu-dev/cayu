@@ -119,7 +119,26 @@ CHANGES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
-async def _write(workspace: LocalWorkspace | RunnerWorkspace, path: str) -> None:
+# How each policy of a copy-back writes and deletes: whether it names a revision.
+POLICIES = {
+    "overwrite": (False, False),
+    "writes_win": (False, True),
+    "require_revision": (True, True),
+}
+
+
+async def _replace(
+    workspace: LocalWorkspace | RunnerWorkspace, path: str, revision: str = REVISION
+) -> None:
+    try:
+        await workspace.create_bytes(path, b"run\n")
+    except FileExistsError:
+        await workspace.replace_bytes(path, b"run\n", expected_revision=revision)
+
+
+async def _write(
+    workspace: LocalWorkspace | RunnerWorkspace, path: str, *, git_mode: int | None = None
+) -> None:
     if isinstance(workspace, LocalWorkspace):
         await workspace.write_bytes(path, b"run\n")
         return
@@ -127,18 +146,21 @@ async def _write(workspace: LocalWorkspace | RunnerWorkspace, path: str) -> None
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         member = tarfile.TarInfo(posixpath.normpath(path))
         member.size = 4
+        if git_mode is not None:
+            member.mode, member.uname = git_mode, "cayu.git-mode.v1"
         archive.addfile(member, io.BytesIO(b"run\n"))
     size = buffer.tell()
     buffer.seek(0)
     await workspace.write_tar_stream(buffer, archive_bytes=size)
 
 
-def _look_and_change(root: Path, kind: str, state: str, change: str) -> str | None:
+def _look_and_change(root: Path, kind: str, state: str, change: str, policy: str) -> str | None:
     """Look, really make the change, and say how the two disagree."""
     (root / "dir").mkdir(parents=True)
     (root / "dir/f").write_bytes(GIVEN)
     (root / "other").write_bytes(GIVEN)
     paths, removed = CHANGES[change]
+    conditional_writes, conditional_deletes = POLICIES[policy]
     excluded: Any = EXCLUSIONS.get(state, {})
     workspace: LocalWorkspace | RunnerWorkspace = (
         LocalWorkspace(root, workspace_id="source", **excluded)
@@ -149,19 +171,30 @@ def _look_and_change(root: Path, kind: str, state: str, change: str) -> str | No
     async def really() -> None:
         for path in removed:
             try:
-                await workspace.delete_if_revision(path, expected_revision=revision)
+                if conditional_deletes:
+                    await workspace.delete_if_revision(path, expected_revision=revision)
+                else:
+                    await workspace.delete(path)
             except (FileNotFoundError, IsADirectoryError):
-                pass
+                # A runner's workspace also calls what isn't a file "not found". Where every
+                # revision counts, that is somebody's, unless the run writes below it.
+                below = any(p.startswith(f"{path}/") for p in paths)
+                if conditional_writes and os.path.lexists(root / path) and not below:
+                    raise
             except WorkspacePathExcludedError:
                 raise
             except ValueError:
-                # A copy-back keeps such a file, unless it needs the place.
-                if paths:
+                # A copy-back keeps such a file, unless it needs the place or compares
+                # every revision.
+                if paths or conditional_writes:
                     raise
         for path in directories:
             await workspace.prune_empty_directories(path, max_directories=10)
         for path in paths:
-            await _write(workspace, path)
+            if conditional_writes:
+                await _replace(workspace, path, revision)
+            else:
+                await _write(workspace, path)
 
     running = STATES[state](root)
     revision = REVISION
@@ -170,7 +203,12 @@ def _look_and_change(root: Path, kind: str, state: str, change: str) -> str | No
     try:
         try:
             obstacle, directories = asyncio.run(
-                workspace.find_write_obstacle(paths, removed=removed)
+                workspace.find_write_obstacle(
+                    paths,
+                    removed=removed,
+                    conditional_writes=conditional_writes,
+                    conditional_deletes=conditional_deletes,
+                )
             )
         except Exception as exc:
             return f"{change}: the look failed with {exc!r}"
@@ -191,15 +229,54 @@ def _look_and_change(root: Path, kind: str, state: str, change: str) -> str | No
     return f"{change}: the look found {obstacle!r}, the change ended with {refusal!r}"
 
 
+@pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("state", STATES)
 @pytest.mark.parametrize("kind", ["folder", "runner"])
-def test_the_look_ahead_and_the_changes_agree(tmp_path: Path, kind: str, state: str) -> None:
+def test_the_look_ahead_and_the_changes_agree(
+    tmp_path: Path, kind: str, state: str, policy: str
+) -> None:
     # One test for all changes, each on a new tree: a test apiece would be hundreds.
     found = [
-        _look_and_change(tmp_path / change / "root", kind, state, change) for change in CHANGES
+        _look_and_change(tmp_path / change / "root", kind, state, change, policy)
+        for change in CHANGES
     ]
     disagreements = [each for each in found if each is not None]
     assert not disagreements, "\n".join(disagreements)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may change every file's mode")
+def test_somebody_elses_file_cant_be_given_a_mode(tmp_path: Path) -> None:
+    root, python = tmp_path / "root", tmp_path / "python"
+    root.mkdir()
+    (root / "f").write_bytes(GIVEN)
+    (root / "f").chmod(0o666)
+    # Another user can't be had here, so the guest is told that it is one.
+    python.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "def refused(descriptor, mode):\n"
+        "    raise PermissionError(1, 'Operation not permitted')\n"
+        "os.geteuid, os.fchmod = lambda: 4242, refused\n"
+        "program, sys.argv = sys.argv[2], sys.argv[2:]\n"
+        "exec(program)\n"
+    )
+    python.chmod(0o755)
+    workspace = RunnerWorkspace(
+        LocalRunner(root), cwd=None, workspace_id="source", python_executable=str(python)
+    )
+
+    def look(**options: bool) -> str | None:
+        return asyncio.run(workspace.find_write_obstacle(("f",), **options))[0]
+
+    assert look(git_modes=True) == "f"
+    # Without a mode, or with a new file in its place, nothing needs the owner.
+    assert look() is None and look(git_modes=True, conditional_writes=True) is None
+    asyncio.run(_write(workspace, "f"))
+    (root / "f").write_bytes(GIVEN)
+    asyncio.run(_replace(workspace, "f"))
+    (root / "f").chmod(0o666)
+    with pytest.raises(RuntimeError, match="not permitted"):
+        asyncio.run(_write(workspace, "f", git_mode=0o644))
 
 
 def test_a_sticky_directory_holds_on_to_other_peoples_files(

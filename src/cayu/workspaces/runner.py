@@ -1280,7 +1280,16 @@ def entry_is_fixed(parent, info=None):
     return bool(here.st_mode & stat.S_ISVTX) and not acts_as_owner(here, info)
 
 
-def find_write_obstacle(root_fd, paths, removed, require_allowed):
+def find_write_obstacle(
+    root_fd,
+    paths,
+    removed,
+    absent,
+    require_allowed,
+    conditional_writes,
+    conditional_deletes,
+    git_modes,
+):
     # What keeps files from being written at the paths once the removed ones are gone.
     # It asks the functions that the writes and the deletes themselves ask first.
     directories = []
@@ -1315,12 +1324,19 @@ def find_write_obstacle(root_fd, paths, removed, require_allowed):
         except GuardPathError:
             return look_at_nothing(parent, relative, rest)
         if stat.S_ISREG(info.st_mode):
-            if relative not in removed:
-                if rest != []:
-                    return relative
+            if relative in removed:
+                reads = conditional_deletes
+            elif rest != [] or relative in absent:
+                return relative
+            elif conditional_writes:
+                reads = True
+            else:
                 inspect_guarded_write_target(name, parent)  # Written in place.
-                return None
-            os.close(open_guarded_regular(name, parent, True)[0])
+                # Git has two modes, and a file that has one of them may keep it.
+                kept = not git_modes or stat.S_IMODE(info.st_mode) in (0o644, 0o755)
+                return None if kept or acts_as_owner(info) else relative
+            if reads:
+                os.close(open_guarded_regular(name, parent, True)[0])
             return look_at_nothing(parent, relative, rest, info)
         if not stat.S_ISDIR(info.st_mode):
             return relative
@@ -1348,15 +1364,24 @@ def find_write_obstacle(root_fd, paths, removed, require_allowed):
         found = visit(root_fd, first, first, rest)
         if found is not None:
             return found, directories
+    # Only a write below a removed file can have made a directory of it.
+    above = {new[:end] for new in paths for end, char in enumerate(new) if char == "/"}
     for path in sorted(removed):
         parent = None
         try:
             parent, name = open_guarded_parent(root_fd, path.split("/"), False)
-            leaf, info = open_guarded_regular(name, parent)
-            os.close(leaf)
-            if entry_is_fixed(parent, info):
+            info = guarded_lstat(name, parent)
+            file = stat.S_ISREG(info.st_mode)
+            made_way = stat.S_ISDIR(info.st_mode) and path in above
+            if conditional_writes and not file and not made_way:
                 return path, directories
-        except GuardPathError:
+            if conditional_deletes:
+                os.close(open_guarded_regular(name, parent, conditional_writes)[0])
+            if file and entry_is_fixed(parent, info):
+                return path, directories
+        except GuardPathError as exc:
+            if exc.status == "hardlink" or conditional_writes and exc.status == "escape":
+                return path, directories
             continue  # It's gone, or isn't that file any more.
         except OSError as exc:
             if exc.errno in OBSTACLE_ERRNOS:
@@ -1373,7 +1398,11 @@ def find_write_obstacle_operation(root_fd):
         root_fd,
         request["paths"],
         frozenset(request["removed"]),
+        frozenset(request["absent"]),
         exclusion_check(json.loads(sys.argv[2]), json.loads(sys.argv[3])),
+        request["conditional_writes"],
+        request["conditional_deletes"],
+        request["git_modes"],
     )
     print(json.dumps({"ok": True, "obstacle": obstacle, "directories": directories}))
 
@@ -1984,10 +2013,18 @@ class RunnerWorkspace(
         )
 
     async def find_write_obstacle(
-        self, paths: tuple[str, ...], *, removed: Collection[str] = ()
+        self,
+        paths: tuple[str, ...],
+        *,
+        removed: Collection[str] = (),
+        absent: Collection[str] = (),
+        conditional_writes: bool = False,
+        conditional_deletes: bool = True,
+        git_modes: bool = False,
     ) -> tuple[str | None, tuple[str, ...]]:
         written = sorted({_validate_relative_path(path) for path in paths})
         gone = {_validate_relative_path(path) for path in removed}
+        new = {_validate_relative_path(path) for path in absent}
         for path in sorted({*written, *gone}):
             try:
                 self._require_path_allowed(path)
@@ -1997,13 +2034,11 @@ class RunnerWorkspace(
         related: dict[str, list[str]] = {
             path: [name for name in (*_paths_above(path), path) if name in gone] for path in written
         }
-        apart: list[str] = []
         for path in sorted(gone):
-            holders = [above for above in _paths_above(path) if above in related]
-            for above in holders:
-                related[above].append(path)
-            if not holders and path not in related:
-                apart.append(path)
+            for above in _paths_above(path):
+                if above in related:
+                    related[above].append(path)
+        apart = sorted(gone.difference(*related.values()))
         requests = [
             (batch, sorted({name for path in batch for name in related[path]}))
             for batch in _path_batches((path, (path, *related[path])) for path in related)
@@ -2015,7 +2050,16 @@ class RunnerWorkspace(
                 _WRITE_OBSTACLE_OPERATION,
                 json.dumps(tuple(sorted(self._excluded_directory_keys))),
                 json.dumps(self._excluded_path_regexes),
-                stdin=json.dumps({"paths": batch, "removed": going}),
+                stdin=json.dumps(
+                    {
+                        "paths": batch,
+                        "removed": going,
+                        "absent": sorted(new.intersection(batch)),
+                        "conditional_writes": conditional_writes,
+                        "conditional_deletes": conditional_deletes,
+                        "git_modes": git_modes,
+                    }
+                ),
                 output_limit_bytes=self._json_list_output_limit(),
             )
             obstacle, directories = result.get("obstacle"), result.get("directories")

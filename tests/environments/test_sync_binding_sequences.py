@@ -432,25 +432,7 @@ def _parents(name: str) -> list[str]:
     return ["/".join(parts[:end]) for end in range(1, len(parts))]
 
 
-# Which broken rules, by how they are reported, a policy is known for.
-_NOT_HELD = {
-    "writes_win": (),
-    "overwrite": (
-        # It meets a link, a folder or a file in the way only when it writes or deletes that
-        # path, after it changed others.
-        "A:",
-    ),
-    "require_revision": (
-        # It meets someone's new file in the way only when it writes that path, and a
-        # recovered pass checks every file on its way, not before the first change.
-        "A:",
-    ),
-}
-
-
-async def _sequence(
-    seed: int, root: Path, policy: str, *, runners: bool, not_held: tuple[str, ...] = ()
-) -> list[str]:
+async def _sequence(seed: int, root: Path, policy: str, *, runners: bool) -> list[str]:
     rng = random.Random(f"{policy}-{seed}")
     copy_back_pattern, pattern = rng.choice(PATTERNS)[::-1]
     if copy_back_pattern == "**/*" and rng.random() < 0.5:
@@ -497,7 +479,6 @@ async def _sequence(
             faults.arm(None)
             world.log.append(f"pass: {error!r}" + (" injected" if injected else ""))
             broken += _check(world, model, before, _tree(source), result, snapshot, error, injected)
-            broken = [rule for rule in broken if not rule.startswith(not_held)]
             if broken:
                 break
             if rng.random() < 0.3:
@@ -539,9 +520,7 @@ def test_random_sequences_keep_the_rules(tmp_path: Path, policy: str, runners: b
     failures = []
     for seed in seeds:
         root = tmp_path / str(seed)
-        failures += [
-            asyncio.run(_sequence(seed, root, policy, runners=runners, not_held=_NOT_HELD[policy]))
-        ]
+        failures += [asyncio.run(_sequence(seed, root, policy, runners=runners))]
         shutil.rmtree(root)
     failures = [failure for failure in failures if failure]
     assert not failures, f"{len(failures)} sequences:\n" + "\n\n".join(

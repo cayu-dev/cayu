@@ -254,7 +254,7 @@ def test_sync_binding_failure_blocks_completion_and_recovers_in_fresh_app(
         assert failed_task.result is None
         assert failed_task.error == {
             "message": (
-                "SyncBinding source revision conflict for 'b-fail.txt' after 1 copy-back mutations."
+                "SyncBinding source revision conflict for 'b-fail.txt' after 1 copy-back mutations and one without an answer."
             ),
             "type": "SyncBindingSourceConflictError",
             "session_id": "workspace-sync-failure",
@@ -435,9 +435,7 @@ def test_sync_binding_failure_blocks_completion_and_recovers_in_fresh_app(
         for event in initial_events
         if event.type is EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED
     )
-    expected_error = (
-        "SyncBinding source revision conflict for 'b-fail.txt' after 1 copy-back mutations."
-    )
+    expected_error = "SyncBinding source revision conflict for 'b-fail.txt' after 1 copy-back mutations and one without an answer."
     assert finalize_failure.payload["error"] == expected_error
     assert finalize_failure.payload["error_type"] == "SyncBindingSourceConflictError"
     assert initial_events[-1].payload["binding_finalize_error"] == {

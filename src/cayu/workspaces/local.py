@@ -502,10 +502,19 @@ class LocalWorkspace(Workspace, WorkspaceGitModeMutator, WorkspaceDirectoryPrune
         await asyncio.to_thread(_require_file_absent, self.root, relative_path)
 
     async def find_write_obstacle(
-        self, paths: tuple[str, ...], *, removed: Collection[str] = ()
+        self,
+        paths: tuple[str, ...],
+        *,
+        removed: Collection[str] = (),
+        absent: Collection[str] = (),
+        conditional_writes: bool = False,
+        conditional_deletes: bool = True,
+        git_modes: bool = False,
     ) -> tuple[str | None, tuple[str, ...]]:
+        del git_modes  # A write here makes a new file, whose mode is its own to set.
         relative_paths = tuple(_validate_workspace_relative_path(path) for path in paths)
         relative_removed = frozenset(_validate_workspace_relative_path(path) for path in removed)
+        relative_absent = frozenset(_validate_workspace_relative_path(path) for path in absent)
         for path in sorted({*relative_paths, *relative_removed}):
             try:
                 self._require_path_allowed(path)
@@ -518,7 +527,13 @@ class LocalWorkspace(Workspace, WorkspaceGitModeMutator, WorkspaceDirectoryPrune
                 root_fd = os.open(self.root, _LIST_SEARCH_FLAGS)
                 try:
                     obstacle, directories = find_write_obstacle(
-                        root_fd, relative_paths, relative_removed, self._require_path_allowed
+                        root_fd,
+                        relative_paths,
+                        relative_removed,
+                        relative_absent,
+                        self._require_path_allowed,
+                        conditional_writes,
+                        conditional_deletes,
                     )
                 finally:
                     os.close(root_fd)

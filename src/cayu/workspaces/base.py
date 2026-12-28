@@ -703,20 +703,33 @@ class Workspace(ABC):
         )
 
     async def find_write_obstacle(
-        self, paths: tuple[str, ...], *, removed: Collection[str] = ()
+        self,
+        paths: tuple[str, ...],
+        *,
+        removed: Collection[str] = (),
+        absent: Collection[str] = (),
+        conditional_writes: bool = False,
+        conditional_deletes: bool = True,
+        git_modes: bool = False,
     ) -> tuple[str | None, tuple[str, ...]]:
         """What would keep files from being written at ``paths``, once ``removed`` are gone.
 
         Returns the first obstacle, or ``None``, and the ``paths`` that are now directories.
         A file above a path, any file below it, a link, a special file and an excluded path
-        are obstacles; a regular file at the path and empty directories aren't. So is
-        whatever else this workspace's own writes and deletes refuse: permissions, and where
-        it writes in place, a file with several hard links. Both kinds of path are read as
-        those methods read them, and one that is in both is deleted first. Nothing is followed or changed.
-        An optional capability, as :meth:`require_absent` is.
+        are obstacles; a regular file at the path and empty directories aren't. At a path in
+        ``absent``, a regular file is an obstacle too. So is whatever else this
+        workspace's own writes and deletes refuse: permissions, and where it writes in place,
+        a file with several hard links, or whose mode isn't its to set. Every path is read as
+        those methods read it, and one to write that is also ``removed`` is deleted first.
+        ``conditional_writes`` and ``conditional_deletes`` say whether they will name a
+        revision, as :meth:`replace_bytes` and :meth:`delete_if_revision` do, and
+        ``git_modes`` whether the writes set the files' Git modes. With ``conditional_writes``
+        a ``removed`` path that isn't a file any more is an obstacle, unless it's gone, or is
+        a directory above one of ``paths``; without them it is left alone. Nothing is followed
+        or changed. An optional capability, as :meth:`require_absent` is.
         """
 
-        del paths, removed
+        del paths, removed, absent, conditional_writes, conditional_deletes, git_modes
         raise WorkspacePreconditionUnsupportedError(
             f"{type(self).__name__} does not support looking for write obstacles."
         )

@@ -2993,7 +2993,11 @@ def test_sync_binding_stale_recovery_replays_an_already_applied_create(
         else:
             await recovered_binding.finalize(recovered, outcome="completed")
             assert recovered_binding._states == {}
-        assert replay_reads == [max(1, len(created_content))]
+        # The look before the first change reads no more than the largest file it measured, and
+        # one byte to see that a file grew. The replay reads as much as the target's file.
+        largest = 900 if source_grew else max(len(created_content), len(b"before"))
+        replay = [] if source_grew else [max(1, len(created_content))]
+        assert replay_reads == [largest + 1, *replay]
 
     asyncio.run(run())
     assert (source_root / "a-created.txt").read_bytes() == (

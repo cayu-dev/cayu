@@ -2839,6 +2839,16 @@ in place of a file, and the pattern leaves out what is in the way in the source,
 refused before anything changes. With `"require_revision"`, a source change to any file that went in
 is still a conflict, inside the pattern or not, also when another process finishes the copy-back.
 
+Under every policy the copy-back first looks for what would keep a write from its place: a file or a
+link above the path, someone else's directory at the path (`"writes_win"` replaces an empty one), or
+a link there. With `"require_revision"` also a file at the path of a new file. It then raises
+`SyncBindingSourceConflictError` before anything changes. This needs the source's
+`find_write_obstacle`; without it the obstacle is met when that path is written. With `"overwrite"`,
+a link where the run deleted a file stays and is named in `kept_paths`. A `"require_revision"`
+copy-back that another process finishes also checks first that each file holds either the revision
+the run was given or what the run has now. When the source has more files than `max_files`, it
+checks each changed file on its turn instead.
+
 A copy-back that fails partway can leave some files published. With `"overwrite"` or `"writes_win"` it deletes and
 clears directories only once everything it is going to write is staged, so a result over the limits
 changes nothing. Between two workspaces without a bulk transfer, and with every limit `None`, it
@@ -2847,7 +2857,8 @@ copies file by file and stages nothing.
 The error of a failed copy-back, or its cancellation, carries a note with the files it had already
 written, those it had deleted or found already gone, and those it had sent without an answer. The
 note names twenty of each at most and counts them all. `SyncBindingSourceConflictError` has the
-first two in `applied_paths`, and a note only for the third. A copy-back in one call, as between two
+first two in `applied_paths`, and a note only for the third. A change that an earlier copy-back
+had already made isn't in `applied_paths`. A copy-back in one call, as between two
 sandboxes, sends all its files at once. When that call fails, also because the source refused one of
 them, no file of it has an answer.
 
