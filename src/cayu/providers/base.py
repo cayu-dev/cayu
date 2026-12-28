@@ -1977,6 +1977,8 @@ class ModelProvider(ABC):
 
 
 _TERMINAL_PRESERVING_PROVIDER_STREAM = "__cayu_terminal_preserving_provider_stream__"
+# Longer than _http._HTTP_CLOSE_GRACE_S, the inner cleanup that it waits for.
+_STREAM_CLOSE_GRACE_S = 0.1
 
 
 def _terminal_preserving_provider_stream(
@@ -2052,7 +2054,9 @@ async def _guard_normalized_provider_stream(
             retain_cleanup=controller.retain_dispatched_operation,
             # Bundled transports join interrupted reads before closing sockets.
             # Allow that bounded inner cleanup to report its actual outcome.
-            cancellation_grace_s=0.1 if preserves_terminal_on_cancellation else 0.0,
+            cancellation_grace_s=(
+                _STREAM_CLOSE_GRACE_S if preserves_terminal_on_cancellation else 0.0
+            ),
         ) as raw_guarded:
             guarded = cast("AsyncIterator[ModelStreamEvent]", raw_guarded)
             try:

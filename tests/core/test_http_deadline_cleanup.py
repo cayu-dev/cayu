@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
 import pytest
@@ -12,6 +15,8 @@ from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.deadlines import ExecutionDeadline, execution_deadline_scope
 from cayu.providers import deadlines as deadline_state
+from cayu.providers._http import _HTTP_CLOSE_GRACE_S
+from cayu.providers.base import _STREAM_CLOSE_GRACE_S
 from cayu.providers.openai import HttpxOpenAITransport, OpenAIProvider
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.workflows.base import WorkflowSpec
@@ -24,6 +29,52 @@ class ProbeWorkflow(WorkflowBase):
 
     async def run(self, sid):
         yield await self.context(sid).start()
+
+
+# Only ends a test that is stuck. The same bound as test_http_child_shutdown gives a loaded host.
+_STUCK_AFTER_S = 20
+
+
+class _StoppedClock:
+    """The event loop's clock, which moves only when the test moves it."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@contextmanager
+def stopped_loop_clock() -> Iterator[_StoppedClock]:
+    """Stop the running loop's clock, so no timeout runs out however slow the machine is."""
+    loop = asyncio.get_running_loop()
+    clock = _StoppedClock(loop.time())
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loop, "time", clock)
+        yield clock
+
+
+async def turn_loop_until(reached, what: str) -> None:
+    """Run the loop until ``reached()``. Works while its clock is stopped, unlike ``wait_for``."""
+    give_up_at = time.monotonic() + _STUCK_AFTER_S
+    while not reached():
+        assert time.monotonic() < give_up_at, f"stuck: {what}"
+        await asyncio.sleep(0)
+
+
+def between_the_close_graces() -> float:
+    """A moment when the HTTP close's grace has run out and that of the stream around it hasn't.
+
+    Past both, the stream reports a pending close of its own, whatever the HTTP layer found.
+    """
+    assert _HTTP_CLOSE_GRACE_S < _STREAM_CLOSE_GRACE_S, (
+        "the stream has to wait longer than the HTTP close inside it to report its outcome"
+    )
+    return (_HTTP_CLOSE_GRACE_S + _STREAM_CLOSE_GRACE_S) / 2
 
 
 def frame(event):
@@ -294,10 +345,19 @@ def test_http_close_failure_or_retention_is_not_clean(close_kind):
 
             task = asyncio.create_task(consume())
             try:
-                await asyncio.wait_for(reading.wait(), 2)
-                task.cancel()
+                await asyncio.wait_for(reading.wait(), _STUCK_AFTER_S)
+                # The close gets a short grace after the cancellation. The clock stands still, so
+                # a close that ends by itself always ends within it. The delayed one runs out of
+                # it when the test says so, and the HTTP layer's report has to come through.
+                with stopped_loop_clock() as clock:
+                    task.cancel()
+                    if close_kind == "delayed":
+                        await turn_loop_until(closing.is_set, "the close didn't start")
+                        assert not task.done()
+                        clock.advance(between_the_close_graces())
+                    await turn_loop_until(task.done, "the cancelled call didn't end")
                 with pytest.raises(asyncio.CancelledError) as caught:
-                    await asyncio.wait_for(task, 2)
+                    await task
                 failures = provider_cancellation_failures(caught.value)
                 assert failures
                 expected_reason = {
@@ -306,7 +366,8 @@ def test_http_close_failure_or_retention_is_not_clean(close_kind):
                     "timeout": "cleanup_timeout",
                     "cancelled": "cleanup_cancelled",
                 }[close_kind]
-                assert any(item.get("cleanup_reason") == expected_reason for item in failures)
+                reasons = [item.get("cleanup_reason") for item in failures]
+                assert reasons == [expected_reason], failures
                 assert all(
                     item.get("remote_settlement_state", "unknown") == "unknown" for item in failures
                 )
@@ -315,10 +376,9 @@ def test_http_close_failure_or_retention_is_not_clean(close_kind):
                 if close_kind == "delayed":
                     assert not settled.is_set()
                     assert deadline_state._PROVIDER_DEADLINE_AWAIT_OWNERS - owners_before
-                    assert any(item.get("cleanup_reason") == "cleanup_pending" for item in failures)
                 release.set()
-                await asyncio.wait_for(settled.wait(), 2)
-                async with asyncio.timeout(2):
+                await asyncio.wait_for(settled.wait(), _STUCK_AFTER_S)
+                async with asyncio.timeout(_STUCK_AFTER_S):
                     while deadline_state._PROVIDER_DEADLINE_AWAIT_OWNERS - owners_before:
                         await asyncio.sleep(0)
             finally:
@@ -410,12 +470,16 @@ def test_loopback_repeated_cancellation_during_owned_close():
 
             task = asyncio.create_task(consume())
             try:
-                await asyncio.wait_for(reading.wait(), 2)
-                task.cancel("first")
-                await asyncio.wait_for(closing.wait(), 2)
-                task.cancel("second")
+                await asyncio.wait_for(reading.wait(), _STUCK_AFTER_S)
+                # The second cancellation has to arrive before the close's grace runs out.
+                with stopped_loop_clock():
+                    task.cancel("first")
+                    await turn_loop_until(closing.is_set, "the close didn't start")
+                    assert not task.done()
+                    task.cancel("second")
+                    await turn_loop_until(task.done, "the cancelled call didn't end")
                 with pytest.raises(asyncio.CancelledError) as caught:
-                    await asyncio.wait_for(task, 2)
+                    await task
                 assert task.cancelling() >= 2
                 failures = provider_cancellation_failures(caught.value)
                 assert failures
@@ -426,9 +490,9 @@ def test_loopback_repeated_cancellation_during_owned_close():
                 assert not settled.is_set()
                 assert deadline_state._PROVIDER_DEADLINE_AWAIT_OWNERS - owners_before
                 release.set()
-                await asyncio.wait_for(settled.wait(), 2)
-                await asyncio.wait_for(peer_closed.wait(), 2)
-                async with asyncio.timeout(2):
+                await asyncio.wait_for(settled.wait(), _STUCK_AFTER_S)
+                await asyncio.wait_for(peer_closed.wait(), _STUCK_AFTER_S)
+                async with asyncio.timeout(_STUCK_AFTER_S):
                     while deadline_state._PROVIDER_DEADLINE_AWAIT_OWNERS - owners_before:
                         await asyncio.sleep(0)
                 assert closes == 1

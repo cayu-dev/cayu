@@ -110,6 +110,8 @@ _PROVIDER_ERROR_REQUEST_REDACTORS: WeakKeyDictionary[ModelProviderError, SecretR
 )
 _PROVIDER_CA_BUNDLE_ENV = "CAYU_PROVIDER_CA_BUNDLE"
 _POST_TERMINAL_DRAIN_SECONDS = 0.05
+# Shorter than base._STREAM_CLOSE_GRACE_S, so the stream around it can still report this outcome.
+_HTTP_CLOSE_GRACE_S = 0.05
 # httpx closes a pooled connection after 5 idle seconds. An agent's next model
 # call usually follows a tool round longer than that (half of a coding hunt's
 # calls did), so each such call paid a new TCP and TLS handshake (about 0.14 s to
@@ -820,7 +822,7 @@ async def stream_sse_json_events(
             retain_cleanup=deadline_controller.retain_dispatched_operation,
             # Socket cancellation can require several event-loop turns.
             # Retain anything still pending after this local-close grace.
-            cancellation_grace_s=0.05,
+            cancellation_grace_s=_HTTP_CLOSE_GRACE_S,
         ):
             response, response_bytes = await deadline_controller.wait_for(
                 anext(responses),
