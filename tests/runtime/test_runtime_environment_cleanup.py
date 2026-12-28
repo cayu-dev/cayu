@@ -14,6 +14,7 @@ from tests.runtime.runtime_environment_support import (
 )
 from tests.runtime.runtime_provider_support import FakeProvider
 from tests.runtime.runtime_session_support import _SETTLED_DRAIN_TIMEOUT_S, collect_events
+from tests.worker_thread_waits import WORKER_WAIT_LIMIT_S, releasing, worker_reaches
 
 import cayu.runtime._environment_lifecycle as environment_lifecycle_module
 from cayu.agents import AgentSpec
@@ -663,9 +664,10 @@ def test_factory_checkpoint_write_failure_reconciles_allocation_ownership(
 def test_cancelled_sqlite_factory_checkpoint_preserves_committed_allocation(
     tmp_path,
 ):
+    transform_started = threading.Event()
+    allow_transform_return = threading.Event()
+
     async def run() -> tuple[list[EnvironmentFactoryReleaseAction], dict[str, Any]]:
-        transform_started = threading.Event()
-        allow_transform_return = threading.Event()
         invocation_release_started = asyncio.Event()
         invocation_release_completed = asyncio.Event()
 
@@ -676,7 +678,7 @@ def test_cancelled_sqlite_factory_checkpoint_preserves_committed_allocation(
                 def delayed_transform(session, checkpoint):
                     transformed = checkpoint_transform(session, checkpoint)
                     transform_started.set()
-                    if not allow_transform_return.wait(timeout=5):
+                    if not allow_transform_return.wait(timeout=WORKER_WAIT_LIMIT_S):
                         raise TimeoutError("test did not release the checkpoint transform")
                     return transformed
 
@@ -723,7 +725,7 @@ def test_cancelled_sqlite_factory_checkpoint_preserves_committed_allocation(
                 ),
             )
         )
-        await asyncio.wait_for(asyncio.to_thread(transform_started.wait), timeout=2)
+        await worker_reaches(transform_started, run_task)
         run_task.cancel()
         await asyncio.sleep(0)
 
@@ -746,7 +748,7 @@ def test_cancelled_sqlite_factory_checkpoint_preserves_committed_allocation(
         assert checkpoint is not None
         return release_actions, checkpoint
 
-    release_actions, checkpoint = asyncio.run(run())
+    release_actions, checkpoint = asyncio.run(releasing(allow_transform_return, run()))
 
     assert release_actions == [EnvironmentFactoryReleaseAction.PRESERVE]
     assert checkpoint["environment_factory_reconnect"] == {

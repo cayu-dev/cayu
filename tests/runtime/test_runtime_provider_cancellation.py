@@ -15,6 +15,7 @@ from tests.provider_cleanup_assertions import without_redacted_cleanup_context
 from tests.provider_traceback_assertions import is_cayu_source_filename
 from tests.runtime.runtime_provider_support import FakeProvider
 from tests.runtime.runtime_session_support import collect_events, collect_interrupt_events
+from tests.worker_thread_waits import worker_reaches
 
 import cayu.providers._credential_boundary as credential_boundary_module
 from cayu._exception_groups import iter_exception_tree
@@ -191,10 +192,7 @@ def test_cayu_app_preserves_caller_cancellation_during_provider_stream_cleanup(
         assert all(canary not in str(warning.message) for warning in recwarn)
 
         provider.iterator.cleanup_release.set()
-        await asyncio.wait_for(
-            asyncio.to_thread(provider.iterator.cleanup_finished.wait),
-            timeout=2,
-        )
+        await worker_reaches(provider.iterator.cleanup_finished)
 
     asyncio.run(run())
 

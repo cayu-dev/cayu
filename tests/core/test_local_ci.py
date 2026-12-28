@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import runpy
 import shlex
 import shutil
@@ -9,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from tests.worker_thread_waits import WORKER_WAIT_LIMIT_S
 
 _ROOT = Path(__file__).parents[2]
 _RUNNER = runpy.run_path(str(_ROOT / "scripts" / "run_ci.py"))
@@ -364,9 +366,24 @@ def test_sqlite_lane_repeats_the_canonical_nodes_three_times() -> None:
     ) in _RUNNER["_SQLITE_CANCELLATION_TESTS"]
     # Version-sensitive cancellation tests run once more on each supported Python.
     assert runner.evidence[5].command == shlex.join(
-        ("uv", "run", "--no-sync", "pytest", "-q", *_RUNNER["_VERSIONED_CANCELLATION_TESTS"])
+        (*_RUNNER["_SQLITE_CANCELLATION_PYTEST"], *_RUNNER["_VERSIONED_CANCELLATION_TESTS"])
     )
     assert "tests/core/test_task_wait.py" in runner.evidence[5].command
+
+
+def test_a_hang_in_the_sqlite_lane_prints_its_stack_before_the_job_stops() -> None:
+    workflow = (_ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = workflow.split("\n  sqlite-cancellation:\n")[1]
+    limit = re.search(r"^    timeout-minutes: (\d+)$", job, re.MULTILINE)
+    assert limit is not None
+    job_limit_s = int(limit[1]) * 60
+    stacks_after_s = _RUNNER["_SQLITE_CANCELLATION_STACKS_AFTER_S"]
+
+    # A failing test may use up both waits: for its worker, and in the worker it holds.
+    assert 2 * WORKER_WAIT_LIMIT_S < stacks_after_s < job_limit_s
+    assert {"-v", f"faulthandler_timeout={stacks_after_s}"} <= set(
+        _RUNNER["_SQLITE_CANCELLATION_PYTEST"]
+    )
 
 
 def test_fault_injection_lane_runs_the_sample_unless_exhaustive() -> None:

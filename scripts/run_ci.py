@@ -873,6 +873,24 @@ def _run_python_suite(runner: LocalCiRunner, *, jobs: int) -> None:
     _run_postgres_18(runner)
 
 
+# The job stops after 5 minutes, so the 10 minutes pytest is set to wait before it prints every
+# thread's stack never pass there. This leaves 3 minutes for the rest of the job, whose slowest
+# green runs take under 2 in all, so even a hang in its last test prints its stack in time. It
+# is also longer than a healthy test (about a second) and than a test that fails after both
+# waits tests/worker_thread_waits.py limits, for its worker and in the worker it holds.
+_SQLITE_CANCELLATION_STACKS_AFTER_S = (5 - 3) * 60
+# -v prints a test's name before it runs, so a hang has a name as well.
+_SQLITE_CANCELLATION_PYTEST = (
+    "uv",
+    "run",
+    "--no-sync",
+    "pytest",
+    "-v",
+    "-o",
+    f"faulthandler_timeout={_SQLITE_CANCELLATION_STACKS_AFTER_S}",
+)
+
+
 def _run_sqlite_cancellation_version(runner: LocalCiRunner, python_version: str) -> None:
     if python_version not in _SQLITE_PYTHON_VERSIONS:
         raise ValueError(f"unsupported SQLite cancellation Python: {python_version}")
@@ -895,25 +913,19 @@ def _run_sqlite_cancellation_version(runner: LocalCiRunner, python_version: str)
         ),
     )
     for attempt in range(1, 4):
-        command = (
-            "uv",
-            "run",
-            "--no-sync",
-            "pytest",
-            "-q",
-            *_SQLITE_CANCELLATION_TESTS,
-        )
+        command = (*_SQLITE_CANCELLATION_PYTEST, *_SQLITE_CANCELLATION_TESTS)
         runner.run(
             f"SQLite cancellation Python {python_version}, attempt {attempt}/3",
             command,
             proof_command=(
-                "uv run --no-sync pytest -q <10 canonical SQLite cancellation nodes> "
+                f"{shlex.join(_SQLITE_CANCELLATION_PYTEST)} "
+                "<10 canonical SQLite cancellation nodes> "
                 f"# sha256={hashlib.sha256(shlex.join(command).encode()).hexdigest()}"
             ),
         )
     runner.run(
         f"Cancellation semantics Python {python_version}",
-        ("uv", "run", "--no-sync", "pytest", "-q", *_VERSIONED_CANCELLATION_TESTS),
+        (*_SQLITE_CANCELLATION_PYTEST, *_VERSIONED_CANCELLATION_TESTS),
     )
 
 

@@ -19,6 +19,7 @@ from tests.core._explicit_compaction_fixtures import (
     _create_profiled_session,
 )
 from tests.lost_worker_lease import StoreTime
+from tests.worker_thread_waits import WORKER_WAIT_LIMIT_S, worker_reaches
 
 import cayu.runtime._session_engine as session_engine_module
 from cayu.agents import AgentSpec
@@ -1805,7 +1806,7 @@ def test_sqlite_stalled_claim_renewal_cannot_keep_work_running_after_deadline(
                     if commit_started_before_stall:
                         commit_guard()
                     self.guard_started.set()
-                    if not self.release_guard.wait(timeout=15):
+                    if not self.release_guard.wait(timeout=WORKER_WAIT_LIMIT_S):
                         raise TimeoutError("test did not release the renewal commit guard")
                     if not commit_started_before_stall:
                         commit_guard()
@@ -1879,10 +1880,7 @@ def test_sqlite_stalled_claim_renewal_cannot_keep_work_running_after_deadline(
 
             task = asyncio.create_task(collect())
             await asyncio.wait_for(compactor.started.wait(), timeout=15)
-            await asyncio.wait_for(
-                asyncio.to_thread(store.guard_started.wait),
-                timeout=15,
-            )
+            await worker_reaches(store.guard_started, task)
             now["value"] = accepted_at + timedelta(seconds=10)
             await asyncio.wait_for(compactor.cancelled.wait(), timeout=15)
 
@@ -1969,7 +1967,7 @@ def test_sqlite_caller_cancellation_does_not_wait_for_stalled_claim_write(
                 def delayed_commit_guard() -> None:
                     commit_guard()
                     self.guard_started.set()
-                    if not self.release_guard.wait(timeout=5):
+                    if not self.release_guard.wait(timeout=WORKER_WAIT_LIMIT_S):
                         raise TimeoutError("test did not release the renewal commit guard")
 
                 kwargs["commit_guard"] = delayed_commit_guard
@@ -2027,10 +2025,7 @@ def test_sqlite_caller_cancellation_does_not_wait_for_stalled_claim_write(
 
             task = asyncio.create_task(collect())
             await asyncio.wait_for(compactor.started.wait(), timeout=10)
-            await asyncio.wait_for(
-                asyncio.to_thread(store.guard_started.wait),
-                timeout=5,
-            )
+            await worker_reaches(store.guard_started, task)
             task.cancel("cancel while claim commit is stalled")
 
             with pytest.raises(

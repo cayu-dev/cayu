@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from tests.worker_thread_waits import WORKER_WAIT_LIMIT_S, releasing, worker_reaches
 
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
@@ -493,7 +494,7 @@ class _BlockedThreadReplaceWorkspace(LocalWorkspace):
             if _revision(before) != expected_revision:
                 raise AssertionError("test mutation received a stale revision")
             self.entered.set()
-            if not self.release.wait(timeout=5):
+            if not self.release.wait(timeout=WORKER_WAIT_LIMIT_S):
                 raise TimeoutError("test mutation was not released")
             (self.root / path).write_bytes(content)
             digest = hashlib.sha256(content).hexdigest()
@@ -513,13 +514,14 @@ class _BlockedThreadReplaceWorkspace(LocalWorkspace):
 def test_apply_patch_mutation_facade_waits_for_cancelled_dispatch_and_records_receipt(
     tmp_path: Path,
 ) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    original = b"value = old\n"
+    updated = b"value = new\n"
+    (root / "a.txt").write_bytes(original)
+    raw_workspace = _BlockedThreadReplaceWorkspace(root)
+
     async def scenario() -> None:
-        root = tmp_path / "workspace"
-        root.mkdir()
-        original = b"value = old\n"
-        updated = b"value = new\n"
-        (root / "a.txt").write_bytes(original)
-        raw_workspace = _BlockedThreadReplaceWorkspace(root)
         receipts: list[tuple[str, str, object]] = []
         snapshot = InvocationRedactorSnapshot(0, SecretRedactor())
         facade = invocation_workspace_handle(
@@ -553,7 +555,7 @@ def test_apply_patch_mutation_facade_waits_for_cancelled_dispatch_and_records_re
                 },
             )
         )
-        await asyncio.wait_for(asyncio.to_thread(raw_workspace.entered.wait), timeout=2)
+        await worker_reaches(raw_workspace.entered, task)
         task.cancel()
         await asyncio.sleep(0)
         assert task.done() is False
@@ -567,7 +569,7 @@ def test_apply_patch_mutation_facade_waits_for_cancelled_dispatch_and_records_re
             ("replace_bytes", "a.txt")
         ]
 
-    asyncio.run(scenario())
+    asyncio.run(releasing(raw_workspace.release, scenario()))
 
 
 class _AmbiguousMoveWorkspace(LocalWorkspace):

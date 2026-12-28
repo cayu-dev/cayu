@@ -16,6 +16,7 @@ from pydantic import SecretStr
 from tests.core._event_projection_support import private_events_for_public_events
 from tests.core._run_lineage_support import assert_root_run_lineage
 from tests.core.session_store_conformance.support import forked_settings_checkpoint
+from tests.worker_thread_waits import WORKER_WAIT_LIMIT_S, releasing, worker_reaches
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.agents import AgentSpec
@@ -4340,7 +4341,7 @@ def test_sqlite_off_thread_writer_retains_connection_ownership_during_cancellati
 
     def blocked_write(connection: sqlite3.Connection) -> str:
         worker_started.set()
-        if not release_worker.wait(timeout=5):
+        if not release_worker.wait(timeout=WORKER_WAIT_LIMIT_S):
             raise TimeoutError("test did not release the SQLite writer")
         connection.execute("SELECT 1")
         return "first"
@@ -4352,7 +4353,7 @@ def test_sqlite_off_thread_writer_retains_connection_ownership_during_cancellati
 
     async def run() -> None:
         owner = asyncio.create_task(store._run_write(blocked_write))
-        await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=2)
+        await worker_reaches(worker_started, owner)
 
         owner.cancel("first cancellation")
         await asyncio.sleep(0)
@@ -4378,7 +4379,7 @@ def test_sqlite_off_thread_writer_retains_connection_ownership_during_cancellati
         assert await follower == "second"
         await close_task
 
-    asyncio.run(run())
+    asyncio.run(releasing(release_worker, run()))
 
 
 def test_sqlite_pending_cancellation_retains_off_thread_connection_ownership(
@@ -4391,7 +4392,7 @@ def test_sqlite_pending_cancellation_retains_off_thread_connection_ownership(
 
     def blocked_write(connection: sqlite3.Connection) -> None:
         worker_started.set()
-        if not release_worker.wait(timeout=5):
+        if not release_worker.wait(timeout=WORKER_WAIT_LIMIT_S):
             raise TimeoutError("test did not release the pending-cancellation worker")
         connection.execute("SELECT 1")
 
@@ -4407,7 +4408,7 @@ def test_sqlite_pending_cancellation_retains_off_thread_connection_ownership(
             await store._run_write(blocked_write)
 
         owner = asyncio.create_task(start_with_pending_cancellation())
-        await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=2)
+        await worker_reaches(worker_started, owner)
         follower = asyncio.create_task(store._run_write(follower_write))
         close_task = asyncio.create_task(store.close())
         await asyncio.sleep(0)
@@ -4425,7 +4426,7 @@ def test_sqlite_pending_cancellation_retains_off_thread_connection_ownership(
         await follower
         await close_task
 
-    asyncio.run(run())
+    asyncio.run(releasing(release_worker, run()))
 
 
 def test_sqlite_task_sweep_cannot_end_off_thread_connection_ownership(
@@ -4438,7 +4439,7 @@ def test_sqlite_task_sweep_cannot_end_off_thread_connection_ownership(
 
     def blocked_write(connection: sqlite3.Connection) -> None:
         worker_started.set()
-        if not release_worker.wait(timeout=5):
+        if not release_worker.wait(timeout=WORKER_WAIT_LIMIT_S):
             raise TimeoutError("test did not release the task-sweep worker")
         connection.execute("SELECT 1")
 
@@ -4448,7 +4449,7 @@ def test_sqlite_task_sweep_cannot_end_off_thread_connection_ownership(
 
     async def run() -> None:
         owner = asyncio.create_task(store._run_write(blocked_write))
-        await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=2)
+        await worker_reaches(worker_started, owner)
 
         current_task = asyncio.current_task()
         assert current_task is not None
@@ -4473,7 +4474,7 @@ def test_sqlite_task_sweep_cannot_end_off_thread_connection_ownership(
         await follower
         await close_task
 
-    asyncio.run(run())
+    asyncio.run(releasing(release_worker, run()))
 
 
 def test_sqlite_off_thread_reader_retains_connection_ownership_during_cancellation(
@@ -4486,7 +4487,7 @@ def test_sqlite_off_thread_reader_retains_connection_ownership_during_cancellati
 
     def blocked_read(connection: sqlite3.Connection) -> int:
         worker_started.set()
-        if not release_worker.wait(timeout=5):
+        if not release_worker.wait(timeout=WORKER_WAIT_LIMIT_S):
             raise TimeoutError("test did not release the SQLite reader")
         return connection.execute("SELECT 1").fetchone()[0]
 
@@ -4496,7 +4497,7 @@ def test_sqlite_off_thread_reader_retains_connection_ownership_during_cancellati
 
     async def run() -> None:
         owner = asyncio.create_task(store._run_read(blocked_read))
-        await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=2)
+        await worker_reaches(worker_started, owner)
 
         # The file-backed writer uses a different physical connection and must
         # remain independent of the occupied read connection.
@@ -4509,7 +4510,7 @@ def test_sqlite_off_thread_reader_retains_connection_ownership_during_cancellati
         follower = asyncio.create_task(store._run_read(follower_read))
         # A second reader may finish while the cancelled reader still owns
         # its physical connection. Shutdown must wait for that original owner.
-        assert await asyncio.wait_for(follower, timeout=2) == 2
+        assert await asyncio.wait_for(follower, timeout=WORKER_WAIT_LIMIT_S) == 2
         close_task = asyncio.create_task(store.close())
         await asyncio.sleep(0)
 
@@ -4524,7 +4525,7 @@ def test_sqlite_off_thread_reader_retains_connection_ownership_during_cancellati
         release_worker.set()
         await close_task
 
-    asyncio.run(run())
+    asyncio.run(releasing(release_worker, run()))
 
 
 def test_sqlite_off_thread_worker_failure_and_cancellation_remain_observable(
@@ -4550,7 +4551,7 @@ def test_sqlite_off_thread_worker_failure_and_cancellation_remain_observable(
 
     def fail_after_cancellation(_connection: sqlite3.Connection) -> None:
         worker_started.set()
-        if not release_worker.wait(timeout=5):
+        if not release_worker.wait(timeout=WORKER_WAIT_LIMIT_S):
             raise TimeoutError("test did not release the failing SQLite worker")
         raise cancelled_failure
 
@@ -4570,7 +4571,7 @@ def test_sqlite_off_thread_worker_failure_and_cancellation_remain_observable(
         assert current_task.cancelling() == 0
 
         owner = asyncio.create_task(store._run_write(fail_after_cancellation))
-        await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=2)
+        await worker_reaches(worker_started, owner)
         owner.cancel()
         release_worker.set()
         with pytest.raises(asyncio.CancelledError) as cancellation:
@@ -4583,7 +4584,7 @@ def test_sqlite_off_thread_worker_failure_and_cancellation_remain_observable(
         assert owner.cancelled()
         await store.close()
 
-    asyncio.run(run())
+    asyncio.run(releasing(release_worker, run()))
 
 
 def test_sqlite_in_memory_read_cancellation_serializes_shared_writer_connection() -> None:
@@ -4594,7 +4595,7 @@ def test_sqlite_in_memory_read_cancellation_serializes_shared_writer_connection(
 
     def blocked_read(connection: sqlite3.Connection) -> int:
         worker_started.set()
-        if not release_worker.wait(timeout=5):
+        if not release_worker.wait(timeout=WORKER_WAIT_LIMIT_S):
             raise TimeoutError("test did not release the in-memory SQLite reader")
         return connection.execute("SELECT 1").fetchone()[0]
 
@@ -4604,7 +4605,7 @@ def test_sqlite_in_memory_read_cancellation_serializes_shared_writer_connection(
 
     async def run() -> None:
         owner = asyncio.create_task(store._run_read(blocked_read))
-        await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=2)
+        await worker_reaches(worker_started, owner)
         owner.cancel()
         writer = asyncio.create_task(store._run_write(write))
         await asyncio.sleep(0)
@@ -4620,7 +4621,7 @@ def test_sqlite_in_memory_read_cancellation_serializes_shared_writer_connection(
         await writer
         await store.close()
 
-    asyncio.run(run())
+    asyncio.run(releasing(release_worker, run()))
 
 
 def test_sqlite_connect_rejects_read_only_in_memory_database():
