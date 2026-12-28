@@ -365,3 +365,33 @@ def test_a_decision_says_when_the_calls_it_settled_are_not_known(
     [item] = json.loads(capsys.readouterr().out)["items"]
     assert main(["inbox", "approve", item["id"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["calls"] is None
+
+
+def test_a_question_names_the_calls_that_go_on_with_the_answer(shown, capsys) -> None:
+    out = shown("ask_user", "allow_read", "refuse_delete")
+    assert "3 calls with one answer" in out
+    calls = [
+        "1. ask_user: goes on when answered",
+        "2. allow_read: goes on when answered",
+        "3. refuse_delete: denied by the policy, doesn't run",
+    ]
+    assert _decides(out) == calls
+    assert main(["inbox", "list"]) == 0
+    assert "1 of 3 calls: Which city?" in capsys.readouterr().out
+    assert main(["inbox", "list", "--json"]) == 0
+    [item] = json.loads(capsys.readouterr().out)["items"]
+    assert main(["inbox", "answer", item["id"], "Oslo"]) == 0
+    assert "This settled 3 calls:\n" + "\n".join(calls) in capsys.readouterr().out
+
+
+def test_a_question_alone_in_its_step_says_nothing_more(shown, capsys) -> None:
+    assert "decides" not in shown("ask_user")
+    assert main(["inbox", "list"]) == 0
+    assert "calls" not in capsys.readouterr().out
+
+
+def test_a_question_says_when_its_calls_are_not_known(shown, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(_pending_approval_reader, "question_calls", lambda _pending: None)
+    assert "which other calls go on isn't known; answering may run some" in shown("ask_user")
+    assert main(["inbox", "list"]) == 0
+    assert "1 of ? calls: Which city?" in capsys.readouterr().out

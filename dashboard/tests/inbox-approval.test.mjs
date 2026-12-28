@@ -138,3 +138,14 @@ test("one call is said only when a source says so and none disagrees", () => {
     assert.equal(said({ approval, review: reviewedThree }), "unknown")
   }
 })
+
+test("a question lists the calls its answer lets go on", () => {
+  const asks = { tool_name: "ask_user", on_grant: "eligible", reason: null }
+  const refused = { tool_name: "delete_letter", on_grant: "denied", reason: null }
+  assert.equal(decidedCalls({ kind: "question", question_calls: [asks] }), null)
+  assert.equal(decidedCalls({ kind: "question" }), "unknown")
+  assert.deepEqual(
+    decidedCalls({ kind: "question", question_calls: [asks, refused] }).map((call) => call.outcome),
+    ["goes on when you answer", "denied by the policy, doesn't run"],
+  )
+})

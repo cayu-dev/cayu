@@ -152,6 +152,8 @@ test("one approval names every call it releases, and the ones it doesn't", async
 });
 
 test("a refusal says why, and an updated Agent leaves only what can still be decided", async ({ page, request }) => {
+  // It waits for the page's own refreshes.
+  test.setTimeout(90_000);
   const cayu = await inbox(page, [ITEMS.approval]);
   const { already_settled, profile_changed, superseded, unavailable } = REFUSED;
   await open(page, request);
@@ -243,6 +245,25 @@ test("a reviewed call is shown as text, says what is cut, and is decided as read
   expect(cayu.sent).toEqual([{ id: REVIEW.item.id, body: { decision: "approve", review_reference: REVIEW.view.reference } }]);
 });
 
+test("a call that plans runs in other places names them, even when it is the only one", async ({ page, request }) => {
+  const [call] = ITEMS.approval.approval.calls;
+  const planned_runs = [
+    { tool_name: "run_command", place: "copy", needs_approval: true, reason: "Runs a command." },
+    { tool_name: "look_up", place: "copy", needs_approval: false, reason: null },
+  ];
+  const cayu = await inbox(page, [{ ...ITEMS.approval, approval: { ...ITEMS.approval.approval, calls: [{ ...call, planned_runs }] } }]);
+  await open(page, request);
+  await expect(page.getByText("What approving does:")).toBeVisible();
+  const runs = page.getByRole("list", { name: "Runs it will make" }).getByRole("listitem");
+  await expect(runs).toHaveText(["runs run_command in copy (Runs a command.)", "runs look_up in copy"]);
+
+  // A call that waits with a question can plan some too.
+  const asking = { tool_name: "ask_user", on_grant: "eligible", reason: null };
+  cayu.items = [{ ...ITEMS.question, question_calls: [asking, { ...call, planned_runs: [planned_runs[1]] }] }];
+  await page.reload();
+  await expect(runs).toHaveText(["runs look_up in copy"]);
+});
+
 test("a review that lists no call, or other calls than the approval, leaves them unknown", async ({ page, request }) => {
   const cayu = await inbox(page, [REVIEW.item], REVIEW.needs);
   let view: object = REVIEW.view;
@@ -268,17 +289,30 @@ test("a review that lists no call, or other calls than the approval, leaves them
   }
 });
 
-test("a reviewed question names the calls that answering lets go on", async ({ page, request }) => {
-  await inbox(page, [REVIEW.question], REVIEW.needs);
-  await page.route(/\/human-review\?purpose=approvals$/, (route) => route.fulfill({ json: REVIEW.question_view }));
+test("a question names the calls that answering lets go on, with a review or without", async ({ page, request }) => {
+  const cayu = await inbox(page, [REVIEW.question]);
+  const listed = page.getByRole("list", { name: "Calls this decides" }).getByRole("listitem");
+  const calls = ["ask_user: may run when you answer", "look_up: may run when you answer", "remove: refused by the Agent's policy, doesn't run"];
   await open(page, request);
+  await expect(listed).toHaveText(calls);
+  await expect(page.getByText("One answer covers all 3 calls of this step:")).toBeVisible();
+  // One alone in its step says nothing more, and one whose calls Cayu couldn't read says so.
+  cayu.items = [ITEMS.question];
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Rome" })).toBeVisible();
+  await expect(listed).toHaveCount(0);
+  cayu.items = [{ ...ITEMS.question, question_calls: undefined }];
+  await page.reload();
+  await expect(page.getByText("Answering may run more than this one.")).toBeVisible();
+
+  cayu.items = [REVIEW.question];
+  await page.route(/\/app\/inbox-review$/, (route) => route.fulfill({ json: REVIEW.needs }));
+  await page.route(/\/human-review\?purpose=approvals$/, (route) => route.fulfill({ json: REVIEW.question_view }));
+  await page.reload();
   await expect(page.getByRole("button", { name: "Send answer" })).toBeDisabled();
   await page.getByRole("button", { name: "Show what waits" }).click();
-  await expect(page.getByRole("list", { name: "Calls this decides" }).getByRole("listitem")).toHaveText([
-    "ask_user: may run when you answer",
-    "look_up: may run when you answer",
-    "remove: refused by the Agent's policy, doesn't run",
-  ]);
+  await expect(page.getByRole("button", { name: "Read it again" })).toBeVisible();
+  await expect(listed).toHaveText(calls);
 });
 
 test("a question's choices are text, and a hidden page reads nothing", async ({ page, request }) => {

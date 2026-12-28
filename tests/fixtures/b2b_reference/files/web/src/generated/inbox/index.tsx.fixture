@@ -259,7 +259,7 @@ function ItemCard({
       {item.question && item.question !== item.title ? <p className="text-sm break-words whitespace-pre-wrap">{item.question}</p> : null}
       {item.detail && item.detail !== item.question ? <p className="text-sm break-words whitespace-pre-wrap">{item.detail}</p> : null}
       {item.approval?.tool_effect === "external" ? <p className="text-sm font-medium">This call may change something outside the Agent.</p> : null}
-      {question && !review ? null : <CallsDecided calls={calls} question={question} />}
+      <CallsDecided calls={calls} question={question} />
       {needs.required ? (
         <ReviewBlock item={item} purpose={needs.purpose} review={review} onReview={setReview} />
       ) : question ? null : (
@@ -312,25 +312,26 @@ const ON_ANSWER = { ...ON_GRANT, eligible: "may run when you answer" };
 type Calls = NonNullable<InboxItem["approval"]>["calls"];
 
 /**
- * Every call an approval decides, or undefined when that isn't known: a source that lists none
+ * Every call an approval or an answer decides, or undefined when that isn't known: a source that lists none
  * couldn't be read, and two that disagree prove nothing, so neither is taken for a single call.
  */
 function decidedCalls(item: InboxItem, review: Review | null): Calls {
-  const listed = item.approval?.calls ?? [];
-  const reviewed = (review?.calls ?? []).map(({ tool_name, on_grant }) => ({
+  const listed = (item.kind === "question" ? item.question_calls : item.approval?.calls) ?? [];
+  const reviewed = (review?.calls ?? []).map(({ tool_name, on_grant, planned_runs }) => ({
     // A review names a call nothing answers to, which the model may have made up. The list doesn't.
     tool_name: on_grant === "withheld" ? null : plain(tool_name),
     on_grant,
     reason: null,
+    planned_runs: planned_runs?.map((run) => ({ tool_name: plain(run.tool_name), place: plain(run.place), reason: null })),
   }));
   if (listed.length && reviewed.length && listed.length !== reviewed.length) return undefined;
   if (listed.length) return listed;
   return reviewed.length ? reviewed : undefined;
 }
 
-/** Every call a decision covers, when it is more than the one the card names and that one runs. */
+/** Every call a decision covers, when it is more than the one the card names, or that one won't run or plans runs. */
 function CallsDecided({ calls, question }: { calls: Calls; question: boolean }) {
-  if (calls?.length === 1 && calls[0]?.on_grant === "eligible") return null;
+  if (calls?.length === 1 && calls[0]?.on_grant === "eligible" && !calls[0].planned_runs?.length) return null;
   if (!calls)
     return (
       <Alert variant="warning">
@@ -339,13 +340,26 @@ function CallsDecided({ calls, question }: { calls: Calls; question: boolean }) 
     );
   return (
     <div className="flex flex-col gap-1 text-sm">
-      <p className="font-medium">{calls.length === 1 ? "What approving does:" : `One decision covers all ${calls.length} calls of this step:`}</p>
+      <p className="font-medium">
+        {calls.length === 1 ? "What approving does:" : `One ${question ? "answer" : "decision"} covers all ${calls.length} calls of this step:`}
+      </p>
       <ol aria-label="Calls this decides" className="list-decimal pl-5">
         {calls.map((call, index) => (
           // oxlint-disable-next-line react/no-array-index-key -- a fixed list, and names repeat
           <li key={index} className="break-words">
             {call.tool_name ?? "An unnamed call"}: {(question ? ON_ANSWER : ON_GRANT)[call.on_grant]}
             {call.reason ? ` (${call.reason})` : ""}
+            {call.planned_runs?.length ? (
+              <ul aria-label="Runs it will make" className="list-disc pl-5">
+                {call.planned_runs.map((run, at) => (
+                  // oxlint-disable-next-line react/no-array-index-key -- a fixed plan, and runs repeat
+                  <li key={at}>
+                    runs {run.tool_name} in {run.place}
+                    {run.reason ? ` (${run.reason})` : ""}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </li>
         ))}
       </ol>

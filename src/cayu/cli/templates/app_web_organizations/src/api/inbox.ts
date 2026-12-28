@@ -7,6 +7,16 @@ import type { Requester } from "@kit/data";
  * Text in an item comes from the Agent and its model: show it as text, never as markup.
  */
 const onGrant = z.enum(["eligible", "denied", "withheld"]);
+// Runs the call's tool will make in other places, as it planned them; absent when it planned none.
+const plannedRun = z.object({ tool_name: z.string(), place: z.string(), reason: z.string().nullable() });
+const calls = z.array(
+  z.object({
+    tool_name: z.string().nullable(),
+    on_grant: onGrant,
+    reason: z.string().nullable(),
+    planned_runs: z.array(plannedRun).optional(),
+  }),
+);
 const item = z.object({
   id: z.string(),
   kind: z.string(),
@@ -20,11 +30,13 @@ const item = z.object({
     .object({
       tool_effect: z.string(),
       // Every call the decision settles; absent when Cayu couldn't read them.
-      calls: z.array(z.object({ tool_name: z.string().nullable(), on_grant: onGrant, reason: z.string().nullable() })).optional(),
+      calls: calls.optional(),
     })
     .nullable(),
   question: z.string().nullable(),
   options: z.array(z.string()),
+  // Every call of the step that goes on with the answer; absent when Cayu couldn't read them.
+  question_calls: calls.optional(),
   decisions: z.array(z.string()),
 });
 export type InboxItem = z.infer<typeof item>;
@@ -48,7 +60,14 @@ export type ReviewNeeds = z.infer<typeof reviewNeeds>;
 const review = z.object({
   status: z.enum(["permitted", "redacted", "unavailable"]),
   guidance: z.string(),
-  calls: z.array(z.object({ tool_call_id: z.string(), tool_name: z.string(), on_grant: onGrant })),
+  calls: z.array(
+    z.object({
+      tool_call_id: z.string(),
+      tool_name: z.string(),
+      on_grant: onGrant,
+      planned_runs: z.array(plannedRun.omit({ reason: true })).optional(),
+    }),
+  ),
   fields: z.array(z.object({ label: z.string(), text: z.string() })),
   long_fields: z.array(z.object({ key: z.string(), label: z.string(), characters: z.number() })),
   // Names exactly what was shown. A decision carries it back as it came.

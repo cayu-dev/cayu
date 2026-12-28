@@ -271,6 +271,7 @@ export type InboxDecision =
   | "approve"
   | "deny"
   | "answer"
+  | "recover"
   | "dismiss"
   | "keep"
   | "drop"
@@ -297,6 +298,8 @@ export interface InboxItem {
   kind: InboxItemKind
   attention_id: string | null
   session_id: string | null
+  /** The title of the session an approval, question or recovery item waits in, if it has one. */
+  session_title?: string | null
   agent_name: string | null
   created_at: string
   title: string
@@ -351,10 +354,67 @@ export interface InboxItem {
   } | null
   question: string | null
   options: string[]
-  knowledge: { entry_id: string; revision: number; kind: string } | null
+  /**
+   * Every call of the step a session's question is part of, in the model's order. Answering
+   * lets the "eligible" ones run, and the call that asks is one of them. `tool_name` is null
+   * for a withheld one. Absent for other kinds, and when they aren't known: say so, since
+   * answering may run others.
+   */
+  question_calls?: {
+    tool_name: string | null
+    on_grant: "eligible" | "denied" | "withheld"
+    reason: string | null
+    /** The runs its tool will make in other places if it runs. Absent when it planned none. */
+    planned_runs?: {
+      tool_name: string
+      place: string
+      /** Always false here: a call that needs a person is asked about before the question. */
+      needs_approval: boolean
+      reason: string | null
+    }[]
+  }[]
+  knowledge: {
+    entry_id: string
+    revision: number
+    kind: string
+    /** Set when a reviewer dropped this entry and it was proposed again. */
+    dropped_before?: {
+      revision: number
+      decided_by: string | null
+      decided_at: string
+      reason: string | null
+    } | null
+  } | null
   notice: InboxNotice | null
-  /** What the item accepts; empty for recovery items, settled in the Developer dashboard. */
+  /** What the item accepts; empty when it is settled elsewhere. */
   decisions: InboxDecision[]
+  /**
+   * What recovering a recovery item takes, always with a `reason`. "lookup": no evidence, or
+   * `structured`; "structured": `structured`; "outcome": `outcome` and `message`. Null for
+   * other kinds, and when the item can only be dismissed.
+   */
+  recovery?: {
+    evidence: "lookup" | "structured" | "outcome"
+    /** The JSON Schema `structured` must match; null for "outcome". */
+    evidence_schema: Record<string, unknown> | null
+    /** Send the question's `answer` too. */
+    answer_required: boolean
+  } | null
+  /** A recovery item's runner commands, without their arguments. Only with `getInboxItem`. */
+  command_summary?: {
+    programs: string[]
+    effect_class: "read_only" | "local_write" | "network" | "push" | "unknown"
+    /** Some program names aren't shown. */
+    programs_withheld: boolean
+  } | null
+  /** The paused session's deadline, for approvals and questions; null when it has none. */
+  execution_deadline?: {
+    expires_at: string
+    source: string
+    origin: "explicit" | "run_default" | "enclosing" | null
+    /** False when settling gives the session back the time it had left when it paused. */
+    waiting_counts: boolean
+  } | null
 }
 
 /** An application notice. An older server leaves out `role` and what follows it. */
@@ -417,6 +477,10 @@ export interface InboxItemState {
    * knowledge the call rests on and how it stands now. Null for other items.
    */
   knowledge_relied_on?: InboxKnowledgeReliance | null
+  /** For a notice read on its own that no longer waits: what it said and asked. */
+  past_item?: InboxItem | null
+  /** For a notice read on its own: the item of the occurrence before it. */
+  previous_id?: string | null
 }
 
 export interface InboxKnowledgeRevision {
@@ -441,6 +505,8 @@ export interface InboxKnowledgeReliance {
   incomplete_because: string[]
   /** Some of it isn't shown to this caller; nothing else is said about that part. */
   withheld: boolean
+  /** Names all of the above. Send it as `knowledge_seen` when approving. */
+  digest: string
 }
 
 export interface InboxIssue {
@@ -460,21 +526,40 @@ export interface InboxPage {
 /** The body of `POST /api/inbox/{id}/settle`. */
 export interface InboxSettleRequest {
   decision: InboxDecision
-  /** Optional durable rationale for every decision. */
+  /**
+   * Durable rationale. Required for `recover` and `dismiss`, and never blank. Optional for
+   * the others; only the answer to a notice's question doesn't take one.
+   */
   reason?: string
   /** For `approve`: the changed arguments the tool runs with. */
   arguments?: Record<string, unknown>
   /** For `approve`: an edit the application stored itself, named by digests. */
   approval_revision?: { proposed_digest: string; approved_digest: string }
-  /** For `answer`. */
+  /** For `answer`, and for `recover` when the item's `recovery.answer_required`. */
   answer?: string
-  /** Required when the application configures a human-review policy. */
+  /** For `recover`: the evidence that names the effect; with `outcome`, the call's result. */
+  structured?: Record<string, unknown>
+  /** For `recover` with the evidence "outcome": what happened. It and `message` go together. */
+  outcome?: "completed" | "failed"
+  message?: string
+  /**
+   * Required for an approval or a session's question when the application configures a
+   * human-review policy. It can't go with `arguments`.
+   */
   review_reference?: Record<string, unknown>
   /** Exact task continuation authority for a worker-owned approval or question. */
   task_worker_id?: string
   /** An elected interrupted handoff; requires task_worker_id. */
   task_handoff_id?: string
   task_continuation?: "claim"
+  /**
+   * For an approval refused with "profile_changed": adopt the application's current profile.
+   * Use a new `idempotency_key` for each adoption. `requested_by` is only for a server
+   * without authentication; otherwise it is refused.
+   */
+  profile_adoption?: { idempotency_key: string; reason: string; requested_by?: string }
+  /** For `approve`: the `digest` of the `knowledge_relied_on` the person was shown. */
+  knowledge_seen?: string
 }
 
 export type InboxSettleResult =
@@ -493,6 +578,10 @@ export type InboxSettleResult =
         | "unavailable"
         | "not_settleable"
         | "conflict"
+        | "profile_changed"
+        | "knowledge_changed"
+        | "evidence_rejected"
+        | "outcome_still_unknown"
       message: string
       item: InboxItemState | null
     }

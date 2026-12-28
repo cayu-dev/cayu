@@ -185,6 +185,7 @@ from cayu.sessions.pending_action_contracts import (
     PendingActionRecord,
     PendingActionResultTooLarge,
     PendingActionSession,
+    PendingApprovalCall,
     human_attention_id,
 )
 from cayu.sessions.pending_actions import (
@@ -777,21 +778,27 @@ def _inbox_approval(
             )
             for source in context.get("taint_sources", [])
         ],
-        calls=None
-        if action.approval_calls is None
-        else [
-            InboxApprovalCall(
-                tool_name=cayu_app.redact_json(call.tool_name),
-                on_grant=call.on_grant,
-                reason=cayu_app.redact_json(call.reason),
-                planned_runs=[
-                    InboxPlannedRun(**cayu_app.redact_json(run.model_dump()))
-                    for run in call.planned_runs
-                ],
-            )
-            for call in action.approval_calls
-        ],
+        calls=_inbox_calls(action.approval_calls, cayu_app),
     )
+
+
+def _inbox_calls(
+    calls: tuple[PendingApprovalCall, ...] | None, cayu_app: Any
+) -> list[InboxApprovalCall] | None:
+    if calls is None:
+        return None
+    return [
+        InboxApprovalCall(
+            tool_name=cayu_app.redact_json(call.tool_name),
+            on_grant=call.on_grant,
+            reason=cayu_app.redact_json(call.reason),
+            planned_runs=[
+                InboxPlannedRun(**cayu_app.redact_json(run.model_dump()))
+                for run in call.planned_runs
+            ],
+        )
+        for call in calls
+    ]
 
 
 def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
@@ -809,11 +816,11 @@ def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
         *item.options,
         *(() if item.approval is None else item.approval.matched_taint_labels),
     ]
-    if item.approval is not None:
-        for call in item.approval.calls or ():
-            values.extend((call.tool_name, call.reason))
-            for run in call.planned_runs:
-                values.extend((run.tool_name, run.place, run.reason))
+    listed = item.question_calls if item.approval is None else item.approval.calls
+    for call in listed or ():
+        values.extend((call.tool_name, call.reason))
+        for run in call.planned_runs:
+            values.extend((run.tool_name, run.place, run.reason))
     if item.knowledge is not None:
         values.extend((item.knowledge.entry_id, item.knowledge.kind))
     if item.notice is not None:
@@ -975,6 +982,7 @@ def inbox_operations(
             else None,
             question=projected["question"],
             options=projected["options"],
+            question_calls=_inbox_calls(action.question_calls, cayu_app),
             decisions=(
                 ["dismiss"]
                 if kind == "recovery" and recovery is None

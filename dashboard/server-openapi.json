@@ -30631,10 +30631,10 @@
       },
       "InboxApprovalCall": {
         "additionalProperties": false,
-        "description": "One of the calls a decision on an approval settles.",
+        "description": "One of the calls that approving, or answering a question, lets go on.",
         "properties": {
           "on_grant": {
-            "description": "What approving does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.",
+            "description": "What approving or answering does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.",
             "enum": [
               "eligible",
               "denied",
@@ -31175,6 +31175,21 @@
               }
             ],
             "title": "Question"
+          },
+          "question_calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/InboxApprovalCall"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Every call of the step a waiting session's question is part of, in the model's order: answering lets the eligible ones run. The call that asks is one of them. Absent for other kinds, and when they can't be read: say so.",
+            "title": "Question Calls"
           },
           "recovery": {
             "anyOf": [
@@ -31831,7 +31846,7 @@
       },
       "InboxRecovery": {
         "additionalProperties": false,
-        "description": "What recovering a recovery item takes.\n\n``evidence``: ``lookup`` (send nothing and Cayu asks the external system through\nthe tool's reconciler, or send ``structured`` naming the effect), ``structured``\n(send ``structured`` naming the effect), or ``outcome`` (the call has no effect\nrecord: send ``outcome`` and ``message``, and optionally ``structured``, saying\nwhat happened). On the reconciler's paths the reconciler checks the evidence and\nthe call's result is its own answer, not the person's text.",
+        "description": "What recovering a recovery item takes.\n\nEvery recovery takes a ``reason``. ``evidence``: ``lookup`` (send no evidence and\nCayu asks the external system through the tool's reconciler, or send ``structured``\nnaming the effect), ``structured`` (send ``structured`` naming the effect), or\n``outcome`` (the call has no effect record: send ``outcome`` and ``message``, and\noptionally ``structured``, saying\nwhat happened). On the reconciler's paths the reconciler checks the evidence and\nthe call's result is its own answer, not the person's text.",
         "properties": {
           "answer_required": {
             "default": false,

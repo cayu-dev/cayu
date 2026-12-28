@@ -1226,7 +1226,7 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
                 # Every call this settled; null when that isn't known.
                 **(
                     {"calls": _known_calls(item, review)[0] or None}
-                    if decision in {"approve", "deny"}
+                    if _settles_calls(item, decision)
                     else {}
                 ),
                 **({} if grant is None else {"grant": answer.get("grant")}),
@@ -1245,7 +1245,7 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
     }[decision]
     again = " (already recorded)" if answer.get("replayed") is True else ""
     _print_own(f"{done} {args.item_id}{again}" + (f" as {_plain(who)}." if who else "."))
-    if decision in {"approve", "deny"} and (calls := _settled_calls(item, review)) is not None:
+    if _settles_calls(item, decision) and (calls := _settled_calls(item, review)) is not None:
         print("\n".join(_listed_lines(calls, indent=0)))
     if grant is not None:
         _print_own(_remembered(answer.get("grant")))
@@ -1740,8 +1740,7 @@ def _approval_rows(
 ) -> list[tuple[str, object]]:
     approval = item.get("approval")
     if not isinstance(approval, dict):
-        known = item.get("kind") == "approval"
-        return [("decides", _decided_calls(item, review))] if known else []
+        return [("decides", _decided_calls(item, review))] if _decides_calls(item) else []
     sources = [
         f"{source.get('tool_name')} ({source.get('event_id') or 'earlier in this round'}): "
         + ", ".join(map(str, source.get("taint_labels") or ()))
@@ -1757,12 +1756,24 @@ def _approval_rows(
 
 
 _CALLS_UNKNOWN = "which other calls this decides isn't known; approving may run more than this one"
+_ANSWER_CALLS_UNKNOWN = "which other calls go on isn't known; answering may run some"
 _UNNAMED_CALL = "an unnamed call"
 _ON_GRANT = {
     "eligible": "runs if approved",
     "denied": "denied by the policy, doesn't run",
     "withheld": "can't run, since nothing allows it",
 }
+_ON_ANSWER = {**_ON_GRANT, "eligible": "goes on when answered"}
+
+
+def _decides_calls(item: dict[str, Any]) -> bool:
+    """Whether settling the item lets calls of its step go on: an approval or a question."""
+
+    return item.get("kind") in {"approval", "question"}
+
+
+def _settles_calls(item: dict[str, Any], decision: str) -> bool:
+    return _decides_calls(item) and decision in {"approve", "deny", "answer"}
 
 
 def _inbox_call(call: dict[str, Any]) -> dict[str, Any]:
@@ -1781,16 +1792,17 @@ def _inbox_call(call: dict[str, Any]) -> dict[str, Any]:
 def _known_calls(
     item: dict[str, Any], review: dict[str, Any] | None = None
 ) -> tuple[list[dict[str, Any]], int]:
-    """The calls an approval's decision settles, and how many: 0 when that isn't known.
+    """The calls a decision or an answer settles, and how many: 0 when that isn't known.
 
-    The approval lists them, the list's review line counts them and the whole review lists
+    The item lists them, the list's review line counts them and the whole review lists
     them again. A source that names or counts none couldn't be read, and two that disagree
     prove nothing, so neither is ever taken for a single call.
     """
 
     listed: list[dict[str, Any]] = []
     counts: list[int] = []
-    for source in (item.get("approval"), review, item.get("review")):
+    asked = {"calls": item.get("question_calls")}
+    for source in (item.get("approval"), asked, review, item.get("review")):
         calls = source.get("calls") if isinstance(source, dict) else None
         if isinstance(calls, list):
             listed = listed or [_inbox_call(call) for call in calls]
@@ -1810,16 +1822,20 @@ def _decided_calls(item: dict[str, Any], review: dict[str, Any] | None = None) -
         not calls or (calls[0].get("on_grant") == "eligible" and "planned_runs" not in calls[0])
     ):
         return None
+    question = item.get("kind") == "question"
     if not calls:
-        return _CALLS_UNKNOWN
+        return _ANSWER_CALLS_UNKNOWN if question else _CALLS_UNKNOWN
     # The count and the numbers are ours, so a reason can't add a call.
-    lines = ["1 call" if count == 1 else f"{count} calls with one decision"]
+    lines = [
+        "1 call" if count == 1 else f"{count} calls with one {'answer' if question else 'decision'}"
+    ]
     if count > 1 and isinstance(item.get("approval"), dict):
         lines[0] += "; effect and taint above are the asking call's only"
+    outcomes = _ON_ANSWER if question else _ON_GRANT
     for number, call in enumerate(calls, start=1):
         name = _plain(call.get("tool_name") or _UNNAMED_CALL).replace("\n", " ")
         on_grant = _plain(call.get("on_grant")).replace("\n", " ")
-        lines.append(f"{number}. {name}: {_ON_GRANT.get(on_grant, on_grant)}")
+        lines.append(f"{number}. {name}: {outcomes.get(on_grant, on_grant)}")
         if call.get("reason"):
             first, *rest = _own_lines(call["reason"], indent=24)
             lines += [f"   | {first}", *(f"   {line}" for line in rest)]
@@ -1835,12 +1851,13 @@ def _decided_calls(item: dict[str, Any], review: dict[str, Any] | None = None) -
 
 
 def _settled_calls(item: dict[str, Any], review: dict[str, Any] | None) -> str | None:
-    """What ``approve`` and ``deny`` say they settled, when it isn't only the call named."""
+    """What ``approve``, ``deny`` and ``answer`` say they settled, unless it is only the call
+    the item names."""
 
     decided = _decided_calls(item, review)
     if decided is None:
         return None
-    if decided == _CALLS_UNKNOWN:
+    if decided in {_CALLS_UNKNOWN, _ANSWER_CALLS_UNKNOWN}:
         return "Which other calls this settled isn't known; the session shows what ran."
     count = _known_calls(item, review)[1]
     return f"This settled {count} call{'s' if count > 1 else ''}:\n{decided.partition(chr(10))[2]}"
@@ -1856,9 +1873,9 @@ def _about(item: dict[str, Any]) -> str | None:
 
 
 def _calls_decided(item: dict[str, Any]) -> str:
-    """How many calls an approval's decision settles, when that isn't only the one named."""
+    """How many calls a decision or an answer settles, when that isn't only the one named."""
 
-    if item.get("kind") != "approval":
+    if not _decides_calls(item):
         return ""
     count = _known_calls(item)[1]
     return "" if count == 1 else f"1 of {count or '?'} calls: "
@@ -1873,7 +1890,7 @@ def _summary(item: dict[str, Any]) -> str:
         about = _about(item) or item.get("detail") or item.get("title") or ""
         text = f"{_calls_decided(item)}{tool}: {about}"
     elif kind == "question" and item.get("question"):
-        text = str(item["question"])
+        text = f"{_calls_decided(item)}{item['question']}"
     elif kind == "notice":
         role = (item.get("notice") or {}).get("role")
         # The values go first, where a long title can't push them out of the cell.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -25,6 +25,9 @@ from cayu.sessions._checkpoint_secret_validation import durable_value_contains_s
 from cayu.sessions.pending_action_contracts import PendingApprovalCall, PendingApprovalRun
 from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
 from cayu.vaults.redaction import SecretRedactor
+
+if TYPE_CHECKING:
+    from cayu.approvals.user_input import PendingUserInput
 
 PENDING_TOOL_APPROVAL_CHECKPOINT_KEY = "pending_tool_approval"
 APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY = "approval_resolution_intent"
@@ -236,6 +239,25 @@ def call_on_grant(call: PendingToolCallApproval) -> Literal["eligible", "denied"
     return "withheld"
 
 
+def _planned_runs(
+    call: PendingToolCallApproval,
+    on_grant: Literal["eligible", "denied", "withheld"],
+    *,
+    reasons: bool,
+) -> tuple[PendingApprovalRun, ...]:
+    if on_grant != "eligible":
+        return ()
+    return tuple(
+        PendingApprovalRun(
+            tool_name=run.tool_name,
+            place=run.place,
+            needs_approval=run.needs_approval,
+            reason=run.reason if reasons else None,
+        )
+        for run in call.planned_runs
+    )
+
+
 def approval_calls(approval: PendingToolApproval) -> tuple[PendingApprovalCall, ...]:
     """Every call one decision on ``approval`` settles, in the model's order.
 
@@ -255,19 +277,25 @@ def approval_calls(approval: PendingToolApproval) -> tuple[PendingApprovalCall, 
                 reason=None
                 if withheld
                 else public_pending_approval_reason(approval, tool_call_id=call.tool_call_id),
-                planned_runs=()
-                if on_grant != "eligible"
-                else tuple(
-                    PendingApprovalRun(
-                        tool_name=run.tool_name,
-                        place=run.place,
-                        needs_approval=run.needs_approval,
-                        reason=run.reason if public else None,
-                    )
-                    for run in call.planned_runs
-                ),
+                planned_runs=_planned_runs(call, on_grant, reasons=public),
             )
         )
+    return tuple(calls)
+
+
+def question_calls(question: PendingUserInput) -> tuple[PendingApprovalCall, ...]:
+    """Every call that goes on when ``question`` is answered, in the model's order.
+
+    The call that asks is one of them. No reason is given: a question keeps its own secret
+    scope, and the rule for an approval's reasons doesn't cover it.
+    """
+
+    calls = []
+    for call in question.tool_calls:
+        on_grant = call_on_grant(call)
+        name = None if on_grant == "withheld" else call.tool_name
+        runs = _planned_runs(call, on_grant, reasons=False)
+        calls.append(PendingApprovalCall(tool_name=name, on_grant=on_grant, planned_runs=runs))
     return tuple(calls)
 
 

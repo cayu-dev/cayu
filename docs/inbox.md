@@ -30,7 +30,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | Kind | Comes from | Decisions |
 | --- | --- | --- |
 | `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool; `approval` says what kind of action it is and why it was asked (see [What an approval is for](#what-an-approval-is-for)). | `approve`, `deny` |
-| `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
+| `question` | An `ask_user` call. `question` and `options` hold what the agent asked, and `question_calls` [what goes on with the answer](#what-an-answer-lets-run). | `answer` |
 | `recovery` | A tool call whose outcome is unknown after an interruption. `recovery` says what recovering it takes. | `recover`, when the call can be checked or has no effect record (see [Recovering a recovery item](#recovering-a-recovery-item)); `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)) |
 | `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`), and its `role`, `agent`, `link` and `fields` (see [Who a notice is for, and what it is about](#who-a-notice-is-for-and-what-it-is-about)); `title` is the notice's title and `detail` its whole text. One that [asks a question](#asking-a-person-a-question) has it in `question`, its choices in `options` and its deadline in `notice.answer_by`. | `acknowledge`, or `answer` for one that asks a question |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
@@ -321,6 +321,20 @@ record on a tool approval as `approval_context`, with `event_sequence` in place 
 `cayu inbox list` and `show` print them, and the Developer dashboard's approval card
 marks an external effect and each matched label, with the rest under "Why this needs
 approval".
+
+### What an answer lets run
+
+A model can call other tools in the step in which it asks a question. They wait with the
+question, and the answer lets them go on. A `question` item lists every call of the step in
+`question_calls`, in the model's order, with the same fields as an approval's `calls`:
+`eligible` runs once the question is answered, `denied` was refused by the policy, and
+`withheld` can't run and has no name. The call that asks is one of them, so a list of one
+means that nothing else goes on. `reason` is always `null` here, also in `planned_runs`.
+
+None of these calls needs a person's approval: when one does, the step waits for that
+approval and not for the question. The field is absent for other kinds, and when the calls
+can't be read; tell the person that they aren't known, because answering may run some. A
+call's name is matched by `q`, and `GET /api/pending-actions` doesn't have the field.
 
 ### The knowledge a waiting call rests on
 
@@ -800,8 +814,8 @@ Content-Type: application/json
 
 | Field | For | Meaning |
 | --- | --- | --- |
-| `decision` | all | `approve`, `deny`, `answer`, `recover`, `keep` or `drop`; it must be one of the item's `decisions` (422 otherwise) |
-| `reason` | all | Optional rationale, durably bound to the decision; returned only when its public audit policy permits |
+| `decision` | all | `approve`, `deny`, `answer`, `recover`, `dismiss`, `keep`, `drop` or `acknowledge`; it must be one of the item's `decisions` (422 otherwise) |
+| `reason` | all | Rationale, durably bound to the decision: required for `recover` and `dismiss`, optional for the others, and not taken with the answer to a notice's question; returned only when its public audit policy permits |
 | `arguments` | `approve` | The changed arguments the tool runs with: approve with changes. The tool's schema and policy check them again; a refused edit leaves the approval pending (409 `conflict`). |
 | `approval_revision` | `approve` | `{"proposed_digest", "approved_digest"}` naming an edit the application stored itself |
 | `answer` | `answer`, `recover` | The answer to the question; for `recover`, only when the item's `recovery.answer_required` |
@@ -1305,7 +1319,8 @@ decisions are recorded as hers; the application needs a resource access policy.
 `list` starts an approval that decides several calls with how many (`1 of 3 calls:`), or with
 `1 of ? calls:` when the calls aren't known; `show` lists them as `decides`.
 A review that can't be read, or that counts other calls than the approval lists, leaves them
-unknown. `approve` and `deny` print every call they settled when it isn't only the one named,
+unknown. A question starts the same way when its step has other calls that go on with the answer.
+`approve`, `deny` and `answer` print every call they settled when it isn't only the one named,
 and with `--json` give them in `calls`, null when they aren't known. A call there has
 `tool_name`, `on_grant` and `reason`, without a name when it is withheld. `show` doesn't give such
 a name either: the review's calls say `an unnamed call`.

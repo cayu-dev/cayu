@@ -229,14 +229,14 @@ class InboxPlannedRun(_InboxModel):
 
 
 class InboxApprovalCall(_InboxModel):
-    """One of the calls a decision on an approval settles."""
+    """One of the calls that approving, or answering a question, lets go on."""
 
     tool_name: str | None = Field(
         description="Null for a withheld call: its name may be one the model made up."
     )
     on_grant: Literal["eligible", "denied", "withheld"] = Field(
         description=(
-            "What approving does with it. eligible: it runs. denied: the policy refused it. "
+            "What approving or answering does with it. eligible: it runs. denied: the policy refused it. "
             "withheld: nothing allows it, so it can't run. Denying runs none of them."
         )
     )
@@ -293,10 +293,11 @@ class InboxApproval(_InboxModel):
 class InboxRecovery(_InboxModel):
     """What recovering a recovery item takes.
 
-    ``evidence``: ``lookup`` (send nothing and Cayu asks the external system through
-    the tool's reconciler, or send ``structured`` naming the effect), ``structured``
-    (send ``structured`` naming the effect), or ``outcome`` (the call has no effect
-    record: send ``outcome`` and ``message``, and optionally ``structured``, saying
+    Every recovery takes a ``reason``. ``evidence``: ``lookup`` (send no evidence and
+    Cayu asks the external system through the tool's reconciler, or send ``structured``
+    naming the effect), ``structured`` (send ``structured`` naming the effect), or
+    ``outcome`` (the call has no effect record: send ``outcome`` and ``message``, and
+    optionally ``structured``, saying
     what happened). On the reconciler's paths the reconciler checks the evidence and
     the call's result is its own answer, not the person's text.
     """
@@ -416,6 +417,15 @@ class InboxItem(_InboxModel):
     )
     question: str | None = None
     options: list[str] = Field(default_factory=list)
+    question_calls: list[InboxApprovalCall] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Every call of the step a waiting session's question is part of, in the model's "
+            "order: answering lets the eligible ones run. The call that asks is one of them. "
+            "Absent for other kinds, and when they can't be read: say so."
+        ),
+    )
     knowledge: InboxKnowledgeProposal | None = None
     notice: InboxNotice | None = None
     decisions: list[InboxDecision] = Field(

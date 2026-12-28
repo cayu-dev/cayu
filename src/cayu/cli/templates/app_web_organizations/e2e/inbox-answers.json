@@ -145,6 +145,13 @@
       "review": null,
       "question": "<b>Which</b> [city](https://example.com)?",
       "options": ["Oslo", "Rome"],
+      "question_calls": [
+        {
+          "tool_name": "ask_user",
+          "on_grant": "eligible",
+          "reason": null
+        }
+      ],
       "knowledge": null,
       "notice": null,
       "decisions": ["answer"],
@@ -562,6 +569,23 @@
       "review": null,
       "question": "<b>Which</b> [city](https://example.com)?",
       "options": ["Oslo", "Rome"],
+      "question_calls": [
+        {
+          "tool_name": "ask_user",
+          "on_grant": "eligible",
+          "reason": null
+        },
+        {
+          "tool_name": "look_up",
+          "on_grant": "eligible",
+          "reason": null
+        },
+        {
+          "tool_name": "remove",
+          "on_grant": "denied",
+          "reason": null
+        }
+      ],
       "knowledge": null,
       "notice": null,
       "decisions": ["answer"],

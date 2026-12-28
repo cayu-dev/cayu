@@ -1,7 +1,8 @@
-"""An approval's item lists every call the decision settles, and those are the ones that run."""
+"""An approval's and a question's item list every call that settling them lets run."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -29,12 +30,14 @@ from cayu import (
     ToolResult,
     ToolSpec,
 )
+from cayu.approvals.user_input import PendingUserInput
 from cayu.evals import ScriptedModelProvider
 from cayu.messages import MessageRole
 from cayu.providers import ModelRequest, ModelStreamEvent
 from cayu.server import ServerConfig, create_server
 from cayu.sessions import _pending_approval_reader
 from cayu.tools import (
+    AllowAllToolPolicy,
     ApprovalFloorToolPolicy,
     PlannedToolRun,
     TaintAwareToolPolicy,
@@ -43,6 +46,7 @@ from cayu.tools import (
     ToolPolicyRequest,
     ToolPolicyResult,
 )
+from cayu.tools.user_input import ASK_USER_TOOL_NAME, UserInputTool
 from cayu.vaults.redaction import REDACTED_SECRET
 
 
@@ -69,12 +73,12 @@ class _Scripted(ScriptedModelProvider):
 
 
 class ByName(ToolPolicy):
-    """``ask_*`` needs approval, ``refuse_*`` is denied and the rest is allowed."""
+    """``ask_*`` needs approval, ``refuse_*`` is denied, the rest and ``ask_user`` are allowed."""
 
     execution_profile_identity = identity("calls-policy")
 
     async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
-        if request.tool_name.startswith("ask_"):
+        if request.tool_name.startswith("ask_") and request.tool_name != ASK_USER_TOOL_NAME:
             return ToolPolicyResult(
                 decision=ToolPolicyDecision.REQUIRE_APPROVAL,
                 reason=f"{request.tool_name} needs a person.",
@@ -133,7 +137,11 @@ def calls_app(
             ]
         return [
             *(
-                ModelStreamEvent.tool_call(id=f"call-{index}", name=name, arguments={})
+                ModelStreamEvent.tool_call(
+                    id=f"call-{index}",
+                    name=name,
+                    arguments={"question": "Which city?"} if name == ASK_USER_TOOL_NAME else {},
+                )
                 for index, name in enumerate(names)
             ),
             ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
@@ -143,8 +151,14 @@ def calls_app(
     app.register_provider(_Scripted(response_factory=respond), default=True)
     app.register_agent(
         AgentSpec(name="desk", model="scripted"),
-        tools=[planning_tool()] if planning else [_tool(name, ran) for name in TOOLS],
-        tool_policy=_Planning() if planning else policy or ByName(),
+        tools=[
+            UserInputTool(),
+            *(
+                planning_tool() if planning and name == "ask_send" else _tool(name, ran)
+                for name in TOOLS
+            ),
+        ],
+        tool_policy=policy or (_Planning() if planning else ByName()),
     )
     return app
 
@@ -290,6 +304,100 @@ def test_a_member_finds_and_reads_the_calls_of_their_own_conversations_only() ->
         for other in ("bob", "carol"):
             assert scoped._items(client, other) == []
             assert portal.call(counted, other, "ask_publish") == 0
+
+
+QUESTIONS = {
+    "alone": ("ask_user",),
+    "first": ("ask_user", "allow_read", "refuse_delete"),
+    "last": ("allow_read", "made_up_by_the_model", "ask_user"),
+}
+
+
+@pytest.mark.parametrize("names", QUESTIONS.values(), ids=QUESTIONS)
+def test_a_question_lists_the_calls_that_its_answer_lets_run(names: tuple[str, ...]) -> None:
+    ran: list[str] = []
+    app = calls_app(names, ran)
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _portal(client).call(pause, app)
+        assert ran == []
+        [item] = _items(client, "signer")
+        assert (item["kind"], item["question"], item["approval"]) == (
+            "question",
+            "Which city?",
+            None,
+        )
+        outcomes = {
+            "ask_user": ("ask_user", "eligible"),
+            "allow_read": ("allow_read", "eligible"),
+            "refuse_delete": ("refuse_delete", "denied"),
+            "made_up_by_the_model": (None, "withheld"),
+        }
+        calls = item["question_calls"]
+        assert calls == [
+            {"tool_name": tool, "on_grant": on_grant, "reason": None}
+            for tool, on_grant in (outcomes[name] for name in names)
+        ]
+        state = client.get(f"/api/inbox/{item['id']}", headers=_as("signer")).json()
+        assert state["item"]["question_calls"] == calls
+        for name in ("allow_read", "refuse_delete", "made_up_by_the_model"):
+            found = client.get("/api/inbox", params={"q": name}, headers=_as("signer")).json()
+            listed = name in names and name != "made_up_by_the_model"
+            assert len(found["items"]) == listed, name
+        [action] = client.get("/api/pending-actions", headers=_as("signer")).json()["actions"]
+        assert "question_calls" not in action
+
+        settled = _settle(client, item["id"], "signer", decision="answer", answer="Oslo")
+        assert settled.status_code == 200, settled.text
+        _wait_for_status(client, app, "desk")
+        assert ran == [name for name in names if name == "allow_read"]
+
+
+def test_a_question_lists_the_runs_that_a_call_of_its_step_plans() -> None:
+    app = calls_app(("ask_user", "ask_send"), [], policy=AllowAllToolPolicy(), planning=True)
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _portal(client).call(pause, app)
+        [item] = _items(client, "signer")
+        assert item["kind"] == "question"
+        asking, sends = item["question_calls"]
+        assert "planned_runs" not in asking
+        assert sends["planned_runs"] == [
+            {"tool_name": "run_in_copy", "place": "copy", "needs_approval": False, "reason": None}
+        ]
+        assert "private note" not in str(item)
+        found = client.get("/api/inbox", params={"q": "run_in_copy"}, headers=_as("signer")).json()
+        assert len(found["items"]) == 1
+
+
+def test_a_questions_calls_that_cannot_be_read_are_absent(monkeypatch) -> None:
+    monkeypatch.setattr(_pending_approval_reader, "question_calls", lambda _pending: None)
+    app = calls_app(("ask_user", "allow_read"), [])
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _portal(client).call(pause, app)
+        [item] = _items(client, "signer")
+        assert item["question"] == "Which city?"
+        assert "question_calls" not in item
+
+
+def test_a_question_stored_without_policy_evidence_lists_its_calls_too() -> None:
+    app = calls_app(("ask_user", "allow_read", "refuse_delete", "made_up"), [])
+
+    async def stored() -> dict[str, Any]:
+        await pause(app)
+        checkpoint = await app.session_store.load_checkpoint("desk")
+        assert checkpoint is not None
+        return checkpoint["pending_user_input"]
+
+    question = asyncio.run(stored())
+    # An earlier release stored each call's decision and no evidence beside it.
+    for call in question["tool_calls"]:
+        del call["policy_evidence"]
+    calls = _pending_approval_reader.question_calls(PendingUserInput.model_validate(question))
+    assert [(call.tool_name, call.on_grant) for call in calls] == [
+        ("ask_user", "eligible"),
+        ("allow_read", "eligible"),
+        ("refuse_delete", "denied"),
+        (None, "withheld"),
+    ]
 
 
 TAINT_REASON = "Tool call is protected after untrusted data entered the session."

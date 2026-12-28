@@ -1016,6 +1016,7 @@ def _action_from_record(
     approval_context: ApprovalContext | None = None,
     decision: PendingActionDecision | None = None,
     approval_calls: tuple[PendingApprovalCall, ...] | None = None,
+    question_calls: tuple[PendingApprovalCall, ...] | None = None,
 ) -> PendingActionRecord:
     # Pending actions are public control-plane projections. Their private
     # checkpoints retain executable arguments, but no invocation has yet
@@ -1055,6 +1056,7 @@ def _action_from_record(
         approval_context=approval_context,
         decision=decision,
         approval_calls=approval_calls,
+        question_calls=question_calls,
     )
 
 
@@ -1151,6 +1153,7 @@ def _pending_user_input_checkpoint_call(
             "tool_round_id": pending.tool_round_id,
             "question": public_question,
             "options": public_options,
+            "question_calls": pending_approval_reader.question_calls(pending),
         }
     if gating_only and pending.tool_call_id != tool_call_id:
         return None
@@ -1165,6 +1168,7 @@ def _pending_user_input_checkpoint_call(
                     public_question if call.tool_call_id == pending.tool_call_id else None
                 ),
                 "options": (public_options if call.tool_call_id == pending.tool_call_id else []),
+                "question_calls": pending_approval_reader.question_calls(pending),
             }
     return None
 
@@ -1681,6 +1685,7 @@ def _current_action_from_records(
                             question=question,
                             options=_payload_string_list(checkpoint_call, "options"),
                             arguments=_object_payload(checkpoint_call.get("arguments")),
+                            question_calls=checkpoint_call.get("question_calls"),
                         )
 
             if event_type != "session.interrupted":
@@ -1809,6 +1814,7 @@ def _current_action_from_records(
                             question=question,
                             options=_payload_string_list(checkpoint_call, "options"),
                             arguments=_object_payload(checkpoint_call.get("arguments")),
+                            question_calls=checkpoint_call.get("question_calls"),
                         )
 
     return _tool_round_manual_recovery_action(session, records_desc, checkpoint)

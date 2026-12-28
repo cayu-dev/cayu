@@ -57,6 +57,63 @@ const listedState = (item: InboxItem): InboxItemState => ({
   item,
 })
 
+/** Every call of the step that settling the item decides, when it is more than the one named. */
+function DecidedCalls({ item }: { item: InboxItem }) {
+  const question = item.kind === "question"
+  const calls = decidedCalls(item)
+  if (calls === "unknown")
+    return question ? (
+      <p>Which other calls go on isn't known. Answering may run some.</p>
+    ) : (
+      <p>Which other calls this decides isn't known. Approving may run more than this one.</p>
+    )
+  if (!calls) return null
+  const only = question ? "What answering does:" : "What approving does:"
+  const all = question
+    ? `Your answer lets this step go on, with ${calls.length} calls:`
+    : `One decision covers all ${calls.length} calls of this step:`
+  return (
+    <div className="space-y-1">
+      <p>{calls.length === 1 ? only : all}</p>
+      <ol aria-label="Calls this decides" className="list-decimal space-y-0.5 pl-5">
+        {calls.map((call) => (
+          <li key={call.position} className="[overflow-wrap:anywhere]">
+            <bdi className="font-mono text-[13px]">{call.name}</bdi>: {call.outcome}
+            {call.reason && (
+              <span className="text-muted-foreground">
+                {" "}
+                (<bdi>{call.reason}</bdi>)
+              </span>
+            )}
+            {call.runs.length > 0 && (
+              <ul aria-label="Runs it will make" className="list-disc pl-5">
+                {call.runs.map((run, index) => (
+                  // oxlint-disable-next-line react/no-array-index-key -- a plan's order is fixed, and two runs can read the same
+                  <li key={index}>
+                    runs <bdi className="font-mono text-[13px]">{run.name}</bdi> in{" "}
+                    <bdi>{run.place}</bdi>
+                    {run.reason && (
+                      <span className="text-muted-foreground">
+                        {" "}
+                        (<bdi>{run.reason}</bdi>)
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ol>
+      {!question && (
+        <p className="text-xs text-muted-foreground">
+          Effects and labels are shown only for the call that asked.
+        </p>
+      )}
+    </div>
+  )
+}
+
 export function InboxCard({
   item,
   context,
@@ -267,7 +324,6 @@ export function InboxCard({
     </div>
   )
   if (item.kind === "approval") {
-    const calls = decidedCalls(item)
     body = (
       <>
         <p>
@@ -292,52 +348,7 @@ export function InboxCard({
             ))}
           </ul>
         )}
-        {calls === "unknown" ? (
-          <p>Which other calls this decides isn't known. Approving may run more than this one.</p>
-        ) : (
-          calls && (
-            <div className="space-y-1">
-              <p>
-                {calls.length === 1
-                  ? "What approving does:"
-                  : `One decision covers all ${calls.length} calls of this step:`}
-              </p>
-              <ol aria-label="Calls this decides" className="list-decimal space-y-0.5 pl-5">
-                {calls.map((call) => (
-                  <li key={call.position} className="[overflow-wrap:anywhere]">
-                    <bdi className="font-mono text-[13px]">{call.name}</bdi>: {call.outcome}
-                    {call.reason && (
-                      <span className="text-muted-foreground">
-                        {" "}
-                        (<bdi>{call.reason}</bdi>)
-                      </span>
-                    )}
-                    {call.runs.length > 0 && (
-                      <ul aria-label="Runs it will make" className="list-disc pl-5">
-                        {call.runs.map((run, index) => (
-                          // oxlint-disable-next-line react/no-array-index-key -- a plan's order is fixed, and two runs can read the same
-                          <li key={index}>
-                            runs <bdi className="font-mono text-[13px]">{run.name}</bdi> in{" "}
-                            <bdi>{run.place}</bdi>
-                            {run.reason && (
-                              <span className="text-muted-foreground">
-                                {" "}
-                                (<bdi>{run.reason}</bdi>)
-                              </span>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </li>
-                ))}
-              </ol>
-              <p className="text-xs text-muted-foreground">
-                Effects and labels are shown only for the call that asked.
-              </p>
-            </div>
-          )
-        )}
+        <DecidedCalls item={item} />
       </>
     )
     actions = (
@@ -360,7 +371,12 @@ export function InboxCard({
       </>
     )
   } else if (item.kind === "question") {
-    body = <p className="leading-relaxed">{item.question}</p>
+    body = (
+      <>
+        <p className="leading-relaxed">{item.question}</p>
+        <DecidedCalls item={item} />
+      </>
+    )
     actions = answering
   } else if (item.kind === "notice") {
     const [heading, text] = noticeLines(item)

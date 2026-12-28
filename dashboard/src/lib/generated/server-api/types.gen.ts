@@ -15051,13 +15051,13 @@ export type InboxApproval = {
 /**
  * InboxApprovalCall
  *
- * One of the calls a decision on an approval settles.
+ * One of the calls that approving, or answering a question, lets go on.
  */
 export type InboxApprovalCall = {
     /**
      * On Grant
      *
-     * What approving does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.
+     * What approving or answering does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.
      */
     on_grant: 'eligible' | 'denied' | 'withheld';
     /**
@@ -15346,6 +15346,12 @@ export type InboxItem = {
      * Question
      */
     question?: string | null;
+    /**
+     * Question Calls
+     *
+     * Every call of the step a waiting session's question is part of, in the model's order: answering lets the eligible ones run. The call that asks is one of them. Absent for other kinds, and when they can't be read: say so.
+     */
+    question_calls?: Array<InboxApprovalCall> | null;
     /**
      * What recovering this recovery item takes; null for other kinds and for a recovery item that can only be dismissed.
      */
@@ -15722,10 +15728,11 @@ export type InboxProfileAdoption = {
  *
  * What recovering a recovery item takes.
  *
- * ``evidence``: ``lookup`` (send nothing and Cayu asks the external system through
- * the tool's reconciler, or send ``structured`` naming the effect), ``structured``
- * (send ``structured`` naming the effect), or ``outcome`` (the call has no effect
- * record: send ``outcome`` and ``message``, and optionally ``structured``, saying
+ * Every recovery takes a ``reason``. ``evidence``: ``lookup`` (send no evidence and
+ * Cayu asks the external system through the tool's reconciler, or send ``structured``
+ * naming the effect), ``structured`` (send ``structured`` naming the effect), or
+ * ``outcome`` (the call has no effect record: send ``outcome`` and ``message``, and
+ * optionally ``structured``, saying
  * what happened). On the reconciler's paths the reconciler checks the evidence and
  * the call's result is its own answer, not the person's text.
  */
