@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, cast
 from uuid import uuid4
@@ -142,6 +143,7 @@ from cayu.evals.store import (
     _PreparedEvalRunTrialCheckpoint,
     _read_limit,
     _scenario_progress_for_claim,
+    _scenario_progress_json_for_attempt,
     _store_identifier,
     _validate_baseline_result,
     _validate_trial_checkpoints_for_result,
@@ -188,6 +190,7 @@ from cayu.storage._eval_trial_slot_schema import (
 from cayu.storage._eval_view_queries import latest_case_results_sql, view_index_sql
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._postgres_base import _configure_store_connection, _PostgresStoreBase
+from cayu.storage._postgres_unreturned_claims import limit_row_lock_wait
 from cayu.storage._postgres_verified_work import PostgresMutationMixin
 
 _POSTGRES_EVAL_MIN_REQUIRED_REVISION = EVAL_VIEW_SUMMARIES_REVISION
@@ -1600,7 +1603,10 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
             launch_revision = _sha256_revision(launch_revision, "launch_revision")
         lease_seconds = _lease_seconds(lease_seconds)
         await self._ensure_ready()
-        async with self._connection() as conn:
+        async with (
+            self._give_backs.claims(self._give_back_unreturned_run) as committing,
+            self._connection() as conn,
+        ):
             try:
                 async with conn.cursor() as cur:
                     now = await _database_now(cur)
@@ -1693,17 +1699,12 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                         ),
                     )
                     claimed = await self._load_run_row(cur, row[0])
-                await conn.commit()
                 assert claimed is not None
                 record = _run_record_from_row(claimed)
-                return EvalRunLease(
-                    run=record,
-                    claim=EvalRunClaim(
-                        run_id=record.id,
-                        claim_id=claimed[14],
-                        epoch=claimed[15],
-                    ),
-                )
+                claim = EvalRunClaim(run_id=record.id, claim_id=claimed[14], epoch=claimed[15])
+                committing.append((claim, claimed[16]))
+                await conn.commit()
+                return EvalRunLease(run=record, claim=claim)
             except BaseException:
                 await conn.rollback()
                 raise
@@ -1717,7 +1718,10 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
         target_keys = _claim_target_keys(target_keys)
         lease_seconds = _lease_seconds(lease_seconds)
         await self._ensure_ready()
-        async with self._connection() as conn:
+        async with (
+            self._give_backs.claims(self._give_back_unreturned_run) as committing,
+            self._connection() as conn,
+        ):
             try:
                 async with conn.cursor() as cur:
                     now = await _database_now(cur)
@@ -1807,17 +1811,12 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                         ),
                     )
                     claimed = await self._load_run_row(cur, row[0])
-                await conn.commit()
                 assert claimed is not None
                 record = _run_record_from_row(claimed)
-                return EvalRunLease(
-                    run=record,
-                    claim=EvalRunClaim(
-                        run_id=record.id,
-                        claim_id=claimed[14],
-                        epoch=claimed[15],
-                    ),
-                )
+                claim = EvalRunClaim(run_id=record.id, claim_id=claimed[14], epoch=claimed[15])
+                committing.append((claim, claimed[16]))
+                await conn.commit()
+                return EvalRunLease(run=record, claim=claim)
             except BaseException:
                 await conn.rollback()
                 raise
@@ -2279,7 +2278,10 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
             run_id = _store_identifier(run_id, "run_id")
         lease_seconds = _lease_seconds(lease_seconds)
         await self._ensure_ready()
-        async with self._connection() as conn:
+        async with (
+            self._give_backs.claims(self._give_back_unreturned_trial) as committing,
+            self._connection() as conn,
+        ):
             try:
                 async with conn.cursor() as cur:
                     now = await _database_now(cur)
@@ -2371,7 +2373,8 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                             ORDER BY candidate_slot.position ASC
                             LIMIT 1
                         )
-                        RETURNING case_id, trial_number, run_epoch, claim_id, claim_epoch
+                        RETURNING case_id, trial_number, run_epoch, claim_id, claim_epoch,
+                                  lease_expires_at
                         """,
                         (
                             str(uuid4()),
@@ -2384,20 +2387,20 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                         ),
                     )
                     slot = await cur.fetchone()
-                await conn.commit()
                 if slot is None:
+                    await conn.commit()
                     return None
-                return EvalRunTrialLease(
-                    run=_run_record_from_row(row),
-                    claim=EvalRunTrialClaim(
-                        run_id=row[0],
-                        run_epoch=slot[2],
-                        case_id=slot[0],
-                        trial_number=slot[1],
-                        claim_id=slot[3],
-                        epoch=slot[4],
-                    ),
+                claim = EvalRunTrialClaim(
+                    run_id=row[0],
+                    run_epoch=slot[2],
+                    case_id=slot[0],
+                    trial_number=slot[1],
+                    claim_id=slot[3],
+                    epoch=slot[4],
                 )
+                committing.append((claim, slot[5]))
+                await conn.commit()
+                return EvalRunTrialLease(run=_run_record_from_row(row), claim=claim)
             except BaseException:
                 await conn.rollback()
                 raise
@@ -2507,26 +2510,63 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
             try:
                 async with conn.cursor() as cur:
                     await self._load_run_row(cur, claim.run_id, for_update=True)
-                    await cur.execute(
-                        f"""
-                        UPDATE {EVAL_RUN_TRIAL_SLOTS_TABLE}
-                        SET claim_id = NULL, lease_expires_at = NULL
-                        WHERE run_id = %s AND case_id = %s AND trial_number = %s
-                          AND run_epoch = %s AND claim_id = %s AND claim_epoch = %s
-                        """,
-                        (
-                            claim.run_id,
-                            claim.case_id,
-                            claim.trial_number,
-                            claim.run_epoch,
-                            claim.claim_id,
-                            claim.epoch,
-                        ),
-                    )
+                    await self._clear_trial_claim(cur, claim)
                 await conn.commit()
             except BaseException:
                 await conn.rollback()
                 raise
+
+    @staticmethod
+    async def _clear_trial_claim(cur: Any, claim: EvalRunTrialClaim) -> None:
+        await cur.execute(
+            f"""
+            UPDATE {EVAL_RUN_TRIAL_SLOTS_TABLE}
+            SET claim_id = NULL, lease_expires_at = NULL
+            WHERE run_id = %s AND case_id = %s AND trial_number = %s
+              AND run_epoch = %s AND claim_id = %s AND claim_epoch = %s
+            """,
+            (
+                claim.run_id,
+                claim.case_id,
+                claim.trial_number,
+                claim.run_epoch,
+                claim.claim_id,
+                claim.epoch,
+            ),
+        )
+
+    async def _give_back_unreturned_trial(self, lost: tuple[EvalRunTrialClaim, datetime]) -> None:
+        async def clear(cur: Any, _row: Any) -> None:
+            # How often a trial was claimed isn't limited, so a release is enough.
+            await self._clear_trial_claim(cur, lost[0])
+
+        await self._give_backs.give_back(partial(self._undo_claim, *lost, clear))
+
+    async def _undo_claim(
+        self,
+        claim: EvalRunClaim | EvalRunTrialClaim,
+        lease_expires_at: datetime,
+        undo: Callable[[Any, Any], Awaitable[None]],
+        *,
+        wait: bool,
+    ) -> bool:
+        """Lock the claim's run and ``undo`` the claim. ``limit_row_lock_wait`` says why.
+
+        Return ``False`` if the run stayed locked.
+        """
+
+        from psycopg.errors import LockNotAvailable
+
+        async with self._connection() as conn, conn.cursor() as cur:
+            await limit_row_lock_wait(conn, lease_expires_at, wait=wait)
+            try:
+                row = await self._load_run_row(cur, claim.run_id, for_update=True)
+            except LockNotAvailable:
+                await conn.rollback()
+                return False
+            await undo(cur, row)
+            await conn.commit()
+        return True
 
     @staticmethod
     async def _require_live_trial_claim(
@@ -2782,49 +2822,80 @@ class PostgresEvalStore(PostgresMutationMixin, _PostgresStoreBase, EvalStore):
                     row = await self._require_run_row(cur, claim.run_id, for_update=True)
                     now = await _database_now(cur)
                     self._require_live_claim(row, claim, now)
-                    status = EvalRunStatus(row[8])
-                    if status is EvalRunStatus.CANCELLING:
-                        next_status = EvalRunStatus.CANCELLED
-                        finished_at = now
-                        cancel_requested_at = row[13] or now
-                    elif status is EvalRunStatus.RUNNING:
-                        next_status = EvalRunStatus.QUEUED
-                        finished_at = None
-                        cancel_requested_at = None
-                    else:
-                        raise EvalRunStateConflict("Only active eval work may be released.")
-                    await cur.execute(
-                        """
-                        UPDATE cayu_eval_runs
-                        SET status = %s, updated_at = %s, finished_at = %s,
-                            cancel_requested_at = %s, claim_id = NULL,
-                            lease_expires_at = NULL,
-                            trial_checkpoint_count = CASE WHEN %s = %s THEN 0
-                                ELSE trial_checkpoint_count END,
-                            trial_checkpoint_bytes = CASE WHEN %s = %s THEN 0
-                                ELSE trial_checkpoint_bytes END
-                        WHERE run_id = %s
-                        """,
-                        (
-                            str(next_status),
-                            now,
-                            finished_at,
-                            cancel_requested_at,
-                            str(next_status),
-                            str(EvalRunStatus.CANCELLED),
-                            str(next_status),
-                            str(EvalRunStatus.CANCELLED),
-                            claim.run_id,
-                        ),
+                    updated = await self._release_claimed_run(
+                        cur, row, now, epoch=row[15], started_at=row[11], progress_json=row[22]
                     )
-                    if next_status is EvalRunStatus.CANCELLED:
-                        await _delete_trial_checkpoints(cur, claim.run_id)
-                    updated = await self._require_run_row(cur, claim.run_id)
                 await conn.commit()
                 return _run_record_from_row(updated)
             except BaseException:
                 await conn.rollback()
                 raise
+
+    async def _give_back_unreturned_run(self, lost: tuple[EvalRunClaim, datetime]) -> None:
+        async def release(cur: Any, row: Any) -> None:
+            if row is None or not self._claim_matches(row, lost[0]):
+                return
+            # Executions are limited and counted by the epoch, and this claim ran nothing.
+            epoch = row[15] - 1
+            await self._release_claimed_run(
+                cur,
+                row,
+                await _database_now(cur),
+                epoch=epoch,
+                started_at=row[11] if epoch else None,
+                progress_json=_scenario_progress_json_for_attempt(row[22], epoch),
+            )
+
+        await self._give_backs.give_back(partial(self._undo_claim, *lost, release))
+
+    async def _release_claimed_run(
+        self,
+        cur: Any,
+        row: Any,
+        now: datetime,
+        *,
+        epoch: int,
+        started_at: datetime | None,
+        progress_json: str | None,
+    ) -> Any:
+        status = EvalRunStatus(row[8])
+        if status is EvalRunStatus.CANCELLING:
+            next_status = EvalRunStatus.CANCELLED
+            finished_at = now
+            cancel_requested_at = row[13] or now
+        elif status is EvalRunStatus.RUNNING:
+            next_status = EvalRunStatus.QUEUED
+            finished_at = None
+            cancel_requested_at = None
+        else:
+            raise EvalRunStateConflict("Only active eval work may be released.")
+        cancelled = next_status is EvalRunStatus.CANCELLED
+        await cur.execute(
+            """
+            UPDATE cayu_eval_runs
+            SET status = %s, updated_at = %s, started_at = %s, finished_at = %s,
+                cancel_requested_at = %s, claim_id = NULL,
+                ownership_epoch = %s, lease_expires_at = NULL,
+                scenario_progress_json = %s,
+                trial_checkpoint_count = %s, trial_checkpoint_bytes = %s
+            WHERE run_id = %s
+            """,
+            (
+                str(next_status),
+                now,
+                started_at,
+                finished_at,
+                cancel_requested_at,
+                epoch,
+                progress_json,
+                0 if cancelled else row[23],
+                0 if cancelled else row[24],
+                row[0],
+            ),
+        )
+        if cancelled:
+            await _delete_trial_checkpoints(cur, row[0])
+        return await self._require_run_row(cur, row[0])
 
     async def load_result(
         self,

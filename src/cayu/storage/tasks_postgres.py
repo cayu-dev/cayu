@@ -3941,6 +3941,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             after=after,
             limit=scan_limit,
         )
+        # A claim lost during its commit isn't undone: a repeat with the same handoff id gets
+        # it back, and otherwise the task is offered again when the lease ends.
         await self._ensure_ready()
         connection_owner = _PostgresMutationConnectionOwner(
             self._pool,

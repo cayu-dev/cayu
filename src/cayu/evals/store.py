@@ -1717,6 +1717,20 @@ def _scenario_progress_for_claim(
     )
 
 
+def _scenario_progress_json_for_attempt(progress_json: str | None, attempt: int) -> str | None:
+    """The same trials, with any approval submitted meanwhile, under another attempt."""
+
+    if progress_json is None:
+        return None
+    progress = EvalScenarioRunProgress.model_validate_json(progress_json)
+    return EvalScenarioRunProgress.create(
+        scenario_revision=progress.scenario_revision,
+        binding_revision=progress.binding_revision,
+        attempt=attempt,
+        trials=progress.trials,
+    ).model_dump_json()
+
+
 class EvalScenarioApprovalSubmission(_EvalStoreModel):
     expected_progress_revision: StrictStr
     trial_number: StrictInt = Field(ge=1, le=EVAL_CORPUS_MAX_TRIALS)

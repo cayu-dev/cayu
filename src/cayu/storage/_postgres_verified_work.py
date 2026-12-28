@@ -3039,6 +3039,8 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
 
         request = copy_completion_verification_claim_request(request)
         request_sha256 = completion_verification_claim_request_sha256(request)
+        # A claim lost during its commit isn't undone: a worker's next pass asks with the
+        # same claim id and gets it back. Once its process has ended, the lease has to end too.
         await self._ensure_ready()
 
         async def operation(conn: Any, cur: Any) -> CompletionVerificationClaim:

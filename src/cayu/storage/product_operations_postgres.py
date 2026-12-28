@@ -191,6 +191,8 @@ class PostgresProductOperationStore(_PostgresStoreBase):
         work_id = rules.identity(work_id, "work_id")
         claim_id = rules.identity(claim_id, "claim_id")
         lease = timedelta(seconds=rules.lease_seconds(lease_seconds))
+        # A claim lost during its commit isn't undone: the caller retries with the same
+        # claim id and gets it back, and a cancelled caller leaves it to the lease.
         await self._ensure_ready()
         async with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(_LOCK_OPERATION, (work_id,))

@@ -148,6 +148,7 @@ from cayu.evals.store import (
     _PreparedEvalRunTrialCheckpoint,
     _read_limit,
     _scenario_progress_for_claim,
+    _scenario_progress_json_for_attempt,
     _store_identifier,
     _validate_baseline_result,
     _validate_trial_checkpoints_for_result,
@@ -187,6 +188,7 @@ from cayu.evals.view_summaries import (
     run_view_version,
     summarize_result,
 )
+from cayu.sessions._unreturned_claims import GiveBacks
 from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_eval_view_summaries as summary_sql
 from cayu.storage import _sqlite_records as sqlite_records
@@ -559,6 +561,7 @@ class SQLiteEvalStore(EvalStore):
         self._diagnostic_source_missing = diagnostic_source_missing
         self.writer_contention_policy = writer_contention_policy
         self._lock = TimedStoreLock()
+        self._give_backs = GiveBacks()
         effective_db_path = Path(":memory:") if diagnostic_source_missing else db_path
         self._connection = (
             sqlite_connection.connect_read_only_inspection(effective_db_path)
@@ -863,6 +866,7 @@ class SQLiteEvalStore(EvalStore):
         return await retention.eval_session_references(retention.SQLiteEvalRetentionBackend(self))
 
     async def close(self) -> None:
+        await self._give_backs.close()
         try:
             if self._read_connection is not self._connection:
                 await self._run_read(lambda connection: connection.close())
@@ -2026,22 +2030,22 @@ class SQLiteEvalStore(EvalStore):
                     ),
                 )
                 claimed = self._load_run_row(connection, row["run_id"])
-                connection.commit()
                 assert claimed is not None
                 record = _run_record_from_row(claimed)
-                return EvalRunLease(
-                    run=record,
-                    claim=EvalRunClaim(
-                        run_id=record.id,
-                        claim_id=claimed["claim_id"],
-                        epoch=claimed["ownership_epoch"],
-                    ),
+                claim = EvalRunClaim(
+                    run_id=record.id,
+                    claim_id=claimed["claim_id"],
+                    epoch=claimed["ownership_epoch"],
                 )
+                committing.append(claim)
+                connection.commit()
+                return EvalRunLease(run=record, claim=claim)
             except BaseException:
                 connection.rollback()
                 raise
 
-        return await self._run(operation)
+        async with self._give_backs.claims(self._give_back_unreturned_run) as committing:
+            return await self._run(operation)
 
     async def claim_run_for_targets(
         self,
@@ -2144,22 +2148,22 @@ class SQLiteEvalStore(EvalStore):
                     ),
                 )
                 claimed = self._load_run_row(connection, row["run_id"])
-                connection.commit()
                 assert claimed is not None
                 record = _run_record_from_row(claimed)
-                return EvalRunLease(
-                    run=record,
-                    claim=EvalRunClaim(
-                        run_id=record.id,
-                        claim_id=claimed["claim_id"],
-                        epoch=claimed["ownership_epoch"],
-                    ),
+                claim = EvalRunClaim(
+                    run_id=record.id,
+                    claim_id=claimed["claim_id"],
+                    epoch=claimed["ownership_epoch"],
                 )
+                committing.append(claim)
+                connection.commit()
+                return EvalRunLease(run=record, claim=claim)
             except BaseException:
                 connection.rollback()
                 raise
 
-        return await self._run(operation)
+        async with self._give_backs.claims(self._give_back_unreturned_run) as committing:
+            return await self._run(operation)
 
     async def heartbeat_run(
         self,
@@ -2738,27 +2742,28 @@ class SQLiteEvalStore(EvalStore):
                     (candidate["run_id"], candidate["position"]),
                 ).fetchone()
                 row = self._require_run_row(connection, candidate["run_id"])
-                connection.commit()
-                return EvalRunTrialLease(
-                    run=_run_record_from_row(row),
-                    claim=EvalRunTrialClaim(
-                        run_id=row["run_id"],
-                        run_epoch=slot["run_epoch"],
-                        case_id=slot["case_id"],
-                        trial_number=slot["trial_number"],
-                        claim_id=slot["claim_id"],
-                        epoch=slot["claim_epoch"],
-                    ),
+                claim = EvalRunTrialClaim(
+                    run_id=row["run_id"],
+                    run_epoch=slot["run_epoch"],
+                    case_id=slot["case_id"],
+                    trial_number=slot["trial_number"],
+                    claim_id=slot["claim_id"],
+                    epoch=slot["claim_epoch"],
                 )
+                committing.append(claim)
+                connection.commit()
+                return EvalRunTrialLease(run=_run_record_from_row(row), claim=claim)
             except BaseException:
                 connection.rollback()
                 raise
 
-        return await self._run_eval_writer(
-            operation,
-            operation_name="claim_run_trial",
-            run_id="" if run_id is None else run_id,
-        )
+        # How often a trial was claimed isn't limited, so a release is enough.
+        async with self._give_backs.claims(self.release_run_trial) as committing:
+            return await self._run_eval_writer(
+                operation,
+                operation_name="claim_run_trial",
+                run_id="" if run_id is None else run_id,
+            )
 
     async def unfinished_run_trials(self, claim: EvalRunClaim) -> int:
         claim = _exact_model(claim, EvalRunClaim, "claim")
@@ -3167,44 +3172,14 @@ class SQLiteEvalStore(EvalStore):
                 now = datetime.now(UTC)
                 row = self._require_run_row(connection, claim.run_id)
                 self._require_live_claim(row, claim, now)
-                status = EvalRunStatus(row["status"])
-                if status is EvalRunStatus.CANCELLING:
-                    next_status = EvalRunStatus.CANCELLED
-                    finished_at = _format_datetime(now)
-                    cancel_requested_at = row["cancel_requested_at"] or _format_datetime(now)
-                elif status is EvalRunStatus.RUNNING:
-                    next_status = EvalRunStatus.QUEUED
-                    finished_at = None
-                    cancel_requested_at = None
-                else:
-                    raise EvalRunStateConflict("Only active eval work may be released.")
-                connection.execute(
-                    """
-                    UPDATE cayu_eval_runs
-                    SET status = ?, updated_at = ?, finished_at = ?,
-                        cancel_requested_at = ?, claim_id = NULL,
-                        lease_expires_at = NULL,
-                        trial_checkpoint_count = CASE WHEN ? = ? THEN 0
-                            ELSE trial_checkpoint_count END,
-                        trial_checkpoint_bytes = CASE WHEN ? = ? THEN 0
-                            ELSE trial_checkpoint_bytes END
-                    WHERE run_id = ?
-                    """,
-                    (
-                        str(next_status),
-                        _format_datetime(now),
-                        finished_at,
-                        cancel_requested_at,
-                        str(next_status),
-                        str(EvalRunStatus.CANCELLED),
-                        str(next_status),
-                        str(EvalRunStatus.CANCELLED),
-                        claim.run_id,
-                    ),
+                updated = self._release_claimed_run(
+                    connection,
+                    row,
+                    now,
+                    epoch=row["ownership_epoch"],
+                    started_at=row["started_at"],
+                    progress_json=row["scenario_progress_json"],
                 )
-                if next_status is EvalRunStatus.CANCELLED:
-                    _delete_trial_checkpoints(connection, claim.run_id)
-                updated = self._require_run_row(connection, claim.run_id)
                 connection.commit()
                 return _run_record_from_row(updated)
             except BaseException:
@@ -3212,6 +3187,80 @@ class SQLiteEvalStore(EvalStore):
                 raise
 
         return await self._run(operation)
+
+    async def _give_back_unreturned_run(self, claim: EvalRunClaim) -> None:
+        def operation(connection: sqlite3.Connection) -> None:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = self._load_run_row(connection, claim.run_id)
+                if row is not None and self._claim_matches(row, claim):
+                    # Executions are limited and counted by the epoch, and this claim ran nothing.
+                    epoch = row["ownership_epoch"] - 1
+                    self._release_claimed_run(
+                        connection,
+                        row,
+                        datetime.now(UTC),
+                        epoch=epoch,
+                        started_at=row["started_at"] if epoch else None,
+                        progress_json=_scenario_progress_json_for_attempt(
+                            row["scenario_progress_json"], epoch
+                        ),
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+        await self._run(operation)
+
+    def _release_claimed_run(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        now: datetime,
+        *,
+        epoch: int,
+        started_at: str | None,
+        progress_json: str | None,
+    ) -> sqlite3.Row:
+        status = EvalRunStatus(row["status"])
+        if status is EvalRunStatus.CANCELLING:
+            next_status = EvalRunStatus.CANCELLED
+            finished_at = _format_datetime(now)
+            cancel_requested_at = row["cancel_requested_at"] or _format_datetime(now)
+        elif status is EvalRunStatus.RUNNING:
+            next_status = EvalRunStatus.QUEUED
+            finished_at = None
+            cancel_requested_at = None
+        else:
+            raise EvalRunStateConflict("Only active eval work may be released.")
+        cancelled = next_status is EvalRunStatus.CANCELLED
+        connection.execute(
+            """
+            UPDATE cayu_eval_runs
+            SET status = ?, updated_at = ?, started_at = ?, finished_at = ?,
+                cancel_requested_at = ?, claim_id = NULL,
+                ownership_epoch = ?, lease_expires_at = NULL,
+                scenario_progress_json = ?,
+                trial_checkpoint_count = ?, trial_checkpoint_bytes = ?
+            WHERE run_id = ?
+            """,
+            (
+                str(next_status),
+                _format_datetime(now),
+                started_at,
+                finished_at,
+                cancel_requested_at,
+                epoch,
+                progress_json,
+                0 if cancelled else row["trial_checkpoint_count"],
+                0 if cancelled else row["trial_checkpoint_bytes"],
+                row["run_id"],
+            ),
+        )
+        if cancelled:
+            _delete_trial_checkpoints(connection, row["run_id"])
+        return self._require_run_row(connection, row["run_id"])
 
     async def load_result(
         self,
