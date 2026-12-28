@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 from base64 import urlsafe_b64encode
 
 import pytest
@@ -30,6 +31,7 @@ from cayu.storage.migrations import SchemaMode
 from cayu.tasks import DispatchStatus, InMemoryTaskStore, TaskStatus, TaskStoreDispatcher
 from cayu.tasks import _execution_settlement as ownership
 from cayu.tasks._execution_settlement import has_task_execution_settlement_pending
+from cayu.tasks._group_maintenance import TaskGroupMaintenance
 
 unique = closed_session.unique
 world = closed_session.world
@@ -284,6 +286,9 @@ def test_a_dispatch_of_a_retired_key_waits_until_the_key_is_accepted(
         with monkeypatch.context() as counting:
             asked = _count_all(counting, retired.sessions)
             claimed = _count_all(counting, retired.tasks)
+            # Task groups are looked for once a second, however many looks fall into it.
+            maintenance = TaskGroupMaintenance.for_store(retired.tasks)
+            counting.setattr(maintenance, "next_scan_at", math.inf)
             for _ in range(5):
                 assert await retired.step() is None
             # An idle look asks the queue, and nothing of the sessions.
