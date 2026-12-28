@@ -1961,6 +1961,7 @@ async def _handle_with_heartbeat(
     execution_grace_s: float | None = None,
     interrupt_on_cancel: bool = True,
     event_budget_check: EventBudgetCheck | None = None,
+    kept_run: TaskParkedWait | None = None,
 ) -> None:
     settlement = TaskExecutionSettlement(task_store, app._secret_redactor)
     primary: BaseException | None = None
@@ -1978,6 +1979,7 @@ async def _handle_with_heartbeat(
             execution_grace_s=execution_grace_s,
             interrupt_on_cancel=interrupt_on_cancel,
             event_budget_check=event_budget_check,
+            kept_run=kept_run,
         )
         await acknowledge_undispatched_continuation(settlement, task, None)
         # This worker owns the settlement it created, so a slow write must not
@@ -2011,6 +2013,7 @@ async def _handle_with_heartbeat_owned(
     execution_grace_s: float | None,
     interrupt_on_cancel: bool = True,
     event_budget_check: EventBudgetCheck | None = None,
+    kept_run: TaskParkedWait | None = None,
 ) -> None:
     # Cancellation keeps the worker's grace even when the event budget below
     # leaves the time limit none.
@@ -2392,7 +2395,9 @@ async def _handle_with_heartbeat_owned(
                 # The session still waits for a person to settle the call, and so does
                 # its task: the same handoff as a handler that reports the interruption.
                 handler_error = None
-                await _handoff_interrupted_session(app, task_store, lease_authority)
+                await _handoff_interrupted_session(
+                    app, task_store, lease_authority, kept_run=kept_run
+                )
             elif handler_error is not None:
                 failure_payload = _task_failure_payload(app, handler_error)
                 handler_error = None
@@ -2430,7 +2435,9 @@ async def _handle_with_heartbeat_owned(
                         lease_authority=lease_authority,
                     )
             elif handler_outcome is TaskHandlerOutcome.SESSION_INTERRUPTED:
-                await _handoff_interrupted_session(app, task_store, lease_authority)
+                await _handoff_interrupted_session(
+                    app, task_store, lease_authority, kept_run=kept_run
+                )
             elif handler_outcome is not None:
                 await _safe_fail(
                     app,
@@ -4879,6 +4886,8 @@ async def _handoff_interrupted_session(
     app: CayuApp,
     task_store: TaskStore,
     lease_authority: _TaskLeaseAuthority,
+    *,
+    kept_run: TaskParkedWait | None = None,
 ) -> None:
     """Hand off the session of the claim this callback holds, never a newer one.
 
@@ -4938,7 +4947,7 @@ async def _handoff_interrupted_session(
             lease_authority=lease_authority,
         )
         return
-    if session.status is not SessionStatus.INTERRUPTED:
+    if session.status is not SessionStatus.INTERRUPTED and not _continues_in(session, kept_run):
         await _safe_fail(
             app,
             task_store,
@@ -4972,7 +4981,11 @@ async def _handoff_interrupted_session(
         session_id=session.id,
         session_instance_id=session.instance_id,
         session_run_epoch=session.run_epoch,
-        parked=await _session_parked_wait(app, session.id),
+        parked=(
+            kept_run
+            if session.status is SessionStatus.RUNNING
+            else await _session_parked_wait(app, session.id)
+        ),
     )
     try:
         await _settle_interrupted_task_handoff_with_retry(
@@ -5945,6 +5958,9 @@ async def _run_recovered_interrupted_task_handler(
             "Interrupted-task continuation claim returned invalid ownership authority."
         )
 
+    presented = None if expected is None else expected.parked_wait
+    kept_run = presented if presented is not None and presented.kind == "kept_run" else None
+
     async def continue_with_bound(
         owned_app: CayuApp, owned_task: Task, owned_worker_id: str
     ) -> TaskHandlerOutcome | None:
@@ -5957,6 +5973,7 @@ async def _run_recovered_interrupted_task_handler(
             max_unproductive_handoffs=max_unproductive_handoffs,
             apply_unproductive_backoff=apply_unproductive_backoff,
             stop=stop,
+            kept_run=kept_run,
         )
 
     # Session/history reads and backoff can outlast a lease. Supervise the
@@ -5972,6 +5989,7 @@ async def _run_recovered_interrupted_task_handler(
             worker_id,
             lease_seconds,
             recover_interrupted_authority_loss=True,
+            kept_run=kept_run,
             execution_timeout_s=execution_timeout_s,
             execution_grace_s=execution_grace_s,
             interrupt_on_cancel=interrupt_on_cancel,
@@ -5981,6 +5999,24 @@ async def _run_recovered_interrupted_task_handler(
         if metrics is not None:
             metrics.handler_finished()
     return page
+
+
+def _continues_in(session: Session, kept_run: TaskParkedWait | None) -> bool:
+    """Whether a claimed continuation may go on in the session as it is.
+
+    ``kept_run`` is the wait the store's claim has checked against the task's handoff. It
+    names one session instance whose external CLI outlived its worker, and which is therefore
+    still ``running``. No other ``running`` session is ever continued.
+    """
+
+    if session.status is SessionStatus.INTERRUPTED:
+        return kept_run is None
+    return (
+        kept_run is not None
+        and kept_run.wait_id == session.instance_id
+        and session.runtime_name == "external_agent"
+        and session.status is SessionStatus.RUNNING
+    )
 
 
 async def _run_bounded_interrupted_task_handler(
@@ -5993,13 +6029,14 @@ async def _run_bounded_interrupted_task_handler(
     max_unproductive_handoffs: int | None,
     apply_unproductive_backoff: bool = True,
     stop: asyncio.Event | None,
+    kept_run: TaskParkedWait | None = None,
 ) -> TaskHandlerOutcome | None:
     assert task.session_id is not None
     session = await app.session_store.load(task.session_id)
     if (
         session is None
         or session.instance_id != task.session_instance_id
-        or session.status is not SessionStatus.INTERRUPTED
+        or not _continues_in(session, kept_run)
     ):
         logger.warning(
             "Interrupted-task continuation session changed after claim; "

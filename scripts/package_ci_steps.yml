@@ -506,6 +506,24 @@ steps:
       CAYU_REQUIRE_LANDLOCK=1 \
         venv/bin/python -m pytest -q -rs -n 4 -p no:cacheprovider \
           tests/core/test_external_agent_rejoin.py
+  - name: Check built-wheel kept external-agent runs of task workers
+    groups: service
+    run: |
+      kept_root="$(mktemp -d "$RUNNER_TEMP/kept-runs.XXXXXX")"
+      uv venv --python 3.11 "$kept_root/venv"
+      for wheel_path in dist/first/*.whl; do
+        uv pip install --python "$kept_root/venv/bin/python" \
+          "${wheel_path}[claude-agent-sdk]" pytest pytest-xdist
+      done
+      mkdir -p "$kept_root/tests/core"
+      cp tests/core/test_external_agent_kept_worker_runs.py \
+        tests/core/test_external_agent_rejoin.py \
+        tests/core/external_agent_rejoin_support.py "$kept_root/tests/core/"
+      cd "$kept_root"
+      unset PYTHONPATH CAYU_PROVIDER OPENAI_API_KEY ANTHROPIC_API_KEY \
+        CLAUDE_CODE_OAUTH_TOKEN
+      venv/bin/python -m pytest -q -rs -n 4 -p no:cacheprovider \
+        tests/core/test_external_agent_kept_worker_runs.py
   - name: Check built-wheel generated Docker coding contract
     groups: docker
     run: |

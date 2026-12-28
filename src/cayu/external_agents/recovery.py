@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -13,8 +15,8 @@ from cayu.events import Event, EventType
 from cayu.external_agents._authority import cancel_run_once, confirm_quiescence
 from cayu.external_agents._kept import (
     STOP_TIMEOUT_S,
-    RunClaim,
     RunRecord,
+    claimed,
     discard_kept_run,
     read_run,
     stop_kept_run,
@@ -25,9 +27,28 @@ from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.invocation import session_invocation_from_task
 from cayu.sessions.records import Session, SessionStatus
-from cayu.tasks import TaskQuery, TaskStatus
+from cayu.tasks import Task, TaskInterruptedHandoffConflict, TaskParkedWait, TaskQuery, TaskStatus
+from cayu.tasks._cancellation import _task_cancellation_requested
+from cayu.tasks.abandoned import _declaring_worker_actor
+from cayu.tasks.handoff import interrupted_task_handoff_request
+from cayu.tasks.scheduling import TaskScheduleCancelRequest
+from cayu.tasks.store import TaskStore
 
 _SETTLED_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+
+
+def kept_run_wait(session: Session) -> TaskParkedWait:
+    """What the task of a kept run waits on while no worker has it."""
+
+    return TaskParkedWait(kind="kept_run", wait_id=session.instance_id)
+
+
+async def lease_left(task_store: TaskStore, task: Task) -> float:
+    """Seconds until the lease of the task's worker expires, by the clock that decides it."""
+
+    assert task.lease_expires_at is not None
+    now = await task_store.lease_clock() if task_store.supports_lease_clock else datetime.now(UTC)
+    return (task.lease_expires_at - now).total_seconds()
 
 
 @_admitted_entrance
@@ -46,11 +67,14 @@ async def recover_external_agent_run(
     they are already stopped. Lease expiry is insufficient. It must raise if
     it cannot establish that fact. The receipt identifier enters the audit log.
     Worker-owned tasks keep their separate exact-lease recovery contract; this
-    helper refuses them. Schedule a fresh run after successful recovery.
+    helper refuses them, except for a run that was kept, and for one whose cancellation
+    was still pending when its worker's lease expired. Schedule a fresh run after
+    successful recovery.
 
     For a run whose launcher had ``keep_in``, pass that directory in place of ``quiesce``:
     its keeper stops the CLI, and the run's files are deleted once it is settled. It raises
-    ``ValueError`` and changes nothing while another process has the run.
+    ``ValueError`` and changes nothing while another process has the run, or while the lease of
+    the task's worker hasn't expired.
     """
     if (quiesce is None) == (keep_in is None):
         raise ValueError("External recovery takes either quiesce or keep_in.")
@@ -63,8 +87,8 @@ async def recover_external_agent_run(
         raise ValueError("External recovery requires an existing external-agent session.")
     tasks = await app.task_store.list_tasks(TaskQuery(session_id=session_id))
     if any(
-        task.worker_id is not None
-        or task.restartable
+        (keep_in is None and task.worker_id is not None and not _task_cancellation_requested(task))
+        or (keep_in is None and task.restartable and task.interrupted_handoff_id is None)
         or task.retry_series is not None
         or task.work_contract is not None
         for task in tasks
@@ -76,13 +100,10 @@ async def recover_external_agent_run(
         SessionStatus.INTERRUPTED,
     } and all(task.status in _SETTLED_TASK_STATUSES for task in tasks):
         if keep_in is not None and (Path(keep_in) / session.id).exists():
-            claim = RunClaim(Path(keep_in).resolve() / session.id)
-            try:
+            with claimed(Path(keep_in).resolve() / session.id):
                 await join_cleanup(
                     discard_kept_run(app.session_store, session, read_run(keep_in, session))
                 )
-            finally:
-                claim.release()
         return session
 
     caller = asyncio.current_task()
@@ -115,17 +136,44 @@ async def recover_external_agent_run(
         [delivered] = await app._event_writer.fan_out_persisted([persisted])
         app._session_control.queue_out_of_band_event(delivered)
 
+    async def take_from_its_worker() -> None:
+        """Leave the task without a worker. The store refuses it while a lease is valid."""
+
+        assert app.task_store is not None
+        for task in await app.task_store.list_tasks(TaskQuery(session_id=session_id)):
+            if task.worker_id is None or task.status in _SETTLED_TASK_STATUSES:
+                continue
+            if _task_cancellation_requested(task):
+                # Its cancellation is settled with the lost claim, once the session has ended.
+                expired = await lease_left(app.task_store, task) <= 0
+            elif keep_in is None:
+                raise ValueError("Worker-owned external tasks require exact-lease task recovery.")
+            else:
+                try:
+                    await app.task_store.recover_interrupted_task_worker(
+                        interrupted_task_handoff_request(
+                            task,
+                            session_run_epoch=session.run_epoch,
+                            parked=kept_run_wait(session),
+                        )
+                    )
+                    expired = True
+                except TaskInterruptedHandoffConflict:
+                    expired = False
+            if not expired:
+                raise ValueError("The lease of the task's worker hasn't expired. Try again then.")
+
     async def recover() -> Session:
         if keep_in is None:
+            # Only a task whose cancellation its worker didn't settle still names one here.
+            await take_from_its_worker()
             return await settle(None)
-        if app._session_control._active_control_tasks.get(session_id):
-            # The run is this application's own, and holds the claim until it is stopped below.
-            return await settle(read_run(keep_in, session))
-        claim = RunClaim(Path(keep_in).resolve() / session.id)
-        try:
-            return await settle(read_run(keep_in, session))
-        finally:
-            claim.release()
+        # A run that is this application's own holds the claim until it is stopped below.
+        own = app._session_control._active_control_tasks.get(session_id)
+        with nullcontext() if own else claimed(Path(keep_in).resolve() / session.id):
+            record = read_run(keep_in, session)
+            await take_from_its_worker()
+            return await settle(record)
 
     async def settle(record: RunRecord | None) -> Session:
         assert app.task_store is not None
@@ -265,6 +313,19 @@ async def recover_external_agent_run(
                 and session_invocation_from_task(latest.invocation, session_id=session.id)
                 == session.invocation
             )
+            if latest.worker_id and _task_cancellation_requested(latest):
+                from cayu.tasks.worker import _settle_expired_owner_cancellation
+
+                if not await _settle_expired_owner_cancellation(
+                    app.task_store,
+                    latest,
+                    actor=_declaring_worker_actor("recover_external_agent_run"),
+                    evidence_id=(
+                        f"session-{current.status.value}:{current.instance_id}:{current.run_epoch}"
+                    ),
+                ):
+                    raise ValueError("External task ownership changed during recovery.")
+                continue
             if (
                 latest.session_id != session.id
                 or latest.worker_id is not None
@@ -273,6 +334,14 @@ async def recover_external_agent_run(
                 raise ValueError("External task ownership changed during recovery.")
             if current.status is SessionStatus.COMPLETED:
                 await app.task_store.complete_task(task.id, {"session_id": session.id})
+            elif latest.schedule is not None:
+                await app.task_store.cancel_scheduled_task(
+                    TaskScheduleCancelRequest(
+                        task_id=task.id,
+                        operation_id=f"external-recovery:{session.instance_id}:{session.run_epoch}",
+                        expected_revision=latest.schedule.revision,
+                    )
+                )
             else:
                 await app.task_store.cancel_task(task.id, {"error": "ExternalHarnessAbandoned"})
         if record is not None and record.directory.exists():

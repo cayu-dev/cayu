@@ -1080,13 +1080,12 @@ async def _run_external_agent(
                 recorder.rejoin(kept)
                 run.heed()
             else:
-                if request.task_worker_id is None:
-                    kept = recorder.kept = KeptRun(
-                        session,
-                        request.budget_limits,
-                        lambda: recorder.gateway_usage_authoritative,
-                        lambda: recorder.redactor,
-                    )
+                kept = recorder.kept = KeptRun(
+                    session,
+                    request.budget_limits,
+                    lambda: recorder.gateway_usage_authoritative,
+                    lambda: recorder.redactor,
+                )
                 attached = await app._session_tasks.start_task(
                     task_id=task_id,
                     session=session,

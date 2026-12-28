@@ -534,7 +534,7 @@ verifies the task and session invocation provenance before settling the task.
 The asynchronous `quiesce(session)` callback must stop and join the old service,
 sandbox and proxy work, or validate a positive supervisor receipt; it must fail
 if this cannot be established. The helper refuses worker-owned tasks. A run started with `keep_in` takes that directory
-in place of `quiesce`. After
+in place of `quiesce`, also when a worker owned its task. After
 recovery, schedule a fresh run. Unknown crash usage is recorded when discovered,
 so rolling budgets include it; retries reuse the durable receipt timestamp.
 Generic native-session recovery refuses external sessions because it cannot
@@ -664,6 +664,81 @@ Cancelling the call always ends the run, once your process has taken it over. Be
 is still comparing the setup, or waits for the store) a cancel changes nothing, and neither does
 one that comes when the rejoin has just failed in this way.
 
+#### Runs of a task worker
+
+A handler that starts its run with `keep_in` leaves the CLI running when its worker's process
+dies. Start `continue_kept_runs` beside the next worker, and it goes on with the run under the
+same task:
+
+```python
+import asyncio
+
+from cayu import RunRequest
+from cayu.deadlines import ExecutionDeadline
+from cayu.external_agents import (
+    continue_kept_runs,
+    rejoin_external_agent_run,
+    run_external_agent,
+)
+from cayu.tasks import run_task_worker
+
+async def start(app, task, worker_id):
+    request = RunRequest(
+        agent_name="reviewer",
+        messages=[],
+        execution_deadline=ExecutionDeadline.after(3600),
+        task_id=task.id,
+        task_worker_id=worker_id,
+        task_lease_expires_at=task.lease_expires_at,
+    )
+    await run_external_agent(
+        app, request, adapter, prompt=task.input["prompt"], authorize=authorize
+    )
+
+async def go_on(app, task, worker_id):
+    await rejoin_external_agent_run(
+        app, task.session_id, adapter, keep_in=KEEP_IN, authorize=authorize,
+        task_worker_id=worker_id, task_lease_expires_at=task.lease_expires_at,
+    )
+
+async def work(app, worker_id, stop):
+    async with asyncio.TaskGroup() as group:
+        group.create_task(continue_kept_runs(
+            app, go_on, keep_in=KEEP_IN, worker_id=f"{worker_id}-kept", stop=stop
+        ))
+        group.create_task(run_task_worker(
+            app, app.task_store, start, worker_id=worker_id, stop=stop
+        ))
+```
+
+For each run in `KEEP_IN` it waits until the process that had it has ended and the worker's
+lease has expired. The shorter `lease_seconds` of the worker that starts the run, the sooner the
+next one takes over; the default is five minutes. Until then the CLI works on, and waits when it
+asks for a tool. No other worker gets the task meanwhile, also none without these files.
+
+- **It looks into `KEEP_IN` once, when it starts.** So whatever supervises a worker has to start
+  it again after it died. A run of another worker that starts later and dies is found by that
+  worker's own restart, not by the ones that are still running.
+- **A task that was cancelled while nobody had it** is settled as cancelled, and its CLI stopped.
+- **After the deadline** the task fails with `ExecutionDeadlineExceeded`, as it would have.
+- **A run that can't go on is left as it is, and the log names it**: when your handler didn't
+  rejoin it, when its files are held in another container, or when another task has taken the
+  task's concurrency key between the end of the lease and the takeover. Its CLI runs until the
+  deadline, and its task belongs to no worker. Start `continue_kept_runs` again, for example by
+  restarting the worker, or settle the run with `recover_external_agent_run(app, session_id,
+  keep_in=KEEP_IN, evidence_id=...)`. That cancels the task.
+- **After a reboot, or in a new container,** the CLI is gone, and a run can't be settled with its
+  files. The log says so. Settle it with `quiesce=...` in place of `keep_in`, and delete its
+  directory.
+  This also settles a task whose cancellation was still pending, once its worker's lease expired.
+- **A worker that is asked to stop** still ends its run and its CLI, as without `keep_in`, or
+  finishes them first. Only a worker that is killed or crashes leaves its CLI running.
+- **Without Linux** a process can't be waited for. A run that is still held at the start is left,
+  and named in the log.
+
+Before you go back to a version of Cayu without `continue_kept_runs`, finish, recover or cancel
+the kept runs of your workers: an older version can't read their tasks' handoffs.
+
 **A service manager may kill the keeper too.** systemd ends every process of a service when it
 stops or restarts it. That is `KillMode=control-group`, the default, and `KillMode=mixed` does
 the same to every process but the main one. Only `KillMode=process` leaves the keeper running.
@@ -681,7 +756,6 @@ service starts, rejoin or recover every run it finds in `KEEP_IN`.
 
 Not covered:
 
-- a run that a task worker owns. The launch is refused, and so is rejoining;
 - another machine, a rebooted one or a replaced container. The CLI is gone there;
 - Codex. The launch is refused;
 - `ExternalAgentGateway` and an MCP server inside your process. They end with it, so the launch

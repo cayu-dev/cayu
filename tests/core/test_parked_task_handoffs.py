@@ -6,13 +6,23 @@ import asyncio
 from uuid import uuid4
 
 import pytest
-from tests.core.task_invocation_fixtures import task_backed_session_invocation
+from tests.core.task_invocation_fixtures import (
+    stored_session_invocation,
+    task_backed_session_invocation,
+)
 
+from cayu import CayuApp, Message, RunRequest, SessionStatus
+from cayu.sessions import (
+    InMemorySessionStore,
+    SessionIdentity,
+)
+from cayu.sessions.requests import run_request_with_task_invocation
 from cayu.storage import SQLiteTaskStore
 from cayu.tasks import InMemoryTaskStore
 from cayu.tasks.continuation_claims import TaskContinuationExpectation
-from cayu.tasks.creation import TaskCreate
+from cayu.tasks.creation import TaskCreate, TaskInvocationSnapshot
 from cayu.tasks.handoff import TaskParkedWait, interrupted_task_handoff_request
+from cayu.tasks.parked_continuation import run_under_parked_claim
 from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task, TaskClaimLost, TaskStatus
 
@@ -250,3 +260,62 @@ async def _all_parked(store, page: int = 100):
         if len(batch) < page:
             return listed
         after = batch[-1].request.task_id
+
+
+def test_a_running_session_is_not_continued_because_a_handoff_calls_it_a_kept_run() -> None:
+    """Only an external agent's session can outlive its worker while it is still running."""
+
+    async def scenario() -> None:
+        tasks = InMemoryTaskStore()
+        app = CayuApp(session_store=InMemorySessionStore(), task_store=tasks)
+        await tasks.create_task(TaskCreate(task_id="forged", type="forged"))
+        claimed = await tasks.claim_task("first-worker", TaskQuery(type="forged"))
+        assert claimed is not None
+        request = RunRequest(
+            agent_name="writer",
+            session_id="native",
+            task_id="forged",
+            messages=[Message.text("user", "go")],
+        )
+        snapshot = TaskInvocationSnapshot(
+            id="forged", session_id=None, invocation=claimed.invocation
+        )
+        request = run_request_with_task_invocation(request, snapshot)
+        session = await app.session_store.create(
+            request,
+            identity=SessionIdentity(provider_name="fake", model="model", runtime_name="cayu"),
+        )
+        await app.session_store.update_status("native", SessionStatus.RUNNING)
+        attached = await tasks.attach_task(
+            "forged",
+            session_id="native",
+            session_invocation=await stored_session_invocation(app.session_store, "native"),
+            worker_id="first-worker",
+            lease_expires_at=claimed.lease_expires_at,
+        )
+        wait = TaskParkedWait(kind="kept_run", wait_id=session.instance_id)
+        receipt = await tasks.release_interrupted_task_worker(
+            interrupted_task_handoff_request(attached, session_run_epoch=1, parked=wait)
+        )
+        called: list[str] = []
+
+        async def step(_app, task, _worker_id):
+            called.append(task.id)
+
+        await run_under_parked_claim(
+            app,
+            task_id="forged",
+            session_id="native",
+            session_instance_id=session.instance_id,
+            handoff_id=receipt.request.handoff_id,
+            parked=wait,
+            operation="forged",
+            worker_id="next-worker",
+            lease_seconds=30,
+            step=step,
+        )
+        assert called == []
+        current = await app.session_store.load("native")
+        assert current is not None and current.status is SessionStatus.RUNNING
+
+    asyncio.run(scenario())

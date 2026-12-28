@@ -68,9 +68,12 @@ class _Kept:
         launcher: str = "local",
         seconds: float = 300.0,
         cap: str = "",
+        lease: int = 0,
+        scheduled: bool = False,
     ) -> subprocess.Popen[bytes]:
         module = "tests.core.external_agent_rejoin_support"
-        arguments = [str(self.root), launcher, dies_at, str(count), str(seconds), cap]
+        arguments = [str(self.root), launcher, dies_at, str(count), str(seconds), cap, str(lease)]
+        arguments.append(str(scheduled))
         return subprocess.Popen(
             [sys.executable, "-m", module, *arguments], cwd=_REPOSITORY, stdin=subprocess.DEVNULL
         )

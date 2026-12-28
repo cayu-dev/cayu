@@ -6,6 +6,7 @@ import asyncio
 import os
 import signal
 import sys
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from cayu.external_agents import (
     run_external_agent,
 )
 from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
+from cayu.tasks import Task, TaskCreate, TaskSchedulePolicy, run_task_worker
 
 SCHEMA = {"type": "string"}
 
@@ -164,9 +166,19 @@ def dollar_steps(caps: str) -> tuple[BudgetLimit, ...]:
 
 
 async def run(
-    root: Path, launcher: str, dies_at: str, count: int, seconds: float, cap: str
+    root: Path,
+    launcher: str,
+    dies_at: str,
+    count: int,
+    seconds: float,
+    cap: str,
+    lease: int = 0,
+    scheduled: bool = False,
 ) -> None:
-    """Run the CLI, and kill this process right after the write (or in the call) named."""
+    """Run the CLI, and kill this process right after the write (or in the call) named.
+
+    With ``lease`` the run belongs to a task worker with a lease of that many seconds.
+    """
 
     app = open_app(root)
     seen = 0
@@ -202,13 +214,37 @@ async def run(
             await asyncio.sleep(600)
         return True
 
-    await run_external_agent(
-        app,
-        request(seconds, budget_limits=dollar_steps(cap)),
-        adapter(root, launcher),
-        prompt="go",
-        output_schema=SCHEMA,
-        authorize=authorize,
+    async def start(**owned: Any) -> None:
+        await run_external_agent(
+            app,
+            request(seconds, budget_limits=dollar_steps(cap), **owned),
+            adapter(root, launcher),
+            prompt="go",
+            output_schema=SCHEMA,
+            authorize=authorize,
+        )
+
+    if not lease:
+        return await start()
+
+    async def handler(_app: CayuApp, task: Task, worker_id: str) -> None:
+        await start(
+            task_id=task.id,
+            task_worker_id=worker_id,
+            task_lease_expires_at=task.lease_expires_at,
+        )
+
+    assert app.task_store is not None
+    schedule = {
+        "task_id": "planned",
+        "available_at": datetime.now(UTC),
+        "schedule_policy": TaskSchedulePolicy(),
+    }
+    await app.create_task(
+        TaskCreate(type="review", concurrency_key="checkout", **(schedule if scheduled else {}))
+    )
+    await run_task_worker(
+        app, app.task_store, handler, worker_id="first", lease_seconds=lease, max_tasks=1
     )
 
 
@@ -235,5 +271,7 @@ elif __name__ == "__main__":
             count=int(sys.argv[4]),
             seconds=float(sys.argv[5]),
             cap=sys.argv[6],
+            lease=int(sys.argv[7]),
+            scheduled=sys.argv[8] == "True",
         )
     )

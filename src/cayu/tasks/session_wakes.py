@@ -1226,6 +1226,8 @@ def _evaluates(app: CayuApp, parked: TaskParkedWait) -> bool:
     external wait is read from the session's own continuation index.
     """
 
+    if parked.kind == "kept_run":
+        return False  # Its session runs. Only who holds the run's files can tell more.
     return parked.kind == "external_wait" or app._uses_session_wakes
 
 

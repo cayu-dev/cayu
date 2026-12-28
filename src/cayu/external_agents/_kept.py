@@ -11,6 +11,7 @@ import shutil
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -22,7 +23,11 @@ from cayu.budgets.base import BudgetLimit
 from cayu.deadlines import ExecutionDeadline
 from cayu.external_agents._cleanup import close_external_guest
 from cayu.external_agents.base import ExternalAgentContext, ExternalAgentError, ExternalAgentLaunch
-from cayu.sessions._process_liveness import current_process_identity
+from cayu.sessions._process_liveness import (
+    ProcessIdentity,
+    current_process_identity,
+    process_liveness,
+)
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
 from cayu.vaults.redaction import SecretRedactor
@@ -43,6 +48,15 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_claims)
 
 
+class RunHeld(ValueError):
+    """Another process has the run. ``holder`` is ``None`` until it has written who it is."""
+
+    def __init__(self, holder: ProcessIdentity | None) -> None:
+        self.holder = holder
+        named = "" if holder is None else f" (process {holder.pid})"
+        super().__init__(f"Another process still has this run{named}.")
+
+
 class RunClaim:
     """The right to act on a kept run and its CLI. One process has it, for as long as it lives.
 
@@ -54,6 +68,7 @@ class RunClaim:
     def __init__(self, directory: Path) -> None:
         """Raises ``ValueError``, having touched nothing, while another process has the run."""
 
+        self.directory = directory
         self._path = directory / "controller"
         self._file: int | None = None
         while self._file is None:
@@ -69,7 +84,10 @@ class RunClaim:
             else:
                 os.close(file)
         os.ftruncate(self._file, 0)
-        os.pwrite(self._file, str(os.getpid()).encode(), 0)
+        # A process ID alone could name another process: one that got the number later, or
+        # one in another container that shares this directory.
+        holder = current_process_identity()
+        os.pwrite(self._file, b"" if holder is None else holder.model_dump_json().encode(), 0)
 
     def _lock(self) -> int:
         import fcntl
@@ -81,10 +99,9 @@ class RunClaim:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            holder = os.pread(file, 32, 0).decode(errors="replace")
+            holder = _identity(os.pread(file, 4096, 0))
             os.close(file)
-            named = f" (process {holder})" if holder.isdecimal() else ""
-            raise ValueError(f"Another process still has this run{named}.") from None
+            raise RunHeld(holder) from None
         except BaseException:
             os.close(file)
             raise
@@ -99,11 +116,96 @@ class RunClaim:
             return
         raise ExternalAgentError("keep_in needs a file system with working file locks.")
 
+    @property
+    def held(self) -> bool:
+        return self._file is not None
+
     def release(self) -> None:
         if self._file is not None:
             _held.discard(self._file)
             os.close(self._file)
             self._file = None
+
+
+def _identity(written: bytes) -> ProcessIdentity | None:
+    try:
+        return ProcessIdentity.model_validate_json(written)
+    except ValueError:
+        return None  # Its holder is just writing it.
+
+
+# The claim that a worker holds for the handler it calls, whose run it is.
+_in_hand: ContextVar[RunClaim | None] = ContextVar("kept_run_claim", default=None)
+
+
+@contextmanager
+def claimed(directory: Path) -> Iterator[RunClaim]:
+    """The claim on a run: the one its worker holds for this call, or one of the call's own."""
+
+    held = _in_hand.get()
+    if held is not None and held.directory == directory:
+        yield held
+        return
+    claim = RunClaim(directory)
+    try:
+        yield claim
+    finally:
+        claim.release()
+
+
+@contextmanager
+def in_hand(claim: RunClaim) -> Iterator[None]:
+    token = _in_hand.set(claim)
+    try:
+        yield
+    finally:
+        _in_hand.reset(token)
+
+
+async def ended(holder: ProcessIdentity | None) -> None:
+    """Return when the process that has a run ends, or at once if that can't be watched.
+
+    It waits for the process itself, without a thread or a timer, so a cancellation ends the
+    wait at once.
+    """
+
+    if holder is None:
+        # It has the lock and is just writing who it is.
+        await asyncio.sleep(1)
+        return
+    watched = _watch(holder)
+    if watched is None:
+        return
+    try:
+        await _readable(watched)
+    finally:
+        os.close(watched)
+
+
+def _watch(holder: ProcessIdentity) -> int | None:
+    """A descriptor that becomes readable when exactly this process ends."""
+
+    if not hasattr(os, "pidfd_open") or holder.host_boot_id != _host():
+        return None  # Its number means nothing here, or this system can't watch a process.
+    try:
+        watched = os.pidfd_open(holder.pid)
+    except OSError:
+        return None
+    # The number may have gone to another process before it was opened, but not after.
+    if process_liveness(holder) != "alive":
+        os.close(watched)
+        return None
+    return watched
+
+
+async def _readable(descriptor: int) -> None:
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    loop.add_reader(descriptor, lambda: ready.done() or ready.set_result(None))
+    try:
+        await ready
+    finally:
+        loop.remove_reader(descriptor)
 
 
 @dataclass
@@ -372,7 +474,7 @@ class Keep:
 
         kept = context.kept
         if kept is None:
-            raise ExternalAgentError("keep_in doesn't support a run that a task worker owns.")
+            raise ExternalAgentError("keep_in needs a run started by run_external_agent.")
         if kept.uses_gateway():
             # They end with this process, and so would the CLI's model or tools.
             raise ExternalAgentError("keep_in doesn't support ExternalAgentGateway grants.")

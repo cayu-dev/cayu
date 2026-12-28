@@ -53,12 +53,14 @@ class TaskParkedWait(BaseModel):
     sleeping session when it is a subagent the task's session waits on, and is
     left out when the task's own session sleeps. ``external_wait`` names the
     registration digest of the external-event wait the task's session parked on;
-    the wait's service continues the task the same way.
+    the wait's service continues the task the same way. ``kept_run`` names the
+    session instance of an external agent whose CLI outlived its worker. Its session
+    is still ``running``: only a worker that holds the run's files continues it.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    kind: Literal["session_wake", "external_wait"]
+    kind: Literal["session_wake", "external_wait", "kept_run"]
     wait_id: str
     session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 

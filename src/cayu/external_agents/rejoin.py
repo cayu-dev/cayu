@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,15 @@ from cayu.applications import CayuApp
 from cayu.deadlines import ExecutionDeadlineExceeded
 from cayu.external_agents._authority import RunTask, in_a_task_of_its_own
 from cayu.external_agents._cleanup import ExternalCleanupIncomplete
-from cayu.external_agents._kept import Keep, KeptRun, RunClaim, RunRecord, ask_keeper, read_run
+from cayu.external_agents._kept import (
+    Keep,
+    KeptRun,
+    RunClaim,
+    RunRecord,
+    ask_keeper,
+    claimed,
+    read_run,
+)
 from cayu.external_agents.base import (
     ExternalAgentContext,
     ExternalAgentError,
@@ -36,6 +45,8 @@ async def rejoin_external_agent_run(
     keep_in: str | os.PathLike[str],
     output_schema: dict[str, Any] | None = None,
     authorize: Callable[[str, dict[str, Any], str], Awaitable[bool]] | None = None,
+    task_worker_id: str | None = None,
+    task_lease_expires_at: datetime | None = None,
 ) -> ExternalAgentResult:
     """Collect or go on with a run whose launcher had ``keep_in``, on the same host.
 
@@ -43,6 +54,9 @@ async def rejoin_external_agent_run(
     meanwhile is recorded, a tool request it is waiting on goes to ``authorize``, and the
     run ends as ``run_external_agent`` would have ended it. Budget limits and the deadline
     are the run's own: time away counts.
+
+    A run that a task worker owned is rejoined by the handler of ``continue_kept_runs``, which
+    passes the worker ID and lease it was given, as for ``run_external_agent``.
 
     Raises ``ValueError``, leaving the CLI and its log alone, while another process has the
     run, when it was started with other settings or secrets, when its keeper is gone, and when
@@ -58,19 +72,22 @@ async def rejoin_external_agent_run(
     if app.task_store is None:
         raise ValueError("Rejoining a run requires its task store.")
     directory = Path(keep_in).resolve() / (await _running_session(app, session_id)).id
-    # Everything from here on is this process's alone, until the run is settled.
-    claim = RunClaim(directory)
 
     async def rejoin(run: RunTask) -> ExternalAgentResult:
         rejoined, request, prompt = await _take_over(
-            app, session_id, adapter, claim, Path(keep_in), output_schema, run
+            app, session_id, adapter, claim, Path(keep_in), output_schema, run, task_worker_id
+        )
+        request = request.model_copy(
+            update={
+                "task_worker_id": task_worker_id,
+                "task_lease_expires_at": task_lease_expires_at,
+            }
         )
         return await _go_on(app, adapter, run, rejoined, request, prompt, output_schema, authorize)
 
-    try:
+    # Everything in here is this process's alone, until the run is settled.
+    with claimed(directory) as claim:
         return await in_a_task_of_its_own(rejoin)
-    finally:
-        claim.release()
 
 
 async def _running_session(app: CayuApp, session_id: str) -> Session:
@@ -90,13 +107,14 @@ async def _take_over(
     keep_in: Path,
     output_schema: dict[str, Any] | None,
     run: RunTask,
+    worker_id: str | None,
 ) -> tuple[RejoinedRun, RunRequest, str]:
     """Compare everything first; the run changes hands in the last step, or not at all."""
 
     from cayu.external_agents import _keeper
 
     session = await _running_session(app, session_id)
-    task = await _own_task(app, session)
+    task = await _own_task(app, session, worker_id)
     record = read_run(keep_in, session)
     prompt = record.log().prompt
     if prompt is None:
@@ -154,11 +172,17 @@ async def _take_over(
     return rejoined, request, prompt
 
 
-async def _own_task(app: CayuApp, session: Session) -> Task:
+async def _own_task(app: CayuApp, session: Session, worker_id: str | None) -> Task:
     assert app.task_store is not None
     tasks = await app.task_store.list_tasks(TaskQuery(session_id=session.id))
-    if len(tasks) != 1 or tasks[0].worker_id is not None:
-        raise ValueError("A run that a task worker owns can't be rejoined yet.")
+    if len(tasks) != 1 or tasks[0].worker_id != worker_id:
+        raise ValueError(
+            "The run's task belongs to a worker. continue_kept_runs rejoins such a run."
+            if worker_id is None
+            else "The run's task doesn't belong to this worker."
+        )
+    if worker_id is None and tasks[0].interrupted_handoff_id is not None:
+        raise ValueError("The run waits for a worker. continue_kept_runs rejoins it.")
     task = tasks[0]
     if task.status is not TaskStatus.RUNNING or task.session_instance_id != session.instance_id:
         raise ValueError("The run's task no longer belongs to it.")
