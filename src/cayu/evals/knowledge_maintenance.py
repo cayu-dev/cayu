@@ -22,6 +22,7 @@ from cayu._validation import (
     require_durable_nonblank,
     require_finite,
 )
+from cayu.knowledge._maintenance_rules import _rejected_replacement
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.maintenance import (
     KnowledgeMaintenanceCandidateSignal,
@@ -1205,6 +1206,7 @@ async def _run_case(
             decided_at=_REFERENCE_TIME + timedelta(minutes=2),
         )
         receipt: KnowledgeMaintenanceDecisionReceipt | None = None
+        evidence_scope = review_scope
         final_publication_outcome = KnowledgeMaintenanceProposalPublicationOutcome.EXISTING_PENDING
         try:
             receipt = _validated_decision_receipt(
@@ -1252,13 +1254,15 @@ async def _run_case(
                 storage_outcome = "rejected"
                 rejected_entries = {
                     **expected_entries,
-                    publication.replacement.id: publication.replacement,
+                    publication.replacement.id: publication.replacement
+                    if receipt is None
+                    else _rejected_replacement(
+                        publication.replacement, decision, committed_at=receipt.committed_at
+                    ),
                 }
                 terminal_entries = rejected_entries
-                retained_replacement = await store.get_entry(
-                    publication.replacement.id,
-                    access_scope=review_scope,
-                )
+                # The rejection archived the replacement, out of the review scope.
+                evidence_scope = privileged
                 recalled_ids, recalled = await _recall_entry_ids(
                     case,
                     store,
@@ -1277,7 +1281,6 @@ async def _run_case(
                         rejected_entries,
                         privileged=privileged,
                     )
-                    and retained_replacement == publication.replacement
                     and await _recall_contains_exact_entries(
                         recalled,
                         (expected_entries[entry_id] for entry_id in case.source_entry_ids),
@@ -1296,7 +1299,7 @@ async def _run_case(
                 lineage_correct = await _relations_are_absent(
                     store,
                     expected_entries=rejected_entries,
-                    scope=review_scope,
+                    scope=privileged,
                 )
             else:
                 storage_outcome = "applied"
@@ -1343,7 +1346,7 @@ async def _run_case(
             expected_sources=[candidate.entry for candidate in routed.candidates],
             accepted_plan_fingerprint=publication.accepted_plan.fingerprint,
             created_at=publication.proposal.created_at,
-            access_scope=review_scope,
+            access_scope=evidence_scope,
         )
         evidence_expectation = _CaseEvidenceExpectation(
             publication_replacement=publication_replacement,
@@ -1351,7 +1354,7 @@ async def _run_case(
             expected_sources=tuple(candidate.entry for candidate in routed.candidates),
             accepted_plan_fingerprint=publication.accepted_plan.fingerprint,
             created_at=publication.proposal.created_at,
-            access_scope=review_scope,
+            access_scope=evidence_scope,
         )
         maintenance_expectation = _CaseMaintenanceExpectation(
             publication=KnowledgeMaintenanceProposalPublication(
@@ -1363,6 +1366,7 @@ async def _run_case(
                     replayed=True,
                 ),
                 outcome=final_publication_outcome,
+                source_sha256=publication.source_sha256,
             ),
             decision_operation_id=decision.operation_id,
             decision=(

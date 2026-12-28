@@ -303,6 +303,25 @@ class KnowledgeStore(ABC):
     ) -> KnowledgeEntry | None:
         """Load one revision, optionally refusing its content before copying it."""
 
+    async def get_entries(
+        self,
+        entry_ids: Sequence[str],
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, KnowledgeEntry]:
+        """The current revisions of ``entry_ids``, by ID, each read as ``get_entry`` reads it.
+
+        One that doesn't exist or is out of scope is left out. This default reads them one at
+        a time; a native store answers in a bounded number of reads.
+        """
+
+        found: dict[str, KnowledgeEntry] = {}
+        for entry_id in dict.fromkeys(entry_ids):
+            entry = await self.get_entry(entry_id, access_scope=access_scope)
+            if entry is not None:
+                found[entry_id] = entry
+        return found
+
     async def load_revision_before_proposal(
         self,
         proposal: KnowledgeEntry,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,11 @@ from typing import Any
 
 import httpx
 import pytest
+from tests.core.test_knowledge_maintenance_persistence import (
+    _decision,
+    rejections_leave_the_replacement_pending,
+)
+from tests.core.test_knowledge_merge_review import _merge
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.evals import ScriptedModelProvider
@@ -19,6 +25,7 @@ from cayu.human_attention_handoff import (
     HumanAttentionHandoffError,
     HumanAttentionReceiver,
 )
+from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceDecisionKind
 from cayu.knowledge.records import KnowledgeActorType, KnowledgeEntry, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import InMemoryNoticeStore
@@ -164,6 +171,43 @@ async def test_pending_proposals_are_handed_over_without_their_content() -> None
         assert receiver.issues == [[]]
     finally:
         await app.aclose()
+
+
+async def test_a_merge_rejected_before_is_not_handed_over() -> None:
+    receiver, store = Receiver(), InMemoryKnowledgeStore()
+    waiting, rejected = await _merge(store, "waiting"), await _merge(store, "rejected")
+    with rejections_leave_the_replacement_pending(store):
+        await KnowledgeReviewWorkflow(store, access_scope=SCOPE).decide_maintenance(
+            rejected.proposal,
+            _decision(
+                rejected.proposal, kind=KnowledgeMaintenanceDecisionKind.REJECT, suffix="old"
+            ),
+        )
+    app = app_with(receiver, store)
+    await handoff_of(app).reconcile_once()
+    [sent] = receiver.knowledge
+    assert sent["complete"] is True
+    assert [item["entry_id"] for item in sent["proposals"]] == [waiting.replacement.id]
+
+
+async def test_a_list_from_before_merges_were_left_out_is_handed_over_once_more() -> None:
+    """The knowledge hasn't changed since, only which of it waits for review."""
+
+    receiver, store = Receiver(), knowledge("one")
+    app = app_with(receiver, store)
+    await handoff_of(app).reconcile_once()
+    sequence = await store.newest_change_sequence()
+    [change] = (await store.read_changes(after_sequence=sequence - 1, limit=1)).changes
+    before = [
+        [change.id, change.committed_at.isoformat()],
+        SCOPE.model_dump(mode="json"),
+        app.knowledge_review_namespace,
+        app.knowledge_review_labels,
+    ]
+    receiver.version = hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest()
+    for _ in range(2):
+        await handoff_of(app_with(receiver, store)).reconcile_once()
+    assert len(receiver.knowledge) == 2 and receiver.complete == sequence
 
 
 async def test_nothing_is_sent_until_knowledge_changes() -> None:

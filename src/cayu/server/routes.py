@@ -209,6 +209,7 @@ from cayu.server._http_json import (
 )
 from cayu.server._inbox_access import InboxAccessGate
 from cayu.server._inbox_cursor import InboxCursorSeal, share_inbox_cursor_seal
+from cayu.server._inbox_merges import listed_total
 from cayu.server._inbox_reliance import conflict_detail, with_approver_access
 from cayu.server._inbox_routes import register_inbox_routes
 from cayu.server._judge_calibration_routes import register_judge_calibration_routes
@@ -496,7 +497,7 @@ from cayu.sessions.trace import SessionTraceReader
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._knowledge_rejection import KnowledgeReviewRejection
-from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+from cayu.storage.knowledge_review import KnowledgeCorrectionKept, KnowledgeReviewWorkflow
 from cayu.tasks.creation import TaskCreate, task_create_with_runtime_invocation
 from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import (
@@ -9736,8 +9737,9 @@ def create_router(
             reason = recorded if type(recorded) is str else None
         elif isinstance(result, KnowledgeReviewRejection):
             reason = result.decision.reason
-        else:  # a KnowledgeCorrectionKept: the revision it became
-            reason, kept_correction = result.reason, entry_id
+        else:  # a kept merge, or a KnowledgeCorrectionKept: the revision it became
+            reason = result.reason
+            kept_correction = entry_id if isinstance(result, KnowledgeCorrectionKept) else None
         return {
             **_serialize_reviewed_knowledge_entry(result.entry),
             "reason": cayu_app.redact_json(reason),
@@ -9810,9 +9812,11 @@ def create_router(
             after = encode_knowledge_list_cursor(result.entries[-1].entry)
             if after == position:
                 raise HTTPException(status_code=409, detail="Knowledge listing could not advance.")
+        shown = await inbox_gate.reviewable(
+            auth_context, workflow, [item.entry for item in result.entries]
+        )
         page = await pending_rows(
-            result.entries,
-            admit=lambda entry: inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(entry)),
+            [item for item in result.entries if item.entry.id in shown],
             serialize=_serialize_knowledge_list_item,
             redact=cayu_app.redact_json,
             max_bytes=result.max_bytes,
@@ -9834,7 +9838,15 @@ def create_router(
             "max_bytes": result.max_bytes,
             # The store's count would include proposals the inbox access rule hides.
             "total_entries_known": (
-                len(entries) if inbox_gate.applies(auth_context) else result.total_entries_known
+                len(entries)
+                if inbox_gate.applies(auth_context)
+                else await listed_total(
+                    workflow,
+                    result.total_entries_known,
+                    filters,
+                    cursor=position,
+                    listed=len(entries),
+                )
             ),
         }
 

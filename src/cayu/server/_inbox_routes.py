@@ -117,6 +117,7 @@ from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate, has_full_a
 from cayu.server._inbox_ask import InboxAsk
 from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
+from cayu.server._inbox_merges import can_be_kept, merge_detail, unlisted_merges
 from cayu.server._inbox_reliance import inbox_knowledge_reliance, with_approver_access
 from cayu.server._inbox_review_lines import review_context, with_review
 from cayu.server._kept_knowledge import (
@@ -196,6 +197,7 @@ from cayu.sessions.records import (
     Session,
     SessionStatusConflict,
 )
+from cayu.storage._knowledge_merge import KnowledgeMergeOutOfDate, closed_out_of_date
 from cayu.storage._knowledge_rejection import verified_rejection
 from cayu.tools.rounds import ToolRoundRecoveryRequest
 
@@ -208,6 +210,7 @@ if TYPE_CHECKING:
     from cayu.server.auth import AuthContext
     from cayu.server.proxy_identity import ControlPlaneRoles
     from cayu.sessions.store import SessionStore
+    from cayu.storage._knowledge_merge import KnowledgeMergeNote
     from cayu.storage._knowledge_rejection import KnowledgeReviewRejection
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
@@ -617,9 +620,15 @@ def _state_conflict(state: InboxItemState) -> HTTPException:
 
 
 def _knowledge_item(
-    entry: KnowledgeEntry, cayu_app: Any, dropped: dict[str, Any] | None = None
+    entry: KnowledgeEntry,
+    cayu_app: Any,
+    dropped: dict[str, Any] | None = None,
+    merged: tuple[KnowledgeMergeNote, ...] | None = None,
+    *,
+    listed: bool = False,
 ) -> InboxItem:
-    """The item of pending ``entry``; ``dropped`` is what ``earlier_drop`` found."""
+    """The item of pending ``entry``; ``dropped`` is what ``earlier_drop`` found, and
+    ``merged`` the notes it was made from, whose text a ``listed`` item leaves out."""
 
     redacted = cayu_app.redact_json(entry.text)
     detail = redacted
@@ -652,6 +661,11 @@ def _knowledge_item(
         reason = "" if before.reason is None else f": {knowledge_excerpt(before.reason)}"
         detail = f"Dropped before{by}{reason}\n\n{detail}"
     preview = knowledge_excerpt(detail, INBOX_DETAIL_CHARS)
+    decisions = list(INBOX_DECISIONS["knowledge"])
+    if merged is not None:
+        preview = merge_detail(preview, merged, cayu_app.redact_json, listed=listed)
+        if not can_be_kept(merged):
+            decisions.remove("keep")
     title = cayu_app.redact_json(entry.title) or knowledge_excerpt(redacted)
     return InboxItem(
         id=_knowledge_item_id(_KnowledgeLocator(entry.id, entry.revision)),
@@ -662,7 +676,7 @@ def _knowledge_item(
         knowledge=InboxKnowledgeProposal(
             entry_id=entry.id, revision=entry.revision, kind=entry.kind, dropped_before=before
         ),
-        decisions=list(INBOX_DECISIONS["knowledge"]),
+        decisions=decisions,
     )
 
 
@@ -2319,6 +2333,11 @@ def inbox_operations(
             return None
         if proposal is None or proposal.status is not KnowledgeStatus.PENDING:
             return None
+        # Whatever became of a merge, it is no item for whoever may not read all its notes.
+        merges = await workflow.review_merges([proposal])
+        merge = merges.get(proposal.id)
+        if merge is None and proposal.id in merges:
+            return None
         item_id = _knowledge_item_id(locator)
         if successor is None:
             try:
@@ -2326,7 +2345,8 @@ def inbox_operations(
             except (PermissionError, ValueError):
                 return None
             if current is not None and current.revision == locator.revision:
-                return _pending_state(_knowledge_item(current, cayu_app)), proposal
+                merged = None if merge is None else merge.notes
+                return _pending_state(_knowledge_item(current, cayu_app, None, merged)), proposal
             return InboxItemState(id=item_id, kind="knowledge", status="unavailable"), proposal
         # Ordinary decisions preserve proposal content. Reviewed drops additionally
         # carry annotations authenticated by the exact atomic publication receipt.
@@ -2340,7 +2360,19 @@ def inbox_operations(
             if applied and knowledge_correction_target(proposal) is not None
             else None
         )
-        if kept is not None:
+        kept_merge = (
+            await workflow.kept_merge(proposal)
+            if merge is not None and successor.status is KnowledgeStatus.ACTIVE
+            else None
+        )
+        if kept_merge is not None:
+            settlement = InboxSettlement(
+                decision="keep",
+                decided_by=knowledge_decider(kept_merge.annotations, kept_merge.reviewer_identity),
+                decided_at=kept_merge.kept_at,
+                reason=cayu_app.redact_json(kept_merge.reason),
+            )
+        elif kept is not None:
             # A kept correction is read back from the revision it became, which records the
             # keep: the proposal, archived once applied, may be out of the access scope.
             reason = kept.annotations.get("reason")
@@ -2396,6 +2428,8 @@ def inbox_operations(
             if reviewed is None:
                 # A drop through a knowledge route or the workflow names its own operation.
                 reviewed = await verified_rejection(workflow, successor)
+            if reviewed is not None and closed_out_of_date(reviewed):
+                return InboxItemState(id=item_id, kind="knowledge", status="superseded"), proposal
             if reviewed is not None:
                 settlement = drop_settlement(reviewed)
             elif lifecycle_only:
@@ -2483,6 +2517,8 @@ def inbox_operations(
             current = await readback(workflow, locator)
             if current is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
+            if isinstance(exc, KnowledgeMergeOutOfDate):
+                raise _conflict("superseded", str(exc), current[0]) from exc
             if current[0].status == "pending":
                 raise _conflict("conflict", str(exc), current[0]) from exc
             raise _state_conflict(current[0]) from exc
@@ -2661,14 +2697,17 @@ def inbox_operations(
                 listed.total_entries_known is None
                 or listed.total_entries_known > len(listed.entries)
             )
+            shown = await inbox_gate.reviewable(
+                auth_context, workflow, [listed_entry.entry for listed_entry in listed.entries]
+            )
             for index, listed_entry in enumerate(listed.entries):
                 entry = listed_entry.entry
                 position = encode_knowledge_list_cursor(entry)
-                if await inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(entry)):
+                if entry.id in shown:
                     dropped = await earlier_drop(
                         workflow, entry, inbox_gate, auth_context, control_plane_roles
                     )
-                    item = _knowledge_item(entry, cayu_app, dropped)
+                    item = _knowledge_item(entry, cayu_app, dropped, shown[entry.id], listed=True)
                     if _inbox_item_matches_query(item, q):
                         items.append(item)
                 if len(items) == limit:
@@ -2870,8 +2909,8 @@ def inbox_operations(
         elif isinstance(locator, _KnowledgeLocator) and knowledge_review_workflow is not None:
             workflow = knowledge_review_workflow()
             known = await knowledge_item_state(workflow, locator)
-            if known is not None and await inbox_gate.permits(
-                auth_context, inbox_gate.knowledge_scope(known[1])
+            if known is not None and await inbox_gate.permits_proposal(
+                auth_context, workflow, known[1]
             ):
                 state, proposal = known
                 if state.item is not None:
@@ -2879,7 +2918,8 @@ def inbox_operations(
                         workflow, proposal, inbox_gate, auth_context, control_plane_roles
                     )
                     if dropped is not None:
-                        item = _knowledge_item(proposal, cayu_app, dropped)
+                        merged = await workflow.merged_notes(proposal)
+                        item = _knowledge_item(proposal, cayu_app, dropped, merged)
                         state = state.model_copy(update={"item": item})
                 return state, (workflow, locator)
         elif isinstance(locator, _NoticeLocator) and notice_store is not None:
@@ -3059,9 +3099,11 @@ def inbox_operations(
             listed_knowledge = await knowledge_review_workflow().list_pending(
                 limit=1, max_bytes=_KNOWLEDGE_PAGE_MAX_BYTES
             )
-            if listed_knowledge.total_entries_known is None:
+            waiting = listed_knowledge.total_entries_known
+            unlisted = await unlisted_merges(knowledge_review_workflow()) if waiting else 0
+            if waiting is None or unlisted is None:
                 return None
-            counts["knowledge"] = listed_knowledge.total_entries_known
+            counts["knowledge"] = max(0, waiting - unlisted)
         if notice_store is not None and session_id is None and agent_name is None:
             counts["notice"] = await notice_store.count_notices()
         return InboxCounts(counts=counts, total_count=sum(counts.values()), complete=True)
@@ -3163,7 +3205,7 @@ def inbox_operations(
         if known is None:
             return None
         state, proposal = known
-        if not await inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(proposal)):
+        if not await inbox_gate.permits_proposal(auth_context, workflow, proposal):
             return None
         settled = state.settlement
         if state.status != "settled" or settled is None:

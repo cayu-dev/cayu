@@ -345,14 +345,14 @@ class InMemoryEmbeddingKnowledgeStore(InMemoryKnowledgeStore):
                 chunk_id=after.chunk_id,
             )
         )
-        turned_down = self._turned_down() if knowledge_query.rejected else None
+        dropped = self._dropped_proposals() if knowledge_query.rejected else None
         entries = [
             entry
             for entry_id in self._entries
             if (entry := self._current_entry(entry_id)) is not None
             if _knowledge_scope_allows_entry(scope, entry)
             if _query_rules._entry_matches_list_query(entry, knowledge_query)
-            if turned_down is None or entry_id in turned_down
+            if dropped is None or entry_id in dropped
         ]
         entries.sort(
             key=lambda entry: _embedding_backfill._knowledge_embedding_backfill_sort_key(

@@ -13,12 +13,14 @@ every route behaves as it did.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
 from cayu.events import EventType
+from cayu.knowledge._revision_rules import merges_entries
 from cayu.knowledge.records import KnowledgeStatus
 from cayu.server.inbox import InboxItemKind, InboxItemScope, InboxKnowledgeEntry, InboxNotice
 from cayu.sessions._inbox_item_ids import PENDING_INBOX_KINDS
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from cayu.server.proxy_identity import ControlPlaneRoles
     from cayu.sessions.pending_action_contracts import PendingActionRecord
     from cayu.sessions.store import SessionStore
+    from cayu.storage._knowledge_merge import KnowledgeMergeNote
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 PENDING_KINDS: dict[PendingActionKind, InboxItemKind] = dict(PENDING_INBOX_KINDS)
@@ -125,6 +128,78 @@ class InboxAccessGate:
             ),
         )
 
+    # Whoever is shown or decides a proposal is asked about here: the pending and archived
+    # lists, the details, the decisions and their repeats. A merge shows what its notes say,
+    # so the rule has to allow each of them too, whether it waits or was settled. Once kept,
+    # the replacement is listed and read as the ordinary entry it is.
+
+    async def _permits_notes(
+        self,
+        person: AuthContext | None,
+        entry: KnowledgeEntry,
+        notes: Sequence[KnowledgeMergeNote],
+    ) -> bool:
+        for note in notes if self.applies(person) else ():
+            asked = self.knowledge_scope(
+                note.entry
+                if note.entry is not None
+                # Gone, or moved out of this review: the rule is asked about what it was.
+                else entry.model_copy(
+                    update={"id": note.ref.entry_id, "revision": note.ref.revision}
+                )
+            )
+            if not await self.permits(person, asked):
+                return False
+        return True
+
+    async def permits_merged(
+        self, person: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry
+    ) -> bool:
+        """Whether this caller may see every note ``entry`` was merged from. True for an
+        entry that no maintenance proposal made."""
+
+        if not merges_entries(entry):
+            return True
+        merges = await workflow.review_merges([entry])
+        merge = merges.get(entry.id)
+        if merge is None:
+            return entry.id not in merges
+        return await self._permits_notes(person, entry, merge.notes)
+
+    async def permits_proposal(
+        self, person: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry
+    ) -> bool:
+        """Whether this caller may see ``entry`` as the proposal it is or was."""
+
+        return await self.permits(person, self.knowledge_scope(entry)) and (
+            await self.permits_merged(person, workflow, entry)
+        )
+
+    async def reviewable(
+        self,
+        person: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        entries: Sequence[KnowledgeEntry],
+    ) -> dict[str, tuple[KnowledgeMergeNote, ...] | None]:
+        """Those of a page's pending or archived ``entries`` that a list shows this caller,
+        by ID, with the notes of each merge. A pending merge also has to wait for a decision."""
+
+        shown = [
+            entry for entry in entries if await self.permits(person, self.knowledge_scope(entry))
+        ]
+        merges = await workflow.review_merges(shown)
+        found: dict[str, tuple[KnowledgeMergeNote, ...] | None] = {}
+        for entry in shown:
+            if entry.id not in merges:
+                found[entry.id] = None
+                continue
+            merge = merges[entry.id]
+            if merge is None or (entry.status is KnowledgeStatus.PENDING and not merge.waits):
+                continue
+            if await self._permits_notes(person, entry, merge.notes):
+                found[entry.id] = merge.notes
+        return found
+
     @staticmethod
     def notice_scope(notice: Notice) -> InboxItemScope:
         return InboxItemScope(
@@ -164,7 +239,11 @@ class InboxAccessGate:
                 raise PermissionError("Knowledge entry not visible.")
             if entry.status is KnowledgeStatus.ARCHIVED and not archived_visible:
                 raise PermissionError("Knowledge entry not visible.")
-            if not await self.permits(person, self.knowledge_scope(entry)):
+            if entry.status is KnowledgeStatus.ACTIVE:
+                visible = await self.permits(person, self.knowledge_scope(entry))
+            else:
+                visible = await self.permits_proposal(person, workflow, entry)
+            if not visible:
                 raise PermissionError("Knowledge entry not visible.")
             return entry
 
@@ -364,6 +443,24 @@ class InboxAccessGate:
         if self.applies(person) and not await self.permits(person, self.knowledge_scope(entry)):
             raise HTTPException(status_code=404, detail="Knowledge entry not found.")
 
+    async def require_proposal(
+        self,
+        person: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        entry: KnowledgeEntry,
+        absent: str | None = None,
+    ) -> None:
+        """Refuse showing or deciding ``entry`` as the proposal it is or was, when it or a
+        note it merges is hidden. ``absent`` is what the route says of a missing entry: that
+        a note exists which this caller may not see isn't theirs to learn."""
+
+        await self.require_knowledge(person, entry)
+        if not await self.permits_merged(person, workflow, entry):
+            raise HTTPException(
+                status_code=404,
+                detail=absent or str(KeyError(f"Knowledge entry {entry.id!r} does not exist.")),
+            )
+
     async def require_review(
         self,
         person: AuthContext | None,
@@ -379,11 +476,12 @@ class InboxAccessGate:
         if not self.applies(person):
             return
         try:
-            entry = await workflow.get_entry(entry_id)
+            # As the decision reads it, which finds what an earlier one archived.
+            entry = await workflow.get_review_entry(entry_id)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         if entry is not None:
-            await self.require_knowledge(person, entry)
+            await self.require_proposal(person, workflow, entry)
         if keeping:
             await self.require_corrected(person, workflow, entry_id)
 

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from inspect import iscoroutinefunction
 from pathlib import Path
 from typing import Any
 
@@ -250,6 +253,28 @@ def _decision(proposal, *, kind: KnowledgeMaintenanceDecisionKind, suffix: str):
         reason="The exact pending proposal and source evidence were reviewed.",
         decided_at=_NOW + timedelta(minutes=1),
     )
+
+
+@contextmanager
+def rejections_leave_the_replacement_pending(store: Any) -> Iterator[None]:
+    """Reject as releases did that left a rejected proposal's replacement pending."""
+
+    name = next(
+        name for name in ("_append_revision_unlocked", "_append_revision") if hasattr(store, name)
+    )
+    if iscoroutinefunction(getattr(store, name)):
+
+        async def skipped(*_: Any, **__: Any) -> None: ...
+
+    else:
+
+        def skipped(*_: Any, **__: Any) -> None: ...
+
+    setattr(store, name, skipped)
+    try:
+        yield
+    finally:
+        delattr(store, name)
 
 
 async def _assert_pending_replacement_mutation_fence(
@@ -551,19 +576,20 @@ async def _assert_publication_conformance(store: Any, prefix: str) -> None:
         reject_routing,
         reject_planning,
     )
-    rejected_receipt = await KnowledgeReviewWorkflow(
-        store,
-        access_scope=_REVIEW_SCOPE,
-        namespace="project:cayu",
-        labels={"project": "cayu"},
-    ).decide_maintenance(
-        rejected_publication.proposal,
-        _decision(
+    with rejections_leave_the_replacement_pending(store):
+        rejected_receipt = await KnowledgeReviewWorkflow(
+            store,
+            access_scope=_REVIEW_SCOPE,
+            namespace="project:cayu",
+            labels={"project": "cayu"},
+        ).decide_maintenance(
             rejected_publication.proposal,
-            kind=KnowledgeMaintenanceDecisionKind.REJECT,
-            suffix=f"{prefix}-reject",
-        ),
-    )
+            _decision(
+                rejected_publication.proposal,
+                kind=KnowledgeMaintenanceDecisionKind.REJECT,
+                suffix=f"{prefix}-reject",
+            ),
+        )
     assert rejected_receipt.replacement is None
     with pytest.raises(KnowledgeMaintenanceConflict) as rejected_transition_error:
         await store.transition_entry_status(
@@ -725,13 +751,11 @@ async def _assert_publication_conformance(store: Any, prefix: str) -> None:
     )
     assert stale_rejection.outcome is cayu.storage.KnowledgeMaintenanceOutcome.REJECTED
     assert await store.get_entry(advanced_source.id, access_scope=_PRIVILEGED) == advanced_source
-    archived_stale_replacement = await store.transition_entry_status(
-        stale_publication.replacement.id,
-        expected_revision=stale_publication.replacement.revision,
-        access_scope=_REVIEW_SCOPE,
-        from_status=KnowledgeStatus.PENDING,
-        to_status=KnowledgeStatus.ARCHIVED,
+    archived_stale_replacement = await store.get_entry(
+        stale_publication.replacement.id, access_scope=_PRIVILEGED
     )
+    assert archived_stale_replacement is not None
+    assert archived_stale_replacement.revision == 2
     assert archived_stale_replacement.status is KnowledgeStatus.ARCHIVED
 
     expired_request, expired_routing, expired_planning = await _accepted(
@@ -770,13 +794,11 @@ async def _assert_publication_conformance(store: Any, prefix: str) -> None:
         ),
     )
     assert expired_rejection.outcome is cayu.storage.KnowledgeMaintenanceOutcome.REJECTED
-    archived_expired_replacement = await store.transition_entry_status(
-        expired_publication.replacement.id,
-        expected_revision=expired_publication.replacement.revision,
-        access_scope=_REVIEW_SCOPE,
-        from_status=KnowledgeStatus.PENDING,
-        to_status=KnowledgeStatus.ARCHIVED,
+    archived_expired_replacement = await store.get_entry(
+        expired_publication.replacement.id, access_scope=_PRIVILEGED
     )
+    assert archived_expired_replacement is not None
+    assert archived_expired_replacement.revision == 2
     assert archived_expired_replacement.status is KnowledgeStatus.ARCHIVED
 
     await _assert_hidden_replacement_occupancy_fails_closed(

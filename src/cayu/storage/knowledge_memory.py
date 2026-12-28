@@ -47,6 +47,7 @@ from cayu.knowledge._confirmation_rules import (
     _knowledge_check_renewals,
     _knowledge_confirmation,
 )
+from cayu.knowledge._revision_rules import dropped_by_maintenance, merges_entries
 from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationAuthority,
@@ -563,6 +564,21 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 )
         return copy_knowledge_entry(entry)
 
+    @runtime_knowledge_operation("read")
+    async def get_entries(
+        self,
+        entry_ids: Sequence[str],
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, KnowledgeEntry]:
+        scope = self._review_read_access_scope(access_scope)
+        return {
+            entry_id: copy_knowledge_entry(entry)
+            for entry_id in dict.fromkeys(map(_knowledge_entry_id, entry_ids))
+            if (entry := self._current_entry(entry_id)) is not None
+            and _knowledge_scope_allows_entry(scope, entry)
+        }
+
     @runtime_knowledge_operation("modify")
     async def transition_entry_status(
         self,
@@ -1042,6 +1058,23 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                     found.add(entry.id)
         return frozenset(found)
 
+    def _dropped_proposals(self) -> frozenset[str]:
+        """``_turned_down``, with the merges a maintenance decision dropped, as
+        ``_knowledge_note_rules.dropped_sql`` finds them."""
+
+        found = set(self._turned_down())
+        for operation_id, decision in self._maintenance_decisions.items():
+            proposal = self._maintenance_proposals.get(decision.proposal_id)
+            entry = None if proposal is None else self._current_entry(proposal.replacement.entry_id)
+            if (
+                proposal is not None
+                and entry is not None
+                and entry.revision == proposal.replacement.revision + 1
+                and dropped_by_maintenance(entry) == operation_id
+            ):
+                found.add(entry.id)
+        return frozenset(found)
+
     def _note_check_entries(
         self, check: _NoteCheck, scope: KnowledgeAccessScope, now: datetime
     ) -> Iterator[KnowledgeEntry]:
@@ -1053,10 +1086,14 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             if (
                 entry is not None
                 and check.holds(entry, now)
-                # A dropped retirement holds the text of the entry it left in use.
+                # A dropped retirement or merge holds the text of entries it left in use.
                 and (
                     entry.status is not KnowledgeStatus.ARCHIVED
-                    or (entry.id in turned_down and not proposes_retirement(entry))
+                    or (
+                        entry.id in turned_down
+                        and not proposes_retirement(entry)
+                        and not merges_entries(entry)
+                    )
                 )
                 and (check.kinds is None or entry.kind in check.kinds)
                 and _knowledge_scope_allows_entry(scope, entry, now=now)
@@ -1207,6 +1244,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         replacement, sources = _maintenance_rules._require_knowledge_maintenance_current_entries(
             copied_proposal,
             current_entries,
+            source_digests={},  # Compared with the evidence below.
             access_scope=scope,
             operation=operation,
         )
@@ -1327,6 +1365,9 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 KnowledgeMaintenanceProposalPublicationOutcome.EXISTING_DECIDED
                 if decided
                 else KnowledgeMaintenanceProposalPublicationOutcome.EXISTING_PENDING
+            ),
+            source_sha256=_maintenance_rules._maintenance_source_digests(
+                self._evidence.get((replacement.id, replacement.revision), [])
             ),
         )
 
@@ -1521,6 +1562,9 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         operation: str,
         change_kind: KnowledgeChangeKind,
         inherit_evidence: bool,
+        change_operation_id: str | None = None,
+        committed_at: datetime | None = None,
+        allow_pending_maintenance_replacement: bool = False,
     ) -> KnowledgeEntry:
         _validate_revision_append(entry, expected_revision=expected_revision)
         _require_session_label_keys(access_scope, entry, operation=operation)
@@ -1538,11 +1582,12 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 actual_revision=current.revision,
             )
-        self._require_maintenance_replacement_mutation_allowed(
-            current,
-            successor=entry,
-            operation=operation,
-        )
+        if not allow_pending_maintenance_replacement:
+            self._require_maintenance_replacement_mutation_allowed(
+                current,
+                successor=entry,
+                operation=operation,
+            )
         _revision_rules._validate_revision_successor(current, entry)
         self._require_basis(entry, current)
         _require_knowledge_successor_access(access_scope, entry, operation=operation)
@@ -1578,7 +1623,9 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         )
         _require_entry_validity_not_future(entry)
         payload_bytes = knowledge_entry_payload_bytes(entry)
-        change = self._prepare_change(entry, kind=change_kind)
+        change = self._prepare_change(
+            entry, kind=change_kind, operation_id=change_operation_id, committed_at=committed_at
+        )
         self._entries[entry.id][entry.revision] = entry
         self._entry_payload_bytes[(entry.id, entry.revision)] = payload_bytes
         self._chunks[(entry.id, entry.revision)] = copied_chunks
@@ -2877,6 +2924,13 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 _maintenance_rules._require_knowledge_maintenance_current_entries(
                     proposal,
                     current_entries,
+                    source_digests=_maintenance_rules._maintenance_source_digests(
+                        self._evidence.get(
+                            (proposal.replacement.entry_id, proposal.replacement.revision), []
+                        )
+                        if publication_snapshot is not None
+                        else []
+                    ),
                     access_scope=scope,
                     operation=operation,
                 )
@@ -2892,6 +2946,24 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 outcome=KnowledgeMaintenanceOutcome.REJECTED,
                 committed_at=committed_at,
             )
+            if publication_snapshot is not None:
+                # A rejected merge stops waiting for a person. An entry that no publication
+                # owns stays the application's own.
+                self._append_revision(
+                    _maintenance_rules._rejected_replacement(
+                        replacement, decision, committed_at=committed_at
+                    ),
+                    expected_revision=replacement.revision,
+                    chunks=None,
+                    evidence=None,
+                    access_scope=scope,
+                    operation=operation,
+                    change_kind=KnowledgeChangeKind.STATUS_TRANSITIONED,
+                    inherit_evidence=True,
+                    change_operation_id=decision.operation_id,
+                    committed_at=committed_at,
+                    allow_pending_maintenance_replacement=True,
+                )
             self._maintenance_proposals[proposal.id] = proposal
             self._maintenance_decisions[decision.operation_id] = decision
             self._maintenance_receipts[decision.operation_id] = receipt
@@ -3952,14 +4024,14 @@ class InMemoryKnowledgeStore(KnowledgeStore):
     ) -> KnowledgeListResult:
         scope = self._review_read_access_scope(access_scope)
         knowledge_query = copy_knowledge_list_query(query)
-        turned_down = self._turned_down() if knowledge_query.rejected else None
+        dropped = self._dropped_proposals() if knowledge_query.rejected else None
         entries = [
             entry
             for entry_id in self._entries
             if (entry := self._current_entry(entry_id)) is not None
             if _knowledge_scope_allows_entry(scope, entry)
             if _query_rules._entry_matches_list_query(entry, knowledge_query)
-            if turned_down is None or entry_id in turned_down
+            if dropped is None or entry_id in dropped
         ]
         entries.sort(
             key=lambda entry: (

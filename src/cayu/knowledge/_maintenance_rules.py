@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from hashlib import sha256
 
@@ -12,6 +13,7 @@ from cayu.knowledge._access_rules import (
     _require_knowledge_successor_access,
 )
 from cayu.knowledge.maintenance_contracts import (
+    KnowledgeMaintenanceDecision,
     KnowledgeMaintenanceProposal,
     KnowledgeMaintenanceStale,
 )
@@ -20,21 +22,53 @@ from cayu.knowledge.records import (
     KnowledgeEvidence,
     KnowledgeEvidenceDisposition,
     KnowledgeEvidenceRole,
+    KnowledgeRevisionRef,
     KnowledgeStatus,
     _next_knowledge_revision,
 )
 from cayu.knowledge.relations import KnowledgeRelationKind
-from cayu.knowledge.scopes import (
-    KnowledgeAccessDenied,
-    KnowledgeAccessScope,
-    copy_knowledge_access_scope,
-)
+from cayu.knowledge.scopes import KnowledgeAccessScope
+
+
+def _maintenance_source_sha256(source: KnowledgeEntry) -> str:
+    """The digest of one exact revision that a proposal's origin evidence records."""
+
+    document = canonical_durable_json_bytes(
+        source.model_dump(mode="json"), "maintenance source revision"
+    )
+    return sha256(document).hexdigest()
+
+
+def _maintenance_source_digests(evidence: Iterable[KnowledgeEvidence]) -> dict[str, str]:
+    """The digest of every source a published proposal was made from, by entry ID."""
+
+    return {
+        item.source_id: item.source_hash
+        for item in evidence
+        if item.role is KnowledgeEvidenceRole.ORIGIN
+        and item.source_id is not None
+        and item.source_hash is not None
+    }
+
+
+def _is_reviewed_source(
+    reference: KnowledgeRevisionRef, entry: KnowledgeEntry, digests: Mapping[str, str]
+) -> bool:
+    """Whether ``entry`` is the very revision ``reference`` names: an ID that was deleted for
+    good can be used again, and its revisions start over. ``digests`` lacks a source only
+    when the proposal was never published, so nothing recorded what it was."""
+
+    if entry.id != reference.entry_id or entry.revision != reference.revision:
+        return False
+    digest = digests.get(entry.id)
+    return digest is None or digest == _maintenance_source_sha256(entry)
 
 
 def _require_knowledge_maintenance_current_entries(
     proposal: KnowledgeMaintenanceProposal,
     current_entries: dict[str, KnowledgeEntry],
     *,
+    source_digests: Mapping[str, str],
     access_scope: KnowledgeAccessScope,
     operation: str,
 ) -> tuple[KnowledgeEntry, list[KnowledgeEntry]]:
@@ -55,6 +89,8 @@ def _require_knowledge_maintenance_current_entries(
             raise KnowledgeMaintenanceStale("source_revision")
         if source.status is not KnowledgeStatus.ACTIVE:
             raise KnowledgeMaintenanceStale("source_status")
+        if not _is_reviewed_source(reference, source, source_digests):
+            raise KnowledgeMaintenanceStale("source_recreated")
         sources.append(source)
     return replacement, sources
 
@@ -66,8 +102,8 @@ def _require_knowledge_maintenance_current_replacement(
     access_scope: KnowledgeAccessScope,
     operation: str,
 ) -> KnowledgeEntry:
-    if copy_knowledge_access_scope(access_scope) != proposal.access_scope:
-        raise KnowledgeAccessDenied(operation)
+    # Whoever decides needs no more than access to the entries: the scope the proposal was
+    # made with is often that of a scheduled pass, which no person has.
     replacement = current_entries.get(proposal.replacement.entry_id)
     if replacement is None:
         raise KnowledgeMaintenanceStale("replacement_missing")
@@ -137,17 +173,55 @@ def _require_knowledge_maintenance_source_evidence(
         raise ValueError("Maintenance proposal evidence must exactly cover every source revision.")
     for source in sources:
         item = by_source[(source.id, source.revision)]
-        expected_hash = sha256(
-            canonical_durable_json_bytes(
-                source.model_dump(mode="json"),
-                "maintenance source revision",
-            )
-        ).hexdigest()
+        expected_hash = _maintenance_source_sha256(source)
         if item.source_hash != expected_hash or item.locator != {
             "entry_id": source.id,
             "revision": source.revision,
         }:
             raise ValueError("Maintenance proposal evidence does not bind its source revision.")
+
+
+#: Where a maintenance decision keeps what a person's review recorded beside its reason.
+MERGE_REVIEW_METADATA_KEY = "cayu_knowledge_merge_review"
+#: The longest reason an entry's rejection records; the decision keeps a longer one whole.
+_REJECTION_REASON_MAX_CHARS = 4096
+
+
+def _rejected_replacement(
+    replacement: KnowledgeEntry,
+    decision: KnowledgeMaintenanceDecision,
+    *,
+    committed_at: datetime,
+) -> KnowledgeEntry:
+    """The archived revision that rejecting a published proposal leaves of its replacement.
+
+    It records the decision where a dropped proposal does, and names the maintenance
+    decision, whose record is the proof of it.
+    """
+
+    recorded = decision.metadata.get(MERGE_REVIEW_METADATA_KEY)
+    review = recorded if isinstance(recorded, dict) else {"reason_given": True}
+    annotations = review.get("annotations")
+    reason = decision.reason if review.get("reason_given") is True else None
+    return replacement.model_copy(
+        update={
+            "revision": _next_knowledge_revision(replacement.revision),
+            "status": KnowledgeStatus.ARCHIVED,
+            "updated_at": max(committed_at, replacement.created_at, replacement.updated_at),
+            "metadata": {
+                **replacement.metadata,
+                _revision_rules.REJECTION_METADATA_KEY: {
+                    "reviewer_identity": decision.reviewer,
+                    "reviewer_version": str(review.get("reviewer_version", "1")),
+                    "reason": None if reason is None else reason[:_REJECTION_REASON_MAX_CHARS],
+                    "annotations": {
+                        **(annotations if isinstance(annotations, dict) else {}),
+                        _revision_rules.MERGE_DECISION_ANNOTATION: decision.operation_id,
+                    },
+                },
+            },
+        }
+    )
 
 
 _REJECTED_REPLACEMENT_RETIREMENTS = frozenset(

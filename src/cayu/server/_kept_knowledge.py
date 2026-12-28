@@ -413,7 +413,9 @@ def register_kept_knowledge(
         limited = gate.applies(auth_context)
 
         async def admit(entry: KnowledgeEntry) -> bool:
-            return await gate.permits(auth_context, gate.knowledge_scope(entry))
+            if entry.status is KnowledgeStatus.ACTIVE:
+                return await gate.permits(auth_context, gate.knowledge_scope(entry))
+            return await gate.permits_proposal(auth_context, owner, entry)
 
         try:
             grouped = await owner.list_pending_clusters(
@@ -552,11 +554,8 @@ def register_kept_knowledge(
             if after == position:
                 raise HTTPException(409, "Knowledge listing could not advance.")
         limited = gate.applies(auth_context)
-        visible = [
-            item
-            for item in listed.entries
-            if await gate.permits(auth_context, gate.knowledge_scope(item.entry))
-        ]
+        shown = await gate.reviewable(auth_context, owner, [item.entry for item in listed.entries])
+        visible = [item for item in listed.entries if item.entry.id in shown]
         visible, texts, after = with_text(visible, text, max_bytes, after)
         source_identities = await page_source_identities(
             [item.entry for item in visible], limited=limited
@@ -631,6 +630,10 @@ def register_kept_knowledge(
             except PermissionError as exc:
                 raise HTTPException(403, str(exc)) from exc
             except ValueError as exc:
+                # Decided already, which only whoever may see the proposal is told.
+                decided = await owner.get_review_entry(entry_id)
+                if decided is not None:
+                    await gate.require_proposal(auth_context, owner, decided)
                 raise HTTPException(409, str(exc)) from exc
         else:
             try:
@@ -647,7 +650,15 @@ def register_kept_knowledge(
                 raise HTTPException(422, str(exc)) from None
             if entry is None or entry.status is not status:
                 raise HTTPException(404, "Knowledge entry not found.")
-        await gate.require_knowledge(auth_context, entry)
+        if status is KnowledgeStatus.ACTIVE:
+            await gate.require_knowledge(auth_context, entry)
+        else:
+            await gate.require_proposal(
+                auth_context,
+                owner,
+                entry,
+                None if status is KnowledgeStatus.PENDING else "Knowledge entry not found.",
+            )
         try:
             # Redact whole chunks before the caller's byte bound can split a secret.
             read = await store.read_chunks(
@@ -1028,19 +1039,25 @@ async def drop_proposal(
     operation can't drop.
     """
 
-    entry = await reviewed_decision_entry(owner, entry_id, operation_id)
+    waiting = await owner.get_review_entry(entry_id)
+    # A merge's maintenance decision records the drop and replays it.
+    merges = waiting is not None and await owner.merged_notes(waiting) is not None
+    entry = waiting if merges else await reviewed_decision_entry(owner, entry_id, operation_id)
     if entry is None:
         raise KeyError(f"Knowledge entry {entry_id!r} does not exist.")
     # The archived entry a replay reads isn't the one the route checked.
     await authorize(entry)
     try:
-        revision = await reviewed_decision_revision(
-            owner,
-            entry,
-            operation_id,
-            expected_revision=None,
-            from_status=KnowledgeStatus.PENDING,
-        )
+        if merges:
+            revision = entry.revision - (0 if entry.status is KnowledgeStatus.PENDING else 1)
+        else:
+            revision = await reviewed_decision_revision(
+                owner,
+                entry,
+                operation_id,
+                expected_revision=None,
+                from_status=KnowledgeStatus.PENDING,
+            )
         return await owner.reject(
             entry_id,
             expected_revision=revision,

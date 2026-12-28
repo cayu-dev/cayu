@@ -7,7 +7,7 @@ deleted; ``KnowledgeReviewWorkflow`` says how to read it back.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
@@ -26,6 +26,7 @@ from cayu.knowledge._flag_settlement import (
     KnowledgeSettlementRefused,
     revise_knowledge_entry,
 )
+from cayu.knowledge._revision_rules import merges_entries
 from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
@@ -86,6 +87,17 @@ from cayu.knowledge.search import (
     encode_knowledge_list_cursor,
 )
 from cayu.knowledge.similarity import KnowledgeSimilarity
+from cayu.storage._knowledge_merge import (
+    KnowledgeMergeKept,
+    KnowledgeMergeNote,
+    KnowledgeMergeReview,
+    drop_merge,
+    keep_merge,
+    kept_merge,
+    merge_waits,
+    merged_notes,
+    review_merges,
+)
 from cayu.storage._knowledge_rejection import (
     ARCHIVE_METADATA_KEY,
     KnowledgeRejectionDecision,
@@ -218,6 +230,13 @@ class _KnowledgeReviewStore(Protocol):
         max_bytes: int | None = None,
         access_scope: KnowledgeAccessScope,
     ) -> KnowledgeEntry | None: ...
+
+    async def get_entries(
+        self,
+        entry_ids: Sequence[str],
+        *,
+        access_scope: KnowledgeAccessScope,
+    ) -> dict[str, KnowledgeEntry]: ...
 
     async def transition_entry_status(
         self,
@@ -421,7 +440,11 @@ class KnowledgeReviewWorkflow:
             max_bytes=_CLUSTER_PAGE_MAX_BYTES,
             count_total=False,
         )
-        pending, truncated = await self._read_for_clusters(query, max_entries, admit)
+
+        async def waits(entry: KnowledgeEntry) -> bool:
+            return await self.waits_for_review(entry) and (admit is None or await admit(entry))
+
+        pending, truncated = await self._read_for_clusters(query, max_entries, waits)
         kept: list[KnowledgeEntry] = []
         if pending and KnowledgeStatus.ACTIVE in self.access_scope.allowed_statuses:
             kept, _ = await self._read_for_clusters(
@@ -494,6 +517,32 @@ class KnowledgeReviewWorkflow:
 
         entry, _ = await self._review_read(entry_id, revision=revision)
         return entry
+
+    async def get_review_entries(self, entry_ids: Sequence[str]) -> dict[str, KnowledgeEntry]:
+        """The current revisions of several entries, each as ``get_review_entry`` reads it.
+        One that isn't there or isn't this workflow's to review is left out."""
+
+        wanted = list(dict.fromkeys(entry_ids))
+        if not wanted:
+            return {}
+        found = await self.store.get_entries(wanted, access_scope=self.access_scope)
+        missing = [entry_id for entry_id in wanted if entry_id not in found]
+        if missing and self.review_access_scope != self.access_scope:
+            try:
+                found |= await self.store.get_entries(
+                    missing, access_scope=self.review_access_scope
+                )
+            except KnowledgeAccessDenied as exc:
+                if exc.operation != "access_scope_override":
+                    raise
+        reviewed = {}
+        for entry_id, entry in found.items():
+            try:
+                self._require_entry_in_scope(entry)
+            except PermissionError:
+                continue
+            reviewed[entry_id] = entry
+        return reviewed
 
     async def _review_read(
         self, entry_id: str, *, revision: int | None = None
@@ -673,6 +722,11 @@ class KnowledgeReviewWorkflow:
             raise ValueError(
                 f"Knowledge entry {entry.id!r} proposes to retire a kept entry, so it can't be "
                 "approved as knowledge of its own; keep it (`keep`) to archive that entry."
+            )
+        if merges_entries(entry) and await merged_notes(self, entry) is not None:
+            raise ValueError(
+                f"Knowledge entry {entry.id!r} merges other entries, so it can't be approved on "
+                "its own; keep it (`keep`) to archive the ones it replaces."
             )
         await self._require_correctable(
             entry, operation_id, reviewer_identity, reviewer_version, annotations
@@ -883,7 +937,7 @@ class KnowledgeReviewWorkflow:
         code: str = "approved",
         annotations: dict[str, object] | None = None,
         expected_revision: int | None = None,
-    ) -> KnowledgeReviewApproval | KnowledgeCorrectionKept:
+    ) -> KnowledgeReviewApproval | KnowledgeCorrectionKept | KnowledgeMergeKept:
         """Keep one pending proposal: :meth:`approve`, answered for its caller.
 
         A proposed correction answers with the revision it published of the entry it
@@ -898,6 +952,12 @@ class KnowledgeReviewWorkflow:
         when the entry changed first the keep is refused (``ValueError``) and the proposal
         can only be dropped, and a keep that stopped after the entry was archived is
         finished by the next decision on the proposal.
+
+        A merge that a maintenance proposal asks for is kept by its maintenance decision: the
+        replacement becomes active and the entries it supersedes are archived, together
+        (:class:`KnowledgeMergeKept`). When one of them changed first, nothing is merged, the
+        proposal is closed and the keep is refused (``KnowledgeMergeOutOfDate``, a
+        ``ValueError``).
         """
 
         kept = await self.kept_correction(entry_id)
@@ -913,6 +973,18 @@ class KnowledgeReviewWorkflow:
                 )
             return replace(kept, replayed=True)
         proposal = await self.get_review_entry(entry_id)
+        if proposal is not None and merges_entries(proposal):
+            merged = await keep_merge(
+                self,
+                proposal,
+                operation_id=operation_id,
+                reviewer_identity=reviewer_identity,
+                reviewer_version=reviewer_version,
+                annotations=annotations,
+                expected_revision=expected_revision,
+            )
+            if merged is not None:
+                return merged
         if proposal is not None and proposes_retirement(proposal):
             retirement, replayed = await keep_retirement(
                 self,
@@ -941,6 +1013,38 @@ class KnowledgeReviewWorkflow:
             # applied, and the entry moved out of this reviewer's labels since.
             return approval
         return replace(kept, replayed=approval.receipt.replayed)
+
+    async def waits_for_review(self, entry: KnowledgeEntry) -> bool:
+        """Whether pending ``entry`` still waits for this reviewer's decision.
+
+        ``False`` only for a merge that a maintenance proposal asks for: one that was turned
+        down and still pending, as releases before this one left it, and one made from an
+        entry that this reviewer may not read. Such a merge can't be kept or dropped here, and
+        both answer as if it didn't exist.
+        """
+
+        return await merge_waits(self, entry)
+
+    async def review_merges(
+        self, entries: Sequence[KnowledgeEntry]
+    ) -> dict[str, KnowledgeMergeReview | None]:
+        """The merges among ``entries``, by entry ID, each with its notes as they are now and
+        whether it still waits; ``None`` for one made from an entry this reviewer may not
+        read. The notes of all of them are read together."""
+
+        return await review_merges(self, entries)
+
+    async def merged_notes(self, entry: KnowledgeEntry) -> tuple[KnowledgeMergeNote, ...] | None:
+        """The entries that ``entry`` was merged from as they are now, and what keeping it
+        does to each; ``None`` when no maintenance proposal made it. ``KeyError`` when this
+        reviewer may not read one of them as it was when the merge was proposed."""
+
+        return await merged_notes(self, entry)
+
+    async def kept_merge(self, entry: KnowledgeEntry) -> KnowledgeMergeKept | None:
+        """How a reviewer kept the merge ``entry`` was, or ``None``."""
+
+        return await kept_merge(self, entry)
 
     async def kept_correction(self, entry_id: str) -> KnowledgeCorrectionKept | None:
         """How a proposed correction was kept, once it was applied: read from the revision
@@ -1070,6 +1174,9 @@ class KnowledgeReviewWorkflow:
         publication receipt ``operation_id`` names. Repeating the same decision under the
         same ``operation_id`` replays it; a different decision under it conflicts. A proposed
         retirement whose entry a keep retired already is refused (``ValueError``).
+
+        A merge that a maintenance proposal asks for is dropped by its maintenance decision,
+        whose receipt the answer carries. The entries it would have replaced stay as they are.
         """
         decision = KnowledgeRejectionDecision(
             reviewer_identity=reviewer_identity,
@@ -1078,6 +1185,10 @@ class KnowledgeReviewWorkflow:
             annotations={} if annotations is None else annotations,
         )
         proposal = await self.get_review_entry(entry_id)
+        if proposal is not None and merges_entries(proposal):
+            merge = await drop_merge(self, proposal, expected_revision, operation_id, decision)
+            if merge is not None:
+                return merge
         if proposal is None or not proposes_retirement(proposal):
             return await reject(self, entry_id, expected_revision, operation_id, decision)
         await refuse_drop_of_kept(self, proposal)
@@ -1151,11 +1262,9 @@ class KnowledgeReviewWorkflow:
         if decision.kind is KnowledgeMaintenanceDecisionKind.APPROVE:
             references.extend(proposal.sources)
         for reference in references:
-            entry = await self.store.get_entry(
-                reference.entry_id,
-                revision=reference.revision,
-                access_scope=self.access_scope,
-            )
+            # As a reviewer: a repeated decision finds what the first one archived. The store
+            # holds the decision itself to the access scope.
+            entry = await self.get_review_entry(reference.entry_id, revision=reference.revision)
             if entry is None:
                 await require_maintenance_proposal_not_erased(
                     self.store, proposal.id, access_scope=self.access_scope

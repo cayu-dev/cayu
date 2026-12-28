@@ -26,7 +26,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, field_validator
 
 from cayu._validation import canonical_durable_json_bytes, require_clean_nonblank
-from cayu.knowledge._revision_rules import _records_a_rejection
+from cayu.knowledge._revision_rules import _records_a_rejection, merges_entries
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus, KnowledgeVisibility
 from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_review_scope
 from cayu.knowledge.similarity import (
@@ -251,7 +251,10 @@ class _NoteCheck:
         return (
             entry.namespace == self.note.namespace
             and entry.status in self.statuses
-            and (entry.status is not KnowledgeStatus.ARCHIVED or _records_a_rejection(entry))
+            and (
+                entry.status is not KnowledgeStatus.ARCHIVED
+                or (_records_a_rejection(entry) and not merges_entries(entry))
+            )
             and (entry.expires_at is None or entry.expires_at > now)
             and (self.visibilities is None or entry.visibility in self.visibilities)
             and all(entry.labels.get(key) == value for key, value in self.labels)

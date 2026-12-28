@@ -110,7 +110,8 @@ import sys
 from tests.core.test_knowledge_maintenance_rules import _material, rules, _NOW
 m = _material()
 replacement, sources = rules._require_knowledge_maintenance_current_entries(
-    m.proposal, m.current, access_scope=m.proposal.access_scope, operation="publish"
+    m.proposal, m.current, source_digests=rules._maintenance_source_digests(m.evidence),
+    access_scope=m.proposal.access_scope, operation="publish"
 )
 rules._require_knowledge_maintenance_publication_boundary(replacement, sources)
 rules._require_knowledge_maintenance_source_evidence(m.evidence, sources)
@@ -161,9 +162,32 @@ def test_maintenance_current_entries_reject_stale_reviewed_material(role, change
         m.current[target.id] = target.model_copy(update={change: value})
     with pytest.raises(KnowledgeMaintenanceStale) as exc:
         rules._require_knowledge_maintenance_current_entries(
-            m.proposal, m.current, access_scope=m.proposal.access_scope, operation="apply"
+            m.proposal,
+            m.current,
+            source_digests=rules._maintenance_source_digests(m.evidence),
+            access_scope=m.proposal.access_scope,
+            operation="apply",
         )
     assert exc.value.reason == f"{role}_{change}"
+
+
+def test_maintenance_current_entries_reject_a_source_created_again():
+    m = _material()
+    source = m.sources[0]
+    m.current[source.id] = source.model_copy(update={"text": "Another note under the same ID."})
+    arguments = {"access_scope": m.proposal.access_scope, "operation": "apply"}
+    with pytest.raises(KnowledgeMaintenanceStale) as exc:
+        rules._require_knowledge_maintenance_current_entries(
+            m.proposal,
+            m.current,
+            source_digests=rules._maintenance_source_digests(m.evidence),
+            **arguments,
+        )
+    assert exc.value.reason == "source_recreated"
+    # A proposal that was never published recorded nothing to compare with.
+    rules._require_knowledge_maintenance_current_entries(
+        m.proposal, m.current, source_digests={}, **arguments
+    )
 
 
 def test_maintenance_current_entries_check_authority_before_stale_details():
@@ -173,24 +197,21 @@ def test_maintenance_current_entries_check_authority_before_stale_details():
         required_labels={"team": "sales"},
         allowed_statuses=[KnowledgeStatus.PENDING, KnowledgeStatus.ACTIVE],
     )
-    # A mismatched proposal scope wins even when the current records are missing.
-    with pytest.raises(KnowledgeAccessDenied) as exc:
-        rules._require_knowledge_maintenance_current_entries(
-            m.proposal, {}, access_scope=scope, operation="apply"
-        )
-    assert exc.value.operation == "apply"
-    proposal = m.proposal.model_copy(update={"access_scope": scope})
+    # Access to the entries is what counts, not the scope that the proposal was made with.
+    proposal = m.proposal
+    assert proposal.access_scope != scope
     for target in [m.replacement, m.sources[0]]:
         current = dict(m.current)
         current[target.id] = target.model_copy(
             update={"labels": {"team": "private"}, "revision": target.revision + 1}
         )
-        with pytest.raises(KnowledgeAccessDenied):
+        with pytest.raises(KnowledgeAccessDenied) as exc:
             rules._require_knowledge_maintenance_current_entries(
-                proposal, current, access_scope=scope, operation="apply"
+                proposal, current, source_digests={}, access_scope=scope, operation="apply"
             )
+        assert exc.value.operation == "apply"
     replacement, sources = rules._require_knowledge_maintenance_current_entries(
-        proposal, m.current, access_scope=scope, operation="apply"
+        proposal, m.current, source_digests={}, access_scope=scope, operation="apply"
     )
     assert replacement is m.replacement
     assert [source.id for source in sources] == [ref.entry_id for ref in proposal.sources]

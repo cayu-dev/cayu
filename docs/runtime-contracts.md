@@ -20841,6 +20841,7 @@ call also takes `access_scope=` and raises `TypeError` without one:
 created = await store.create_entry(entry, chunks)
 current = await store.get_entry(entry_id)
 historical = await store.get_entry(entry_id, revision=1)
+several = await store.get_entries([entry_id, other_id])
 appended = await store.append_entry_revision(
     next_entry,
     next_chunks,

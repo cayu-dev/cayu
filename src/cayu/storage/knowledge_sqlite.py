@@ -71,6 +71,8 @@ from cayu.knowledge._confirmation_rules import (
 )
 from cayu.knowledge._maintenance_rules import (
     _knowledge_maintenance_successors,
+    _maintenance_source_digests,
+    _rejected_replacement,
     _require_knowledge_maintenance_current_entries,
     _require_knowledge_maintenance_current_replacement,
     _require_knowledge_maintenance_publication_boundary,
@@ -282,7 +284,7 @@ from cayu.storage._knowledge_maintenance_erasure_schema import (
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
     PROPOSAL_TABLES,
 )
-from cayu.storage._knowledge_note_rules import note_check_sql, rejected_sql
+from cayu.storage._knowledge_note_rules import dropped_sql, note_check_sql
 from cayu.storage._knowledge_rejection import records_only_a_rejection
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
@@ -293,6 +295,7 @@ _KNOWLEDGE_FTS_TABLE = "cayu_knowledge_chunks_fts"
 _EXACT_REVISION_FTS_TABLE = "cayu_knowledge_exact_revision_fts"
 _CHUNK_ID_LOOKUP_BATCH_SIZE = 400
 _EVIDENCE_ID_LOOKUP_BATCH_SIZE = 400
+_ENTRY_ID_LOOKUP_BATCH_SIZE = _EVIDENCE_ID_LOOKUP_BATCH_SIZE
 # Lists drive from cayu_knowledge_entry_order.
 # What revisions rest on, and their confirmations, live in revision-166 tables.
 # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
@@ -552,6 +555,27 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         "Stored knowledge entry payload size does not match canonical content."
                     )
                 return copy_knowledge_entry(entry)
+
+    @runtime_knowledge_operation("read")
+    async def get_entries(
+        self,
+        entry_ids: Sequence[str],
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, KnowledgeEntry]:
+        scope = self._review_read_access_scope(access_scope)
+        clean_ids = list(dict.fromkeys(_knowledge_entry_id(entry_id) for entry_id in entry_ids))
+        found: dict[str, KnowledgeEntry] = {}
+        async with self._lock:
+            with sqlite_connection._transaction(self._connection, begin_immediate=False):
+                access_now = datetime.now(UTC)
+                for offset in range(0, len(clean_ids), _ENTRY_ID_LOOKUP_BATCH_SIZE):
+                    found |= self._load_entries_unlocked(
+                        clean_ids[offset : offset + _ENTRY_ID_LOOKUP_BATCH_SIZE],
+                        access_scope=scope,
+                        access_now=access_now,
+                    )
+        return {entry_id: copy_knowledge_entry(entry) for entry_id, entry in found.items()}
 
     @runtime_knowledge_operation("modify")
     async def transition_entry_status(
@@ -1842,7 +1866,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     deny_inaccessible=True,
                 )
                 if existing is not None:
-                    stored_proposal, stored_plan, receipt, _ = existing
+                    stored_proposal, stored_plan, receipt, _, _ = existing
                     validate_knowledge_maintenance_proposal_publication_replay(
                         receipt,
                         operation_id=operation_id,
@@ -1893,6 +1917,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 replacement, sources = _require_knowledge_maintenance_current_entries(
                     copied_proposal,
                     current_entries,
+                    source_digests={},  # Compared with the evidence below.
                     access_scope=scope,
                     operation=operation,
                 )
@@ -1973,7 +1998,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 )
                 if record is None:
                     return None
-                proposal, accepted_plan, receipt, publication_snapshot = record
+                proposal, accepted_plan, receipt, publication_snapshot, digests = record
                 replacement = self._load_entry_unlocked(
                     proposal.replacement.entry_id,
                     revision=proposal.replacement.revision,
@@ -2016,6 +2041,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 if decided
                 else KnowledgeMaintenanceProposalPublicationOutcome.EXISTING_PENDING
             ),
+            source_sha256=digests,
         )
 
     @runtime_knowledge_operation("modify")
@@ -2059,7 +2085,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 )
                 if publication is None:
                     raise KnowledgeMaintenanceConflict("proposal_publication_mismatch")
-                stored_proposal, accepted_plan, publication_receipt, snapshot = publication
+                stored_proposal, accepted_plan, publication_receipt, snapshot, _ = publication
                 if (
                     stored_proposal != proposal
                     or stored_proposal.fingerprint != proposal.fingerprint
@@ -2304,6 +2330,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 ).fetchall()
                 publication_snapshot: _KnowledgeMaintenanceAccessSnapshot | None = None
                 governance_publication = None
+                source_digests: dict[str, str] = {}
                 for publication_row in publication_rows:
                     publication = self._load_maintenance_proposal_record_unlocked(
                         str(publication_row["operation_id"]),
@@ -2315,6 +2342,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     if publication_snapshot is not None and publication_snapshot != publication[3]:
                         raise KnowledgeMaintenanceConflict("malformed_proposal_publication")
                     publication_snapshot = publication[3]
+                    source_digests = publication[4]
                     governance_publication = publication
                 if KNOWLEDGE_MAINTENANCE_GOVERNANCE_METADATA_KEY in decision.metadata:
                     from cayu.knowledge.maintenance_governance import (
@@ -2404,6 +2432,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     replacement, sources = _require_knowledge_maintenance_current_entries(
                         proposal,
                         current_entries,
+                        source_digests=source_digests,
                         access_scope=scope,
                         operation=operation,
                     )
@@ -2420,6 +2449,22 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         outcome=KnowledgeMaintenanceOutcome.REJECTED,
                         committed_at=committed_at,
                     )
+                    if publication_snapshot is not None:
+                        # A rejected merge stops waiting for a person. An entry that no
+                        # publication owns stays the application's own.
+                        self._append_revision_unlocked(
+                            _rejected_replacement(replacement, decision, committed_at=committed_at),
+                            expected_revision=replacement.revision,
+                            chunks=None,
+                            evidence=None,
+                            access_scope=scope,
+                            operation=operation,
+                            change_kind=KnowledgeChangeKind.STATUS_TRANSITIONED,
+                            inherit_evidence=True,
+                            change_operation_id=decision.operation_id,
+                            committed_at=committed_at,
+                            allow_pending_maintenance_replacement=True,
+                        )
                     self._insert_maintenance_record_unlocked(
                         proposal,
                         decision,
@@ -5050,6 +5095,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             KnowledgeMaintenanceAcceptedPlan,
             KnowledgeMaintenanceProposalPublicationReceipt,
             _KnowledgeMaintenanceAccessSnapshot,
+            dict[str, str],
         ]
         | None
     ):
@@ -5155,7 +5201,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             raise
         except Exception:
             raise KnowledgeMaintenanceProposalPublicationConflict("malformed_receipt") from None
-        return proposal, accepted_plan, receipt, snapshot
+        return proposal, accepted_plan, receipt, snapshot, _maintenance_source_digests(evidence)
 
     def _insert_maintenance_proposal_record_unlocked(
         self,
@@ -6605,7 +6651,7 @@ def _knowledge_list_filter_sql(query: KnowledgeListQuery) -> tuple[str, list[obj
         """
         params.extend([query.basis_kind, query.basis_reference])
     if query.rejected:
-        where_sql += f" AND {rejected_sql(postgres=False)}"
+        where_sql += f" AND {dropped_sql(postgres=False)}"
     if query.cursor is not None:
         importance, updated_at, entry_id = decode_knowledge_list_cursor(query.cursor)
         timestamp = sqlite_records.format_datetime(updated_at)

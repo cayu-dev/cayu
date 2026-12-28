@@ -265,8 +265,13 @@ async def assert_knowledge_maintenance_governance_conformance(
                     publication.proposal.relations
                 )
             else:
-                assert current_replacement is not None
-                assert current_replacement.status is KnowledgeStatus.PENDING
+                # Archived by the policy's rejection, so out of the reviewer's scope.
+                assert current_replacement is None
+                archived = await store.get_entry(
+                    publication.replacement.id, access_scope=KnowledgeAccessScope.privileged()
+                )
+                assert archived is not None
+                assert archived.status is KnowledgeStatus.ARCHIVED
                 for source in publication.proposal.sources:
                     current_source = await store.get_entry(
                         source.entry_id,

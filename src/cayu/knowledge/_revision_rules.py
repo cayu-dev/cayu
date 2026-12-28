@@ -17,6 +17,39 @@ from cayu.knowledge.records import (
 #: who took a kept entry out of use.
 REJECTION_METADATA_KEY = "cayu:review_rejection"
 ARCHIVE_METADATA_KEY = "cayu:review_archive"
+#: The source type of an entry a maintenance proposal would put in place of others.
+KNOWLEDGE_MERGE_SOURCE_TYPE = "knowledge_maintenance"
+#: The metadata in which such an entry names its proposal, as its source ID does too.
+KNOWLEDGE_MERGE_METADATA_KEY = "cayu_knowledge_maintenance"
+#: The annotation in which a dropped merge names the maintenance decision that dropped it.
+MERGE_DECISION_ANNOTATION = "maintenance_operation_id"
+
+
+def merges_entries(entry: KnowledgeEntry) -> bool:
+    """Whether a maintenance proposal made ``entry`` out of other entries.
+
+    The metadata tells it from an entry that only has a merge's source, as a proposed change
+    of a kept one does. ``_knowledge_note_rules._merge_sql`` asks the same.
+    """
+
+    published = entry.metadata.get(KNOWLEDGE_MERGE_METADATA_KEY)
+    return (
+        entry.source_type == KNOWLEDGE_MERGE_SOURCE_TYPE
+        and entry.source_id is not None
+        and isinstance(published, dict)
+        and published.get("proposal_id") == entry.source_id
+    )
+
+
+def dropped_by_maintenance(entry: KnowledgeEntry) -> str | None:
+    """The maintenance decision ``entry`` says dropped it. A later revision copies the name,
+    so the decision itself has to be read before it counts."""
+
+    recorded = entry.metadata.get(REJECTION_METADATA_KEY)
+    annotations = recorded.get("annotations") if isinstance(recorded, dict) else None
+    named = annotations.get(MERGE_DECISION_ANNOTATION) if isinstance(annotations, dict) else None
+    archived = entry.status is KnowledgeStatus.ARCHIVED and merges_entries(entry)
+    return named if archived and type(named) is str and named.strip() else None
 
 
 def _records_a_rejection(entry: KnowledgeEntry) -> bool:

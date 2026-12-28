@@ -1085,10 +1085,25 @@ grants the reviewer read access to the archived revision.
 
 `derived_from` and `contradicts` sources remain active. In particular,
 contradiction records an unresolved reviewed conflict without silently choosing
-a winner. Rejection persists immutable review history but does not activate,
-archive, relate, or delete any entry; it leaves entry lifecycle unchanged. Any
-additional lifecycle authority depends on how the application created and owns
-that pending content.
+a winner. Rejection persists immutable review history and changes no source. When
+the publisher below made the replacement, the same transaction archives it; an
+entry the application created itself stays pending, for the application to settle.
+
+The reviewer's access scope doesn't have to equal the proposal's. It must allow
+reading and changing the replacement and every source, one that is only cited
+included. A reviewer who may not read one of them gets the answer for an absent
+entry.
+
+`KnowledgeReviewWorkflow.keep(...)` and `reject(...)` make this decision for a
+published replacement, so the inbox, the knowledge routes and `cayu knowledge` do
+too. Repeating a call with the same operation id, reviewer and reason replays it.
+A keep after a source changed merges nothing: it closes the proposal and raises
+`KnowledgeMergeOutOfDate`, a `ValueError` that says so. None of the identities that
+planned, evaluated or published the proposal may keep it.
+
+A published proposal holds a digest of every source, and an approval compares it: an
+entry created under the id of a source that was deleted for good isn't that source, though
+its revisions start over. Only one restored exactly, creation time included, is.
 
 Normal active recall cannot see the pending replacement before approval. After
 approval it sees the replacement only after the predecessor lifecycle and
@@ -3952,11 +3967,13 @@ relations, sources, or any other fingerprinted field is rejected.
 
 Publication also owns the replacement's lifecycle. While review is pending, no
 other entry operation can activate, archive, mutate, delete, or prune it. Rejection
-keeps the replacement pending and unlocks only explicit forward retirement:
-pending to archived or deleted, and archived to deleted. The rejected replacement
-cannot be reactivated or content-mutated, and its exact audit revision cannot be
+archives the replacement in the decision's transaction, and unlocks only its deletion.
+Earlier releases left it pending. Such a replacement isn't listed for review, never
+enters recall, and can be dropped by its id (`cayu knowledge drop`). A rejected
+replacement cannot be reactivated or content-mutated, and its exact audit revision cannot be
 pruned. A hard delete erases a replacement for good whatever its state, and the proposal with
-it ([Erasing an entry for good](#erasing-an-entry-for-good)). These fences apply to replacements created by this durable
+it ([Erasing an entry for good](#erasing-an-entry-for-good)): nobody can keep or drop it then.
+These fences apply to replacements created by this durable
 publisher; directly constructed maintenance proposals do not acquire publication
 ownership merely by being reviewed.
 

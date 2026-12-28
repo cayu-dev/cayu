@@ -163,8 +163,18 @@ class StoreKnowledgeReader:
             if request.text and request.status is KnowledgeStatus.ACTIVE
             else {}
         )
+        merges = (
+            {}
+            if request.status is KnowledgeStatus.ACTIVE
+            else await self._workflow().review_merges([item.entry for item in items])
+        )
         entries = []
         for index, item in enumerate(items):
+            if item.entry.id in merges:
+                merge = merges[item.entry.id]
+                # One this scope may not read all notes of, or one nobody has to decide.
+                if merge is None or (request.status is KnowledgeStatus.PENDING and not merge.waits):
+                    continue
             row = {
                 **entry_projection(item.entry),
                 "chunk_count": item.chunk_count,
@@ -278,6 +288,12 @@ class StoreKnowledgeReader:
         entry = await self._store.get_entry(entry_id, access_scope=self._scope)
         if entry is None:
             return None
+        if entry.status is not KnowledgeStatus.ACTIVE:
+            try:
+                # Raises for a merge of notes that this scope may not all read.
+                await self._workflow().merged_notes(entry)
+            except KeyError:
+                return None
         dropped = await self._workflow().earlier_rejection(entry)
         chunks = await self._store.read_chunks(
             entry.id,

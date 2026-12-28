@@ -35,6 +35,15 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`), and its `role`, `agent`, `link` and `fields` (see [Who a notice is for, and what it is about](#who-a-notice-is-for-and-what-it-is-about)); `title` is the notice's title and `detail` its whole text. One that [asks a question](#asking-a-person-a-question) has it in `question`, its choices in `options` and its deadline in `notice.answer_by`. | `acknowledge`, or `answer` for one that asks a question |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
+A knowledge entry that [merges other entries](memory-foundation.md#atomic-reviewed-knowledge-maintenance)
+says in `detail` what a keep and a drop do. Read on its own (`GET /inbox/{item_id}`), it
+also shows the start of each entry it merges and whether a keep archives that entry. If one
+of them has changed since, only `drop` is offered, and a `keep` answers 409 with the code
+`superseded`, merges nothing and closes the item. Someone who may not see one of the
+entries, by the application's [access rule](#who-decides-and-who-may) or the review's
+access scope, doesn't see the item, and gets 404 for it, also after it was kept or dropped
+and for a decision they repeat. A kept merge is then read as the ordinary entry it became.
+
 When a role policy gives you read-and-decide access, recovery items stay visible
 but their `decisions` list is empty. Ask someone with full access to recover the
 call or end the session. This applies both to the list and to an individual item.

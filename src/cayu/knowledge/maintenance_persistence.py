@@ -21,6 +21,7 @@ from typing import Any, Literal, Protocol
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     StrictInt,
     StrictStr,
     field_validator,
@@ -31,6 +32,7 @@ from cayu._validation import (
     canonical_durable_json_bytes,
     require_durable_clean_nonblank,
 )
+from cayu.knowledge._maintenance_rules import _maintenance_source_digests
 from cayu.knowledge._merged_evidence import (
     CONTRADICTING_EVIDENCE_KEY,
     EVIDENCE_NOT_CARRIED_KEY,
@@ -41,6 +43,7 @@ from cayu.knowledge._merged_evidence import (
     merged_evidence,
     require_contradicting_evidence_digest,
 )
+from cayu.knowledge._revision_rules import KNOWLEDGE_MERGE_METADATA_KEY, KNOWLEDGE_MERGE_SOURCE_TYPE
 from cayu.knowledge.evidence_confidence import EvidenceConfidence
 from cayu.knowledge.maintenance import (
     KnowledgeMaintenanceRoutedCandidate,
@@ -99,7 +102,6 @@ KNOWLEDGE_MAINTENANCE_PROPOSAL_PIPELINE_VERSION = (
 
 _IDENTITY_MAX_BYTES = 256
 _SHA256_HEX = frozenset("0123456789abcdef")
-_MAINTENANCE_METADATA_KEY = "cayu_knowledge_maintenance"
 
 
 class _PersistenceModel(BaseModel):
@@ -333,6 +335,9 @@ class KnowledgeMaintenanceProposalPublication(_PersistenceModel):
     replacement: KnowledgeEntry
     receipt: KnowledgeMaintenanceProposalPublicationReceipt
     outcome: KnowledgeMaintenanceProposalPublicationOutcome
+    #: What the replacement's origin evidence recorded of each source, by entry ID. It
+    #: tells a source from another entry created under its ID since.
+    source_sha256: dict[StrictStr, StrictStr] = Field(default_factory=dict)
 
     @field_validator("proposal", mode="before")
     @classmethod
@@ -715,6 +720,7 @@ class KnowledgeMaintenanceProposalPublisher:
             replacement=indexed.entry,
             receipt=receipt,
             outcome=KnowledgeMaintenanceProposalPublicationOutcome.PENDING_PERSISTED,
+            source_sha256=_maintenance_source_digests(evidence),
         )
 
     async def load(self, proposal_id: str) -> KnowledgeMaintenanceProposalPublication | None:
@@ -917,7 +923,7 @@ def _build_pending_replacement(
         else None
     )
     metadata = {
-        _MAINTENANCE_METADATA_KEY: {
+        KNOWLEDGE_MERGE_METADATA_KEY: {
             "proposal_id": proposal_id,
             "accepted_plan_fingerprint": accepted_plan.fingerprint,
             "publisher_id": config.publisher_id,
@@ -937,7 +943,7 @@ def _build_pending_replacement(
             status=KnowledgeStatus.PENDING,
             created_by_type=KnowledgeActorType.APP,
             created_by=config.created_by,
-            source_type="knowledge_maintenance",
+            source_type=KNOWLEDGE_MERGE_SOURCE_TYPE,
             source_id=proposal_id,
             aspects=list(accepted_plan.plan.replacement.aspects),
             impact_targets=list(accepted_plan.plan.replacement.impact_targets),
@@ -1217,11 +1223,11 @@ def prepare_knowledge_maintenance_proposal_publication(
         or copied_entry.impact_targets != list(replacement_draft.impact_targets)
         or copied_entry.created_at != copied_proposal.created_at
         or copied_entry.updated_at != copied_proposal.created_at
-        or copied_entry.source_type != "knowledge_maintenance"
+        or copied_entry.source_type != KNOWLEDGE_MERGE_SOURCE_TYPE
         or copied_entry.source_id != copied_proposal.id
     ):
         raise ValueError("The pending replacement does not bind the accepted replacement draft.")
-    maintenance_metadata = copied_entry.metadata.get(_MAINTENANCE_METADATA_KEY)
+    maintenance_metadata = copied_entry.metadata.get(KNOWLEDGE_MERGE_METADATA_KEY)
     if (
         type(maintenance_metadata) is not dict
         or maintenance_metadata.get("proposal_id") != copied_proposal.id

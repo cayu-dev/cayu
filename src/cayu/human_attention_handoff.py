@@ -782,6 +782,7 @@ class HumanAttentionHandoff:
             following = encode_knowledge_list_cursor(entries[-1]) if entries else None
             if more and (following is None or following == cursor):
                 raise RuntimeError("The knowledge store's pages did not advance.")
+            entries = [entry for entry in entries if await workflow.waits_for_review(entry)]
             await self._guarded(
                 receiver.knowledge(
                     [
@@ -968,6 +969,9 @@ async def _list_version(app: CayuApp, store: KnowledgeStore, sequence: int) -> s
         None if scope is None else scope.model_dump(mode="json"),
         app.knowledge_review_namespace,
         app.knowledge_review_labels,
+        # What is listed of that scope. Changes with it, so that a receiver holding a list
+        # made otherwise is handed this one.
+        "waiting for review",
     ]
     return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 

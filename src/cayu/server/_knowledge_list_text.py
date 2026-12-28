@@ -15,7 +15,7 @@ without it (``text_omitted``), so the listing still advances; its detail route h
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -81,7 +81,6 @@ class PendingRows:
 async def pending_rows(
     items: Sequence[Any],
     *,
-    admit: Callable[[KnowledgeEntry], Awaitable[bool]],
     serialize: Callable[[Any], dict[str, Any]],
     redact: Callable[[Any], Any],
     max_bytes: int,
@@ -89,7 +88,7 @@ async def pending_rows(
     store: object,
     scope: KnowledgeAccessScope,
 ) -> PendingRows:
-    """The pending list's rows for the proposals the caller may see.
+    """The pending list's rows for ``items``, the proposals the caller may see.
 
     Previews share ``max_bytes`` as they always have; with ``text`` the rows also carry
     their whole text within its own ``max_bytes``.
@@ -97,7 +96,7 @@ async def pending_rows(
 
     from cayu.knowledge._retrieval_results import _truncate_text_to_bytes
 
-    visible = [item for item in items if await admit(item.entry)]
+    visible = list(items)
     cut_after = None
     texts: list[str | None] | None = None
     if text:

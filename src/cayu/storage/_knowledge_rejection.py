@@ -8,7 +8,7 @@ decision in its metadata, bound to the publication receipt of the operation that
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -25,12 +25,14 @@ from cayu.knowledge._revision_rules import (
     REJECTION_METADATA_KEY,
     _copy_chunks_for_revision,
     _copy_evidence_for_revision,
+    dropped_by_maintenance,
 )
 from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
     _evidence_an_activation_binds,
 )
+from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceDecisionReceipt
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
     KnowledgePublicationReceipt,
@@ -124,7 +126,8 @@ class KnowledgeRejectionDecision(BaseModel):
 class KnowledgeReviewRejection:
     entry: KnowledgeEntry
     decision: KnowledgeRejectionDecision
-    receipt: KnowledgePublicationReceipt
+    #: The publication that archived the proposal, or the maintenance decision for a merge.
+    receipt: KnowledgePublicationReceipt | KnowledgeMaintenanceDecisionReceipt
 
 
 def records_only_a_rejection(
@@ -360,11 +363,7 @@ async def _publish_reviewed(
     if prior is not None:
         if not _same_decision(prior.decision, decision):
             raise KnowledgePublicationConflict("operation_mismatch")
-        return KnowledgeReviewRejection(
-            prior.entry,
-            prior.decision,
-            copy_knowledge_publication_receipt(prior.receipt, replayed=True),
-        )
+        return replace(prior, receipt=prior.receipt.model_copy(update={"replayed": True}))
     if not callable(getattr(workflow.store, "publish_entry_revision", None)):
         raise NotImplementedError("Audited rejection requires atomic revision publication.")
     _, successor, chunks, evidence, digest = await _prepare(
@@ -386,11 +385,7 @@ async def _publish_reviewed(
         prior = await load_review_rejection(workflow, entry_id, revision, operation_id, kind)
         if prior is None or not _same_decision(prior.decision, decision):
             raise
-        return KnowledgeReviewRejection(
-            prior.entry,
-            prior.decision,
-            copy_knowledge_publication_receipt(prior.receipt, replayed=True),
-        )
+        return replace(prior, receipt=prior.receipt.model_copy(update={"replayed": True}))
     receipt = copy_knowledge_publication_receipt(receipt)
     if receipt.request_sha256 != digest:
         raise KnowledgePublicationConflict("operation_mismatch")
@@ -525,8 +520,13 @@ async def _verified_decision(
     is replayed as ``load_review_archive`` and ``load_review_rejection`` replay it, so the
     decision counts only when the revision is exactly what that decision publishes from the
     revision before. Metadata a later revision copied, or a publication of another kind,
-    doesn't count.
+    doesn't count. A merge is dropped by a maintenance decision instead, which is read alike.
     """
+
+    if kind is _REJECTION and dropped_by_maintenance(entry) is not None:
+        from cayu.storage._knowledge_merge import verified_merge_drop
+
+        return await verified_merge_drop(workflow, entry)
 
     if (
         entry.status is not KnowledgeStatus.ARCHIVED

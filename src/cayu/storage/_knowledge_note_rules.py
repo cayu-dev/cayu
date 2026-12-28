@@ -6,7 +6,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from cayu.knowledge._revision_rules import REJECTION_METADATA_KEY
+from cayu.knowledge._revision_rules import (
+    KNOWLEDGE_MERGE_METADATA_KEY,
+    KNOWLEDGE_MERGE_SOURCE_TYPE,
+    MERGE_DECISION_ANNOTATION,
+    REJECTION_METADATA_KEY,
+)
 from cayu.knowledge.corrections import KNOWLEDGE_CORRECTION_METADATA_KEY, KNOWLEDGE_RETIREMENT
 from cayu.knowledge.note_rules import _NoteCheck
 from cayu.knowledge.scopes import KnowledgeAccessScope
@@ -43,6 +48,33 @@ def rejected_sql(*, postgres: bool) -> str:
     )"""
 
 
+def dropped_sql(*, postgres: bool) -> str:
+    """``rejected_sql``, or current entry ``e`` is a merge a maintenance decision dropped.
+
+    The decision that the entry's own revision names is the proof, as the receipt is for a
+    proposal: later revisions copy the name, but follow no pending one.
+    """
+
+    operation = (
+        f"e.metadata -> '{REJECTION_METADATA_KEY}' -> 'annotations' "
+        f"->> '{MERGE_DECISION_ANNOTATION}'"
+        if postgres
+        else f'json_extract(e.metadata_json, \'$."{REJECTION_METADATA_KEY}".'
+        f"annotations.{MERGE_DECISION_ANNOTATION}')"
+    )
+    return f"""({rejected_sql(postgres=postgres)} OR (
+        e.status = 'archived' AND e.source_type = '{KNOWLEDGE_MERGE_SOURCE_TYPE}'
+        AND EXISTS (
+            SELECT 1 FROM cayu_knowledge_maintenance_proposals AS proposed_merge
+            JOIN cayu_knowledge_maintenance_decisions AS dropped
+              ON dropped.proposal_id = proposed_merge.proposal_id
+            WHERE proposed_merge.replacement_entry_id = e.id
+              AND proposed_merge.replacement_revision = e.revision - 1
+              AND dropped.operation_id = {operation}
+        )
+    ))"""
+
+
 def _retirement_sql(*, postgres: bool) -> str:
     """Whether entry ``e`` proposes to retire a kept entry (``proposes_retirement``)."""
 
@@ -52,6 +84,20 @@ def _retirement_sql(*, postgres: bool) -> str:
         else f"""json_extract(e.metadata_json, '$."{KNOWLEDGE_CORRECTION_METADATA_KEY}".change')"""
     )
     return f"COALESCE({change}, '') = '{KNOWLEDGE_RETIREMENT}'"
+
+
+def _merge_sql(*, postgres: bool) -> str:
+    """Whether a maintenance proposal made entry ``e`` out of others (``merges_entries``)."""
+
+    proposal = (
+        f"e.metadata -> '{KNOWLEDGE_MERGE_METADATA_KEY}' ->> 'proposal_id'"
+        if postgres
+        else f"json_extract(e.metadata_json, '$.{KNOWLEDGE_MERGE_METADATA_KEY}.proposal_id')"
+    )
+    return (
+        f"COALESCE(e.source_type = '{KNOWLEDGE_MERGE_SOURCE_TYPE}' "
+        f"AND {proposal} = e.source_id, FALSE)"
+    )
 
 
 def note_check_sql(
@@ -116,10 +162,11 @@ def note_check_sql(
     own_sql, own = ("", []) if check.own_entry else (f"AND e.id <> {placeholder}", [check.note.id])
     rejected = ""
     if check.rejected:
-        # A dropped retirement holds the text of the entry it left in use, so nobody turned
-        # that text down.
+        # A dropped retirement or merge holds the text of entries it left in use, so nobody
+        # turned that text down.
         turned_down = (
-            f"{rejected_sql(postgres=postgres)} AND NOT {_retirement_sql(postgres=postgres)}"
+            f"{rejected_sql(postgres=postgres)} AND NOT {_retirement_sql(postgres=postgres)} "
+            f"AND NOT {_merge_sql(postgres=postgres)}"
         )
         rejected = f"AND (e.status <> 'archived' OR ({turned_down}))"
     from_sql = f"""

@@ -95,6 +95,8 @@ from cayu.knowledge._confirmation_rules import (
 )
 from cayu.knowledge._maintenance_rules import (
     _knowledge_maintenance_successors,
+    _maintenance_source_digests,
+    _rejected_replacement,
     _require_knowledge_maintenance_current_entries,
     _require_knowledge_maintenance_current_replacement,
     _require_knowledge_maintenance_publication_boundary,
@@ -291,7 +293,7 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
-from cayu.storage._knowledge_note_rules import note_check_sql, rejected_sql
+from cayu.storage._knowledge_note_rules import dropped_sql, note_check_sql
 from cayu.storage._knowledge_rejection import records_only_a_rejection
 from cayu.storage.knowledge_indexer import DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES
 
@@ -747,6 +749,22 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                     "Knowledge entry payload size metadata does not match its canonical payload."
                 )
             return entry
+
+    @runtime_knowledge_operation("read")
+    async def get_entries(
+        self,
+        entry_ids: Sequence[str],
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, KnowledgeEntry]:
+        scope = self._review_read_access_scope(access_scope)
+        clean_ids = list(dict.fromkeys(_knowledge_entry_id(entry_id) for entry_id in entry_ids))
+        if not clean_ids:
+            return {}
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await _begin_knowledge_read_snapshot(cur)
+            return await self._load_entries(cur, clean_ids, access_scope=scope)
 
     @runtime_knowledge_operation("modify")
     async def transition_entry_status(
@@ -2154,7 +2172,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         deny_inaccessible=True,
                     )
                     if existing is not None:
-                        stored_proposal, stored_plan, receipt, _ = existing
+                        stored_proposal, stored_plan, receipt, _, _ = existing
                         validate_knowledge_maintenance_proposal_publication_replay(
                             receipt,
                             operation_id=operation_id,
@@ -2213,6 +2231,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                     replacement, sources = _require_knowledge_maintenance_current_entries(
                         copied_proposal,
                         current_entries,
+                        source_digests={},  # Compared with the evidence below.
                         access_scope=scope,
                         operation=operation,
                     )
@@ -2316,7 +2335,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             )
             if record is None:
                 return None
-            proposal, accepted_plan, receipt, publication_snapshot = record
+            proposal, accepted_plan, receipt, publication_snapshot, digests = record
             replacement = await self._load_entry(
                 cur,
                 proposal.replacement.entry_id,
@@ -2362,6 +2381,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 if decided
                 else KnowledgeMaintenanceProposalPublicationOutcome.EXISTING_PENDING
             ),
+            source_sha256=digests,
         )
 
     @runtime_knowledge_operation("modify")
@@ -2416,7 +2436,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                     )
                     if publication is None:
                         raise KnowledgeMaintenanceConflict("proposal_publication_mismatch")
-                    stored_proposal, accepted_plan, publication_receipt, snapshot = publication
+                    stored_proposal, accepted_plan, publication_receipt, snapshot, _ = publication
                     if (
                         stored_proposal != proposal
                         or stored_proposal.fingerprint != proposal.fingerprint
@@ -2704,6 +2724,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                     publication_rows = await cur.fetchall()
                     publication_snapshot: _KnowledgeMaintenanceAccessSnapshot | None = None
                     governance_publication = None
+                    source_digests: dict[str, str] = {}
                     for publication_row in publication_rows:
                         publication = await self._load_maintenance_proposal_record(
                             cur,
@@ -2719,6 +2740,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         ):
                             raise KnowledgeMaintenanceConflict("malformed_proposal_publication")
                         publication_snapshot = publication[3]
+                        source_digests = publication[4]
                         governance_publication = publication
                     if KNOWLEDGE_MAINTENANCE_GOVERNANCE_METADATA_KEY in decision.metadata:
                         from cayu.knowledge.maintenance_governance import (
@@ -2818,6 +2840,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         replacement, sources = _require_knowledge_maintenance_current_entries(
                             proposal,
                             current_entries,
+                            source_digests=source_digests,
                             access_scope=scope,
                             operation=operation,
                         )
@@ -2834,6 +2857,25 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             outcome=KnowledgeMaintenanceOutcome.REJECTED,
                             committed_at=committed_at,
                         )
+                        if publication_snapshot is not None:
+                            # A rejected merge stops waiting for a person. An entry that no
+                            # publication owns stays the application's own.
+                            await self._append_revision(
+                                cur,
+                                _rejected_replacement(
+                                    replacement, decision, committed_at=committed_at
+                                ),
+                                expected_revision=replacement.revision,
+                                chunks=None,
+                                evidence=None,
+                                access_scope=scope,
+                                operation=operation,
+                                change_kind=KnowledgeChangeKind.STATUS_TRANSITIONED,
+                                inherit_evidence=True,
+                                change_operation_id=decision.operation_id,
+                                committed_at=committed_at,
+                                allow_pending_maintenance_replacement=True,
+                            )
                         await self._insert_maintenance_record(
                             cur,
                             proposal,
@@ -5872,6 +5914,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             KnowledgeMaintenanceAcceptedPlan,
             KnowledgeMaintenanceProposalPublicationReceipt,
             _KnowledgeMaintenanceAccessSnapshot,
+            dict[str, str],
         ]
         | None
     ):
@@ -5976,7 +6019,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             raise
         except Exception:
             raise KnowledgeMaintenanceProposalPublicationConflict("malformed_receipt") from None
-        return proposal, accepted_plan, receipt, snapshot
+        return proposal, accepted_plan, receipt, snapshot, _maintenance_source_digests(evidence)
 
     async def _insert_maintenance_proposal_record(
         self,
@@ -6904,12 +6947,21 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         self,
         cur: Any,
         entry_ids: list[str],
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
     ) -> dict[str, KnowledgeEntry]:
         unique_ids = list(dict.fromkeys(entry_ids))
         if not unique_ids:
             return {}
+        access_sql, access_params = (
+            ("", [])
+            if access_scope is None
+            else _postgres_knowledge_access_scope_filter_sql(access_scope, now=datetime.now(UTC))
+        )
         await cur.execute(
-            """
+            cast(
+                "LiteralString",
+                f"""
             SELECT
                 id,
                 revision,
@@ -6933,10 +6985,12 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 expires_at,
                 title,
                 metadata
-            FROM cayu_knowledge_current_entries
+            FROM cayu_knowledge_current_entries AS e
             WHERE id = ANY(%s)
+            {access_sql}
             """,
-            (unique_ids,),
+            ),
+            (unique_ids, *access_params),
         )
         rows = await cur.fetchall()
         labels = await self._load_labels_for_entries(cur, unique_ids)
@@ -7705,7 +7759,7 @@ def _postgres_knowledge_list_filter_sql(
         """
         params.append(json.dumps([{"kind": query.basis_kind, "reference": query.basis_reference}]))
     if query.rejected:
-        where_sql += f" AND {rejected_sql(postgres=True)}"
+        where_sql += f" AND {dropped_sql(postgres=True)}"
     if query.cursor is not None:
         importance, updated_at, entry_id = decode_knowledge_list_cursor(query.cursor)
         where_sql += """
