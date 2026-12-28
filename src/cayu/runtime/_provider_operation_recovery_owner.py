@@ -125,6 +125,7 @@ from cayu.runtime._structured_output_tool_round import (
 )
 from cayu.runtime.model_steps import AssistantStepResult, classify_assistant_step
 from cayu.runtime.provider_operations import (
+    FINAL_PROVIDER_OPERATION_FAILURES,
     ProviderOperationEvidenceError,
     ProviderOperationProgressCommit,
     ProviderOperationProgressEnvelope,
@@ -380,6 +381,10 @@ class _ProviderRecoveryRequiredPublicationFailureEvidence(RuntimeError):
         )
         self.recovery_reason = recovery_reason
         self.cleanup_diagnostic = copied
+
+
+class _RecoveredProgressNotSaved(RuntimeError):
+    """A recovered event that this process could not save; it says nothing of the reply."""
 
 
 class _ProviderOperationStreamStatusError(RuntimeError):
@@ -745,6 +750,7 @@ class ProviderOperationRecoveryOwner:
         max_attempts: int,
         model_attempt_identity: ModelAttemptIdentity,
         targeted_tool_reference_grant_ids: Mapping[str, str] | None = None,
+        recovering: bool = False,
     ) -> tuple[ProviderOperationProgressCommit, Event | None]:
         event = self.progress_event(
             stage=stage,
@@ -763,18 +769,28 @@ class ProviderOperationRecoveryOwner:
             targeted_tool_reference_grant_ids=targeted_tool_reference_grant_ids,
         )
         prepared = self._event_writer.prepare(event)
-        commit = await commit_provider_operation_progress(
-            self._session_store,
-            stage=stage,
-            model_attempt_identity=model_attempt_identity,
-            current_state=state,
-            stream_event=stream_event,
-            event=prepared,
-            expected_run_epoch=session.run_epoch,
-        )
-        if commit.replayed:
-            return commit, None
-        [emitted] = await self._event_writer.fan_out_persisted([commit.event])
+        try:
+            commit = await commit_provider_operation_progress(
+                self._session_store,
+                stage=stage,
+                model_attempt_identity=model_attempt_identity,
+                current_state=state,
+                stream_event=stream_event,
+                event=prepared,
+                expected_run_epoch=session.run_epoch,
+            )
+            if commit.replayed:
+                return commit, None
+            [emitted] = await self._event_writer.fan_out_persisted([commit.event])
+        except ProviderOperationEvidenceError:
+            # The event doesn't continue what is saved.
+            raise
+        except Exception as failure:
+            if not recovering:
+                raise
+            raise _RecoveredProgressNotSaved(
+                "A recovered provider event could not be saved."
+            ) from failure
         return commit, emitted
 
     async def recover_start(
@@ -1512,6 +1528,12 @@ class ProviderOperationRecoveryOwner:
         def recovered_event_failure_reason(
             failure: Exception,
         ) -> ProviderOperationUnavailableReason:
+            if isinstance(failure, _RecoveredProgressNotSaved):
+                logger.warning(
+                    "A recovered provider event could not be saved: %s",
+                    type(exception_cause(failure)).__name__,
+                )
+                return ProviderOperationUnavailableReason.UNAVAILABLE
             if isinstance(failure, ModelProviderError):
                 return ProviderOperationUnavailableReason.FAILED
             return ProviderOperationUnavailableReason.MALFORMED
@@ -1575,6 +1597,22 @@ class ProviderOperationRecoveryOwner:
                     stream_event,
                     fallback_provider=registered_provider.name,
                 )
+            # Before the event is saved: one that can't be used would fail every later replay.
+            output_part = None
+            if stream_event.type is ModelStreamEventType.HOSTED_TOOL_CALL:
+                output_part = _hosted_tool_call_part(
+                    stream_event,
+                    provider_name=registered_provider.name,
+                    model=selected_model,
+                    model_attempt_identity=operation.model_attempt_identity,
+                )
+            elif stream_event.type is ModelStreamEventType.CITATION:
+                output_part = _citation_part(
+                    stream_event,
+                    provider_name=registered_provider.name,
+                    model_attempt_identity=operation.model_attempt_identity,
+                    assistant_parts=assistant_parts,
+                )
             if persist_progress and stream_event.type is not ModelStreamEventType.COMPLETED:
                 runtime_event = None
                 if stream_event.type in {
@@ -1618,6 +1656,7 @@ class ProviderOperationRecoveryOwner:
                     max_attempts=operation.max_attempts,
                     model_attempt_identity=operation.model_attempt_identity,
                     targeted_tool_reference_grant_ids=targeted_tool_reference_grant_ids,
+                    recovering=True,
                 )
                 current_state = progress.state
                 if progress.replayed:
@@ -1649,24 +1688,12 @@ class ProviderOperationRecoveryOwner:
                     raise AssertionError("Validated tool-call projection disappeared.")
                 tool_calls.append(tool_call)
                 assistant_parts.append(tool_call_part)
-            elif stream_event.type is ModelStreamEventType.HOSTED_TOOL_CALL:
-                hosted_part = _hosted_tool_call_part(
-                    stream_event,
-                    provider_name=registered_provider.name,
-                    model=selected_model,
-                    model_attempt_identity=operation.model_attempt_identity,
-                )
-                if hosted_part is not None:
-                    assistant_parts.append(hosted_part)
-            elif stream_event.type is ModelStreamEventType.CITATION:
-                assistant_parts.append(
-                    _citation_part(
-                        stream_event,
-                        provider_name=registered_provider.name,
-                        model_attempt_identity=operation.model_attempt_identity,
-                        assistant_parts=assistant_parts,
-                    )
-                )
+            elif stream_event.type in {
+                ModelStreamEventType.HOSTED_TOOL_CALL,
+                ModelStreamEventType.CITATION,
+            }:
+                if output_part is not None:
+                    assistant_parts.append(output_part)
             elif stream_event.type is ModelStreamEventType.ERROR:
                 if stream_event.provider_operation_status is not None:
                     if not isinstance(recovered_provider_error, ModelProviderError):
@@ -1985,7 +2012,14 @@ class ProviderOperationRecoveryOwner:
                 except Exception as snapshot_failure:
                     if completed_event is None:
                         reason = recovered_event_failure_reason(snapshot_failure)
-                        return await unavailable_recovery_result(reason, reason.value)
+                        # An error among the events isn't what became of the operation.
+                        return await unavailable_recovery_result(
+                            reason,
+                            snapshot.status
+                            if reason is ProviderOperationUnavailableReason.FAILED
+                            or snapshot.status in FINAL_PROVIDER_OPERATION_FAILURES
+                            else reason.value,
+                        )
                     retain_post_completion_failure(snapshot_failure)
                     break
 

@@ -86,7 +86,12 @@ _RAW_STATUS_WRITES = frozenset(
 _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
     # The transition path itself and the lifecycle commands it is built on.
     "runtime/_invocation_lifecycle.py": {"apply_invocation_lifecycle_command": 1},
-    "runtime/_recovery_ownership.py": {"RecoveryOwnership.fence_or_rebind_active_invocation": 1},
+    "runtime/_recovery_ownership.py": {
+        "RecoveryOwnership.fence_or_rebind_active_invocation": 1,
+        # Gives back the status an external wait's recovery claim took, when it ran nothing.
+        # That status was reached before the claim, its event is stored, and none is owed.
+        "RecoveryOwnership.cleanup_claim.release_owned_recovery_run_fence": 1,
+    },
     "runtime/_session_finalization.py": {
         "SessionFinalization._transition_status_under_terminal_finalization_claim": 1,
         "SessionFinalization.publish_closed_interaction_terminal_decision": 1,

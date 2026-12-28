@@ -2670,6 +2670,29 @@ class IncompleteSessionRecovery:
                     else ""
                 ),
             )
+        if (
+            execution_to_wait is not None
+            and not external_recovery_cleanup
+            and session.status is SessionStatus.INTERRUPTING
+        ):
+            # Its stop is recorded and only has to be settled, which ordinary recovery does.
+            # A turn that went on here couldn't end, and would leave the session running.
+            from cayu.sessions.external_waits import ExternalWaitUnavailable
+
+            raise ExternalWaitUnavailable("The session is being stopped; recover it once it is.")
+        if (
+            execution_to_wait is not None
+            and external_recovery_record is not None
+            and not external_recovery_cleanup
+            # A turn that is parked already was accepted whole, whatever its last step was.
+            and external_recovery_record.ticket.state == "ARMING"
+            and session.status in {SessionStatus.INTERRUPTED, SessionStatus.FAILED}
+        ):
+            # Before the claim, which would leave the session running, and before what
+            # only a turn that goes on needs: its environment, provider and profile.
+            await execution_to_wait.require_recoverable_result(
+                session, checkpoint, external_recovery_record, registered_agent
+            )
         orphaned_work_without_environment = False
         try:
             registered_environment = self._resolve_registered_environment(session.environment_name)
@@ -3459,7 +3482,7 @@ class IncompleteSessionRecovery:
                             registered_environment=registered_environment,
                         )
                     )
-                    semantics = await execution_to_wait.require_recovered_result(
+                    semantics, _ = await execution_to_wait.recovered_result(
                         invocation_context, boundary
                     )
                     if (
@@ -3480,6 +3503,10 @@ class IncompleteSessionRecovery:
                         )
 
                         raise TaskTurnNotFinished()
+                    transcript = DurableTranscript.from_snapshot(
+                        await self._session_store.load_transcript_snapshot(session.id)
+                    )
+                    execution_to_wait.require_time_left(claim.session)
                     resumed = await self._event_writer.emit(
                         Event(
                             type=EventType.SESSION_RESUMED,
@@ -3497,9 +3524,7 @@ class IncompleteSessionRecovery:
                         RecoverySessionRunRequest(
                             session=claim.session,
                             invocation_context=invocation_context,
-                            transcript=DurableTranscript.from_snapshot(
-                                await self._session_store.load_transcript_snapshot(session.id)
-                            ),
+                            transcript=transcript,
                             messages_to_append=[],
                             max_steps=semantics.max_steps,
                             limits=semantics.limits,

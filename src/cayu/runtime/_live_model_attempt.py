@@ -890,6 +890,23 @@ class LiveModelAttempt:
                     ModelStreamEventType.HOSTED_TOOL_CALL,
                     ModelStreamEventType.CITATION,
                 }:
+                    # Before the event is saved: recovery replays what is saved, and one that
+                    # can't be used would fail it each time.
+                    output_part = (
+                        _hosted_tool_call_part(
+                            stream_event,
+                            provider_name=registered_provider.name,
+                            model=model_request.model,
+                            model_attempt_identity=model_attempt_identity,
+                        )
+                        if stream_event.type is ModelStreamEventType.HOSTED_TOOL_CALL
+                        else _citation_part(
+                            stream_event,
+                            provider_name=registered_provider.name,
+                            model_attempt_identity=model_attempt_identity,
+                            assistant_parts=assistant_parts,
+                        )
+                    )
                     progress_runtime_event = _model_stream_event_to_runtime_event(
                         stream_event,
                         session=session,
@@ -930,24 +947,8 @@ class LiveModelAttempt:
                         provider_operation_state = progress.state
                         if progress.replayed:
                             continue
-                    if stream_event.type is ModelStreamEventType.HOSTED_TOOL_CALL:
-                        hosted_part = _hosted_tool_call_part(
-                            stream_event,
-                            provider_name=registered_provider.name,
-                            model=model_request.model,
-                            model_attempt_identity=model_attempt_identity,
-                        )
-                        if hosted_part is not None:
-                            assistant_parts.append(hosted_part)
-                    else:
-                        assistant_parts.append(
-                            _citation_part(
-                                stream_event,
-                                provider_name=registered_provider.name,
-                                model_attempt_identity=model_attempt_identity,
-                                assistant_parts=assistant_parts,
-                            )
-                        )
+                    if output_part is not None:
+                        assistant_parts.append(output_part)
                     emitted_event = (
                         await self._event_writer.emit(progress_runtime_event)
                         if progress_emitted_event is None

@@ -11,7 +11,7 @@ from typing import Any
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.sessions._invocation_scope import _SessionRunFenceOwnership
 from cayu.sessions._terminal_evidence import _SessionRunOperation
-from cayu.sessions.records import Session
+from cayu.sessions.records import Session, SessionStatus
 
 
 class _RecoveryWorkerSettlement:
@@ -57,6 +57,7 @@ class _IncompleteRecoveryClaimAuthority(_RecoveryWorkerSettlement):
         "claim_id",
         "run_fence",
         "session_id",
+        "taken_from",
     )
 
     def __init__(
@@ -65,6 +66,7 @@ class _IncompleteRecoveryClaimAuthority(_RecoveryWorkerSettlement):
         session_id: str,
         claim_id: str,
         run_fence: _SessionRunFenceOwnership,
+        taken_from: SessionStatus | None = None,
     ) -> None:
         super().__init__()
         if run_fence.session_id != session_id:
@@ -72,6 +74,8 @@ class _IncompleteRecoveryClaimAuthority(_RecoveryWorkerSettlement):
         self.session_id = session_id
         self.claim_id = claim_id
         self.run_fence = run_fence
+        # The status that the claim changed, when it changed one.
+        self.taken_from = taken_from
         self._finalization_lock = asyncio.Lock()
         self._finalized = False
 

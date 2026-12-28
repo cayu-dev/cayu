@@ -10,6 +10,7 @@ from cayu.runtime._external_wait_execution_scope import execution_preparation_sc
 from cayu.runtime._external_wait_observation import external_wait_tracker
 from cayu.runtime._external_wait_receiver import ExternalWaitLatchReceiver
 from cayu.runtime._session_continuation_owner import LATCH_FAMILY, SessionContinuationOwner
+from cayu.runtime.stop_policy import StopLimit
 from cayu.sessions._external_wait_records import external_continuation_intent, external_wait_owner
 from cayu.sessions.external_waits import (
     ExternalWaitConflict,
@@ -17,6 +18,19 @@ from cayu.sessions.external_waits import (
     ExternalWaitRecord,
     ExternalWaitRegistration,
     ExternalWaitUnavailable,
+)
+from cayu.sessions.records import SessionStatus
+
+#: The limits on a turn that only grow nearer. A budget can be raised or start a new period.
+_TURN_LIMITS = frozenset(
+    {
+        StopLimit.INPUT_TOKENS,
+        StopLimit.OUTPUT_TOKENS,
+        StopLimit.TOTAL_TOKENS,
+        StopLimit.TOOL_CALLS,
+        StopLimit.MODEL_STEPS,
+        StopLimit.ELAPSED_SECONDS,
+    }
 )
 
 
@@ -152,6 +166,7 @@ class _ExternalExecutionToWait:
     async def inspect_recovery(self, session):
         """Authenticate the retained wait before native recovery can acquire an epoch."""
         from cayu.runtime._continuation_recovery import require_resolved_native_pause
+        from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
         from cayu.sessions._execution_profile_checkpoint import (
             execution_profile_from_session_metadata,
         )
@@ -184,11 +199,338 @@ class _ExternalExecutionToWait:
             or native.services
         ):
             raise ExternalWaitUnavailable("External recovery requires an unconsumed native wait.")
+        checkpoint = await self._invocation_store.load_checkpoint(session.id)
+        if ABANDONED_SESSION_CHECKPOINT_KEY in (checkpoint or {}):
+            # Even bringing it to rest for a cleanup would turn it back from failed.
+            raise ExternalWaitUnavailable("The session was closed; its turn is over.")
         cleanup_requested = self._cleanup_requested(retained)
         if not cleanup_requested:
-            require_resolved_native_pause(await self._invocation_store.load_checkpoint(session.id))
+            require_resolved_native_pause(checkpoint)
         self.waits._authorize(self.registration.correlation.request, self.context, "service")
         return native, cleanup_requested
+
+    async def require_recoverable_result(self, session, checkpoint, native, registered_agent):
+        """Refuse a turn that ended before its result, while its session is at rest.
+
+        ``recovered_result`` refuses it too, but only once recovery has claimed
+        the session, which then stays running with nobody to run it. What is stored
+        decides, so a process without the turn's environment or provider refuses it as
+        well.
+        """
+        from cayu.events import EventType
+        from cayu.sessions._checkpoint_mutations import (
+            _apply_runtime_publication_checkpoint_mutation,
+        )
+        from cayu.sessions._model_completion_publication import (
+            _NON_TURN_CLASSIFICATIONS,
+            model_step_publication_from_checkpoint,
+        )
+        from cayu.sessions._pending_tool_round_reader import pending_tool_round_from_checkpoint
+
+        interaction_id = native.ticket.interaction_id
+        self.require_time_left(session)
+        if session.status is SessionStatus.INTERRUPTED:
+            ended = await self._latest(session, event_type=EventType.SESSION_INTERRUPTED)
+            if ended is not None and ended.event.payload.get("limit") in _TURN_LIMITS:
+                # Recovery goes on under the same limits, and what was used stays used.
+                raise ExternalWaitUnavailable("The turn reached a limit of its own.")
+        started = await self._latest(
+            session, event_type=EventType.MODEL_STARTED, interaction_id=interaction_id
+        )
+        cursor = await self._invocation_store.load_transcript_cursor(session.id)
+        unpublished = await self._unpublished_stage(session, interaction_id)
+        if unpublished is not None and unpublished.publication is not None:
+            # The model answered and only publishing that is owed, which recovery does
+            # first. So the step it leaves decides, not the one before it.
+            checkpoint = _apply_runtime_publication_checkpoint_mutation(
+                unpublished.publication.mutation, checkpoint
+            )
+            cursor += len(unpublished.publication.transcript_messages)
+        elif unpublished is not None and await self._is_at_provider(session, unpublished):
+            # Its provider may have the answer. Only recovery can ask for it.
+            await self._refuse_stopped(session, started)
+            return
+        pointer = model_step_publication_from_checkpoint(checkpoint)
+        pending = pending_tool_round_from_checkpoint(checkpoint)
+        if (
+            pointer is None
+            or pointer.classification["type"] in _NON_TURN_CLASSIFICATIONS
+            or not self._at_published_step(pointer, pending, cursor)
+            # The session keeps the last step of an earlier turn until this one has its own.
+            or (
+                (unpublished is None or pointer.stage_id != unpublished.stage_id)
+                and await self._latest(
+                    session, event_id=pointer.completion_event_id, interaction_id=interaction_id
+                )
+                is None
+            )
+        ):
+            raise ExternalWaitUnavailable("The turn ended before it had a result to recover.")
+        answered = await self._answered(
+            session, checkpoint, pointer, pending, started, registered_agent
+        )
+        if answered:
+            # Only the parking is left, whatever ended the turn.
+            return
+        # Recovering it goes on with another model call, or may have to.
+        await self._refuse_stopped(session, started)
+        if answered is None:
+            return
+        if session.status is SessionStatus.FAILED:
+            resumed = await self._latest(session, event_type=EventType.SESSION_RESUMED)
+            if (
+                resumed is None
+                or resumed.event.payload.get("recovered_external_wait") is not True
+                or (started is not None and started.sequence > resumed.sequence)
+            ):
+                raise ExternalWaitUnavailable("The turn failed before it was complete.")
+            # An earlier recovery failed before it called the model: it can be asked again.
+
+    @staticmethod
+    def require_time_left(session) -> None:
+        """Refuse a turn that its execution deadline would end before it did anything."""
+        from cayu.deadlines import current_execution_deadline, effective_deadline
+
+        if effective_deadline(current_execution_deadline(), session.execution_deadline).expired:
+            raise ExternalWaitUnavailable("The turn's execution deadline has passed.")
+
+    async def _unpublished_stage(self, session, interaction_id):
+        """The turn's model step that isn't published yet, or None."""
+        from cayu.runtime._model_completion_contracts import (
+            model_completion_recovery_context_from_stage,
+        )
+
+        active = await self._invocation_store.load_active_model_completion_stage(session.id)
+        if active is None or active.stage.purpose != "assistant-turn":
+            return None
+        context = model_completion_recovery_context_from_stage(active.stage)
+        if context is None or context.interaction_id != interaction_id:
+            return None
+        return active.stage
+
+    async def _is_at_provider(self, session, stage) -> bool:
+        """Whether recovery will ask the provider for the answer to an unpublished step.
+
+        False only when the step was never sent: recovery drops it and goes on from the step
+        before it. A step that was sent and can't be asked about any more ends the turn, whatever
+        came before it, so it is refused here.
+        """
+        from cayu.context.structured_output import StructuredOutputStrategy
+        from cayu.events import EventType
+        from cayu.providers import (
+            ProviderOperationStartIdempotencySupport,
+        )
+        from cayu.runtime._model_completion_contracts import (
+            model_completion_recovery_context_from_stage,
+        )
+        from cayu.runtime.provider_operations import (
+            FINAL_PROVIDER_OPERATION_FAILURES,
+            ProviderOperationCancellationStatus,
+            ProviderOperationEvidenceError,
+            load_provider_operation_cancellation_resolution,
+            load_recoverable_provider_operation,
+            load_recoverable_provider_operation_start,
+        )
+
+        store = self._invocation_store
+        lost = "The turn ended before it had a result to recover."
+        ended = "The provider ended the turn's model call without an answer."
+        try:
+            operation = await load_recoverable_provider_operation(store, stage)
+            if operation is None:
+                # Without its id, only a provider that finds it by the start's key has it.
+                start = await load_recoverable_provider_operation_start(store, stage)
+                if start is None and (
+                    await store.load_model_completion_stage_dispatch(session.id, stage.stage_id)
+                    is None
+                ):
+                    return False
+                if (
+                    start is None
+                    or start.idempotency_support
+                    is not ProviderOperationStartIdempotencySupport.EXACT
+                ):
+                    raise ExternalWaitUnavailable(lost)
+            else:
+                resolution = await load_provider_operation_cancellation_resolution(
+                    store, stage, operation
+                )
+                if resolution is not None and (
+                    resolution.status is ProviderOperationCancellationStatus.CANCELLED
+                    or (
+                        resolution.status is ProviderOperationCancellationStatus.FAILED
+                        # The provider may have finished it, or run it still.
+                        and resolution.error_type != "CancellationUnconfirmed"
+                    )
+                ):
+                    raise ExternalWaitUnavailable(ended)
+        except ProviderOperationEvidenceError as error:
+            raise ExternalWaitUnavailable(lost) from error
+        context = model_completion_recovery_context_from_stage(stage)
+        if (
+            context is not None
+            and context.structured_output is not None
+            and context.structured_output.strategy == StructuredOutputStrategy.NATIVE
+        ):
+            # Recovery doesn't take such an answer from the provider.
+            raise ExternalWaitUnavailable(lost)
+        # An earlier recovery may have asked already. Only what the provider said of the
+        # operation itself is final. A reply that was cut off, couldn't be read or couldn't be
+        # saved, or a provider that was away, says nothing of the next time.
+        asked = await self._latest(
+            session,
+            event_type=EventType.PROVIDER_OPERATION_RECOVERY_REQUIRED,
+            model_step_id=stage.logical_step_id,
+        )
+        if (
+            asked is not None
+            and asked.event.payload.get("model_attempt_id") == stage.intent.get("model_attempt_id")
+            and asked.event.payload.get("status") in FINAL_PROVIDER_OPERATION_FAILURES
+        ):
+            raise ExternalWaitUnavailable(ended)
+        return True
+
+    async def _refuse_stopped(self, session, started) -> None:
+        """Refuse a turn that a person stopped, which may need another model call."""
+        from cayu.events import EventType
+        from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_OPERATOR_REQUESTED
+
+        stopped = await self._latest(session, event_type=EventType.SESSION_INTERRUPTED)
+        if (
+            stopped is not None
+            # One before this turn's last model call stopped an earlier turn.
+            and (started is None or stopped.sequence > started.sequence)
+            and stopped.event.payload.get("interruption_type")
+            == _INTERRUPTION_TYPE_OPERATOR_REQUESTED
+        ):
+            raise ExternalWaitUnavailable("A person stopped the turn before it was complete.")
+
+    async def _answered(
+        self, session, checkpoint, pointer, pending, started, registered_agent
+    ) -> bool | None:
+        """Whether the turn's last model step completed it.
+
+        None when that can't be told, because a tool that completes a turn isn't registered.
+        """
+        from cayu.runtime._model_completion_contracts import (
+            model_completion_recovery_context_from_stage,
+        )
+        from cayu.runtime._tool_completion import tool_completion_requires_execution
+
+        step_id = pointer.logical_step_id
+        if started is not None and started.event.payload.get("model_step_id") != step_id:
+            # Something asked for another step: a tool round, a repair or a stop gate.
+            return False
+        if pending is not None and pending.structured_output_validation is not None:
+            return pending.structured_output_validation.valid
+        stage = await self._invocation_store.load_model_completion_stage(
+            session.id, pointer.stage_id
+        )
+        context = None if stage is None else model_completion_recovery_context_from_stage(stage)
+        if context is not None and context.structured_output is not None:
+            valid = await self._valid_output(session, pointer, stage, context, started)
+            if valid is not None:
+                return valid
+        if pointer.tool_round_id is None:
+            # The provider can ask for another step too, without a tool call.
+            return pointer.classification["type"] != "continue"
+        if (
+            context is not None
+            and context.tool_completion is not None
+            and any(
+                registered_agent.executable_tool(name) is None
+                for name in context.tool_completion.tool_names
+            )
+        ):
+            # Recovery refuses this process by its profile, before it claims anything.
+            return None
+        return await tool_completion_requires_execution(
+            self._invocation_store, session, checkpoint, registered_agent
+        )
+
+    async def recorded_repairs(self, session, interaction_id, step_id) -> int:
+        """How many repairs of its structured output the turn had asked for before a step."""
+        from cayu.events import EventType
+
+        repair = await self._latest(
+            session, event_type=EventType.STRUCTURED_OUTPUT_RETRY, interaction_id=interaction_id
+        )
+        if repair is None:
+            return 0
+        # The event has the number of the attempt that failed.
+        attempt = repair.event.payload["attempt"]
+        return attempt - 1 if repair.event.payload.get("model_step_id") == step_id else attempt
+
+    async def _valid_output(self, session, pointer, stage, context, started) -> bool | None:
+        """Whether the step's structured output is valid; None when it has none to check.
+
+        Refuses the turn when it isn't and no attempt is left: recovery would fail it again
+        each time.
+        """
+        from cayu.context.structured_output import (
+            StructuredOutputStrategy,
+            validate_structured_output_text,
+        )
+        from cayu.events import EventType
+        from cayu.runtime.model_steps import assistant_text_content
+
+        spec = context.structured_output
+        checked = await self._latest(
+            session,
+            event_types=(
+                EventType.STRUCTURED_OUTPUT_VALIDATED,
+                EventType.STRUCTURED_OUTPUT_FAILED,
+            ),
+            model_step_id=pointer.logical_step_id,
+        )
+        if checked is not None:
+            valid = checked.event.type is EventType.STRUCTURED_OUTPUT_VALIDATED
+        elif pointer.tool_round_id is not None or pointer.classification["type"] == "continue":
+            return None
+        else:
+            # The turn ended before the check, so make it here, as recovery will.
+            messages = stage.publication.transcript_messages
+            valid = (
+                spec.strategy == StructuredOutputStrategy.NATIVE
+                and bool(messages)
+                and validate_structured_output_text(
+                    assistant_text_content(messages[-1]), spec
+                ).valid
+            )
+        if valid:
+            return True
+        repaired = await self._latest(
+            session,
+            event_type=EventType.STRUCTURED_OUTPUT_RETRY,
+            model_step_id=pointer.logical_step_id,
+        )
+        step = None if started is None else started.event.payload["step"]
+        if repaired is None and (
+            await self.recorded_repairs(session, context.interaction_id, pointer.logical_step_id)
+            >= spec.max_retries
+            # A tool round stores its verdict and the next attempt together.
+            or pointer.tool_round_id is not None
+            or (context.max_steps is not None and step is not None and step >= context.max_steps)
+        ):
+            raise ExternalWaitUnavailable("The turn's answer was not valid.")
+        return False
+
+    @staticmethod
+    def _at_published_step(pointer, pending_round, transcript_cursor) -> bool:
+        """Whether the transcript ends at the published step, or at its closed tool round."""
+        end = pointer.transcript_end_cursor
+        if pointer.tool_round_id is not None and pending_round is None:
+            end += 2 if pointer.assistant_message_deferred else 1
+        return transcript_cursor == end
+
+    async def _latest(self, session, **query):
+        """The session's newest event that matches, or None."""
+        from cayu.sessions.event_queries import EventOrder, EventQuery
+
+        records = await self._invocation_store.query_events(
+            EventQuery(session_id=session.id, order_by=EventOrder.SEQUENCE_DESC, limit=1, **query)
+        )
+        return records[0] if records else None
 
     @staticmethod
     def _cleanup_requested(retained):
@@ -218,8 +560,12 @@ class _ExternalExecutionToWait:
         self.waits._authorize(self.registration.correlation.request, self.context, "service")
         return self._cleanup_requested(retained)
 
-    async def require_recovered_result(self, invocation, boundary):
-        """Bind native completion replay to this wait's genuine recovered writer."""
+    async def recovered_result(self, invocation, boundary):
+        """Bind native completion replay to this wait's genuine recovered writer.
+
+        Returns the step's controls and how many repairs came before it, from which the
+        attempts of the turn go on.
+        """
         from cayu.runtime._model_completion_contracts import (
             model_completion_recovery_context_from_stage,
         )
@@ -237,24 +583,13 @@ class _ExternalExecutionToWait:
             or semantics is None
             or semantics.interaction_id != invocation.binding.interaction_id
             or semantics.execution_profile_fingerprint != invocation.profile.fingerprint
-            or (
-                pointer.tool_round_id is None
-                and boundary.transcript_cursor != pointer.transcript_end_cursor
-            )
-            or (
-                pointer.tool_round_id is not None
-                and boundary.pending_tool_round is not None
-                and boundary.transcript_cursor != pointer.transcript_end_cursor
+            or not self._at_published_step(
+                pointer, boundary.pending_tool_round, boundary.transcript_cursor
             )
             or (
                 pointer.tool_round_id is not None
                 and boundary.pending_tool_round is None
-                and (
-                    boundary.closed_tool_receipt is None
-                    or boundary.transcript_cursor
-                    != pointer.transcript_end_cursor
-                    + (2 if pointer.assistant_message_deferred else 1)
-                )
+                and boundary.closed_tool_receipt is None
             )
         ):
             raise ExternalWaitUnavailable("External recovery has no exact completed model result.")
@@ -263,7 +598,9 @@ class _ExternalExecutionToWait:
         # refused by recovery unless it completed the turn.
         if boundary.pending_tool_round is not None and semantics.task_id is not None:
             raise TaskTurnNotFinished()
-        return semantics
+        return semantics, await self.recorded_repairs(
+            boundary.session, semantics.interaction_id, pointer.logical_step_id
+        )
 
     async def service_task_id(self, retained, stage_id) -> str | None:
         """The task the waiting turn ran under, from its exact retained stage."""

@@ -498,6 +498,23 @@ While either native pause is unresolved, host polling leaves its session and
 checkpoint unchanged. Direct `recover_to_wait()` reports `ExternalWaitUnavailable`
 before claiming a recovery writer. Cancellation and explicit retirement still use
 the native cleanup path.
+A turn that ended without a result to recover is refused the same way, so its session
+stays as it is: one stopped, cancelled or failed before the model answered, and one that
+a person stopped or that failed while it still needed another model call. A turn whose
+answer was complete is recovered, whatever kept it from parking. An answer that the
+provider gave but that wasn't published yet counts as well. A turn that reached a limit
+of its own (tokens, tool calls, model steps or elapsed time), or whose structured output
+was wrong for the last time, can't be completed by recovery and is refused, whether or
+not it answered. The wait of a refused
+turn stays pending until it is cancelled or retired. A session that was closed is never
+recovered, whatever its turn had reached, and not to retire its wait either.
+A turn whose model call still runs, or may have finished, at its provider is recovered by
+asking the provider, unless it already said that the call failed, expired or was cancelled.
+A turn whose execution deadline has passed is refused as well. While a stop is still
+being settled, recovery is refused until ordinary recovery has settled it.
+A recovery that fails before the turn goes on puts the session back to the status it had,
+so the next poll can try again. If its process dies meanwhile, that waits for the recovery
+lease to run out.
 Completed native structured output and completed structured/final-tool rounds
 reuse their durable validation and tool receipts rather than rerunning tools.
 If parking committed before the process died but writer release did not, recovery

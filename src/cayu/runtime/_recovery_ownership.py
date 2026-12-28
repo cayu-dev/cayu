@@ -29,6 +29,7 @@ from cayu._validation import (
     copy_json_value,
     require_clean_nonblank,
 )
+from cayu.events import EventType
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
@@ -1031,13 +1032,59 @@ class RecoveryOwnership:
         claim_has_not_dispatched_work: bool = False,
         recovery_work_quiescent: bool = False,
     ) -> None:
+        """Give up the claim.
+
+        One that made the session ``running``, as an external wait's recovery does, puts it
+        back to the status it took it from when the turn wasn't resumed. The session doesn't
+        stay ``running`` with nobody to run it.
+        """
+
         if not await authority.begin_finalization():
             return
         session_id = authority.session_id
         claim_id = authority.claim_id
         recovery_run_epoch = authority.run_epoch
 
+        async def turn_was_resumed() -> bool:
+            resumed = await self._session_store.query_events(
+                EventQuery(
+                    session_id=session_id,
+                    event_type=EventType.SESSION_RESUMED,
+                    order_by=EventOrder.SEQUENCE_DESC,
+                    limit=1,
+                )
+            )
+            if not resumed:
+                return False
+            run_epoch = resumed[0].event.payload.get("run_epoch")
+            if run_epoch is not None:
+                return run_epoch == authority.run_epoch
+            # One that doesn't say which run it began is this claim's unless a run ended since.
+            ended = await self._session_store.query_events(
+                EventQuery(
+                    session_id=session_id,
+                    event_types=tuple(_TERMINAL_EVENT_TYPE_BY_STATUS.values()),
+                    after_sequence=resumed[0].sequence,
+                    limit=1,
+                )
+            )
+            return not ended
+
+        def require_this_claim(
+            current_session: Session, checkpoint: dict[str, Any] | None
+        ) -> dict[str, Any] | None:
+            current_claim = _incomplete_recovery_claim_from_checkpoint(checkpoint)
+            if (
+                current_claim is None
+                or current_claim[0] != claim_id
+                or current_session.run_epoch != authority.run_epoch
+            ):
+                raise _IncompleteRecoveryClaimLost("Another owner has the recovery claim.")
+            return checkpoint
+
         async def release_owned_recovery_run_fence() -> None:
+            nonlocal claim_has_not_dispatched_work
+            returned = False
             checkpoint = await self._session_store.load_checkpoint(session_id)
             active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
             session = await self.require_session(session_id)
@@ -1062,6 +1109,22 @@ class RecoveryOwnership:
                     )
                 authority.retire()
                 return
+            if (
+                authority.taken_from is not None
+                and session.status is SessionStatus.RUNNING
+                and not await turn_was_resumed()
+            ):
+                # Before the invocation is released, which this claim authorizes. A stop that
+                # came meanwhile has moved the session on, and settles it instead.
+                with contextlib.suppress(SessionStatusConflict, _IncompleteRecoveryClaimLost):
+                    await self._session_store.transition_status_and_checkpoint(
+                        session_id,
+                        from_statuses={SessionStatus.RUNNING},
+                        to_status=authority.taken_from,
+                        checkpoint_transform=require_this_claim,
+                    )
+                    returned = claim_has_not_dispatched_work = True
+                session = await self.require_session(session_id)
             if active_profile is not None:
                 if invocation_context is not None:
                     if invocation_context.binding.session_instance_id != session.instance_id:
@@ -1078,7 +1141,8 @@ class RecoveryOwnership:
                         raise RuntimeError(
                             "Recovery cleanup lost exact active invocation authority."
                         )
-                if retain_open_interaction_invocation:
+                # A claim that ran nothing owes the interaction no more than it did before.
+                if retain_open_interaction_invocation and not returned:
                     latest_interaction = await self._session_store.query_events(
                         EventQuery(
                             session_id=session_id,
@@ -1578,6 +1642,11 @@ class RecoveryOwnership:
                 session_id=fenced.id,
                 claim_id=claim_id,
                 run_fence=run_fence,
+                taken_from=(
+                    None
+                    if session_before_fence is None or session_before_fence.status is fenced.status
+                    else session_before_fence.status
+                ),
             )
             if (
                 claim_expires_at is None

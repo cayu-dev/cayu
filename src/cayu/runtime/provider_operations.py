@@ -523,6 +523,17 @@ def _require_provider_operation_event_profile(
         )
 
 
+#: What a provider says of an operation that ended without an answer. Asking again gives the
+#: same reply. ``UNAVAILABLE`` isn't one: that says it couldn't be asked.
+FINAL_PROVIDER_OPERATION_FAILURES = frozenset(
+    {
+        ProviderOperationStatus.FAILED,
+        ProviderOperationStatus.CANCELLED,
+        ProviderOperationStatus.EXPIRED,
+    }
+)
+
+
 def provider_operation_unavailable_reason(
     status: ProviderOperationStatus,
 ) -> ProviderOperationUnavailableReason | None:

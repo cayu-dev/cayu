@@ -7005,7 +7005,7 @@ class SessionEngine(BeforeStopPolicies):
                 and invocation_context.recovery_claim_id is not None
                 and isinstance(execution_to_wait, _ExternalExecutionToWait)
             ):
-                recovered_semantics = await execution_to_wait.require_recovered_result(
+                recovered, structured_output_retries = await execution_to_wait.recovered_result(
                     invocation_context, model_boundary
                 )
                 stage = model_boundary.completed_stage
@@ -7021,7 +7021,7 @@ class SessionEngine(BeforeStopPolicies):
                             stage,
                             invocation_context,
                             model_boundary.closed_tool_receipt,
-                            expected_spec=recovered_semantics.structured_output,
+                            expected_spec=recovered.structured_output,
                         )
                     completion_event = model_boundary.completion_event
                     completed_step = (
