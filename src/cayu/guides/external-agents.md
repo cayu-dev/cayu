@@ -1451,11 +1451,22 @@ mcp_servers = {
 timeout_override = f"mcp_servers.native.tool_timeout_sec={seconds}"
 ```
 
-When the CLI gives up on such a call, Cayu doesn't stop it: the approval stays open, and a yes
-that comes while the run goes on still runs the tool. A tool that is already running goes on to
-its end. The model was only told that the call timed out and may call the tool again, so deny an
-approval that comes too late. If the model calls go through the gateway, the run also stands
-still until someone decides, and after a yes until the tool has ended.
+What becomes of a call to a native tool that the CLI stops waiting for:
+
+| The CLI | The approval is still open | The tool runs already |
+| --- | --- | --- |
+| cancels the call (`notifications/cancelled`), as both CLIs do when their limit passes | it is closed, and a late decision is refused | a tool with `effect=NONE` or `IDEMPOTENT` is stopped and its call recorded as failed; an `EXTERNAL` one, or one that a person approved, runs to its end |
+| only closes the connection | it is closed, and a late decision is refused | it runs to its end |
+
+A tool that has started is broken off only if that leaves nothing to settle. An `EXTERNAL` tool
+that is stopped halfway leaves a call whose outcome a person has to find out, so it goes on and
+its result is recorded in the call's session. So does any tool that a person approved, since it
+runs in that person's decision, which would be cut off with it. The model was told that the call timed out: it
+gets no result, and it may call the tool again. The reason a call was closed for is in its
+session's `session.failed` event. The run doesn't stand still meanwhile, its next model or tool
+call goes through at once. When the run itself ends, a tool that still runs is stopped, whatever
+its effect; an `EXTERNAL` one, or one that was approved, then waits for a person to say what
+came of it.
 
 ## CLI exit after the answer
 

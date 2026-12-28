@@ -20,6 +20,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from cayu._task_wait import cancel_and_join
 from cayu.deadlines import execution_deadline_scope
 from cayu.external_agents._model_protocol import response_usage, validate_model_request
 from cayu.external_agents.base import (
@@ -29,7 +30,7 @@ from cayu.external_agents.base import (
     ExternalAgentEvent,
 )
 from cayu.external_agents.environment import join_cleanup
-from cayu.external_agents.tools import CallableToolEndpoint
+from cayu.external_agents.tools import CallableToolEndpoint, StartedToolCall
 from cayu.runtime.mcp_manifest_policy import McpManifestPolicyError
 from cayu.sessions.mcp_manifest_history import McpManifestHistoryConflict
 from cayu.tasks.handler_cancellation import (
@@ -58,6 +59,28 @@ class ExternalAgentCapability:
     mcp_url: str
 
 
+_SESSION_HEADER = "mcp-session-id"
+# What the person sees who would have decided the call.
+_CALL_CANCELLED = "The external agent stopped waiting for this call."
+_CONNECTION_CLOSED = "The connection over which the external agent waited for this call was closed."
+
+
+@dataclass(eq=False)
+class _WaitingCall:
+    """A ``tools/call`` request, from its arrival until its tool has ended."""
+
+    request: asyncio.Task | None = None
+    started: StartedToolCall | None = None
+    left: bool = False
+
+    def leave(self, reason: str, *, cancelled: bool) -> None:
+        if self.started is not None:
+            self.started.leave(reason, cancelled=cancelled)
+        if self.request is not None and not self.request.done():
+            self.left = True
+            self.request.cancel()
+
+
 @dataclass
 class _Grant:
     context: ExternalAgentContext
@@ -67,6 +90,8 @@ class _Grant:
     capability_redactor: SecretRedactor
     tasks: set[asyncio.Task] = field(default_factory=set)
     responses: set[Any] = field(default_factory=set)
+    # By client session and request id. Clients that share both can't be told apart.
+    calls: dict[tuple[str, str], list[_WaitingCall]] = field(default_factory=dict)
 
 
 def _require_gateway_url(value: str) -> str:
@@ -342,12 +367,18 @@ class ExternalAgentGateway:
             method, request_id = body.get("method"), body.get("id")
             if body.get("jsonrpc") != "2.0" or not isinstance(method, str):
                 raise HTTPException(400, "Malformed MCP request.")
-            if request_id is None:
-                return Response(status_code=202)
             params = body.get("params", {})
+            if request_id is None:
+                if method == "notifications/cancelled" and type(params) is dict:
+                    waiting = grant.calls.get(_call_key(request, params.get("requestId")), [])
+                    if len(waiting) == 1:
+                        waiting[0].leave(_CALL_CANCELLED, cancelled=True)
+                return Response(status_code=202)
             if type(params) is not dict:
                 raise HTTPException(400, "Malformed MCP parameters.")
+            headers = None
             if method == "initialize":
+                headers = {_SESSION_HEADER: uuid4().hex}
                 result = {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {"tools": {}},
@@ -357,14 +388,13 @@ class ExternalAgentGateway:
                 result = {}
             elif method in {"tools/list", "tools/call"}:
                 try:
-                    async with grant.context.model_request_lock:
-                        self._grant(request, require_accounted=True)
-                        if grant.context.check_budget is not None:
-                            try:
-                                await grant.context.check_budget()
-                            except ExternalAgentBudgetExceeded:
-                                raise HTTPException(403, "External run budget exhausted.") from None
-                        result = await grant.tools.dispatch(method, params)
+                    if method == "tools/list":
+                        async with self._tool_admission(request, grant):
+                            result = await grant.tools.dispatch(method, params)
+                    else:
+                        result = await self._call_tool(request, grant, request_id, params)
+                        if result is None:
+                            return Response(status_code=202)
                 except (McpManifestPolicyError, McpManifestHistoryConflict):
                     raise HTTPException(403, "Native tool manifest exposure was refused.") from None
                 except (ValueError, KeyError, TypeError):
@@ -383,4 +413,77 @@ class ExternalAgentGateway:
                         "error": {"code": -32601, "message": "Method not found."},
                     }
                 )
-            return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": request_id, "result": result}, headers=headers
+            )
+
+    @asynccontextmanager
+    async def _tool_admission(self, request: Request, grant: _Grant):
+        async with grant.context.model_request_lock:
+            self._grant(request, require_accounted=True)
+            if grant.context.check_budget is not None:
+                try:
+                    await grant.context.check_budget()
+                except ExternalAgentBudgetExceeded:
+                    raise HTTPException(403, "External run budget exhausted.") from None
+            yield
+
+    async def _call_tool(
+        self, request: Request, grant: _Grant, request_id: Any, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """The result of one tool call, or ``None`` once nobody waits for it any more.
+
+        A client that gives up frees the run's model lock at once. Its tool may go on
+        (``CayuToolBridge.caller_left``), and then ends with the run at the latest.
+        """
+
+        waiting = _WaitingCall()
+
+        async def result() -> dict[str, Any]:
+            async with self._tool_admission(request, grant):
+                assert grant.tools is not None
+                waiting.started = grant.tools.begin(params)
+                try:
+                    await asyncio.wait({waiting.started.task})
+                except asyncio.CancelledError as leaving:
+                    if not waiting.left:
+                        await cancel_and_join(waiting.started.task, leaving=leaving)
+                    raise
+                return waiting.started.task.result()
+
+        async def closed() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        key = _call_key(request, request_id)
+        waiting.request = asyncio.create_task(result())
+        connection = asyncio.create_task(closed())
+        grant.calls.setdefault(key, []).append(waiting)
+
+        def ended(_task: object = None) -> None:
+            calls = grant.calls.get(key, [])
+            if waiting in calls:
+                calls.remove(waiting)
+            if not calls:
+                grant.calls.pop(key, None)
+
+        try:
+            await asyncio.wait({waiting.request, connection}, return_when=asyncio.FIRST_COMPLETED)
+            if not waiting.request.done():
+                waiting.leave(_CONNECTION_CLOSED, cancelled=False)
+                await asyncio.wait({waiting.request})
+            return None if waiting.left else waiting.request.result()
+        except asyncio.CancelledError as leaving:
+            await cancel_and_join(waiting.request, leaving=leaving)
+            raise
+        finally:
+            await cancel_and_join(connection)
+            # A tool that goes on can still be cancelled: a client may close first and then say so.
+            if waiting.started is None or waiting.started.task.done():
+                ended()
+            else:
+                waiting.started.task.add_done_callback(ended)
+
+
+def _call_key(request: Request, request_id: Any) -> tuple[str, str]:
+    return request.headers.get(_SESSION_HEADER, ""), json.dumps(request_id)

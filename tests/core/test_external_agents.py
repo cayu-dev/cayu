@@ -523,6 +523,7 @@ def test_native_approval_can_resolve_live_call_but_not_revoked_call(abandon):
     from cayu.approvals import PendingToolApprovalEventView
     from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
     from cayu.events import EventType
+    from cayu.sessions import SessionClosedConflict
     from cayu.tools import Tool, ToolEffect, ToolResult, ToolSpec
     from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
 
@@ -610,7 +611,8 @@ def test_native_approval_can_resolve_live_call_but_not_revoked_call(abandon):
             await asyncio.gather(resolver, return_exceptions=True)
             assert not bridge.invocations and not bridge.active
         elif abandon:
-            await resolve()
+            with pytest.raises(SessionClosedConflict):
+                await resolve()
             assert not calls
         else:
             await resolve()

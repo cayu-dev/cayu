@@ -22,7 +22,7 @@ from cayu.external_agents import (
 from cayu.external_agents.base import ExternalAgentBudgetExceeded, ExternalAgentContext
 from cayu.external_agents.recording import ExternalAgentRecorder
 from cayu.external_agents.server import ExternalAgentGateway, ExternalModelRoute
-from cayu.external_agents.tools import CayuToolBridge, ExternalPermissionTool
+from cayu.external_agents.tools import CallableToolEndpoint, CayuToolBridge, ExternalPermissionTool
 from cayu.resource_access import ResourceAccessDenied
 from cayu.sessions import SessionStatus
 from cayu.tasks import InMemoryTaskStore, TaskQuery, TaskStatus
@@ -122,17 +122,15 @@ def test_concurrent_gateway_request_waits_for_successful_usage_publication(secon
                 publishing.set()
                 await release.wait()
 
-        class Tools:
-            async def close(self):
-                pass
-
-            async def dispatch(self, method, params):
+        class Tools(CallableToolEndpoint):
+            async def dispatch(self, method, params, *, caller=None):
                 calls.append(method)
                 return {"content": []}
 
         context = ExternalAgentContext(
             "run", "test", ExecutionDeadline.after(5), record_model_usage=record
         )
+        tools = Tools(None, context.session_id, context.execution_deadline)
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(
                 lambda req: httpx.Response(
@@ -150,7 +148,7 @@ def test_concurrent_gateway_request_waits_for_successful_usage_publication(secon
             async with (
                 httpx.AsyncClient(transport=httpx.ASGITransport(app=surface)) as guest,
                 gateway.grant(
-                    context, route="model", models=frozenset({"test"}), tools=Tools()
+                    context, route="model", models=frozenset({"test"}), tools=tools
                 ) as grant,
             ):
                 headers = {"Authorization": f"Bearer {grant.token}"}
