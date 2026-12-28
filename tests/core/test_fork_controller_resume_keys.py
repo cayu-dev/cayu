@@ -278,7 +278,7 @@ def test_an_unread_key_is_never_answered_as_a_refusal(monkeypatch) -> None:
 
 
 # Each turn of the fork, and whether it carries a key. "open" is a turn whose worker was
-# lost right after its admission; "interrupted" was stopped at the same point.
+# lost right after its admission; "interrupted" was stopped while it waited for its model.
 _SEQUENCES = {
     "completed": [("completed", True)],
     "failed": [("failed", True)],
@@ -317,11 +317,23 @@ def test_pruning_treats_a_keyed_turn_as_any_other_and_keeps_its_key(
     async def recorded(name: str, *, keyed: bool):
         path = tmp_path / f"{name}.db"
         store = SQLiteSessionStore(tmp_path / f"{name}-live.db")
-        batches = {"completed": _completed("done"), "closed": _pause("answer")}
-        app = _pausing_app(
-            store,
-            _Failing([_completed("closed"), *(batches.get(kind) for kind, _ in turns)], hold=-1),
+        batches = {
+            "completed": _completed("done"),
+            "closed": _pause("answer"),
+            "interrupted": _completed("never finished"),
+        }
+        hold = next((i for i, (kind, _) in enumerate(turns, 1) if kind == "interrupted"), -1)
+        provider = _Failing(
+            [_completed("closed"), *(batches.get(kind) for kind, _ in turns)], hold=hold
         )
+        app = _pausing_app(store, provider)
+
+        async def stop_the_request() -> None:
+            # A run that is still starting may or may not write its next event before the
+            # stop cancels it. One that waits for its model has written them all.
+            await provider.holding.wait()
+            await _drain(app.interrupt_session(InterruptSessionRequest(session_id=FORK)))
+
         await _forked(app)
         access = app.fork_controller_access(SUBJECT)
         for number, (kind, has_key) in enumerate(turns):
@@ -333,10 +345,7 @@ def test_pruning_treats_a_keyed_turn_as_any_other_and_keeps_its_key(
                 if kind == "open":
                     _snapshot(tmp_path / f"{name}-live.db", path)
                 elif kind == "interrupted":
-                    stop = app.interrupt_session(InterruptSessionRequest(session_id=FORK))
-                    stopping.append(asyncio.create_task(_drain(stop)))
-                    while (await store.load(FORK)).status is SessionStatus.RUNNING:
-                        await asyncio.sleep(0)
+                    stopping.append(asyncio.create_task(stop_the_request()))
             await asyncio.gather(*stopping)
             if kind == "closed":
                 await app.close_session(FORK, reason="Nobody will answer.")
