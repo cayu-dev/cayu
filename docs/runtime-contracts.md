@@ -39,6 +39,21 @@ the round. A consumer that closes the stream without a stop only cuts the run of
 leaves the round to the next run. A run that is closed or cancelled after it asked for an
 approval still pauses for that approval, so it can be answered.
 
+A stop also ends a wait for a foreground subagent. The subagent's session records what it
+did, so its outside effect is not unknown and the round closes: the waiting call takes the
+result of a subagent that has finished, and otherwise an interrupted result that names the
+subagent in `child_session_id`. That includes a subagent that was resumed on its own after it
+finished: its later answer is not the call's. An approval or answer that the round was carrying out is
+retired with it. The subagent keeps its own session, pauses and recovery, and what it does
+later changes nothing in the stopped parent. When the environment can resolve secrets and the
+run that waited has ended, the round's assistant message can't be shown to be free of them. It
+then stays out of the transcript, and the round is archived in the checkpoint under
+`abandoned_unreplayable_tool_round`. A round that is still open after an interrupted
+session's interaction ended can't be continued, so `recover_incomplete_session` closes it the
+same way, reports `repaired_tool_round`, and adds no second end of the interaction. An
+application whose agent no longer registers the subagent tool leaves such a round open and
+reports `pending_tool_effect`; recover the session from one that does.
+
 However the run that asked for an approval ends, a stop retires the approval with its
 round, and any other ending leaves both, so the approval can still be answered. That
 includes a run whose execution deadline passes before the pause is stored: it ends as

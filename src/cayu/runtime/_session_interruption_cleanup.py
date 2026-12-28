@@ -24,7 +24,6 @@ from cayu.events import Event, EventType
 from cayu.execution_profiles import ExecutionProfileIdentity
 from cayu.providers._credential_boundary import detach_credential_safe_provider_cancellation
 from cayu.runtime import _runtime_records as runtime_records
-from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
 from cayu.runtime._interruption_coordinator import _INTERRUPTIBLE_SESSION_STATUSES
 from cayu.runtime._invocation_lifecycle import InvocationContext
@@ -42,10 +41,7 @@ from cayu.runtime._session_finalization import SessionFinalization
 from cayu.runtime._session_steering import has_promoted_safe_stop
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
 from cayu.runtime._tool_invocation.admission import ToolApprovalRequired
-from cayu.runtime._tool_round_executor import InterruptedToolRoundRequest
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
-from cayu.sessions import _pending_tool_round as pending_rounds
-from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._invocation_scope import _mark_session_invocation_terminal_event
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
@@ -732,33 +728,12 @@ class SessionInterruptionCleanup:
         execution_profile: ExecutionProfileIdentity | None = None,
         invocation_context: InvocationContext | None = None,
     ) -> AsyncGenerator[Event, None]:
-        """Close a round when interruption precedes creation of its live runner.
-
-        A round whose approval still waits stays open, because the answer needs it. A
-        stop retires that approval before it closes the round.
-        """
-        checkpoint, pending_round = await pending_round_reader.load_pending_tool_round(
-            self.session_store,
-            session.id,
-        )
-        if (
-            pending_round is None
-            or pending_approval_reader.pending_approval_from_checkpoint(checkpoint) is not None
-        ):
-            return
-        messages = await self.session_store.load_transcript(session.id)
-        request = InterruptedToolRoundRequest(
+        """Close a round when interruption precedes creation of its live runner."""
+        async for event in self._pending_tool_round_recovery.close_open_tool_round(
             session=session,
             registered_agent=registered_agent,
             registered_environment=registered_environment,
-            messages=messages,
-            tool_calls=tool_round_recovery.pending_round_tool_calls(pending_round),
-            tool_outcomes=[],
-            tool_round_identity=pending_rounds.pending_tool_round_identity(pending_round),
-            cancellation_artifacts=None,
-            cancellation_artifacts_by_id=None,
             execution_profile=execution_profile,
             invocation_context=invocation_context,
-        )
-        async for event in self._pending_tool_round_recovery.close_interrupted_tool_round(request):
+        ):
             yield event

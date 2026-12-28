@@ -25,7 +25,6 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _recovery_coordinator as recovery_coordinator
 from cayu.runtime import _recovery_ownership as recovery_ownership_module
 from cayu.runtime import _runtime_records as runtime_records
-from cayu.runtime._incomplete_session_recovery import _retain_abandoned_unreplayable_tool_round
 from cayu.runtime._manual_recovery.effective_settings import (
     _effective_approval_budget_limits,
     _effective_approval_max_steps,
@@ -42,6 +41,7 @@ from cayu.runtime._recovery_ownership import (
     _recovery_abandonment_signal,
     _run_recovery_cleanup_steps,
 )
+from cayu.runtime._unreplayable_tool_round import retain_abandoned_unreplayable_tool_round
 from cayu.runtime.build_provenance import (
     RuntimeBuildArtifactKind,
     RuntimeBuildProvenance,
@@ -102,10 +102,10 @@ def test_abandoned_opaque_tool_round_history_is_idempotent_and_lossless() -> Non
     first = {"tool_round_id": "round-one"}
     second = {"tool_round_id": "round-two"}
 
-    retained = _retain_abandoned_unreplayable_tool_round({}, first)
-    assert _retain_abandoned_unreplayable_tool_round(retained, first) == retained
+    retained = retain_abandoned_unreplayable_tool_round({}, first)
+    assert retain_abandoned_unreplayable_tool_round(retained, first) == retained
 
-    retained = _retain_abandoned_unreplayable_tool_round(retained, second)
+    retained = retain_abandoned_unreplayable_tool_round(retained, second)
     abandoned = retained["abandoned_unreplayable_tool_round"]
     assert abandoned["tool_round"] == second
     assert abandoned["prior_tool_rounds"] == [first]

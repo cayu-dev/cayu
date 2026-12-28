@@ -536,7 +536,7 @@ def test_a_consumer_that_keeps_reading_sees_the_same_events_in_the_same_order(
     )
     # Before, a round left open by an uncertain effect delivered that effect twice.
     repeats = len(at_once["stream"]) - len(held["stream"])
-    assert repeats == (shape in {"outside_effect", "child_session"})
+    assert repeats == (shape == "outside_effect")
     for ending in ("failure", "stop", "events", "payloads", "transcript", "status", "round_open"):
         assert held[ending] == at_once[ending], ending
 

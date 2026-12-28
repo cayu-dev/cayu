@@ -823,7 +823,7 @@ class SessionOutcomePublication:
                         context, terminal_event, self._session_finalization
                     ),
                 )
-            except (SessionStatusConflict, SessionRunFenced):
+            except (SessionStatusConflict, SessionRunFenced) as ended:
                 if not foreground_child:
                     raise
                 # A stop may have won with just its marker (status conflict) or
@@ -837,21 +837,10 @@ class SessionOutcomePublication:
                 ):
                     raise
                 state.outcome_decision = None
-                if context.on_outcome_decided is not None:
-                    context.on_outcome_decided()
-                async for event in self._session_finalization.handle_session_interrupted(
-                    session=current,
-                    registered_agent=context.registered_agent,
-                    registered_environment=context.registered_environment,
-                    environment_name=context.environment_name,
-                    execution_profile=context.execution_profile,
-                    invocation_context=context.invocation_context,
-                    run_started_at=context.run_started_at,
-                    turn_usage_tracker=context.turn_usage_tracker,
-                    active_run=context.active_run,
-                ):
-                    yield event
-                return
+                # The run closes the round that waited, and then publishes the stop.
+                raise SessionStatusConflict(
+                    "A stop ended the pause for a foreground subagent."
+                ) from ended
         decision = _decided_by(state, interaction_event)
         # A due timer can hand the wake over to user input while we yield.
         # Its new checkpoint cannot reclassify the pause we already committed.

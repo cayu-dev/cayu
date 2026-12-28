@@ -134,6 +134,7 @@ from cayu.runtime._event_writer import (
 )
 from cayu.runtime._execution_profile_continuation import ExecutionProfileContinuation
 from cayu.runtime._failure_ownership import live_failure_owner
+from cayu.runtime._foreground_child_stop import round_outlived_interaction
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._invocation_lifecycle import (
@@ -241,6 +242,11 @@ from cayu.runtime._tool_invocation.admission import (
     ToolApprovalRequired,
 )
 from cayu.runtime._transcript_view import DurableTranscript
+from cayu.runtime._unreplayable_tool_round import (
+    checkpoint_without_pending_tool_round,
+    pop_abandoned_round_model_step_pointer,
+    retain_abandoned_unreplayable_tool_round,
+)
 from cayu.runtime._user_input_recovery_evidence import UserInputRecoveryEvidence
 from cayu.runtime._work_attempt_invocation import WorkAttemptInvocationAuthority
 from cayu.runtime._work_attempt_session_mutation import record_work_attempt_execution_stop
@@ -290,6 +296,10 @@ from cayu.sessions._invocation_lifecycle import (
     invocation_lifecycle_receipt_history_present,
     require_invocation_rebind_lineage,
     require_released_invocation_command_authority,
+)
+from cayu.sessions._invocation_scope import (
+    _activate_session_interaction,
+    _deactivate_session_interaction,
 )
 from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalDecision,
@@ -359,7 +369,6 @@ from cayu.workspaces.observation_recovery import (
     workspace_observations_from_checkpoint,
 )
 
-_ABANDONED_UNREPLAYABLE_TOOL_ROUND_CHECKPOINT_KEY = "abandoned_unreplayable_tool_round"
 # A failed session's retained round: the events that say a call started or how it ended.
 _FAILED_ROUND_LEDGER_EVENT_TYPES = (
     EventType.TOOL_CALL_STARTED,
@@ -674,50 +683,6 @@ def _closed_interaction_of_stop(
     ):
         return None
     return decision.predecessor_interaction_event_id
-
-
-def _retain_abandoned_unreplayable_tool_round(
-    checkpoint: dict[str, Any],
-    durable_round: dict[str, Any],
-) -> dict[str, Any]:
-    """Retain every opaque round while making repeated archival idempotent."""
-
-    copied = copy_durable_record(checkpoint, "checkpoint")
-    abandoned = copied.get(_ABANDONED_UNREPLAYABLE_TOOL_ROUND_CHECKPOINT_KEY)
-    if abandoned is None:
-        copied[_ABANDONED_UNREPLAYABLE_TOOL_ROUND_CHECKPOINT_KEY] = {
-            "schema_version": 1,
-            "reason": "opaque_provider_state",
-            "tool_round": durable_round,
-        }
-        return copied
-    if type(abandoned) is not dict or type(abandoned.get("tool_round")) is not dict:
-        raise RuntimeError("Session retains malformed abandoned tool-round evidence.")
-    if abandoned["tool_round"] == durable_round:
-        return copied
-    prior = abandoned.get("prior_tool_rounds", [])
-    if type(prior) is not list or any(type(item) is not dict for item in prior):
-        raise RuntimeError("Session retains malformed abandoned tool-round history.")
-    abandoned["prior_tool_rounds"] = [*prior, abandoned["tool_round"]]
-    abandoned["tool_round"] = durable_round
-    return copied
-
-
-def _pop_abandoned_round_model_step_pointer(
-    checkpoint: dict[str, Any], *, model_step_id: str, tool_round_id: str
-) -> None:
-    """Drop the deferred model-step pointer of a round leaving resumable work."""
-
-    pointer = model_completion_publication.model_step_publication_from_checkpoint(checkpoint)
-    if pointer is None:
-        return
-    if (
-        not pointer.assistant_message_deferred
-        or pointer.logical_step_id != model_step_id
-        or pointer.tool_round_id != tool_round_id
-    ):
-        raise RuntimeError("Abandoned tool round conflicts with its durable model-step pointer.")
-    checkpoint.pop(model_completion_publication.LAST_MODEL_STEP_PUBLICATION_CHECKPOINT_KEY)
 
 
 logger = logging.getLogger(__name__)
@@ -1934,7 +1899,34 @@ class IncompleteSessionRecovery:
             source_failure = invocation_terminal_decision_from_checkpoint(source_checkpoint) or (
                 settled_invocation_terminal_decision_from_checkpoint(source_checkpoint)
             )
-            result = await recover_owned(session)
+            closed_round = (
+                await self._close_round_its_interaction_left(
+                    session=session,
+                    inactive_for_seconds=inactive_for_seconds,
+                    before_mutation=admit_once,
+                )
+                if execution_to_wait is None and not interrupt_for_manual_tool_recovery
+                else None
+            )
+            if closed_round is None:
+                result = await recover_owned(session)
+            elif closed_round.actions != (IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND,):
+                return closed_round
+            else:
+                rest = await recover_owned(
+                    await self._recovery_ownership.require_session(session.id)
+                )
+                skipped = IncompleteSessionRecoveryAction.SKIPPED_TERMINAL
+                result = rest.model_copy(
+                    update={
+                        "actions": (
+                            *closed_round.actions,
+                            *(action for action in rest.actions if action is not skipped),
+                        ),
+                        "events": (*closed_round.events, *rest.events),
+                        "message": closed_round.message,
+                    }
+                )
             current = await self._recovery_ownership.require_session(session.id)
             if (
                 source_failure is None
@@ -2407,20 +2399,22 @@ class IncompleteSessionRecovery:
                 or post_action.wait.child_session_instance_id != session.instance_id
             ):
                 raise RuntimeError("Post-action continuation targets another child session.")
-            parent = await self._session_store.load(post_action.wait.parent_effect.session_id)
-            if (
-                parent is None
-                or parent.id != session.parent_session_id
-                or parent.instance_id != post_action.wait.parent_effect.session_instance_id
-            ):
-                raise RuntimeError("Post-action continuation lost its parent incarnation.")
-            parent_effect = await ToolEffectStateOwner(self._session_store).resolve_call(
-                parent,
-                tool_round_id=post_action.wait.parent_effect.tool_round_id,
-                tool_call_id=post_action.wait.parent_effect.tool_call_id,
-            )
-            if parent_effect is None or parent_effect.intent != post_action.wait.parent_effect:
-                raise RuntimeError("Post-action continuation lost its exact parent effect.")
+            # A stopped parent can be deleted, which detaches this session from it.
+            if session.parent_session_id is not None:
+                parent = await self._session_store.load(post_action.wait.parent_effect.session_id)
+                if (
+                    parent is None
+                    or parent.id != session.parent_session_id
+                    or parent.instance_id != post_action.wait.parent_effect.session_instance_id
+                ):
+                    raise RuntimeError("Post-action continuation lost its parent incarnation.")
+                parent_effect = await ToolEffectStateOwner(self._session_store).resolve_call(
+                    parent,
+                    tool_round_id=post_action.wait.parent_effect.tool_round_id,
+                    tool_call_id=post_action.wait.parent_effect.tool_call_id,
+                )
+                if parent_effect is None or parent_effect.intent != post_action.wait.parent_effect:
+                    raise RuntimeError("Post-action continuation lost its exact parent effect.")
             close_receipt = await self._session_store.load_runtime_publication_receipt(
                 session.id, post_action.close_publication_id
             )
@@ -5877,6 +5871,29 @@ class IncompleteSessionRecovery:
             actions.append(IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND)
 
         if (
+            session.status is SessionStatus.INTERRUPTING
+            and pending_tool_round is not None
+            and pending_approval is None
+            and pending_user_input is None
+        ):
+            # The owner of a stop was lost before it closed the round that waited.
+            closing = self._pending_tool_round_recovery.close_round_a_stop_ended(
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                execution_profile=(
+                    None if invocation_context is None else invocation_context.profile
+                ),
+                invocation_context=invocation_context,
+            )
+            events.extend([event async for event in closing])
+            checkpoint, pending_tool_round = await pending_round_reader.load_pending_tool_round(
+                self._session_store, session.id
+            )
+            if pending_tool_round is None:
+                actions.append(IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND)
+
+        if (
             pending_tool_round is not None
             and pending_approval is None
             and pending_user_input is None
@@ -6565,7 +6582,7 @@ class IncompleteSessionRecovery:
             copied, durable_round = self._checkpoint_without_pending_tool_round(
                 current_session, checkpoint, pending_round
             )
-            return _retain_abandoned_unreplayable_tool_round(copied, durable_round)
+            return retain_abandoned_unreplayable_tool_round(copied, durable_round)
 
         await self._session_store.transform_checkpoint(session.id, archive)
 
@@ -6601,26 +6618,9 @@ class IncompleteSessionRecovery:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Remove one exact round, and its deferred assistant step, from resumable work."""
 
-        expected_identity = pending_rounds.pending_tool_round_identity(pending_round)
-        current = pending_round_reader.pending_tool_round_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            runtime_session=session,
+        return checkpoint_without_pending_tool_round(
+            session, checkpoint, pending_round, redactor=self._secret_redactor
         )
-        if (
-            current is None
-            or pending_rounds.pending_tool_round_identity(current) != expected_identity
-        ):
-            raise RuntimeError("Pending tool round changed before it was abandoned.")
-        copied = copy_durable_record(checkpoint, "checkpoint")
-        durable_round = copied.pop(pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY)
-        _pop_abandoned_round_model_step_pointer(
-            copied,
-            model_step_id=expected_identity.model_step_id,
-            tool_round_id=expected_identity.tool_round_id,
-        )
-        return copied, durable_round
 
     def _checkpoint_without_pending_approval_round(
         self,
@@ -6666,7 +6666,7 @@ class IncompleteSessionRecovery:
         copied = copy_durable_record(checkpoint, "checkpoint")
         durable_round = copied.pop(PENDING_USER_INPUT_CHECKPOINT_KEY)
         copied.pop(USER_INPUT_RESOLUTION_INTENT_CHECKPOINT_KEY, None)
-        _pop_abandoned_round_model_step_pointer(
+        pop_abandoned_round_model_step_pointer(
             copied,
             model_step_id=pending_user_input.model_step_id,
             tool_round_id=pending_user_input.tool_round_id,
@@ -8535,6 +8535,76 @@ class IncompleteSessionRecovery:
         )
         turn = event_with_runtime_nested_payload_authority(turn, ("interaction_ids", "*"))
         return [await self._event_writer.emit(turn)]
+
+    async def _close_round_its_interaction_left(
+        self,
+        *,
+        session: Session,
+        inactive_for_seconds: int | None,
+        before_mutation: RecoveryMutationHook,
+    ) -> IncompleteSessionRecoveryResult | None:
+        """Close the round of an interrupted session whose interaction has already ended.
+
+        Nothing can continue that round, and while it is open the session takes no message.
+        Its interaction gets no second end. Closing it runs no model and no tool, so the
+        profile the round ran under is all it needs.
+        """
+
+        checkpoint = await self._session_store.load_checkpoint(session.id)
+        profile = await round_outlived_interaction(self._session_store, session, checkpoint)
+        if profile is None:
+            return None
+        try:
+            registered_agent = self._resolve_registered_agent(session.agent_name)
+            registered_environment = self._resolve_registered_environment(session.environment_name)
+        except KeyError:
+            return None
+        await before_mutation()
+
+        async def close(claimed: Session) -> list[Event]:
+            _activate_session_interaction(claimed.id, profile.interaction_id)
+            try:
+                return [
+                    event
+                    async for event in self._pending_tool_round_recovery.close_round_a_stop_ended(
+                        session=claimed,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        execution_profile=profile.profile,
+                    )
+                ]
+            finally:
+                _deactivate_session_interaction(claimed.id)
+
+        events: list[Event] = []
+        result = await self._settle_terminal_invocation_closure_owned(
+            session=session,
+            inactive_for_seconds=inactive_for_seconds,
+            previous_status=session.status,
+            execution_profile_snapshot=profile,
+            owed_hooks=close,
+            hook_events=events,
+        )
+        if result.actions == (IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,):
+            return result
+        _, still_open = await pending_round_reader.load_pending_tool_round(
+            self._session_store, session.id
+        )
+        return result.model_copy(
+            update={
+                "actions": (
+                    IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND
+                    if still_open is None
+                    else IncompleteSessionRecoveryAction.PENDING_TOOL_EFFECT,
+                ),
+                "events": tuple(events),
+                "message": (
+                    "Closed the tool round that the session's ended interaction left open."
+                    if still_open is None
+                    else "External effect requires explicit receipt reconciliation."
+                ),
+            }
+        )
 
     async def _finalize_interrupting_for_recovery(
         self,

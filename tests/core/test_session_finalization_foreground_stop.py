@@ -128,16 +128,21 @@ async def test_operator_stop_without_initial_decision_blocks_late_child_resume(
         ]
         assert retry[-1].id == events[-1].id
         checkpoint = await store.load_checkpoint("parent")
-        wait = checkpoint["foreground_child_wait"]
+        # The stop closed the round, so nothing of the wait is left to resume.
+        assert not {"foreground_child_wait", "pending_tool_round", "pending_tool_approval"} & {
+            *checkpoint
+        }
+        started = next(e for e in stopped if e.type is EventType.INTERACTION_STARTED)
         closed = [e for e in stopped if e.type is EventType.INTERACTION_INTERRUPTED]
-        assert [e.interaction_id for e in closed] == [wait["parent_effect"]["interaction_id"]]
+        assert [e.interaction_id for e in closed] == [started.interaction_id]
         if store_type is _AtomicPauseStore:
             decision = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
             assert decision is not None and decision.interruption_request_id == request_id
 
-        answer = UserInputResponse(
-            session_id=wait["child_session_id"], input_id=wait["child_action_id"], answer="yes"
-        )
+        failed = next(e for e in stopped if e.type is EventType.TOOL_CALL_FAILED)
+        child_id = failed.payload["result"]["structured"]["child_session_id"]
+        question = (await store.load_checkpoint(child_id))["pending_user_input"]["input_id"]
+        answer = UserInputResponse(session_id=child_id, input_id=question, answer="yes")
         _ = [event async for event in worker.resolve_user_input(answer)]
         await worker.recover_persisted_event_side_effects()
         assert (await store.load(answer.session_id)).status is SessionStatus.COMPLETED
@@ -204,6 +209,7 @@ async def test_operator_stop_during_foreground_pause_write(queued, monkeypatch):
         await operator.settle()
         assert await worker.drain_background_interruptions(timeout_s=5)
         assert (await store.load("parent")).status is SessionStatus.INTERRUPTED
+        assert "pending_tool_round" not in await store.load_checkpoint("parent")
         stops = [
             e for e in await store.load_events("parent") if e.type is EventType.SESSION_INTERRUPTED
         ]

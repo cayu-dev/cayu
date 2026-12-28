@@ -981,6 +981,14 @@ class RecoveryCoordinator:
                 to_status=SessionStatus.INTERRUPTED,
             )
         except SessionStatusConflict as conflict:
+            async for event in self._pending_tool_round_recovery.close_round_a_stop_ended(
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+            ):
+                yield event
             async for event in self._session_finalization.finalize_interruption_on_conflict(
                 conflict,
                 session_id=session.id,

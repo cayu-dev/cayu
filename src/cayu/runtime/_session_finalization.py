@@ -147,6 +147,7 @@ from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
 )
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._foreground_child_stop import checkpoint_with_round_of_accepted_gate
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
 from cayu.runtime._interaction_transcript_range import interaction_transcript_range
@@ -1083,6 +1084,13 @@ def _checkpoint_with_pending_session_interrupt(
                 supersession_intent.model_dump(mode="json")
             )
             copied_checkpoint.pop(AMBIGUOUS_PENDING_USER_INPUT_CHECKPOINT_KEY)
+        if expected_foreground_child_wait is not None:
+            if redactor is None:
+                raise TypeError("A foreground wait's stop requires its runtime redactor.")
+            # The stop closes the round below its answered gate, whoever finishes it.
+            copied_checkpoint = checkpoint_with_round_of_accepted_gate(
+                copied_checkpoint, session=session, redactor=redactor
+            )
         copied_checkpoint[_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY] = copy_json_value(
             transition_payload,
             "interrupt_payload",

@@ -42,6 +42,7 @@ from cayu.providers.base import ModelStreamEvent
 from cayu.runners import LocalRunner
 from cayu.runtime._incomplete_session_recovery import _records_stop_of_invocation
 from cayu.runtime._session_finalization import SessionFinalization
+from cayu.runtime._session_interruption_cleanup import SessionInterruptionCleanup
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
     ExecutionProfileComponentClass,
@@ -591,7 +592,7 @@ def _new_id() -> str:
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
-@pytest.mark.parametrize("point", ["work", "prepared", "resumed", "ask", "approve"])
+@pytest.mark.parametrize("point", ["work", "prepared", "resumed", "ask", "approve", "delegate"])
 def test_a_recorded_stop_recovers_the_same_without_a_tool_the_session_used(
     backend, point, tmp_path, request
 ) -> None:
@@ -740,7 +741,21 @@ def test_a_recorded_stop_waits_for_an_agent_registered_nowhere() -> None:
 
 
 @pytest.mark.parametrize("state", ["running", "retained-round", "environment"])
-def test_recovery_still_refuses_a_changed_agent_when_more_than_a_stop_is_left(state) -> None:
+def test_recovery_still_refuses_a_changed_agent_when_more_than_a_stop_is_left(
+    state, monkeypatch
+) -> None:
+    async def leave_the_round(self, **kwargs):
+        return
+        yield  # pragma: no cover
+
+    if state == "retained-round":
+        # A stop closes the round before it is decided. This one left it open.
+        monkeypatch.setattr(
+            SessionInterruptionCleanup,
+            "close_durable_pending_tool_round_after_interrupt",
+            leave_the_round,
+        )
+
     async def scenario() -> None:
         sessions, tasks, session_id = InMemorySessionStore(), InMemoryTaskStore(), _new_id()
         point = "delegate" if state == "retained-round" else "work"
@@ -755,6 +770,9 @@ def test_recovery_still_refuses_a_changed_agent_when_more_than_a_stop_is_left(st
                 lose=lambda: None,
                 environment="one" if state == "environment" else None,
             )
+        assert ("pending_tool_round" in await sessions.load_checkpoint(session_id)) is (
+            state == "retained-round"
+        )
         status = (await sessions.load(session_id)).status
         app, hook = _app(
             sessions,

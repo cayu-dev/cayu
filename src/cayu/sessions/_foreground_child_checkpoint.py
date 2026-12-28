@@ -284,13 +284,16 @@ def post_action_continuation_for_close(
         # This session is closing its own resolved gate after a delegated child,
         # not closing an action on behalf of an ancestor waiting for this session.
         return None
+    if wait.child_session_id != session.id:
+        # The parent was stopped and now waits on another child. It takes nothing from
+        # this one, which closes its action as any session does.
+        return None
     pending_round = post_action_continuation_round_from_checkpoint(checkpoint)
     if pending_round is None:
         return None
     profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
     if (
-        wait.child_session_id != session.id
-        or wait.child_session_instance_id != session.instance_id
+        wait.child_session_instance_id != session.instance_id
         or wait.parent_effect.session_id != session.parent_session_id
         or profile is None
         or profile.session_id != session.id

@@ -42,7 +42,7 @@ ContinuationRunner = Callable[
 ]
 
 
-async def _has_unsettled_parent_spawn(
+async def has_unsettled_parent_spawn(
     child: Session, parent: Session, *, store: SessionStore
 ) -> bool:
     """Retain delivery before wait persistence; this never authorizes execution."""
@@ -159,7 +159,7 @@ async def deliver_foreground_child_terminal(
             # A child may resolve after observation but before the parent commits
             # its wait. Acknowledge only once its exact original effect settles;
             # otherwise keep the store-backed wakeup eligible across process loss.
-            return not await _has_unsettled_parent_spawn(child, parent, store=store)
+            return not await has_unsettled_parent_spawn(child, parent, store=store)
         if attached.terminal.event_id != event.id:
             return True
         selected = attached.terminal

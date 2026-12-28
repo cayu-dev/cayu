@@ -1953,6 +1953,7 @@ class CayuApp(
             get_registered_environment_for_session=self._get_registered_environment_for_session,
             model_completion_recovery=self._model_completion_recovery,
             user_input_evidence=self._user_input_evidence,
+            interruption_cleanup=self._interruption_cleanup,
             stop_parked_waits=self._stop_parked_waits,
         )
 

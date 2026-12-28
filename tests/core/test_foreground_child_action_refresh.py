@@ -331,10 +331,14 @@ def test_cancelled_refresh_retains_dispatched_write_and_finishes_original_parent
             release.set()
             assert await app.drain_background_interruptions(timeout_s=10)
             await app.recover_persisted_event_side_effects()
-            current = (await store.load_checkpoint("parent"))["foreground_child_wait"]
-            assert current["revision"] == (1 if stop_parent else 2)
-            assert current["parent_effect"] == initial["parent_effect"]
-            if stop_parent:
+            checkpoint = await store.load_checkpoint("parent")
+            if not stop_parent:
+                current = checkpoint["foreground_child_wait"]
+                assert current["revision"] == 2
+                assert current["parent_effect"] == initial["parent_effect"]
+            else:
+                # The stop closed the round, and the late refresh brings no wait back.
+                assert not {"foreground_child_wait", "pending_tool_round"} & {*checkpoint}
                 # The stop's own deferred cleanup may finish while the refresh
                 # owner drains. Freeze its settled state before child completion.
                 settled_parent = await store.load("parent")
@@ -346,7 +350,8 @@ def test_cancelled_refresh_retains_dispatched_write_and_finishes_original_parent
             actions = await store.query_pending_actions(PendingActionQuery(session_id=child.id))
             second = actions.actions[0].input_id
             assert second != first
-            assert current["child_action_id"] == (first if stop_parent else second)
+            if not stop_parent:
+                assert current["child_action_id"] == second
             _ = [
                 event
                 async for event in app.resolve_user_input(

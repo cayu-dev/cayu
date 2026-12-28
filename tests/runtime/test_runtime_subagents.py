@@ -1660,14 +1660,15 @@ def test_subagent_tool_child_cleanup_failure_does_not_mask_parent_interruption()
 
     assert interrupt_events[-1].type == EventType.SESSION_INTERRUPTED
     assert parent_events[-1].type == EventType.SESSION_INTERRUPTED
-    assert not any(message.role == "tool" for message in parent_transcript)
-    cleanup_events = [
+    # The stop closes the round, and the call's result reports the failed cleanup.
+    assert [message.role for message in parent_transcript].count("tool") == 1
+    closed = [
         event
         for event in parent_session_events
-        if event.type is EventType.TOOL_EFFECT_CLEANUP_OBSERVED
+        if event.type in {EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED}
     ]
-    assert len(cleanup_events) == 1
-    artifacts = cleanup_events[0].payload["artifacts"]
+    assert [event.type for event in closed] == [EventType.TOOL_CALL_FAILED]
+    artifacts = closed[0].payload["result"]["artifacts"]
     assert artifacts == [
         {
             "type": "cayu.subagent_cleanup_error.v1",
@@ -1677,13 +1678,5 @@ def test_subagent_tool_child_cleanup_failure_does_not_mask_parent_interruption()
         }
     ]
     assert not any(
-        event.type in {EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED}
-        for event in parent_session_events
+        event.type is EventType.TOOL_EFFECT_OUTCOME_UNKNOWN for event in parent_session_events
     )
-    unknown = [
-        event
-        for event in parent_session_events
-        if event.type is EventType.TOOL_EFFECT_OUTCOME_UNKNOWN
-    ]
-    assert len(unknown) == 1
-    assert unknown[0].payload["tool_call_id"] == "call_subagent"

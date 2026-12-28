@@ -50,6 +50,7 @@ from cayu.runtime._session_finalization import (
     _collect_through_event_type,
     _runtime_interruption_event,
 )
+from cayu.runtime._session_interruption_cleanup import SessionInterruptionCleanup
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import TerminalEvidenceFinalization
 from cayu.runtime._terminal_evidence_reader import TerminalEvidenceReader
@@ -202,6 +203,7 @@ class SessionInterruption:
         ],
         model_completion_recovery: ModelCompletionRecovery,
         user_input_evidence: UserInputRecoveryEvidence,
+        interruption_cleanup: SessionInterruptionCleanup,
         stop_parked_waits: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.session_store = session_store
@@ -221,6 +223,7 @@ class SessionInterruption:
         self._get_registered_environment_for_session = get_registered_environment_for_session
         self._model_completion_recovery = model_completion_recovery
         self._user_input_evidence = user_input_evidence
+        self._interruption_cleanup = interruption_cleanup
         self._stop_parked_waits = stop_parked_waits
 
     async def interrupt_session(
@@ -1243,6 +1246,19 @@ class SessionInterruption:
                                 "Offline interruption changed its frozen execution profile."
                             )
                         terminal_profile = invocation_context.profile
+                    if interrupted_foreground_wait is not None:
+                        # No run is left to close the round that waited on the subagent.
+                        await self._session_finalization.activate_latest_open_interaction(
+                            session.id
+                        )
+                        async for _closed in self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
+                            session=session,
+                            registered_agent=registered_agent,
+                            registered_environment=registered_environment,
+                            execution_profile=terminal_profile,
+                            invocation_context=invocation_context,
+                        ):
+                            pass
                     async for (
                         decided_event
                     ) in self._session_finalization.handle_session_interrupted(

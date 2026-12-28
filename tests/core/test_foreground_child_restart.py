@@ -417,17 +417,12 @@ async def _worker(path: str, action: str, phase: str) -> None:
         await store.close()
         return
     if phase == "resolve-stopped-parent":
-        parent_events = await store.load_events("parent")
-        if any(event.type == "interaction.interrupted" for event in parent_events):
-            with pytest.raises(RuntimeError, match="no authoritative open interaction"):
-                await _recover_after_owner_expiry(
-                    app,
-                    IncompleteSessionRecoveryRequest(session_id="parent", inactive_for_seconds=0),
-                )
-        else:
-            await _recover_after_owner_expiry(
-                app, IncompleteSessionRecoveryRequest(session_id="parent", inactive_for_seconds=0)
-            )
+        await _recover_after_owner_expiry(
+            app, IncompleteSessionRecoveryRequest(session_id="parent", inactive_for_seconds=0)
+        )
+        assert not {"foreground_child_wait", "pending_tool_round"} & {
+            *(await store.load_checkpoint("parent"))
+        }
         assert provider.requests == []
     if phase in {"reconstruct-pause", "reconstruct-running"}:
         await _recover_after_owner_expiry(

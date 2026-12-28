@@ -1574,6 +1574,8 @@ async def _subagent_may_sleep(app: CayuApp, session: Session) -> bool:
     carried out, whose own continuation keeps the authority it was resolved with.
     """
 
+    from cayu.runtime._foreground_child_continuation import has_unsettled_parent_spawn
+
     top: Session = session
     gated = False
     for _ in range(MAX_FOREGROUND_CHAIN_DEPTH):
@@ -1585,7 +1587,11 @@ async def _subagent_may_sleep(app: CayuApp, session: Session) -> bool:
         ):
             break
         parent = await app.session_store.load(top.parent_session_id)
-        if parent is None:
+        if parent is None or not await has_unsettled_parent_spawn(
+            top, parent, store=app.session_store
+        ):
+            # A stopped parent took nothing more from this subagent. What it does since
+            # then, and the task it does it under, hold nothing here.
             break
         checkpoint = await app.session_store.load_checkpoint(parent.id) or {}
         gated = gated or any(

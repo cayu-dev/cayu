@@ -726,8 +726,7 @@ def test_a_stop_inside_a_child_pause_write_does_not_depend_on_the_consumer(
                 [stopped] = await asyncio.gather(*stops, return_exceptions=True)
             records = await sessions.query_events(EventQuery(session_id="s_parent", limit=500))
             return {
-                "yielded_unknown_outcome": EventType.TOOL_EFFECT_OUTCOME_UNKNOWN
-                in [event.type for event in read],
+                "yielded_closed_call": EventType.TOOL_CALL_FAILED in [event.type for event in read],
                 "stop": [event.type for event in stopped]
                 if isinstance(stopped, list)
                 else repr(stopped),
@@ -739,7 +738,7 @@ def test_a_stop_inside_a_child_pause_write_does_not_depend_on_the_consumer(
 
     async def scenario() -> None:
         plain = await stop()
-        assert plain["yielded_unknown_outcome"] and not plain["still_publishing"]
+        assert plain["yielded_closed_call"] and not plain["still_publishing"]
         assert plain["stop"] == [EventType.SESSION_INTERRUPTED]
         assert plain["events"].count(EventType.TURN_COMPLETED) == 1
         assert await stop(**consumer) == plain

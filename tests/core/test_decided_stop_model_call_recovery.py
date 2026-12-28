@@ -763,7 +763,12 @@ def test_recovering_a_stop_of_a_paused_session_ends_no_second_turn(kind, entry, 
             if lost:
                 checkpoint = await world.sessions.load_checkpoint(session_id)
                 assert invocation_terminal_decision_from_checkpoint(checkpoint) is not None
-                assert await _events(world, session_id) == paused
+                stored = await _events(world, session_id)
+                assert stored[: len(paused)] == paused
+                # A wait for a subagent has its round closed before the stop is decided.
+                assert [name for name, _ in stored[len(paused) :]] == (
+                    [EventType.TOOL_CALL_FAILED] if kind == "child" else []
+                )
                 world.hours += 1
                 app, _, _ = _app(world, point="pause", provider=_PausingProvider())
                 if entry == "recover_incomplete_session":

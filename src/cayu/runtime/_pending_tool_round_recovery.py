@@ -73,6 +73,13 @@ from cayu.runtime._environment_lifecycle import (
 from cayu.runtime._event_writer import (
     RuntimeEventWriter,
 )
+from cayu.runtime._foreground_child_stop import (
+    checkpoint_with_round_of_accepted_gate,
+    drop_selected_child_terminal,
+    stop_ends_round,
+    stop_settled_the_wait,
+    stopped_child_calls,
+)
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
 from cayu.runtime._fork_refusals import (
     FORK_ALLOWANCE_REFUSAL,
@@ -126,12 +133,20 @@ from cayu.runtime._tool_round_staging import (
     _redactor_for_tool_calls,
     _tool_terminal_payload_limits,
 )
+from cayu.runtime._unreplayable_tool_round import (
+    checkpoint_without_pending_tool_round,
+    retain_abandoned_unreplayable_tool_round,
+)
 from cayu.runtime._workspace_observation_recovery import WorkspaceObservationRecovery
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
+from cayu.sessions._foreground_child_checkpoint import (
+    FOREGROUND_CHILD_WAIT_KEY,
+    foreground_child_state_from_checkpoint,
+)
 from cayu.sessions._invocation_lifecycle import (
     AdmittedInvocationBinding,
 )
@@ -141,6 +156,7 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
 )
 from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.pending_actions import pending_action_evidence_round_from_checkpoint
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import (
     Session,
@@ -390,10 +406,23 @@ class PendingToolRoundRecovery:
         )
         for event in workspace_events:
             yield event
+        child_calls = (
+            await stopped_child_calls(
+                self._session_store,
+                session=request.session,
+                checkpoint=source_checkpoint,
+                pending_round=pending_round,
+                registered_agent=request.registered_agent,
+            )
+            if await stop_ends_round(self._session_store, request.session, source_checkpoint)
+            else {}
+        )
         if await ToolEffectStateOwner(self._session_store).preserve_unresolved(
             request.session,
             tool_round_id=tool_round_identity.tool_round_id,
-            tool_call_ids=tuple(call.id for call in pending_tool_calls),
+            tool_call_ids=tuple(
+                call.id for call in pending_tool_calls if call.id not in child_calls
+            ),
         ):
             from cayu.runtime._tool_effect_diagnostics import persist_cleanup_diagnostics
 
@@ -480,13 +509,21 @@ class PendingToolRoundRecovery:
             registered_agent=request.registered_agent,
             registered_environment=request.registered_environment,
         )
+        cancellation_artifacts = request.cancellation_artifacts
+        child_artifacts = dict(request.cancellation_artifacts_by_id or {})
+        if child_calls:
+            await drop_selected_child_terminal(self._session_store, request.session.id)
+            if request.cancellation_artifacts_by_id is None and cancellation_artifacts:
+                # A subagent runs alone, so what the cancellation left belongs to its call.
+                child_artifacts[next(iter(child_calls))] = cancellation_artifacts
+                cancellation_artifacts = None
         interrupted_results = _interrupted_tool_round_results(
-            tool_calls=pending_tool_calls,
+            tool_calls=[call for call in pending_tool_calls if call.id not in child_calls],
             completed_outcomes=list(recorded_outcomes.values()),
             tool_round_identity=tool_round_identity,
             registered_agent=request.registered_agent,
             isolated_dispatched_ids=isolated_dispatched_ids,
-            cancellation_artifacts=request.cancellation_artifacts,
+            cancellation_artifacts=cancellation_artifacts,
             cancellation_artifacts_by_id=request.cancellation_artifacts_by_id,
         )
         interrupted_results = await self.reattach_subagent_children_in_outcomes(
@@ -496,6 +533,21 @@ class PendingToolRoundRecovery:
             outcomes=interrupted_results,
             source_checkpoint=source_checkpoint,
         )
+        interrupted_results.extend(
+            runtime_records.ToolCallOutcome(
+                call=call,
+                result=child_calls[call.id].result.model_copy(
+                    update={
+                        "artifacts": [
+                            *child_calls[call.id].result.artifacts,
+                            *child_artifacts.get(call.id, ()),
+                        ]
+                    }
+                ),
+            )
+            for call in pending_tool_calls
+            if call.id in child_calls
+        )
         cancellation_redactors = request.cancellation_redactors_by_id or {}
         interrupted_results = [
             tool_results.redact_runtime_owned_tool_call_outcomes(
@@ -504,7 +556,7 @@ class PendingToolRoundRecovery:
             )[0]
             for outcome in interrupted_results
         ]
-        async for event in self._publish_recovered_tool_outcomes(
+        published = self._publish_recovered_tool_outcomes(
             owner=owner,
             registered_agent=request.registered_agent,
             registered_environment=request.registered_environment,
@@ -519,7 +571,129 @@ class PendingToolRoundRecovery:
             execution_profile=request.execution_profile,
             invocation_context=request.invocation_context,
             interrupted=True,
+            confirmed_native_effect_records={
+                call_id: child_call.effect for call_id, child_call in child_calls.items()
+            },
+            finished_call_ids=frozenset(
+                call_id for call_id, child_call in child_calls.items() if child_call.finished
+            ),
+        )
+        try:
+            async for event in published:
+                yield event
+        except tool_round_recovery.UnsafeToolRoundContinuationError:
+            if not child_calls:
+                raise
+            # The round's message may hold a secret that a lost run resolved, so nothing can
+            # publish it. The stop still ends the wait, and the evidence is archived.
+            await self._archive_stopped_child_round(request.session, pending_round)
+            await self._deferred_input.materialize_if_present(request.session.id)
+
+    async def _archive_stopped_child_round(
+        self, session: Session, pending_round: pending_rounds.PendingToolRound
+    ) -> None:
+        def archive(current: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any]:
+            copied, durable_round = checkpoint_without_pending_tool_round(
+                current, checkpoint, pending_round, redactor=self._secret_redactor
+            )
+            copied.pop(FOREGROUND_CHILD_WAIT_KEY, None)
+            return retain_abandoned_unreplayable_tool_round(copied, durable_round)
+
+        await self._session_store.transform_checkpoint(session.id, archive)
+
+    async def close_round_a_stop_ended(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        execution_profile: ExecutionProfileIdentity | None = None,
+        invocation_context: InvocationContext | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Close the round that a stop ended, below the gate it was answered at.
+
+        While the stop is being finished this is for a round that holds a subagent; its
+        owner closes any other. Once the interaction has ended it is for every round. A
+        round with a call whose outside effect is unknown stays open.
+        """
+
+        checkpoint = await self._session_store.load_checkpoint(session.id)
+        if not await stop_ends_round(self._session_store, session, checkpoint):
+            return
+        pending_round = pending_action_evidence_round_from_checkpoint(checkpoint)
+        if pending_round is None:
+            if session.status is SessionStatus.INTERRUPTED:
+                # Only the message held behind the closed round is left.
+                await self._deferred_input.materialize_if_present(session.id)
+            return
+        if (
+            session.status is not SessionStatus.INTERRUPTED
+            and not await stop_settled_the_wait(
+                self._session_store, session, checkpoint, pending_round
+            )
+            and not await stopped_child_calls(
+                self._session_store,
+                session=session,
+                checkpoint=checkpoint,
+                pending_round=pending_round,
+                registered_agent=registered_agent,
+            )
         ):
+            return
+        await self._session_store.transform_checkpoint(
+            session.id,
+            lambda current_session, current: checkpoint_with_round_of_accepted_gate(
+                current or {}, session=current_session, redactor=self._secret_redactor
+            ),
+        )
+        async for event in self.close_open_tool_round(
+            session=session,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+            execution_profile=execution_profile,
+            invocation_context=invocation_context,
+        ):
+            yield event
+
+    async def close_open_tool_round(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        execution_profile: ExecutionProfileIdentity | None = None,
+        invocation_context: InvocationContext | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Close the session's open round, if it has one, from what is stored.
+
+        A round whose approval still waits stays open, because the answer needs it. A
+        stop retires that approval before it closes the round.
+        """
+
+        checkpoint, pending_round = await pending_round_reader.load_pending_tool_round(
+            self._session_store,
+            session.id,
+        )
+        if (
+            pending_round is None
+            or pending_approval_reader.pending_approval_from_checkpoint(checkpoint) is not None
+        ):
+            return
+        messages = await self._session_store.load_transcript(session.id)
+        request = InterruptedToolRoundRequest(
+            session=session,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+            messages=messages,
+            tool_calls=tool_round_recovery.pending_round_tool_calls(pending_round),
+            tool_outcomes=[],
+            tool_round_identity=pending_rounds.pending_tool_round_identity(pending_round),
+            cancellation_artifacts=None,
+            cancellation_artifacts_by_id=None,
+            execution_profile=execution_profile,
+            invocation_context=invocation_context,
+        )
+        async for event in self.close_interrupted_tool_round(request):
             yield event
 
     async def has_recoverable_durable_tool_result(
@@ -2135,6 +2309,7 @@ class PendingToolRoundRecovery:
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
         simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
         limit_applies: bool = False,
+        finished_call_ids: frozenset[str] = frozenset(),
     ) -> AsyncGenerator[Event, None]:
         """Supply recovery collaborators to the durable round publication owner."""
         async with contextlib.aclosing(
@@ -2164,6 +2339,7 @@ class PendingToolRoundRecovery:
                 confirmed_native_effect_records=confirmed_native_effect_records,
                 simulated_terminals=simulated_terminals,
                 limit_applies=limit_applies,
+                finished_call_ids=finished_call_ids,
             )
         ) as events:
             async for event in events:
@@ -2419,10 +2595,6 @@ class PendingToolRoundRecovery:
             raise ForegroundSubagentRecoveryRequired(
                 child_session_id=child.id, tool_round_id=tool_round_id, tool_call_id=tool_call_id
             )
-        from cayu.sessions._foreground_child_checkpoint import (
-            foreground_child_state_from_checkpoint,
-        )
-
         wait, selected = foreground_child_state_from_checkpoint(parent_checkpoint)
         if wait is not None and wait.parent_effect.idempotency_key == idempotency_key:
             if selected is None:

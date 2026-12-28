@@ -122,6 +122,7 @@ from cayu.sessions._invocation_scope import (
 )
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
 from cayu.sessions._tool_call_proposal_record import session_tool_call_proposal
+from cayu.sessions._tool_effect_intent import ToolEffectIntent
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import (
     Session,
@@ -1380,11 +1381,14 @@ class DurableToolRound:
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
         simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
         limit_applies: bool = False,
+        finished_call_ids: frozenset[str] = frozenset(),
     ) -> AsyncGenerator[Event, None]:
         """Publish safe staged outcomes and synthesized results without replaying tools.
 
         ``limit_applies`` says the session's fork has a tool-call limit now, so
         the plan's refusals at it are answered as the live path answers them.
+        ``finished_call_ids`` names calls of an interrupted round that end with a
+        finished subagent's own result.
         """
 
         session = self._session
@@ -1492,12 +1496,15 @@ class DurableToolRound:
                     if pending_call.tool_name in session_simulated_tools(session)
                     else None
                 )
+                child_effect = (confirmed_native_effect_records or {}).get(outcome.call.id)
                 interrupted_event = _interrupted_tool_call_event(
                     session=session,
                     registered_agent=registered_agent,
                     registered_environment=registered_environment,
                     tool_call_outcome=outcome,
                     tool_round_identity=pending_rounds.pending_tool_round_identity(pending_round),
+                    effect_intent=None if child_effect is None else child_effect.intent,
+                    finished=outcome.call.id in finished_call_ids,
                 )
                 if simulated is not None:
                     interrupted_event = interrupted_event.model_copy(
@@ -2382,8 +2389,15 @@ def _interrupted_tool_call_event(
     registered_environment: runtime_records.RegisteredEnvironment | None,
     tool_call_outcome: runtime_records.ToolCallOutcome,
     tool_round_identity: ToolRoundIdentity,
+    effect_intent: ToolEffectIntent | None = None,
+    finished: bool = False,
 ) -> Event:
-    """Build the terminal event paired with the canonical interrupted result."""
+    """Build the terminal event paired with the canonical interrupted result.
+
+    ``effect_intent`` is the dispatched call this event settles. The event then names the
+    gate the call ran under, as the call's start did. A call ``finished`` before the stop
+    is marked as any other recovered result is, and not as interrupted.
+    """
 
     structured = dict(tool_call_outcome.result.structured or {})
     terminal_controls = tool_terminal_controls.runtime_terminal_controls(structured)
@@ -2405,7 +2419,24 @@ def _interrupted_tool_call_event(
                 tool_round_id=tool_round_identity.tool_round_id,
                 tool_call_id=tool_call_outcome.call.id,
             ),
-            "interrupted": True,
+            **(
+                {}
+                if effect_intent is None
+                else {
+                    "idempotency_key": effect_intent.idempotency_key,
+                    **(
+                        {}
+                        if effect_intent.approval_id is None
+                        else {"approval_id": effect_intent.approval_id}
+                    ),
+                    **(
+                        {}
+                        if effect_intent.pause_id is None
+                        else {"input_id": effect_intent.pause_id}
+                    ),
+                }
+            ),
+            **({"recovered": True} if finished else {"interrupted": True}),
             "result": tool_call_outcome.result.model_dump(),
             **terminal_controls,
             **copy_tool_round_identity(tool_round_identity).payload(),

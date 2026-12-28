@@ -24,7 +24,6 @@ from tests.core.test_sleep_until_children import (
 
 from cayu import Message, RunRequest
 from cayu.events import EventType
-from cayu.sessions._foreground_child_checkpoint import foreground_child_state_from_checkpoint
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import InterruptSessionRequest
@@ -733,7 +732,6 @@ def test_cancelling_a_nested_chain_stops_every_waiting_call() -> None:
 
 def test_cancelling_after_the_middle_ended_still_stops_the_tasks_own_call(monkeypatch) -> None:
     from cayu.sessions.pending_action_contracts import PendingActionQuery
-    from cayu.sessions.records import PendingActionKind
 
     async def scenario() -> None:
         clock, sessions, tasks = _clocked_stores("memory", None, None)
@@ -764,13 +762,13 @@ def test_cancelling_after_the_middle_ended_still_stops_the_tasks_own_call(monkey
             assert attempt.result == {"outcome": "closed"}
             assert (await sessions.load(top)).status is SessionStatus.INTERRUPTED
             assert await _model_calls(sessions, top) == 1
-            # Nothing is left waiting on the chain: the task's own call was stopped. As
-            # whenever a call waiting on a subagent is stopped, the subagent call's
-            # unsettled outcome is left for a person to settle.
+            # Nothing is left waiting on the chain: the task's own call was stopped, and
+            # its round closed with it.
             pending = await sessions.query_pending_actions(PendingActionQuery(session_id=top))
-            assert [action.kind for action in pending.actions] == [
-                PendingActionKind.MANUAL_RECOVERY
-            ]
+            assert not pending.actions
+            assert not {"foreground_child_wait", "pending_tool_round"} & {
+                *(await sessions.load_checkpoint(top))
+            }
         finally:
             await app.aclose()
 
@@ -805,8 +803,10 @@ def test_a_chain_whose_task_ended_after_its_attempt_died_is_stopped_by_reconcili
             assert (await sessions.load_checkpoint(top)).get("foreground_child_wait") is not None
 
             await session_wakes.reconcile_session_wakes(app)
-            wait, _ = foreground_child_state_from_checkpoint(await sessions.load_checkpoint(top))
-            assert wait is not None and await session_wakes._call_closed(app, wait)
+            assert (await sessions.load(top)).status is SessionStatus.INTERRUPTED
+            assert not {"foreground_child_wait", "pending_tool_round"} & {
+                *(await sessions.load_checkpoint(top))
+            }
             assert await _model_calls(sessions, top) == 1
         finally:
             await app.aclose()

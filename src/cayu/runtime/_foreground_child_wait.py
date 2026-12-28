@@ -218,7 +218,11 @@ async def retain_foreground_child_wait(
     )
 
 
-async def _load_matching_foreground_child(
+class ForegroundChildSpawnConflict(RuntimeError):
+    """The session under a call's spawn identity is not the subagent the call started."""
+
+
+async def load_matching_foreground_child(
     store: SessionStore,
     *,
     parent: Session,
@@ -251,7 +255,7 @@ async def _load_matching_foreground_child(
         arguments=arguments,
         require_fingerprint=True,
     ):
-        raise RuntimeError("Foreground wait has conflicting child spawn evidence.")
+        raise ForegroundChildSpawnConflict("Foreground wait has conflicting child spawn evidence.")
     return child
 
 
@@ -297,6 +301,28 @@ async def foreground_child_finished(store: SessionStore, child: Session) -> bool
     )
 
 
+async def foreground_child_has_ended(store: SessionStore, child: Session) -> bool:
+    """Whether a foreground child's outcome is durable, released or not.
+
+    A stopped parent takes no lock on its child, so a child that changes meanwhile has
+    not ended for it.
+    """
+
+    if child.status not in FOREGROUND_CHILD_TERMINAL_STATUSES:
+        return False
+    checkpoint = await store.load_checkpoint(child.id)
+    if await owned_delegated_wait(
+        store, child=child, checkpoint=checkpoint
+    ) is not None or _awaits_pending_action(child, checkpoint):
+        return False
+    outcome = await store.summarize_outcome(child.id)
+    return (
+        outcome.terminal_event is not None
+        and outcome.terminal_event.event.type == f"session.{child.status.value}"
+        and await store.load(child.id) == child
+    )
+
+
 async def project_current_foreground_child_result(
     store: SessionStore,
     *,
@@ -306,7 +332,7 @@ async def project_current_foreground_child_result(
     arguments: dict[str, Any],
 ) -> ToolResult | None:
     """Refresh a settled child projection before the live result is sealed."""
-    child = await _load_matching_foreground_child(
+    child = await load_matching_foreground_child(
         store, parent=parent, intent=intent, matcher=matcher, arguments=arguments
     )
     if child is None:
@@ -363,7 +389,7 @@ async def observe_foreground_child_wait(
     arguments: dict[str, Any],
 ) -> foreground_checkpoint.ForegroundChildWait | None:
     """Observe an authenticated human pause; the parent owner fences its commit."""
-    child = await _load_matching_foreground_child(
+    child = await load_matching_foreground_child(
         store, parent=parent, intent=intent, matcher=matcher, arguments=arguments
     )
     if child is None:

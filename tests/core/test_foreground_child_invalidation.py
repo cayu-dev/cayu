@@ -16,7 +16,10 @@ from cayu.sessions.event_delivery import PersistedEventSideEffectStatus
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.queries import SessionQuery
 from cayu.sessions.records import SessionStatus
-from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+)
 from cayu.sessions.requests import InterruptSessionRequest, RunRequest
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
@@ -192,10 +195,10 @@ def test_parent_interruption_prevents_late_child_action_from_resurrecting_parent
             assert (
                 delivery is not None and delivery.status is PersistedEventSideEffectStatus.DELIVERED
             )
-            with pytest.raises(RuntimeError, match="no authoritative open interaction"):
-                await app.recover_incomplete_session(
-                    IncompleteSessionRecoveryRequest(session_id="parent", inactive_for_seconds=0)
-                )
+            recovered = await app.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id="parent", inactive_for_seconds=0)
+            )
+            assert recovered.actions == (IncompleteSessionRecoveryAction.SKIPPED_TERMINAL,)
             parent = await store.load("parent")
             assert parent is not None and parent.status is SessionStatus.INTERRUPTED
             assert len(provider.requests) == 3

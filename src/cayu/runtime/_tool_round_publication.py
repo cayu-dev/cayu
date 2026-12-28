@@ -759,12 +759,24 @@ def _validate_lifecycle_event_identity(
         raise ValueError("Tool-round durable event has a conflicting environment identity.")
     if event.tool_name != tool_name:
         raise ValueError(f"Tool call {tool_call_id} durable event has a conflicting tool name.")
-    expected_idempotency_key = tool_execution.tool_idempotency_key(
-        session_id=session_id,
-        tool_round_id=pending_round.tool_round_id,
-        tool_call_id=tool_call_id,
-    )
-    if event.payload.get("idempotency_key") != expected_idempotency_key:
+    # A call that ran under an answered gate has that gate in its key, and its events name
+    # the gate. A stop closes such a round here, after it retired the gate.
+    expected_idempotency_keys = {
+        tool_execution.tool_idempotency_key(
+            session_id=session_id,
+            tool_round_id=pending_round.tool_round_id,
+            tool_call_id=tool_call_id,
+            **gate,
+        )
+        for gate in (
+            {},
+            {
+                "approval_id": event.payload.get("approval_id"),
+                "pause_id": event.payload.get("input_id"),
+            },
+        )
+    }
+    if event.payload.get("idempotency_key") not in expected_idempotency_keys:
         raise ValueError(
             f"Tool call {tool_call_id} durable event has a conflicting idempotency key."
         )
