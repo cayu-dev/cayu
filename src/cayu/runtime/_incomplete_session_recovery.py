@@ -82,6 +82,7 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, resource_recovery
 from cayu.runtime import _approval_support as approval_support
+from cayu.runtime import _owed_copy_back
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
@@ -1772,6 +1773,9 @@ class IncompleteSessionRecovery:
                 reloaded = await self._session_store.load(session.id)
             except Exception:
                 reloaded = None
+            way_on = await _owed_copy_back.way_on_after_failed_recovery(
+                self._session_store, session.id
+            )
             return IncompleteSessionRecoveryResult(
                 session_id=session.id,
                 previous_status=session.status,
@@ -1779,7 +1783,8 @@ class IncompleteSessionRecovery:
                 actions=(IncompleteSessionRecoveryAction.FAILED,),
                 message=bound_diagnostic_text(
                     f"Recovery failed: {diagnostic.error_type}: {diagnostic.message}"
-                ),
+                )
+                + (f" {way_on}" if way_on else ""),
             )
 
     @resource_recovery
@@ -4896,6 +4901,12 @@ class IncompleteSessionRecovery:
             )
         except BaseException as exc:
             authoritative_error = exc
+            if isinstance(exc, Exception) and (
+                way_on := await _owed_copy_back.way_on_after_failed_recovery(
+                    self._session_store, session.id
+                )
+            ):
+                exc.add_note(way_on)
             raise
         finally:
             if authoritative_error is not None:
@@ -6854,9 +6865,17 @@ class IncompleteSessionRecovery:
         if completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in (
             checkpoint or {}
         ):
+            if not _owed_copy_back.still_has_files_to_copy(
+                completion_finalization.pending_completion_finalization_from_checkpoint(checkpoint)
+            ):
+                raise SessionStatusConflict(
+                    "Session still has to finish the cleanup of its last turn; recover it first "
+                    "(recover_incomplete_session), then close it."
+                )
             raise SessionStatusConflict(
                 "Session still has to copy its workspace back; recover it first "
-                "(recover_incomplete_session), then close it."
+                "(recover_incomplete_session), then close it. "
+                + _owed_copy_back.GO_ON_WITHOUT_FILES
             )
 
     async def close_waiting_session(

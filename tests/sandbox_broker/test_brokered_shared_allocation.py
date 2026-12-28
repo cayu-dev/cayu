@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from tests.core.test_human_review import identity
 from tests.sandbox_broker.test_brokered_sandbox import _factory, _project
 
+import cayu.environments.bindings as bindings
 from cayu import AgentSpec, CayuApp, EventType
 from cayu.environments import EnvironmentSpec
 from cayu.evals import ScriptedModelProvider
@@ -163,8 +164,9 @@ class _ResumablePlanThenSolve(WorkflowBase):
         yield await ctx.completed()
 
 
-def test_a_resumed_run_gets_a_new_brokered_sandbox_and_recovery_destroys_the_old(
-    tmp_path: Path,
+@pytest.mark.parametrize("first_worker", ["died", "was-only-slow"])
+def test_a_resumed_run_gets_a_new_brokered_sandbox_and_the_old_is_destroyed(
+    tmp_path: Path, first_worker: str
 ) -> None:
     source = _project(tmp_path)
     broker = FakeBroker(tmp_path / "cloud")
@@ -205,10 +207,14 @@ def test_a_resumed_run_gets_a_new_brokered_sandbox_and_recovery_destroys_the_old
             # The process dies: its lease keeper stops renewing, and nothing it
             # held in memory is released.
             registry = first._environment_lifecycle.shared_allocations
-            for entry in tuple(registry._live.values()):
+            (entry,) = registry._live.values()
+            if first_worker == "died":
                 await entry.runner.lease_keeper.stop()
                 registry._forget(entry)
-            registry._live.clear()
+                registry._live.clear()
+            else:
+                # The resumed run is another process, with reservations of its own.
+                bindings._SYNC_RESOURCE_OWNERS.clear()
             (old,) = broker.live()
             second = app(_call("solve"), _done())
             resumed = _ResumablePlanThenSolve(second, crash_after_plan=False)
@@ -216,6 +222,10 @@ def test_a_resumed_run_gets_a_new_brokered_sandbox_and_recovery_destroys_the_old
             assert events[-1].type == EventType.WORKFLOW_COMPLETED, events[-1].payload
             # The old sandbox can't be reattached; it is left behind as an orphan.
             assert [sandbox.id for sandbox in broker.live()] == [old.id]
+            if first_worker == "was-only-slow":
+                # Its release would copy the plan back over what the run has published since.
+                await registry._release(entry, "completed")
+                return old.id, None
             page = await second.recover_incomplete_sessions(
                 IncompleteSessionsRecoveryRequest(statuses={SessionStatus.COMPLETED})
             )
@@ -232,8 +242,10 @@ def test_a_resumed_run_gets_a_new_brokered_sandbox_and_recovery_destroys_the_old
     assert not (source / "plan.md").exists()
     assert (source / "solution.py").read_bytes() == b"def add(a, b):\n    return a + b\n"
     assert second_sandbox.status == "destroyed" and second_sandbox.destroy_reason == "requested"
-    # Recovery destroyed the old one through the factory, before its lease lapsed.
-    (run,) = [result for result in page.results if result.session_id == "run-1"]
-    assert IncompleteSessionRecoveryAction.REAPED_ALLOCATION in run.actions
+    # Recovery destroyed the old one through the factory, before its lease lapsed. A worker
+    # that still had it did so itself.
+    if page is not None:
+        (run,) = [result for result in page.results if result.session_id == "run-1"]
+        assert IncompleteSessionRecoveryAction.REAPED_ALLOCATION in run.actions
     assert first_sandbox.status == "destroyed" and first_sandbox.destroy_reason == "requested"
     assert broker.live() == []

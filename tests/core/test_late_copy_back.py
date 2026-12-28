@@ -6,14 +6,17 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.core.late_copy_back_support import MARKER, Gate, Worker
 
 import cayu.environments.bindings as bindings
 from cayu import EventType, Message, RunRequest, SessionStatus
-from cayu.runtime import _copy_back_claim
+from cayu.runtime import _copy_back_claim, _owed_copy_back
+from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
 from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.records import SessionStatusConflict
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
@@ -477,3 +480,35 @@ def test_late_copy_back_from_another_process(workers):
         await second.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("left", "files"),
+    [
+        ({}, True),
+        ({"disposal_state": {"container": "one"}}, False),
+        ({"copy_back_ended": "saved"}, False),
+    ],
+    ids=["files", "disposal", "task"],
+)
+def test_only_a_session_that_owes_files_is_told_to_go_on_without_them(left, files):
+    marker = {
+        "version": 1,
+        "outcome": "completed",
+        "environment_name": "sandbox",
+        "binding_generation_id": "generation",
+        "execution_profile_fingerprint": "fingerprint",
+        "binding_state": {},
+        **left,
+    }
+    checkpoint = {MARKER: marker}
+
+    async def load_checkpoint(_session_id):
+        return checkpoint
+
+    store = SimpleNamespace(load_checkpoint=load_checkpoint)
+    way_on = asyncio.run(_owed_copy_back.way_on_after_failed_recovery(store, "session"))
+    assert ("ForkSessionRequest" in way_on) is files
+    with pytest.raises(SessionStatusConflict, match="recover it first") as refused:
+        IncompleteSessionRecovery._require_no_owed_copy_back(checkpoint)
+    assert ("ForkSessionRequest" in str(refused.value)) is files

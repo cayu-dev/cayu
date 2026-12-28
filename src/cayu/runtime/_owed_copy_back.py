@@ -31,6 +31,7 @@ from cayu.sessions._completion_finalization import (
     fails_its_task,
     pending_completion_finalization_from_checkpoint,
     same_completion_marker,
+    settled_by_ended_marker,
 )
 from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalOutcome,
@@ -51,6 +52,37 @@ if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
 
 logger = logging.getLogger(__name__)
+
+GO_ON_WITHOUT_FILES = (
+    "If its sandbox is gone for good, go on without those files by forking the session at the "
+    "end of its transcript without its checkpoint (ForkSessionRequest(copy_checkpoint=False, "
+    "transcript_cursor=...))."
+)
+
+
+def still_has_files_to_copy(marker: dict[str, Any] | None) -> bool:
+    """Whether recovering ``marker`` copies files, and doesn't only finish what comes after."""
+
+    return (
+        marker is not None
+        and settled_by_ended_marker(marker) is None
+        # Stored once only the sandbox is left to dispose of.
+        and marker.get("disposal_state") is None
+    )
+
+
+async def way_on_after_failed_recovery(store: SessionStore, session_id: str) -> str:
+    """What to add to a failed recovery's error while the session still owes its files."""
+
+    try:
+        marker = pending_completion_finalization_from_checkpoint(
+            await store.load_checkpoint(session_id)
+        )
+    except Exception:
+        return ""  # The failure itself is what has to be reported.
+    if not still_has_files_to_copy(marker):
+        return ""
+    return f"The session still has to copy its workspace back. {GO_ON_WITHOUT_FILES}"
 
 
 async def completed_turn_marker(

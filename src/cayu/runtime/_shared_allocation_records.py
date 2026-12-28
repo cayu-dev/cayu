@@ -67,6 +67,9 @@ _LOGGER = logging.getLogger(__name__)
 
 RecordState = Literal["creating", "created", "live", "reaping"]
 _STATES = frozenset({"creating", "created", "live", "reaping"})
+# Only the current allocation of a scope may be copied back. One that a newer attempt replaced
+# (an orphan) is still its holder's to dispose of; a lost one is somebody else's.
+AllocationStanding = Literal["current", "replaced", "lost"]
 # How many step sessions a record remembers having copied back after their step.
 MAX_COPIED_BACK_SESSIONS = 64
 
@@ -797,15 +800,37 @@ class SharedAllocationRecords:
     ) -> bool:
         """Whether one of ``attempts`` still holds the allocation (as a record or an orphan)."""
 
+        return await self.standing(owner_session_id, allocation_session_id, attempts) != "lost"
+
+    async def standing(
+        self, owner_session_id: str, allocation_session_id: str, attempts: Collection[str]
+    ) -> AllocationStanding:
+        """What one of ``attempts`` may still do with the allocation."""
+
         snapshot = await self.load(owner_session_id)
         if snapshot is None:
-            return False
-        return any(
-            record.allocation_session_id == allocation_session_id
-            and record.attempt_id in attempts
-            and record.state != "reaping"
-            for record in snapshot.all()
-        )
+            return "lost"
+
+        def held(record: SharedAllocationRecord) -> bool:
+            return (
+                record.allocation_session_id == allocation_session_id
+                and record.attempt_id in attempts
+                and record.state != "reaping"
+            )
+
+        if any(map(held, snapshot.records.values())):
+            return "current"
+        return "replaced" if any(map(held, snapshot.orphans.values())) else "lost"
+
+    async def require_current(self, record_id: str, record: SharedAllocationRecord) -> None:
+        """Raise unless ``record`` is still what its scope uses, so its files may be published."""
+
+        snapshot = await self.load(record.owner_session_id)
+        if snapshot is None or not record.same_claim(snapshot.records.get(record_id)):
+            raise SharedAllocationClaimLost(
+                "A newer attempt of the run replaced the shared allocation of environment "
+                f"{record.environment_name!r}, so its files aren't copied back."
+            )
 
     async def remove(
         self, owner_session_id: str, allocation_session_id: str, attempts: Collection[str]

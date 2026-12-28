@@ -45,6 +45,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments._finalization_disposal import finalization_disposal_checkpoint
 from cayu.environments.factory import EnvironmentFactoryOperation, EnvironmentFactoryRequest
 from cayu.environments.shared_allocations import (
@@ -318,7 +319,8 @@ async def _settle_retained(
     coding, when the copy-back succeeded but container removal didn't) keeps
     its finalization state and its process-local workspace reservations. Only
     finalizing that same bound workspace again settles both, so it is retried
-    here, with the outcome it was finalized with, before anything else.
+    here, with the outcome it was finalized with, before anything else. If a newer
+    attempt replaced the allocation since, only the binding's state is let go of.
     """
 
     retained = _retained(registry).get(allocation_id)
@@ -327,6 +329,9 @@ async def _settle_retained(
     binding, bound = retained
     await _finalize(records, record_id, hold, binding, bound)
     _retained(registry).pop(allocation_id, None)
+    if record_id is None:
+        # Nothing was copied back, and the binding may have left the sandbox: discard it.
+        return None
     return (
         f"Finished the copy-back and disposal of the shared allocation of environment "
         f"{hold.record.environment_name!r} that an earlier release in this process left "
@@ -345,10 +350,21 @@ async def _finalize(
         if record_id is not None:
             hold.record = await records.update(record_id, hold.record, disposal_state=state)
 
+    async def require_current() -> None:
+        if record_id is None:
+            # An orphan: only what an earlier release left to dispose of is finished.
+            raise CopyBackSettled("A newer attempt of the run replaced this allocation.")
+        # The lease only says that nobody else disposes of it. A resumed run doesn't wait for
+        # that: it replaces the allocation and publishes from its own.
+        await records.require_current(record_id, hold.record)
+        hold.check_active()
+
     token = finalization_disposal_checkpoint.set(checkpoint_disposal)
+    guard = copy_back_guard.set(CopyBackGuard(require_current))
     try:
         await binding.finalize(bound, outcome="completed")
     finally:
+        copy_back_guard.reset(guard)
         finalization_disposal_checkpoint.reset(token)
 
 

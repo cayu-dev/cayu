@@ -1618,6 +1618,20 @@ yield await ctx.completed()
   crash that came between its copy-back and its journaling sees from the
   record that the copy-back happened and doesn't run it again; one whose
   copy-back hadn't finished copies back then.
+- A newer attempt of the run can take a recorded allocation over while an
+  older one is still copying back, for example in a worker that was only slow.
+  The older one reads the record again when its copy-back is admitted to
+  staging and, under `source_conflict_policy="overwrite"` or `"writes_win"`,
+  once more right before the first write or deletion. If the allocation isn't its own any
+  more, it writes nothing and lets go of it; a step's copy-back then fails
+  with `SharedAllocationClaimLost`. A pause after that last check isn't
+  noticed under either; `"require_revision"` checks each file.
+- The same holds when the newer attempt couldn't reconnect and started a
+  sandbox of its own. The older one still disposes of the sandbox it has, and
+  what only that one held is lost. A release by hand
+  (`mode="copy_back"`) asks the same question: if a resumed run replaced the
+  allocation meanwhile, it fails with `SharedAllocationClaimLost`, and the
+  files stay in the sandbox until you or recovery discard it.
 
 #### Parallel steps and commands in one allocation
 
@@ -2960,8 +2974,9 @@ again.
 
 If the sandbox is gone for good, for example because someone removed the container, the files can't
 be saved, and nothing can tell Cayu to go on without them: recovery fails each time with the
-sandbox's own error, and `resume` and `close_session` stay refused. To go on with the conversation,
-fork the session at the end of its transcript without its checkpoint
+sandbox's own error, and `resume` and `close_session` stay refused. A note on that error, the result
+of `recover_incomplete_sessions` and the refusal of `close_session` name the way on. To go on with
+the conversation, fork the session at the end of its transcript without its checkpoint
 (`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a session of its
 own, starts from the source as it is now, and doesn't owe the lost files.
 

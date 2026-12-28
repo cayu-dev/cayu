@@ -56,6 +56,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from cayu.environments._cleanup_handoff import keep_cleanup_owners
+from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments._finalization_disposal import finalization_disposal_checkpoint
 from cayu.environments.base import Environment
 from cayu.environments.bindings import (
@@ -86,6 +87,7 @@ from cayu.runtime._copy_back_claim import start_apart_from_session
 from cayu.runtime._shared_allocation_intents import SharedAllocationIntentContext
 from cayu.runtime._shared_allocation_records import (
     MAX_COPIED_BACK_SESSIONS,
+    AllocationStanding,
     SharedAllocationClaimLost,
     SharedAllocationRecord,
     SharedAllocationRecords,
@@ -233,6 +235,20 @@ class _SharedAllocation:
         if self.bound is not None and self.bound.runner is not None:
             return self.bound.runner
         return self.environment.runner
+
+
+@dataclass(eq=False)
+class _CopyBackHold:
+    """What this process could still do with the allocation when its files were to be written."""
+
+    standing: AllocationStanding = "current"
+
+
+def _taken_over(entry: _SharedAllocation) -> SharedAllocationClaimLost:
+    return SharedAllocationClaimLost(
+        "Another workflow attempt took over or replaced the shared allocation of environment "
+        f"{entry.key.environment_name!r}; this one can't copy it back."
+    )
 
 
 class SharedEnvironmentAllocations:
@@ -1689,10 +1705,9 @@ class SharedEnvironmentAllocations:
             raise
 
     async def _release_once(self, entry: _SharedAllocation, outcome: str) -> None:
-        if entry.record is not None and not await self._still_holds(entry):
-            # A newer attempt of the run took the allocation over in another
-            # process; finalizing it here would dispose of that attempt's work.
-            self._forget(entry)
+        standing = await self._standing(entry)
+        if standing != "current":
+            await self._let_go(entry, standing)
             return
         binding = entry.environment.binding
         if (
@@ -1721,9 +1736,13 @@ class SharedEnvironmentAllocations:
 
             token = finalization_disposal_checkpoint.set(checkpoint_disposal)
             try:
-                await binding.finalize(entry.bound, outcome=outcome)
+                async with self._copying_back(entry) as claim:
+                    await binding.finalize(entry.bound, outcome=outcome)
             finally:
                 finalization_disposal_checkpoint.reset(token)
+            if claim.standing != "current":
+                await self._let_go(entry, claim.standing)
+                return
             if await self._keep_for_resume(entry, binding, outcome):
                 # The binding left the allocation in place for the owner to
                 # resume (Lambda MicroVM suspends an interrupted one), so its
@@ -1741,6 +1760,26 @@ class SharedEnvironmentAllocations:
         elif (runner := entry.environment.runner) is not None:
             await runner.close()
         await self._forget_record(entry)
+
+    async def _let_go(self, entry: _SharedAllocation, standing: AllocationStanding) -> None:
+        """Release an allocation that isn't its scope's current one, without copying it back."""
+
+        if standing == "lost":
+            # A newer attempt of the run took the allocation over in another
+            # process; finalizing it here would dispose of that attempt's work.
+            self._forget(entry)
+            return
+        # A newer attempt has a sandbox of its own, and nobody else may be able to reach this one.
+        _LOGGER.warning(
+            "A newer attempt replaced the shared allocation of environment %r; it is disposed "
+            "of, and work that existed only in it is lost.",
+            entry.key.environment_name,
+        )
+        if not await self._discard(entry):
+            raise RuntimeError(
+                f"Discarding the shared allocation of environment {entry.key.environment_name!r} "
+                "failed; it is kept for a retry."
+            )
 
     async def _keep_for_resume(
         self, entry: _SharedAllocation, binding: WorkspaceBinding, outcome: str
@@ -1853,12 +1892,45 @@ class SharedEnvironmentAllocations:
             )
             return False
 
-    async def _still_holds(self, entry: _SharedAllocation) -> bool:
+    async def _standing(self, entry: _SharedAllocation) -> AllocationStanding:
         record = entry.record
-        assert record is not None and self._records is not None
-        return await self._records.holds(
+        if record is None:
+            return "current"
+        assert self._records is not None
+        return await self._records.standing(
             record.owner_session_id, record.allocation_session_id, entry.attempts
         )
+
+    @contextlib.asynccontextmanager
+    async def _copying_back(self, entry: _SharedAllocation) -> AsyncIterator[_CopyBackHold]:
+        """Copy ``entry`` back inside; the binding asks right before it changes the source.
+
+        Staging can take long. In that time a newer attempt of the run can take the allocation
+        over, or replace it with a fresh one if it can't reconnect, and copy its files back.
+        Ends quietly then, with ``standing`` set; the binding wrote nothing.
+        """
+
+        hold = _CopyBackHold()
+        if entry.record is None:
+            yield hold
+            return
+
+        async def require_current() -> None:
+            hold.standing = await self._standing(entry)
+            if hold.standing == "replaced":
+                # The binding still closes what it holds.
+                raise CopyBackSettled("A newer attempt of the run replaced this allocation.")
+            if hold.standing == "lost":
+                raise _taken_over(entry)
+
+        token = copy_back_guard.set(CopyBackGuard(require_current))
+        try:
+            yield hold
+        except Exception:
+            if hold.standing == "current":
+                raise
+        finally:
+            copy_back_guard.reset(token)
 
     async def _forget_record(self, entry: _SharedAllocation) -> None:
         """Drop a disposed allocation's record; a record left behind is reaped later."""
@@ -1919,7 +1991,7 @@ class SharedEnvironmentAllocations:
         binding = entry.environment.binding
         if entry.record is not None and not entry.resources_discarded:
             try:
-                held = await self._still_holds(entry)
+                standing = await self._standing(entry)
             except Exception as error:
                 _LOGGER.warning(
                     "Checking the claim on environment %r's shared allocation failed (%s); "
@@ -1928,7 +2000,7 @@ class SharedEnvironmentAllocations:
                     type(error).__name__,
                 )
                 return False
-            if not held:
+            if standing == "lost":
                 # Another attempt took it over: it isn't this process's to discard.
                 self._forget(entry)
                 return True
@@ -1942,9 +2014,13 @@ class SharedEnvironmentAllocations:
                     # binding's retained state, which a factory discard would
                     # move past (releasing immutable inputs the retry then
                     # can't mark closing).
-                    await binding.finalize(
-                        entry.bound, outcome=entry.release_outcome or "interrupted"
-                    )
+                    async with self._copying_back(entry) as claim:
+                        await binding.finalize(
+                            entry.bound, outcome=entry.release_outcome or "interrupted"
+                        )
+                    if claim.standing == "lost":
+                        self._forget(entry)
+                        return True
             except Exception as error:
                 keep_cleanup_owners(error, into=entry.cleanup_successors)
                 _LOGGER.warning(
@@ -2280,16 +2356,17 @@ class SharedEnvironmentAllocations:
             # Done before a crash that came ahead of the step's journaling.
             return False
         _require_copy_back_while_bound(entry)
-        if record is not None and not await self._still_holds(entry):
-            raise SharedAllocationClaimLost(
-                "Another workflow attempt took over the shared allocation of environment "
-                f"{entry.key.environment_name!r}; this one can't copy it back."
-            )
+        if await self._standing(entry) != "current":
+            raise _taken_over(entry)
         try:
-            await binding._copy_back_while_bound(bound, outcome="completed")
+            async with self._copying_back(entry) as claim:
+                await binding._copy_back_while_bound(bound, outcome="completed")
         except BaseException:
             await self._mark_copy_back_pending(entry, session_id)
             raise
+        if claim.standing != "current":
+            # The files are the newer attempt's to copy back now.
+            raise _taken_over(entry)
         # Everything in the allocation is published now, including the work of
         # steps whose copy-back failed earlier.
         published = (*sorted(_pending_copy_backs(entry) - {session_id}), session_id)

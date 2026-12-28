@@ -18,12 +18,16 @@ from tests.environments.test_docker_lost_model_call_recovery import _PROFILE, _L
 
 import cayu.environments.bindings as bindings
 import cayu.environments.docker_coding as docker_coding
-from cayu import EventType
+from cayu import EventType, Message, SessionStatus
 from cayu.environments import DockerCodingEnvironmentFactory, EnvironmentSpec
 from cayu.runners import DockerImageIdentity
 from cayu.runners.docker import DockerRunner
-from cayu.sessions.recovery import IncompleteSessionRecoveryAction
-from cayu.sessions.requests import InterruptSessionRequest
+from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionsRecoveryRequest,
+)
+from cayu.sessions.requests import ForkSessionRequest, InterruptSessionRequest, ResumeRequest
 from cayu.workspaces import LocalWorkspace
 
 EDITED = {**SAVED, "answer.txt": "edited since", "later.txt": "later"}
@@ -411,5 +415,48 @@ def test_a_turn_that_can_not_save_the_earlier_files_leaves_them_owed(workers, co
         assert _files(second) == NEXT
         assert (await first.close()).settled
         assert (await second.close()).settled
+
+    asyncio.run(scenario())
+
+
+def test_a_removed_container_leaves_the_fork_that_the_errors_name(workers, containers):
+    async def scenario():
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+        [container] = containers.created
+        containers.remove(container)
+        second = workers()
+        way_on = "ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)"
+
+        # What Docker itself says depends on the step that misses the container.
+        gone = "No such container|container_inspection_unavailable"
+        with pytest.raises(Exception, match=gone) as failed:
+            await _recover(second)
+        assert any(way_on in note for note in failed.value.__notes__)
+        page = await second.app.recover_incomplete_sessions(
+            IncompleteSessionsRecoveryRequest(
+                statuses={SessionStatus.INTERRUPTED}, inactive_for_seconds=0
+            )
+        )
+        assert [way_on in result.message for result in page.results] == [True]
+        with pytest.raises(SessionStatusConflict) as refused:
+            await second.app.close_session(second.session_id, reason="the container is gone")
+        assert way_on in str(refused.value)
+
+        fork = ForkSessionRequest(
+            source_session_id=second.session_id,
+            session_id=f"{second.session_id}-fork",
+            copy_checkpoint=False,
+            transcript_cursor=await second.store.load_transcript_cursor(second.session_id),
+        )
+        async for _ in second.app.fork_session(fork):
+            pass
+        turn = ResumeRequest(session_id=fork.session_id, messages=[Message.text("user", "go on")])
+        events = [event async for event in second.app.resume(turn)]
+        assert events[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == {"kept.txt": "kept"}
+        assert containers.left() == []
+        await first.close()
+        await second.close()
 
     asyncio.run(scenario())
