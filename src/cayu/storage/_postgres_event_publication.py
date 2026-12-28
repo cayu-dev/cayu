@@ -164,11 +164,13 @@ async def append_events(
     unique_violation: type[UniqueViolation],
     claim_lease_seconds: float | None = None,
     claim_id: str | None = None,
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
     """Append one durable batch; optionally claim a single event's new handoff.
 
     With ``claim_lease_seconds`` the batch must hold one event, and its claim
-    commits with the append or not at all.
+    commits with the append or not at all. The claim is added to ``leased``
+    before it is committed.
     """
 
     session_id, copied_events = _copy_session_event_batch(session_id, events)
@@ -220,6 +222,8 @@ async def append_events(
                         lease_seconds=claim_lease_seconds,
                         claim_id=claim_id,
                     )
+            if leased is not None and claim is not None:
+                leased.append(claim)
             await conn.commit()
             return claim
         except unique_violation as exc:

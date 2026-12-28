@@ -152,18 +152,26 @@ def test_a_wake_both_recoveries_missed_is_delivered_once_by_the_next(
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("appended", [False, True], ids=["claim", "append"])
 def test_a_store_that_closes_first_gives_back_a_cancelled_claim(
-    backend, tmp_path, monkeypatch, request
+    backend, appended, tmp_path, monkeypatch, request
 ) -> None:
     async def check(stores, wake) -> None:
         store, peer = stores
         late = _LateCommit(monkeypatch, backend, store)
-        claiming = asyncio.create_task(store.claim_persisted_event_side_effect(**wake))
+        event = Event(type="custom.wake", session_id=wake["session_id"])
+        claiming = asyncio.create_task(
+            store.append_event_and_claim_side_effect(event.session_id, event)
+            if appended
+            else store.claim_persisted_event_side_effect(**wake)
+        )
         await asyncio.wait_for(late.committed.wait(), timeout=30)
         claiming.cancel()
         # The claim has not seen its cancellation yet when the store begins to close.
         await asyncio.wait_for(store.close(), timeout=30)
         assert claiming.done()
+        if appended:
+            wake = {**wake, "event_id": event.id}
         returned = await peer.get_persisted_event_side_effect_delivery(**wake)
         assert (returned.status, returned.attempts) == (PersistedEventSideEffectStatus.PENDING, 0)
 
@@ -177,9 +185,9 @@ async def _until(condition) -> None:
 
 
 @pytest.mark.parametrize("ending", ["committed", "rolled-back"])
-@pytest.mark.parametrize("first", [False, True], ids=["any-attempt", "first-attempt"])
+@pytest.mark.parametrize("claimed_by", ["any-attempt", "first-attempt", "append"])
 def test_a_claim_still_committing_when_its_connection_drops_is_pending_again(
-    first, ending, tmp_path, monkeypatch, request
+    claimed_by, ending, tmp_path, monkeypatch, request, caplog
 ) -> None:
     """PostgreSQL has the COMMIT, and holds it, when the claiming store loses the connection."""
 
@@ -188,6 +196,7 @@ def test_a_claim_still_committing_when_its_connection_drops_is_pending_again(
 
     async def check(stores, wake) -> None:
         store, peer = stores
+        appended = Event(type="custom.wake", session_id=wake["session_id"])
         pending = await store.get_persisted_event_side_effect_delivery(**wake)
         dsn = request.getfixturevalue("postgres_dsn")
         async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as holder:
@@ -223,8 +232,10 @@ def test_a_claim_still_committing_when_its_connection_drops_is_pending_again(
                 with monkeypatch.context() as patch:
                     patch.setattr(psycopg.AsyncConnection, "commit", recorded)
                     claiming = asyncio.create_task(
-                        store.claim_first_persisted_event_side_effect(pending)
-                        if first
+                        store.append_event_and_claim_side_effect(wake["session_id"], appended)
+                        if claimed_by == "append"
+                        else store.claim_first_persisted_event_side_effect(pending)
+                        if claimed_by == "first-attempt"
                         else store.claim_persisted_event_side_effect(**wake)
                     )
                     await _until(held_backend)
@@ -245,11 +256,18 @@ def test_a_claim_still_committing_when_its_connection_drops_is_pending_again(
                     return not store._give_backs._tasks
 
                 await _until(given_back)
+                assert "Could not give back" not in caplog.text
+                if claimed_by == "append":
+                    wake = {**wake, "event_id": appended.id}
+                    if ending == "rolled-back":
+                        assert await peer.get_persisted_event_side_effect_delivery(**wake) is None
+                        return
                 returned = await peer.get_persisted_event_side_effect_delivery(**wake)
                 assert returned.status is PersistedEventSideEffectStatus.PENDING
                 assert (returned.attempts, returned.claim_id) == (0, None)
                 # Only a claim that was committed had anything to give back.
-                assert (returned.updated_at == pending.updated_at) == (ending == "rolled-back")
+                if claimed_by != "append":
+                    assert (returned.updated_at == pending.updated_at) == (ending == "rolled-back")
                 assert (await peer.claim_persisted_event_side_effect(**wake)).attempt == 1
             finally:
                 await holder.execute("SELECT pg_advisory_unlock_all()")

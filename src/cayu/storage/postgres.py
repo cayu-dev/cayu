@@ -5662,18 +5662,22 @@ class PostgresSessionStore(
         lease_seconds: float = 300.0,
         claim_id: str | None = None,
     ) -> PersistedEventSideEffectClaim | None:
-        return await event_publication_ops.append_events(
-            self._checked_connection,
-            session_id,
-            [event],
-            ensure_ready=self._ensure_aliases_reconciled,
-            lock_session_then_read=self._load_for_update_then_read,
-            append_events=self._append_events_with_cursor,
-            first_existing_event_id=self._first_existing_event_id,
-            unique_violation=UniqueViolation,
-            claim_lease_seconds=lease_seconds,
-            claim_id=claim_id,
-        )
+        async with self._give_backs.claims(
+            partial(self._give_back_unreturned_claim, appended=True)
+        ) as leased:
+            return await event_publication_ops.append_events(
+                self._checked_connection,
+                session_id,
+                [event],
+                ensure_ready=self._ensure_aliases_reconciled,
+                lock_session_then_read=self._load_for_update_then_read,
+                append_events=self._append_events_with_cursor,
+                first_existing_event_id=self._first_existing_event_id,
+                unique_violation=UniqueViolation,
+                claim_lease_seconds=lease_seconds,
+                claim_id=claim_id,
+                leased=leased,
+            )
 
     async def append_tool_effect_conflict(self, request: object) -> Event:
         return await event_publication_ops.append_tool_effect_conflict(
@@ -5745,9 +5749,16 @@ class PostgresSessionStore(
             unique_violation=UniqueViolation,
         )
 
-    async def _give_back_unreturned_claim(self, claim: PersistedEventSideEffectClaim) -> None:
+    async def _give_back_unreturned_claim(
+        self, claim: PersistedEventSideEffectClaim, *, appended: bool = False
+    ) -> None:
         await self._give_backs.give_back(
-            partial(event_delivery_ops.give_back_unreturned_claim, self._ready_connection, claim)
+            partial(
+                event_delivery_ops.give_back_unreturned_claim,
+                self._ready_connection,
+                claim,
+                appended=appended,
+            )
         )
 
     async def claim_first_persisted_event_side_effect(

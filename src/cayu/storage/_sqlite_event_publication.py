@@ -132,11 +132,13 @@ async def append_events(
     first_existing_event_id: Callable[[sqlite3.Connection, str, list[str]], str | None],
     claim_lease_seconds: float | None = None,
     claim_id: str | None = None,
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
     """Append one durable batch; optionally claim a single event's new handoff.
 
     With ``claim_lease_seconds`` the batch must hold one event, and its claim
-    commits with the append or not at all.
+    commits with the append or not at all. The claim is added to ``leased``
+    before it is committed.
     """
 
     session_id, copied_events = _copy_session_event_batch(session_id, events)
@@ -182,6 +184,8 @@ async def append_events(
                     ownership_clock=store_now,
                 )
             )
+            if leased is not None and claim is not None:
+                leased.append(claim)
             connection.commit()
             return claim
         except sqlite3.IntegrityError as exc:

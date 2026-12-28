@@ -5925,17 +5925,19 @@ class SQLiteSessionStore(
         lease_seconds: float = 300.0,
         claim_id: str | None = None,
     ) -> PersistedEventSideEffectClaim | None:
-        return await event_publication_ops.append_events(
-            self._run_write,
-            session_id,
-            [event],
-            store_now=self._ownership_clock,
-            closure_owners=self._closure_lineage_owners_unlocked,
-            append_events=_append_events_in_transaction,
-            first_existing_event_id=_first_existing_event_id,
-            claim_lease_seconds=lease_seconds,
-            claim_id=claim_id,
-        )
+        async with self._give_backs.claims(self._give_back_unreturned_claim) as leased:
+            return await event_publication_ops.append_events(
+                self._run_write,
+                session_id,
+                [event],
+                store_now=self._ownership_clock,
+                closure_owners=self._closure_lineage_owners_unlocked,
+                append_events=_append_events_in_transaction,
+                first_existing_event_id=_first_existing_event_id,
+                claim_lease_seconds=lease_seconds,
+                claim_id=claim_id,
+                leased=leased,
+            )
 
     async def append_tool_effect_conflict(self, request: object) -> Event:
         return await event_publication_ops.append_tool_effect_conflict(

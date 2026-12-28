@@ -411,12 +411,19 @@ async def defer_persisted_event_side_effect(
 
 
 async def give_back_unreturned_claim(
-    connect: PostgresConnection, claim: PersistedEventSideEffectClaim, *, wait: bool
+    connect: PostgresConnection,
+    claim: PersistedEventSideEffectClaim,
+    *,
+    wait: bool,
+    appended: bool = False,
 ) -> bool:
     """Defer a claim whose own transaction may still be committing on the server.
 
     ``limit_row_lock_wait`` says how that is found out. Return ``False`` if the row stayed
     locked. After the lease recovery takes the delivery anyway.
+
+    A claim that was ``appended`` with its event has no delivery to lock until its
+    transaction has committed. That transaction holds the session's row, so lock it first.
     """
 
     from psycopg.errors import LockNotAvailable
@@ -425,7 +432,11 @@ async def give_back_unreturned_claim(
         async with connect() as conn:
             await limit_row_lock_wait(conn, claim.lease_expires_at, wait=wait)
             try:
-                await conn.execute(
+                if appended:
+                    await conn.execute(
+                        "SELECT 1 FROM cayu_sessions WHERE id = %s FOR UPDATE", (claim.session_id,)
+                    )
+                delivery = await conn.execute(
                     "SELECT 1 FROM cayu_persisted_event_side_effects "
                     "WHERE session_id = %s AND event_id = %s FOR UPDATE",
                     (claim.session_id, claim.event_id),
@@ -433,6 +444,8 @@ async def give_back_unreturned_claim(
             except LockNotAvailable:
                 await conn.rollback()
                 return False
+            if await delivery.fetchone() is None:
+                return True  # Rolled back with its event.
             await defer_persisted_event_side_effect(lambda: nullcontext(conn), claim)
     return True
 
