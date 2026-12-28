@@ -7005,6 +7005,9 @@ that a worker cannot start depends on why:
 | Its agent, provider, environment, a tool it names or the agent's tool discovery is missing or changed here | Fails it once, with the reason in the task's error |
 | Its request contradicts what its session records, for example a tool that the session gave up since, a change that a pending recovery does not allow, or an adoption that already ran | Fails it once: no worker could ever start it |
 | The session is closed for good | Fails it once |
+| The store confirms that the session is deleted, also while the worker starts the dispatch | Fails it once |
+| It names its session by a public alias, and the store no longer has a session registered under it | Fails it once, and the error says so |
+| It names its session by a public alias of a key that was retired since | Puts it back, as for any other error: the session may have run it already. It can start again once the key is accepted for reading |
 | Any other error, such as a store that did not answer | Puts it back, and tries it again after what was queued before that, or when it finds nothing else to claim in that queue |
 
 The order is kept by the task store. `claim_task` gives out only the earliest

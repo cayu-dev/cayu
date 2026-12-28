@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import replace
 from typing import Any, Protocol
 
 from cayu.context.structured_output import (
@@ -20,6 +21,10 @@ from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snaps
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
 from cayu.runtime._durable_subagents import durable_subagent_worker_incompatible
 from cayu.runtime._task_store_operation_boundary import raise_task_store_operation_failure
+from cayu.runtime.public_authority import (
+    PublicSessionAliasNotFound,
+    parse_public_authority_alias,
+)
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
@@ -55,6 +60,7 @@ from cayu.tasks.dispatch import (
     _new_queued_dispatch_envelope,
     _QueuedDispatchAuthorityRejected,
     _QueuedDispatchEnvelope,
+    _QueuedDispatchSessionGone,
     _QueuedDispatchSettlement,
     _QueuedDispatchSettlementState,
     copy_dispatch_request,
@@ -397,7 +403,7 @@ class QueuedDispatchCoordinator:
             raise RuntimeError(
                 "Queued dispatch task status conflicts with its exact terminal event."
             )
-        private_session_id, _ = await self._resolve_session(envelope.request.session_id)
+        private_session_id, _ = await self._resolve_dispatched_session(envelope)
         if receipt is not None:
             if type(receipt) is not QueuedDispatchTerminalReceipt:
                 raise TypeError("Queued dispatch acknowledgement receipt has an invalid type.")
@@ -536,6 +542,48 @@ class QueuedDispatchCoordinator:
             )
         return session.run_epoch > terminal_run_epoch
 
+    async def _resolve_dispatched_session(
+        self, envelope: _QueuedDispatchEnvelope
+    ) -> tuple[str, str | None]:
+        """The session of a queued dispatch, also when its public alias no longer resolves."""
+
+        try:
+            return await self._resolve_session(envelope.request.session_id)
+        except PublicSessionAliasNotFound as exc:
+            # The run may have ended already. Until the queue has acknowledged that, the store
+            # keeps a receipt with the session's own id, and doesn't delete the session.
+            if (session_id := await self._session_that_ran(envelope)) is not None:
+                return session_id, session_id
+            # The store answers the same for an alias of a key that isn't accepted now. The
+            # session may still be there, so that proves nothing.
+            codec = self.session_store.public_authority_alias_codec
+            alias = parse_public_authority_alias(envelope.request.session_id)
+            if codec is None or alias is None or alias.key_id not in codec.keyring.key_ids:
+                raise
+            raise _QueuedDispatchSessionGone(
+                "No session is registered under the public alias that this queued dispatch names."
+            ) from exc
+
+    async def _session_that_ran(self, envelope: _QueuedDispatchEnvelope) -> str | None:
+        """Find a dispatch whose run ended among the runs the queue has not acknowledged."""
+
+        query = QueuedDispatchTerminalReceiptQuery()
+        while True:
+            receipts = await self.list_terminal_receipts(query)
+            for receipt in receipts:
+                if (receipt.queue_task_id, receipt.operation_id, receipt.terminal_event_id) == (
+                    envelope.queue_task_id,
+                    envelope.dispatch_operation_id,
+                    envelope.terminal_event_id,
+                ):
+                    return receipt.session_id
+            if len(receipts) < query.limit:
+                return None
+            query = QueuedDispatchTerminalReceiptQuery(
+                after_session_id=receipts[-1].session_id,
+                after_operation_id=receipts[-1].operation_id,
+            )
+
     async def settlement_state(
         self,
         envelope: _QueuedDispatchEnvelope,
@@ -545,7 +593,13 @@ class QueuedDispatchCoordinator:
         envelope = _copy_queued_dispatch_envelope(envelope)
         if envelope.operation_kind == "prepared_subagent":
             await self._subagents.require_prepared_subagent_parent_authority(envelope)
-        private_session_id, _ = await self._resolve_session(envelope.request.session_id)
+        private_session_id, _ = await self._resolve_dispatched_session(envelope)
+        settlement = await self._settlement_in(private_session_id, envelope)
+        return replace(settlement, session_id=private_session_id)
+
+    async def _settlement_in(
+        self, private_session_id: str, envelope: _QueuedDispatchEnvelope
+    ) -> _QueuedDispatchSettlement:
         terminal_event = await self._load_terminal_event(
             private_session_id=private_session_id,
             envelope=envelope,
@@ -555,7 +609,7 @@ class QueuedDispatchCoordinator:
         try:
             session, checkpoint = await self._load_session_snapshot(private_session_id)
         except KeyError as exc:
-            raise _QueuedDispatchAuthorityRejected(
+            raise _QueuedDispatchSessionGone(
                 "Queued dispatch target session no longer exists."
             ) from exc
         if (
@@ -683,7 +737,7 @@ class QueuedDispatchCoordinator:
         (
             private_session_id,
             store_resolved_session_id,
-        ) = await self._resolve_session(request.session_id)
+        ) = await self._resolve_dispatched_session(envelope)
         try:
             session, checkpoint = await self._load_session_snapshot(private_session_id)
         except KeyError as exc:

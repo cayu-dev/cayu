@@ -8,7 +8,7 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -603,6 +603,8 @@ class _QueuedDispatchSettlement:
     # terminal hooks or trailing cleanup. False while the run has no terminal
     # event yet.
     awaiting_release: bool = False
+    # Where it was found. The public alias a dispatch names may not resolve any more.
+    session_id: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.state) is not _QueuedDispatchSettlementState:
@@ -627,6 +629,13 @@ class _QueuedDispatchSettlement:
 
 class _QueuedDispatchAuthorityRejected(RuntimeError):
     """Permanent rejection proven by the runtime-owned dispatch boundary."""
+
+
+class _QueuedDispatchSessionGone(_QueuedDispatchAuthorityRejected):
+    """The store answered that it has no session under the id or alias a dispatch names.
+
+    Not raised when the store didn't answer, or when it only refused access.
+    """
 
 
 _REJECTED_DISPATCH_ERRORS = (
@@ -1113,7 +1122,7 @@ class TaskStoreDispatcher(Dispatcher):
                 raise TypeError("Queued dispatch settlement returned an invalid record.")
             session_binding = await _load_dispatch_session_invocation(
                 durable_runtime,
-                _queued_dispatch_authority_session_id(envelope),
+                _queued_dispatch_authority_session_id(envelope, settlement),
             )
             _require_dispatch_task_authority(
                 existing,
@@ -1565,7 +1574,7 @@ class TaskStoreDispatcher(Dispatcher):
         try:
             session_binding = await _load_dispatch_session_invocation(
                 durable_runtime,
-                _queued_dispatch_authority_session_id(envelope),
+                _queued_dispatch_authority_session_id(envelope, settlement),
             )
         except _QueuedDispatchAuthorityRejected as exc:
             return await self._reject_claimed_dispatch(
@@ -1716,10 +1725,16 @@ class TaskStoreDispatcher(Dispatcher):
             lease_authority=lease_authority,
         )
         returned_settlement: _QueuedDispatchSettlement | None = None
+        session_gone: _QueuedDispatchSessionGone | None = None
 
         async def verify_dispatch_return() -> bool:
-            nonlocal returned_settlement
-            observed = await durable_runtime._queued_dispatch_settlement_state(envelope)
+            nonlocal returned_settlement, session_gone
+            try:
+                observed = await durable_runtime._queued_dispatch_settlement_state(envelope)
+            except _QueuedDispatchSessionGone as gone:
+                # The stream has returned, and without its session no run of it is left.
+                session_gone = gone
+                observed = _QueuedDispatchSettlement(_QueuedDispatchSettlementState.NOT_ADMITTED)
             if type(observed) is not _QueuedDispatchSettlement:
                 raise _QueuedDispatchAuthorityRejected(
                     "Queued dispatch settlement returned an invalid record."
@@ -1799,6 +1814,15 @@ class TaskStoreDispatcher(Dispatcher):
                         else "the worker was cancelled before it could store how its run ended",
                     )
                 return None
+            if session_gone is not None:
+                return await self._reject_claimed_dispatch(
+                    durable_runtime,
+                    task=task,
+                    worker_id=worker_id,
+                    lease_authority=lease_authority,
+                    error=session_gone,
+                    envelope=envelope,
+                )
             return await dispose()
 
         def proven_admitted() -> bool:
@@ -3697,7 +3721,7 @@ class TaskStoreDispatcher(Dispatcher):
                 raise TypeError("Queued dispatch settlement returned an invalid record.")
             session_binding = await _load_dispatch_session_invocation(
                 runtime,
-                _queued_dispatch_authority_session_id(envelope),
+                _queued_dispatch_authority_session_id(envelope, settlement),
             )
             _require_dispatch_task_authority(
                 task,
@@ -4083,12 +4107,14 @@ def _require_dispatch_task_authority(
         raise ValueError("Dispatch task invocation provenance conflicts with its target session.")
 
 
-def _queued_dispatch_authority_session_id(envelope: _QueuedDispatchEnvelope) -> str:
+def _queued_dispatch_authority_session_id(
+    envelope: _QueuedDispatchEnvelope, settlement: _QueuedDispatchSettlement
+) -> str:
     if envelope.operation_kind == "prepared_subagent":
         if envelope.prepared_subagent is None:
             raise ValueError("Prepared-subagent dispatch has no submission authority.")
         return envelope.prepared_subagent.parent_session_id
-    return envelope.request.session_id
+    return settlement.session_id or envelope.request.session_id
 
 
 def _queued_dispatch_schema_version(
