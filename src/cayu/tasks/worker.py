@@ -6660,8 +6660,12 @@ async def _renew_task_lease_before_deadline(
 _ABANDONED_TASK_LEASE_OPERATIONS: dict[asyncio.Task[Any], ApplicationAdmission | None] = {}
 
 
-def _retain_abandoned_task_lease_operation(task: asyncio.Task[Any]) -> None:
-    _ABANDONED_TASK_LEASE_OPERATIONS[task] = _current_operation_admission()
+def _retain_abandoned_task_lease_operation(
+    task: asyncio.Task[Any], admission: ApplicationAdmission | None = None
+) -> None:
+    """Keep the call for the application that owns it: by default the current operation's."""
+
+    _ABANDONED_TASK_LEASE_OPERATIONS[task] = admission or _current_operation_admission()
     task.add_done_callback(_consume_task_heartbeat_outcome)
 
 

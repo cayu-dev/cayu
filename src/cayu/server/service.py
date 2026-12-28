@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
 import unicodedata
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
@@ -37,6 +38,7 @@ from pydantic_core import InitErrorDetails
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 
+from cayu._exception_groups import exception_tree_contains
 from cayu._task_wait import (
     await_shielded_task_outcome,
     unexpected_child_cancellation_error,
@@ -55,6 +57,8 @@ from cayu.events import Event, EventType
 from cayu.failure_evidence import exception_evidence
 from cayu.messages import Message
 from cayu.project_control_plane import ProjectControlPlaneContext
+from cayu.runtime._durable_worker_loop import run_durable_lease_heartbeat
+from cayu.runtime.application_lifecycle import ApplicationAdmission, _admitted_entrance
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.loop_policies import BeforeStopContext, BeforeStopDecision, LoopPolicy
 from cayu.runtime.service_manifest import (
@@ -94,6 +98,10 @@ from cayu.sessions.terminal_evidence import (
 )
 from cayu.tasks.creation import TaskCreate, task_create_with_runtime_invocation
 from cayu.tasks.records import Task, TaskStatus
+from cayu.tasks.worker import (
+    _conservative_task_lease_deadline,
+    _retain_abandoned_task_lease_operation,
+)
 from cayu.vaults import (
     REDACTED_SECRET,
     SecretRedactionCapacityError,
@@ -103,6 +111,8 @@ from cayu.vaults import (
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Receive, Scope, Send
     from starlette.types import Message as ASGIMessage
+
+logger = logging.getLogger(__name__)
 
 MAX_PUBLIC_RESULT_CHARS = 100_000
 _MAX_PUBLIC_RESULT_UTF8_BYTES = MAX_PUBLIC_RESULT_CHARS * 4
@@ -114,7 +124,6 @@ MAX_PRODUCT_EMAIL_CHARS = 320
 MAX_PRODUCT_REQUEST_BYTES = 1024 * 1024
 PRODUCT_EXECUTION_LEASE_SECONDS = 120
 PRODUCT_EXECUTION_HEARTBEAT_SECONDS = 30
-PRODUCT_EXECUTION_HEARTBEAT_TIMEOUT_SECONDS = 10
 MAX_PRODUCT_RESULT_EVIDENCE_SCAN_EVENTS = 256
 
 _PRODUCT_RESULT_RECEIPT_RECORD_TYPE = "cayu.product-result-receipt"
@@ -971,6 +980,11 @@ class CayuService:
         return self._cayu_app
 
     @property
+    def _admission(self) -> ApplicationAdmission:
+        """Product work is work of the application, whose shutdown waits for it."""
+        return self._cayu_app._admission
+
+    @property
     def asgi_app(self) -> FastAPI:
         return self._asgi_app
 
@@ -1048,6 +1062,7 @@ class CayuService:
 
         return await self._execute_work(work_id, expected_operation=None)
 
+    @_admitted_entrance
     async def _execute_work(
         self,
         work_id: str,
@@ -1060,7 +1075,7 @@ class CayuService:
         if len(work_id) > MAX_PRODUCT_IDENTITY_CHARS:
             raise ValueError(f"work_id must not exceed {MAX_PRODUCT_IDENTITY_CHARS} characters.")
         claim_id = f"claim_{uuid4().hex}"
-        claim = await _reconcile_ambiguous_product_store_write(
+        claim, claim_started = await _timed_product_lease_write(
             lambda: self.product_store.claim_execution(
                 work_id=work_id,
                 claim_id=claim_id,
@@ -1088,6 +1103,17 @@ class CayuService:
             return operation
         if operation.status != "pending":
             raise RuntimeError("Product store acquired terminal product work.")
+
+        lease = _ProductExecutionLease(claim_started)
+        if lease.expired():
+            # Nothing has run yet, so the work stays pending for a later claim.
+            await _release_product_claim_after_failure(
+                product_store=self.product_store,
+                operation=operation,
+                claim_id=claim_id,
+                failure=TimeoutError("Product execution claim was answered too late to use."),
+                action="late product execution claim",
+            )
 
         async def execute_and_settle() -> ProductOperation:
             try:
@@ -1123,6 +1149,7 @@ class CayuService:
                         service=self,
                         operation=operation,
                         claim_id=claim_id,
+                        lease=lease,
                     )
                 except BaseException as recovery_error:
                     await _release_product_claim_after_failure(
@@ -1150,6 +1177,7 @@ class CayuService:
                     service=self,
                     operation=operation,
                     claim_id=claim_id,
+                    lease=lease,
                 )
                 receipt_policy = _ProductResultReceiptPolicy(
                     service=self,
@@ -1202,6 +1230,7 @@ class CayuService:
             service=self,
             operation=operation,
             claim_id=claim_id,
+            lease=lease,
             execute_and_settle=execute_and_settle,
         )
 
@@ -1674,7 +1703,7 @@ class _ProductContinuationReceiptPolicy(LoopPolicy):
         if context.session.id != self._operation.session_id:
             raise RuntimeError("Product continuation policy received a different session.")
         claim_id = f"claim_{uuid4().hex}"
-        claim = await _reconcile_ambiguous_product_store_write(
+        claim, claim_started = await _timed_product_lease_write(
             lambda: self._service.product_store.claim_execution(
                 work_id=self._operation.work_id,
                 claim_id=claim_id,
@@ -1702,6 +1731,16 @@ class _ProductContinuationReceiptPolicy(LoopPolicy):
                 "product publication claim is held by another worker"
             )
 
+        lease = _ProductExecutionLease(claim_started)
+        if lease.expired():
+            await _release_product_execution_claim_resisting_cancellation(
+                self._service.product_store,
+                work_id=claimed_operation.work_id,
+                claim_id=claim_id,
+            )
+            return BeforeStopDecision.interrupt(
+                "product publication claim was answered too late to use"
+            )
         capture = _BoundedProductResultCapture(self._service.cayu_app)
         try:
             capture.append(context.step_result.text_content)
@@ -1723,6 +1762,7 @@ class _ProductContinuationReceiptPolicy(LoopPolicy):
                     service=self._service,
                     operation=claimed_operation,
                     claim_id=claim_id,
+                    lease=lease,
                 )
                 return await _record_product_result_receipt(
                     service=self._service,
@@ -1739,6 +1779,7 @@ class _ProductContinuationReceiptPolicy(LoopPolicy):
                 service=self._service,
                 operation=claimed_operation,
                 claim_id=claim_id,
+                lease=lease,
                 execute_and_settle=publish_receipt,
             )
         except BaseException as publication_error:
@@ -1955,6 +1996,7 @@ async def _recover_progressed_product_work(
     service: CayuService,
     operation: ProductOperation,
     claim_id: str,
+    lease: _ProductExecutionLease,
 ) -> ProductOperation | ProductRecoveryStatus:
     """Reconcile terminal work or continue one safely abandoned session."""
 
@@ -1962,6 +2004,7 @@ async def _recover_progressed_product_work(
         service=service,
         operation=operation,
         claim_id=claim_id,
+        lease=lease,
     )
     reconciled = await _reconcile_terminal_product_work(
         service=service,
@@ -2004,6 +2047,7 @@ async def _recover_progressed_product_work(
         service=service,
         operation=operation,
         claim_id=claim_id,
+        lease=lease,
     )
     receipt_policy = _ProductResultReceiptPolicy(
         service=service,
@@ -2288,10 +2332,17 @@ async def _run_product_operation_with_heartbeat(
     service: CayuService,
     operation: ProductOperation,
     claim_id: str,
+    lease: _ProductExecutionLease,
     execute_and_settle: Callable[[], Awaitable[_ProductExecutionResult]],
 ) -> _ProductExecutionResult:
-    """Retain authoritative ownership through runtime work and terminal settlement."""
+    """Retain authoritative ownership through runtime work and terminal settlement.
 
+    A failed renewal is tried again until the lease's deadline. The work stops then,
+    whatever a renewal still waits for.
+    """
+
+    loop = asyncio.get_running_loop()
+    last_failure: Exception | None = None
     stop_heartbeat = asyncio.Event()
 
     async def execute() -> _ProductExecutionResult:
@@ -2300,27 +2351,52 @@ async def _run_product_operation_with_heartbeat(
         finally:
             stop_heartbeat.set()
 
-    async def heartbeat() -> None:
-        while True:
-            try:
-                await asyncio.wait_for(
-                    stop_heartbeat.wait(),
-                    timeout=PRODUCT_EXECUTION_HEARTBEAT_SECONDS,
-                )
-                return
-            except TimeoutError:
-                await _retain_product_execution_claim(
-                    service=service,
-                    operation=operation,
-                    claim_id=claim_id,
-                )
+    async def renew() -> None:
+        nonlocal last_failure
+        await _retain_product_execution_claim(
+            service=service,
+            operation=operation,
+            claim_id=claim_id,
+            lease=lease,
+            task_name="cayu-public-operation-renewal",
+        )
+        last_failure = None
+
+    async def retry_unless_lost(error: Exception) -> None:
+        nonlocal last_failure
+        if _product_claim_is_lost(error):
+            raise error
+        last_failure = error
+        # Content-free: a store's exception message can carry private data.
+        logger.warning(
+            "Product execution lease renewal failed (%s); %.1f seconds are left to renew it.",
+            type(error).__name__,
+            max(0.0, lease.deadline - loop.time()),
+        )
+
+    def expired() -> ProductExecutionClaimLost:
+        lost = ProductExecutionClaimLost(
+            "Product execution ownership could not be renewed in time."
+        )
+        lost.__cause__ = last_failure
+        return lost
 
     execution_task = asyncio.create_task(
         execute(),
         name="cayu-public-operation-execution",
     )
     heartbeat_task = asyncio.create_task(
-        heartbeat(),
+        run_durable_lease_heartbeat(
+            renew,
+            lease_seconds=PRODUCT_EXECUTION_LEASE_SECONDS,
+            stop=stop_heartbeat,
+            stopped_outcome=None,
+            maximum_interval_s=PRODUCT_EXECUTION_HEARTBEAT_SECONDS,
+            on_failure=retry_unless_lost,
+            lease_deadline=lambda: lease.deadline,
+            deadline_failure=expired,
+            clock=loop.time,
+        ),
         name="cayu-public-operation-heartbeat",
     )
     caller_cancellation: asyncio.CancelledError | None = None
@@ -2347,6 +2423,8 @@ async def _run_product_operation_with_heartbeat(
         cancellation=caller_cancellation,
     )
     stop_heartbeat.set()
+    # Nothing is left to renew, so a renewal still under way must not hold the outcome.
+    renewal_abandoned = heartbeat_task.cancel()
     heartbeat_outcome = await await_shielded_task_outcome(
         heartbeat_task,
         cancellation=execution_outcome.cancellation,
@@ -2369,12 +2447,15 @@ async def _run_product_operation_with_heartbeat(
             failures.append(execution_error)
     if heartbeat_outcome.error is not None and execution_outcome.result is None:
         heartbeat_error = heartbeat_outcome.error
-        if isinstance(heartbeat_error, asyncio.CancelledError):
-            heartbeat_error = unexpected_child_cancellation_error(
-                heartbeat_error,
-                operation="product execution heartbeat",
+        if not isinstance(heartbeat_error, asyncio.CancelledError):
+            failures.append(heartbeat_error)
+        elif not renewal_abandoned:
+            failures.append(
+                unexpected_child_cancellation_error(
+                    heartbeat_error,
+                    operation="product execution heartbeat",
+                )
             )
-        failures.append(heartbeat_error)
 
     cancellation = heartbeat_outcome.cancellation
     if cancellation is not None:
@@ -2405,29 +2486,122 @@ async def _run_product_operation_with_heartbeat(
     return execution_outcome.result
 
 
+class _ProductExecutionLease:
+    """Until when this process may work under its claim.
+
+    A confirmed claim or renewal counts from the start of the call that succeeded. A third
+    of the lease is left then, as for a task worker, to stop the work and settle it before
+    another worker may take the claim.
+    """
+
+    def __init__(self, claim_started: float) -> None:
+        self.deadline = _conservative_task_lease_deadline(
+            claim_started, PRODUCT_EXECUTION_LEASE_SECONDS
+        )
+
+    def expired(self) -> bool:
+        return asyncio.get_running_loop().time() >= self.deadline
+
+    def renewed(self, started: float) -> None:
+        self.deadline = max(
+            self.deadline,
+            _conservative_task_lease_deadline(started, PRODUCT_EXECUTION_LEASE_SECONDS),
+        )
+
+
+async def _timed_product_lease_write(
+    write: Callable[[], Awaitable[Any]],
+    *,
+    operation: str,
+) -> tuple[Any, float]:
+    """The store's answer, and when the attempt that gave it began."""
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    async def attempt() -> Any:
+        nonlocal started
+        started = loop.time()
+        return await write()
+
+    answer = await _reconcile_ambiguous_product_store_write(attempt, operation=operation)
+    return answer, started
+
+
 async def _retain_product_execution_claim(
     *,
     service: CayuService,
     operation: ProductOperation,
     claim_id: str,
+    lease: _ProductExecutionLease,
+    task_name: str = "cayu-public-operation-claim-check",
 ) -> None:
-    """Renew and fence one claim within a deadline shorter than its lease."""
+    """Renew and fence one claim within the lease that holds when the call begins.
 
-    async with asyncio.timeout(PRODUCT_EXECUTION_HEARTBEAT_TIMEOUT_SECONDS):
-        retained = await _reconcile_ambiguous_product_store_write(
-            lambda: service.product_store.heartbeat_execution(
-                work_id=operation.work_id,
-                claim_id=claim_id,
-                lease_seconds=PRODUCT_EXECUTION_LEASE_SECONDS,
-            ),
-            operation="product execution heartbeat",
+    Other renewals don't extend this wait. An answer counts only if it is taken before
+    that deadline, however long the store or a busy event loop kept it. A store that is
+    slow to give up isn't waited for: its call ends by itself, and nobody reads its answer.
+    """
+
+    loop = asyncio.get_running_loop()
+    deadline = lease.deadline
+    too_late = "Product execution heartbeat was not answered within its lease."
+    if loop.time() >= deadline:
+        raise TimeoutError(too_late)
+    abandoned = False
+
+    async def renew() -> bool:
+        if abandoned or loop.time() >= deadline:  # Also before the second attempt.
+            raise TimeoutError(too_late)
+        return await service.product_store.heartbeat_execution(
+            work_id=operation.work_id,
+            claim_id=claim_id,
+            lease_seconds=PRODUCT_EXECUTION_LEASE_SECONDS,
         )
+
+    renewal = asyncio.create_task(
+        _timed_product_lease_write(renew, operation="product execution heartbeat"),
+        name=task_name,
+    )
+    answered = False
+    try:
+        await asyncio.wait({renewal}, timeout=max(0.0, deadline - loop.time()))
+        answered = renewal.done() and loop.time() < deadline
+    finally:
+        if not answered:
+            abandoned = True
+            renewal.cancel()
+            _retain_abandoned_task_lease_operation(renewal, service.cayu_app._admission)
+    if not answered:
+        raise TimeoutError(too_late)
+    retained, started = renewal.result()
     if type(retained) is not bool:
-        raise TypeError("Product store returned an invalid execution heartbeat.") from None
+        raise _InvalidProductHeartbeat(
+            "Product store returned an invalid execution heartbeat."
+        ) from None
     if not retained:
         raise ProductExecutionClaimLost(
             "Product execution ownership was lost before completion."
         ) from None
+    lease.renewed(started)
+
+
+class _InvalidProductHeartbeat(TypeError):
+    """The store's answer breaks its contract, so repeating the call can't help."""
+
+
+def _product_claim_is_lost(error: Exception) -> bool:
+    """Whether a failed renewal proves that another attempt is pointless."""
+
+    return exception_tree_contains(
+        error,
+        (
+            _InvalidProductHeartbeat,
+            ProductExecutionClaimLost,
+            ProductOperationSettlementConflict,
+            ProductResultReceiptConflict,
+        ),
+    )
 
 
 async def _terminalize_failed_product_operation(

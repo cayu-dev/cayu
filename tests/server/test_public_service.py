@@ -1255,7 +1255,24 @@ def test_product_approval_interruption_exposes_bounded_recovery_status() -> None
     asyncio.run(scenario())
 
 
-def test_product_approval_continuation_records_receipt_before_terminal_settlement() -> None:
+@pytest.mark.parametrize("claimed_at_second_try", [False, True])
+def test_product_approval_continuation_records_receipt_before_terminal_settlement(
+    claimed_at_second_try,
+) -> None:
+    class SlowFirstClaimStore(MemoryProductStore):
+        """Its first claim takes longer than a lease may be relied on, and fails."""
+
+        fails = False
+
+        async def claim_execution(self, **kwargs) -> ProductOperationExecutionClaim | None:
+            if self.fails:
+                self.fails = False
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                loop.time = lambda: clock() + 85  # The request's own loop, gone after it.
+                raise ConnectionError("lost connection")
+            return await super().claim_execution(**kwargs)
+
     class ApprovalTool(Tool):
         spec = ToolSpec(
             name="approval_tool",
@@ -1301,7 +1318,7 @@ def test_product_approval_continuation_records_receipt_before_terminal_settlemen
             tools=[ApprovalTool()],
             tool_policy=RequireApproval(),
         )
-        store = MemoryProductStore()
+        store = SlowFirstClaimStore()
 
         async def product_auth(_request: Request) -> ProductPrincipal:
             return ProductPrincipal(tenant_id="tenant-a", subject_id="alice")
@@ -1341,6 +1358,7 @@ def test_product_approval_continuation_records_receipt_before_terminal_settlemen
         assert len(approvals) == 1
         public_approval = app.project_event_record_for_exposure(approvals[0]).event
         payload = public_approval.payload
+        store.fails = claimed_at_second_try
         response = TestClient(service.asgi_app).post(
             "/cayu/api/tool-approvals/resolve",
             auth=("operator", "operator-secret"),
@@ -1354,6 +1372,7 @@ def test_product_approval_continuation_records_receipt_before_terminal_settlemen
         )
 
         assert response.status_code == 200
+        assert not store.fails
         state = await app.session_store.load_state(reservation.operation.session_id)
         assert state is not None and state.status is SessionStatus.COMPLETED
         receipt_pending = store.by_work_id[reservation.operation.work_id]
@@ -3475,51 +3494,401 @@ def test_terminal_settlement_wins_an_in_flight_heartbeat(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
-def test_execution_stops_before_a_blocked_heartbeat_can_outlive_its_lease(
-    monkeypatch,
-) -> None:
-    class BlockedHeartbeatStore(MemoryProductStore):
-        async def heartbeat_execution(self, **_kwargs) -> bool:
-            await asyncio.Event().wait()
-            raise AssertionError("unreachable")
+def _in_running_heartbeat() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.get_name() == "cayu-public-operation-renewal"
 
-    monkeypatch.setattr(
-        "cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS",
-        0.001,
+
+async def _reserve_renewed_work(store) -> str:
+    await store.reserve(
+        tenant_id="tenant-a",
+        subject_id="test-subject",
+        idempotency_key="lease-renewal",
+        request_fingerprint=_product_request_fingerprint("work"),
+        public_id="op_lease_renewal",
+        work_id="work_lease_renewal",
+        session_id="session_lease_renewal",
+        task_id="task_lease_renewal",
+        request_text="work",
     )
-    monkeypatch.setattr(
-        "cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_TIMEOUT_SECONDS",
-        0.01,
-    )
-    store = BlockedHeartbeatStore()
+    return "work_lease_renewal"
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_slow_renewal_stops_the_work_only_when_its_lease_runs_out(monkeypatch, answers) -> None:
+    """The lease is 120 s; the work keeps its claim for 80 s after the last renewal began."""
+
+    class SlowRenewalStore(MemoryProductStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.renewing = asyncio.Event()
+            self.answer = asyncio.Event()
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            if _in_running_heartbeat() and not self.answer.is_set():
+                self.renewing.set()
+                await self.answer.wait()
+            return await super().heartbeat_execution(**kwargs)
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    store = SlowRenewalStore()
+    service, _store, _provider = _build_service(product_store=store)
+    assert service.cayu_app.task_store is not None
+    create_task = service.cayu_app.task_store.create_task
+    allow_work = asyncio.Event()
+
+    async def held_create_task(request):
+        await allow_work.wait()
+        return await create_task(request)
+
+    monkeypatch.setattr(service.cayu_app.task_store, "create_task", held_create_task)
+
+    async def scenario() -> None:
+        work_id = await _reserve_renewed_work(store)
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        passed = 0.0
+        monkeypatch.setattr(loop, "time", lambda: clock() + passed)
+        execution = asyncio.create_task(service.execute_work(work_id))
+        await store.renewing.wait()
+
+        passed = 40.0
+        await asyncio.sleep(0.01)
+        assert not execution.done()
+        assert store.by_work_id[work_id].status == "pending"
+
+        if answers:
+            store.answer.set()
+            allow_work.set()
+            completed = await execution
+            assert completed is not None
+            assert completed.status == "completed"
+            return
+
+        passed = 80.0
+        with pytest.raises(ProductExecutionClaimLost, match="renewed in time") as lost:
+            await execution
+        assert isinstance(lost.value.__cause__, TimeoutError)
+        # Settled under its own claim, which nobody else could take yet.
+        assert store.by_work_id[work_id].status == "failed"
+        assert store.execution_claims[work_id][1] > loop.time()
+
+    asyncio.run(scenario())
+
+
+def test_failed_renewals_are_tried_again_while_the_lease_holds(monkeypatch, caplog) -> None:
+    class UnreachableStore(MemoryProductStore):
+        failures = 0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.renewed = asyncio.Event()
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            if not _in_running_heartbeat():
+                return await super().heartbeat_execution(**kwargs)
+            if self.failures < 5:
+                self.failures += 1
+                raise ConnectionError("private-store-detail")
+            self.renewed.set()
+            return await super().heartbeat_execution(**kwargs)
+
+        async def finish(self, **kwargs) -> ProductOperation:
+            await self.renewed.wait()
+            return await super().finish(**kwargs)
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    store = UnreachableStore()
     service, _store, _provider = _build_service(product_store=store)
 
-    async def block_task_creation(_request) -> None:
+    async def scenario() -> None:
+        completed = await service.execute_work(await _reserve_renewed_work(store))
+        assert completed is not None
+        assert completed.status == "completed"
+
+    asyncio.run(scenario())
+    assert "lease renewal failed (ConnectionError)" in caplog.text
+    assert "private-store-detail" not in caplog.text
+
+
+@pytest.mark.parametrize("evidence", ["not_held", "raised_after_failure"])
+def test_a_lost_claim_ends_the_work_at_the_first_renewal(monkeypatch, evidence) -> None:
+    class TakenOverStore(MemoryProductStore):
+        renewals = 0
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            assert _in_running_heartbeat()
+            self.renewals += 1
+            if evidence == "raised_after_failure" and self.renewals == 1:
+                raise ConnectionError("lost connection")
+            self.execution_claims[kwargs["work_id"]] = (
+                "successor-claim",
+                asyncio.get_running_loop().time() + kwargs["lease_seconds"],
+            )
+            if evidence == "raised_after_failure":
+                raise ProductExecutionClaimLost
+            return False
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    store = TakenOverStore()
+    service, _store, provider = _build_service(product_store=store)
+
+    async def held_create_task(_request) -> None:
         await asyncio.Event().wait()
 
     assert service.cayu_app.task_store is not None
-    monkeypatch.setattr(service.cayu_app.task_store, "create_task", block_task_creation)
+    monkeypatch.setattr(service.cayu_app.task_store, "create_task", held_create_task)
 
     async def scenario() -> None:
-        await store.reserve(
-            tenant_id="tenant-a",
-            subject_id="test-subject",
-            idempotency_key="heartbeat-timeout",
-            request_fingerprint=_product_request_fingerprint("work"),
-            public_id="op_heartbeat_timeout",
-            work_id="work_heartbeat_timeout",
-            session_id="session_heartbeat_timeout",
-            task_id="task_heartbeat_timeout",
-            request_text="work",
-        )
+        work_id = await _reserve_renewed_work(store)
+        with pytest.raises((ProductExecutionClaimLost, BaseExceptionGroup)):
+            await service.execute_work(work_id)
+        assert store.renewals == (2 if evidence == "raised_after_failure" else 1)
+        assert store.by_work_id[work_id].status == "pending"
+        assert store.execution_claims[work_id][0] == "successor-claim"
+        assert provider.requests == []
 
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(
-                service.execute_work("work_heartbeat_timeout"),
-                timeout=2,
-            )
+    asyncio.run(scenario())
 
-        assert store.by_work_id["work_heartbeat_timeout"].status == "failed"
+
+class _MovedClock:
+    """The loop's clock, which the test moves on."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.passed = 0.0
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        monkeypatch.setattr(loop, "time", lambda: clock() + self.passed)
+
+    async def move_to(self, seconds: float) -> None:
+        self.passed = seconds
+        await asyncio.sleep(0.02)
+
+
+async def _ignore_cancellation_until(released: asyncio.Event) -> None:
+    """A store whose call can't be stopped, as one that waits for its own thread."""
+
+    while not released.is_set():
+        try:
+            await released.wait()
+        except asyncio.CancelledError:
+            continue
+
+
+async def _ended(execution: asyncio.Task, released: asyncio.Event) -> None:
+    """The operation ends by itself; the store is let go only if it doesn't."""
+
+    done, _pending = await asyncio.wait({execution}, timeout=10)
+    if not done:
+        released.set()
+        execution.cancel()
+        pytest.fail("The operation still runs.")
+    execution.result()
+
+
+@pytest.mark.parametrize("then", ["answers", "fails"])
+def test_the_work_stops_at_the_deadline_while_the_store_still_gives_up(monkeypatch, then) -> None:
+    class SlowToCancelStore(MemoryProductStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.renewing = asyncio.Event()
+            self.released = asyncio.Event()
+            self.ended = asyncio.Event()
+            self.renewals = 0
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            self.renewals += 1
+            self.renewing.set()
+            await _ignore_cancellation_until(self.released)
+            self.ended.set()
+            if then == "fails":
+                raise ConnectionError("lost connection")
+            return await super().heartbeat_execution(**kwargs)
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    store = SlowToCancelStore()
+    service, _store, _provider = _build_service(product_store=store)
+    stopped_at: list[float] = []
+
+    async def scenario() -> None:
+        clock = _MovedClock(monkeypatch)
+
+        async def held_create_task(_request) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped_at.append(clock.passed)
+
+        assert service.cayu_app.task_store is not None
+        monkeypatch.setattr(service.cayu_app.task_store, "create_task", held_create_task)
+        work_id = await _reserve_renewed_work(store)
+        execution = asyncio.create_task(service.execute_work(work_id))
+        await store.renewing.wait()
+        await clock.move_to(79.0)
+        assert not execution.done()
+        clock.passed = 80.0
+        with pytest.raises(ProductExecutionClaimLost, match="renewed in time"):
+            await _ended(execution, store.released)
+        assert stopped_at == [80.0]
+        assert not store.ended.is_set()
+        assert store.by_work_id[work_id].status == "failed"
+
+        # The call ends later, and nothing repeats it.
+        store.released.set()
+        await store.ended.wait()
+        await asyncio.sleep(0.01)
+        assert store.renewals == 1
+        assert store.by_work_id[work_id].status == "failed"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancels", [True, False])
+def test_renewals_do_not_extend_a_claim_check_that_never_answers(monkeypatch, cancels) -> None:
+    """The check before the provider is called hangs while the running renewals succeed."""
+
+    class HangingCheckStore(MemoryProductStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.checking = asyncio.Event()
+            self.released = asyncio.Event()
+            self.renewed_at: list[float] = []
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            if _in_running_heartbeat():
+                if self.checking.is_set():
+                    self.renewed_at.append(asyncio.get_running_loop().time())
+                return await super().heartbeat_execution(**kwargs)
+            # Stored, and its answer never arrives.
+            await super().heartbeat_execution(**kwargs)
+            self.checking.set()
+            if cancels:
+                await asyncio.Event().wait()
+            await _ignore_cancellation_until(self.released)
+            return True
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    store = HangingCheckStore()
+    service, _store, provider = _build_service(product_store=store)
+
+    async def scenario() -> None:
+        clock = _MovedClock(monkeypatch)
+        work_id = await _reserve_renewed_work(store)
+        execution = asyncio.create_task(service.execute_work(work_id))
+        await store.checking.wait()
+        for seconds in (30.0, 60.0, 75.0):
+            renewals = len(store.renewed_at)
+            await clock.move_to(seconds)
+            assert len(store.renewed_at) > renewals
+            assert not execution.done()
+        # A second more than 80 s, for the renewals made before the check began.
+        clock.passed = 81.0
+        with pytest.raises(TimeoutError, match="within its lease"):
+            await _ended(execution, store.released)
+        assert store.by_work_id[work_id].status == "failed"
+        assert provider.requests == []
+        store.released.set()
+        await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("call", ["claim", "check", "renewal"])
+def test_a_lease_counts_from_the_attempt_that_succeeded(monkeypatch, call, stored) -> None:
+    """The first attempt takes long and fails, or its answer is lost after it was stored."""
+
+    class SecondAttemptStore(MemoryProductStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed = False
+            self.succeeded = asyncio.Event()
+
+        async def _second_attempt(self, write, kwargs, seconds: float):
+            if not self.failed:
+                self.failed = True
+                if stored:
+                    await write(**kwargs)
+                clock.passed += seconds
+                raise ConnectionError("lost connection")
+            answer = await write(**kwargs)
+            self.succeeded.set()
+            return answer
+
+        async def claim_execution(self, **kwargs):
+            write = super().claim_execution
+            if call != "claim":
+                return await write(**kwargs)
+            return await self._second_attempt(write, kwargs, 85.0)
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            write = super().heartbeat_execution
+            if self.succeeded.is_set():  # From here on the lease isn't renewed any more.
+                await asyncio.Event().wait()
+            if call == "claim" or (call == "renewal") is not _in_running_heartbeat():
+                return await write(**kwargs)
+            return await self._second_attempt(write, kwargs, 60.0)
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    if call == "check":  # Only the check renews the lease here.
+        monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 30)
+    store = SecondAttemptStore()
+    service, _store, _provider = _build_service(product_store=store)
+    assert service.cayu_app.task_store is not None
+    clock: _MovedClock
+
+    async def held(*_args, **_kwargs) -> None:
+        await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        nonlocal clock
+        clock = _MovedClock(monkeypatch)
+        if call == "check":
+            monkeypatch.setattr("cayu.server.service._run_product_operation_bounded", held)
+        else:
+            monkeypatch.setattr(service.cayu_app.task_store, "create_task", held)
+        work_id = await _reserve_renewed_work(store)
+        execution = asyncio.create_task(service.execute_work(work_id))
+        await store.succeeded.wait()
+        await asyncio.sleep(0.02)  # The answer is taken before the clock moves.
+        succeeded = clock.passed
+        await clock.move_to(succeeded + 79.0)
+        assert not execution.done()
+        clock.passed = succeeded + 81.0
+        with pytest.raises(ProductExecutionClaimLost, match="renewed in time"):
+            await asyncio.wait_for(execution, timeout=10)
+        assert store.by_work_id[work_id].status == "failed"
+        assert store.execution_claims[work_id][1] > asyncio.get_running_loop().time()
+
+    asyncio.run(scenario())
+
+
+def test_an_unanswered_renewal_does_not_hold_the_finished_work(monkeypatch) -> None:
+    class UnansweredRenewalStore(MemoryProductStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.renewing = asyncio.Event()
+
+        async def heartbeat_execution(self, **kwargs) -> bool:
+            if _in_running_heartbeat():
+                self.renewing.set()
+                await asyncio.Event().wait()
+            return await super().heartbeat_execution(**kwargs)
+
+        async def finish(self, **kwargs) -> ProductOperation:
+            await self.renewing.wait()
+            return await super().finish(**kwargs)
+
+    monkeypatch.setattr("cayu.server.service.PRODUCT_EXECUTION_HEARTBEAT_SECONDS", 0.001)
+    store = UnansweredRenewalStore()
+    service, _store, _provider = _build_service(product_store=store)
+
+    async def scenario() -> None:
+        work_id = await _reserve_renewed_work(store)
+        # Less than the 80 s that the renewal could still take.
+        completed = await asyncio.wait_for(service.execute_work(work_id), timeout=60)
+        assert completed is not None
+        assert completed.status == "completed"
 
     asyncio.run(scenario())
 

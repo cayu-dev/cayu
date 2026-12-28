@@ -2899,10 +2899,7 @@
     "create_router.<locals>.get_causal_budget_summary"
   ],
   "cayu.server.service:PRODUCT_EXECUTION_HEARTBEAT_SECONDS": [
-    "_run_product_operation_with_heartbeat.<locals>.heartbeat"
-  ],
-  "cayu.server.service:PRODUCT_EXECUTION_HEARTBEAT_TIMEOUT_SECONDS": [
-    "_retain_product_execution_claim"
+    "_run_product_operation_with_heartbeat"
   ],
   "cayu.server.service:_PUBLIC_RESULT_CAPTURE_BYTES": [
     "_BoundedProductResultCapture.__init__",
