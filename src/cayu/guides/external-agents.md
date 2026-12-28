@@ -450,6 +450,16 @@ The rest of this guide is the detailed contract.
 and the native tool bridge. SDK imports happen only when an adapter starts. The HTTP gateway lives in
 `cayu.external_agents.server` and requires the server extra.
 
+In an adapter of your own, expect the cleanup to be cancelled while it runs. A deadline
+around an `asyncio.TaskGroup` with the run in it, for example, stops the run and then
+cancels it once more, and an `await` in a plain `finally` ends there. What must finish,
+such as stopping the CLI, belongs in `join_cleanup(operation)` from
+`cayu.external_agents.environment`. It lets the operation finish and then raises the
+operation's own error or, if there is none, the cancellation. Or run it in a task of its
+own, shield it, and wait until it is done. The Claude and Codex adapters stop their CLI
+with `join_cleanup`. It waits for as long as the operation takes, so give one that could
+hang a time limit of its own.
+
 ## Sessions, tasks and deadlines
 
 `run_external_agent(app, request, adapter, prompt=..., output_schema=...)` returns
