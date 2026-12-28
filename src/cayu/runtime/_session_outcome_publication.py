@@ -164,6 +164,9 @@ from cayu.sessions._checkpoint_mutations import (
 from cayu.sessions._checkpoint_preservation import (
     _invocation_lifecycle_authority_mutation_scope,
 )
+from cayu.sessions._completion_finalization import (
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
@@ -1485,6 +1488,9 @@ class SessionOutcomePublication:
                 await self.claim_invocation_terminal_decision(
                     session=state.session,
                     decision=failure_terminal_decision,
+                    finalization_marker=await failed_run_marker(
+                        self._environment_lifecycle, context
+                    ),
                 )
             except (SessionRunFenced, SessionStatusConflict) as refused:
                 # A stop that has moved the session on is published by whoever
@@ -1893,8 +1899,12 @@ class SessionOutcomePublication:
         *,
         session: Session,
         decision: InvocationTerminalDecision,
+        finalization_marker: dict[str, Any] | None = None,
     ) -> None:
         """Install one exact terminal winner before outcome-specific effects.
+
+        ``finalization_marker`` names the bound workspace that a failed run leaves to
+        finalize, unless one is owed already. It is stored in the same write.
 
         A failed write is made again: one that had committed replays its own decision,
         and one that a stop or another owner has overtaken since is refused.
@@ -1932,7 +1942,12 @@ class SessionOutcomePublication:
                 raise SessionRunFenced(
                     "Invocation terminal decision lost its execution-profile authority."
                 )
-            return checkpoint_with_invocation_terminal_decision(checkpoint, decision)
+            decided = checkpoint_with_invocation_terminal_decision(checkpoint, decision)
+            if finalization_marker is not None:
+                decided.setdefault(
+                    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY, finalization_marker
+                )
+            return decided
 
         with _invocation_lifecycle_authority_mutation_scope():
             await _despite_a_store_error(

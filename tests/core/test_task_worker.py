@@ -2895,10 +2895,10 @@ def test_remote_interrupt_wins_linked_task_failure_and_preserves_queued_turn(
         if settle_before_stale_claim:
             original_claim = owner._session_outcomes.claim_invocation_terminal_decision
 
-            async def pause_stale_failure_claim(*, session, decision):
+            async def pause_stale_failure_claim(**claim):
                 stale_claim_entered.set()
                 await release_stale_claim.wait()
-                await original_claim(session=session, decision=decision)
+                await original_claim(**claim)
 
             monkeypatch.setattr(
                 owner._session_outcomes,
@@ -3151,8 +3151,8 @@ def test_linked_task_failure_winner_fences_remote_interrupt(
         release_failure_owner = asyncio.Event()
         original_claim = owner._session_outcomes.claim_invocation_terminal_decision
 
-        async def claim_then_pause(*, session, decision):
-            await original_claim(session=session, decision=decision)
+        async def claim_then_pause(**claim):
+            await original_claim(**claim)
             decision_claimed.set()
             await release_failure_owner.wait()
 
