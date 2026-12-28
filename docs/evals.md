@@ -4335,6 +4335,10 @@ attributed transcript, publication-marker state, and exact boundary/count/byte
 metadata, including the complete canonical returned size. It excludes later
 event telemetry and fails with a typed error instead of truncating incomplete,
 contradictory, or oversized evidence.
+A session is refused for good once SQLite's `prune_events` has taken one of its chained
+events; the error names the last one's sequence. Pruning only events without a chain hash
+(streamed deltas, and events from before the [event chain](event-chain.md)) leaves no record,
+so such a session is judged by the events it still has.
 
 After a fresh completed or failed eval drains `CayuApp.run(...)` completely
 (including runtime hooks), the runner uses this operation to build the root

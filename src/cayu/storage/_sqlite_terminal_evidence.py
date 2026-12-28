@@ -38,6 +38,7 @@ from cayu.sessions.terminal_evidence import (
 )
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_transcript_content as transcript_content
+from cayu.storage._event_chain import sqlite_pruned_through
 from cayu.storage._sqlite_connection import SQLiteOperationRunner
 
 
@@ -211,6 +212,12 @@ async def _load_evidence(
             ):
                 raise TerminalSessionEvidenceError(
                     TerminalSessionEvidenceErrorCode.EVIDENCE_INCONSISTENT
+                )
+            pruned_through = sqlite_pruned_through(connection, session_id)
+            if pruned_through is not None:
+                raise TerminalSessionEvidenceError(
+                    TerminalSessionEvidenceErrorCode.EVIDENCE_INCONSISTENT,
+                    detail=f"Events up to sequence {pruned_through} were pruned.",
                 )
             if (
                 int(session_preflight["stored_bytes"])
