@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
@@ -79,6 +80,7 @@ from cayu.runtime._execution_profile_admission import resolve_provider_adapter_c
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._model_errors import (
     model_provider_error_from_payload,
+    resolve_completion_billing_identity,
     resolve_request_billing_identity,
 )
 from cayu.runtime._provider_stream import (
@@ -112,6 +114,8 @@ from cayu.sessions.store import SessionStore
 from cayu.tasks.handler_cancellation import refuse_model_call_after_task_cancellation
 from cayu.tools.inference import InferenceLimits, copy_inference_limits, validate_inference_purpose
 from cayu.vaults.redaction import SecretRedactor
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -950,6 +954,22 @@ class AuxiliaryInferenceOwner:
                                 charge = request_charge_from_payload(
                                     payload
                                 ) or pending_request_charge(payload)
+                                if event.type is ModelStreamEventType.COMPLETED:
+                                    try:
+                                        billing_identity = resolve_completion_billing_identity(
+                                            provider,
+                                            billing_identity,
+                                            payload,
+                                            provider_name=binding.provider_name,
+                                        )
+                                    except ModelProviderError as exc:
+                                        # The answer is paid for, so the tool gets it.
+                                        logger.warning(
+                                            "What a tool's model call is billed as could not be "
+                                            "read from its answer (%s); it counts as it was "
+                                            "requested.",
+                                            exc.error_code,
+                                        )
                                 metrics = normalize_usage_metrics(
                                     provider_name=provider.billing_provider_name
                                     or binding.provider_name,
@@ -957,7 +977,6 @@ class AuxiliaryInferenceOwner:
                                     requested_model=binding.model,
                                     raw_usage=raw_usage,
                                     usage_dialect=invocation.registered_provider.usage_dialect,
-                                    billing_identity=billing_identity,
                                 )
                                 usage_status = (
                                     "observed"
@@ -1096,6 +1115,11 @@ class AuxiliaryInferenceOwner:
                     "attempt": stage.dispatch_ordinal + 1,
                     "usage_status": usage_status,
                     "usage_metrics": usage_metrics_payload(metrics),
+                    **(
+                        {}
+                        if billing_identity is None
+                        else {"billing_identity": billing_identity.model_dump(mode="json")}
+                    ),
                     **({} if charge is None else {REQUEST_CHARGE_KEY: charge.payload()}),
                     **(
                         {"retry_decision": decision.model_dump(mode="json")}
