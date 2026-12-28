@@ -76,6 +76,16 @@ def _decides(out: str) -> list[str]:
     return listed
 
 
+def test_a_call_that_plans_runs_lists_them_even_when_it_is_the_only_one(shown) -> None:
+    lines = _decides(shown("ask_send", planning=True))
+    assert [line.strip() for line in lines] == [
+        "1. ask_send: runs if approved",
+        "| It runs run_in_copy in copy: Runs a command.",
+        "runs run_in_copy in copy",
+        "| Runs a command.",
+    ]
+
+
 class _Quoting(ByName):
     """Asks with a reason that quotes what the model wrote."""
 

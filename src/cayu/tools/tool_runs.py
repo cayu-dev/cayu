@@ -13,7 +13,7 @@ from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from cayu._validation import require_durable_clean_nonblank
+from cayu._validation import copy_durable_json_object, require_durable_clean_nonblank
 from cayu.runners.base import Runner
 from cayu.workspaces.base import Workspace
 
@@ -42,6 +42,27 @@ class ToolPlace:
             raise TypeError("ToolPlace.runner must be a Runner.")
         if self.workspace is None and self.runner is None:
             raise ValueError("A ToolPlace needs a workspace or a runner.")
+
+
+@dataclass(frozen=True)
+class PlannedToolRun:
+    """One run a tool will ask for through ``ctx.tools``, named before its call starts.
+
+    ``place`` is the name the ``ToolPlace`` will have. The run a tool makes later is this one
+    when its tool, arguments, place name and ``key`` are the same.
+    """
+
+    tool_name: str
+    arguments: Mapping[str, Any] = field(repr=False)
+    place: str
+    key: str = "run"
+
+    def __post_init__(self) -> None:
+        for name in ("tool_name", "place", "key"):
+            require_durable_clean_nonblank(getattr(self, name), name)
+        object.__setattr__(
+            self, "arguments", copy_durable_json_object(dict(self.arguments), "arguments")
+        )
 
 
 class ToolPlaceUnsettledError(RuntimeError):
@@ -90,7 +111,8 @@ class ToolRuns:
 
         The agent's tool policy and ``before_tool_call`` hooks are asked again, about this
         tool, these arguments and this place. A refusal comes back as an error result that
-        names the tool; a decision that needs a person's approval is a refusal too. An
+        names the tool; a decision that needs a person's approval is a refusal too, unless the
+        person approved this run with the call (``Tool.planned_runs``). An
         exception the tool raises is raised here unchanged. ``key`` tells apart several
         runs in one call, and each may be used once.
         """

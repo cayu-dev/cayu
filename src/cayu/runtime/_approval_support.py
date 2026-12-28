@@ -510,6 +510,10 @@ def bounded_pending_approval_event_payload(
         raw_call.pop("targeted_tool_rejection", None)
         raw_call.pop("literal_redaction_marker", None)
         raw_call.pop("arguments", None)
+        for run in raw_call.get("planned_runs", ()):
+            run.pop("arguments", None)
+            if not publish_policy_output:
+                run.pop("reason", None)
         raw_call[tool_argument_publication.ARGUMENTS_STATE_FIELD] = "quarantined"
         if not publish_policy_output:
             raw_call.pop("reason", None)
@@ -1539,6 +1543,11 @@ def pending_tool_call_approvals(
                     else {}
                 ),
                 active_taint_labels=sorted(active_taint_by_id.get(tool_call.id, frozenset())),
+                planned_runs=(
+                    tool_call.planned_runs
+                    if policy_result is None
+                    else policy_result._planned_runs or tool_call.planned_runs
+                ),
             )
         )
     return pending_approvals
@@ -1572,6 +1581,7 @@ def tool_call_request_from_pending(
         targeted_tool_rejection=call.targeted_tool_rejection,
         # Replacement arguments come from the approver, not the proposal.
         literal_redaction_marker=call.literal_redaction_marker is True and arguments is None,
+        planned_runs=call.planned_runs if arguments is None else (),
     )
 
 

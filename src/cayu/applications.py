@@ -1586,6 +1586,7 @@ class CayuApp(
             event_writer=self._event_writer,
             secret_redactor=self._secret_redactor,
             clock=self._clock,
+            tool_timeout_seconds=self._tool_timeout_seconds,
         )
 
         tool_hooks = ToolInvocationHooks(

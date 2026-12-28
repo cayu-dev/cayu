@@ -328,6 +328,14 @@ export interface InboxItem {
       tool_name: string | null
       on_grant: "eligible" | "denied" | "withheld"
       reason: string | null
+      /** The runs its tool will make in other places if it runs. Absent when it planned none. */
+      planned_runs?: {
+        tool_name: string
+        place: string
+        /** Whether this run is one that needs a person; approving the call covers it. */
+        needs_approval: boolean
+        reason: string | null
+      }[]
     }[]
   } | null
   /**
@@ -584,6 +592,8 @@ export interface HumanReviewView {
     tool_call_id: string
     tool_name: string
     on_grant: "eligible" | "denied" | "withheld"
+    /** The runs its tool planned in other places. Their arguments are in `fields`. */
+    planned_runs?: { tool_name: string; place: string }[]
   }[]
   display_format?: "html_escaped_text"
 }

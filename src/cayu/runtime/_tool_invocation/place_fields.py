@@ -27,6 +27,7 @@ REQUEST_FIELDS: FieldSources = {
     "targeted_tool_invocation": ("none", "it resolves the outer tool's name"),
     "targeted_tool_rejection": ("none", "a rejected call runs nothing"),
     "literal_redaction_marker": ("own", "a marker belongs to arguments a person approved"),
+    "planned_runs": ("none", "an inner tool runs no other tool"),
     "argument_presence": ("own", "computed from the arguments"),
 }
 

@@ -30169,6 +30169,14 @@
             "title": "On Grant",
             "type": "string"
           },
+          "planned_runs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/HumanReviewPlannedRun"
+            },
+            "title": "Planned Runs",
+            "type": "array"
+          },
           "tool_call_id": {
             "maxLength": 512,
             "title": "Tool Call Id",
@@ -30365,6 +30373,28 @@
           "key"
         ],
         "title": "HumanReviewLongFieldView",
+        "type": "object"
+      },
+      "HumanReviewPlannedRun": {
+        "additionalProperties": false,
+        "description": "A run the call's tool will make in another place if the call is approved.",
+        "properties": {
+          "place": {
+            "maxLength": 512,
+            "title": "Place",
+            "type": "string"
+          },
+          "tool_name": {
+            "maxLength": 512,
+            "title": "Tool Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name",
+          "place"
+        ],
+        "title": "HumanReviewPlannedRun",
         "type": "object"
       },
       "HumanReviewReference": {
@@ -30612,6 +30642,14 @@
             ],
             "title": "On Grant",
             "type": "string"
+          },
+          "planned_runs": {
+            "description": "The runs its tool will make in other places if it runs, as it planned them.",
+            "items": {
+              "$ref": "#/components/schemas/InboxPlannedRun"
+            },
+            "title": "Planned Runs",
+            "type": "array"
           },
           "reason": {
             "anyOf": [
@@ -31718,6 +31756,43 @@
           "has_more"
         ],
         "title": "InboxPage",
+        "type": "object"
+      },
+      "InboxPlannedRun": {
+        "additionalProperties": false,
+        "description": "A run an approved call will make in another place.",
+        "properties": {
+          "needs_approval": {
+            "description": "Whether this run is one that needs a person; approving the call covers it.",
+            "title": "Needs Approval",
+            "type": "boolean"
+          },
+          "place": {
+            "title": "Place",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "tool_name": {
+            "title": "Tool Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name",
+          "place",
+          "needs_approval"
+        ],
+        "title": "InboxPlannedRun",
         "type": "object"
       },
       "InboxProfileAdoption": {

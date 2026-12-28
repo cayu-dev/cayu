@@ -44,6 +44,7 @@ from cayu.tools.targeted_projection import TargetedToolMode
 from cayu.vaults.redaction import contains_redacted_secret
 
 if TYPE_CHECKING:
+    from cayu.approvals.tools import PendingPlannedToolRun
     from cayu.knowledge.scopes import AgentKnowledgeScope
     from cayu.mcp.tools import McpToolset
     from cayu.runtime._tool_effect_reconciliation import RegisteredToolEffectReconciler
@@ -272,6 +273,9 @@ class ToolCallRequest:
     # while the arguments quote the marker, so a copy that drops them drops it.
     # It is evidence about the arguments, not part of the call's identity.
     literal_redaction_marker: bool = field(default=False, compare=False)
+    # The runs a person approved with this call (``Tool.planned_runs``). Like the marker, it is
+    # not part of the call's identity.
+    planned_runs: tuple[PendingPlannedToolRun, ...] = field(default=(), compare=False)
     argument_presence: dict[str, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -380,6 +384,9 @@ def copy_tool_call_request(
         ),
         literal_redaction_marker=value.literal_redaction_marker
         and (arguments is None or arguments == value.arguments),
+        planned_runs=(
+            value.planned_runs if arguments is None or arguments == value.arguments else ()
+        ),
     )
 
 

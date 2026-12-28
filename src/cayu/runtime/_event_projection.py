@@ -1364,6 +1364,11 @@ def _quarantine_pre_execution_tool_arguments(
         value.pop("arguments", None)
         value.pop("effective_arguments", None)
         value.pop("approved_arguments", None)
+        planned_runs = value.get("planned_runs")
+        if type(planned_runs) is list:
+            for run in planned_runs:
+                if type(run) is dict:
+                    run.pop("arguments", None)
         if had_private_arguments or had_quarantine_marker:
             value["arguments_state"] = "quarantined"
 

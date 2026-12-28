@@ -22,7 +22,7 @@ from cayu.approvals.tools import (
 from cayu.execution_units import ToolRoundIdentity
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions._checkpoint_secret_validation import durable_value_contains_secret
-from cayu.sessions.pending_action_contracts import PendingApprovalCall
+from cayu.sessions.pending_action_contracts import PendingApprovalCall, PendingApprovalRun
 from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
 from cayu.vaults.redaction import SecretRedactor
 
@@ -244,6 +244,7 @@ def approval_calls(approval: PendingToolApproval) -> tuple[PendingApprovalCall, 
     """
 
     calls = []
+    public = approval.publish_arguments is True and approval.secret_resolution_scope == "static"
     for call in approval.tool_calls:
         on_grant = call_on_grant(call)
         withheld = on_grant == "withheld"
@@ -254,6 +255,17 @@ def approval_calls(approval: PendingToolApproval) -> tuple[PendingApprovalCall, 
                 reason=None
                 if withheld
                 else public_pending_approval_reason(approval, tool_call_id=call.tool_call_id),
+                planned_runs=()
+                if on_grant != "eligible"
+                else tuple(
+                    PendingApprovalRun(
+                        tool_name=run.tool_name,
+                        place=run.place,
+                        needs_approval=run.needs_approval,
+                        reason=run.reason if public else None,
+                    )
+                    for run in call.planned_runs
+                ),
             )
         )
     return tuple(calls)

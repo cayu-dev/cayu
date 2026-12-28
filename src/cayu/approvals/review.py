@@ -123,10 +123,20 @@ class HumanReviewDisclosure(_ReviewModel):
         return self
 
 
+class HumanReviewPlannedRun(_ReviewModel):
+    """A run the call's tool will make in another place if the call is approved."""
+
+    tool_name: str = Field(max_length=512)
+    place: str = Field(max_length=512)
+
+
 class HumanReviewCall(_ReviewModel):
     tool_call_id: str = Field(max_length=512)
     tool_name: str = Field(max_length=512)
     on_grant: Literal["eligible", "denied", "withheld"]
+    planned_runs: tuple[HumanReviewPlannedRun, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 @dataclass(frozen=True)
@@ -140,6 +150,11 @@ class HumanReviewSource:
     secret_resolution_scope: Literal["static", "dynamic", "unknown"]
     calls: tuple[HumanReviewCall, ...]
     arguments_by_call: Mapping[str, Mapping[str, Any]] = field(repr=False)
+    #: The arguments of each call's ``planned_runs``, in their order. Empty when ``decided``:
+    #: they are kept only while the approval waits.
+    planned_arguments_by_call: Mapping[str, tuple[Mapping[str, Any], ...]] = field(
+        default_factory=dict, repr=False
+    )
     question: str | None = field(default=None, repr=False)
     options: tuple[str, ...] = field(default=(), repr=False)
     expires_at: datetime | None = None
@@ -200,6 +215,8 @@ class DecidedApprovalView(_ReviewModel):
 
     ``fields`` and ``summary`` show the arguments as they were **proposed**, not what ran:
     ``changed_by_approver`` says that a person approved the call with other arguments.
+    A call's ``planned_runs`` have their tool and place, since a run's arguments are kept only
+    while the approval waits. They are left out unless ``status`` is ``permitted``.
     Nothing can be decided from this view, so it has no reference.
 
     ``decision`` is what was decided, from the moment it is stored. It doesn't say what

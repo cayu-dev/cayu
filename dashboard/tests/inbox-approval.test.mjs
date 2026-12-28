@@ -76,21 +76,31 @@ test("an approval lists every call its decision settles", () => {
         name: "send_letter",
         outcome: "runs if you approve",
         reason: "Needs a person.",
+        runs: [],
       },
       {
         position: 2,
         name: "delete_letter",
         outcome: "denied by the policy, doesn't run",
         reason: null,
+        runs: [],
       },
       {
         position: 3,
         name: "An unnamed call",
         outcome: "can't run, since nothing allows it",
         reason: null,
+        runs: [],
       },
     ],
   )
+})
+
+test("a single call is listed when it plans runs in other places", () => {
+  const planned_runs = [{ tool_name: "exec", place: "copy", needs_approval: true, reason: null }]
+  const calls = [{ tool_name: "build", on_grant: "eligible", reason: null, planned_runs }]
+  const [call] = decidedCalls({ approval: { calls } })
+  assert.deepEqual(call.runs, [{ name: "exec", place: "copy", reason: null }])
 })
 
 test("one call is said only when a source says so and none disagrees", () => {

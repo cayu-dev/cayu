@@ -2061,7 +2061,7 @@ tool too:
 | Argument schema | Asked again |
 | Taint labels | The session's, with those of tools already run in this call |
 | Tool policy | Asked again, with `ToolPolicyRequest.place` as the place's name |
-| A person's approval, from the policy or the tool's `approval_reason` | Refused |
+| A person's approval, from the policy or the tool's `approval_reason` | Refused, unless it was planned and approved with the call |
 | `before_tool_call` hooks | Run again; changed arguments go back to the policy |
 | Resource access and execution deadline | Asked again before the tool starts |
 | Command policy and path guards | The inner tool's own, in the place |
@@ -2072,6 +2072,41 @@ A refusal comes back as an error result that says which tool was refused in whic
 place, and why. The outer tool decides what to do with it, and the call ends as
 the outer tool's own result says. Since nothing can pause inside a call, a
 decision that needs a person's approval is a refusal.
+
+**Planned runs.** `Tool.planned_runs(args)` names such runs before the call
+starts, each a `PlannedToolRun(tool_name, arguments, place, key)`. The policy is
+asked about each at admission with the place's name, no `workspace_id` (the place
+doesn't exist yet), the taint labels of the runs before it, and
+`metadata["cayu:dry_run"]`, so a policy that counts calls can count the run when
+it is made. The call gets the strongest of the answers: a denied run refuses the
+call and nobody is asked; one that needs a person makes the whole call wait, for
+the shortest of the time limits.
+
+- The plan is stored with the waiting call, so it is part of what
+  `reviewed_approval_digest` covers. Pending actions, the inbox, `cayu inbox show`
+  and the dashboard list the runs under their call. `ToolArgumentReview` shows the
+  arguments `fields` lists for the inner tool. Approval events leave them out.
+- When the view can't show the whole plan, one long field (`<call>.0`) holds every
+  listed argument of all the call's runs, however many there are.
+- What the policy said about a run is as private as the run's own tool: if that tool
+  doesn't publish its arguments, neither the approval event nor the inbox repeats a
+  reason or metadata of the round, only which runs ask. A question asked in the same
+  round publishes nothing of the plan.
+- An approval covers each planned run once, for the same tool, arguments, place
+  name and key, while no taint label beyond the planned ones is active. The
+  policy is asked again when the run is made, and can still deny it.
+- The tool is asked for its plan again before an approved call starts. If it
+  differs, the call is refused without running, and the model can make it again to
+  ask about the new plan. That holds after an upgrade too, when the answer adopts
+  the new build's execution profile.
+- A call with a plan can't be approved with changed arguments.
+- A plan that can't be used refuses the call before anyone is asked: `planned_runs`
+  raises or takes longer than `tool_timeout_seconds`, names a tool that isn't in
+  `runs_tools`, repeats a key, or holds a secret.
+- An approved run that is never made is no error. The call's terminal event lists
+  it in `approved_runs_not_made`.
+- `describe_tool_routes` counts what the inner tools' policies can ask as possible
+  for the outer tool, without knowing which runs it plans.
 
 An inner run ends as a direct call of the same tool would. What it may have read
 taints the runs after it, however it ended, unless it was refused. Its secrets

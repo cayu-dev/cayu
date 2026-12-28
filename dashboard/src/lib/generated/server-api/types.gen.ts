@@ -14789,6 +14789,10 @@ export type HumanReviewCall = {
      */
     on_grant: 'eligible' | 'denied' | 'withheld';
     /**
+     * Planned Runs
+     */
+    planned_runs?: Array<HumanReviewPlannedRun>;
+    /**
      * Tool Call Id
      */
     tool_call_id: string;
@@ -14906,6 +14910,22 @@ export type HumanReviewLongFieldView = {
      * Text
      */
     text?: string | null;
+};
+
+/**
+ * HumanReviewPlannedRun
+ *
+ * A run the call's tool will make in another place if the call is approved.
+ */
+export type HumanReviewPlannedRun = {
+    /**
+     * Place
+     */
+    place: string;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**
@@ -15040,6 +15060,12 @@ export type InboxApprovalCall = {
      * What approving does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.
      */
     on_grant: 'eligible' | 'denied' | 'withheld';
+    /**
+     * Planned Runs
+     *
+     * The runs its tool will make in other places if it runs, as it planned them.
+     */
+    planned_runs?: Array<InboxPlannedRun>;
     /**
      * Reason
      *
@@ -15635,6 +15661,32 @@ export type InboxPage = {
      * Next Cursor
      */
     next_cursor: string | null;
+};
+
+/**
+ * InboxPlannedRun
+ *
+ * A run an approved call will make in another place.
+ */
+export type InboxPlannedRun = {
+    /**
+     * Needs Approval
+     *
+     * Whether this run is one that needs a person; approving the call covers it.
+     */
+    needs_approval: boolean;
+    /**
+     * Place
+     */
+    place: string;
+    /**
+     * Reason
+     */
+    reason?: string | null;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**

@@ -835,6 +835,10 @@ def public_pending_user_input_event_payload(
         pending_call.pop("targeted_tool_invocation", None)
         pending_call.pop("targeted_tool_rejection", None)
         pending_call.pop("literal_redaction_marker", None)
+        # Nobody approves the plan here, and what a policy said of it can quote its arguments.
+        if pending_call.pop("planned_runs", None):
+            pending_call.pop("reason", None)
+            pending_call.pop("metadata", None)
     if question is None:
         payload.pop("question", None)
         payload.pop("options", None)

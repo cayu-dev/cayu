@@ -41,8 +41,11 @@ _NOT_SHOWN_LABEL = "Not shown"
 # Room kept for the note that says how much didn't fit.
 _NOTE_RESERVE_BYTES = 256
 _UNLISTED_TOOL_TEXT = "Arguments are not shown for this tool."
+_PLANNED_ARGUMENTS_GONE = "Its arguments are not kept after the decision."
+_NO_ARGUMENTS = (_UNLISTED_TOOL_TEXT, _PLANNED_ARGUMENTS_GONE)
 # A long field's key: the call's position in the round, then the argument's in ``fields``.
-_LONG_FIELD_KEY = re.compile(r"([1-9][0-9]{0,3})\.([1-9][0-9]{0,3})\Z")
+# Zero stands for every run the call plans, so one key reaches them all however many they are.
+_LONG_FIELD_KEY = re.compile(r"([1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\Z")
 _NO_KEY_TEXT = (
     "ToolArgumentReview has no binding_key: pass one, give the CayuApp (or its session "
     "store) a public authority alias keyring, or set CAYU_HUMAN_REVIEW_KEY to the unpadded "
@@ -213,17 +216,29 @@ class ToolArgumentReview(HumanReviewPolicy):
         if source.kind == "user_input":
             selected = [source.question, list(source.options)] if self._questions else []
         else:
+            shown = [
+                (call.tool_name, source.arguments_by_call.get(call.tool_call_id) or {})
+                for call in source.calls
+            ] + [
+                (run.tool_name, arguments)
+                for call in source.calls
+                if not source.decided
+                for run, arguments in zip(
+                    call.planned_runs,
+                    source.planned_arguments_by_call.get(call.tool_call_id, ()),
+                    strict=True,
+                )
+            ]
             selected = [
                 [
-                    call.tool_name,
+                    tool_name,
                     {
                         name: arguments[name]
-                        for name in self._fields.get(call.tool_name, ())
+                        for name in self._fields.get(tool_name, ())
                         if name in arguments
                     },
                 ]
-                for call in source.calls
-                for arguments in (source.arguments_by_call.get(call.tool_call_id) or {},)
+                for tool_name, arguments in shown
             ]
         if redactor.redact_json(selected) != selected:
             return HumanReviewDisclosure(status="redacted")
@@ -248,10 +263,16 @@ class ToolArgumentReview(HumanReviewPolicy):
             attest = self._attest or not shows_arguments
         fields, whole = _fit([(label, text) for label, text, _ in entries])
         # The disclosure holds at most 32; the note still counts what's past them.
-        long_fields = tuple(
-            HumanReviewLongField(key=key, label=_label(label), characters=len(text))
+        cut = {
+            key: (label, text)
             for index, (label, text, key) in enumerate(entries)
             if key is not None and index not in whole
+        }
+        long_fields = tuple(
+            HumanReviewLongField(key=key, label=_label(label), characters=len(text))
+            for key, (label, text) in (
+                (key, self._planned_runs_field(source, key) or entry) for key, entry in cut.items()
+            )
         )[:_MAX_FIELDS]
         return HumanReviewDisclosure(
             status="permitted",
@@ -270,6 +291,9 @@ class ToolArgumentReview(HumanReviewPolicy):
         call_number, name_number = (int(group) for group in match.groups())
         if call_number > len(source.calls):
             return None
+        if name_number == 0:
+            planned = self._planned_runs_field(source, key)
+            return None if planned is None else planned[1]
         call = source.calls[call_number - 1]
         names = self._fields.get(call.tool_name, ())
         if name_number > len(names):
@@ -277,6 +301,38 @@ class ToolArgumentReview(HumanReviewPolicy):
         arguments = source.arguments_by_call.get(call.tool_call_id) or {}
         name = names[name_number - 1]
         return _text(arguments[name]) if name in arguments else None
+
+    def _planned_entries(self, source: HumanReviewSource, number: int) -> list[tuple[str, str]]:
+        """(label, text) for what the view shows of each run call ``number`` plans."""
+
+        call = source.calls[number - 1]
+        entries: list[tuple[str, str]] = []
+        if source.decided:
+            return [
+                (f"runs {run.tool_name} in {run.place}", _PLANNED_ARGUMENTS_GONE)
+                for run in call.planned_runs
+            ]
+        planned = source.planned_arguments_by_call.get(call.tool_call_id, ())
+        for run, arguments in zip(call.planned_runs, planned, strict=True):
+            where = f"runs {run.tool_name} in {run.place}"
+            names = self._fields.get(run.tool_name)
+            if names is None:
+                entries.append((where, _UNLISTED_TOOL_TEXT))
+                continue
+            entries += [
+                (f"{where}: {name}", _text(arguments[name])) for name in names if name in arguments
+            ]
+        return entries
+
+    def _planned_runs_field(self, source: HumanReviewSource, key: str) -> tuple[str, str] | None:
+        """The long field of a whole plan: its label and text, or None for another key."""
+
+        number, _, name = key.partition(".")
+        entries = self._planned_entries(source, int(number)) if name == "0" else []
+        if not entries:
+            return None
+        text = "\n\n".join(f"{label}\n{text}" for label, text in entries)
+        return f"{_call_prefix(source, int(number))}: every run it plans", text
 
     def _summary(self, source: HumanReviewSource) -> HumanReviewField | None:
         lines: list[tuple[str, str]] = []
@@ -306,7 +362,10 @@ class ToolArgumentReview(HumanReviewPolicy):
         shows_arguments = False
         several = len(source.calls) > 1
         for number, call in enumerate(source.calls, start=1):
-            prefix = f"{call.tool_name} (call {number})" if several else call.tool_name
+            prefix = _call_prefix(source, number)
+            for label, text in self._planned_entries(source, number):
+                entries.append((f"{prefix} {label}", text, f"{number}.0"))
+                shows_arguments = shows_arguments or text not in _NO_ARGUMENTS
             names = self._fields.get(call.tool_name)
             if names is None:
                 entries.append((prefix, _UNLISTED_TOOL_TEXT, None))
@@ -321,6 +380,11 @@ class ToolArgumentReview(HumanReviewPolicy):
                 entries.append((label, _text(arguments[name]), f"{number}.{index}"))
                 shows_arguments = True
         return entries, shows_arguments
+
+
+def _call_prefix(source: HumanReviewSource, number: int) -> str:
+    name = source.calls[number - 1].tool_name
+    return f"{name} (call {number})" if len(source.calls) > 1 else name
 
 
 def _text(value: object) -> str:

@@ -154,6 +154,7 @@ from cayu.runtime._tool_invocation.hooks import (
     _project_tool_call_for_hook,
 )
 from cayu.runtime._tool_invocation.places import PlaceToolRuns
+from cayu.runtime._tool_invocation.planned_runs import approved_plan_refusal
 from cayu.runtime._tool_invocation.resources import ToolInvocationCall, ToolInvocationResources
 from cayu.runtime._tool_invocation.terminal import (
     DeferredTerminalCaptureRecorder,
@@ -1123,6 +1124,16 @@ class ToolInvocation:
                 reason=argument_error,
                 metadata={"reason": "invalid_arguments"},
             )
+        plan_refused = (
+            await approved_plan_refusal(
+                registered_tool, tool_call, time_limit=self._tool_timeout_seconds
+            )
+            if approval_id is not None and argument_error is None and not limit_refused
+            else None
+        )
+        if plan_refused is not None:
+            # The person approved the runs they were shown, not the ones the tool plans now.
+            check_policy, policy_result = True, plan_refused
         if check_policy:
             if policy_result is None:
                 resolved_policy_result = await self.admission.authorize(
@@ -1138,7 +1149,7 @@ class ToolInvocation:
                 resolved_policy_result = tool_execution.validate_tool_policy_result(policy_result)
             if resolved_policy_result.decision == ToolPolicyDecision.DENY:
                 publication_snapshot = await publication.static_scope()
-                if argument_error is not None and not limit_refused:
+                if plan_refused is not None or (argument_error is not None and not limit_refused):
                     # The runtime's own text, never the call's content.
                     public_policy_result, denied_by = (
                         resolved_policy_result,
@@ -1208,6 +1219,7 @@ class ToolInvocation:
                     yield event
                 return
             if resolved_policy_result.decision == ToolPolicyDecision.REQUIRE_APPROVAL:
+                tool_call = replace(tool_call, planned_runs=resolved_policy_result._planned_runs)
                 approval, approval_events = await self.admission.pause_for_approval(
                     session=session,
                     registered_agent=registered_agent,
@@ -1504,6 +1516,12 @@ class ToolInvocation:
                 anchor_event=anchor_event,
                 fork_call_refused=self.fork_call_refused,
                 secret_resolution_scope=policy_output_secret_resolution_scope,
+                # A hook's other arguments passed the policy on their own.
+                approved_runs=(
+                    tool_call.planned_runs
+                    if approval_id is not None and effective_tool_call is execution_tool_call
+                    else ()
+                ),
             )
             tool_context._bind_runtime_tools(
                 ToolRuns(place_runs, frozenset(tool.name for tool in registered_tool.runs_tools))

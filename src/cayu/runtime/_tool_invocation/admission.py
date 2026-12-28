@@ -87,6 +87,11 @@ from cayu.runtime._tool_invocation.context import (
 from cayu.runtime._tool_invocation.hooks import (
     _redact_event_for_invocation,
 )
+from cayu.runtime._tool_invocation.planned_runs import (
+    approved_plan_refusal,
+    decide_with_plan,
+    plans_runs,
+)
 from cayu.runtime._tool_round_staging import (
     _event_with_tool_round_authority,
     _redactor_for_tool_calls,
@@ -313,11 +318,13 @@ class ToolInvocationAdmission:
         event_writer: RuntimeEventWriter,
         secret_redactor: SecretRedactor,
         clock: Callable[[], datetime],
+        tool_timeout_seconds: float | None = None,
     ) -> None:
         self._session_store = session_store
         self._event_writer = event_writer
         self._secret_redactor = secret_redactor
         self._clock = clock
+        self._tool_timeout_seconds = tool_timeout_seconds
 
     def _targeted_tool_use_request(
         self,
@@ -1192,6 +1199,93 @@ class ToolInvocationAdmission:
         approved_arguments: bool = False,
         inner_tool: runtime_records.RegisteredTool | None = None,
         place: ToolPlace | None = None,
+        with_plan: bool = True,
+    ) -> ToolPolicyResult:
+        """Authorize one call, and with it the runs its tool plans (``Tool.planned_runs``).
+
+        The arguments are ``_authorize_one``'s. A planned run is asked about like the run
+        itself, marked as a dry run: a policy that counts calls counts the run when it is made.
+        ``with_plan=False`` asks about the call alone.
+        """
+
+        async def one(
+            call: runtime_records.ToolCallRequest,
+            labels: Iterable[str] | None,
+            inner: runtime_records.RegisteredTool | None,
+            at: ToolPlace | str | None,
+            dry: bool,
+        ) -> ToolPolicyResult:
+            return await self._authorize_one(
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                tool_call=call,
+                request_metadata=request_metadata,
+                taint_labels=labels,
+                tool_round_id=tool_round_id,
+                recorded_scope=recorded_scope,
+                dry_run=dry,
+                reauthorization=reauthorization,
+                approved_arguments=approved_arguments,
+                inner_tool=inner,
+                place=at,
+            )
+
+        decided = await one(tool_call, taint_labels, inner_tool, place, dry_run)
+        tool = registered_agent.executable_tool(tool_call.name) if inner_tool is None else None
+        if (
+            not with_plan
+            or tool is None
+            or not plans_runs(tool)
+            or decided.decision is ToolPolicyDecision.DENY
+        ):
+            return decided
+        return await decide_with_plan(
+            decided,
+            tool=tool,
+            tool_call=tool_call,
+            proposal_only=registered_agent.proposal_tool_names,
+            taint_labels=taint_labels or (),
+            labels_from=lambda name: _taint_labels_for_source_tool(
+                registered_agent, name, policy_result=None
+            ),
+            ask=lambda inner, call, at, labels: one(call, labels, inner, at, True),
+            redactor=self._secret_redactor,
+            time_limit=self._tool_timeout_seconds,
+        )
+
+    async def plan_still_approved(
+        self,
+        registered_agent: runtime_records.RegisteredAgentState,
+        tool_call: runtime_records.ToolCallRequest,
+    ) -> bool:
+        """Whether the call's tool still plans the runs stored with the call."""
+
+        return (
+            await approved_plan_refusal(
+                registered_agent.executable_tool(tool_call.name),
+                tool_call,
+                time_limit=self._tool_timeout_seconds,
+            )
+            is None
+        )
+
+    async def _authorize_one(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        tool_call: runtime_records.ToolCallRequest,
+        request_metadata: dict[str, Any],
+        taint_labels: Iterable[str] | None,
+        tool_round_id: str | None,
+        recorded_scope: PendingToolApproval | PendingUserInput | None,
+        dry_run: bool,
+        reauthorization: bool,
+        approved_arguments: bool,
+        inner_tool: runtime_records.RegisteredTool | None,
+        place: ToolPlace | str | None,
     ) -> ToolPolicyResult:
         """Authorize one call; ``recorded_scope`` replays a pause's own environment scope.
 
@@ -1201,7 +1295,7 @@ class ToolInvocationAdmission:
         its re-check marker, and only ``approved_arguments`` (a re-check of
         arguments a person approved) both re-check markers; request metadata can't.
         ``inner_tool`` is a tool another tool runs in ``place``, not the one the agent
-        registered under that name.
+        registered under that name. Of a planned run's place only the name exists yet.
         """
 
         registered_tool = (
@@ -1258,10 +1352,11 @@ class ToolInvocationAdmission:
             metadata=policy_metadata,
         )
         if place is not None:
-            request.place = place.name
-            request.workspace_id = getattr(place.workspace, "id", None)
+            workspace = None if isinstance(place, str) else place.workspace
+            request.place = place if isinstance(place, str) else place.name
+            request.workspace_id = getattr(workspace, "id", None)
             request.workspace_id_explicit = (
-                getattr(place.workspace, "workspace_id_explicit", False) is True
+                getattr(workspace, "workspace_id_explicit", False) is True
             )
         argument_sets = (
             (request.arguments,)
@@ -1417,6 +1512,12 @@ class ToolInvocationAdmission:
         expires_at: datetime | None = None
         if bounded_ttls:
             expires_at = self._clock() + timedelta(seconds=min(bounded_ttls))
+        pending_calls = approval_support.pending_tool_call_approvals(
+            tool_calls=tool_calls,
+            policy_outcomes=policy_outcomes,
+            active_taint_by_id=active_taint_by_id,
+            redactor=redactor,
+        )
         approval = PendingToolApproval(
             approval_id=str(uuid4()),
             **tool_round_identity.payload(),
@@ -1429,10 +1530,7 @@ class ToolInvocationAdmission:
             workspace_id_explicit=_workspace_id_explicit(registered_environment),
             task_id=task_id,
             execution_profile_fingerprint=pending_round.execution_profile_fingerprint,
-            publish_arguments=_tool_round_publishes_arguments(
-                registered_agent,
-                tool_calls,
-            ),
+            publish_arguments=_tool_round_publishes_arguments(registered_agent, pending_calls),
             secret_resolution_scope=(
                 pending_approval_reader.tool_round_secret_resolution_scope(pending_round)
             ),
@@ -1442,12 +1540,7 @@ class ToolInvocationAdmission:
             metadata=copy_durable_metadata(
                 redactor.redact_json_values(policy_result.metadata),
             ),
-            tool_calls=approval_support.pending_tool_call_approvals(
-                tool_calls=tool_calls,
-                policy_outcomes=policy_outcomes,
-                active_taint_by_id=active_taint_by_id,
-                redactor=redactor,
-            ),
+            tool_calls=pending_calls,
             structured_output=copy_structured_output_spec(structured_output),
             thinking=thinking,
             max_steps=max_steps,
@@ -1973,13 +2066,16 @@ def _tool_dispatch_authority_is_current(
 
 def _tool_round_publishes_arguments(
     registered_agent: runtime_records.RegisteredAgentState,
-    tool_calls: list[runtime_records.ToolCallRequest],
+    calls: list[PendingToolCallApproval],
 ) -> bool:
-    """Require every paused call to permit one shared argument projection."""
+    """Require every paused call, and each run it plans, to permit one shared projection."""
 
-    for tool_call in tool_calls:
-        registered_tool = registered_agent.executable_tool(tool_call.name)
+    for call in calls:
+        registered_tool = registered_agent.executable_tool(call.tool_name)
         if registered_tool is None or not registered_tool.publish_arguments:
+            return False
+        inner_tools = {inner.name: inner for inner in registered_tool.runs_tools}
+        if not all(inner_tools[run.tool_name].publish_arguments for run in call.planned_runs):
             return False
     return True
 

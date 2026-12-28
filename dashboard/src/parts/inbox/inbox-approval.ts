@@ -22,7 +22,7 @@ const ON_GRANT = {
 
 /**
  * Every call one decision settles, a line each: `null` when it is only the one the card names
- * and approving runs it,
+ * and approving runs it, with no runs of its own in other places,
  * `"unknown"` when the server couldn't tell, since approving may then run others.
  */
 export function decidedCalls(item: {
@@ -30,19 +30,31 @@ export function decidedCalls(item: {
   review?: { calls: number } | null
 }):
   | "unknown"
-  | { position: number; name: string; outcome: string; reason: string | null }[]
+  | {
+      position: number
+      name: string
+      outcome: string
+      reason: string | null
+      runs: { name: string; place: string; reason: string | null }[]
+    }[]
   | null {
   const calls = item.approval?.calls ?? []
   // A review that couldn't be read counts none; one that disagrees proves nothing.
   const reviewed = item.review?.calls ?? 0
   if (!calls.length) return reviewed === 1 ? null : "unknown"
   if (reviewed && reviewed !== calls.length) return "unknown"
-  if (calls.length === 1 && calls[0]?.on_grant === "eligible") return null
+  if (calls.length === 1 && calls[0]?.on_grant === "eligible" && !calls[0].planned_runs?.length)
+    return null
   return calls.map((call, index) => ({
     position: index + 1,
     name: call.tool_name ?? "An unnamed call",
     outcome: ON_GRANT[call.on_grant],
     reason: call.reason ?? null,
+    runs: (call.planned_runs ?? []).map((run) => ({
+      name: run.tool_name,
+      place: run.place,
+      reason: run.reason ?? null,
+    })),
   }))
 }
 

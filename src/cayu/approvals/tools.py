@@ -455,6 +455,34 @@ class ToolApprovalRecoveryRequest(BaseModel):
         return validate_loop_policies(value, field_name="loop_policies")
 
 
+class PendingPlannedToolRun(BaseModel):
+    """A run that a waiting call will make in another place, as its tool planned it.
+
+    Approving the call covers this run once, for exactly this tool, these arguments, this
+    place and key, and while no taint label beyond ``taint_labels`` is active.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    place: str
+    key: str
+    needs_approval: StrictBool
+    reason: str | None = None
+    taint_labels: list[str] = Field(default_factory=list)
+
+    @field_validator("tool_name", "place", "key")
+    @classmethod
+    def validate_names(cls, value: str, info) -> str:
+        return require_durable_clean_nonblank(value, info.field_name)
+
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def copy_arguments(cls, value: Any) -> Any:
+        return copy_durable_json_value(value, "arguments")
+
+
 class PendingToolCallApproval(BaseModel):
     """One tool call captured inside a pending approval round."""
 
@@ -498,6 +526,11 @@ class PendingToolCallApproval(BaseModel):
     # Taint labels active for this call when the round paused, so the resumed tool sees the same
     # taint the policy gated it with (a run-request seed would otherwise not survive the checkpoint).
     active_taint_labels: list[str] = Field(default_factory=list)
+    # What the tool will run in other places. The person approves it with the call, and any
+    # change of it changes the approval's digest.
+    planned_runs: tuple[PendingPlannedToolRun, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @field_validator("tool_call_id", "tool_name")
     @classmethod
@@ -613,7 +646,9 @@ class PendingToolCallApproval(BaseModel):
     def arguments_redacted(self) -> bool:
         """Whether the arguments hold a redaction marker that may stand for a secret."""
 
-        return self.literal_redaction_marker is None and contains_redacted_secret(self.arguments)
+        return (
+            self.literal_redaction_marker is None and contains_redacted_secret(self.arguments)
+        ) or any(contains_redacted_secret(run.arguments) for run in self.planned_runs)
 
     @property
     def transcript_arguments(self) -> dict[str, Any]:
@@ -874,6 +909,20 @@ class PendingToolApproval(BaseModel):
         return copy_retry_policy(value)
 
 
+class PendingPlannedToolRunEventView(BaseModel):
+    """A planned run in an approval event; ``arguments`` is ``None`` when they are left out."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool_name: str
+    arguments: dict[str, Any] | None
+    place: str
+    key: str
+    needs_approval: StrictBool
+    reason: str | None = None
+    taint_labels: list[str] = Field(default_factory=list)
+
+
 class PendingToolCallApprovalEventView(BaseModel):
     """Non-executable projection of one call in an approval event."""
 
@@ -892,6 +941,9 @@ class PendingToolCallApprovalEventView(BaseModel):
     reason: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     active_taint_labels: list[str] = Field(default_factory=list)
+    planned_runs: tuple[PendingPlannedToolRunEventView, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @field_validator("arguments", "metadata", mode="before")
     @classmethod
@@ -1067,6 +1119,12 @@ class PendingToolApprovalEventView(BaseModel):
                 ),
                 "arguments_state": state,
                 "arguments": None if arguments_quarantined else call.arguments,
+                "planned_runs": [
+                    {**run.model_dump(), "arguments": None}
+                    if arguments_quarantined
+                    else run.model_dump()
+                    for run in call.planned_runs
+                ],
             }
             for call in pending.tool_calls
         ]
@@ -1294,6 +1352,7 @@ def copy_pending_tool_call_approval(
         reason=call.reason,
         metadata=copy_durable_metadata(call.metadata),
         active_taint_labels=list(call.active_taint_labels),
+        planned_runs=call.planned_runs,
     )
 
 

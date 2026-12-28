@@ -805,6 +805,10 @@ def _approval_event_matches_checkpoint(
             pending_call.pop("metadata", None)
             pending_call.pop("reason", None)
             pending_call.pop("arguments_state", None)
+            for run in pending_call.get("planned_runs", ()):
+                run.pop("reason", None)
+                if omit_arguments:
+                    run.pop("arguments", None)
             if omit_arguments:
                 pending_call.pop("arguments", None)
         return payload

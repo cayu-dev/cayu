@@ -45,6 +45,7 @@ from cayu.approvals.review import (
     HumanReviewContext,
     HumanReviewDenied,
     HumanReviewLongFieldView,
+    HumanReviewPlannedRun,
     HumanReviewPolicy,
     HumanReviewReference,
     HumanReviewSource,
@@ -733,6 +734,10 @@ class RecoveryCoordinator:
                 tool_call_id=call.tool_call_id,
                 tool_name=call.tool_name,
                 on_grant=pending_approval_reader.call_on_grant(call),
+                planned_runs=tuple(
+                    HumanReviewPlannedRun(tool_name=run.tool_name, place=run.place)
+                    for run in call.planned_runs
+                ),
             )
             for call in pending.tool_calls
         )
@@ -751,6 +756,13 @@ class RecoveryCoordinator:
             arguments_by_call={
                 call.tool_call_id: copy_json_value(call.arguments, "review arguments")
                 for call in pending.tool_calls
+            },
+            planned_arguments_by_call={
+                call.tool_call_id: tuple(
+                    copy_json_value(run.arguments, "review arguments") for run in call.planned_runs
+                )
+                for call in pending.tool_calls
+                if call.planned_runs
             },
             question=question,
             options=options,

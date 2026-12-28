@@ -8,7 +8,7 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator
 
 from cayu._command_diagnostics import CommandDenialCode
 from cayu._validation import (
@@ -138,6 +138,9 @@ class ToolPolicyResult(BaseModel):
         exclude_if=lambda value: value is None,
     )
     approval_expires_in_seconds: float | None = None
+    # What the runtime found the call's tool will run (``Tool.planned_runs``). A policy can't
+    # set it: only the runtime reads and writes it, on a result it made.
+    _planned_runs: tuple[Any, ...] = PrivateAttr(default=())
 
     @field_validator("reason")
     @classmethod

@@ -217,6 +217,17 @@ class InboxTaintSource(_InboxModel):
     taint_labels: list[str] = Field(description="The matched labels this call added first.")
 
 
+class InboxPlannedRun(_InboxModel):
+    """A run an approved call will make in another place."""
+
+    tool_name: str
+    place: str
+    needs_approval: bool = Field(
+        description="Whether this run is one that needs a person; approving the call covers it."
+    )
+    reason: str | None = None
+
+
 class InboxApprovalCall(_InboxModel):
     """One of the calls a decision on an approval settles."""
 
@@ -231,6 +242,11 @@ class InboxApprovalCall(_InboxModel):
     )
     reason: str | None = Field(
         default=None, description="The policy's reason, public as the approval's own is."
+    )
+    planned_runs: list[InboxPlannedRun] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The runs its tool will make in other places if it runs, as it planned them.",
     )
 
 

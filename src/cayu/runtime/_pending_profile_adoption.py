@@ -490,18 +490,23 @@ async def revalidate_paused_tool_calls(
                 continue
             if gating_arguments is not None:
                 arguments = gating_arguments
+        tool_call = runtime_records.ToolCallRequest(
+            id=call.tool_call_id, name=name, arguments=arguments, planned_runs=call.planned_runs
+        )
         result = await admission.authorize(
             session=session,
             registered_agent=registered_agent,
             registered_environment=invocation_context.registered_environment,
-            tool_call=runtime_records.ToolCallRequest(
-                id=call.tool_call_id, name=name, arguments=arguments
-            ),
+            tool_call=tool_call,
             request_metadata=request_metadata,
             taint_labels=taint_labels[call.tool_call_id],
             tool_round_id=approval.tool_round_id,
             recorded_scope=approval,
             reauthorization=True,
+            # An approved call's start refuses another plan and tells the model to call again.
+            # That is no reason to keep the approval waiting, so only the call is asked about.
+            with_plan=type(approval) is PendingUserInput
+            or await admission.plan_still_approved(registered_agent, tool_call),
         )
         if result.decision is ToolPolicyDecision.ALLOW:
             continue

@@ -700,6 +700,22 @@ be there. To avoid real commands, build the place with a runner of your own.
 `trial.outcome` says how the call ended, also when it waits for approval, and
 `trial.events` has what was recorded.
 
+A tool run by another tool can't stop to ask a person, so a run that needs
+approval is refused. When the tool knows such a run before it starts, name it in
+`planned_runs`; the whole call then waits, and the person sees the run with it:
+
+```python
+class CheckCopy(Tool):
+    async def planned_runs(self, args):
+        return (PlannedToolRun("exec_command", {"argv": ["ls"]}, "copy"),)
+```
+
+The answer covers that tool, those arguments, that place name and that `key`
+only. Compute the plan from the arguments, without side effects: Cayu asks for it
+again before an approved call starts and refuses the call if it differs. When a
+run depends on what the call finds, let the model make a second call for it. See
+"Planned runs" in `docs/runtime-contracts.md`.
+
 ### End each turn through a known tool
 
 If every turn must end in a particular tool, such as a clarification question

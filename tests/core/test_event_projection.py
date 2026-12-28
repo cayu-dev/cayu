@@ -24,6 +24,7 @@ from cayu.applications import CayuApp
 from cayu.approvals.tools import (
     ApprovalContext,
     ApprovalTaintSource,
+    PendingPlannedToolRun,
     PendingToolApproval,
     PendingToolCallApproval,
 )
@@ -856,6 +857,10 @@ def test_pause_projection_schemas_track_the_typed_checkpoint_models() -> None:
         }
         | {"arguments_state"}
         == event_schema._PENDING_TOOL_CALL_FIELD_NAMES
+    )
+    assert (
+        frozenset(PendingPlannedToolRun.model_fields)
+        == event_schema._PENDING_PLANNED_RUN_FIELD_NAMES
     )
     assert (frozenset(PendingToolApproval.model_fields) - {"run_limit_accounting"}) | {
         "arguments_state"
@@ -1984,6 +1989,15 @@ def test_typed_pause_payload_keys_survive_exact_short_secret_collisions() -> Non
         tool_call_id="call-private",
         tool_name="reader",
         arguments={"path": "README.md"},
+        planned_runs=(
+            PendingPlannedToolRun(
+                tool_name="writer",
+                arguments={"text": "obviously-fake-content"},
+                place="copy",
+                key="run",
+                needs_approval=True,
+            ),
+        ),
     )
     approval = PendingToolApproval(
         approval_id="approval-private",
@@ -2133,6 +2147,12 @@ def test_typed_pause_payload_keys_survive_exact_short_secret_collisions() -> Non
                 )
             else:
                 assert field_name in prepared.payload[container_name]["tool_calls"][0]
+
+        for field_name in event_schema._PENDING_PLANNED_RUN_FIELD_NAMES:
+            prepared = prepare_new_runtime_event(event, redactor=SecretRedactor(field_name))
+            [run] = prepared.payload[container_name]["tool_calls"][0]["planned_runs"]
+            assert (field_name in run) is (field_name != "arguments")
+            assert "obviously-fake-content" not in str(prepared.payload)
 
         marker_collision = prepare_new_runtime_event(
             event,

@@ -26,6 +26,7 @@ from cayu._workspace_mutation import (
     WorkspaceMutationProcessFence,
     WorkspaceMutationSettlementError,
 )
+from cayu.approvals.tools import PendingPlannedToolRun
 from cayu.deadlines import current_execution_deadline
 from cayu.events import Event, EventType
 from cayu.execution_profiles import EXECUTION_PROFILE_FINGERPRINT_FIELD
@@ -48,6 +49,7 @@ from cayu.runtime._tool_invocation.hooks import (
     _private_argument_short_circuit_result,
 )
 from cayu.runtime._tool_invocation.place_fields import outer_context_fields
+from cayu.runtime._tool_invocation.planned_runs import same_run
 from cayu.runtime._tool_invocation.resources import ToolInvocationCall, bind_resource_handles
 from cayu.tools._invocation_lifetime import (
     has_live_tool_invocation,
@@ -180,6 +182,7 @@ class PlaceToolRuns:
         anchor_event: Event,
         fork_call_refused: Callable[..., Awaitable[bool]],
         secret_resolution_scope: Literal["static", "dynamic", "unknown"],
+        approved_runs: tuple[PendingPlannedToolRun, ...] = (),
     ) -> None:
         self._call = call
         self._context = context
@@ -195,6 +198,8 @@ class PlaceToolRuns:
         self._secret_resolution_scope = secret_resolution_scope
         self._tools = {tool.name: tool for tool in call.registered_tool.runs_tools}
         self._keys: set[str] = set()
+        self._approved_runs = {run.key: run for run in approved_runs}
+        self._asked_as_approved: set[str] = set()
         self._active: dict[asyncio.Future[None], asyncio.Task[Any] | None] = {}
         self._ended = False
         self._unsettled_after_end: ToolPlaceUnsettledError | None = None
@@ -204,9 +209,17 @@ class PlaceToolRuns:
     # -- What the outer call's terminal event says ------------------------------------
 
     def payload_fields(self) -> dict[str, Any]:
-        if not self._records:
-            return {}
-        return {"places": [dict(vars(record)) for record in self._records.values()]}
+        payload: dict[str, Any] = {}
+        if self._records:
+            payload["places"] = [dict(vars(record)) for record in self._records.values()]
+        not_made = [
+            {"key": run.key, "place": run.place, "tool": run.tool_name}
+            for key, run in self._approved_runs.items()
+            if key not in self._asked_as_approved
+        ]
+        if not_made:
+            payload["approved_runs_not_made"] = not_made
+        return payload
 
     # -- Lifetime ---------------------------------------------------------------------
 
@@ -272,6 +285,9 @@ class PlaceToolRuns:
             name=tool_name,
             arguments=copy_durable_json_object(dict(arguments), "arguments"),
         )
+        approved = self._approved_runs.get(key)
+        if approved is not None and same_run(approved, inner.name, call.arguments, place.name, key):
+            self._asked_as_approved.add(key)
         settled = asyncio.get_running_loop().create_future()
         self._active[settled] = asyncio.current_task()
         try:
@@ -280,7 +296,7 @@ class PlaceToolRuns:
             # Policies and hooks run outside the tool body's store restrictions, as they
             # do for a direct call.
             async with _runtime_owned_store_access():
-                admitted = await self._admit(inner, call, place)
+                admitted = await self._admit(inner, call, place, key)
             if isinstance(admitted, _Refused):
                 answer = _Answer(admitted.result, self._secret_scope.redactor, _REFUSED)
             else:
@@ -348,6 +364,7 @@ class PlaceToolRuns:
         inner: runtime_records.RegisteredTool,
         call: runtime_records.ToolCallRequest,
         place: ToolPlace,
+        key: str,
     ) -> runtime_records.ToolCallRequest | ToolResult | _Refused:
         """Ask the checks a direct call of ``inner`` passes; a hook may answer instead of it."""
 
@@ -373,7 +390,7 @@ class PlaceToolRuns:
             and inner.publish_arguments
             and self._call.registered_tool.publish_arguments
         )
-        decided = await self._authorize(inner, call, place, public=public)
+        decided = await self._authorize(inner, call, place, key, public=public)
         if decided is not None:
             return decided
         resolution = _BeforeToolCallResolution(arguments=deepcopy(call.arguments))
@@ -415,7 +432,7 @@ class PlaceToolRuns:
             call = runtime_records.ToolCallRequest(
                 id=call.id, name=call.name, arguments=resolution.arguments
             )
-            decided = await self._authorize(inner, call, place, public=public, again=True)
+            decided = await self._authorize(inner, call, place, key, public=public, again=True)
             if decided is not None:
                 return decided
         return call
@@ -425,6 +442,7 @@ class PlaceToolRuns:
         inner: runtime_records.RegisteredTool,
         call: runtime_records.ToolCallRequest,
         place: ToolPlace,
+        key: str,
         *,
         public: bool,
         again: bool = False,
@@ -459,10 +477,19 @@ class PlaceToolRuns:
                 tool_execution.policy_denial_reason(decided),
                 metadata=decided.metadata,
             )
+        approved = self._approved_runs.get(key)
+        if (
+            approved is not None
+            and same_run(approved, inner.name, call.arguments, place.name, key)
+            and self._taint_labels() <= set(approved.taint_labels)
+        ):
+            return None
         return self._refusal(
             inner.name,
             place,
-            "it needs a person's approval, which a tool run by another tool cannot ask for.",
+            "it needs a person's approval, and this call's approval doesn't cover it. A tool "
+            "names such runs in planned_runs before its call starts; when they depend on what "
+            "the call finds, end the call and let the model make another one.",
             decision=ToolPolicyDecision.REQUIRE_APPROVAL,
         )
 

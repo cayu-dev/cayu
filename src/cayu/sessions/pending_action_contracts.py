@@ -265,6 +265,17 @@ class _PendingActionSourceLinkage(BaseModel):
         )
 
 
+class PendingApprovalRun(BaseModel):
+    """A run an approved call will make in another place (``Tool.planned_runs``)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool_name: str
+    place: str
+    needs_approval: bool
+    reason: str | None = None
+
+
 class PendingActionDecision(BaseModel):
     """A stored decision whose call hasn't run: its process was lost or is at work."""
 
@@ -284,6 +295,9 @@ class PendingApprovalCall(BaseModel):
     tool_name: str | None
     on_grant: Literal["eligible", "denied", "withheld"]
     reason: str | None = None
+    planned_runs: tuple[PendingApprovalRun, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 class PendingActionRecord(BaseModel):

@@ -36,6 +36,7 @@ from cayu.server import ServerConfig, create_server
 from cayu.sessions import _pending_approval_reader
 from cayu.tools import (
     ApprovalFloorToolPolicy,
+    PlannedToolRun,
     TaintAwareToolPolicy,
     ToolPolicy,
     ToolPolicyDecision,
@@ -86,8 +87,41 @@ class ByName(ToolPolicy):
 TOOLS = ("ask_send", "ask_publish", "allow_read", "refuse_delete")
 
 
+class _Planning(ToolPolicy):
+    """Sends what runs in a place to a person."""
+
+    execution_profile_identity = identity("calls-planning")
+
+    async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
+        if request.place is None:
+            return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+        return ToolPolicyResult(
+            decision=ToolPolicyDecision.REQUIRE_APPROVAL, reason="Runs a command."
+        )
+
+
+def planning_tool() -> Tool:
+    """A tool that plans one run of another tool in a copy."""
+
+    inner = _tool("run_in_copy", [])
+    inner.runs_in_place = True
+
+    class _Plans(type(_tool("ask_send", []))):
+        runs_tools = (inner,)
+
+        async def planned_runs(self, args: dict) -> tuple[PlannedToolRun, ...]:
+            return (PlannedToolRun("run_in_copy", {"note": "private note"}, "copy"),)
+
+    return _Plans()
+
+
 def calls_app(
-    names: tuple[str, ...], ran: list[str], *, policy: ToolPolicy | None = None, **options: Any
+    names: tuple[str, ...],
+    ran: list[str],
+    *,
+    policy: ToolPolicy | None = None,
+    planning: bool = False,
+    **options: Any,
 ) -> CayuApp:
     """An agent whose first step calls ``names`` together."""
 
@@ -109,8 +143,8 @@ def calls_app(
     app.register_provider(_Scripted(response_factory=respond), default=True)
     app.register_agent(
         AgentSpec(name="desk", model="scripted"),
-        tools=[_tool(name, ran) for name in TOOLS],
-        tool_policy=policy or ByName(),
+        tools=[planning_tool()] if planning else [_tool(name, ran) for name in TOOLS],
+        tool_policy=_Planning() if planning else policy or ByName(),
     )
     return app
 
@@ -132,6 +166,25 @@ ROUNDS = {
     "many": ("allow_read", "ask_send", "refuse_delete", "made_up_by_the_model") * 5
     + ("ask_publish",),
 }
+
+
+def test_a_call_lists_the_runs_it_plans_without_their_arguments() -> None:
+    app = calls_app(("ask_send",), [], planning=True)
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _portal(client).call(pause, app)
+        [item] = _items(client, "signer")
+        [call] = item["approval"]["calls"]
+        assert call["planned_runs"] == [
+            {
+                "tool_name": "run_in_copy",
+                "place": "copy",
+                "needs_approval": True,
+                "reason": "Runs a command.",
+            }
+        ]
+        assert "private note" not in str(item)
+        found = client.get("/api/inbox", params={"q": "run_in_copy"}, headers=_as("signer")).json()
+        assert found["items"]
 
 
 @pytest.mark.parametrize("decision", ["approve", "deny"])

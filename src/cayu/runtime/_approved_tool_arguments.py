@@ -26,6 +26,7 @@ from cayu.runtime._tool_invocation.admission import (
     ToolInvocationAdmission,
     stored_taint_labels,
 )
+from cayu.runtime._tool_invocation.planned_runs import plans_runs
 from cayu.runtime._tool_round_staging import _redactor_for_tool_calls
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
@@ -143,6 +144,11 @@ async def admit_approved_tool_arguments(
             "approve it unchanged or deny it."
         )
     registered_tool = registered_agent.executable_tool(call.tool_name)
+    if call.planned_runs or plans_runs(registered_tool):
+        raise ToolApprovalArgumentsRefused(
+            "This call's approval covers the runs its tool planned from these arguments; "
+            "approve it unchanged or deny it."
+        )
     if registered_tool is None:
         raise ToolApprovalArgumentsRefused(
             f"Tool is not registered, so its arguments cannot be changed: {call.tool_name}"

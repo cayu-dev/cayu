@@ -17,6 +17,7 @@ from cayu.approvals.review import (
     DecidedApprovalView,
     HumanReviewCall,
     HumanReviewContext,
+    HumanReviewPlannedRun,
     HumanReviewSource,
     build_review,
     require_review_authority,
@@ -128,6 +129,11 @@ async def _inspect(
                     policy_decision=shown[call.tool_call_id].get("policy_decision"),
                 )
             ),
+            # The approval's event has them without their arguments, which nothing keeps.
+            planned_runs=tuple(
+                HumanReviewPlannedRun(tool_name=run["tool_name"], place=run["place"])
+                for run in shown[call.tool_call_id].get("planned_runs", ())
+            ),
         )
         for call in proposed.tool_calls
     )
@@ -157,6 +163,9 @@ async def _inspect(
         now=app._clock(),
     )
     policy.audit(action="inspect", status=view.status)
+    if view.status != "permitted":
+        # A tool can name a place after an argument, so a plan is withheld with the arguments.
+        calls = tuple(call.model_copy(update={"planned_runs": ()}) for call in calls)
     # Its reference is left out: nothing can be decided from this.
     return DecidedApprovalView(
         status=view.status,

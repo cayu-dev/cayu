@@ -382,6 +382,7 @@ from cayu.tools.terminal_publication import (
 from cayu.tools.terminal_publication import (
     ToolTerminalPublicationMetricsSnapshot as ToolTerminalPublicationMetricsSnapshot,
 )
+from cayu.tools.tool_runs import PlannedToolRun as PlannedToolRun
 from cayu.tools.tool_runs import ToolPlace as ToolPlace
 from cayu.tools.tool_runs import ToolPlaceUnsettledError as ToolPlaceUnsettledError
 from cayu.tools.tool_runs import ToolRuns as ToolRuns

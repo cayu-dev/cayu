@@ -1462,6 +1462,7 @@ def _public_review(review: dict[str, Any]) -> dict[str, Any]:
                 **({"tool_call_id": call["tool_call_id"]} if "tool_call_id" in call else {}),
                 "tool_name": _inbox_call(call)["tool_name"] or _UNNAMED_CALL,
                 "on_grant": call.get("on_grant"),
+                **({"planned_runs": call["planned_runs"]} if call.get("planned_runs") else {}),
             }
             for call in shown["calls"] or ()
         ]
@@ -1700,6 +1701,9 @@ def _print_arguments(
         for call in map(_inbox_call, calls):
             text = f"{_plain(call['tool_name'] or _UNNAMED_CALL)}: {_plain(call['on_grant'])}"
             _print_own(text, first="  ")
+            for run in call.get("planned_runs", ()):
+                text = f"runs {_plain(run.get('tool_name'))} in {_plain(run.get('place'))}"
+                _print_own(text, first="    ", rest="      ")
     for long_field in review.get("long_fields") or ():
         key = str(long_field.get("key"))
         read = long_text.get(key)
@@ -1770,6 +1774,7 @@ def _inbox_call(call: dict[str, Any]) -> dict[str, Any]:
         "tool_name": None if on_grant == "withheld" else call.get("tool_name"),
         "on_grant": on_grant,
         "reason": call.get("reason"),
+        **({"planned_runs": call["planned_runs"]} if call.get("planned_runs") else {}),
     }
 
 
@@ -1801,7 +1806,9 @@ def _decided_calls(item: dict[str, Any], review: dict[str, Any] | None = None) -
     """Every call one decision settles, when it is more than the one the item names."""
 
     calls, count = _known_calls(item, review)
-    if count == 1 and (not calls or calls[0].get("on_grant") == "eligible"):
+    if count == 1 and (
+        not calls or (calls[0].get("on_grant") == "eligible" and "planned_runs" not in calls[0])
+    ):
         return None
     if not calls:
         return _CALLS_UNKNOWN
@@ -1816,6 +1823,14 @@ def _decided_calls(item: dict[str, Any], review: dict[str, Any] | None = None) -
         if call.get("reason"):
             first, *rest = _own_lines(call["reason"], indent=24)
             lines += [f"   | {first}", *(f"   {line}" for line in rest)]
+        for run in call.get("planned_runs", ()):
+            tool, place = (
+                _plain(run.get(part)).replace("\n", " ") for part in ("tool_name", "place")
+            )
+            lines.append(f"   runs {tool} in {place}")
+            if run.get("reason"):
+                first, *rest = _own_lines(run["reason"], indent=24)
+                lines += [f"   | {first}", *(f"   {line}" for line in rest)]
     return "\n".join(lines)
 
 

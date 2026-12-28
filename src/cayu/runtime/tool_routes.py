@@ -21,6 +21,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from cayu.runtime._tool_invocation.planned_runs import plans_runs
 from cayu.runtime.loop_policies import RequireFinalTool
 from cayu.runtime.manifest import (
     PARAMETER_RULE_TYPES,
@@ -151,6 +152,14 @@ def _tool_route(
     decisive, _ = _decisive_policy(policy, tool_name)
     path = _policy_path(policy, tool_name)
     possible, witnessed = _claims(registration, tool, path)
+    if plans_runs(tool):
+        # A call also gets the answers about the runs its tool plans. Which it plans is the
+        # tool's own code, so they are possible and never seen.
+        for inner in tool.runs_tools:
+            runs, _ = _claims(registration, inner, _policy_path(policy, inner.name))
+            possible |= {claim for claim in runs if claim[0] in ("asks", "expires")}
+            if inner.tool.approval_reason is not None:
+                possible.add(("asks", None))
 
     def known(kind: str) -> tuple[Any, ...] | None:
         claims = {claim for claim in possible if claim[0] == kind}

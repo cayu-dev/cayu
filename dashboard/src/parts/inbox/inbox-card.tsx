@@ -312,6 +312,23 @@ export function InboxCard({
                         (<bdi>{call.reason}</bdi>)
                       </span>
                     )}
+                    {call.runs.length > 0 && (
+                      <ul aria-label="Runs it will make" className="list-disc pl-5">
+                        {call.runs.map((run, index) => (
+                          // oxlint-disable-next-line react/no-array-index-key -- a plan's order is fixed, and two runs can read the same
+                          <li key={index}>
+                            runs <bdi className="font-mono text-[13px]">{run.name}</bdi> in{" "}
+                            <bdi>{run.place}</bdi>
+                            {run.reason && (
+                              <span className="text-muted-foreground">
+                                {" "}
+                                (<bdi>{run.reason}</bdi>)
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </li>
                 ))}
               </ol>

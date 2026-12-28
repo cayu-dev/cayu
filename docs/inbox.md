@@ -292,6 +292,9 @@ content came before it:
   isn't known, because approving may run more than the call named. A call's name and
   reason are matched by `q`. `GET
   /api/pending-actions` doesn't have it.
+  A call whose tool planned runs in other places lists them in `planned_runs`: `tool_name`,
+  `place`, whether that run `needs_approval`, and the `reason`. The answer covers them too.
+  Their arguments are left out as the call's own are.
 
 These are names the application chose (its tools' declared effects, its taint labels and
 tool names), not model or outside text, so they are shown without a human-review policy.

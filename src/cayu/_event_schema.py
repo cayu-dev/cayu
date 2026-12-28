@@ -849,12 +849,19 @@ _PENDING_TOOL_CALL_FIELD_NAMES = frozenset(
         "arguments",
         "arguments_state",
         "metadata",
+        "planned_runs",
         "policy_decision",
         "policy_evidence",
         "reason",
         "tool_call_id",
         "tool_name",
     }
+)
+
+
+# One run of a call's ``planned_runs``. Its arguments are quarantined like the call's.
+_PENDING_PLANNED_RUN_FIELD_NAMES = frozenset(
+    {"arguments", "key", "needs_approval", "place", "reason", "taint_labels", "tool_name"}
 )
 
 
@@ -944,6 +951,10 @@ def _pause_schema_paths(
             *(
                 (container_name, "tool_calls", "*", field_name)
                 for field_name in _PENDING_TOOL_CALL_FIELD_NAMES
+            ),
+            *(
+                (container_name, "tool_calls", "*", "planned_runs", "*", field_name)
+                for field_name in _PENDING_PLANNED_RUN_FIELD_NAMES
             ),
         }
     )

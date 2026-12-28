@@ -148,6 +148,11 @@ that a person approved the call with other ones. A tool hook can change them too
 The view has no reference, so nothing can be decided from it, and it follows the
 publication rules above.
 
+The runs a tool planned are listed with their call, by tool and place. Their arguments are kept
+only while the approval waits, so `planned_arguments_by_call` is empty here and
+`ToolArgumentReview` says that they are gone. When the view isn't `permitted`, the runs are left
+out as well.
+
 What can't be shown is an answer, not an error. `reason` is `session_not_found` (deleted, or it
 never existed), `approval_not_found`, `still_open` (use `inspect_human_review`),
 `arguments_not_stored`, or `withheld_by_policy`. Without a policy or its permission the call

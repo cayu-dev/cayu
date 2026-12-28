@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from cayu.runners.base import ExecCommand, ExecResult
     from cayu.runtime.tool_effects import ToolEffectReconciliationRegistration
     from cayu.tools.agent_runs import AgentRuns
-    from cayu.tools.tool_runs import ToolRuns
+    from cayu.tools.tool_runs import PlannedToolRun, ToolRuns
     from cayu.workspaces.references import WorkspaceReferenceBinding
 
 
@@ -1718,6 +1718,19 @@ class Tool(ABC):
     @abstractmethod
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         """Execute a tool call asynchronously and return a ``ToolResult``."""
+
+    async def planned_runs(self, args: dict[str, Any]) -> Sequence[PlannedToolRun]:
+        """Name the runs of ``runs_tools`` a call with ``args`` will make, before it starts.
+
+        Name them when one may need a person's approval. The whole call then waits as one
+        approval that shows them, and after it those runs go through. Cayu asks before
+        anyone else is asked, with a copy of the validated arguments, and again before an
+        approved call starts: compute from ``args`` alone, so that the answer is the same.
+        If it raises, takes longer than a call may take, or names a run this tool can't make,
+        the call is refused. A run that is not named here can't ask for approval.
+        """
+
+        return ()
 
     def stand_in(self, arguments: Mapping[str, Any]) -> ToolResult | None:
         """Answer a call in a fork that simulates this tool, or ``None`` for the fixed answer.

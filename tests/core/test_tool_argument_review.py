@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -11,6 +12,7 @@ from cayu.approvals import ToolArgumentReview
 from cayu.approvals.review import (
     HumanReviewCall,
     HumanReviewContext,
+    HumanReviewPlannedRun,
     HumanReviewSource,
     build_review,
 )
@@ -381,3 +383,47 @@ def test_the_derived_key_follows_the_active_key() -> None:
     ) != derive_human_review_binding_key(rotated, purpose="approvals")
     with pytest.raises(TypeError):
         derive_human_review_binding_key(b"x" * 32, purpose="approvals")
+
+
+@pytest.mark.parametrize("secret", [False, True])
+def test_a_calls_planned_runs_are_shown_and_scanned_like_its_arguments(secret) -> None:
+    source = _source(("build", {"part": "a"}))
+    [call] = source.calls
+    run = HumanReviewPlannedRun(tool_name="exec", place="copy")
+    source = replace(
+        source,
+        calls=(call.model_copy(update={"planned_runs": (run,)}),),
+        planned_arguments_by_call={"call-1": ({"argv": ["make", "fake-value"]},)},
+    )
+    policy = ToolArgumentReview({"build": ("part",), "exec": ("argv",)}, binding_key=KEY)
+    redactor = SecretRedactor(["fake-value"]) if secret else None
+    view = _view(policy, source, redactor=redactor)
+    if secret:
+        assert view.fields == () and "fake-value" not in view.model_dump_json()
+        return
+    [(where, argv), (label, part)] = _shown(view)
+    assert where == "build runs exec in copy: argv" and "make" in argv
+    assert (label, part) == ("part", "a")
+
+
+def test_every_planned_run_can_be_read_whole_however_many_there_are() -> None:
+    source = _source(("build", {"part": "a"}))
+    [call] = source.calls
+    run = HumanReviewPlannedRun(tool_name="exec", place="copy")
+    commands = [f"make step-{number}" for number in range(80)]
+    source = replace(
+        source,
+        calls=(call.model_copy(update={"planned_runs": (run,) * len(commands)}),),
+        planned_arguments_by_call={"call-1": tuple({"command": text} for text in commands)},
+    )
+    policy = ToolArgumentReview({"build": ("part",), "exec": ("command",)}, binding_key=KEY)
+    view = _view(policy, source)
+    assert _shown(view)[-1][0] == "Not shown"
+    [planned, part] = view.long_fields
+    assert (planned.key, planned.label) == ("1.0", "build: every run it plans")
+    assert part.key == "1.1"
+    text = policy.project_long_field(CONTEXT, source, planned.key)
+    assert text is not None and planned.characters == len(text)
+    assert all(command in text for command in commands)
+    # A call without a plan has no such field.
+    assert policy.project_long_field(CONTEXT, _source(("build", {"part": "a"})), "1.0") is None

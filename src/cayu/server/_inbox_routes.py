@@ -150,6 +150,7 @@ from cayu.server.inbox import (
     InboxKnowledgeProposal,
     InboxNotice,
     InboxPage,
+    InboxPlannedRun,
     InboxProfileAdoption,
     InboxRecovery,
     InboxSettledDecision,
@@ -783,6 +784,10 @@ def _inbox_approval(
                 tool_name=cayu_app.redact_json(call.tool_name),
                 on_grant=call.on_grant,
                 reason=cayu_app.redact_json(call.reason),
+                planned_runs=[
+                    InboxPlannedRun(**cayu_app.redact_json(run.model_dump()))
+                    for run in call.planned_runs
+                ],
             )
             for call in action.approval_calls
         ],
@@ -807,6 +812,8 @@ def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
     if item.approval is not None:
         for call in item.approval.calls or ():
             values.extend((call.tool_name, call.reason))
+            for run in call.planned_runs:
+                values.extend((run.tool_name, run.place, run.reason))
     if item.knowledge is not None:
         values.extend((item.knowledge.entry_id, item.knowledge.kind))
     if item.notice is not None:

@@ -856,9 +856,9 @@ def test_an_inner_run_follows_the_field_tables(
     policy = Decide(lambda request: ToolPolicyDecision.ALLOW)
     admit = places.PlaceToolRuns._admit
 
-    async def record(self: Any, inner: Any, call: ToolCallRequest, place: Any) -> Any:
+    async def record(self: Any, inner: Any, call: ToolCallRequest, *rest: Any) -> Any:
         calls.append(call)
-        return await admit(self, inner, call, place)
+        return await admit(self, inner, call, *rest)
 
     monkeypatch.setattr(places.PlaceToolRuns, "_admit", record)
 
@@ -921,7 +921,7 @@ def test_an_inner_run_follows_the_field_tables(
     [call] = calls
     assert (call.id, call.name, call.arguments) == ("c0", "probe", {"x": 1})
     for name in _named(ToolCallRequest, "none"):
-        assert getattr(call, name) is None, name
+        assert not getattr(call, name), name
     asked_outer, asked_inner = policy.requests
     for name in _named(ToolPolicyRequest, "outer"):
         assert getattr(asked_inner, name) == getattr(asked_outer, name), name
