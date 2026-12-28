@@ -7,10 +7,10 @@
     "await_shielded_task_outcome.<locals>.capture_pending_cancellation"
   ],
   "cayu._validation:_JSON_ESCAPED_OR_NONPORTABLE_RE": [
-    "_walk_bounded_durable_json.<locals>.consume_string"
+    "_walk_ordered_durable_json.<locals>.consume_string"
   ],
   "cayu._validation:_NONPORTABLE_STRING_RE": [
-    "_walk_bounded_durable_json.<locals>.consume_string"
+    "_walk_ordered_durable_json.<locals>.consume_string"
   ],
   "cayu._validation:_bounded_ascii_label": [
     "DurableValueError.__init__"
@@ -40,7 +40,7 @@
   "cayu._validation:ord": [
     "JsonUtf8SizeCounter._string",
     "_bounded_ascii_label",
-    "_walk_bounded_durable_json.<locals>.consume_special_string"
+    "_walk_ordered_durable_json.<locals>.consume_special_string"
   ],
   "cayu._version:version": [
     "package_version"

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
-from itertools import islice
+from itertools import accumulate, islice
 from math import isfinite
 from types import MappingProxyType
 from typing import Any, Literal, Never, cast
@@ -987,6 +988,205 @@ def measure_durable_json(
 
 
 def _walk_bounded_durable_json(
+    value: Any,
+    field_name: str,
+    *,
+    max_bytes: int,
+    max_nodes: int,
+    max_nesting: int,
+    max_object_entries: int | None,
+    max_array_entries: int | None,
+    detach: bool,
+    canonical_numbers: bool,
+    allow_tuples: bool = False,
+    allow_models: bool = False,
+    fractional_floats: list[float] | None = None,
+    measured: list[int] | None = None,
+) -> Any:
+    """Validate one value, and copy it when ``detach``.
+
+    Almost every record is a plain, valid tree of exact dicts and lists, and is
+    admitted in one quick pass. The ordered walk decides everything else, so
+    every refusal and its path come from there.
+    """
+
+    if (
+        type(value) in _PLAIN_JSON_CONTAINER_TYPES
+        and max_object_entries is None
+        and max_array_entries is None
+        and type(max_bytes) is int
+        and type(max_nodes) is int
+        and type(max_nesting) is int
+        and 0 < max_nesting <= MAX_DURABLE_JSON_ENVELOPE_NESTING
+    ):
+        plain = _PlainJsonPass(
+            # Every node takes at least one byte, so a small byte limit also
+            # bounds how much of a large value this pass looks at.
+            max_nodes=min(max_nodes, max_bytes),
+            max_nesting=max_nesting,
+            detach=detach,
+            canonical_numbers=canonical_numbers,
+        )
+        try:
+            copied = plain.container(value, 1)
+        except RuntimeError:
+            # Too deep for the caller's stack, or changed while it was read.
+            copied = _NOT_PLAIN_JSON
+        if copied is not _NOT_PLAIN_JSON:
+            size = plain.size_within(max_bytes)
+            if size is not None:
+                if fractional_floats is not None:
+                    fractional_floats.extend(plain.fractional_floats)
+                if measured is not None:
+                    measured[:] = (size, plain.node_count)
+                return copied
+    return _walk_ordered_durable_json(
+        value,
+        field_name,
+        max_bytes=max_bytes,
+        max_nodes=max_nodes,
+        max_nesting=max_nesting,
+        max_object_entries=max_object_entries,
+        max_array_entries=max_array_entries,
+        detach=detach,
+        canonical_numbers=canonical_numbers,
+        allow_tuples=allow_tuples,
+        allow_models=allow_models,
+        fractional_floats=fractional_floats,
+        measured=measured,
+    )
+
+
+_NOT_PLAIN_JSON = object()
+_PLAIN_JSON_CONTAINER_TYPES = frozenset({dict, list})
+
+
+class _PlainJsonPass:
+    """One pass over exact dicts, lists and scalars that gives up on anything else.
+
+    It counts nodes and bytes as the ordered walk does, but sizes the strings at the end,
+    many short ones at a time. It reads every container from a copy of its own, so what it
+    counts and returns stays the same when another thread changes the source meanwhile.
+    """
+
+    __slots__ = (
+        "canonical_numbers",
+        "detach",
+        "fractional_floats",
+        "max_nesting",
+        "max_nodes",
+        "node_count",
+        "size",
+        "strings",
+    )
+
+    def __init__(
+        self, *, max_nodes: int, max_nesting: int, detach: bool, canonical_numbers: bool
+    ) -> None:
+        self.max_nodes = max_nodes
+        self.max_nesting = max_nesting
+        self.detach = detach
+        self.canonical_numbers = canonical_numbers
+        self.node_count = 1
+        self.size = 0
+        self.strings: list[str] = []
+        self.fractional_floats: list[float] = []
+
+    def container(self, value: Any, depth: int) -> Any:
+        """Return the copy (``None`` without ``detach``) or ``_NOT_PLAIN_JSON``."""
+
+        # Before copying it: a refused value isn't copied to its end.
+        if self.node_count + len(value) > self.max_nodes or depth > self.max_nesting:
+            return _NOT_PLAIN_JSON
+        copied: Any = value.copy()
+        count = len(copied)
+        self.node_count += count
+        if self.node_count > self.max_nodes:
+            return _NOT_PLAIN_JSON
+        # The brackets and commas, and in an object the colons.
+        size = 2 + max(count - 1, 0)
+        add_string = self.strings.append
+        is_object = type(copied) is dict
+        if is_object:
+            size += count
+        entries: Iterable[tuple[Any, Any]] = copied.items() if is_object else enumerate(copied)
+        for key, item in entries:
+            if is_object:
+                if type(key) is not str:
+                    return _NOT_PLAIN_JSON
+                add_string(key)
+            item_type = type(item)
+            if item_type is str:
+                add_string(item)
+            elif item is None:
+                size += 4
+            elif item_type is bool:
+                size += 4 if item else 5
+            elif item_type is int:
+                if not MIN_DURABLE_JSON_INTEGER <= item <= MAX_DURABLE_JSON_INTEGER:
+                    return _NOT_PLAIN_JSON
+                size += len(str(item))
+            elif item_type in _PLAIN_JSON_CONTAINER_TYPES:
+                item = self.container(item, depth + 1)
+                if item is _NOT_PLAIN_JSON:
+                    return item
+                # An entry keeps its key, so this doesn't disturb the iteration.
+                copied[key] = item
+            elif item_type is float and isfinite(item):
+                if item.is_integer():
+                    if not MIN_DURABLE_JSON_INTEGER <= item <= MAX_DURABLE_JSON_INTEGER:
+                        return _NOT_PLAIN_JSON
+                    item = int(item)
+                    copied[key] = item
+                else:
+                    self.fractional_floats.append(item)
+                size += len(
+                    _canonical_durable_json_text(item)
+                    if self.canonical_numbers
+                    else json.dumps(item)
+                )
+            else:
+                return _NOT_PLAIN_JSON
+        self.size += size
+        return copied if self.detach else None
+
+    def size_within(self, max_bytes: int) -> int | None:
+        """The whole value's size, or ``None`` when a string or the size is refused."""
+
+        strings = self.strings
+        size = self.size + 2 * len(strings)
+        # A character takes at least one byte.
+        if size + sum(map(len, strings)) > max_bytes:
+            return None
+        # As in the ordered walk, no more text than this is joined or searched at a time.
+        # It has room for as many strings of one character.
+        chunk = _DURABLE_STRING_CHUNK_CHARS
+        for first in range(0, len(strings), chunk):
+            some = strings[first : first + chunk]
+            ends = list(accumulate(map(len, some)))
+            start = done = 0
+            while start < len(some):
+                stop = bisect_right(ends, done + chunk, start)
+                if stop > start:
+                    joined = "".join(some[start:stop])
+                else:
+                    # Longer than a chunk by itself.
+                    joined, stop = some[start], start + 1
+                for offset in range(0, len(joined), chunk):
+                    text = joined[offset : offset + chunk]
+                    if _JSON_ESCAPED_OR_NONPORTABLE_RE.search(text) is None:
+                        size += len(text) if text.isascii() else len(text.encode("utf-8"))
+                    elif _NONPORTABLE_STRING_RE.search(text) is None:
+                        size += _json_string_body_size(text)
+                    else:
+                        return None
+                    if size > max_bytes:
+                        return None
+                start, done = stop, ends[stop - 1]
+        return size if size <= max_bytes else None
+
+
+def _walk_ordered_durable_json(
     value: Any,
     field_name: str,
     *,

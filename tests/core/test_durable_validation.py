@@ -122,14 +122,23 @@ def test_repeated_json_string_sizing_is_local_and_bounded(monkeypatch):
             return pattern.search(text, *args, **kwargs)
 
     monkeypatch.setattr(_validation, "_JSON_ESCAPED_OR_NONPORTABLE_RE", RecordingPattern())
+    limits = {
+        "max_bytes": 4096,
+        "max_nodes": 256,
+        "max_nesting": 2,
+        "max_object_entries": None,
+        "max_array_entries": None,
+        "detach": False,
+        "canonical_numbers": True,
+    }
     for _ in range(2):
         scanned.clear()
-        inspect_bounded_durable_json(["repeat"] * 20, "record", max_bytes=1024, max_nodes=100)
+        _validation._walk_ordered_durable_json(["repeat"] * 20, "record", **limits)
         assert scanned.count("repeat") == 1
     # Filling the cache never drops validation of later strings.
     scanned.clear()
     strings = [str(index) for index in range(129)] + ["128", "x" * 257, "x" * 257]
-    inspect_bounded_durable_json(strings, "record", max_bytes=4096, max_nodes=256)
+    _validation._walk_ordered_durable_json(strings, "record", **limits)
     assert scanned.count("128") == 2
     assert scanned.count("x" * 257) == 2
 
