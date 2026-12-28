@@ -5308,6 +5308,7 @@ class SessionFinalization:
                     yield emitted
                 return
             interaction_event: Event | None = None
+            interrupted_here = loaded_interrupted.status is not SessionStatus.INTERRUPTED
             if preserve_interaction_id is not None:
                 assert invocation_context is not None
                 recovery_claim_id = invocation_context.recovery_claim_id
@@ -5366,9 +5367,26 @@ class SessionFinalization:
             async def finalize_interrupted_session(
                 loaded_interrupted: Session,
             ) -> AsyncGenerator[Event, None]:
+                async def still_owned_by_this_recovery() -> bool:
+                    # Whoever else would write this event needs the claim first. Held
+                    # after the look, it was held since the status was set.
+                    assert recovery_claim_id is not None
+                    owned = await self._recovery_ownership.load_owned_incomplete_recovery_claim_snapshot(
+                        session.id,
+                        recovery_claim_id,
+                        expected_run_epoch=loaded_interrupted.run_epoch,
+                        require_unexpired=True,
+                    )
+                    return owned is not None
+
                 existing_interrupt_event = await self._session_control.wait_for_interrupted_event(
                     session.id,
                     interruption_request_id=interruption_request_id,
+                    only_writer=(
+                        still_owned_by_this_recovery
+                        if interrupted_here and recovery_claim_id is not None
+                        else None
+                    ),
                 )
                 if existing_interrupt_event is not None:
                     if exact_interrupt_marker_retained:

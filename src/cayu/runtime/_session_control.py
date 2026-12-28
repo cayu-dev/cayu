@@ -5,7 +5,7 @@ import contextlib
 import time
 import weakref
 from collections import Counter, deque
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -338,7 +338,14 @@ class SessionControl(Generic[UsageTrackerT]):
         session_id: str,
         *,
         interruption_request_id: str | None = None,
+        only_writer: Callable[[], Awaitable[bool]] | None = None,
     ) -> Event | None:
+        """Look for the event until whoever set the status can be expected to have written it.
+
+        ``only_writer`` is asked once, after the first look: when nobody else can be writing
+        the event, there is nothing to wait for.
+        """
+
         for attempt in range(INTERRUPTED_EVENT_WAIT_ATTEMPTS):
             existing_event = await self.latest_interrupted_event(
                 session_id,
@@ -351,6 +358,8 @@ class SessionControl(Generic[UsageTrackerT]):
             if session is None:
                 raise KeyError(f"Session not found: {session_id}")
             if session.status != SessionStatus.INTERRUPTED:
+                return None
+            if attempt == 0 and only_writer is not None and await only_writer():
                 return None
             if attempt < INTERRUPTED_EVENT_WAIT_ATTEMPTS - 1:
                 await asyncio.sleep(INTERRUPTED_EVENT_WAIT_INTERVAL_S)
