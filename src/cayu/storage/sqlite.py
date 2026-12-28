@@ -3972,6 +3972,7 @@ class SQLiteSessionStore(
                         self._load_checkpoint_unlocked(session_id),
                         f"Session status transition not allowed: {loaded.status} -> {to_status}",
                     )
+                self._require_ended_run_let_go_unlocked(loaded, updated_at)
                 if loaded.status in OWED_OUTCOME_STATUSES:
                     require_ending_may_change(
                         loaded.status, to_status, self._load_checkpoint_unlocked(session_id)
@@ -4722,6 +4723,7 @@ class SQLiteSessionStore(
                 ):
                     self._connection.commit()
                     return None
+                self._require_ended_run_let_go_unlocked(loaded, now)
                 current = self._load_checkpoint_unlocked(session_id)
                 inactive_before = (
                     None
@@ -4811,6 +4813,7 @@ class SQLiteSessionStore(
                         self._load_checkpoint_unlocked(session_id),
                         f"Session status cannot be fenced: {loaded.status}",
                     )
+                self._require_ended_run_let_go_unlocked(loaded, updated_at)
                 for owner in self._closure_lineage_owners_unlocked((session_id,)):
                     _check_closure_lineage_owner(owner, (session_id,))
                 current_checkpoint = self._load_checkpoint_unlocked(session_id)

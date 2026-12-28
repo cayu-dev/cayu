@@ -377,6 +377,11 @@ class WorkflowEntrances:
         leaves alone is logged: what
         ``finish_tool_approval`` refuses, a session attached to a task, which the task's
         own recovery continues, and one that needs an access context.
+
+        A session whose earlier run still holds it, for example to copy its workspace back,
+        is left and logged too. This method doesn't come back to it: call it again once that
+        run has let go, or its execution lease has expired. The reconciliation loop does that
+        by itself.
         """
         from cayu.runtime._stored_approval_finisher import StoredApprovalFinisher
 

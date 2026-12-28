@@ -3270,6 +3270,7 @@ class InMemorySessionStore(
                     self._checkpoints.get(session_id),
                     f"Session status transition not allowed: {session.status} -> {to_status}",
                 )
+            self._require_ended_run_let_go_unlocked(session, self._ownership_clock())
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
             paired_writes.require_ending_may_change(
@@ -4187,6 +4188,7 @@ class InMemorySessionStore(
                 session, now
             ):
                 return None
+            self._require_ended_run_let_go_unlocked(session, now)
             current = self._checkpoints.get(session_id)
             inactive_before = (
                 None
@@ -4251,6 +4253,7 @@ class InMemorySessionStore(
                     self._checkpoints.get(session_id),
                     f"Session status cannot be fenced: {session.status}",
                 )
+            self._require_ended_run_let_go_unlocked(session, now)
             for owner in self._session_closure_progress.owners((session_id,)):
                 closure_records._check_closure_lineage_owner(owner, (session_id,))
             current = self._checkpoints.get(session_id)

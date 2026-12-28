@@ -32,7 +32,9 @@ from cayu.environments.snapshots import (
 )
 from cayu.events import Event, EventType
 from cayu.runtime._checkpoint_store import runtime_checkpoint_session_store
+from cayu.runtime._failure_ownership import leaves_ending_runs_to_their_owner
 from cayu.sessions._checkpoint_preservation import _execution_snapshot_authority_mutation_scope
+from cayu.sessions._ending_run import leaving_ending_runs
 from cayu.sessions.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION_KEY,
     CURRENT_CHECKPOINT_SCHEMA_VERSION,
@@ -691,7 +693,10 @@ class ExecutionSnapshots:
             updated[CHECKPOINT_SCHEMA_VERSION_KEY] = CURRENT_CHECKPOINT_SCHEMA_VERSION
             return updated
 
-        with _execution_snapshot_authority_mutation_scope():
+        with (
+            _execution_snapshot_authority_mutation_scope(),
+            leaving_ending_runs(leaves_ending_runs_to_their_owner(session_id)),
+        ):
             recovered = await self._store.fence_run_and_transform_checkpoint(
                 session_id,
                 statuses=_IDLE,

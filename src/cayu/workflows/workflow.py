@@ -90,6 +90,7 @@ from cayu.runtime._child_session_identity import (
     ChildSessionKind,
     generate_child_session_id,
 )
+from cayu.runtime._failure_ownership import recover_unattended
 from cayu.runtime._session_request_boundary import prepare_run_request
 from cayu.sessions._model_failover import (
     ModelFailoverPolicy,
@@ -1056,12 +1057,13 @@ async def _run_step(
             retry_deadline = started_child.execution_deadline
         if started_child is None or started_child.status != SessionStatus.FAILED:
             if started_child is not None and started_child.status in _LIVE_CHILD_STATUSES:
-                await ctx.app.recover_incomplete_session(
+                await recover_unattended(
+                    ctx.app,
                     IncompleteSessionRecoveryRequest(
                         session_id=started_child_session_id,
                         reason="workflow_step_replay_recovered_started_child",
                         metadata={"workflow": ctx.workflow_name, "step_id": step_id},
-                    )
+                    ),
                 )
             child_session_id = started_child_session_id
             # The durable workflow journal, rather than this invocation's
@@ -1248,12 +1250,13 @@ async def _run_step(
                 return replayed
             generated_child_ownership = _GeneratedChildOwnership.ATTACHED
             if existing_child.status in _LIVE_CHILD_STATUSES:
-                await ctx.app.recover_incomplete_session(
+                await recover_unattended(
+                    ctx.app,
                     IncompleteSessionRecoveryRequest(
                         session_id=child_session_id,
                         reason="workflow_step_reconstructed_unacknowledged_child",
                         metadata={"workflow": ctx.workflow_name, "step_id": step_id},
-                    )
+                    ),
                 )
                 reloaded_child = await ctx.app.session_store.load(child_session_id)
                 if reloaded_child is None:  # pragma: no cover - store contract violation
@@ -1383,12 +1386,13 @@ async def _run_step(
     async def recover_authenticated_unacknowledged_child(*, reason: str) -> bool:
         if not await authenticate_unacknowledged_generated_child():
             return False
-        await ctx.app.recover_incomplete_session(
+        await recover_unattended(
+            ctx.app,
             IncompleteSessionRecoveryRequest(
                 session_id=child_session_id,
                 reason=reason,
                 metadata={"workflow": ctx.workflow_name, "step_id": step_id},
-            )
+            ),
         )
         return True
 
@@ -1479,12 +1483,13 @@ async def _run_step(
                     not generated_child_ownership.is_generated
                     or generated_child_ownership.is_created
                 ):
-                    await ctx.app.recover_incomplete_session(
+                    await recover_unattended(
+                        ctx.app,
                         IncompleteSessionRecoveryRequest(
                             session_id=child_session_id,
                             reason="workflow_step_cancelled",
                             metadata={"workflow": ctx.workflow_name, "step_id": step_id},
-                        )
+                        ),
                     )
             finally:
                 cancellation_evidence = await collect_child_failure_evidence(signal)
@@ -1549,12 +1554,13 @@ async def _run_step(
                         # Native stream timeouts arrive as ordinary exceptions.
                         # Reuse owned recovery to reconcile completion publication
                         # before collecting the exact invocation's terminal ID.
-                        await ctx.app.recover_incomplete_session(
+                        await recover_unattended(
+                            ctx.app,
                             IncompleteSessionRecoveryRequest(
                                 session_id=child_session_id,
                                 reason="workflow_step_deadline",
                                 metadata={"workflow": ctx.workflow_name, "step_id": step_id},
-                            )
+                            ),
                         )
                 finally:
                     # Authentication may establish identity before recovery fails.
@@ -1758,12 +1764,13 @@ async def _close_unattached_generated_child(
     aclose = getattr(run_stream, "aclose", None)
     if aclose is not None:
         await aclose()
-    await ctx.app.recover_incomplete_session(
+    await recover_unattended(
+        ctx.app,
         IncompleteSessionRecoveryRequest(
             session_id=child_session_id,
             reason="workflow_step_reservation_lost",
             metadata={"workflow": ctx.workflow_name, "step_id": step_id},
-        )
+        ),
     )
 
 

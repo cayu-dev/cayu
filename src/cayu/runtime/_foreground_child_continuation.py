@@ -29,6 +29,7 @@ from cayu.sessions._foreground_child_checkpoint import (
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.pending_actions import pending_action_evidence_round_from_checkpoint
 from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.recovery import SessionRunEnding
 from cayu.sessions.store import SessionStore
 from cayu.tasks.records import TaskClaimLost, TaskStatus
 
@@ -360,6 +361,7 @@ async def continue_foreground_parent(
     """
 
     from cayu.resource_access import recovery_access
+    from cayu.runtime._session_checkpoint_admission import _PredecessorNotReleased
     from cayu.tasks.session_wakes import _leaves_parent_to_its_wake
 
     if await _leaves_parent_to_its_wake(app, event.session_id):
@@ -400,17 +402,22 @@ async def continue_foreground_parent(
         )
 
     control = app._session_control
-    return await deliver_foreground_child_terminal(
-        event,
-        store=store,
-        has_active_tasks=lambda session_id: (
-            control.has_active_tasks(session_id)
-            or control.is_interruption_request_active(session_id)
-            or control.is_emitting_interrupted(session_id)
-            or app._foreground_child_delivery_owner.active(session_id)
-        ),
-        resume=resume,
-        refresh=refresh,
-        settle=settle,
-        task_store=app.task_store,
-    )
+    try:
+        return await deliver_foreground_child_terminal(
+            event,
+            store=store,
+            has_active_tasks=lambda session_id: (
+                control.has_active_tasks(session_id)
+                or control.is_interruption_request_active(session_id)
+                or control.is_emitting_interrupted(session_id)
+                or app._foreground_child_delivery_owner.active(session_id)
+            ),
+            resume=resume,
+            refresh=refresh,
+            settle=settle,
+            task_store=app.task_store,
+        )
+    except (SessionRunEnding, _PredecessorNotReleased):
+        # The parent's last run hasn't let go of it, for example because another process
+        # still copies its workspace back. The event stays owed, as while that run is active here.
+        return False

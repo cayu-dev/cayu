@@ -169,6 +169,7 @@ KNOWN_TYPES = {
         "SessionExecutionInProgress",
         "SessionRunFenced",
         "SessionStatusConflict",
+        "_PredecessorNotReleased",
     ),
     "waits for a worker that fits": ("_QueuedDispatchNeedsAnotherWorker",),
     "ends when somebody acts on the session, or its claim is gone": (

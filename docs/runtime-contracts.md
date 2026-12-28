@@ -2930,6 +2930,7 @@ The same loop finishes the decisions that lost processes left before their call 
 - So a call that an application awaits itself, with `resolve_tool_approval` in its own code, isn't finished automatically after an orderly shutdown. Such an application sends the same request again after its restart, which carries out what was decided, or lets its decisions go through the server. `app.aclose()` doesn't cancel work, so in a host of its own that closes the application the same goes for the runs this loop started.
 - One case can't be told apart: a caller cancels the call and the process is killed before that is stored. The store then shows only a lost process, and the call is finished, as `finish_tool_approval` would do too.
 - When the loop is cancelled, the runs it started go on until `app.aclose()` has waited for them.
+- A decision whose earlier run still holds the session, for example to copy its workspace back, is left with a log line that says so. A later pass takes it once that run has let go or its execution lease has expired. A single `await app.finish_stored_approvals()`, or a server whose reconciliation interval is `None`, doesn't come back to it: call the method again.
 
 `ServerLifecycleConfig(finish_stored_approvals=False)` turns it off for the server, and `run_orphaned_session_reconciliation(..., finish_stored_approvals=False)` for a loop of your own. A server whose reconciliation interval is `None` still reads the store once when it starts. A host without either calls `await app.finish_stored_approvals()` once when it starts. An older release that writes a decided session's checkpoint drops the mark the first read looks for; a later pass can still find that decision. A pending approval that is already decided shows `decision` (which, by whom and when) in `query_pending_actions`.
 
@@ -3166,6 +3167,31 @@ conservatively `external_or_unknown` rather than claiming exact causality from
 evidence that cannot be published. The process-local gap baseline is discarded
 at that boundary so a later public window cannot republish quarantined state as
 an external gap.
+
+### A decision while the paused run is still finishing
+
+A run that pauses for an approval or a question sets its session to `interrupted` first
+and copies its workspace back after that. The pause is listed as pending from the first of
+the two. Until the run has let go of the session, everything that would continue it is
+refused with `SessionRunEnding`, a `SessionExecutionInProgress`: an approval, a denial, an
+answer, `recover_tool_round` and the takeover of an ended session's unfinished evidence.
+Nothing is claimed, no workspace is bound, and the same call is accepted once the run has
+let go. A caller that reads the run's stream to its end has waited long enough, unless the
+copy-back failed: the application then still owes it, and the run has let go once
+`drain_environment_cleanups()` has finished it.
+
+What Cayu does by itself comes back later instead of failing: a queued dispatch returns to
+its queue, a due wake gets its next attempt, a subagent's end stays owed to the parent that
+waits for it, and a recovery that nobody asked for skips the session. Only
+`recover_incomplete_session(...)` and `recover_incomplete_sessions(...)` without
+`inactive_for_seconds` take the session all the same: they say that the run is lost, and
+files that it has not copied back yet can be lost with it.
+
+The store makes this check in the write that would take the session, from its record of who
+executes it, so it holds across processes. A run whose process is gone counts as finishing
+until its execution lease expires (`SessionExecutionConfig.lease_seconds`). A caller on the
+same host can see that the process is dead and doesn't wait for that. A custom store without
+session execution ownership can't tell, and accepts the call as before.
 
 ### A stop during a workspace copy-back
 

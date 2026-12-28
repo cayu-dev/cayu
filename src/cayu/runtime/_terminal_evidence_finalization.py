@@ -1255,6 +1255,7 @@ class TerminalEvidenceFinalization:
         inactive_for_seconds: int | None,
         previous_status: SessionStatus,
         required_run_epoch: int | None = None,
+        raises_while_ending: bool = False,
     ) -> IncompleteSessionRecoveryResult:
         claim: _IncompleteRecoveryClaim | None = None
         authoritative_failure: BaseException | None = None
@@ -1263,6 +1264,7 @@ class TerminalEvidenceFinalization:
                 session=session,
                 inactive_for_seconds=inactive_for_seconds,
                 required_run_epoch=required_run_epoch,
+                raises_while_ending=raises_while_ending,
             )
             if claim is None:
                 current = await self._recovery.require_session(session.id)
@@ -1308,6 +1310,9 @@ class TerminalEvidenceFinalization:
         returned session must be exactly the one this repair released. Admission
         compares the returned session's run epoch, so any run started by
         another caller after the inspection fences the continuation.
+
+        Raises ``SessionRunEnding`` while a live owner is still finishing that run: its
+        evidence isn't lost, and its workspace may not be copied back yet.
         """
         if session.status not in _RECOVERY_RESUMABLE_SESSION_STATUSES:
             if _session_run_operation_from_checkpoint(checkpoint) is None:
@@ -1334,6 +1339,7 @@ class TerminalEvidenceFinalization:
             inactive_for_seconds=None,
             previous_status=session.status,
             required_run_epoch=expected_run_epoch,
+            raises_while_ending=True,
         )
         won_repair = (
             IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE in repair_result.actions

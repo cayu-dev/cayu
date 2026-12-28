@@ -133,7 +133,7 @@ from cayu.runtime._event_writer import (
     RuntimeEventWriter,
 )
 from cayu.runtime._execution_profile_continuation import ExecutionProfileContinuation
-from cayu.runtime._failure_ownership import live_failure_owner
+from cayu.runtime._failure_ownership import live_failure_owner, recovering_now
 from cayu.runtime._foreground_child_stop import round_outlived_interaction
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
@@ -1688,20 +1688,21 @@ class IncompleteSessionRecovery:
             if before_recovery is not None:
                 await before_recovery(session.id)
             try:
-                result = await self.recover_incomplete_session_scoped(
-                    session=session,
-                    inactive_for_seconds=request.inactive_for_seconds,
-                    reason=request.reason,
-                    metadata=request.metadata,
-                    recover_abandoned_model=recover_abandoned_model,
-                    before_mutation=(
-                        None if before_mutation is None else lambda: before_mutation(session.id)
-                    ),
-                    retain_open_interaction_invocation=(reconcile_result is not None),
-                    retain_invocation_context=(
-                        retain_invocation_context if reconcile_result is not None else None
-                    ),
-                )
+                with recovering_now(session.id, request.inactive_for_seconds):
+                    result = await self.recover_incomplete_session_scoped(
+                        session=session,
+                        inactive_for_seconds=request.inactive_for_seconds,
+                        reason=request.reason,
+                        metadata=request.metadata,
+                        recover_abandoned_model=recover_abandoned_model,
+                        before_mutation=(
+                            None if before_mutation is None else lambda: before_mutation(session.id)
+                        ),
+                        retain_open_interaction_invocation=(reconcile_result is not None),
+                        retain_invocation_context=(
+                            retain_invocation_context if reconcile_result is not None else None
+                        ),
+                    )
                 result = await self._finish_provider_operation_disposition_after_recovery(
                     result,
                     before_mutation=(

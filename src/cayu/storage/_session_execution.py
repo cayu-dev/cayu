@@ -8,8 +8,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from cayu._validation import require_clean_nonblank
+from cayu.sessions._ending_run import leaves_ending_run
 from cayu.sessions._process_liveness import execution_owner_is_live
 from cayu.sessions.execution import _ExecutionOwner, execution_state
+from cayu.sessions.recovery import SessionRunEnding
 
 SQLITE_EXECUTION_DDL = """
 CREATE TABLE IF NOT EXISTS cayu_session_execution_owners (
@@ -31,9 +33,10 @@ def _identity(row):
     return None if row is None else SimpleNamespace(id=row[0], instance_id=row[1], run_epoch=row[2])
 
 
-def _live(session, owner, now):
+def _live(session, owner, now, finished_owner_id=None):
     return (
         owner is not None
+        and owner.owner_id != finished_owner_id
         and session is not None
         and owner.session_instance_id == session.instance_id
         and owner.run_epoch == session.run_epoch
@@ -123,7 +126,20 @@ def _renew(
     return old.model_copy(update=fields)
 
 
-class MemorySessionExecutionMixin:
+class _EndedRunCheck:
+    """The check of the stores that read the owner while they hold their own lock."""
+
+    _has_live_execution_owner_unlocked: Any
+
+    def _require_ended_run_let_go_unlocked(self, session, now):
+        leaves = leaves_ending_run(session)
+        if leaves is not None and self._has_live_execution_owner_unlocked(
+            session, now, leaves.finished_owner_id
+        ):
+            raise SessionRunEnding(session.id, session.status)
+
+
+class MemorySessionExecutionMixin(_EndedRunCheck):
     _lock: Any
     _sessions: Any
     _checkpoints: Any
@@ -131,8 +147,8 @@ class MemorySessionExecutionMixin:
     _ownership_clock: Any
     supports_session_execution = True
 
-    def _has_live_execution_owner_unlocked(self, session, now):
-        return _live(session, self._execution_owners.get(session.id), now)
+    def _has_live_execution_owner_unlocked(self, session, now, finished_owner_id=None):
+        return _live(session, self._execution_owners.get(session.id), now, finished_owner_id)
 
     async def _claim_session_execution(self, session_id, **arguments):
         async with self._lock:
@@ -204,7 +220,7 @@ class MemorySessionExecutionMixin:
             )
 
 
-class SQLiteSessionExecutionMixin:
+class SQLiteSessionExecutionMixin(_EndedRunCheck):
     _lock: Any
     _connection: Any
     _ownership_clock: Any
@@ -220,13 +236,16 @@ class SQLiteSessionExecutionMixin:
             ).fetchone()
         )
 
-    def _has_live_execution_owner_unlocked(self, session, now):
+    def _has_live_execution_owner_unlocked(self, session, now, finished_owner_id=None):
         row = self._connection.execute(
             "SELECT owner_json FROM cayu_session_execution_owners WHERE session_id = ?",
             (session.id,),
         ).fetchone()
         return _live(
-            session, None if row is None else _ExecutionOwner.model_validate_json(row[0]), now
+            session,
+            None if row is None else _ExecutionOwner.model_validate_json(row[0]),
+            now,
+            finished_owner_id,
         )
 
     async def _claim_session_execution(self, session_id, **arguments):
@@ -358,13 +377,25 @@ class PostgresSessionExecutionMixin:
         )
         return _identity(await cur.fetchone())
 
-    async def _has_live_execution_owner(self, cur, session, now):
+    async def _require_ended_run_let_go(self, cur, session, now):
+        leaves = leaves_ending_run(session)
+        if leaves is not None and await self._has_live_execution_owner(
+            cur, session, now, leaves.finished_owner_id
+        ):
+            raise SessionRunEnding(session.id, session.status)
+
+    async def _has_live_execution_owner(self, cur, session, now, finished_owner_id=None):
         await cur.execute(
             "SELECT owner_json FROM cayu_session_execution_owners WHERE session_id = %s",
             (session.id,),
         )
         row = await cur.fetchone()
-        return _live(session, None if row is None else _ExecutionOwner.model_validate(row[0]), now)
+        return _live(
+            session,
+            None if row is None else _ExecutionOwner.model_validate(row[0]),
+            now,
+            finished_owner_id,
+        )
 
     async def _claim_session_execution(self, session_id, **arguments):
         from psycopg.types.json import Jsonb

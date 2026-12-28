@@ -83,9 +83,10 @@ class StoredApprovalFinisher:
                     began = True
         except ApplicationAdmissionsSealed:
             return
-        except SessionExecutionInProgress:
+        except SessionExecutionInProgress as refused:
             # Its owner may live. When it doesn't, the next pass stops this same run.
             self._tried.discard((session_id, decided.run_epoch, decided.approval_id))
+            logger.info("Left the stored decision of session %s for now: %s", session_id, refused)
             return
         except SessionStatusConflict:
             return  # Another process was first, or a person ended the session.

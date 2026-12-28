@@ -3547,6 +3547,7 @@ class PostgresSessionStore(
                             await self._load_checkpoint(cur, session_id),
                             f"Session status transition not allowed: {loaded.status} -> {to_status}",
                         )
+                    await self._require_ended_run_let_go(cur, loaded, updated_at)
                     if loaded.status in OWED_OUTCOME_STATUSES:
                         require_ending_may_change(
                             loaded.status, to_status, await self._load_checkpoint(cur, session_id)
@@ -5050,6 +5051,7 @@ class PostgresSessionStore(
                     ):
                         await conn.commit()
                         return None
+                    await self._require_ended_run_let_go(cur, loaded, now)
                     inactive_before = (
                         None
                         if inactive_for_seconds is None
@@ -5123,6 +5125,7 @@ class PostgresSessionStore(
                             await self._load_checkpoint(cur, session_id),
                             f"Session status cannot be fenced: {loaded.status}",
                         )
+                    await self._require_ended_run_let_go(cur, loaded, updated_at)
                     for owner in await self._closure_lineage_owners(cur, (session_id,)):
                         _check_closure_lineage_owner(owner, (session_id,))
                     current_checkpoint = await self._load_checkpoint(cur, session_id)

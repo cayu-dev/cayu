@@ -62,6 +62,10 @@ class _ExpiredIncompleteRecoveryClaim(Exception):
         super().__init__("Fence an expired incomplete-session recovery owner.")
 
 
+class _PredecessorNotReleased(SessionRunFenced):
+    """The previous run ended, but its hooks or cleanup still hold the session."""
+
+
 _RESUMABLE_SESSION_STATUSES = {
     SessionStatus.COMPLETED,
     SessionStatus.FAILED,
@@ -76,7 +80,7 @@ def _require_released_predecessor(session: Session, checkpoint: dict[str, Any] |
     if profile is not None and not active_invocation_execution_profile_is_released(
         profile, session_id=session.id, run_epoch=session.run_epoch
     ):
-        raise SessionRunFenced(
+        raise _PredecessorNotReleased(
             "The previous invocation still owns terminal hooks or trailing cleanup."
         )
     marker = pending_completion_finalization_from_checkpoint(checkpoint)

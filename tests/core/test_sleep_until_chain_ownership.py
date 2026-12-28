@@ -53,8 +53,8 @@ def test_a_peer_sweep_during_the_attempt_leaves_the_parent_to_the_attempts_claim
         active = app._session_control.has_active_tasks
         settling: set[str] = set()
 
-        def still_settling(session_id):
-            return session_id in settling or active(session_id)
+        def still_settling(session_id, **options):
+            return session_id in settling or active(session_id, **options)
 
         async def then_peer_sweeps(owned_app, **kwargs):
             # The child's ending is delivered while its run still settles, so that
@@ -680,7 +680,9 @@ def test_a_child_sleeping_again_parks_the_task_on_its_new_wake_despite_a_peer_sw
             monkeypatch.setattr(
                 app._session_control,
                 "has_active_tasks",
-                lambda session_id: session_id in settling or active(session_id),
+                lambda session_id, **options: (
+                    session_id in settling or active(session_id, **options)
+                ),
             )
             await _until_idle(app)
             monkeypatch.setattr(session_wakes, "_deliver", deliver)

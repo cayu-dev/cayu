@@ -6,8 +6,12 @@ without the rest of them holds for both. Only the owner's presence tells them ap
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
@@ -15,8 +19,73 @@ from cayu.runtime._environment_lifecycle import (
 )
 from cayu.runtime._session_control import process_has_active_session
 from cayu.runtime._session_execution_presence import process_owner_id
+from cayu.sessions._ending_run import LeavesEndingRuns
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
+    from cayu.sessions.recovery import (
+        IncompleteSessionRecoveryRequest,
+        IncompleteSessionRecoveryResult,
+    )
+
+# The session whose run the caller says is lost, and whether Cayu itself is that caller.
+_SAID_LOST: ContextVar[str | None] = ContextVar("cayu_run_said_lost", default=None)
+_UNATTENDED: ContextVar[bool] = ContextVar("cayu_unattended_recovery", default=False)
+
+
+@contextmanager
+def recovering_now(session_id: str, inactive_for_seconds: int | None) -> Iterator[None]:
+    """A recovery without an inactivity bound says that ``session_id``'s run is lost.
+
+    That word is the one exception to leaving an ending run alone. It counts for this
+    session only, and not when Cayu asks by itself.
+    """
+
+    said = inactive_for_seconds is None and not _UNATTENDED.get()
+    token = _SAID_LOST.set(session_id if said else None)
+    try:
+        yield
+    finally:
+        _SAID_LOST.reset(token)
+
+
+async def recover_unattended(
+    app: CayuApp, request: IncompleteSessionRecoveryRequest
+) -> IncompleteSessionRecoveryResult:
+    """``recover_incomplete_session`` for Cayu's own use, where nobody said the run is lost.
+
+    A run that ended meanwhile and is still finishing is skipped, as an active one is.
+    """
+
+    token = _UNATTENDED.set(True)
+    try:
+        return await app.recover_incomplete_session(request)
+    finally:
+        _UNATTENDED.reset(token)
+
+
+def leaves_ending_runs_to_their_owner(
+    session_id: str, *, environment_lifecycle: EnvironmentLifecycle | None = None
+) -> LeavesEndingRuns | None:
+    """What a write that takes ``session_id`` leaves alone, for ``leaving_ending_runs``.
+
+    An owner in this process is live only while an application here still runs the session
+    or owns its environment cleanup, a copy-back that is tried again included: presence
+    outlasts a run that ended unreleased. ``environment_lifecycle`` is the asking
+    application's own, which it coordinates itself. The control stream that asks doesn't
+    count either, so call it there: in a task of its own the answer is to leave the run
+    alone. ``None`` when the caller says that the run is lost (``recovering_now``).
+    """
+
+    if _SAID_LOST.get() == session_id:
+        return None
+    if process_has_active_session(
+        session_id, exclude_current_control_task=True
+    ) or process_retains_environment_cleanup(session_id, excluding=environment_lifecycle):
+        return LeavesEndingRuns()
+    return LeavesEndingRuns(finished_owner_id=process_owner_id())
 
 
 @dataclass(frozen=True, slots=True)

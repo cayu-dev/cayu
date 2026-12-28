@@ -177,6 +177,7 @@ from cayu.runtime._transcript_view import (
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
+from cayu.sessions.recovery import SessionRunEnding
 
 if TYPE_CHECKING:
     from cayu.runtime._producer_completion_replay import _ProducerCompletionReplay
@@ -4295,7 +4296,12 @@ class SessionEngine(BeforeStopPolicies):
         async def read_boundary(op: Awaitable[_OperationResultT]) -> _OperationResultT | Event:
             try:
                 return await op
-            except (_FutureModelStage, _ActiveTerminalWork, _TerminalRepairFenced) as error:
+            except (
+                _FutureModelStage,
+                _ActiveTerminalWork,
+                _TerminalRepairFenced,
+                SessionRunEnding,
+            ) as error:
                 repair_fence = error if isinstance(error, _TerminalRepairFenced) else None
                 if repair_fence is not None and request.profile_adoption is None:
                     raise

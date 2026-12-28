@@ -8,7 +8,7 @@ import itertools
 import logging
 import multiprocessing
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -45,7 +45,12 @@ from cayu.cli.worker import _invoke_worker
 from cayu.providers.base import ModelStreamEvent
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime.orphaned_sessions import run_orphaned_session_reconciliation
-from cayu.server import ServerConfig, ServerLifecycleConfig, create_server
+from cayu.server import (
+    ServerConfig,
+    ServerLifecycleConfig,
+    _start_orphaned_session_reconciliation,
+    create_server,
+)
 from cayu.sessions import (
     IncompleteSessionRecoveryRequest,
     InterruptSessionRequest,
@@ -57,6 +62,7 @@ from cayu.sessions._decided_approvals import (
     POSTGRES_DECIDED_APPROVALS_SQL,
     SQLITE_DECIDED_APPROVALS_SQL,
 )
+from cayu.sessions.execution import _ExecutionOwner
 from cayu.sessions.pending_action_contracts import PendingActionDecision
 from cayu.sessions.pending_actions import (
     pending_action_checkpoint_metrics,
@@ -178,6 +184,59 @@ def test_a_denial_is_finished_too(sqlite_case) -> None:
         (denied,) = await host.events(EventType.TOOL_CALL_APPROVAL_DENIED)
         assert denied.payload["resolved_by"]["subject"] == "ada"
         assert (await host.store.load(SESSION)).status is SessionStatus.COMPLETED
+        await host.app.aclose()
+
+    asyncio.run(scenario())
+
+
+async def _held_elsewhere(host, *, seconds: float) -> None:
+    """A process on another host, which nobody here can see die, still ends the paused run."""
+
+    session = await host.store.load(SESSION)
+    now = datetime.now(UTC)
+
+    def hold(connection):
+        select = "SELECT owner_json FROM cayu_session_execution_owners WHERE session_id = ?"
+        ((stored,),) = connection.execute(select, (SESSION,)).fetchall()
+        owner = _ExecutionOwner.model_validate_json(stored).model_copy(
+            update={
+                "owner_id": "another-host",
+                "process_identity": None,
+                "released": False,
+                "run_epoch": session.run_epoch,
+                "lease_expires_at": now + timedelta(seconds=seconds),
+            }
+        )
+        connection.execute(
+            "UPDATE cayu_session_execution_owners SET owner_json = ? WHERE session_id = ?",
+            (owner.model_dump_json(), SESSION),
+        )
+        connection.commit()
+
+    await host.store._run_write(hold)
+
+
+@pytest.mark.parametrize("start", ["the method", "a server without passes"])
+def test_a_single_start_says_what_an_earlier_run_still_holds(sqlite_case, start, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=FINISHER)
+
+    async def scenario():
+        await _decided_then_died(sqlite_case, "claimed")
+        host = _another(sqlite_case)
+        await host.recover()
+        await _held_elsewhere(host, seconds=3600)
+        before = await host.store.load_checkpoint(SESSION)
+        if start == "the method":
+            await host.app.finish_stored_approvals()
+        else:
+            lifecycle = ServerLifecycleConfig(orphaned_session_reconcile_interval_seconds=None)
+            await _start_orphaned_session_reconciliation(host.app, lifecycle)
+        (left,) = [line for line in caplog.messages if line.startswith("Left")]
+        assert SESSION in left and "still finishing" in left
+        assert host.paid == [] and await host.store.load_checkpoint(SESSION) == before
+        await _held_elsewhere(host, seconds=-1)
+        await host.app.finish_stored_approvals()
+        assert host.paid == [{"amount": 1}]
         await host.app.aclose()
 
     asyncio.run(scenario())

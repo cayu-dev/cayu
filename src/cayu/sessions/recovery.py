@@ -1023,6 +1023,24 @@ class SessionExecutionInProgress(SessionStatusConflict):
         )
 
 
+class SessionRunEnding(SessionExecutionInProgress):
+    """The run that paused or ended the session has not let go of it yet.
+
+    Nothing was changed. The same call is accepted once that run has let go.
+    """
+
+    def __init__(self, session_id: str, status: SessionStatus) -> None:
+        self.session_id = session_id
+        self.status = status
+        SessionStatusConflict.__init__(
+            self,
+            f"Session {session_id!r} is {status.value}, but its last run is still finishing, "
+            "for example copying its workspace back. Finish reading that run's stream, or send "
+            "the same call again shortly. If the run's process is gone, the call is accepted "
+            "once the run's execution lease has expired.",
+        )
+
+
 _INTERRUPTION_CASCADE_ATTEMPT_ID_MAX_CHARS = 128
 
 

@@ -7597,6 +7597,7 @@ class RecoveryCoordinator:
                 inactive_for_seconds=None,
                 target_status=SessionStatus.RUNNING,
                 checkpoint_transform=claim_checkpoint,
+                leaves=self._recovery_ownership.leaves_ending_runs(session.id),
             )
         )
         outcome = await await_shielded_task_outcome(transition_task)
@@ -7760,6 +7761,7 @@ class RecoveryCoordinator:
                             },
                             inactive_for_seconds=None,
                             checkpoint_transform=fence_interruption,
+                            leaves=self._recovery_ownership.leaves_ending_runs(session.id),
                         )
                     ),
                     cancellation=outcome.cancellation,

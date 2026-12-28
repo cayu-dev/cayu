@@ -46,6 +46,7 @@ from cayu.runtime._environment_allocation import (
     _factory_reconnect_state_from_checkpoint,
 )
 from cayu.runtime._environment_allocation_records import load_allocation_event
+from cayu.runtime._failure_ownership import recovering_now
 from cayu.runtime._owed_copy_back import still_has_files_to_copy
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
@@ -213,7 +214,8 @@ async def settled_by_recovery(
             "its worker is lost."
         )
     try:
-        with only_this_run(session):
+        # A person says that its worker is lost, also one that is still copying back.
+        with only_this_run(session), recovering_now(session.id, None):
             result = await recovery.recover_incomplete_session(
                 IncompleteSessionRecoveryRequest(session_id=session.id)
             )

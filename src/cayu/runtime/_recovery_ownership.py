@@ -37,6 +37,7 @@ from cayu.runtime._committed_save import save_reconciling_cancellation
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
 )
+from cayu.runtime._failure_ownership import leaves_ending_runs_to_their_owner
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -69,6 +70,7 @@ from cayu.runtime._terminal_finalization_lifetime import _terminal_finalization_
 from cayu.sessions._checkpoint_preservation import (
     _invocation_lifecycle_authority_read_scope,
 )
+from cayu.sessions._ending_run import LeavesEndingRuns, leaving_ending_runs
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
     active_invocation_execution_profile_from_checkpoint,
@@ -129,6 +131,7 @@ from cayu.sessions.records import (
 )
 from cayu.sessions.recovery import (
     _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY,
+    SessionRunEnding,
     _incomplete_recovery_claim_from_checkpoint,
 )
 from cayu.sessions.store import SessionStore
@@ -485,12 +488,24 @@ class RecoveryOwnership:
             raise failure
         return requested[0]
 
+    def leaves_ending_runs(self, session_id: str) -> LeavesEndingRuns | None:
+        """Whether an earlier run has let go of ``session_id``: what a take has to ask.
+
+        Every write that takes a session needs the answer. Ask in the control stream
+        itself and pass it to the task that writes.
+        """
+
+        return leaves_ending_runs_to_their_owner(
+            session_id, environment_lifecycle=self._environment_lifecycle
+        )
+
     async def fence_or_rebind_active_invocation(
         self,
         session_id: str,
         *,
         statuses: set[SessionStatus],
         checkpoint_transform: CheckpointTransform,
+        leaves: LeavesEndingRuns | None,
         target_status: SessionStatus | None = None,
         profile_adoption: PendingProfileAdoption | None = None,
         own_task: bool = False,
@@ -501,7 +516,8 @@ class RecoveryOwnership:
         protocol.  Its durable CAS rejects a stale preflight.  A session with
         no such authority remains an intentional pre-invocation recovery case.
         A ``profile_adoption`` admits the paused invocation again under its
-        adopted profile instead of rebinding the recorded one. ``own_task``
+        adopted profile instead of rebinding the recorded one. ``leaves`` is the
+        caller's answer from ``leaves_ending_runs``. ``own_task``
         says this call is the whole body of its own child task, so a command
         cancelled after it may have committed is re-read before it fails.
         """
@@ -512,18 +528,19 @@ class RecoveryOwnership:
         checkpoint = await self._session_store.load_checkpoint(session_id)
         active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
         if active_profile is None:
-            if target_status is None:
-                return await self._session_store.fence_run_and_transform_checkpoint(
+            with leaving_ending_runs(leaves):
+                if target_status is None:
+                    return await self._session_store.fence_run_and_transform_checkpoint(
+                        session_id,
+                        statuses=statuses,
+                        checkpoint_transform=checkpoint_transform,
+                    )
+                return await self._session_store.transition_status_and_checkpoint(
                     session_id,
-                    statuses=statuses,
+                    from_statuses=statuses,
+                    to_status=target_status,
                     checkpoint_transform=checkpoint_transform,
                 )
-            return await self._session_store.transition_status_and_checkpoint(
-                session_id,
-                from_statuses=statuses,
-                to_status=target_status,
-                checkpoint_transform=checkpoint_transform,
-            )
         if profile_adoption is not None:
             from cayu.runtime._pending_profile_adoption import (
                 prepare_adopting_continuation_command,
@@ -552,14 +569,15 @@ class RecoveryOwnership:
                 target_status=target_status,
             )
         store = self._session_store
-        result = await (
-            save_reconciling_cancellation(
-                lambda: store.apply_invocation_lifecycle_command(command),
-                reconcile=lambda: _replay_invocation_lifecycle_command(store, command),
+        with leaving_ending_runs(leaves):
+            result = await (
+                save_reconciling_cancellation(
+                    lambda: store.apply_invocation_lifecycle_command(command),
+                    reconcile=lambda: _replay_invocation_lifecycle_command(store, command),
+                )
+                if own_task
+                else store.apply_invocation_lifecycle_command(command)
             )
-            if own_task
-            else store.apply_invocation_lifecycle_command(command)
-        )
         if type(result) is not InvocationMutationResult:
             raise RuntimeError("Invocation rebind returned an incompatible result.")
         return result.session
@@ -571,6 +589,7 @@ class RecoveryOwnership:
         statuses: set[SessionStatus],
         inactive_for_seconds: int | None,
         checkpoint_transform: StoreTimeCheckpointTransform,
+        leaves: LeavesEndingRuns | None,
         target_status: SessionStatus | None = None,
     ) -> Session:
         """Reserve by store time, then cross the typed invocation rebind seam."""
@@ -645,7 +664,7 @@ class RecoveryOwnership:
             )
 
         try:
-            with _invocation_lifecycle_authority_read_scope():
+            with _invocation_lifecycle_authority_read_scope(), leaving_ending_runs(leaves):
                 reserved = await self._session_store.reserve_stalled_run_recovery(
                     session_id,
                     statuses=statuses,
@@ -694,6 +713,7 @@ class RecoveryOwnership:
                 session_id,
                 statuses=statuses,
                 checkpoint_transform=fence_reserved,
+                leaves=leaves,
                 target_status=target_status,
             )
         except BaseException as failure:
@@ -808,6 +828,7 @@ class RecoveryOwnership:
                 session.id,
                 statuses={SessionStatus.INTERRUPTING},
                 checkpoint_transform=claim_interruption,
+                leaves=self.leaves_ending_runs(session.id),
                 own_task=True,
             )
         )
@@ -1003,6 +1024,8 @@ class RecoveryOwnership:
     ) -> bool:
         """Fence and clear one observed expired recovery owner.
 
+        Raises ``SessionRunEnding`` while the run that ended the session still finishes.
+
         The claim id makes the takeover conditional: a concurrent heartbeat or
         claimant that changes ownership causes this operation to leave the
         session untouched.
@@ -1014,6 +1037,7 @@ class RecoveryOwnership:
                 session=session,
                 inactive_for_seconds=None,
                 required_expired_claim_id=claim_id,
+                raises_while_ending=True,
             )
             return claim is not None
         except BaseException as exc:
@@ -1459,7 +1483,14 @@ class RecoveryOwnership:
         checkpoint_transform: CheckpointTransform | None = None,
         target_status: SessionStatus | None = None,
         required_run_epoch: int | None = None,
+        raises_while_ending: bool = False,
     ) -> _IncompleteRecoveryClaim | None:
+        """Take the session for a recovery, or return ``None`` when it isn't there to take.
+
+        A run that ended the session but hasn't let go of it counts as such, unless the
+        caller asks to be told with ``SessionRunEnding``.
+        """
+
         if required_expired_claim_id is not None:
             required_expired_claim_id = require_clean_nonblank(
                 required_expired_claim_id,
@@ -1582,6 +1613,7 @@ class RecoveryOwnership:
                     statuses={session.status},
                     inactive_for_seconds=inactive_for_seconds,
                     checkpoint_transform=claim_checkpoint,
+                    leaves=self.leaves_ending_runs(session.id),
                     target_status=target_status,
                 )
             )
@@ -1596,6 +1628,8 @@ class RecoveryOwnership:
                 if outcome.cancellation is not None:
                     outcome.cancellation.add_note(rejection_note)
                     raise outcome.cancellation from outcome.error
+                if raises_while_ending and isinstance(outcome.error, SessionRunEnding):
+                    raise outcome.error
                 return None
 
             authoritative_failure = outcome.cancellation or outcome.error

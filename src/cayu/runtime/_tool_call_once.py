@@ -27,6 +27,7 @@ from cayu.runtime._abandoned_session_recovery import (
     ABANDONED_EXECUTION_RECOVERED,
     _abandoned_execution,
 )
+from cayu.runtime._failure_ownership import recover_unattended
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._session_checkpoint_admission import _require_released_predecessor
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
@@ -253,9 +254,10 @@ async def _finish_dead_takeover(app: CayuApp, session: Session) -> Session:
         if owner.state != "owner_lost" or owner.run_epoch != session.run_epoch:
             raise
     with _abandoned_execution(session, replays_tool_calls=True, finishes_takeover=True):
-        await app.recover_incomplete_session(
+        await recover_unattended(
+            app,
             IncompleteSessionRecoveryRequest(
                 session_id=session.id, reason=ABANDONED_EXECUTION_RECOVERED
-            )
+            ),
         )
     return await app.session_store.load(session.id) or session

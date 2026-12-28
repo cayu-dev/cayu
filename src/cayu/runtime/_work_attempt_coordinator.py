@@ -12,6 +12,7 @@ from uuid import uuid4
 from cayu._validation import canonical_durable_json_bytes
 from cayu.events import Event
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
+from cayu.runtime._failure_ownership import leaves_ending_runs_to_their_owner
 from cayu.runtime._invocation_lifecycle import prepare_rebind_invocation_command
 from cayu.runtime._session_request_boundary import _validate_resume_request, _validate_run_request
 from cayu.runtime._task_store_operation_boundary import (
@@ -37,6 +38,7 @@ from cayu.runtime._work_attempt_session_mutation import (
 )
 from cayu.runtime.work_attempt_source import WorkAttemptSourceRequest
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._ending_run import leaving_ending_runs
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_is_released,
@@ -66,6 +68,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
     IncompleteSessionRecoveryResult,
+    SessionRunEnding,
 )
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.sessions.store import SessionStore
@@ -1351,11 +1354,20 @@ class WorkAttemptCoordinator:
                 checkpoint_transform=claim_recovered_session_execution,
             )
 
+            leaves = leaves_ending_runs_to_their_owner(session.id)
+
             async def transition_recovered_session() -> Session:
                 try:
-                    result = await self._runtime_session_store.apply_invocation_lifecycle_command(
-                        recovery_rebind
-                    )
+                    with leaving_ending_runs(leaves):
+                        result = (
+                            await self._runtime_session_store.apply_invocation_lifecycle_command(
+                                recovery_rebind
+                            )
+                        )
+                except SessionRunEnding as exc:
+                    raise WorkAttemptRecoveryRequired(
+                        "The session's earlier run is still finishing."
+                    ) from exc
                 except SessionRunFenced as exc:
                     raise WorkAttemptRecoveryRequired(
                         "Session authority changed after recovery was claimed."

@@ -58,6 +58,7 @@ from cayu.failure_evidence import exception_evidence
 from cayu.messages import Message
 from cayu.project_control_plane import ProjectControlPlaneContext
 from cayu.runtime._durable_worker_loop import run_durable_lease_heartbeat
+from cayu.runtime._failure_ownership import recover_unattended
 from cayu.runtime.application_lifecycle import ApplicationAdmission, _admitted_entrance
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.loop_policies import BeforeStopContext, BeforeStopDecision, LoopPolicy
@@ -2016,11 +2017,12 @@ async def _recover_progressed_product_work(
     if await service.cayu_app.session_store.load_state(operation.session_id) is None:
         return "manual_reconciliation_required"
 
-    recovery = await service.cayu_app.recover_incomplete_session(
+    recovery = await recover_unattended(
+        service.cayu_app,
         IncompleteSessionRecoveryRequest(
             session_id=operation.session_id,
             reason="product_worker_recovered_incomplete_session",
-        )
+        ),
     )
     reconciled = await _reconcile_terminal_product_work(
         service=service,

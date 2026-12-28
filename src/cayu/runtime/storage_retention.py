@@ -224,6 +224,7 @@ async def apply_workspace_retention(
     recovery for that session, which reaps through the environment factory.
     """
 
+    from cayu.runtime._failure_ownership import recover_unattended
     from cayu.sessions.queries import SessionOrder, SessionQuery
     from cayu.sessions.recovery import (
         IncompleteSessionRecoveryAction,
@@ -363,11 +364,12 @@ async def apply_workspace_retention(
                 reasons, detail = {RetentionProtection.ERASURE_GUARD}, invalid
         if not reasons and counts:
             try:
-                result = await app.recover_incomplete_session(
+                result = await recover_unattended(
+                    app,
                     IncompleteSessionRecoveryRequest(
                         session_id=planned.id,
                         reason="storage_retention_workspace_cleanup",
-                    )
+                    ),
                 )
             except (RuntimeError, ValueError, KeyError) as refused:
                 reasons, detail = {RetentionProtection.ERASURE_GUARD}, str(refused)

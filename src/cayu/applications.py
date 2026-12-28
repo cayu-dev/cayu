@@ -438,6 +438,7 @@ from cayu.runtime._execution_profile_identity_validation import (
 )
 from cayu.runtime._execution_to_wait import _ExecutionToWait
 from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
+from cayu.runtime._failure_ownership import recovering_now
 from cayu.runtime._foreground_child_delivery import ForegroundChildDeliveryOwner
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._fork_source_capture import (
@@ -7758,8 +7759,10 @@ class CayuApp(
             # callback checks again immediately before any native continuation.
             await self._require_participant_execution(session, context)
         recovery = self._recover_incomplete_session_private(request, participant_context=context)
+        session_id, inactive_for_seconds = request.session_id, request.inactive_for_seconds
         del request
-        result = await recovery
+        with recovering_now(session_id, inactive_for_seconds):
+            result = await recovery
         return await self._project_incomplete_recovery_result_for_public_api(result)
 
     @_tracked_entrance

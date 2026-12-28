@@ -36,6 +36,7 @@ from cayu.sessions.checkpoints import (
 )
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity, SessionStatus
+from cayu.sessions.recovery import SessionRunEnding
 from cayu.sessions.requests import RunRequest
 
 
@@ -652,6 +653,50 @@ def test_reconciliation_fences_old_owner_without_resubmitting(tmp_path, backend,
             )
             with pytest.raises(ExecutionSnapshotConflict):
                 await capture(controller, session, FakeAdapter())
+
+    asyncio.run(run())
+
+
+def test_reconciliation_waits_for_a_run_that_is_still_ending(tmp_path, backend):
+    async def run():
+        async with setup(tmp_path, backend) as (store, session, artifacts, controller):
+            pending, running = {SessionStatus.PENDING}, {SessionStatus.RUNNING}
+            await store.transition_status(
+                session.id, from_statuses=pending, to_status=SessionStatus.RUNNING
+            )
+            owner = await store._claim_session_execution(
+                session.id,
+                token="owner",
+                owner_id="another-process",
+                owner_kind="in_process_runner",
+                owner_label=None,
+                lease_seconds=600,
+            )
+            session = await store.transition_status(
+                session.id, from_statuses=running, to_status=SessionStatus.INTERRUPTED
+            )
+            adapter = FakeAdapter("a", fail="ack")
+            with pytest.raises(OSError):
+                await capture(controller, session, adapter)
+            [op] = (await controller.inspect(session.id, "sandbox"))["operations"]
+
+            async def reconcile():
+                await ExecutionSnapshots(store, artifacts).reconcile(
+                    session.id,
+                    "sandbox",
+                    op["id"],
+                    adapter,
+                    expected_run_epoch=session.run_epoch,
+                    expected_generation="source",
+                    idempotency_key="capture",
+                )
+
+            with pytest.raises(SessionRunEnding):
+                await reconcile()
+            assert (await store.load(session.id)).run_epoch == session.run_epoch
+            await store._release_session_execution(owner)
+            await reconcile()
+            assert (await store.load(session.id)).run_epoch == session.run_epoch + 1
 
     asyncio.run(run())
 
