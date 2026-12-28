@@ -968,6 +968,8 @@ class SessionInterruption:
             await finalization.finish_preparation(preparation_failure)
             raise
         except ValueError:
+            if finalization.preparation_cleaned:
+                raise  # From letting go of the claim, not from a concurrent stop.
             reconciliation_failure: BaseException | None = None
             try:
                 reloaded_session = await self.session_store.load(loaded_session.id)

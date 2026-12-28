@@ -84,7 +84,9 @@ from cayu.sessions._invocation_lifecycle import (
 from cayu.sessions._invocation_scope import (
     _activate_owned_session_run_fence,
     _activate_session_run_fence,
+    _current_session_run_epoch,
     _deactivate_session_run_fence,
+    _observing_past_run_fence,
 )
 from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalOutcome,
@@ -2136,6 +2138,26 @@ class RecoveryOwnership:
             # A stale owner must abort the transaction, not touch its successor.
         if self._recovery_claim_workers.get(worker_key) is workers:
             self._recovery_claim_workers.pop(worker_key, None)
+
+    async def release_stop_claim(self, session_id: str, claim_id: str) -> None:
+        """Release the claim of a stop that the stopped run itself may have started.
+
+        A stop from one of the run's tools or hooks carries the run's epoch, and the run can
+        release that epoch while the stop still waits to let go of its claim.
+        """
+
+        # Whoever shares this epoch can retire it while the refused write is rolled back.
+        own_epoch = _current_session_run_epoch(session_id)
+        try:
+            await self.release_claim(session_id, claim_id)
+        except SessionRunFenced:
+            with _observing_past_run_fence(session_id):
+                current = await self._session_store.load(session_id)
+                if own_epoch is None or current is None or current.run_epoch <= own_epoch:
+                    raise
+                # The run has moved on for good: epochs only go up. The claim goes by its own
+                # ID, and one that is already gone needs nothing.
+                await self.release_claim(session_id, claim_id)
 
     async def require_session(self, session_id: str) -> Session:
         loaded = await self._session_store.load(session_id)

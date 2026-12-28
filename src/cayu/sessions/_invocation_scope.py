@@ -664,7 +664,8 @@ def _deactivate_session_run_fence(session_id: str) -> None:
 
 @contextmanager
 def _observing_past_run_fence(session_id: str) -> Iterator[None]:
-    """Let a run that may have lost ``session_id`` read what became of it. Write nothing here."""
+    """Let a run that may have lost ``session_id`` read what became of it. Write nothing here,
+    except to let go of what that run's own claim ID still holds."""
 
     fences = dict(_SESSION_RUN_FENCES.get() or {})
     fences.pop(session_id, None)

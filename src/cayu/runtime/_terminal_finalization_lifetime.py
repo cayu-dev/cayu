@@ -143,6 +143,10 @@ class InterruptionFinalization:
     def handed_to_active_run(self) -> bool:
         return self._handed_to_active_run
 
+    @property
+    def preparation_cleaned(self) -> bool:
+        return self._preparation_cleaned
+
     def begin_request(self, interruption_request_id: str) -> None:
         self._control.begin_interruption_request(self._session_id)
         self._control.record_stop(self._session_id, interruption_request_id)
@@ -328,7 +332,7 @@ class InterruptionFinalization:
                         ),
                         (
                             "unstarted terminal finalization claim release",
-                            lambda: self._recovery.release_claim(
+                            lambda: self._recovery.release_stop_claim(
                                 self._session_id,
                                 claim_id,
                             ),
