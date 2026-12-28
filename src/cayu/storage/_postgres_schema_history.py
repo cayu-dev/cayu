@@ -101,6 +101,8 @@ from cayu.storage._redundant_index_schema import (
     REDUNDANT_INDEX_REVISION,
 )
 from cayu.storage._request_charge_schema import (
+    CHARGE_BY_HAND_REVISION,
+    POSTGRES_CHARGE_BY_HAND_DDL,
     POSTGRES_REQUEST_CHARGE_DDL,
     REQUEST_CHARGE_REVISION,
 )
@@ -1185,6 +1187,7 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     EARLIER_NOTICES_REVISION: POSTGRES_EARLIER_NOTICES_DDL,
     # The calls whose charge a provider settles after its answer.
     REQUEST_CHARGE_REVISION: POSTGRES_REQUEST_CHARGE_DDL,
+    CHARGE_BY_HAND_REVISION: POSTGRES_CHARGE_BY_HAND_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),

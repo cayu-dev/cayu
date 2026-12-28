@@ -67,6 +67,12 @@ from cayu.budgets.base import (
     new_budget_reservation_id,
 )
 from cayu.budgets.billing import BillingIdentity, copy_billing_identity
+from cayu.budgets.request_charge_reads import (
+    LateChargeQuery,
+    LateChargeRow,
+    LateChargeRows,
+    RequestChargeSettlement,
+)
 from cayu.budgets.reservation_reads import ReservationListQuery, ReservationRows
 from cayu.execution_units import (
     ModelAttemptIdentity,
@@ -80,13 +86,18 @@ from cayu.storage._budget_amount_schema import (
 )
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._request_charge_schema import (
+    CHARGE_BY_HAND_REVISION,
     CHARGES_SQL,
     ESTIMATED_SQL,
     KEEP_SQL,
+    LATE_CHARGE_COLUMNS,
+    LATE_CHARGE_OPEN_SQL,
+    LATE_CHARGES_SQL,
     OLDEST_FIRST_SQL,
     PENDING_SQL,
-    REQUEST_CHARGE_REVISION,
+    SETTLE_BY_HAND_SQL,
     SETTLE_SQL,
+    STANDING_SQL,
 )
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -99,7 +110,7 @@ from . import migrations as schema
 _WINDOW_SQL = (
     "AND (? IS NULL OR reservation.updated_at >= ?) AND (? IS NULL OR reservation.updated_at < ?)"
 )
-_SQLITE_MIN_REQUIRED_REVISION = REQUEST_CHARGE_REVISION
+_SQLITE_MIN_REQUIRED_REVISION = CHARGE_BY_HAND_REVISION
 _RECORD_COLUMNS = """
     reservation_id, budget_limit_id, model_step_id, model_attempt_id,
     scope, budget_key, budget_window, currency, session_id,
@@ -861,13 +872,96 @@ class SQLiteBudgetLedger(BudgetLedger):
 
     async def _settle_pending_charge(
         self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
-    ) -> None:
+    ) -> RequestChargeSettlement:
         async with self._lock:
             read_at = sqlite_records.format_datetime(self._clock())
-            with sqlite_connection._transaction(self._connection):
-                self._connection.execute(
-                    SETTLE_SQL, (str(amount), outcome, read_at, reservation_id, request_id)
-                )
+            return self._settle_charge_unlocked(
+                SETTLE_SQL, (str(amount), outcome, read_at), reservation_id, request_id
+            )
+
+    async def _settle_by_hand(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        amount: Decimal | None,
+        settled_by: str,
+        reason: str,
+    ) -> RequestChargeSettlement:
+        async with self._lock:
+            read_at = sqlite_records.format_datetime(self._clock())
+            charged = None if amount is None else str(amount)
+            return self._settle_charge_unlocked(
+                SETTLE_BY_HAND_SQL,
+                (charged, read_at, settled_by, reason),
+                reservation_id,
+                request_id,
+            )
+
+    def _settle_charge_unlocked(
+        self, sql: str, values: tuple[object, ...], reservation_id: str, request_id: str
+    ) -> RequestChargeSettlement:
+        """Write unless an amount stands already, and return the one that does."""
+
+        named = (reservation_id, request_id)
+        with sqlite_connection._transaction(self._connection):
+            changed = self._connection.execute(sql, (*values, *named)).rowcount == 1
+            row = self._connection.execute(STANDING_SQL, named).fetchone()
+        if row is None:
+            raise KeyError(request_id)
+        return RequestChargeSettlement(
+            changed=changed,
+            amount=Decimal(row[0]),
+            outcome=row[1],
+            settled_by=row[2],
+            reason=row[3],
+        )
+
+    async def _read_late_charges(self, query: LateChargeQuery) -> LateChargeRows:
+        where, parameters = _key_filter(query.scope, query.key)
+        if query.provider_name is not None:
+            where += " AND late_provider_name = ?"
+            parameters.append(query.provider_name)
+        if query.request_id is not None:
+            where += " AND late_request_id = ?"
+            parameters.append(query.request_id)
+        if not query.include_settled:
+            where += LATE_CHARGE_OPEN_SQL
+        if query.after is not None:
+            where += " AND (created_at, reservation_id, late_request_id) > (?, ?, ?)"
+            parameters.append(sqlite_records.format_datetime(query.after.created_at))
+            parameters += [query.after.reservation_id, query.after.request_id]
+
+        def read(connection: sqlite3.Connection) -> LateChargeRows:
+            if self._has_no_tables_unlocked():
+                return LateChargeRows((), self._clock())
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                now = self._pin_snapshot_unlocked()
+                rows = connection.execute(
+                    f"SELECT {_RECORD_COLUMNS}, {LATE_CHARGE_COLUMNS} {LATE_CHARGES_SQL} "
+                    f"AND {where} ORDER BY created_at, reservation_id, late_request_id LIMIT ?",
+                    (*parameters, query.limit + 1),
+                ).fetchall()
+            return LateChargeRows(
+                [
+                    LateChargeRow(
+                        self._record_from_row(row),
+                        row["late_request_id"],
+                        row["late_provider_name"],
+                        Decimal(row["late_held"]),
+                        None if row["late_charged"] is None else Decimal(row["late_charged"]),
+                        row["late_outcome"],
+                        row["late_settled_by"],
+                        row["late_reason"],
+                    )
+                    for row in rows
+                ],
+                now,
+            )
+
+        return await sqlite_connection._run_off_thread_with_connection_ownership(
+            self._lock, self._connection, read, interrupt_on_cancellation=True
+        )
 
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")

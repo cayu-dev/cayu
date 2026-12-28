@@ -73,6 +73,12 @@ from cayu.budgets.base import (
     new_budget_reservation_id,
 )
 from cayu.budgets.billing import BillingIdentity, copy_billing_identity
+from cayu.budgets.request_charge_reads import (
+    LateChargeQuery,
+    LateChargeRow,
+    LateChargeRows,
+    RequestChargeSettlement,
+)
 from cayu.budgets.reservation_reads import ReservationListQuery, ReservationRows
 from cayu.execution_units import ModelAttemptIdentity, copy_model_attempt_identity
 from cayu.storage import _postgres_base as postgres_base
@@ -85,14 +91,19 @@ from cayu.storage._budget_amount_schema import (
     stored_answer,
 )
 from cayu.storage._request_charge_schema import (
+    CHARGE_BY_HAND_REVISION,
     CHARGES_SQL,
     CORRECTION_SQL,
     ESTIMATED_SQL,
     KEEP_SQL,
+    LATE_CHARGE_COLUMNS,
+    LATE_CHARGE_OPEN_SQL,
+    LATE_CHARGES_SQL,
     OLDEST_FIRST_SQL,
     PENDING_SQL,
-    REQUEST_CHARGE_REVISION,
+    SETTLE_BY_HAND_SQL,
     SETTLE_SQL,
+    STANDING_SQL,
 )
 
 _READ_AMOUNTS_SQL = READ_SQL.replace("?", "%s")
@@ -129,6 +140,8 @@ _ESTIMATED_SQL = ESTIMATED_SQL.replace("?", "%s")
 _PENDING_CHARGES_SQL = PENDING_SQL.replace("?", "%s")
 _KEEP_CHARGE_SQL = KEEP_SQL.replace("?", "%s")
 _SETTLE_CHARGE_SQL = SETTLE_SQL.replace("?", "%s")
+_SETTLE_BY_HAND_SQL = cast("LiteralString", SETTLE_BY_HAND_SQL.replace("?", "%s"))
+_STANDING_SQL = STANDING_SQL.replace("?", "%s")
 
 
 def _window_sql(since: datetime | None, until: datetime | None) -> tuple[str, list[object]]:
@@ -155,7 +168,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     machinery (revision 8).
     """
 
-    _min_required_revision = REQUEST_CHARGE_REVISION
+    _min_required_revision = CHARGE_BY_HAND_REVISION
     _producer_budget_readback_version = 1
     _keeps_pending_charges = True
     _reads_managed_amounts = True
@@ -867,13 +880,85 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
 
     async def _settle_pending_charge(
         self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
-    ) -> None:
+    ) -> RequestChargeSettlement:
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
             read_at = await self._budget_database_now(cur)
-            await cur.execute(
-                _SETTLE_CHARGE_SQL, (amount, outcome, read_at, reservation_id, request_id)
+            return await self._settle_charge(
+                cur, _SETTLE_CHARGE_SQL, (amount, outcome, read_at), reservation_id, request_id
             )
+
+    async def _settle_by_hand(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        amount: Decimal | None,
+        settled_by: str,
+        reason: str,
+    ) -> RequestChargeSettlement:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            read_at = await self._budget_database_now(cur)
+            values = (amount, read_at, settled_by, reason)
+            return await self._settle_charge(
+                cur, _SETTLE_BY_HAND_SQL, values, reservation_id, request_id
+            )
+
+    @staticmethod
+    async def _settle_charge(
+        cur: Any,
+        sql: LiteralString,
+        values: tuple[object, ...],
+        reservation_id: str,
+        request_id: str,
+    ) -> RequestChargeSettlement:
+        """Write unless an amount stands already, and return the one that does.
+
+        A writer that waited for another's row lock reads the row again, so of two at once
+        only the first changes it.
+        """
+
+        named = (reservation_id, request_id)
+        await cur.execute(sql, (*values, *named))
+        changed = cur.rowcount == 1
+        await cur.execute(_STANDING_SQL, named)
+        row = await cur.fetchone()
+        if row is None:
+            raise KeyError(request_id)
+        return RequestChargeSettlement(
+            changed=changed, amount=row[0], outcome=row[1], settled_by=row[2], reason=row[3]
+        )
+
+    async def _read_late_charges(self, query: LateChargeQuery) -> LateChargeRows:
+        where, parameters = _key_filter(query.scope, query.key)
+        if query.provider_name is not None:
+            where += " AND late_provider_name = %s"
+            parameters.append(query.provider_name)
+        if query.request_id is not None:
+            where += " AND late_request_id = %s"
+            parameters.append(query.request_id)
+        if not query.include_settled:
+            where += LATE_CHARGE_OPEN_SQL
+        position = 'created_at, reservation_id COLLATE "C", late_request_id COLLATE "C"'
+        if query.after is not None:
+            where += f" AND ({position}) > (%s, %s, %s)"
+            parameters.append(pg_support.to_utc(query.after.created_at))
+            parameters += [query.after.reservation_id, query.after.request_id]
+        page = (
+            f"SELECT {_RECORD_COLUMNS}, {LATE_CHARGE_COLUMNS} {LATE_CHARGES_SQL} "
+            f"AND {where} ORDER BY {position} LIMIT %s"
+        )
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            now = await self._budget_database_now(cur)
+            await cur.execute(cast("LiteralString", page), [*parameters, query.limit + 1])
+            rows = await cur.fetchall()
+        return LateChargeRows(
+            [LateChargeRow(self._record_from_row(row), *row[-7:]) for row in rows],
+            self._clock() if self._clock_is_injected else now,
+        )
 
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")

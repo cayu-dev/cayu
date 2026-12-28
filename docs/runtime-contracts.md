@@ -14336,6 +14336,14 @@ before dispatch: the reads report it as `expired`, and leave releasing it to the
 reservation. Totals are exact decimals read from one snapshot.
 A call whose charge came after it settled counts at that charge in both.
 
+`list_late_request_charges(scope=..., key=...)` pages through the calls whose charge
+didn't come with their answer, one entry for each limit that covers the call. It has the
+ones nobody has given an amount for, and with `include_settled=True` the others too.
+`settle_request_charge(...)` gives one an amount by hand and records who did and why. The
+check that no amount was given before and the write are one statement, so of two people, or
+of a person and a provider's answer, the first amount stays and the other changes nothing.
+The ledger doesn't check who may settle: that is up to the caller.
+
 Limits are never added together, because they can differ in currency and window, and
 a call covered by two limits of one key reserves against both. When no two limits
 covered the same call, add them for one currency:

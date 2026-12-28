@@ -91,7 +91,9 @@ from cayu.storage._pending_action_counts_sql import SQLITE_PENDING_ACTION_COUNTS
 from cayu.storage._product_operation_schema import SQLITE_PRODUCT_OPERATION_DDL
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._request_charge_schema import (
+    CHARGE_BY_HAND_REVISION,
     REQUEST_CHARGE_REVISION,
+    SQLITE_CHARGE_BY_HAND_ADDED_COLUMNS,
     SQLITE_REQUEST_CHARGE_DDL,
 )
 from cayu.storage._retention_schema import SQLITE_RETENTION_AUDIT_DDL
@@ -964,6 +966,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     EARLIER_NOTICES_REVISION: SQLITE_EARLIER_NOTICES_DDL,
     # The calls whose charge a provider settles after its answer.
     REQUEST_CHARGE_REVISION: SQLITE_REQUEST_CHARGE_DDL,
+    # Who settled one by hand, and why; its columns are added by _MIGRATION_ADD_COLUMNS.
+    CHARGE_BY_HAND_REVISION: "",
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",
@@ -4657,6 +4661,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_side_effect_outstanding
 # They run before the revision's _MIGRATION_STEPS DDL so indexes on the new
 # columns are created only after the columns exist.
 _MIGRATION_ADD_COLUMNS: dict[int, tuple[tuple[str, str, str], ...]] = {
+    CHARGE_BY_HAND_REVISION: SQLITE_CHARGE_BY_HAND_ADDED_COLUMNS,
     EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
     EVENT_WATCHER_QUERY_REVISION: SQLITE_EVENT_WATCHER_QUERY_ADDED_COLUMNS,
     KNOWLEDGE_CONFIRMER_REVISION: SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS,

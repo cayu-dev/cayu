@@ -57,7 +57,7 @@ from cayu.storage._notice_schema import (
     NOTICE_TEXT_AUDIENCE_REVISION,
 )
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
-from cayu.storage._request_charge_schema import REQUEST_CHARGE_REVISION
+from cayu.storage._request_charge_schema import CHARGE_BY_HAND_REVISION, REQUEST_CHARGE_REVISION
 from cayu.storage._schema_errors import SchemaError
 from cayu.storage._session_list_index_schema import (
     ENVIRONMENT_ACTIVITY_INDEX_REVISION,
@@ -996,6 +996,13 @@ REVISIONS: tuple[Revision, ...] = (
     # 161's. Budget ledgers require it.
     Revision(
         revision=REQUEST_CHARGE_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Who said by hand what such a call was charged, and why: two nullable columns that
+    # older binaries never read. The floor stays at revision 161's. Budget ledgers require it.
+    Revision(
+        revision=CHARGE_BY_HAND_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

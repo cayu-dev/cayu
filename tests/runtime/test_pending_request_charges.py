@@ -39,8 +39,9 @@ from cayu.budgets import (
     RunLimits,
 )
 from cayu.budgets._batch import BudgetBatchMember
-from cayu.budgets._pending_charges import PendingCharge
+from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge
 from cayu.budgets.base import _effective_budget_limits
+from cayu.budgets.request_charge_reads import RequestChargeSettlement
 from cayu.context import CheckpointCompactionContextPolicy, ModelCompactor
 from cayu.evals import ScriptedModelProvider
 from cayu.execution_units import ModelAttemptIdentity
@@ -398,8 +399,11 @@ def test_a_provider_without_an_answer_does_not_hide_anothers_charge(monkeypatch)
                 for n, name in enumerate(names)
             )
 
-        async def settle(**values: Any) -> None:
-            settled.append(values["request_id"])
+        async def settle(
+            *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
+        ) -> RequestChargeSettlement:
+            settled.append(request_id)
+            return RequestChargeSettlement(changed=True, amount=amount, outcome=outcome)
 
         async def renew() -> None:
             return None

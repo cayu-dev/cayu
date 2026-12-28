@@ -34,6 +34,7 @@ from cayu._validation import (
     MIN_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
     copy_durable_json_object,
+    require_durable_nonblank,
     require_execution_unit_id,
     revalidate_model_input,
 )
@@ -47,6 +48,7 @@ from cayu.budgets._managed_amounts import (
     kept_answers,
 )
 from cayu.budgets._pending_charges import (
+    WITHOUT_AMOUNT,
     ChargeOutcome,
     KeptCharge,
     PendingCharge,
@@ -104,6 +106,14 @@ from cayu.runtime._cost_accounting import CostAccountingSnapshot
 BudgetScope = Literal["app", "agent", "causal", "session", "run"]
 if TYPE_CHECKING:
     from cayu.budgets._batch import BudgetBatchMember, BudgetBatchResult
+    from cayu.budgets.request_charge_reads import (
+        LateChargeQuery,
+        LateChargeRow,
+        LateChargeRows,
+        LateRequestChargeCursor,
+        LateRequestChargePage,
+        RequestChargeSettlement,
+    )
     from cayu.budgets.reservation_reads import (
         BudgetKeyTotal,
         BudgetReservationCursor,
@@ -2231,9 +2241,89 @@ class BudgetLedger(ABC):
 
     async def _settle_pending_charge(
         self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
-    ) -> None:
-        """Count a call at ``amount`` from now on. The first answer stays."""
+    ) -> RequestChargeSettlement:
+        """Count a call at ``amount`` from now on, unless something settled it before."""
 
+        raise NotImplementedError("This BudgetLedger does not keep pending charges.")
+
+    async def list_late_request_charges(
+        self,
+        *,
+        scope: BudgetScope,
+        key: str | None,
+        provider_name: str | None = None,
+        request_id: str | None = None,
+        include_settled: bool = False,
+        after: LateRequestChargeCursor | None = None,
+        limit: int = 100,
+    ) -> LateRequestChargePage:
+        """List the calls under a budget key whose charge didn't come with their answer.
+
+        Without ``include_settled`` these are the calls that count in full because nobody
+        has said what they were charged, the oldest first. Pass a page's ``next_cursor``
+        as ``after`` for the next one.
+        A custom ledger that doesn't implement this read raises ``NotImplementedError``.
+        """
+
+        from cayu.budgets.request_charge_reads import late_charge_page, late_charge_query
+
+        query = late_charge_query(
+            scope=scope,
+            key=key,
+            provider_name=provider_name,
+            request_id=request_id,
+            include_settled=include_settled,
+            after=after,
+            limit=limit,
+        )
+        return late_charge_page(await self._read_late_charges(query), limit=query.limit)
+
+    async def _read_late_charges(self, query: LateChargeQuery) -> LateChargeRows:
+        """Read a page's rows and, when there is a next page, that page's first row."""
+
+        raise NotImplementedError("This BudgetLedger does not keep pending charges.")
+
+    async def settle_request_charge(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        amount: Decimal | None,
+        settled_by: str,
+        reason: str,
+    ) -> RequestChargeSettlement:
+        """Say what a call was charged, in its limit's currency; ``None`` is its full hold.
+
+        The first amount stays. When the provider or a person gave one before, this
+        changes nothing and returns that one with ``changed`` false. ``KeyError`` when the
+        ledger keeps no such request. The caller checks that ``settled_by`` may do this.
+        """
+
+        reservation_id = require_clean_nonblank(reservation_id, "reservation_id")
+        request_id = require_durable_nonblank(request_id, "request_id")
+        settled_by = require_clean_nonblank(settled_by, "settled_by")
+        reason = require_clean_nonblank(reason, "reason")
+        if amount is not None and (
+            type(amount) is not Decimal or not amount.is_finite() or amount < 0
+        ):
+            raise ValueError("amount must be a finite Decimal of at least 0, or None.")
+        return await self._settle_by_hand(
+            reservation_id=reservation_id,
+            request_id=request_id,
+            amount=amount,
+            settled_by=settled_by,
+            reason=reason,
+        )
+
+    async def _settle_by_hand(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        amount: Decimal | None,
+        settled_by: str,
+        reason: str,
+    ) -> RequestChargeSettlement:
         raise NotImplementedError("This BudgetLedger does not keep pending charges.")
 
     async def _estimate_correction(self, limit: _EffectiveBudgetLimit) -> Decimal:
@@ -3271,12 +3361,68 @@ class InMemoryBudgetLedger(BudgetLedger):
 
     async def _settle_pending_charge(
         self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
-    ) -> None:
+    ) -> RequestChargeSettlement:
         async with self._lock:
-            kept = self._charges.get(reservation_id, {}).get(request_id)
-            if kept is not None and kept.charged_amount is None:
+            kept = self._charges[reservation_id][request_id]
+            changed = kept.outcome is None
+            if changed:
                 kept.charged_amount = amount
                 kept.outcome = outcome
+            return _standing(kept, changed=changed)
+
+    async def _settle_by_hand(
+        self,
+        *,
+        reservation_id: str,
+        request_id: str,
+        amount: Decimal | None,
+        settled_by: str,
+        reason: str,
+    ) -> RequestChargeSettlement:
+        async with self._lock:
+            kept = self._charges.get(reservation_id, {})[request_id]
+            changed = kept.outcome in (None, *WITHOUT_AMOUNT)
+            if changed:
+                kept.charged_amount = kept.counted_amount if amount is None else amount
+                kept.outcome, kept.settled_by, kept.reason = "by_hand", settled_by, reason
+            return _standing(kept, changed=changed)
+
+    async def _read_late_charges(self, query: LateChargeQuery) -> LateChargeRows:
+        from cayu.budgets.request_charge_reads import LateChargeRow, LateChargeRows
+
+        after = None
+        if query.after is not None:
+            after = (query.after.created_at, query.after.reservation_id, query.after.request_id)
+        async with self._lock:
+            rows = nsmallest(
+                query.limit + 1,
+                (
+                    LateChargeRow(
+                        record,
+                        request_id,
+                        kept.provider_name,
+                        kept.counted_amount,
+                        kept.charged_amount,
+                        kept.outcome,
+                        kept.settled_by,
+                        kept.reason,
+                    )
+                    for record in map(self._records.__getitem__, self._charges)
+                    if record.status == "reconciled"
+                    and (record.scope, record.key) == (query.scope, query.key)
+                    for request_id, kept in self._charges[record.reservation_id].items()
+                    if query.request_id in (None, request_id)
+                    and query.provider_name in (None, kept.provider_name)
+                    and (query.include_settled or kept.outcome in (None, *WITHOUT_AMOUNT))
+                    and (
+                        after is None
+                        or (record.created_at, record.reservation_id, request_id) > after
+                    )
+                ),
+                key=_late_charge_position,
+            )
+            rows = [row._replace(record=row.record.model_copy(deep=True)) for row in rows]
+            return LateChargeRows(rows, self._clock())
 
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
@@ -5282,6 +5428,23 @@ def _require_limit_identities(unidentified: bool) -> None:
 
 def _expired_before(now: datetime, ttl_seconds: int | None) -> datetime | None:
     return None if ttl_seconds is None else utc_duration_cutoff(now, ttl_seconds)
+
+
+def _late_charge_position(row: LateChargeRow) -> tuple[datetime, str, str]:
+    return row.record.created_at, row.record.reservation_id, row.request_id
+
+
+def _standing(kept: KeptCharge, *, changed: bool) -> RequestChargeSettlement:
+    from cayu.budgets.request_charge_reads import RequestChargeSettlement
+
+    assert kept.charged_amount is not None and kept.outcome is not None
+    return RequestChargeSettlement(
+        changed=changed,
+        amount=kept.charged_amount,
+        outcome=kept.outcome,
+        settled_by=kept.settled_by,
+        reason=kept.reason,
+    )
 
 
 def _ledger_used_amount(

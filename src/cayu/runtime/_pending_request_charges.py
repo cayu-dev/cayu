@@ -207,14 +207,24 @@ class PendingRequestCharges:
             if charge is not None:
                 amount = charge.amount_in(limit.currency)
                 outcome = "other_currency" if amount is None else "reported"
-            await self._ledger._settle_pending_charge(
+            settled = await self._ledger._settle_pending_charge(
                 reservation_id=call.reservation_id,
                 request_id=call.request_id,
                 amount=call.counted_amount if amount is None else amount,
                 outcome=outcome,
             )
-            if amount is not None:
-                freed.append(call.counted_amount - amount)
+            if amount is not None and settled.outcome == "by_hand" and settled.amount != amount:
+                logger.warning(
+                    "%s charged %s %s for request %s, and a person had settled it at %s "
+                    "meanwhile. The amount set by hand stays.",
+                    call.provider_name,
+                    amount,
+                    limit.currency,
+                    call.request_id,
+                    settled.amount,
+                )
+            if settled.amount != call.counted_amount:
+                freed.append(call.counted_amount - settled.amount)
                 if _exact_sum(freed) >= missing:
                     break
         return _exact_sum(freed) > 0

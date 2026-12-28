@@ -13,7 +13,11 @@ from dataclasses import dataclass
 from decimal import MAX_PREC, Decimal, localcontext
 from typing import Literal
 
-ChargeOutcome = Literal["reported", "unavailable", "other_currency"]
+#: The provider's answer, or that a person gave the amount. The first amount stays: one
+#: the provider reported or a person gave. After an answer without one, a person still can.
+ChargeOutcome = Literal["reported", "unavailable", "other_currency", "by_hand"]
+#: The outcomes that leave a call counted in full, since they brought no amount.
+WITHOUT_AMOUNT: tuple[ChargeOutcome, ...] = ("unavailable", "other_currency")
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +41,8 @@ class KeptCharge:
     estimated_amount: Decimal | None = None
     charged_amount: Decimal | None = None
     outcome: ChargeOutcome | None = None
+    settled_by: str | None = None
+    reason: str | None = None
 
 
 def correction(charges: Iterable[tuple[Decimal, Decimal | None]]) -> Decimal:

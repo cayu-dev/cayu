@@ -505,8 +505,26 @@ cap = BudgetLimit.usd(
   request charge is still pending" as the `reason` of each call that settled so, also after
   its charge came. Cayu gives up on no call by itself: it stops counting when the limit's
   window is over, or at its charge once the provider answers again, for example with a
-  working key. In a limit without a window it counts for good, so there the way out is a
-  higher cap. No command changes what such a call counts for.
+  working key. Or a person says what it was charged:
+
+  ```python
+  page = await app.budget_ledger.list_late_request_charges(scope="app", key=None)
+  for call in page.entries:  # what counts in full, the oldest first
+      print(call.record.reservation_id, call.provider_name, call.request_id, call.held)
+
+  # One of them, by the two ids printed for it.
+  settlement = await app.budget_ledger.settle_request_charge(
+      reservation_id="bres_example",
+      request_id="req_example",
+      amount=Decimal("0.0125"),  # None leaves it at what it holds, for good
+      settled_by="ana",
+      reason="read on the invoice",
+  )
+  ```
+
+  The first amount stays, the provider's or a person's. When there was one already,
+  nothing changes: `settlement.changed` is false and the rest says which amount stands and
+  who gave it.
 - A request that got no answer in time counts in full too, since it may have been billed.
   When `retry_on_timeout` sends it again, the new request settles at its own charge.
 - A provider that isn't declared is refused before the call. Declare it only where the
