@@ -19,6 +19,7 @@ from cayu._coding_product_authority import (
     CODING_PRODUCT_SOURCE_AUTHORITY_METADATA_KEY,
     CodingProductSourceCopyAuthority,
 )
+from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments.bindings import WorkspaceSnapshot
 from cayu.runners import ExecCommand
 from cayu.runtime._final_workspace_payloads import _final_git_receipt_payload
@@ -285,3 +286,34 @@ def test_product_authority_needs_the_baseline_and_this_factorys_source(tmp_path:
             workspace_setup_commands=("true",),
             source_copy_authority=asyncio.run(_authority(source)),
         )
+
+
+def test_a_settled_copy_back_asks_nothing_of_a_sandbox_that_is_gone(tmp_path: Path) -> None:
+    source = _project(tmp_path)
+    broker = FakeBroker(tmp_path / "cloud")
+
+    async def settled() -> None:
+        raise CopyBackSettled("settled")
+
+    async def scenario():
+        authority = await _authority(source)
+        result = await _product_factory(broker, source).create(_product_request(authority))
+        bound = await _bind(result)
+        binding, runner = result.environment.binding, result.environment.runner
+        await bound.workspace.write_bytes("calc.py", b"older\n")
+        (source / "calc.py").write_bytes(b"newer\n")
+        await runner._client.destroy(runner.sandbox_id)
+        with pytest.raises(RuntimeError, match="no longer ready"):
+            await binding.finalize(bound, outcome="completed")
+        token = copy_back_guard.set(CopyBackGuard(settled))
+        try:
+            assert await binding.finalize(bound, outcome="completed") is None
+        finally:
+            copy_back_guard.reset(token)
+        assert runner.is_closed
+        assert binding.abandon(bound) is True
+        assert not binding._states and not binding._product_authorities
+
+    asyncio.run(scenario())
+    assert (source / "calc.py").read_bytes() == b"newer\n"
+    assert broker.live() == []

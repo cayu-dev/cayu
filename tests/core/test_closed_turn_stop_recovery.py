@@ -1715,6 +1715,15 @@ def test_a_stop_waits_for_the_copy_back_of_its_turn(cause, make, tmp_path, caplo
                     await _finish(other, session_id, "orphans")
                     await _assert_resume_is_refused(later, other, tmp_path, session_id)
                     await other.aclose(timeout_s=0.1)
+            # A retry still under way could save the work as soon as nothing is in its way.
+            await asyncio.gather(
+                *(
+                    task
+                    for task in asyncio.all_tasks()
+                    if task.get_name().startswith("cayu-environment-cleanup-")
+                ),
+                return_exceptions=True,
+            )
         assert hook.stopped == []
         if cause == "conflict":
             assert source.read_text() == "someone else's work"

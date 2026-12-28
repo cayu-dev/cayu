@@ -27,10 +27,12 @@ from cayu.events import (
 )
 from cayu.execution_profiles import ExecutionProfileIdentity, event_with_execution_profile_authority
 from cayu.runtime._completed_producer_turn import CompletedProducerTurn
+from cayu.runtime._copy_back_claim import own_marker
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
     TURN_COMPLETED_KEY,
+    marker_bind_id,
     pending_completion_finalization_from_checkpoint,
 )
 from cayu.sessions._invocation_terminal_decision import (
@@ -119,7 +121,7 @@ def owes_completed_copy_back(
     return (
         marker is not None
         and marker["outcome"] == "completed"
-        and marker["binding_generation_id"] == registered_environment.binding_generation_id
+        and marker_bind_id(marker) == registered_environment.bind_id
     )
 
 
@@ -131,7 +133,7 @@ def owes_failed_finalization(
     return (
         marker is not None
         and marker["outcome"] == "failed"
-        and marker["binding_generation_id"] == registered_environment.binding_generation_id
+        and marker_bind_id(marker) == registered_environment.bind_id
     )
 
 
@@ -364,10 +366,16 @@ async def record_aborted_setup_copy_back(
 ) -> None:
     """Record what the abort of ``owner``'s setup copied back. A failure must not stop its cleanup."""
 
+    if owner.copy_back_claim.settled:
+        return  # Whoever settled it records it.
     environment = owner.registered_environment
     try:
-        marker = pending_completion_finalization_from_checkpoint(
-            await lifecycle._session_store.load_checkpoint(session_id)
+        # A later run of the session may have stored one of its own.
+        marker = own_marker(
+            pending_completion_finalization_from_checkpoint(
+                await lifecycle._session_store.load_checkpoint(session_id)
+            ),
+            owner,
         )
         # An abort finalizes as for a completed session only the binding that the marker names.
         completed = (

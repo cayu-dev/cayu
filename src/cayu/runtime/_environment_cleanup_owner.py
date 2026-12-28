@@ -1,0 +1,127 @@
+"""Which run of a session a retained environment owner belongs to."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from cayu.execution_profiles import ExecutionProfileIdentity
+from cayu.runtime._invocation_lifecycle import AdmittedInvocationBinding, InvocationContext
+
+if TYPE_CHECKING:
+    from cayu.runtime._environment_lifecycle import _ActiveEnvironmentSetup
+
+
+def own_setup(
+    setups: Mapping[str, _ActiveEnvironmentSetup],
+    session_id: str,
+    invocation_context: InvocationContext | None,
+) -> _ActiveEnvironmentSetup | None:
+    """The session's environment owner, unless it is left from a run before this one.
+
+    A run that ends before it bound anything has nothing to clean up. It must not take an
+    earlier run's owner for its own: that one settles by itself, and the session is free
+    without waiting for it.
+    """
+
+    owner = setups.get(session_id)
+    if (
+        owner is not None
+        and owner.cleanup_started
+        and owner.invocation_context is not None
+        and invocation_context is not None
+        and owner.invocation_context.binding.run_epoch < invocation_context.binding.run_epoch
+    ):
+        return None
+    return owner
+
+
+def _retain_cleanup_execution_profile(
+    owner: _ActiveEnvironmentSetup,
+    execution_profile: ExecutionProfileIdentity | None,
+) -> None:
+    if execution_profile is None:
+        return
+    if owner.execution_profile is None:
+        owner.execution_profile = execution_profile
+        return
+    if owner.execution_profile != execution_profile:
+        raise RuntimeError("Environment cleanup owner execution profile changed.")
+
+
+def _retain_cleanup_invocation_context(
+    owner: _ActiveEnvironmentSetup,
+    invocation_context: InvocationContext | None,
+) -> None:
+    if invocation_context is None:
+        return
+    if type(invocation_context) is not InvocationContext:
+        raise TypeError("invocation_context must be an InvocationContext.")
+    current = owner.invocation_context
+    predecessor = owner.cleanup_predecessor_context
+    if (
+        predecessor is not None
+        and invocation_context.registered_environment is predecessor.registered_environment
+        and invocation_context.registered_environment is not owner.registered_environment
+    ):
+        # Setup may advance to a bound or released environment before raising.
+        # Its unwinding caller and the cleanup owner can hold independently
+        # derived authenticated contexts for the same exact predecessor
+        # environment. Carry only that identity-matched environment forward,
+        # then revalidate all remaining invocation authority below.
+        invocation_context = invocation_context.with_registered_environment(
+            owner.registered_environment,
+            validated_profile=invocation_context.profile,
+        )
+    if current is invocation_context:
+        return
+    if current is not None:
+        if current.registered_environment is not owner.registered_environment:
+            raise RuntimeError("Environment cleanup owner lost its retained environment context.")
+        if invocation_context.registered_environment is not owner.registered_environment:
+            raise RuntimeError("Environment cleanup context does not own the retained environment.")
+        stable_authority_changed = (
+            current.profile is not invocation_context.profile
+            or current.registered_agent is not invocation_context.registered_agent
+            or current.registered_provider is not invocation_context.registered_provider
+            or current.runtime_hooks is not invocation_context.runtime_hooks
+            or current.loop_policies is not invocation_context.loop_policies
+            or current.request_loop_policies is not invocation_context.request_loop_policies
+            or current.budget_policy is not invocation_context.budget_policy
+            or current.tool_capability_ceiling != invocation_context.tool_capability_ceiling
+            or current.targeted_tool_grants != invocation_context.targeted_tool_grants
+            or current.recovery_claim_id != invocation_context.recovery_claim_id
+        )
+        exact_queued_successor = (
+            isinstance(current.binding, AdmittedInvocationBinding)
+            and isinstance(invocation_context.binding, AdmittedInvocationBinding)
+            and current.binding.interaction_id != invocation_context.binding.interaction_id
+            and replace(
+                current.binding,
+                interaction_id=invocation_context.binding.interaction_id,
+            )
+            == invocation_context.binding
+            and current.active_profile.interaction_id
+            != invocation_context.active_profile.interaction_id
+            and current.active_profile.model_copy(
+                update={
+                    "interaction_id": invocation_context.active_profile.interaction_id,
+                },
+                deep=False,
+            )
+            == invocation_context.active_profile
+        )
+        if stable_authority_changed or (
+            (
+                current.active_profile != invocation_context.active_profile
+                or current.binding != invocation_context.binding
+            )
+            and not exact_queued_successor
+        ):
+            raise RuntimeError("Environment cleanup owner invocation context changed.")
+        owner.invocation_context = invocation_context
+        return
+    if invocation_context.registered_environment is not owner.registered_environment:
+        raise RuntimeError("Environment cleanup context does not own the retained environment.")
+    owner.invocation_context = invocation_context

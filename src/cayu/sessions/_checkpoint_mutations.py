@@ -168,6 +168,10 @@ def _apply_runtime_publication_checkpoint_operations(
     """
 
     from cayu.collaboration._session_export_store import ROOT_KEY
+    from cayu.sessions._completion_finalization import (
+        PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+        checkpoint_with_owed_copy_back,
+    )
 
     for operation in mutation.operations:
         if operation.key == ROOT_KEY:
@@ -188,10 +192,11 @@ def _apply_runtime_publication_checkpoint_operations(
                 f"{operation.key!r}."
             )
         if operation.action == "set":
-            updated[operation.key] = copy_durable_json_value(
-                operation.value,
-                "checkpoint operation value",
-            )
+            value = copy_durable_json_value(operation.value, "checkpoint operation value")
+            if operation.key == PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY:
+                checkpoint_with_owed_copy_back(updated, value)
+            else:
+                updated[operation.key] = value
         else:
             del updated[operation.key]
 

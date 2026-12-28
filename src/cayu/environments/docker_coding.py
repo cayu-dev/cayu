@@ -37,6 +37,10 @@ from cayu.environments._coding_product_evidence import (
     observe_admitted_copy_in,
     require_no_publishable_ignored_paths,
 )
+from cayu.environments._copy_back_guard import (
+    copy_back_found_settled,
+    copy_back_settled,
+)
 from cayu.environments._ephemeral_git import (
     EphemeralGitBaseline,
     ephemeral_git_baseline,
@@ -848,6 +852,8 @@ class DockerCodingWorkspaceBinding(SyncBinding):
             runner
         ):
             raise ValueError("Docker coding cleanup requires its exact DockerRunner.")
+        if await copy_back_found_settled():
+            return self._leave_to_its_owner(bound, state_key)
         if cleanup_state is None:
             authority = self._bind_authority(bound)
             self._defer_finalize_release(bound)
@@ -872,6 +878,8 @@ class DockerCodingWorkspaceBinding(SyncBinding):
             if self._git_baseline and _should_sync_back(self.sync_back, outcome):
                 await _require_no_publishable_ignored_paths(bound)
             snapshot = await super().finalize(bound, outcome=outcome, metadata=metadata)
+            if copy_back_settled():
+                return self._leave_to_its_owner(bound, state_key)
             final_snapshot = (
                 snapshot
                 if snapshot is None or final_git_evidence is None
@@ -904,6 +912,12 @@ class DockerCodingWorkspaceBinding(SyncBinding):
                     workspace_output_committed=True,
                 )
             raise
+
+    def _leave_to_its_owner(self, bound: BoundWorkspace, state_key: str) -> None:
+        # The container is for whoever has the session now to keep or remove.
+        with self._coding_authority_lock:
+            self._coding_finalize_states.pop(state_key, None)
+        self.abandon(bound)
 
     async def _copy_back_while_bound(
         self, bound: BoundWorkspace, *, outcome: str = "completed"

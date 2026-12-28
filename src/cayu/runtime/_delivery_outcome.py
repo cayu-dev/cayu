@@ -11,6 +11,7 @@ from cayu.events import EventType
 from cayu.resource_access import _runtime_owned_store_access
 from cayu.sessions._completion_finalization import (
     _prepare_queue_completion_checkpoint_mutation,
+    marker_bind_id,
     pending_completion_finalization_from_checkpoint,
 )
 from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
@@ -154,7 +155,7 @@ async def _published_failure(
 
 @dataclass(frozen=True, slots=True)
 class _FinalizationEvidence:
-    generation: str
+    bind_id: str
     event_id: str
     sequence: int
     receipt_digest: str
@@ -277,7 +278,7 @@ async def _published_finalization(
         )
         if _invocation_lifecycle_command_sha256(command) == release.command_sha256:
             return _FinalizationEvidence(
-                marker["binding_generation_id"], event_id, rows[0].sequence, terminal.record_digest
+                marker_bind_id(marker), event_id, rows[0].sequence, terminal.record_digest
             )
     return None
 
@@ -298,7 +299,7 @@ class _TerminalEvidence:
         if session.run_epoch == self.release.result_session.run_epoch:
             return marker is None and decision is None
         # A later turn may have its own pending publication.
-        if marker is not None and marker["binding_generation_id"] == self.finalization.generation:
+        if marker is not None and marker_bind_id(marker) == self.finalization.bind_id:
             return False
         return decision is None or (
             decision.run_epoch > self.release.result_session.run_epoch

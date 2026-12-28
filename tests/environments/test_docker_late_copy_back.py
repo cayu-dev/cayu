@@ -1,0 +1,415 @@
+"""A Docker coding session whose copy-back arrives late, or only in the session's next turn.
+
+Each scenario runs with local directories in place of the containers, and against real
+containers when ``CAYU_DOCKER_CODING_IMAGE`` names an image with Python and Git.
+"""
+
+import asyncio
+import contextlib
+import shutil
+import subprocess
+
+import pytest
+from tests.core.late_copy_back_support import MARKER, Gate, Worker
+from tests.core.test_late_copy_back import SAVED, _edit, _files, _recover
+from tests.docker_toolchain import docker_toolchain_profile
+from tests.environments.test_docker_coding_live import _configuration_or_skip
+from tests.environments.test_docker_lost_model_call_recovery import _PROFILE, _LocalContainer
+
+import cayu.environments.bindings as bindings
+import cayu.environments.docker_coding as docker_coding
+from cayu import EventType
+from cayu.environments import DockerCodingEnvironmentFactory, EnvironmentSpec
+from cayu.runners import DockerImageIdentity
+from cayu.runners.docker import DockerRunner
+from cayu.sessions.recovery import IncompleteSessionRecoveryAction
+from cayu.sessions.requests import InterruptSessionRequest
+from cayu.workspaces import LocalWorkspace
+
+EDITED = {**SAVED, "answer.txt": "edited since", "later.txt": "later"}
+NEXT = {**SAVED, "next.txt": "next turn"}
+
+FIRST = asyncio.FIRST_COMPLETED
+
+
+class _SharedContainer(_LocalContainer):
+    """A container that several workers reach, and that is gone for all once one removes it."""
+
+    close = DockerRunner.close
+
+
+class _Fake:
+    def __init__(self, root, monkeypatch):
+        self.root = root
+
+        async def admitted(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(docker_coding, "_run_toolchain_admission_probes", admitted)
+
+        async def remove(runner):
+            shutil.rmtree(self.path(runner.container_id), ignore_errors=True)
+            runner._container_removed = True
+
+        monkeypatch.setattr(DockerRunner, "container_exists", self._exists)
+        monkeypatch.setattr(DockerRunner, "_remove_container", remove)
+
+    async def _exists(self, container_id, **_kwargs):
+        return self.path(container_id).exists()
+
+    def path(self, container_id):
+        return self.root / f"guest-{container_id[:12]}"
+
+    @contextlib.contextmanager
+    def unresponsive(self):
+        [path] = self.root.glob("guest-*")
+        path.rename(self.root / "paused")
+        try:
+            yield
+        finally:
+            (self.root / "paused").rename(path)
+
+    def left(self):
+        return [path.name for path in self.root.glob("guest-*")]
+
+    def remove(self, container_id):
+        shutil.rmtree(self.path(container_id))
+
+    def factory(self, source, capacity):
+        factory = DockerCodingEnvironmentFactory(
+            source_workspace=source,
+            toolchain_profile=_PROFILE,
+            docker_path="/usr/bin/true",
+            staging_capacity=capacity,
+        )
+
+        def open_container(container_id, requirements):
+            container = _SharedContainer(self.path(container_id), container_id, requirements)
+            container.close_action = "remove"
+            vars(container)["_cayu_execution_environment_authority"] = (
+                factory.execution_environment_authority()
+            )
+            return container
+
+        async def create(_name, *, requirements, **_kwargs):
+            container_id = f"{len(self.created) + 1:x}" * 64
+            self.created.append(container_id)
+            self.path(container_id).mkdir()
+            return open_container(container_id, requirements)
+
+        async def reconnect(container_id, *, requirements, **_kwargs):
+            if not self.path(container_id).exists():
+                raise RuntimeError("No such container")
+            return open_container(container_id, requirements)
+
+        factory._create_or_recover_runner = create
+        factory._reconnect_runner = reconnect
+        return factory
+
+
+class _Real:
+    @contextlib.contextmanager
+    def unresponsive(self):
+        [container_id] = self.left()
+        self("pause", container_id)
+        try:
+            yield
+        finally:
+            self("unpause", container_id)
+
+    def __init__(self):
+        self.docker, image, content_digest = _configuration_or_skip()
+        self.image = DockerImageIdentity(reference=image, content_digest=content_digest)
+        self.architecture = self("image", "inspect", "--format", "{{.Architecture}}", image)
+
+    def __call__(self, *arguments):
+        return subprocess.run(
+            [self.docker, *arguments], check=True, capture_output=True, text=True, timeout=60
+        ).stdout.strip()
+
+    def left(self):
+        return [
+            name for name in self.created if self("ps", "-aq", "--no-trunc", "-f", f"id={name}")
+        ]
+
+    def remove(self, container_id):
+        self("rm", "-f", container_id)
+
+    def factory(self, source, capacity):
+        factory = DockerCodingEnvironmentFactory(
+            source_workspace=source,
+            toolchain_profile=docker_toolchain_profile(
+                image_identity=self.image, platform_architecture=self.architecture
+            ),
+            docker_path=self.docker,
+            staging_capacity=capacity,
+        )
+        create = factory._create_or_recover_runner
+
+        async def note(*args, **kwargs):
+            runner = await create(*args, **kwargs)
+            self.created.append(runner.container_id)
+            return runner
+
+        factory._create_or_recover_runner = note
+        return factory
+
+
+class _DockerWorker(Worker):
+    def __init__(self, containers, location, root, session_id):
+        self.containers = containers
+        super().__init__(location, root, session_id)
+
+    def register_sandbox(self):
+        source = LocalWorkspace(self.source, workspace_id="source")
+        factory = self.containers.factory(source, self.capacity)
+        self.app.register_environment_factory(
+            EnvironmentSpec(name="coding", execution_profile_identity=self.identity),
+            factory,
+            default=True,
+        )
+
+    async def interrupt(self, *, while_model_runs=None):
+        """Interrupt a turn whose cleanup may start at once."""
+
+        ready = Gate()
+
+        async def hold():
+            if while_model_runs is not None:
+                while_model_runs()
+            await ready()
+
+        turn = asyncio.create_task(self.run(while_model_runs=hold))
+        await asyncio.wait({turn, asyncio.create_task(ready.reached.wait())}, return_when=FIRST)
+        assert ready.reached.is_set(), turn
+        request = InterruptSessionRequest(session_id=self.session_id, reason="stop")
+        async for _ in self.app.interrupt_session(request):
+            pass
+        ready.opened.set()
+        await asyncio.gather(turn, return_exceptions=True)
+
+    @property
+    def runner(self):
+        owner = self.lifecycle._active_environment_setups[self.session_id]
+        return owner.registered_environment.bound_workspace.runner
+
+    async def write(self, name, text):
+        owner = self.lifecycle._active_environment_setups[self.session_id]
+        await owner.registered_environment.bound_workspace.workspace.write_bytes(
+            name, text.encode()
+        )
+
+
+@pytest.fixture(params=["directories", pytest.param("docker", marks=pytest.mark.process)])
+def containers(request, tmp_path, monkeypatch):
+    made = _Real() if request.param == "docker" else _Fake(tmp_path, monkeypatch)
+    made.created = []
+    yield made
+    for container_id in made.left() if request.param == "docker" else ():
+        made.remove(container_id)
+
+
+@pytest.fixture
+def workers(tmp_path, monkeypatch, containers):
+    (tmp_path / "source").mkdir()
+    (tmp_path / "source" / "kept.txt").write_text("kept")
+
+    def open_worker():
+        monkeypatch.setattr(bindings, "_SYNC_RESOURCE_OWNERS", {})
+        return _DockerWorker(containers, str(tmp_path / "sessions.sqlite"), tmp_path, "late-docker")
+
+    return open_worker
+
+
+@contextlib.contextmanager
+def _read_only(worker):
+    worker.source.chmod(0o500)
+    try:
+        yield
+    finally:
+        worker.source.chmod(0o700)
+
+
+def test_a_container_that_recovery_removed_is_let_go(workers, containers):
+    async def scenario():
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+        second = workers()
+        result = await _recover(second)
+        assert result.actions == (IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,)
+        assert _files(second) == SAVED
+        assert containers.left() == []
+        _edit(second)
+        first.let_copy_go()
+        assert await first.app.drain_environment_cleanups(timeout_s=30)
+        assert _files(second) == EDITED
+        assert (await first.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == {**EDITED, "next.txt": "next turn"}
+        assert containers.left() == []
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+
+    asyncio.run(scenario())
+
+
+def test_the_next_turn_saves_and_removes_what_a_failed_recovery_left(workers, containers):
+    async def scenario():
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+        second = workers()
+        with _read_only(second):
+            assert (await _recover(second)).actions == (IncompleteSessionRecoveryAction.FAILED,)
+        assert _files(second) == {"kept.txt": "kept"}
+        assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == NEXT
+        assert containers.left() == []
+        assert len(containers.created) == 2
+        checkpoint = await second.store.load_checkpoint(second.session_id)
+        assert MARKER not in checkpoint
+        assert "environment_factory_pending_disposals" not in checkpoint
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+        assert _files(second) == NEXT
+
+    asyncio.run(scenario())
+
+
+async def _unavailable(*_args, **_kwargs):
+    raise RuntimeError("unavailable")
+
+
+@pytest.mark.parametrize("step", ["removal", "retirement"])
+def test_the_same_worker_finishes_the_removal_that_its_recovery_began(workers, containers, step):
+    async def scenario():
+        first = workers()
+        if step == "removal":
+            await first.interrupt_with_copy_back_owed()
+        else:
+            # Of a turn that was cut short. The next turn retires what a completed one had.
+            try:
+                await first.interrupt(while_model_runs=lambda: first.source.chmod(0o500))
+            finally:
+                first.source.chmod(0o700)
+        second = workers()
+        with pytest.MonkeyPatch.context() as fault:
+            if step == "removal":
+                fault.setattr(DockerRunner, "_remove_container", _unavailable)
+            else:
+                fault.setattr(second.lifecycle, "_retire_disposed_allocation", _unavailable)
+            assert (await _recover(second)).actions == (IncompleteSessionRecoveryAction.FAILED,)
+        assert _files(second) == SAVED
+        assert bool(containers.left()) is (step == "removal")
+        assert second.lifecycle._active_environment_setups
+        _edit(second)
+        if step == "retirement":
+            assert await _drain(second)
+        assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == {**EDITED, "next.txt": "next turn"}
+        assert containers.left() == []
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("step", ["removal", "retirement"])
+@pytest.mark.parametrize("then", ["a recovery", "a later turn elsewhere"])
+def test_a_sandbox_that_was_not_removed_yet(workers, containers, step, then):
+    """The files are saved, and the first worker still owes a step of removing its sandbox."""
+
+    async def scenario():
+        first = workers()
+
+        fault = pytest.MonkeyPatch()
+        if step == "retirement":
+            fault.setattr(first.lifecycle, "_retire_disposed_allocation", _unavailable)
+        await first.interrupt(
+            while_model_runs=lambda: (
+                step == "removal" and fault.setattr(first.runner, "_remove_container", _unavailable)
+            )
+        )
+        assert _files(first) == SAVED
+        assert first.lifecycle._active_environment_setups
+        assert bool(containers.left()) is (step == "removal")
+        second = workers()
+        await _recover(second)
+        assert containers.left() == []
+        _edit(second)
+        if then == "a later turn elsewhere":
+            held = Gate()
+            turn = asyncio.create_task(second.resume(while_model_runs=held))
+            await asyncio.wait({turn, asyncio.create_task(held.reached.wait())}, return_when=FIRST)
+            assert held.reached.is_set(), turn
+            [used] = containers.left()
+        fault.undo()
+        assert await first.app.drain_environment_cleanups(timeout_s=30)
+        assert not first.lifecycle._active_environment_setups
+        if then == "a later turn elsewhere":
+            assert containers.left() == [used]
+            held.opened.set()
+            assert (await turn)[-1].type is EventType.SESSION_COMPLETED
+        assert containers.left() == []
+        saved = EDITED if then == "a recovery" else {**EDITED, "next.txt": "next turn"}
+        assert _files(second) == saved
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+
+    asyncio.run(scenario())
+
+
+async def _drain(worker):
+    """Drain until it settles; an attempt that the ended turn began may fail first."""
+
+    for _ in range(3):
+        if await worker.app.drain_environment_cleanups(timeout_s=30):
+            return True
+    return False
+
+
+def test_the_first_worker_saves_and_removes_after_a_failed_recovery(workers, containers):
+    async def scenario():
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+        second = workers()
+        with _read_only(second):
+            await _recover(second)
+        first.let_copy_go()
+        assert await _drain(first)
+        assert _files(first) == SAVED
+        assert containers.left() == []
+        _edit(second)
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+        assert _files(second) == EDITED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("obstacle", ["source", "container"])
+def test_a_turn_that_can_not_save_the_earlier_files_leaves_them_owed(workers, containers, obstacle):
+    """The next turn ends without a sandbox, and the same worker can still save them."""
+
+    async def scenario():
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+        second = workers()
+        with _read_only(second):
+            await _recover(second)
+            if obstacle == "source":
+                events = await second.resume()
+        if obstacle == "container":
+            with containers.unresponsive():
+                events = await second.resume()
+        assert events[-1].type is EventType.SESSION_FAILED
+        assert _files(second) == {"kept.txt": "kept"}
+        assert len(containers.created) == 1
+        assert MARKER in await second.store.load_checkpoint(second.session_id)
+        assert await _drain(second)
+        assert _files(second) == SAVED
+        assert containers.left() == []
+        assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == NEXT
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+
+    asyncio.run(scenario())

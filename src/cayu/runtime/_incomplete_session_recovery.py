@@ -92,6 +92,7 @@ from cayu.runtime._abandoned_tool_result_publication import (
     publish_abandoned_tool_results,
 )
 from cayu.runtime._completed_producer_turn import recovery_saved_completed_turn
+from cayu.runtime._completion_recovery_check import CopyBackAlreadyFinished
 from cayu.runtime._continuation_task_failure import (
     ApprovalTaskFailureIdentity,
     approval_task_failure_payload,
@@ -4566,9 +4567,9 @@ class IncompleteSessionRecovery:
                 != marker
             ):
                 raise SessionRunFenced("Recovery lost the finished copy-back it was retiring.")
-            copied = copy_durable_record(checkpoint, "checkpoint")
-            copied.pop(completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY)
-            return copied
+            return completion_finalization.checkpoint_with_settled_copy_back(
+                copy_durable_record(checkpoint, "checkpoint"), marker
+            )
 
         await self._session_store.transform_checkpoint_with_store_time(session.id, retire)
 
@@ -4587,13 +4588,16 @@ class IncompleteSessionRecovery:
         retain_cleanup_context: Callable[[InvocationContext], None],
         pending_approval_id: str | None = None,
         pending_user_input_id: str | None = None,
+        marker_was_stored: bool = True,
     ) -> IncompleteSessionRecoveryResult:
-        """Reconnect and retry finalization without changing its terminal outcome."""
+        """Reconnect and retry finalization without changing its terminal outcome.
+
+        ``marker_was_stored`` is false for a marker that only a closed turn's receipt has.
+        """
 
         stopping = session.status is SessionStatus.INTERRUPTING
-        # A stop that won over the completion ends the session, not the linked task.
         stopped = stopping or session.status is SessionStatus.INTERRUPTED
-        completing = marker["outcome"] == "completed" and not stopped
+        completing = completion_finalization.fails_its_task(marker, session.status)
         terminal_status = (
             SessionStatus.INTERRUPTED
             if stopped or marker["outcome"] == "interrupted"
@@ -4643,10 +4647,12 @@ class IncompleteSessionRecovery:
                         "Completion finalization recovery lost its exact durable marker."
                     )
                 copied = copy_durable_record(checkpoint, "checkpoint")
-                copied[completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY] = (
-                    marker
-                )
-                return copied
+                if marker_was_stored and completion_finalization.copy_back_finished(
+                    checkpoint, marker
+                ):
+                    # The worker thought lost finished it since the marker was read.
+                    return copied
+                return completion_finalization.checkpoint_with_owed_copy_back(copied, marker)
 
             if stopping:
                 await self._session_store.transform_checkpoint_with_store_time(
@@ -4662,134 +4668,158 @@ class IncompleteSessionRecovery:
         elif session.status is not terminal_status:
             raise RuntimeError("Pending finalization conflicts with the session terminal outcome.")
 
-        completion_recovery = await self._environment_lifecycle.authorize_completion_recovery(
-            session=session, invocation_context=invocation_context, marker=marker
-        )
         events: list[Event] = []
         resolved_environment = registered_environment
         resolved_context = invocation_context
         authoritative_error: BaseException | None = None
         finalized: EnvironmentBindingFinalizeResult | None = None
+        finished_by_lost_worker = disposal_recovered = False
         try:
-            # A marker that is kept only for its task has no environment left to dispose of.
-            disposal_recovered = (
-                completion_finalization.COPY_BACK_ENDED_KEY not in marker
-                and await self._environment_lifecycle.recover_completion_disposal(
-                    session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=resolved_environment,
-                    execution_profile=execution_profile,
-                    marker=marker,
-                    completion_recovery=completion_recovery,
-                    invocation_context=resolved_context,
-                )
-            )
-            if not disposal_recovered and not await copy_back_is_done(
-                self._session_store, session.id, marker
-            ):
-                factory_started = await self._environment_lifecycle.emit_factory_started(
-                    session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=resolved_environment,
-                    execution_profile=execution_profile,
-                    invocation_context=resolved_context,
-                )
-                if factory_started is not None:
-                    events.append(factory_started)
-                factory_resolution = await self._environment_lifecycle.resolve_factory(
-                    session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=resolved_environment,
-                    started_event=factory_started,
-                    operation=EnvironmentFactoryOperation.RECONNECT,
-                    execution_profile=execution_profile,
-                    invocation_context=resolved_context,
-                    completion_recovery=completion_recovery,
-                )
-                events.extend(factory_resolution.events)
-                resolved_environment = factory_resolution.registered_environment
-                if resolved_environment is None:
-                    raise RuntimeError("Completion finalization recovery resolved no environment.")
-                resolved_context = resolved_context.with_registered_environment(
-                    resolved_environment,
-                    validated_profile=execution_profile,
-                )
-                retain_cleanup_context(resolved_context)
-                if factory_resolution.error is not None:
-                    raise factory_resolution.error
-                binding_started = await self._environment_lifecycle.emit_binding_started(
-                    session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=resolved_environment,
-                    execution_profile=execution_profile,
-                    invocation_context=resolved_context,
-                )
-                if binding_started is not None:
-                    events.append(binding_started)
-                binding_result = await self._environment_lifecycle.bind(
-                    session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=resolved_environment,
-                    started_event=binding_started,
-                    execution_profile=execution_profile,
-                    invocation_context=resolved_context,
-                    completion_recovery=completion_recovery,
-                )
-                events.extend(binding_result.events)
-                resolved_environment = binding_result.registered_environment
-                if resolved_environment is None:
-                    raise RuntimeError(
-                        "Completion finalization recovery lost its bound environment."
+            try:
+                completion_recovery = (
+                    await self._environment_lifecycle.authorize_completion_recovery(
+                        session=session, invocation_context=invocation_context, marker=marker
                     )
-                resolved_context = resolved_context.with_registered_environment(
-                    resolved_environment,
-                    validated_profile=execution_profile,
                 )
-                retain_cleanup_context(resolved_context)
-                if binding_result.error is not None:
-                    raise binding_result.error
-                finalized = await self._environment_lifecycle.finalize_terminal_event(
-                    event=Event(
-                        type=terminal_event_type,
-                        session_id=session.id,
-                        agent_name=registered_agent.spec.name,
-                        environment_name=resolved_environment.spec.name,
-                        payload={
-                            "completion_finalization_recovery": True,
-                            **await recorded_terminal_tool_completion_payload(
-                                self._session_store, session
-                            ),
-                        },
-                    ),
-                    session=session,
-                    registered_environment=resolved_environment,
-                    execution_profile=execution_profile,
-                    invocation_context=resolved_context,
+                # A marker that is kept only for its task has no environment left to dispose of.
+                disposal_recovered = (
+                    completion_finalization.COPY_BACK_ENDED_KEY not in marker
+                    and await self._environment_lifecycle.recover_completion_disposal(
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=resolved_environment,
+                        execution_profile=execution_profile,
+                        marker=marker,
+                        completion_recovery=completion_recovery,
+                        invocation_context=resolved_context,
+                    )
                 )
-                events.extend(finalized.events)
-                finalize_error = finalized.event.payload.get("binding_finalize_error")
-                if type(finalize_error) is dict:
-                    if stopping:
-                        logger.warning(
-                            "Session %s stays interrupting: copying back its closed turn's "
-                            "workspace failed (%s).",
-                            session.id,
-                            finalize_error.get("error_type"),
+                if not disposal_recovered and not await copy_back_is_done(
+                    self._session_store, session.id, marker
+                ):
+                    factory_started = await self._environment_lifecycle.emit_factory_started(
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=resolved_environment,
+                        execution_profile=execution_profile,
+                        invocation_context=resolved_context,
+                    )
+                    if factory_started is not None:
+                        events.append(factory_started)
+                    factory_resolution = await self._environment_lifecycle.resolve_factory(
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=resolved_environment,
+                        started_event=factory_started,
+                        operation=EnvironmentFactoryOperation.RECONNECT,
+                        execution_profile=execution_profile,
+                        invocation_context=resolved_context,
+                        completion_recovery=completion_recovery,
+                    )
+                    events.extend(factory_resolution.events)
+                    if factory_resolution.registered_environment is None:
+                        raise RuntimeError(
+                            "Completion finalization recovery resolved no environment."
                         )
-                    return IncompleteSessionRecoveryResult(
-                        session_id=session.id,
-                        previous_status=previous_status,
-                        status=session.status,
-                        actions=(IncompleteSessionRecoveryAction.FAILED,),
-                        events=tuple(events),
-                        message=(
-                            "Workspace finalization remains pending; the session stays "
-                            "interrupting until it succeeds."
-                            if stopping
-                            else "Workspace finalization remains pending; the terminal "
-                            "session was not re-executed."
-                        ),
+                    resolved_environment = factory_resolution.registered_environment
+                    resolved_context = resolved_context.with_registered_environment(
+                        resolved_environment,
+                        validated_profile=execution_profile,
                     )
+                    retain_cleanup_context(resolved_context)
+                    if factory_resolution.error is not None:
+                        raise factory_resolution.error
+                    binding_started = await self._environment_lifecycle.emit_binding_started(
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=resolved_environment,
+                        execution_profile=execution_profile,
+                        invocation_context=resolved_context,
+                    )
+                    if binding_started is not None:
+                        events.append(binding_started)
+                    binding_result = await self._environment_lifecycle.bind(
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=resolved_environment,
+                        started_event=binding_started,
+                        execution_profile=execution_profile,
+                        invocation_context=resolved_context,
+                        completion_recovery=completion_recovery,
+                    )
+                    events.extend(binding_result.events)
+                    if binding_result.registered_environment is None:
+                        raise RuntimeError(
+                            "Completion finalization recovery lost its bound environment."
+                        )
+                    resolved_environment = binding_result.registered_environment
+                    resolved_context = resolved_context.with_registered_environment(
+                        resolved_environment,
+                        validated_profile=execution_profile,
+                    )
+                    retain_cleanup_context(resolved_context)
+                    if binding_result.error is not None:
+                        raise binding_result.error
+                    copy_back = self._environment_lifecycle.note_completion_marker(
+                        session.id, marker
+                    )
+                    finalized = await self._environment_lifecycle.finalize_terminal_event(
+                        event=Event(
+                            type=terminal_event_type,
+                            session_id=session.id,
+                            agent_name=registered_agent.spec.name,
+                            environment_name=resolved_environment.spec.name,
+                            payload={
+                                "completion_finalization_recovery": True,
+                                **await recorded_terminal_tool_completion_payload(
+                                    self._session_store, session
+                                ),
+                            },
+                        ),
+                        session=session,
+                        registered_environment=resolved_environment,
+                        execution_profile=execution_profile,
+                        invocation_context=resolved_context,
+                    )
+                    events.extend(finalized.events)
+                    finalize_error = finalized.event.payload.get("binding_finalize_error")
+                    if type(finalize_error) is dict:
+                        if stopping:
+                            logger.warning(
+                                "Session %s stays interrupting: copying back its closed turn's "
+                                "workspace failed (%s).",
+                                session.id,
+                                finalize_error.get("error_type"),
+                            )
+                        return IncompleteSessionRecoveryResult(
+                            session_id=session.id,
+                            previous_status=previous_status,
+                            status=session.status,
+                            actions=(IncompleteSessionRecoveryAction.FAILED,),
+                            events=tuple(events),
+                            message=(
+                                "Workspace finalization remains pending; the session stays "
+                                "interrupting until it succeeds."
+                                if stopping
+                                else "Workspace finalization remains pending; the terminal "
+                                "session was not re-executed."
+                            ),
+                        )
+                    # The lost worker can also finish while recovery waits to copy.
+                    finished_by_lost_worker = copy_back is not None and copy_back.settled
+            except CopyBackAlreadyFinished:
+                # Nothing is left to copy. What follows is the same as when only the
+                # disposal was left.
+                finished_by_lost_worker = True
+                self._environment_lifecycle.retire_failed_recovery_bind(session.id)
+            if finished_by_lost_worker or disposal_recovered:
+                # Whoever finished it may have kept the marker for the task that is failed below.
+                marker = (
+                    completion_finalization.pending_completion_finalization_from_checkpoint(
+                        await self._session_store.load_checkpoint(session.id)
+                    )
+                    or marker
+                )
             if completing:
                 task_failed_event = await self._settle_recovered_completion_task(
                     session=session,
@@ -4844,6 +4874,7 @@ class IncompleteSessionRecovery:
             raise
         finally:
             if authoritative_error is not None:
+                self._environment_lifecycle.retire_failed_recovery_bind(session.id)
                 try:
                     await self._environment_lifecycle.abort_environment_setup(
                         session_id=session.id,
@@ -4871,9 +4902,11 @@ class IncompleteSessionRecovery:
             pending_approval_id=pending_approval_id,
             pending_user_input_id=pending_user_input_id,
             message=(
-                "Recovered committed workspace output without re-running model or tool effects."
-                if marker.get(completion_finalization.COPY_BACK_ENDED_KEY) != "lost"
-                else "Finished the failure of a session whose workspace output was lost."
+                "Finished the failure of a session whose workspace output was lost."
+                if marker.get(completion_finalization.COPY_BACK_ENDED_KEY) == "lost"
+                else "The earlier worker finished saving the workspace; recovery settled the session."
+                if finished_by_lost_worker
+                else "Recovered committed workspace output without re-running model or tool effects."
             ),
         )
 
@@ -5063,6 +5096,7 @@ class IncompleteSessionRecovery:
                     previous_status=previous_status,
                     claim_id=claim_id,
                     marker=owed_finalization,
+                    marker_was_stored=pending_completion_finalization is not None,
                     registered_agent=registered_agent,
                     registered_environment=registered_environment,
                     execution_profile=invocation_context.profile,

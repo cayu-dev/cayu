@@ -662,6 +662,19 @@ def _deactivate_session_run_fence(session_id: str) -> None:
         _SESSION_RUN_FENCE_OWNERS.set(remaining_owners or None)
 
 
+@contextmanager
+def _observing_past_run_fence(session_id: str) -> Iterator[None]:
+    """Let a run that may have lost ``session_id`` read what became of it. Write nothing here."""
+
+    fences = dict(_SESSION_RUN_FENCES.get() or {})
+    fences.pop(session_id, None)
+    token = _SESSION_RUN_FENCES.set(fences or None)
+    try:
+        yield
+    finally:
+        _SESSION_RUN_FENCES.reset(token)
+
+
 def _assert_session_run_epoch(session_id: str, session: Session) -> None:
     _assert_session_run_epoch_value(session_id, session.run_epoch)
 

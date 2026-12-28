@@ -694,6 +694,17 @@ def test_kept_teardowns_keep_what_has_not_settled(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_a_kept_teardown_of_an_earlier_event_loop_is_not_waited_for():
+    kept = KeptTeardowns()
+
+    async def leave_one_running():
+        kept.bucket("key").append(asyncio.create_task(asyncio.Event().wait()))
+
+    asyncio.run(leave_one_running())
+    asyncio.run(kept.await_settled("key"))
+    assert kept._tasks == {}
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
 def test_kept_teardown_inventory_harvests_only_settled_owners(outcome):
     async def scenario():

@@ -509,6 +509,7 @@ _AT_REST_CHECKPOINT_KEYS = frozenset(
         "environment_factory_pending_disposals",  # A removal that recovery finishes.
         "environment_factory_reconnect",  # How to reach it.
         "environment_factory_retired_disposals",  # Removals that are finished.
+        "settled_copy_back",  # Which copy-back was the last to end, and how.
         "shared_environment_allocations",  # Those it shares with sessions below.
     }
 )

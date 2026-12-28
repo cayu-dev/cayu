@@ -82,6 +82,7 @@ from cayu.environments.shared_allocations import (
     AllocationSharingScope,
     allocation_sharing_scope,
 )
+from cayu.runtime._copy_back_claim import start_apart_from_session
 from cayu.runtime._shared_allocation_intents import SharedAllocationIntentContext
 from cayu.runtime._shared_allocation_records import (
     MAX_COPIED_BACK_SESSIONS,
@@ -740,7 +741,7 @@ class SharedEnvironmentAllocations:
                 "Finalizing shared environment allocation of %r failed; discarding it.",
                 entry.key.environment_name,
             )
-            entry.discard_task = asyncio.ensure_future(self._discard(entry))
+            entry.discard_task = start_apart_from_session(self._discard(entry))
         # Discards are owned like releases: one still running at the deadline
         # is kept, and a later close waits for that same task. One that failed
         # is retried by the next close; the entry stays owned until then.
@@ -750,7 +751,7 @@ class SharedEnvironmentAllocations:
             if task is None:
                 continue
             if task.done() and not _discarded(task):
-                task = asyncio.ensure_future(self._discard(entry))
+                task = start_apart_from_session(self._discard(entry))
                 entry.discard_task = task
             discards.append((entry, task))
         if discards:
@@ -1088,7 +1089,7 @@ class SharedEnvironmentAllocations:
         # The entry owns the allocation until a discard positively succeeds: a
         # failed one stays held, and a later end_owner or close retries it.
         entry.release_outcome = "failed"
-        entry.discard_task = asyncio.ensure_future(self._discard(entry))
+        entry.discard_task = start_apart_from_session(self._discard(entry))
         self._closing.add(entry)
         if await asyncio.shield(entry.discard_task):
             self._closing.discard(entry)
@@ -1647,7 +1648,7 @@ class SharedEnvironmentAllocations:
         entry.detached.set()
         if entry.attachments or entry.release_outcome is None or entry not in self._closing:
             return
-        task = asyncio.get_running_loop().create_task(
+        task = start_apart_from_session(
             self._settle_in_background(entry),
             name="cayu-shared-environment-release",
         )
@@ -1671,7 +1672,7 @@ class SharedEnvironmentAllocations:
         task = entry.release_task
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             outcome = entry.release_outcome or "interrupted"
-            task = asyncio.ensure_future(self._release(entry, outcome))
+            task = start_apart_from_session(self._release(entry, outcome))
             entry.release_task = task
         return task
 
@@ -1897,7 +1898,7 @@ class SharedEnvironmentAllocations:
 
         task = entry.discard_task
         if task is None or (task.done() and not _discarded(task)):
-            task = asyncio.ensure_future(self._discard(entry))
+            task = start_apart_from_session(self._discard(entry))
             entry.discard_task = task
         await asyncio.wait([task])
         if _discarded(task):

@@ -12,6 +12,7 @@ import cayu.sessions as sessions
 from cayu._validation import (
     canonical_durable_json_bytes,
     copy_durable_json_object,
+    copy_durable_record,
     require_clean_nonblank,
 )
 from cayu.sessions import _checkpoint_mutations as checkpoint_mutation_rules
@@ -24,6 +25,9 @@ from cayu.sessions.authority import SessionRunFenced
 PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY = "pending_completion_finalization"
 #: Set for a completed producer turn, so that recovery copies its edits back.
 TURN_COMPLETED_KEY = "turn_completed"
+#: Takes the marker's place when it is cleared: whose copy-back it was, and whether it was
+#: made (``copied``) or given up. Storing a marker removes it.
+SETTLED_COPY_BACK_CHECKPOINT_KEY = "settled_copy_back"
 #: Set once nothing is left to copy (``saved``, or ``lost`` with its environment), while the
 #: failed session's linked task still has to fail. ``task_id`` names that task.
 COPY_BACK_ENDED_KEY = "copy_back_ended"
@@ -58,6 +62,11 @@ def pending_completion_finalization_from_checkpoint(
         if type(value) is not str:
             raise ValueError(f"Pending completion finalization {field_name} must be a string.")
         require_clean_nonblank(value, field_name)
+    bind_id = marker.get("bind_id")
+    if bind_id is not None:
+        if type(bind_id) is not str:
+            raise ValueError("Pending completion finalization bind_id must be a string.")
+        require_clean_nonblank(bind_id, "bind_id")
     disposal_state = marker.get("disposal_state")
     if disposal_state is not None and type(disposal_state) is not dict:
         raise ValueError("Completion disposal state must be an object.")
@@ -83,6 +92,96 @@ def pending_completion_finalization_from_checkpoint(
     ):
         raise ValueError("Pending completion finalization checkpoint exceeds its byte limit.")
     return marker
+
+
+def marker_bind_id(marker: dict[str, Any]) -> str:
+    """Which bind owes the copy-back of ``marker``.
+
+    A worker of an earlier version stores only the generation of its environment.
+    """
+
+    return marker.get("bind_id") or marker["binding_generation_id"]
+
+
+def checkpoint_with_owed_copy_back(
+    checkpoint: dict[str, Any], marker: dict[str, Any]
+) -> dict[str, Any]:
+    """Store ``marker`` in ``checkpoint``. How an earlier copy-back ended says nothing now."""
+
+    checkpoint.pop(SETTLED_COPY_BACK_CHECKPOINT_KEY, None)
+    checkpoint[PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY] = marker
+    return checkpoint
+
+
+def checkpoint_with_settled_copy_back(
+    checkpoint: dict[str, Any], marker: dict[str, Any], *, copied: bool = True
+) -> dict[str, Any]:
+    """Replace ``marker`` in ``checkpoint`` with the record of how its copy-back ended."""
+
+    checkpoint.pop(PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY)
+    checkpoint[SETTLED_COPY_BACK_CHECKPOINT_KEY] = settled_by_ended_marker(marker) or {
+        "bind_id": marker_bind_id(marker),
+        "copied": copied,
+    }
+    return checkpoint
+
+
+def settled_by_ended_marker(marker: dict[str, Any] | None) -> dict[str, Any] | None:
+    """How the copy-back of a marker ended that is only kept for its task. Else nothing."""
+
+    if marker is None or COPY_BACK_ENDED_KEY not in marker:
+        return None
+    return {
+        "bind_id": marker_bind_id(marker),
+        "copied": marker[COPY_BACK_ENDED_KEY] == "saved",
+    }
+
+
+def checkpoint_without_marker(
+    checkpoint: dict[str, Any] | None, expected: dict[str, Any], *, copied: bool
+) -> dict[str, Any] | None:
+    """Clear ``expected`` because its copy-back was made, or because it never can be."""
+
+    current = pending_completion_finalization_from_checkpoint(checkpoint)
+    if checkpoint is None or current is None:
+        return checkpoint
+    if not same_completion_marker(current, expected):
+        raise RuntimeError("Completion finalization marker changed before cleanup.")
+    return checkpoint_with_settled_copy_back(
+        copy_durable_record(checkpoint, "checkpoint"), current, copied=copied
+    )
+
+
+def copy_back_finished(checkpoint: dict[str, Any] | None, marker: dict[str, Any]) -> bool:
+    """Whether ``marker``'s copy-back was made since, although it was still owed then."""
+
+    if checkpoint is None or COPY_BACK_ENDED_KEY in marker or "bind_id" not in marker:
+        # The worker of a marker without a bind leaves no record of how its copy-back ended.
+        # One that names its generation can be of an earlier turn.
+        return False
+    current = pending_completion_finalization_from_checkpoint(checkpoint)
+    settled = (
+        checkpoint.get(SETTLED_COPY_BACK_CHECKPOINT_KEY)
+        if current is None
+        else settled_by_ended_marker(current)
+    )
+    return settled == {"bind_id": marker_bind_id(marker), "copied": True}
+
+
+def fails_its_task(
+    marker: dict[str, Any], status: sessions.SessionStatus, *, next_turn_runs: bool = False
+) -> bool:
+    """Whether the turn of ``marker`` ends its linked task as failed, however its copy ended.
+
+    The marker of a completed turn says ``completed`` also after a stop, and after a failed
+    copy-back. The first leaves the task as it is. The second fails the session, from
+    ``running``, and the task with it. ``next_turn_runs`` says that ``status`` is that of a
+    later turn, which has taken the task over.
+    """
+
+    if marker["outcome"] != "completed" or next_turn_runs:
+        return False
+    return status in (sessions.SessionStatus.RUNNING, sessions.SessionStatus.FAILED)
 
 
 def completion_finalization_statuses(

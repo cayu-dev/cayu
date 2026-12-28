@@ -30,6 +30,7 @@ from cayu.environments import EnvironmentSpec
 from cayu.environments.bindings import BoundWorkspace, SyncBinding, WorkspaceBinding
 from cayu.environments.factory import EnvironmentFactoryRequest
 from cayu.events import EventType
+from cayu.runtime import _egress_allocation_parking as egress_parking
 from cayu.runtime._egress_allocation_parking import EgressAllocationParking
 from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
 from cayu.runtime.execution_profiles import (
@@ -308,6 +309,40 @@ async def parking_of(sandbox):
         max_parked_allocations=1,
     )
     return binding, runner, bound, parking
+
+
+def test_a_retry_does_not_wait_for_a_discard_of_an_earlier_event_loop(tmp_path, monkeypatch):
+    sandbox = Sandbox(tmp_path, sync_back="always", failures=0)
+    ended = []
+
+    async def never():
+        await asyncio.Event().wait()
+
+    async def leave_one_running():
+        ended.append(asyncio.create_task(never()))
+        await asyncio.sleep(0)
+
+    asyncio.run(leave_one_running())
+    reserve = egress_parking._reserve_egress_authority_allocation_parking
+
+    def reserve_discarded(*args, **kwargs):
+        reservation = reserve(*args, **kwargs)
+        reservation.release_task = ended[0]
+        return reservation
+
+    async def run():
+        *_, parking = await parking_of(sandbox)
+
+        async def refuse():
+            raise RuntimeError("reached the binding")
+
+        with pytest.raises(RuntimeError, match="reached the binding"):
+            await parking.finalize(refuse)
+
+    monkeypatch.setattr(
+        egress_parking, "_reserve_egress_authority_allocation_parking", reserve_discarded
+    )
+    asyncio.run(run())
 
 
 def drain_for(app, call):

@@ -13,6 +13,7 @@ from cayu.runtime._binding_cleanup import (
     binding_finalize_explicit_cancellation,
     binding_finalize_fatal_signal,
 )
+from cayu.runtime._copy_back_claim import next_turn_runs
 from cayu.runtime._environment_allocation import _factory_reconnect_state_from_checkpoint
 from cayu.runtime._environment_egress_parking import parks_for_egress_adoption
 from cayu.runtime._stopped_turn_copy_back import (
@@ -26,6 +27,8 @@ from cayu.runtime._stopped_turn_copy_back import (
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    checkpoint_with_settled_copy_back,
+    fails_its_task,
     pending_completion_finalization_from_checkpoint,
     same_completion_marker,
 )
@@ -35,7 +38,6 @@ from cayu.sessions._invocation_terminal_decision import (
 )
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES
-from cayu.sessions.records import SessionStatus
 
 if TYPE_CHECKING:
     from cayu.execution_profiles import ExecutionProfileIdentity
@@ -49,9 +51,6 @@ if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
 
 logger = logging.getLogger(__name__)
-
-# A completed turn's session fails from ``running``.
-_FAILING_STATUSES = (SessionStatus.RUNNING, SessionStatus.FAILED)
 
 
 async def completed_turn_marker(
@@ -239,7 +238,9 @@ async def settle_ended_marker(
         # A governed task is settled by its own verified owner.
         or (context is not None and context.work_attempt is not None)
     ):
-        await lifecycle.clear_completion_finalization(session_id=session_id, expected_marker=marker)
+        await lifecycle.clear_completion_finalization(
+            session_id=session_id, expected_marker=marker, copied=saved
+        )
         return
     expected = {key: value for key, value in marker.items() if key != COPY_BACK_ENDED_KEY}
     kept: dict[str, Any] | None = None
@@ -255,13 +256,12 @@ async def settle_ended_marker(
         if not same_completion_marker(current, expected):
             raise RuntimeError("Completion finalization marker changed before cleanup.")
         copied = copy_durable_record(checkpoint, "checkpoint")
-        if session.status in _FAILING_STATUSES:
+        if fails_its_task(current, session.status, next_turn_runs=next_turn_runs(owner, session)):
             kept = {**current, COPY_BACK_ENDED_KEY: ended}
             copied[PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY] = kept
         else:
-            # A stop leaves the task as it is.
-            copied.pop(PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY)
-        return copied or None
+            checkpoint_with_settled_copy_back(copied, current, copied=ended == "saved")
+        return copied
 
     store = lifecycle._session_store
     await store.transform_checkpoint(session_id, settle)
@@ -271,7 +271,7 @@ async def settle_ended_marker(
     session = await store.load(session_id)
     if (
         session is None
-        or session.status not in _FAILING_STATUSES
+        or not fails_its_task(kept, session.status)
         or await task_failure_is_stored(store, session_id, task_id)
     ):
         await lifecycle.clear_completion_finalization(session_id=session_id, expected_marker=kept)

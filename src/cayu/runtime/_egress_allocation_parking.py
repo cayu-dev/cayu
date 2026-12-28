@@ -87,10 +87,10 @@ class EgressAllocationParking:
             # One held back by an earlier attempt belonged to that attempt's caller.
             self._take_cancellation()
             try:
-                if reservation.release_task is not None:
+                if (discard := reservation.release_task) is not None and not discard.done():
                     # A discard got here first. Let it finish with the runner, which waits
                     # for nothing that this attempt holds.
-                    await asyncio.wait({reservation.release_task})
+                    await asyncio.wait({discard})
                 snapshot = await finalize_binding()
             except BaseException:
                 if not self._parked:

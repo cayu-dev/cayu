@@ -2925,6 +2925,52 @@ the same batched revision reads by returning a `WorkspaceFileIdentityReader` fro
 `file_identity_reader()`.
 
 Admission reserves the peak archive-plus-transient payload before creating its private spool.
+A worker that lost its session doesn't copy back over newer files. Before a copy-back, and again just
+before `"overwrite"` or `"writes_win"` changes the first file, the runtime checks in the session's checkpoint that the
+copy is still owed. If another worker settled it, this one writes nothing, closes what it holds and
+logs a warning that names the session. If another worker has the session now and nothing says how
+the copy-back ended, or the store can't be read, it writes nothing and leaves the files where the
+session worked. `drain_environment_cleanups()` then returns `False`, `CayuApp.aclose()` isn't
+settled, and a warning names the session and the id of the workspace that holds the files: the
+target directory's workspace id, or for Docker coding `docker:<container id>:workspace`.
+
+What becomes of kept files depends on whether the session still records that a copy-back is owed:
+
+- It does, for example when only the store was unreachable. Each later drain tries again, the
+  session's next turn in this process, once it may start, copies them back before it binds, and
+  after the process has ended `CayuApp.recover_incomplete_session(...)` copies them back, as long as the sandbox still
+  exists.
+- It doesn't, because the worker lost the session before its run had ended. Cayu won't copy these
+  files back, in this process or a later one. To keep them, copy them out by hand (`cp`, or
+  `docker cp` from the container) before the session goes on. To drop them, do nothing. Once the
+  session has had another turn, the worker lets go of them, with a warning that says so.
+
+Letting go doesn't delete files by itself. A target directory keeps them until a session uses it
+again, and a binding with a fixed target can be used again right away. A Docker coding container
+stays as it is. A sandbox behind managed egress is closed as its run's ending asks: kept if the run
+was interrupted and its adapter can keep it, otherwise removed with the files in it.
+
+A turn that starts in a process that still holds files of the session's earlier turn waits until
+those are copied back or let go of. Nothing but the sandbox and the source limits that wait; stopping
+the turn ends it, and other workers can then use the session.
+
+If they can't be copied back, for example because the container doesn't answer, the turn fails before
+it gets a sandbox of its own. The files stay owed, and a later drain or turn in this process tries
+again.
+
+If the sandbox is gone for good, for example because someone removed the container, the files can't
+be saved, and nothing can tell Cayu to go on without them: recovery fails each time with the
+sandbox's own error, and `resume` and `close_session` stay refused. To go on with the conversation,
+fork the session at the end of its transcript without its checkpoint
+(`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a session of its
+own, starts from the source as it is now, and doesn't owe the lost files.
+
+`"overwrite"` can still lose a change that someone else makes to a source file during a copy-back.
+That also holds when a worker pauses in the middle of one and goes on after the session has moved to
+another worker, and when two workers have both made their last check: they write the same files, and
+an edit made between the two writes is lost. Choose `"require_revision"` when anyone but this session
+can change the source, because it checks each file as it writes it.
+
 Runner-backed workspaces stream raw tar bytes without whole-archive JSON/base64 copies. Exact
 revision-aware fan-out can share one sealed archive while consumers are active; weak identities,
 mutable content or executable-mode conflicts, different path/exclusion/mode policies, or different

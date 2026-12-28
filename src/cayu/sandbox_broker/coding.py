@@ -54,6 +54,7 @@ from cayu.environments._coding_product_evidence import (
     observe_admitted_copy_in,
     require_no_publishable_ignored_paths,
 )
+from cayu.environments._copy_back_guard import copy_back_found_settled
 from cayu.environments._dependency_install import (
     CodingDependencyInstaller,
     admitted_dependency_paths,
@@ -729,9 +730,12 @@ class BrokeredSandboxCodingBinding(SyncBinding):
         runner = bound.runner
         if not isinstance(runner, BrokeredSandboxRunner):
             raise ValueError("Brokered coding cleanup requires its BrokeredSandboxRunner.")
+        final_git_evidence = None
         try:
+            settled = await copy_back_found_settled()
             try:
-                await self._require_no_install_changes(bound, outcome)
+                if not settled:
+                    await self._require_no_install_changes(bound, outcome)
             except CodingToolchainError as refusal:
                 # No retry can publish this workspace. Its sandbox ends here, not
                 # with its lease, and so does the release the runtime retains
@@ -741,7 +745,8 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                 except Exception as close_error:
                     keep_cleanup_owners(close_error, into=refusal)
                 raise
-            final_git_evidence = await self._final_git_evidence(bound, runner, outcome)
+            if not settled:
+                final_git_evidence = await self._final_git_evidence(bound, runner, outcome)
             snapshot = await super().finalize(bound, outcome=outcome, metadata=metadata)
         except BaseException:
             if runner.lease_keeper is not None:

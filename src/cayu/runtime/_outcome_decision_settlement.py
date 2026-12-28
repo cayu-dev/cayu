@@ -293,6 +293,11 @@ async def owed_decision_install(
         and context.invocation_context.work_attempt is None
         else None
     )
+    finalization_marker = (
+        None
+        if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in (checkpoint or {})
+        else owed.finalization_marker
+    )
     decision, mutation = owed_terminal_install(
         session=session,
         active_profile=active_profile,
@@ -302,13 +307,10 @@ async def owed_decision_install(
         turn_completed_payload=turn_completed_payload,
         task_id=task_id,
         task_result_payload=None if task_id is None else completed_task_result(context),
-        finalization_marker=(
-            None
-            if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in (checkpoint or {})
-            else owed.finalization_marker
-        ),
+        finalization_marker=finalization_marker,
     )
     context.state.outcome_decision = decision
+    context.state.finalization_marker = finalization_marker
     return mutation
 
 

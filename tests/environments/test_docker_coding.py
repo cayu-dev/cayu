@@ -24,6 +24,7 @@ from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.artifacts.local import LocalArtifactStore
 from cayu.environments._coding_product_evidence import git_paths_with_transformed_bytes
+from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments.admission import (
     ExecutionRequirements,
     ExecutionToolRequirement,
@@ -1164,6 +1165,55 @@ def test_removed_target_fails_publication_but_allows_disposal_retry(
         assert binding.abandon(bound) is True
         assert not binding._coding_finalize_states
         assert not binding._coding_authorities
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_settled_copy_back_leaves_the_container_to_whoever_has_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    copied: bool,
+) -> None:
+    source_root, target_root = tmp_path / "source", tmp_path / "target"
+    source_root.mkdir()
+    target_root.mkdir()
+    (source_root / "answer.txt").write_text("original")
+    runner, source, binding = _coding_product_test_binding(source_root, target_root)
+
+    async def settled() -> None:
+        raise CopyBackSettled("settled")
+
+    async def no_docker(_docker_path, arguments, **_kwargs):
+        raise AssertionError(arguments)
+
+    async def no_removal(*_args, **_kwargs):
+        raise RuntimeError("not removed")
+
+    async def scenario() -> None:
+        bound = await binding.bind(source, runner, session_id="late")
+        (target_root / "answer.txt").write_text("older")
+        if copied:
+            # Only removing the container is left of this worker's own copy-back.
+            with monkeypatch.context() as fault:
+                fault.setattr(binding, "_dispose_finalized", no_removal)
+                with pytest.raises(RuntimeError, match="not removed"):
+                    await binding.finalize(bound, outcome="completed")
+            assert binding._coding_finalize_states
+        (source_root / "answer.txt").write_text("newer")
+        monkeypatch.setattr("cayu.runners.docker._run_docker", no_docker)
+        token = copy_back_guard.set(CopyBackGuard(settled))
+        try:
+            assert await binding.finalize(bound, outcome="completed") is None
+        finally:
+            copy_back_guard.reset(token)
+        assert (source_root / "answer.txt").read_text() == "newer"
+        assert (target_root / "answer.txt").read_text() == "older"
+        assert not runner.is_closed
+        assert binding.abandon(bound) is not False
+        assert not binding._coding_finalize_states
+        assert not binding._coding_authorities
+        assert not binding._states
 
     asyncio.run(scenario())
 

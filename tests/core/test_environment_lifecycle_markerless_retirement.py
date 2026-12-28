@@ -112,6 +112,12 @@ def test_markerless_abort_retirement_survives_public_recovery(tmp_path, monkeypa
             assert "markerless-retirement" not in lifecycle._active_environment_setups
             checkpoint = await store.load_checkpoint("markerless-retirement")
             assert "pending_completion_finalization" not in checkpoint
+            # Recovery built its marker from what the bind had saved, so it names that bind.
+            assert owner.registered_environment.bind_id is not None
+            settled = checkpoint.get("settled_copy_back")
+            assert (settled is None) is (failure == "lost-ack")
+            if settled is not None:
+                assert settled["bind_id"] == owner.registered_environment.bind_id
             assert "environment_factory_pending_disposals" not in checkpoint
             assert "environment_factory_reconnect" not in checkpoint
             assert "coding" in checkpoint["environment_factory_retired_disposals"]

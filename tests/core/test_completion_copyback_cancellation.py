@@ -282,7 +282,7 @@ def test_copyback_owed_by_interruption_survives_worker_loss(tmp_path, backend):
         target.mkdir()
         capacity = SyncBindingStagingCapacity(max_concurrency=1)
 
-        def make_app():
+        def make_app(capacity=capacity):
             app = CayuApp(session_store=store, enable_logging=False)
             app.register_provider(
                 ScriptedModelProvider(
@@ -349,14 +349,10 @@ def test_copyback_owed_by_interruption_survives_worker_loss(tmp_path, backend):
                 "pending_completion_finalization"
             ]
             assert marker["outcome"] == "completed"
-            # The worker shuts down while staging is still saturated, so its
-            # process-local retry cannot finish the copy-back.
-            await app.aclose(timeout_s=1)
-            worker_closed = True
-            assert competing_transfer is not None
-            competing_transfer.release()
-            competing_transfer = None
-            recovering_app = make_app()
+            # The worker's staging stays saturated until the recovery is over, so
+            # its process-local retry cannot finish the copy-back before that.
+            assert not (await app.aclose(timeout_s=1)).settled
+            recovering_app = make_app(SyncBindingStagingCapacity(max_concurrency=1))
             result = await recovering_app.recover_incomplete_session(
                 IncompleteSessionRecoveryRequest(session_id="copyback-recovery")
             )
@@ -365,6 +361,13 @@ def test_copyback_owed_by_interruption_survives_worker_loss(tmp_path, backend):
                 await store.load_checkpoint("copyback-recovery") or {}
             )
             assert (source / "answer.txt").read_text() == "saved answer"
+            (source / "answer.txt").write_text("edited since")
+            assert competing_transfer is not None
+            competing_transfer.release()
+            competing_transfer = None
+            assert (await app.aclose()).settled
+            worker_closed = True
+            assert (source / "answer.txt").read_text() == "edited since"
             types = [event.type for event in await store.load_events("copyback-recovery")]
             assert types.count(EventType.SESSION_INTERRUPTED) == 1
             assert EventType.SESSION_COMPLETED not in types

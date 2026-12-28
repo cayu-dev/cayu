@@ -106,8 +106,9 @@ class KeptTeardowns:
         """
 
         tasks = tuple(self._tasks.get(key, ()))
-        if tasks:
-            await asyncio.wait(tasks, timeout=KEPT_TEARDOWN_TIMEOUT_S)
+        # One that is done may be from an event loop that is closed, and can't be waited for.
+        if running := [task for task in tasks if not task.done()]:
+            await asyncio.wait(running, timeout=KEPT_TEARDOWN_TIMEOUT_S)
         remaining = [task for task in self._tasks.pop(key, ()) if not task.done()]
         for task in tasks:
             # Its failure was already reported where it was handed off.

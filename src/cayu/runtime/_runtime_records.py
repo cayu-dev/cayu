@@ -247,6 +247,10 @@ class RegisteredEnvironment:
         default_factory=lambda: f"wbind_{uuid4().hex}",
         compare=False,
     )
+    # Made for each bind, and stored with its copy-back. A static environment keeps its
+    # generation in every turn, so that can't say whose copy-back a record is about. A
+    # recovery's bind takes over the one whose copy-back it owes.
+    bind_id: str | None = field(default=None, compare=False)
     workspace_mutation_fence: WorkspaceMutationProcessFence = field(
         default_factory=WorkspaceMutationProcessFence,
         compare=False,

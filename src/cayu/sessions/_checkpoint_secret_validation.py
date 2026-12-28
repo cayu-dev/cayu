@@ -49,6 +49,7 @@ _DURABLE_STRUCTURE_STRING_FIELDS = frozenset(
         "assistant_message_state",
         "before_observation_id",
         "before_state",
+        "bind_id",
         "binding_generation_id",
         "catalogue_revision",
         "workspace_id",

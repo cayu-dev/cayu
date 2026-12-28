@@ -41,6 +41,7 @@ from cayu._validation import (
     require_durable_nonblank,
 )
 from cayu.environments._completed_turn_copy_back import copy_back_outcome, note_workspace_saved
+from cayu.environments._copy_back_guard import copy_back_settled, require_copy_back_owed
 from cayu.environments._phase_timing import observe_environment_phase
 from cayu.environments._sync_publication import (
     FileMatch,
@@ -2500,6 +2501,7 @@ class SyncBinding(WorkspaceBinding):
                 bytes_completed=staging_after.staged_bytes,
                 bytes_total=staging_after.max_staged_bytes,
             )
+            await require_copy_back_owed()
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.FINAL_TARGET_OBSERVATION,
                 EnvironmentLifecycleProgressStatus.STARTED,
@@ -2655,6 +2657,8 @@ class SyncBinding(WorkspaceBinding):
                     publication.in_flight = {}
 
                 async def make_room() -> None:
+                    # Staging can take long. "require_revision" checks each file instead.
+                    await require_copy_back_owed()
                     # An earlier attempt may have deleted the files of a directory already.
                     replaced = self._retain_replaced_directories(state_key, replaced_directories)
                     for path in sorted(deleted_first):
@@ -2691,6 +2695,9 @@ class SyncBinding(WorkspaceBinding):
                     observed=await _observe_sync_transfer_sizes(bound.workspace, copy_back_paths),
                     publication=publication,
                 )
+                if deleted_paths and not copy_back_paths:
+                    # Nothing was written, so ``make_room`` didn't run.
+                    await require_copy_back_owed()
                 for path in deleted_paths:
                     if path not in deleted_first:
                         await delete_source_path(path)
@@ -2743,6 +2750,15 @@ class SyncBinding(WorkspaceBinding):
                 publication.deleted.update(deleted_paths)
             source_revisions = self._record_publication(state_key, publication)
         except BaseException as error:
+            if isinstance(error, Exception) and copy_back_settled():
+                # The check comes before the first change, so nothing was written.
+                self._complete_sync_finalize(
+                    state_key,
+                    source_paths=state.source_paths,
+                    target_baseline_paths=state.target_baseline_paths,
+                    source_revisions=state.source_revisions,
+                )
+                return None
             conflict = isinstance(error, SyncBindingSourceConflictError)
             self._record_publication(state_key, publication)
             self._restore_sync_state(state_key)
