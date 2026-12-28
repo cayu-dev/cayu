@@ -232,21 +232,23 @@ async def _status_since(
             limit=1,
         )
     )
-    if not await _nothing_pruned_since(store, started):
+    if not await nothing_pruned_since(store, start.session_id, started.sequence):
         return DispatchStatus.RUNNING if running and not ended else None
     if not ended:
         return DispatchStatus.RUNNING
     return _dispatch_status_after_event(ended[0].event, fallback=DispatchStatus.RUNNING)
 
 
-async def _nothing_pruned_since(store: SessionStore, started: EventRecord) -> bool:
+async def nothing_pruned_since(store: SessionStore, session_id: str, sequence: int) -> bool:
+    """Whether every event of the session after ``sequence`` is still stored."""
+
     # A prune moves the start of the session's event chain past the last event that it
     # took, in the same write, and nothing moves it back.
     read_chain = getattr(store, "read_event_chain_head", None)
     if read_chain is None:
         return not hasattr(store, "prune_events")
     try:
-        chain = await read_chain(started.event.session_id)
+        chain = await read_chain(session_id)
     except KeyError:  # The session is gone.
         return False
-    return chain.starts_after_sequence is None or chain.starts_after_sequence < started.sequence
+    return chain.starts_after_sequence is None or chain.starts_after_sequence <= sequence

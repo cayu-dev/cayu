@@ -6944,6 +6944,7 @@ class IncompleteSessionRecovery:
         waiting_on: str | None = None,
         check_only: bool = False,
         unanswered_at_run_epoch: int | None = None,
+        as_found: Session | None = None,
     ) -> Session:
         """Fail a pending or interrupted session that nothing will continue.
 
@@ -6968,6 +6969,9 @@ class IncompleteSessionRecovery:
         ``unanswered_at_run_epoch`` closes only what nobody answered and nothing can
         continue: the session is still interrupted at that run epoch, no decision has been
         claimed, and it holds nothing except the approval ``waiting_on`` names.
+
+        ``as_found`` is the session as the close that ends it read it: one that went on
+        since isn't closed.
         """
 
         from cayu.sessions import _foreground_child_checkpoint as foreground_child_checkpoint
@@ -6981,6 +6985,11 @@ class IncompleteSessionRecovery:
                 f"Only a pending or interrupted session can be closed; this one is "
                 f"{session.status.value}."
             )
+        if as_found is not None and (session.instance_id, session.run_epoch) != (
+            as_found.instance_id,
+            as_found.run_epoch,
+        ):
+            raise SessionStatusConflict("Session went on before it was closed.")
         checkpoint = await self._session_store.load_checkpoint(session.id)
 
         def require_unanswered(session: Session, checkpoint: dict[str, Any] | None) -> None:
@@ -7067,7 +7076,10 @@ class IncompleteSessionRecovery:
             )
 
         def close(current_session: Session, current: dict[str, Any] | None) -> dict[str, Any]:
-            if current_session.run_epoch != session.run_epoch:
+            if (current_session.instance_id, current_session.run_epoch) != (
+                session.instance_id,
+                session.run_epoch,
+            ):
                 raise SessionStatusConflict("Session changed before it was closed.")
             require_unanswered(current_session, current)
             if pending_user_input is not None:
@@ -7479,7 +7491,8 @@ class IncompleteSessionRecovery:
 
         For a session a lost worker left ``running`` or ``interrupting`` (for example
         one a deploy cut off) where ordinary recovery can't take it over because this
-        application has no registration of its environment or of its provider. The
+        application has no registration of its environment or of its provider, or
+        because the session's execution profile changed. The
         caller has proved the owner gone (``execution_owner`` is ``lost``, or every task
         of the session finished).
         The session's run is fenced under a recovery claim, which a live owner or
@@ -7516,7 +7529,7 @@ class IncompleteSessionRecovery:
             raise KeyError(f"Session not found: {expected.id}")
         if (session.instance_id, session.run_epoch) != (expected.instance_id, expected.run_epoch):
             raise SessionStatusConflict("Session changed before it was abandoned.")
-        unavailable = self._unavailable_registration(session)
+        unavailable = self.unavailable_here(session)
         running = {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
         if session.status not in running:
             raise SessionStatusConflict(
@@ -7724,7 +7737,7 @@ class IncompleteSessionRecovery:
         }
         return windows <= finalized
 
-    def _unavailable_registration(self, session: Session) -> str:
+    def unavailable_here(self, session: Session) -> str:
         """Name what this application lacks that ordinary recovery of ``session`` needs."""
 
         if session.environment_name is not None:
@@ -7735,9 +7748,11 @@ class IncompleteSessionRecovery:
                     f"The session's environment {session.environment_name!r} isn't "
                     "registered in this application"
                 )
-        return (
-            f"The session's provider {session.provider_name!r} isn't registered in this application"
-        )
+        try:
+            self._resolve_registered_provider(session.provider_name)
+        except ProviderNotRegistered:
+            return f"The session's provider {session.provider_name!r} isn't registered in this application"
+        return "The session's execution profile changed"
 
     async def _orphaned_model_call(
         self, session: Session, *, unavailable: str
@@ -7881,7 +7896,7 @@ class IncompleteSessionRecovery:
         """Under ``claim``, fail the fenced run as abandoned and publish its evidence."""
 
         fenced = claim.session
-        unavailable = self._unavailable_registration(fenced)
+        unavailable = self.unavailable_here(fenced)
         # The lost run may have started, dispatched or finished model work after the
         # first check and before the fence; now that its epoch is fenced it can do
         # nothing more. A run that moved on may still be live, so it is left alone.

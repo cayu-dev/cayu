@@ -368,7 +368,8 @@ def test_nothing_reopens_a_closed_session(backend, comes, late, mode, tmp_path, 
             if late:
                 clock.advance(24 * 3600)
                 await hosting.waits.observe(correlation, context=WORKER)
-            with suppress(ExternalWaitUnavailable):
+            # The close retired the wait already, so a retirement comes too late.
+            with suppress(ExternalWaitConflict, ExternalWaitUnavailable):
                 await comes(app, hosting, registration)
             session = await app.session_store.load(_SESSION)
             assert session.status is SessionStatus.FAILED

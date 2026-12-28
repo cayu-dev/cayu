@@ -356,7 +356,7 @@ class ExternalWaitHosting:
         one attempt chain per elected outcome, so they converge on the same tasks.
         An attempt that ended while the wait still needs service gets a successor.
         """
-        if not _needs_service(wait) or await self._ended_during_delivery(wait):
+        if not _needs_service(wait) or await self._nothing_settles(wait):
             return False
         assert wait.outcome is not None
         chain = f"outcome:{wait.outcome.selected_at_ms}:{wait.retirement_requested}"
@@ -537,11 +537,21 @@ class ExternalWaitHosting:
             # staying parked.
             await self._publish_successor(task)
             raise
-        if current.handoff == "pending" and not await self._ended_during_delivery(current):
+        if current.handoff == "pending" and not await self._nothing_settles(current):
             # A parked session that couldn't continue yet, such as behind a live
             # writer or before the wait store elected the timeout.
             result["retry_at"] = await self._publish_successor(task)
         await complete_managed_task(self.scheduler.task_store, task, worker_id, result)
+
+    async def _nothing_settles(self, wait: ExternalWaitSnapshot) -> bool:
+        """Whether no later service can settle this wait, so none is scheduled."""
+        from cayu.external_wait_tasks import closed_with_open_wait
+
+        request = wait.correlation.request
+        record = await self.waits.store._read_external_wait(request.scope, request.correlation_key)
+        if record is not None and await closed_with_open_wait(self.waits.store, record):
+            return True
+        return await self._ended_during_delivery(wait)
 
     async def _ended_during_delivery(self, wait: ExternalWaitSnapshot) -> bool:
         """Whether the wait's task ended during delivery, so nothing can settle it.

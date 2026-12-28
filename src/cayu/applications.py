@@ -2150,6 +2150,7 @@ class CayuApp(
             incomplete_recovery=self._incomplete_recovery,
             agent_registered=lambda name: name in self._agent_registry.registrations,
             resolve_action_linkage=self._resolve_public_action_linkage,
+            external_waits=_external_wait_tasks.ClosingWaits(self),
         )
 
         self._work_attempt_execution = WorkAttemptExecution(

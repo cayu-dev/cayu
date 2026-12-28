@@ -28,10 +28,12 @@ from cayu.runtime import _sandbox_discard
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
+from cayu.runtime._inline_dispatch import nothing_pruned_since
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
 from cayu.runtime._terminal_evidence_reader import ended_before_pruning
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
+from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions._abandonment_checkpoint import (
     ABANDONED_SESSION_CHECKPOINT_KEY,
     NEXT_SESSION_FIELD,
@@ -78,11 +80,13 @@ from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import _TERMINAL_TASK_STATUSES
 
 if TYPE_CHECKING:
+    from cayu.external_wait_tasks import ClosingWaits
     from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
     from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
     from cayu.runtime._pending_tool_round_recovery import RegisteredEnvironmentResolver
     from cayu.runtime._session_recovery import SessionRecovery
     from cayu.runtime.human_attention import HumanAttentionReference
+    from cayu.sessions.external_waits import ExternalWaitRegistration
     from cayu.sessions.store import SessionStore
     from cayu.tasks.store import TaskStore
 
@@ -289,6 +293,24 @@ def _valid_published_tool_calls(calls: Any) -> bool:
         and call["result"] in {"recorded", "withheld"}
         for call in calls
     )
+
+
+def _moved(current: Session, read: Session) -> bool:
+    return (current.instance_id, current.run_epoch, current.status) != (
+        read.instance_id,
+        read.run_epoch,
+        read.status,
+    )
+
+
+# Each begins a turn. Nothing else that moves a session's run epoch, such as the release of a
+# paused turn or a recovery's claim, writes one.
+_START_EVENT_TYPES = (
+    EventType.SESSION_STARTED,
+    EventType.SESSION_RESUMED,
+    EventType.INTERACTION_STARTED,
+    EventType.INTERACTION_RESUMED,
+)
 
 
 _CLOSED_FIELDS = frozenset({"tool_round_id", "approval_id", "input_id"})
@@ -795,7 +817,9 @@ class SessionAbandonment:
         incomplete_recovery: IncompleteSessionRecovery,
         agent_registered: Callable[[str], bool],
         resolve_action_linkage: Callable[..., Awaitable[str]],
+        external_waits: ClosingWaits,
     ) -> None:
+        self._external_waits = external_waits
         self._resolve_action_linkage = resolve_action_linkage
         #: The decisions the latest ``reconcile_orphaned`` met in the checkpoints it read.
         self.decided_approvals: list[DecidedApproval] = []
@@ -1164,8 +1188,7 @@ class SessionAbandonment:
                     f" Its environment {session.environment_name!r} isn't registered in this "
                     "application, so its binding is left to be released where it is."
                     if await self._environment_unregistered(session.id)
-                    else f" Its provider {session.provider_name!r} isn't registered in this "
-                    "application."
+                    else f" {self._incomplete_recovery.unavailable_here(session)}."
                 )
             ),
         )
@@ -1197,6 +1220,8 @@ class SessionAbandonment:
         if waiting_on is not None and (type(waiting_on) is not str or not waiting_on):
             raise ValueError("waiting_on must be a non-empty approval or input ID.")
         metadata = {"reason": reason, "resolved_by": resolution_actor_payload(closed_by)}
+        # Read before the session: a turn that begins from here on has a later start.
+        last_start = await self._last_start(session_id)
         session = await self._session_store.load(session_id)
         if session is None:
             raise KeyError(f"Session not found: {session_id}")
@@ -1225,7 +1250,8 @@ class SessionAbandonment:
                 f"Session already {session.status.value}; there is nothing to close."
             )
         # Every refusal, the children's included, comes before anything is closed.
-        await self._require_closable(
+        # What this and ``session`` say is what is closed: anything newer is refused.
+        found_wait = await self._require_closable(
             session, checkpoint, from_parent=_from_parent, waiting_on=waiting_on
         )
         passes: list[IncompleteSessionRecoveryResult] = []
@@ -1250,16 +1276,21 @@ class SessionAbandonment:
                             reason=SESSION_CLOSED_REASON,
                             metadata=metadata,
                         ),
-                        abandon_unknown_tool_effects=True,
+                        # With a wait, this only brings the session to rest: the wait is
+                        # stopped next, and the close below ends the unknown call.
+                        abandon_unknown_tool_effects=found_wait is None,
                     )
                 )
-            except KeyError as missing:
+            except (KeyError, ExecutionProfileMismatchError) as missing:
                 # Recovery reconnects the session's environment, which a per-run one
                 # (registered only by the worker that ran it) never is here, and its
                 # provider, which an app that changed providers no longer registers.
-                # Closing continues nothing and needs neither.
+                # It also needs the profile the run started with. Closing continues
+                # nothing and needs none of them.
                 environment_unregistered = await self._environment_unregistered(session_id)
-                if not environment_unregistered and not isinstance(missing, ProviderNotRegistered):
+                if not environment_unregistered and not isinstance(
+                    missing, (ProviderNotRegistered, ExecutionProfileMismatchError)
+                ):
                     raise
                 if waiting_on is not None:
                     # A running session waits on no approval or question.
@@ -1280,41 +1311,50 @@ class SessionAbandonment:
         if not passes or (
             IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT not in passes[-1].actions
         ):
-            current = await self._session_store.load(session_id)
-            if current is None or current.instance_id != session.instance_id:
-                raise SessionStatusConflict("Session changed before it was closed.")
-            if current.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
-                raise SessionStatusConflict(
-                    f"Session is {current.status.value}; interrupt it first, then close it."
-                )
-            if passes and current.status in {SessionStatus.COMPLETED, SessionStatus.FAILED}:
-                # Recovery found the session had already ended.
-                return _merged_recovery_results(passes)
-            try:
-                closed = await self._incomplete_recovery.close_waiting_session(
-                    session_id,
-                    reason=SESSION_CLOSED_REASON,
-                    metadata=metadata,
-                    waiting_on=waiting_on,
-                )
-            except SessionStatusConflict:
-                # Another close got there first, such as the sweep finishing a stopped
-                # close while a person repeats it. Its close stands; replay it.
+            while True:
                 current = await self._session_store.load(session_id)
-                if (
-                    current is None
-                    or current.instance_id != session.instance_id
-                    or current.status is not SessionStatus.FAILED
-                    or _close_record(await self._session_store.load_checkpoint(session_id)) is None
-                ):
-                    raise
-                return await self.close(
-                    session_id,
-                    reason=reason,
-                    closed_by=closed_by,
-                    waiting_on=waiting_on,
-                    _from_parent=_from_parent,
-                )
+                if current is None or current.instance_id != session.instance_id:
+                    raise SessionStatusConflict("Session changed before it was closed.")
+                if current.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
+                    raise SessionStatusConflict(
+                        f"Session is {current.status.value}; interrupt it first, then close it."
+                    )
+                if passes and current.status in {SessionStatus.COMPLETED, SessionStatus.FAILED}:
+                    # Recovery found the session had already ended.
+                    return _merged_recovery_results(passes)
+                try:
+                    found_wait = await self._wait_as_found(current, session, found_wait, last_start)
+                    if found_wait is not None:
+                        await self._external_waits.retire(session_id, found_wait)
+                    closed = await self._incomplete_recovery.close_waiting_session(
+                        session_id,
+                        reason=SESSION_CLOSED_REASON,
+                        metadata=metadata,
+                        waiting_on=waiting_on,
+                        as_found=current,
+                    )
+                    break
+                except SessionStatusConflict:
+                    latest = await self._session_store.load(session_id)
+                    if latest is None or latest.instance_id != session.instance_id:
+                        raise
+                    if (
+                        latest.status is not SessionStatus.FAILED
+                        or _close_record(await self._session_store.load_checkpoint(session_id))
+                        is None
+                    ):
+                        if latest.status is current.status and _moved(latest, current):
+                            continue  # A paused turn was released, or one began: judge it again.
+                        raise
+                    # Another close got there first, such as the sweep finishing a stopped
+                    # close while a person repeats it. Its close stands; replay it.
+                    return await self.close(
+                        session_id,
+                        reason=reason,
+                        closed_by=closed_by,
+                        waiting_on=waiting_on,
+                        _from_parent=_from_parent,
+                    )
             # The parent closes first, so a refused parent never closes its children;
             # each child was checked above and is closable now that its parent ended.
             for child in await self._open_children(session_id):
@@ -1329,6 +1369,45 @@ class SessionAbandonment:
                 )
             )
         return await self._finish(session, metadata=metadata, passes=passes)
+
+    async def _last_start(self, session_id: str) -> int:
+        latest = await self._session_store.query_events(
+            EventQuery(
+                session_id=session_id,
+                event_types=_START_EVENT_TYPES,
+                order_by=EventOrder.SEQUENCE_DESC,
+                limit=1,
+            )
+        )
+        return latest[0].sequence if latest else 0
+
+    async def _wait_as_found(
+        self,
+        current: Session,
+        session: Session,
+        found_wait: ExternalWaitRegistration | None,
+        last_start: int,
+    ) -> ExternalWaitRegistration | None:
+        """The found wait if it is still open, refusing a session taken up since the check.
+
+        ``current`` is the reading that the close then commits at. That the run epoch moved,
+        or that the wait ended, doesn't say that somebody took the session up: releasing a
+        paused turn and this close itself do that too. A turn has a start event after
+        ``last_start``, and a wait that it began isn't the one that was found.
+        """
+
+        held = await self._external_waits.held(
+            current.id, await self._session_store.load_checkpoint(current.id)
+        )
+        if held == found_wait and current.run_epoch == session.run_epoch:
+            return held
+        if (
+            (held is not None and held != found_wait)
+            or await self._last_start(current.id) != last_start
+            or not await nothing_pruned_since(self._session_store, current.id, last_start)
+        ):
+            raise SessionStatusConflict("Session went on before it was closed.")
+        return held
 
     async def close_unanswered(
         self,
@@ -1496,14 +1575,18 @@ class SessionAbandonment:
         *,
         from_parent: bool,
         waiting_on: str | None = None,
-    ) -> None:
-        """Refuse a close that couldn't finish, checking every open descendant too."""
+    ) -> ExternalWaitRegistration | None:
+        """Refuse a close that couldn't finish, checking every open descendant too.
+
+        Returns the external wait that the session holds in ``checkpoint``.
+        """
 
         if PENDING_WAKE_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict(
                 "Session is asleep until its wake; interrupt it first, which cancels the "
                 "wake, then close it."
             )
+        external_wait = await self._external_waits.held(session.id, checkpoint)
         pending_round = _abandonable_tool_round(checkpoint)
         if not await self.tasks_are_terminal(
             session.id, task_id=None if pending_round is None else pending_round[2]
@@ -1541,6 +1624,7 @@ class SessionAbandonment:
             await self._require_closable(
                 child, await self._session_store.load_checkpoint(child.id), from_parent=True
             )
+        return external_wait
 
     async def foreground_parent_waits(self, session: Session) -> bool:
         """Whether a parent that hasn't ended waits on this session as a foreground child."""

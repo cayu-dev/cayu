@@ -2916,7 +2916,10 @@ A second recovery pass then publishes `session.failed` with `closed: true` and
 releases the environment binding. Neither pass calls a model, so the session's
 provider needn't be registered and its execution profile needn't match the
 application's: the pass keeps the profile the run was frozen under. Continuing
-the session (resume, an answer) still needs that provider. With `waiting_on`, the session must still wait on
+the session (resume, an answer) still needs that provider. A session that waits on an
+external event has its wait stopped first, which needs a process that hosts its waits;
+see [Close a session that waits](external-event-waits.md#close-a-session-that-waits).
+With `waiting_on`, the session must still wait on
 that approval or input ID (private, or the public alias the pending-action API
 shows), so a pause that replaced the one a person saw is not closed in its place.
 Pending or interrupted child sessions are closed too: every refusal, each open
@@ -2945,7 +2948,8 @@ epoch with a lapsed execution lease or a process that died, or, without such a
 record, the session has tasks and every one is terminal. Recovery then takes it over
 and it is closed as above. Where its environment isn't registered in this
 application (a per-run environment only the worker that ran it registered), or its
-provider isn't (the application moved to another one), recovery can't take it over,
+provider isn't (the application moved to another one),
+or its execution profile changed, recovery can't take it over,
 so the close fences the lost run under a recovery claim (which a
 live owner refuses at store time), keeps each tool call that run had started as
 `outcome_unknown`, fails the session as closed in the same fenced transition from

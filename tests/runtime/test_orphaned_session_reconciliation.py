@@ -762,16 +762,35 @@ class _ReplacementProvider(VersionedFakeProvider):
     name = "replacement"
 
 
-def test_close_ends_a_lost_run_whose_provider_is_no_longer_registered(tmp_path) -> None:
+class _ChangedProvider(VersionedFakeProvider):
+    """The same provider with another implementation: a changed execution profile."""
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="tests:runtime:versioned-fake-provider",
+            behavior_version="2",
+            implementation_version="2",
+        )
+
+
+@pytest.mark.parametrize(
+    ("provider", "named"),
+    [
+        (_ReplacementProvider, "provider 'fake' isn't registered"),
+        (_ChangedProvider, "The session's execution profile changed."),
+    ],
+)
+def test_close_ends_a_lost_run_that_could_not_continue_here(provider, named, tmp_path) -> None:
     database_url = f"sqlite:///{tmp_path / 'cayu.db'}"
     _model_orphan(tmp_path, database_url)
 
     async def scenario() -> None:
         stores = _stores(database_url, tmp_path / "cayu.db")
         store = stores.session_store
-        # The environment is registered here; the run's provider isn't any more.
+        # The environment is registered here; the run's provider isn't any more, or changed.
         reader = _application(
-            store, environment=_slot(), provider=_ReplacementProvider, budget_policy=_budget()
+            store, environment=_slot(), provider=provider, budget_policy=_budget()
         )
         stage = await _lost_model_call(store)
 
@@ -779,7 +798,7 @@ def test_close_ends_a_lost_run_whose_provider_is_no_longer_registered(tmp_path) 
 
         assert result.status is SessionStatus.FAILED, result.message
         assert IncompleteSessionRecoveryAction.CLOSED in result.actions
-        assert "provider 'fake' isn't registered" in result.message
+        assert named in result.message
         payload = await _failure(store, "scan")
         assert (payload["reason"], payload["closed"]) == ("session_closed", True)
         await _require_abandoned_model_call(stores, stage, payload)

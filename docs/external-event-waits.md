@@ -616,6 +616,34 @@ has parked is settled once it parks.
   of that scope and source. Update every process that shares the store before you
   register one. The event and the session stay readable there.
 
+## Close a session that waits
+
+`close_session` stops the session's wait before it closes the session: it cancels a wait
+that is still open and retires one whose event or deadline came but wasn't serviced yet.
+The other order would let the wait's service recover the session and reopen it. An event
+that arrives later is kept as `settled` and starts nothing.
+
+- A close ends the wait and the session that it checked. If the wait's event is already
+  being delivered, or a new turn begins before the close is written, the close is refused
+  and the other turn runs on. Closing never runs the model or a tool.
+- A process lost in between leaves a stopped wait and an interrupted session. The next
+  service retires the wait, and closing again closes the session.
+- Any process with the session store can close, `cayu session close` included. It doesn't
+  have to host the session's waits: the wait ends in the store, and the process that hosts
+  it finds it stopped.
+- A process that hosts waits stops this one as its hosting context, so the access policy
+  has to grant that context `cancel`. Otherwise the close is refused before it changes
+  anything. A process that hosts none doesn't know the policy and can't apply it: there,
+  whoever may close the session also ends its wait.
+- A session whose task still runs is refused, as before: cancel the task first. A process
+  that hosts no waits and doesn't find the task in its task store, or has none, can't tell,
+  so it refuses too. Close the session, or cancel the task, from one that has that store.
+- A session can end with its wait still open: `abandon_session` doesn't stop it, and
+  neither does a close where a lost turn's environment or provider isn't registered, or
+  where its execution profile changed. No
+  event or deadline continues such a session. Its wait stays pending, is not serviced
+  again, and counts toward its scope's capacity.
+
 ## Election, early input, and exact retries
 
 Memory and SQLite use the configured ownership clock; PostgreSQL samples its
