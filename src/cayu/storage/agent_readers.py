@@ -270,6 +270,24 @@ class _CloudTaskReader:
     async def task_step(self, task_id: str, step: str) -> dict[str, Any] | None:
         return await self._login.task_step(task_id, step)
 
+    async def list_task_groups(
+        self,
+        *,
+        attention: bool = True,
+        quiescence_statuses: Sequence[str] | None = None,
+        after_group_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return await self._login.list_task_groups(
+            attention=attention,
+            quiescence_statuses=quiescence_statuses,
+            after_group_id=after_group_id,
+            limit=limit,
+        )
+
+    async def load_task_group(self, group_id: str) -> dict[str, Any] | None:
+        return await self._login.load_task_group(group_id)
+
     async def latest_tasks(self, request: TaskLatestRequest) -> list[dict[str, Any]]:
         return await self._read(lambda reader: reader.latest_tasks(request))
 

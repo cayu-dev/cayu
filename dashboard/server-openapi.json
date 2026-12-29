@@ -8029,6 +8029,18 @@
             ],
             "title": "Status Reason"
           },
+          "task_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The task group containing this task (member, finalizer, or retry descendant), if any. Only `GET /api/tasks/{task_id}` reads it; elsewhere it is null.",
+            "title": "Task Group Id"
+          },
           "title": {
             "anyOf": [
               {
@@ -8203,6 +8215,707 @@
           "next_after_task_id"
         ],
         "title": "ApiTaskFailureSweep",
+        "type": "object"
+      },
+      "ApiTaskGroupDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "decided_at": {
+            "title": "Decided At",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "successful_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Successful Task Ids",
+            "type": "array"
+          },
+          "unsuccessful_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unsuccessful Task Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "decided_at",
+          "successful_task_ids",
+          "unsuccessful_task_ids",
+          "reason"
+        ],
+        "title": "ApiTaskGroupDecision",
+        "type": "object"
+      },
+      "ApiTaskGroupDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiTaskGroupDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finalizer": {
+            "$ref": "#/components/schemas/ApiTaskGroupFinalizer"
+          },
+          "graph_id": {
+            "title": "Graph Id",
+            "type": "string"
+          },
+          "group_id": {
+            "title": "Group Id",
+            "type": "string"
+          },
+          "last_sequence": {
+            "title": "Last Sequence",
+            "type": "integer"
+          },
+          "member_count": {
+            "title": "Member Count",
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/ApiTaskGroupMember"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "next_steps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Next Steps",
+            "type": "array"
+          },
+          "open_executions": {
+            "items": {
+              "$ref": "#/components/schemas/ApiTaskGroupOpenExecution"
+            },
+            "title": "Open Executions",
+            "type": "array"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/ApiTaskGroupPolicy"
+          },
+          "quiescence": {
+            "$ref": "#/components/schemas/ApiTaskGroupQuiescence"
+          },
+          "request_sha256": {
+            "title": "Request Sha256",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "unsettled_members": {
+            "items": {
+              "$ref": "#/components/schemas/ApiTaskGroupUnsettledMember"
+            },
+            "title": "Unsettled Members",
+            "type": "array"
+          }
+        },
+        "required": [
+          "group_id",
+          "graph_id",
+          "status",
+          "policy",
+          "member_count",
+          "decision",
+          "quiescence",
+          "finalizer",
+          "last_sequence",
+          "request_sha256",
+          "members",
+          "open_executions",
+          "unsettled_members",
+          "next_steps"
+        ],
+        "title": "ApiTaskGroupDetail",
+        "type": "object"
+      },
+      "ApiTaskGroupFinalizer": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "task_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Status"
+          }
+        },
+        "required": [
+          "task_id",
+          "status",
+          "task_status"
+        ],
+        "title": "ApiTaskGroupFinalizer",
+        "type": "object"
+      },
+      "ApiTaskGroupInvocation": {
+        "additionalProperties": false,
+        "properties": {
+          "interaction_id": {
+            "title": "Interaction Id",
+            "type": "string"
+          },
+          "owner_settled": {
+            "title": "Owner Settled",
+            "type": "boolean"
+          },
+          "released": {
+            "title": "Released",
+            "type": "boolean"
+          },
+          "run_epoch": {
+            "title": "Run Epoch",
+            "type": "integer"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "session_instance_id": {
+            "title": "Session Instance Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "session_instance_id",
+          "interaction_id",
+          "run_epoch",
+          "owner_settled",
+          "released"
+        ],
+        "title": "ApiTaskGroupInvocation",
+        "type": "object"
+      },
+      "ApiTaskGroupMember": {
+        "additionalProperties": false,
+        "properties": {
+          "is_loser": {
+            "title": "Is Loser",
+            "type": "boolean"
+          },
+          "is_unsettled": {
+            "title": "Is Unsettled",
+            "type": "boolean"
+          },
+          "prerequisite_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Prerequisite Task Ids",
+            "type": "array"
+          },
+          "recorded_status": {
+            "title": "Recorded Status",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "worker_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Id"
+          }
+        },
+        "required": [
+          "task_id",
+          "status",
+          "recorded_status",
+          "worker_id",
+          "is_loser",
+          "is_unsettled",
+          "prerequisite_task_ids"
+        ],
+        "title": "ApiTaskGroupMember",
+        "type": "object"
+      },
+      "ApiTaskGroupOpenExecution": {
+        "additionalProperties": false,
+        "properties": {
+          "claim_generation": {
+            "title": "Claim Generation",
+            "type": "integer"
+          },
+          "invocation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiTaskGroupInvocation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "lease_expired": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Expired"
+          },
+          "lease_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Expires At"
+          },
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing",
+            "type": "array"
+          },
+          "next_step": {
+            "title": "Next Step",
+            "type": "string"
+          },
+          "result_resolution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiTaskGroupResultResolution"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "root_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Task Id"
+          },
+          "settled_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settled At"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Status"
+          },
+          "worker_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Id"
+          }
+        },
+        "required": [
+          "task_id",
+          "root_task_id",
+          "task_status",
+          "claim_generation",
+          "worker_id",
+          "started_at",
+          "settled_at",
+          "lease_expires_at",
+          "lease_expired",
+          "kind",
+          "missing",
+          "invocation",
+          "result_resolution",
+          "next_step"
+        ],
+        "title": "ApiTaskGroupOpenExecution",
+        "type": "object"
+      },
+      "ApiTaskGroupPage": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/ApiTaskGroupSummary"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "next_after_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After Group Id"
+          }
+        },
+        "required": [
+          "groups",
+          "next_after_group_id"
+        ],
+        "title": "ApiTaskGroupPage",
+        "type": "object"
+      },
+      "ApiTaskGroupPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "K"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "required_successes": {
+            "title": "Required Successes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "k",
+          "required_successes"
+        ],
+        "title": "ApiTaskGroupPolicy",
+        "type": "object"
+      },
+      "ApiTaskGroupQuiescence": {
+        "additionalProperties": false,
+        "properties": {
+          "deadline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadline"
+          },
+          "deadline_passed": {
+            "title": "Deadline Passed",
+            "type": "boolean"
+          },
+          "loser_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Loser Task Ids",
+            "type": "array"
+          },
+          "needs_attention": {
+            "title": "Needs Attention",
+            "type": "boolean"
+          },
+          "open_execution_count": {
+            "title": "Open Execution Count",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          },
+          "unsettled_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unsettled Task Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "timeout_seconds",
+          "deadline",
+          "deadline_passed",
+          "loser_task_ids",
+          "unsettled_task_ids",
+          "open_execution_count",
+          "needs_attention"
+        ],
+        "title": "ApiTaskGroupQuiescence",
+        "type": "object"
+      },
+      "ApiTaskGroupResultResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "decision_id": {
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "owner_id": {
+            "title": "Owner Id",
+            "type": "string"
+          },
+          "settled_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settled At"
+          }
+        },
+        "required": [
+          "decision_id",
+          "owner_id",
+          "settled_at"
+        ],
+        "title": "ApiTaskGroupResultResolution",
+        "type": "object"
+      },
+      "ApiTaskGroupSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiTaskGroupDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finalizer": {
+            "$ref": "#/components/schemas/ApiTaskGroupFinalizer"
+          },
+          "graph_id": {
+            "title": "Graph Id",
+            "type": "string"
+          },
+          "group_id": {
+            "title": "Group Id",
+            "type": "string"
+          },
+          "last_sequence": {
+            "title": "Last Sequence",
+            "type": "integer"
+          },
+          "member_count": {
+            "title": "Member Count",
+            "type": "integer"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/ApiTaskGroupPolicy"
+          },
+          "quiescence": {
+            "$ref": "#/components/schemas/ApiTaskGroupQuiescence"
+          },
+          "request_sha256": {
+            "title": "Request Sha256",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "group_id",
+          "graph_id",
+          "status",
+          "policy",
+          "member_count",
+          "decision",
+          "quiescence",
+          "finalizer",
+          "last_sequence",
+          "request_sha256"
+        ],
+        "title": "ApiTaskGroupSummary",
+        "type": "object"
+      },
+      "ApiTaskGroupUnsettledMember": {
+        "additionalProperties": false,
+        "properties": {
+          "descendant_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Descendant Status"
+          },
+          "descendant_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Descendant Task Id"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing",
+            "type": "array"
+          },
+          "next_step": {
+            "title": "Next Step",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Status"
+          }
+        },
+        "required": [
+          "task_id",
+          "task_status",
+          "descendant_task_id",
+          "descendant_status",
+          "kind",
+          "missing",
+          "next_step"
+        ],
+        "title": "ApiTaskGroupUnsettledMember",
         "type": "object"
       },
       "ApiTaskIndex": {
@@ -53090,6 +53803,17 @@
         "title": "TaskGraphCreationResponse",
         "type": "object"
       },
+      "TaskGroupQuiescenceStatus": {
+        "enum": [
+          "not_requested",
+          "waiting_decision",
+          "draining",
+          "attention_required",
+          "quiescent"
+        ],
+        "title": "TaskGroupQuiescenceStatus",
+        "type": "string"
+      },
       "TaskHoldBody": {
         "properties": {
           "payload": {
@@ -72903,6 +73627,140 @@
           }
         },
         "summary": "Create Graph"
+      }
+    },
+    "/api/task-groups": {
+      "get": {
+        "description": "List stored task groups in `group_id` order. Defaults to groups needing attention (`draining` and `attention_required`). `cayu task group list` reads it.",
+        "operationId": "list_task_groups_api_task_groups_get",
+        "parameters": [
+          {
+            "description": "When true and `quiescence_status` is omitted, return only groups needing attention (`draining` and `attention_required`).",
+            "in": "query",
+            "name": "attention",
+            "required": false,
+            "schema": {
+              "default": true,
+              "description": "When true and `quiescence_status` is omitted, return only groups needing attention (`draining` and `attention_required`).",
+              "title": "Attention",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Filter by one or more quiescence statuses; overrides `attention`.",
+            "in": "query",
+            "name": "quiescence_status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/TaskGroupQuiescenceStatus"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by one or more quiescence statuses; overrides `attention`.",
+              "title": "Quiescence Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_group_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Group Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTaskGroupPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Task Groups"
+      }
+    },
+    "/api/task-groups/{task_group_id}": {
+      "get": {
+        "description": "Inspect one task group: its decision, quiescence barrier, finalizer state, open executions, unsettled members, and next steps. `cayu task group show` reads it.",
+        "operationId": "show_task_group_api_task_groups__task_group_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_group_id",
+            "required": true,
+            "schema": {
+              "title": "Task Group Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTaskGroupDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Show Task Group"
       }
     },
     "/api/task-series": {

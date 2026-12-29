@@ -51,6 +51,7 @@ if TYPE_CHECKING:
         TaskGroupEvent,
         TaskGroupInvocationObligation,
         TaskGroupQuiescenceResolution,
+        TaskGroupQuiescenceStatus,
         TaskGroupSnapshot,
     )
     from cayu.tasks.handler_cancellation import TaskStopRequest
@@ -550,6 +551,28 @@ class InMemoryTaskStore(TaskStore):
         from cayu.tasks._memory_groups import list_events
 
         return await list_events(self, group_id, after_sequence=after_sequence, limit=limit)
+
+    async def list_task_groups(
+        self,
+        *,
+        quiescence_statuses: Sequence[TaskGroupQuiescenceStatus] | None = None,
+        after_group_id: str | None = None,
+        limit: int = 100,
+    ) -> list[TaskGroupSnapshot]:
+        from cayu.tasks._memory_groups import list_groups
+
+        return await list_groups(
+            self,
+            quiescence_statuses=quiescence_statuses,
+            after_group_id=after_group_id,
+            limit=limit,
+        )
+
+    @runtime_collection_read
+    async def find_task_group_id(self, task_id: str) -> str | None:
+        from cayu.tasks._memory_groups import find_group_id
+
+        return await find_group_id(self, task_id)
 
     supports_release_reasons: ClassVar[bool] = True
     supports_task_scheduling: ClassVar[bool] = True

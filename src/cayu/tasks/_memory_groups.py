@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from cayu.tasks._groups import validate_group_cursor
@@ -13,6 +14,7 @@ from cayu.tasks.groups import (
     TaskGroupEvent,
     TaskGroupInvocationObligation,
     TaskGroupQuiescenceResolution,
+    TaskGroupQuiescenceStatus,
     TaskGroupSnapshot,
     copy_task_group_create,
 )
@@ -41,6 +43,51 @@ async def load_group(store: InMemoryTaskStore, group_id: str) -> TaskGroupSnapsh
 
         require_collection(None if snapshot is None else snapshot.receipt.graph)
         return None if snapshot is None else snapshot.model_copy(deep=True)
+
+
+async def list_groups(
+    store: InMemoryTaskStore,
+    *,
+    quiescence_statuses: Sequence[TaskGroupQuiescenceStatus] | None,
+    after_group_id: str | None,
+    limit: int,
+) -> list[TaskGroupSnapshot]:
+    from cayu._resource_access_errors import ResourceAccessDenied
+    from cayu.resource_access import current_data_bounds
+    from cayu.tasks._group_quiescence import validate_group_list_page
+
+    if await current_data_bounds("tasks") is not None:
+        raise ResourceAccessDenied()
+    statuses = validate_group_list_page(quiescence_statuses, after_group_id, limit)
+    if statuses == ():
+        return []
+    status_set = None if statuses is None else frozenset(statuses)
+    async with store._lock:
+        identities = sorted(
+            identity
+            for identity, snapshot in store._task_groups.items()
+            if (status_set is None or snapshot.quiescence.status in status_set)
+            and (after_group_id is None or identity > after_group_id)
+        )[:limit]
+        return [store._task_groups[identity].model_copy(deep=True) for identity in identities]
+
+
+async def find_group_id(store: InMemoryTaskStore, task_id: str) -> str | None:
+    from cayu._validation import require_clean_nonblank
+    from cayu.tasks.access import _collection_bounds, require_collection, require_read
+
+    task_id = require_clean_nonblank(task_id, "task_id")
+    async with store._lock:
+        lineage = store._task_group_retry_lineage.get(task_id)
+        graph_id = lineage[0] if lineage is not None else store._task_graph_by_task.get(task_id)
+        group_id = None if graph_id is None else store._task_group_by_graph.get(graph_id)
+        if group_id is None:
+            bounds = _collection_bounds.get()
+            if bounds is not None:
+                require_read(store._tasks.get(task_id), bounds)
+            return None
+        require_collection(store._task_groups[group_id].receipt.graph)
+        return group_id
 
 
 async def cancellation_requested(store: InMemoryTaskStore, task_id: str) -> bool:

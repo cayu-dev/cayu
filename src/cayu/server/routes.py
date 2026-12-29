@@ -274,6 +274,7 @@ from cayu.server._suite_launch_routes import register_suite_launch_routes
 from cayu.server._task_catalog_routes import register_task_catalog_routes
 from cayu.server._task_controls_routes import register_task_controls_routes
 from cayu.server._task_failure_scrub_routes import register_task_failure_scrub_routes
+from cayu.server._task_group_routes import register_task_group_routes
 from cayu.server._task_index import (
     parse_task_value_filters,
     read_task_index,
@@ -4900,6 +4901,7 @@ def create_router(
         protected=protected,
         optional_auth_context=optional_auth_context,
     )
+    register_task_group_routes(bounded_control_plane_router, cayu_app=cayu_app, protected=protected)
     register_task_series_routes(
         bounded_control_plane_router, cayu_app=cayu_app, protected=protected
     )

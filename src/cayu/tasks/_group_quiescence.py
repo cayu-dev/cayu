@@ -6,7 +6,7 @@ positive execution obligations independently of mutable task lifecycle fields.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -52,6 +52,25 @@ def validate_reconciliation_page(after_group_id: str | None, limit: int) -> None
         graph_identifier(after_group_id)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Group reconciliation pages must contain at most 100 identities.")
+
+
+def validate_group_list_page(
+    quiescence_statuses: Sequence[Q] | None,
+    after_group_id: str | None,
+    limit: int,
+) -> tuple[Q, ...] | None:
+    validate_reconciliation_page(after_group_id, limit)
+    if quiescence_statuses is None:
+        return None
+    if isinstance(quiescence_statuses, (str, bytes)):
+        raise ValueError("quiescence_statuses must be a sequence of TaskGroupQuiescenceStatus.")
+    validated: list[Q] = []
+    for item in quiescence_statuses:
+        if type(item) is not Q:
+            raise ValueError("quiescence_statuses must contain TaskGroupQuiescenceStatus values.")
+        if item not in validated:
+            validated.append(item)
+    return tuple(validated)
 
 
 def prepare_resolution(

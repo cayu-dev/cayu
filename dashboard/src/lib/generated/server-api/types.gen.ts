@@ -4027,6 +4027,12 @@ export type ApiTaskDetail = {
      */
     status_reason: string | null;
     /**
+     * Task Group Id
+     *
+     * The task group containing this task (member, finalizer, or retry descendant), if any. Only `GET /api/tasks/{task_id}` reads it; elsewhere it is null.
+     */
+    task_group_id?: string | null;
+    /**
      * Title
      */
     title: string | null;
@@ -4106,6 +4112,376 @@ export type ApiTaskFailureSweep = {
      * Tasks
      */
     tasks: Array<ApiTaskFailureScrub>;
+};
+
+/**
+ * ApiTaskGroupDecision
+ */
+export type ApiTaskGroupDecision = {
+    /**
+     * Decided At
+     */
+    decided_at: string;
+    /**
+     * Reason
+     */
+    reason: string | null;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Successful Task Ids
+     */
+    successful_task_ids: Array<string>;
+    /**
+     * Unsuccessful Task Ids
+     */
+    unsuccessful_task_ids: Array<string>;
+};
+
+/**
+ * ApiTaskGroupDetail
+ */
+export type ApiTaskGroupDetail = {
+    decision: ApiTaskGroupDecision | null;
+    finalizer: ApiTaskGroupFinalizer;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Group Id
+     */
+    group_id: string;
+    /**
+     * Last Sequence
+     */
+    last_sequence: number;
+    /**
+     * Member Count
+     */
+    member_count: number;
+    /**
+     * Members
+     */
+    members: Array<ApiTaskGroupMember>;
+    /**
+     * Next Steps
+     */
+    next_steps: Array<string>;
+    /**
+     * Open Executions
+     */
+    open_executions: Array<ApiTaskGroupOpenExecution>;
+    policy: ApiTaskGroupPolicy;
+    quiescence: ApiTaskGroupQuiescence;
+    /**
+     * Request Sha256
+     */
+    request_sha256: string;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Unsettled Members
+     */
+    unsettled_members: Array<ApiTaskGroupUnsettledMember>;
+};
+
+/**
+ * ApiTaskGroupFinalizer
+ */
+export type ApiTaskGroupFinalizer = {
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Task Id
+     */
+    task_id: string | null;
+    /**
+     * Task Status
+     */
+    task_status: string | null;
+};
+
+/**
+ * ApiTaskGroupInvocation
+ */
+export type ApiTaskGroupInvocation = {
+    /**
+     * Interaction Id
+     */
+    interaction_id: string;
+    /**
+     * Owner Settled
+     */
+    owner_settled: boolean;
+    /**
+     * Released
+     */
+    released: boolean;
+    /**
+     * Run Epoch
+     */
+    run_epoch: number;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Instance Id
+     */
+    session_instance_id: string;
+};
+
+/**
+ * ApiTaskGroupMember
+ */
+export type ApiTaskGroupMember = {
+    /**
+     * Is Loser
+     */
+    is_loser: boolean;
+    /**
+     * Is Unsettled
+     */
+    is_unsettled: boolean;
+    /**
+     * Prerequisite Task Ids
+     */
+    prerequisite_task_ids: Array<string>;
+    /**
+     * Recorded Status
+     */
+    recorded_status: string;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Task Id
+     */
+    task_id: string;
+    /**
+     * Worker Id
+     */
+    worker_id: string | null;
+};
+
+/**
+ * ApiTaskGroupOpenExecution
+ */
+export type ApiTaskGroupOpenExecution = {
+    /**
+     * Claim Generation
+     */
+    claim_generation: number;
+    invocation: ApiTaskGroupInvocation | null;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Lease Expired
+     */
+    lease_expired: boolean | null;
+    /**
+     * Lease Expires At
+     */
+    lease_expires_at: string | null;
+    /**
+     * Missing
+     */
+    missing: Array<string>;
+    /**
+     * Next Step
+     */
+    next_step: string;
+    result_resolution: ApiTaskGroupResultResolution | null;
+    /**
+     * Root Task Id
+     */
+    root_task_id: string | null;
+    /**
+     * Settled At
+     */
+    settled_at: string | null;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Task Id
+     */
+    task_id: string;
+    /**
+     * Task Status
+     */
+    task_status: string | null;
+    /**
+     * Worker Id
+     */
+    worker_id: string | null;
+};
+
+/**
+ * ApiTaskGroupPage
+ */
+export type ApiTaskGroupPage = {
+    /**
+     * Groups
+     */
+    groups: Array<ApiTaskGroupSummary>;
+    /**
+     * Next After Group Id
+     */
+    next_after_group_id: string | null;
+};
+
+/**
+ * ApiTaskGroupPolicy
+ */
+export type ApiTaskGroupPolicy = {
+    /**
+     * K
+     */
+    k: number | null;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Required Successes
+     */
+    required_successes: number;
+};
+
+/**
+ * ApiTaskGroupQuiescence
+ */
+export type ApiTaskGroupQuiescence = {
+    /**
+     * Deadline
+     */
+    deadline: string | null;
+    /**
+     * Deadline Passed
+     */
+    deadline_passed: boolean;
+    /**
+     * Loser Task Ids
+     */
+    loser_task_ids: Array<string>;
+    /**
+     * Needs Attention
+     */
+    needs_attention: boolean;
+    /**
+     * Open Execution Count
+     */
+    open_execution_count: number;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Timeout Seconds
+     */
+    timeout_seconds: number | number | null;
+    /**
+     * Unsettled Task Ids
+     */
+    unsettled_task_ids: Array<string>;
+};
+
+/**
+ * ApiTaskGroupResultResolution
+ */
+export type ApiTaskGroupResultResolution = {
+    /**
+     * Decision Id
+     */
+    decision_id: string;
+    /**
+     * Owner Id
+     */
+    owner_id: string;
+    /**
+     * Settled At
+     */
+    settled_at: string | null;
+};
+
+/**
+ * ApiTaskGroupSummary
+ */
+export type ApiTaskGroupSummary = {
+    decision: ApiTaskGroupDecision | null;
+    finalizer: ApiTaskGroupFinalizer;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Group Id
+     */
+    group_id: string;
+    /**
+     * Last Sequence
+     */
+    last_sequence: number;
+    /**
+     * Member Count
+     */
+    member_count: number;
+    policy: ApiTaskGroupPolicy;
+    quiescence: ApiTaskGroupQuiescence;
+    /**
+     * Request Sha256
+     */
+    request_sha256: string;
+    /**
+     * Status
+     */
+    status: string;
+};
+
+/**
+ * ApiTaskGroupUnsettledMember
+ */
+export type ApiTaskGroupUnsettledMember = {
+    /**
+     * Descendant Status
+     */
+    descendant_status: string | null;
+    /**
+     * Descendant Task Id
+     */
+    descendant_task_id: string | null;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Missing
+     */
+    missing: Array<string>;
+    /**
+     * Next Step
+     */
+    next_step: string;
+    /**
+     * Task Id
+     */
+    task_id: string;
+    /**
+     * Task Status
+     */
+    task_status: string | null;
 };
 
 /**
@@ -26989,6 +27365,11 @@ export type TaskGraphCreationResponse = {
 };
 
 /**
+ * TaskGroupQuiescenceStatus
+ */
+export type TaskGroupQuiescenceStatus = 'not_requested' | 'waiting_decision' | 'draining' | 'attention_required' | 'quiescent';
+
+/**
  * TaskHoldBody
  */
 export type TaskHoldBody = {
@@ -37863,6 +38244,82 @@ export type CreateGraphApiTaskGraphsPostResponses = {
 };
 
 export type CreateGraphApiTaskGraphsPostResponse = CreateGraphApiTaskGraphsPostResponses[keyof CreateGraphApiTaskGraphsPostResponses];
+
+export type ListTaskGroupsApiTaskGroupsGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Attention
+         *
+         * When true and `quiescence_status` is omitted, return only groups needing attention (`draining` and `attention_required`).
+         */
+        attention?: boolean;
+        /**
+         * Quiescence Status
+         *
+         * Filter by one or more quiescence statuses; overrides `attention`.
+         */
+        quiescence_status?: Array<TaskGroupQuiescenceStatus> | null;
+        /**
+         * After Group Id
+         */
+        after_group_id?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/task-groups';
+};
+
+export type ListTaskGroupsApiTaskGroupsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListTaskGroupsApiTaskGroupsGetError = ListTaskGroupsApiTaskGroupsGetErrors[keyof ListTaskGroupsApiTaskGroupsGetErrors];
+
+export type ListTaskGroupsApiTaskGroupsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiTaskGroupPage;
+};
+
+export type ListTaskGroupsApiTaskGroupsGetResponse = ListTaskGroupsApiTaskGroupsGetResponses[keyof ListTaskGroupsApiTaskGroupsGetResponses];
+
+export type ShowTaskGroupApiTaskGroupsTaskGroupIdGetData = {
+    body?: never;
+    path: {
+        /**
+         * Task Group Id
+         */
+        task_group_id: string;
+    };
+    query?: never;
+    url: '/api/task-groups/{task_group_id}';
+};
+
+export type ShowTaskGroupApiTaskGroupsTaskGroupIdGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ShowTaskGroupApiTaskGroupsTaskGroupIdGetError = ShowTaskGroupApiTaskGroupsTaskGroupIdGetErrors[keyof ShowTaskGroupApiTaskGroupsTaskGroupIdGetErrors];
+
+export type ShowTaskGroupApiTaskGroupsTaskGroupIdGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiTaskGroupDetail;
+};
+
+export type ShowTaskGroupApiTaskGroupsTaskGroupIdGetResponse = ShowTaskGroupApiTaskGroupsTaskGroupIdGetResponses[keyof ShowTaskGroupApiTaskGroupsTaskGroupIdGetResponses];
 
 export type ListTaskSeriesApiTaskSeriesGetData = {
     body?: never;

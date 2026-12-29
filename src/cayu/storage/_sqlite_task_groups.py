@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 from cayu.tasks._groups import GroupPublication, require_group_replay, validate_group_cursor
 from cayu.tasks.graphs import graph_identifier
@@ -13,6 +14,7 @@ from cayu.tasks.groups import (
     TaskGroupEvent,
     TaskGroupInvocationObligation,
     TaskGroupQuiescenceResolution,
+    TaskGroupQuiescenceStatus,
     TaskGroupSnapshot,
     TaskGroupUnavailable,
     copy_task_group_create,
@@ -106,6 +108,85 @@ async def load_group(store: SQLiteTaskStore, group_id: str) -> TaskGroupSnapshot
     group_id = graph_identifier(group_id)
     async with store._lock:
         return read_group(store, group_id)
+
+
+async def list_groups(
+    store: SQLiteTaskStore,
+    *,
+    quiescence_statuses: Sequence[TaskGroupQuiescenceStatus] | None,
+    after_group_id: str | None,
+    limit: int,
+) -> list[TaskGroupSnapshot]:
+    from cayu._resource_access_errors import ResourceAccessDenied
+    from cayu.resource_access import current_data_bounds
+    from cayu.tasks._group_quiescence import validate_group_list_page
+
+    if await current_data_bounds("tasks") is not None:
+        raise ResourceAccessDenied()
+    statuses = validate_group_list_page(quiescence_statuses, after_group_id, limit)
+    if statuses == ():
+        return []
+    cursor = after_group_id or ""
+    async with store._lock:
+        if statuses is None:
+            rows = store._connection.execute(
+                "SELECT group_id, graph_id, snapshot_json FROM cayu_task_groups "
+                "WHERE group_id > ? ORDER BY group_id LIMIT ?",
+                (cursor, limit),
+            ).fetchall()
+        elif len(statuses) == 1:
+            rows = store._connection.execute(
+                "SELECT group_id, graph_id, snapshot_json FROM cayu_task_groups "
+                "WHERE barrier_status = ? AND group_id > ? ORDER BY group_id LIMIT ?",
+                (statuses[0].value, cursor, limit),
+            ).fetchall()
+        else:
+            branches = " UNION ALL ".join(
+                "SELECT group_id, graph_id, snapshot_json FROM ("
+                "SELECT group_id, graph_id, snapshot_json FROM cayu_task_groups "
+                "WHERE barrier_status = ? AND group_id > ? ORDER BY group_id LIMIT ?"
+                ")"
+                for _ in statuses
+            )
+            params: list[Any] = []
+            for status in statuses:
+                params.extend((status.value, cursor, limit))
+            params.append(limit)
+            rows = store._connection.execute(
+                f"SELECT group_id, graph_id, snapshot_json FROM ({branches}) "
+                "ORDER BY group_id LIMIT ?",
+                params,
+            ).fetchall()
+        snapshots: list[TaskGroupSnapshot] = []
+        for group_id, graph_id, document in rows:
+            snapshot = TaskGroupSnapshot.model_validate_json(document)
+            if snapshot.receipt.group_id != group_id or snapshot.receipt.graph.graph_id != graph_id:
+                raise TaskGroupUnavailable("Group index contradicts its authority.")
+            snapshots.append(snapshot)
+        return snapshots
+
+
+async def find_group_id(store: SQLiteTaskStore, task_id: str) -> str | None:
+    from cayu._validation import require_clean_nonblank
+    from cayu.tasks.access import _collection_bounds, require_read
+
+    task_id = require_clean_nonblank(task_id, "task_id")
+    async with store._lock:
+        row = store._connection.execute(
+            "SELECT group_id FROM cayu_task_groups WHERE graph_id IN "
+            "(SELECT graph_id FROM cayu_task_graph_members WHERE task_id = ? "
+            "UNION SELECT graph_id FROM cayu_task_group_retry_lineage WHERE task_id = ?)",
+            (task_id, task_id),
+        ).fetchone()
+        bounds = _collection_bounds.get()
+        if row is None:
+            if bounds is not None:
+                require_read(store._load_task_unlocked(task_id), bounds)
+            return None
+        group_id: str = row[0]
+        if bounds is not None:
+            read_group(store, group_id)
+        return group_id
 
 
 async def reconciliation_candidates(

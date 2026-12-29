@@ -383,7 +383,9 @@ already released the finalizer.
 All three built-in task stores support groups. Custom stores must explicitly
 advertise `supports_task_groups` and implement the atomic graph/group contract,
 including runtime-prepared provenance and exact replay. The Python SDK refuses
-unsupported stores before admission. There are no dedicated group HTTP routes.
+unsupported stores before admission. Read-only inspection routes (`GET
+/api/task-groups` and `GET /api/task-groups/{task_group_id}`) expose group state;
+admission and resolution remain on the Python SDK.
 
 Quiescence additionally requires `supports_task_group_quiescence` and the complete
 barrier, discovery, resolution, cancellation-observation, and internal execution
@@ -396,3 +398,37 @@ implement this contract in their existing TaskStore database.
 
 This contract does not add group-level retries, weighted voting, hedging,
 compensation, semantic evaluation, or a general workflow language.
+
+## Inspecting task groups
+
+From the CLI, inspect groups in a local store (`--sqlite`, `--postgres`, or the
+project's store), on a running server (`--server-url`), or on a Cayu Cloud
+Agent (`--application`):
+
+```bash
+cayu task group list --application my-agent
+cayu task group list --all --application my-agent
+cayu task group list --status draining --status attention_required --application my-agent
+cayu task group show GROUP_ID --application my-agent --json
+cayu task show TASK_ID --application my-agent
+```
+
+`cayu task group list` defaults to groups whose quiescence barrier needs
+attention (`draining` or `attention_required`). Pass `--all` to list every
+group, `--status` to filter by specific quiescence statuses, and `--after` /
+`--limit` to page in `group_id` order.
+
+`cayu task group show GROUP_ID` reports the group's decision, quiescence state
+and deadline, finalizer status, every open execution obligation (with its task,
+worker, start time, missing settlement codes, and next step), any unsettled
+members without an open execution on the root task (such as unsettled local
+effects or retry descendants), and group-level next steps.
+
+`cayu task show TASK_ID` includes `task_group_id` when the task belongs to a
+group (as a voting member, non-voting member, finalizer, or automatic retry
+descendant) so you can jump straight to `cayu task group show`.
+
+On the HTTP server, `GET /api/task-groups` lists groups (refusing label-scoped
+callers with `403`), `GET /api/task-groups/{task_group_id}` inspects one group
+(enforcing the group's access labels), and `GET /api/tasks/{task_id}` includes
+`task_group_id`. Both routes are read-only.

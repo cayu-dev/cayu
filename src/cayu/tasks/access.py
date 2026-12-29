@@ -193,6 +193,15 @@ class ScopedTaskAccess:
     async def group(self, group_id: str):
         return await self._collection(lambda: self.__store.load_task_group(group_id))
 
+    async def find_group_id(self, task_id: str) -> str | None:
+        bounds = await self._bounds()
+        require_read(await self.__store.load_task(task_id, _access_bounds=bounds), bounds)
+        token = _collection_bounds.set(bounds)
+        try:
+            return await self.__store.find_task_group_id(task_id)
+        finally:
+            _collection_bounds.reset(token)
+
     async def graph_events(self, graph_id: str, *, after_sequence: int = 0, limit: int = 100):
         return await self._collection(
             lambda: self.__store.list_task_graph_events(

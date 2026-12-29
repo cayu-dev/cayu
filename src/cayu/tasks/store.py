@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         TaskGroupEvent,
         TaskGroupInvocationObligation,
         TaskGroupQuiescenceResolution,
+        TaskGroupQuiescenceStatus,
         TaskGroupSnapshot,
     )
     from cayu.tasks.handler_cancellation import TaskStopRequest
@@ -302,6 +303,22 @@ class TaskStore(ABC):
     ) -> list[TaskGroupEvent]:
         """Read bounded, ordered, task-store-owned group evidence."""
         raise NotImplementedError("This TaskStore does not support task groups.")
+
+    async def list_task_groups(
+        self,
+        *,
+        quiescence_statuses: Sequence[TaskGroupQuiescenceStatus] | None = None,
+        after_group_id: str | None = None,
+        limit: int = 100,
+    ) -> list[TaskGroupSnapshot]:
+        """Read an ordered bounded page of task group snapshots."""
+        raise NotImplementedError("This TaskStore does not support listing task groups.")
+
+    async def find_task_group_id(self, task_id: str) -> str | None:
+        """Return the task group ID containing ``task_id``, if any."""
+        if not self.supports_task_groups:
+            return None
+        raise NotImplementedError("This TaskStore does not support task group lookup.")
 
     async def create_task_graph(self, request: TaskGraphCreate) -> TaskGraphCreationReceipt:
         """Atomically admit a bounded graph, or replay its exact creation receipt.

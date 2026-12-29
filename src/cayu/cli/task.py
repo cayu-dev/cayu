@@ -272,6 +272,10 @@ def add_task_parser(subparsers: Any) -> None:
 
     add_series_parser(commands)
 
+    from cayu.cli._task_groups import add_group_parser
+
+    add_group_parser(commands)
+
     list_parser = commands.add_parser(
         "list",
         help="List tasks, most recently updated first.",
@@ -603,6 +607,9 @@ def run_task(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+    if args.task_command == "group" and args.group_command == "list" and args.all and args.statuses:
+        print("error: give either --all or --status, not both.", file=sys.stderr)
+        return 2
     return run_read_command(
         args,
         _run_task_command,
@@ -634,6 +641,10 @@ async def _run_task_command(args: argparse.Namespace, target: ReadTarget) -> int
             return await _wait_for_task(args, reader)
         if args.task_command == "steps":
             return await _task_steps(args, reader)
+        if args.task_command == "group":
+            from cayu.cli._task_groups import run_group
+
+            return await run_group(args, reader)
         return await _show_task(args, reader)
     finally:
         await reader.close()
@@ -1444,6 +1455,7 @@ def _print_task(payload: dict[str, Any]) -> None:
         "assigned_agent_name",
         "session_id",
         "parent_task_id",
+        "task_group_id",
         "worker_id",
         "lease_expires_at",
         "created_at",
@@ -1459,6 +1471,13 @@ def _print_task(payload: dict[str, Any]) -> None:
     waits_for = task.get("waits_for")
     if isinstance(waits_for, dict):
         print(f"\nWaits for: {terminal_safe(_waits_for_text(waits_for))}")
+    task_group_id = task.get("task_group_id")
+    if isinstance(task_group_id, str):
+        safe_group = terminal_safe(task_group_id)
+        print(
+            f"\nTask group: {safe_group} "
+            f"(inspect with `cayu task group show {shlex.quote(safe_group)}`)"
+        )
     progress = payload.get("progress")
     if isinstance(progress, dict):
         print(f"\nProgress: {terminal_safe(task_progress_text(progress))}")

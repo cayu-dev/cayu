@@ -50,6 +50,7 @@ _TASK_OPERATIONS = frozenset(
         "mark_task_needs_attention",
         "load_task_graph",
         "load_task_group",
+        "find_task_group_id",
         "list_task_graph_events",
         "list_task_group_events",
     }

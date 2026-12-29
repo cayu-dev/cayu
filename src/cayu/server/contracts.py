@@ -3897,6 +3897,13 @@ class ApiTaskDetail(ApiTaskListItem):
             "reads it; elsewhere it is null."
         ),
     )
+    task_group_id: str | None = Field(
+        default=None,
+        description=(
+            "The task group containing this task (member, finalizer, or retry descendant), if "
+            "any. Only `GET /api/tasks/{task_id}` reads it; elsewhere it is null."
+        ),
+    )
 
 
 class ApiRequestCharge(ApiBaseModel):

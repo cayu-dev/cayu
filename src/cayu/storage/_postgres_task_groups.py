@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from cayu.storage import _postgres_support as pg
@@ -14,6 +15,7 @@ from cayu.tasks.groups import (
     TaskGroupEvent,
     TaskGroupInvocationObligation,
     TaskGroupQuiescenceResolution,
+    TaskGroupQuiescenceStatus,
     TaskGroupSnapshot,
     TaskGroupUnavailable,
     copy_task_group_create,
@@ -99,6 +101,88 @@ async def load_group(store: PostgresTaskStore, group_id: str) -> TaskGroupSnapsh
     await store._ensure_ready()
     async with store._connection() as conn, conn.cursor() as cur:
         return await read_group(cur, group_id)
+
+
+async def list_groups(
+    store: PostgresTaskStore,
+    *,
+    quiescence_statuses: Sequence[TaskGroupQuiescenceStatus] | None,
+    after_group_id: str | None,
+    limit: int,
+) -> list[TaskGroupSnapshot]:
+    from cayu._resource_access_errors import ResourceAccessDenied
+    from cayu.resource_access import current_data_bounds
+    from cayu.tasks._group_quiescence import validate_group_list_page
+
+    if await current_data_bounds("tasks") is not None:
+        raise ResourceAccessDenied()
+    statuses = validate_group_list_page(quiescence_statuses, after_group_id, limit)
+    if statuses == ():
+        return []
+    cursor = after_group_id or ""
+    await store._ensure_ready()
+    async with store._connection() as conn, conn.cursor() as cur:
+        if statuses is None:
+            await cur.execute(
+                "SELECT group_id, graph_id, snapshot_json FROM cayu_task_groups "
+                "WHERE group_id > %s ORDER BY group_id LIMIT %s",
+                (cursor, limit),
+            )
+        elif len(statuses) == 1:
+            await cur.execute(
+                "SELECT group_id, graph_id, snapshot_json FROM cayu_task_groups "
+                "WHERE barrier_status = %s AND group_id > %s ORDER BY group_id LIMIT %s",
+                (statuses[0].value, cursor, limit),
+            )
+        else:
+            branches = " UNION ALL ".join(
+                f"SELECT group_id, graph_id, snapshot_json FROM ("
+                "SELECT group_id, graph_id, snapshot_json FROM cayu_task_groups "
+                "WHERE barrier_status = %s AND group_id > %s ORDER BY group_id LIMIT %s"
+                f") AS branch_{idx}"
+                for idx in range(len(statuses))
+            )
+            params: list[Any] = []
+            for status in statuses:
+                params.extend((status.value, cursor, limit))
+            params.append(limit)
+            await cur.execute(
+                f"SELECT group_id, graph_id, snapshot_json FROM ({branches}) AS merged "
+                "ORDER BY group_id LIMIT %s",
+                params,
+            )
+        snapshots: list[TaskGroupSnapshot] = []
+        for group_id, graph_id, document in await cur.fetchall():
+            snapshot = TaskGroupSnapshot.model_validate(pg._loads(document))
+            if snapshot.receipt.group_id != group_id or snapshot.receipt.graph.graph_id != graph_id:
+                raise TaskGroupUnavailable("Group index contradicts its authority.")
+            snapshots.append(snapshot)
+        return snapshots
+
+
+async def find_group_id(store: PostgresTaskStore, task_id: str) -> str | None:
+    from cayu._validation import require_clean_nonblank
+    from cayu.tasks.access import _collection_bounds, require_read
+
+    task_id = require_clean_nonblank(task_id, "task_id")
+    await store._ensure_ready()
+    async with store._connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT group_id FROM cayu_task_groups WHERE graph_id IN "
+            "(SELECT graph_id FROM cayu_task_graph_members WHERE task_id = %s "
+            "UNION SELECT graph_id FROM cayu_task_group_retry_lineage WHERE task_id = %s)",
+            (task_id, task_id),
+        )
+        row = await cur.fetchone()
+        bounds = _collection_bounds.get()
+        if row is None:
+            if bounds is not None:
+                require_read(await store._load_task(cur, task_id), bounds)
+            return None
+        group_id: str = row[0]
+        if bounds is not None:
+            await read_group(cur, group_id)
+        return group_id
 
 
 async def reconciliation_candidates(

@@ -152,6 +152,21 @@ class TaskReader(Protocol):
         saved no such step."""
         ...
 
+    async def list_task_groups(
+        self,
+        *,
+        attention: bool = True,
+        quiescence_statuses: Sequence[str] | None = None,
+        after_group_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """One page of task group inspection summaries."""
+        ...
+
+    async def load_task_group(self, group_id: str) -> dict[str, Any] | None:
+        """Full inspection detail for one task group, or ``None`` when missing."""
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -375,7 +390,87 @@ class StoreTaskReader:
                 "status": blocking.status.value,
                 "worker_id": blocking.worker_id,
             }
-        return {**task_projection(task, detail=True), "waits_for": waits_for}
+        task_group_id: str | None = None
+        if self._store.supports_task_groups and (
+            task.graph_id is not None or task.retry_series is not None
+        ):
+            try:
+                task_group_id = await self._store.find_task_group_id(task.id)
+            except NotImplementedError:
+                task_group_id = None
+        return {
+            **task_projection(task, detail=True),
+            "waits_for": waits_for,
+            "task_group_id": task_group_id,
+        }
+
+    async def list_task_groups(
+        self,
+        *,
+        attention: bool = True,
+        quiescence_statuses: Sequence[str] | None = None,
+        after_group_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        from datetime import UTC
+
+        from cayu.tasks._group_inspection import (
+            ATTENTION_QUIESCENCE_STATUSES,
+            inspect_task_group_summary,
+        )
+        from cayu.tasks.groups import TaskGroupQuiescenceStatus
+
+        if not self._store.supports_task_groups:
+            raise CayuApiError("unsupported", "This task store does not support task groups.")
+        statuses = (
+            tuple(TaskGroupQuiescenceStatus(item) for item in quiescence_statuses)
+            if quiescence_statuses
+            else (ATTENTION_QUIESCENCE_STATUSES if attention else None)
+        )
+        try:
+            snapshots = await self._store.list_task_groups(
+                quiescence_statuses=statuses,
+                after_group_id=after_group_id,
+                limit=limit,
+            )
+        except NotImplementedError as exc:
+            raise CayuApiError(
+                "unsupported", str(exc) or "This task store does not support task groups."
+            ) from None
+        now = (
+            await self._store.lease_clock()
+            if self._store.supports_lease_clock
+            else datetime.now(UTC)
+        )
+        return {
+            "groups": [inspect_task_group_summary(snapshot, now=now) for snapshot in snapshots],
+            "next_after_group_id": (
+                snapshots[-1].receipt.group_id if len(snapshots) == limit else None
+            ),
+        }
+
+    async def load_task_group(self, group_id: str) -> dict[str, Any] | None:
+        from datetime import UTC
+
+        from cayu.tasks._group_inspection import inspect_task_group, load_group_inspection_tasks
+
+        if not self._store.supports_task_groups:
+            raise CayuApiError("unsupported", "This task store does not support task groups.")
+        try:
+            snapshot = await self._store.load_task_group(group_id)
+        except NotImplementedError as exc:
+            raise CayuApiError(
+                "unsupported", str(exc) or "This task store does not support task groups."
+            ) from None
+        if snapshot is None:
+            return None
+        tasks = await load_group_inspection_tasks(self._store, snapshot)
+        now = (
+            await self._store.lease_clock()
+            if self._store.supports_lease_clock
+            else datetime.now(UTC)
+        )
+        return inspect_task_group(snapshot, tasks=tasks, now=now)
 
     async def check_task_counts(self) -> dict[str, Any]:
         return (await self._store.check_task_counts()).model_dump(mode="json")
@@ -576,7 +671,7 @@ class ApiTaskReader:
             return None
         if not _is_task_row(body):
             raise CayuApiError("not_cayu", f"{self._api.description} returned an invalid task.")
-        return body
+        return {**body, "task_group_id": body.get("task_group_id")}
 
     async def task_session_ids(self, task: dict[str, Any]) -> tuple[list[str], bool] | None:
         from cayu.cli._agent_session_reader import AgentSessionReader
@@ -684,6 +779,69 @@ class ApiTaskReader:
             raise CayuApiError(
                 "not_cayu", f"{self._api.description} returned an invalid task step."
             ) from None
+
+    def _task_groups_unsupported(self) -> CayuApiError:
+        return CayuApiError(
+            "unsupported",
+            f"{self._api.description} can't read task groups; its Cayu predates "
+            "`GET /task-groups`.",
+        )
+
+    def _check_older_server_for_task_groups(self, original: CayuApiError) -> None:
+        if original.category == "unsupported" and original.status_code == 404:
+            raise self._task_groups_unsupported() from None
+        if original.category in {"not_served", "not_cayu"}:
+            try:
+                self._api.get("/app", resource="agent")
+            except CayuApiError:
+                raise original from None
+            raise self._task_groups_unsupported() from None
+
+    async def list_task_groups(
+        self,
+        *,
+        attention: bool = True,
+        quiescence_statuses: Sequence[str] | None = None,
+        after_group_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        query: dict[str, str | list[str]] = {"limit": str(limit)}
+        if quiescence_statuses:
+            query["quiescence_status"] = list(quiescence_statuses)
+        else:
+            query["attention"] = "true" if attention else "false"
+        if after_group_id is not None:
+            query["after_group_id"] = after_group_id
+        try:
+            body = self._api.get("/task-groups", query=query, resource="task groups")
+        except CayuApiNotFound:
+            raise self._task_groups_unsupported() from None
+        except CayuApiError as exc:
+            self._check_older_server_for_task_groups(exc)
+            raise
+        if not isinstance(body, dict) or not isinstance(body.get("groups"), list):
+            raise CayuApiError(
+                "not_cayu", f"{self._api.description} returned an invalid task group page."
+            )
+        return cast("dict[str, Any]", body)
+
+    async def load_task_group(self, group_id: str) -> dict[str, Any] | None:
+        from cayu.tasks._group_inspection import TASK_GROUP_NOT_FOUND
+
+        try:
+            body = self._api.get(f"/task-groups/{quote(group_id, safe='')}", resource="task groups")
+        except CayuApiNotFound as exc:
+            if exc.detail == TASK_GROUP_NOT_FOUND:
+                return None
+            raise self._task_groups_unsupported() from None
+        except CayuApiError as exc:
+            self._check_older_server_for_task_groups(exc)
+            raise
+        if not isinstance(body, dict) or not isinstance(body.get("group_id"), str):
+            raise CayuApiError(
+                "not_cayu", f"{self._api.description} returned an invalid task group."
+            )
+        return cast("dict[str, Any]", body)
 
     async def close(self) -> None:
         self._api.close()

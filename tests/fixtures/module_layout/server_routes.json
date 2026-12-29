@@ -108,6 +108,8 @@
   "GET /api/tasks/{task_id}/dependents name=dependents class=_BoundedControlPlaneRequestRoute GET=dependents_api_tasks__task_id__dependents_get",
   "POST /api/tasks/{task_id}/scrub-error name=scrub_task_error class=_BoundedControlPlaneRequestRoute POST=scrub_task_error_api_tasks__task_id__scrub_error_post",
   "POST /api/tasks/scrub-errors name=scrub_task_errors class=_BoundedControlPlaneRequestRoute POST=scrub_task_errors_api_tasks_scrub_errors_post",
+  "GET /api/task-groups name=list_task_groups class=_BoundedControlPlaneRequestRoute GET=list_task_groups_api_task_groups_get",
+  "GET /api/task-groups/{task_group_id:path} name=show_task_group class=_BoundedControlPlaneRequestRoute",
   "GET /api/task-series name=list_task_series class=_BoundedControlPlaneRequestRoute GET=list_task_series_api_task_series_get",
   "GET /api/task-series/{series_id:path} name=show_task_series class=_BoundedControlPlaneRequestRoute",
   "POST /api/task-series/{series_id:path}/pause name=pause_task_series class=_BoundedControlPlaneRequestRoute",
