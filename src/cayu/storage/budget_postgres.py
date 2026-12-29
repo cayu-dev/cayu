@@ -9,8 +9,6 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Any, Literal, LiteralString, cast
 
-from cayu.storage._phase_timing import PostgresTimingScope
-
 try:
     from psycopg.errors import UniqueViolation
     from psycopg_pool import (
@@ -248,7 +246,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             binding_id, authority_digest, allowance
         )
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "SELECT authority_digest, allowance FROM cayu_budget_bindings WHERE binding_id = %s",
                 (binding_id,),
@@ -265,7 +263,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         binding_id = require_clean_nonblank(binding_id, "binding_id")
         authority_digest = require_clean_nonblank(authority_digest, "authority_digest")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -318,7 +316,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         )
         publication_id = require_clean_nonblank(publication_id, "publication_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -374,7 +372,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         """Reserve all ceilings in one PostgreSQL transaction."""
         members = prepare_batch(members)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     # Global lock order: set-amount locks first (sorted), then budget-limit
@@ -478,7 +476,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
 
     async def _learn_managed_amounts(self, limits: tuple[_EffectiveBudgetLimit, ...]) -> None:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     # The locks of ``reserve_batch``, in its order, so the two can't deadlock.
@@ -514,7 +512,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     ) -> Decimal:
         record = opening_spend_record(limit, window_start=window_start, amount=amount)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -573,7 +571,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             f"WHERE r.budget_limit_id = %s AND r.status = 'reconciled' {bound_sql} "
             "AND COALESCE(s.settlement_json->>'settlement_kind', '') != 'conservative'"
         )
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(query, params)
             row = await cur.fetchone()
             return Decimal("0") if row is None or row[0] is None else Decimal(row[0])
@@ -595,7 +593,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         self, application_name: str, limit_name: str
     ) -> StoredSetAmount | None:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             return await self._read_set_amount_in_cursor(cur, (application_name, limit_name))
 
     async def _write_set_amount(
@@ -609,7 +607,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     ) -> tuple[bool, StoredSetAmount | None]:
         key = (application_name, limit_name)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -705,7 +703,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
         durable_billing_identity = copy_billing_identity(billing_identity)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     for app_name, limit_name in _set_amount_lock_targets((limit,)):
@@ -831,7 +829,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             pg_support.to_utc(dispatched_at) if dispatched_at is not None else None
         )
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     records_by_id = {
@@ -899,7 +897,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         reason = require_clean_nonblank(reason, "reason")
         released_at = pg_support.to_utc(occurred_at) if occurred_at is not None else self._clock()
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     records_by_id = {
@@ -947,7 +945,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     async def heartbeat(self, *, reservation_id: str) -> bool:
         reservation_id = require_clean_nonblank(reservation_id, "reservation_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     record = await self._load_record(cur, reservation_id)
@@ -982,7 +980,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         actual_amount = _validate_amount(actual_amount, "actual_amount")
         reconciled_at = pg_support.to_utc(occurred_at) if occurred_at is not None else self._clock()
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     record = await self._reconcilable_record_for_update(cur, reservation_id)
@@ -1020,7 +1018,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         reason = require_clean_nonblank(reason, "reason")
         released_at = pg_support.to_utc(occurred_at) if occurred_at is not None else self._clock()
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     record = await self._releasable_record_for_update(cur, reservation_id)
@@ -1054,7 +1052,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         estimated_amount: Decimal | None,
     ) -> None:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 _KEEP_CHARGE_SQL,
                 (request_id, provider_name, counted_amount, estimated_amount, reservation_id),
@@ -1064,7 +1062,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         self, limit: _EffectiveBudgetLimit, select: str, order: str = ""
     ) -> list[Any]:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             now = self._clock() if self._clock_is_injected else await self._budget_database_now(cur)
             window_sql, params = _window_sql(*limit.window.bounds(now=now))
             await cur.execute(f"{select} {window_sql} {order}", [limit.budget_limit_id, *params])
@@ -1082,7 +1080,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         self, *, reservation_id: str, request_id: str, amount: Decimal, outcome: ChargeOutcome
     ) -> RequestChargeSettlement:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             read_at = await self._budget_database_now(cur)
             return await self._settle_charge(
                 cur, _SETTLE_CHARGE_SQL, (amount, outcome, read_at), reservation_id, request_id
@@ -1098,7 +1096,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         reason: str,
     ) -> RequestChargeSettlement:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             read_at = await self._budget_database_now(cur)
             values = (amount, read_at, settled_by, reason)
             return await self._settle_charge(
@@ -1150,7 +1148,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             f"AND {where} ORDER BY {position} LIMIT %s"
         )
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             now = await self._budget_database_now(cur)
             await cur.execute(cast("LiteralString", page), [*parameters, query.limit + 1])
@@ -1163,7 +1161,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT settlement_json, event_published
@@ -1181,7 +1179,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     ) -> BudgetReservationRecord | None:
         reservation_id = require_clean_nonblank(reservation_id, "reservation_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             try:
                 record = await self._load_record(cur, reservation_id, for_update=False)
             except KeyError:
@@ -1196,7 +1194,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         session_id = require_clean_nonblank(session_id, "session_id")
         after, limit = reservation_scan_bounds(after, limit)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             await cur.execute(
                 "SELECT reservation_id FROM cayu_budget_reservations "
@@ -1211,7 +1209,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     ) -> dict[tuple[str, str, str], _CountedReservations]:
         where, parameters = _key_filter(scope, key)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             # The first query pins the snapshot, so it and the time belong together.
             now = await self._budget_database_now(cur)
@@ -1266,7 +1264,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             ORDER BY created_at, reservation_id COLLATE "C"
             """
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             # The first query pins the snapshot, so it and the time belong together.
             now = await self._budget_database_now(cur)
@@ -1291,7 +1289,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         after = _copy_budget_settlement_cursor(after)
         limit = _validate_settlement_page_limit(limit)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             filters = ["NOT event_published"]
             parameters: list[object] = []
             if session_id is not None:
@@ -1333,7 +1331,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
         event_id = require_clean_nonblank(event_id, "event_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(

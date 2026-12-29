@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, LiteralString, NoReturn, cast
@@ -13,7 +13,6 @@ from uuid import uuid4
 
 from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.storage import _postgres_support as pg_support
-from cayu.storage._phase_timing import PostgresTimingScope
 
 try:
     from psycopg import sql
@@ -180,6 +179,24 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
             await self._reconcile_embedding_schema()
             self._embedding_schema_ready = True
 
+    @asynccontextmanager
+    async def _snapshot_connection(self) -> AsyncIterator[Any]:
+        """Acquire a connection ready for ``SET TRANSACTION`` and ``SET LOCAL`` snapshot queries.
+
+        A store-owned connection opens a transaction lazily on its first statement, and
+        ``read_only=True`` already opened a top-level transaction via ``SET TRANSACTION READ ONLY``,
+        where entering ``conn.transaction()`` would open a savepoint that rejects
+        ``SET TRANSACTION ISOLATION LEVEL``. Caller-supplied ``autocommit=True`` pools need an
+        explicit ``conn.transaction()`` block so snapshot isolation and ``SET LOCAL`` planner
+        settings take effect inside one top-level transaction.
+        """
+        async with self._connection() as conn:
+            if getattr(conn, "autocommit", False):
+                async with conn.transaction():
+                    yield conn
+            else:
+                yield conn
+
     @runtime_knowledge_operation("modify")
     async def process_embedding_changes(
         self,
@@ -219,7 +236,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
                     acknowledged_changes += 1
                     continue
                 async with (
-                    PostgresTimingScope(self._pool.connection()) as conn,
+                    self._connection() as conn,
                     conn.cursor() as cur,
                 ):
                     current = await self._load_entry(cur, claim.change.entry_id)
@@ -426,7 +443,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
             # Re-entering it would treat resource constraints as a caller override
             # of a store's bound default scope.
             await self._ensure_ready()
-            async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            async with self._snapshot_connection() as conn, conn.cursor() as cur:
                 await knowledge_postgres._begin_knowledge_read_snapshot(cur)
                 return await self._keyword_search_in_snapshot(
                     cur,
@@ -486,11 +503,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
         semantic_query_text = _semantic_query_text(query)
         query_vector = await self._embed_query(query, semantic_query_text)
         keyword_result: KnowledgeSearchResult | None = None
-        async with (
-            PostgresTimingScope(self._pool.connection()) as conn,
-            conn.transaction(),
-            conn.cursor() as cur,
-        ):
+        async with self._snapshot_connection() as conn, conn.cursor() as cur:
             await knowledge_postgres._begin_knowledge_read_snapshot(cur)
             coverage = await self._index_coverage_in_snapshot(
                 cur,
@@ -550,11 +563,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
     ) -> KnowledgeSearchResult | None:
         """Return a bounded result without a provider call when no vector is searchable."""
 
-        async with (
-            PostgresTimingScope(self._pool.connection()) as conn,
-            conn.transaction(),
-            conn.cursor() as cur,
-        ):
+        async with self._snapshot_connection() as conn, conn.cursor() as cur:
             await knowledge_postgres._begin_knowledge_read_snapshot(cur)
             coverage = await self._index_coverage_in_snapshot(
                 cur,
@@ -647,7 +656,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
 
     async def _reconcile_embedding_schema(self) -> None:
         mode = self._schema_mode
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     "SELECT pg_advisory_xact_lock(%s)", (_PGVECTOR_SCHEMA_ADVISORY_LOCK_KEY,)
@@ -1107,11 +1116,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope,
     ) -> tuple[list[tuple[str, str, float]], bool, int]:
-        async with (
-            PostgresTimingScope(self._pool.connection()) as conn,
-            conn.transaction(),
-            conn.cursor() as cur,
-        ):
+        async with self._snapshot_connection() as conn, conn.cursor() as cur:
             await knowledge_postgres._begin_knowledge_read_snapshot(cur)
             coverage = await self._index_coverage_in_snapshot(
                 cur,
@@ -1626,7 +1631,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
                 after.chunk_index,
                 after.chunk_id,
             ]
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 cast(
                     "LiteralString",
@@ -1686,7 +1691,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
             access_scope,
             entry_alias="e",
         )
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 cast(
                     "LiteralString",
@@ -2096,7 +2101,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
                     *access_params,
                 )
             )
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             # Keep the readiness pointer stable while accepting and activating
             # projection attempts. Readiness publication updates the same rows,
             # so this ordered row lock serializes a batch without adding a
@@ -2293,7 +2298,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
 
     async def _embedding_identity_exists(self, identity: KnowledgeEmbeddingIdentity) -> bool:
         identity_sha256 = _knowledge_embedding_identity_sha256(identity)
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT entry_id, entry_revision, chunk_id, projection_type,
@@ -2339,7 +2344,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
         return True
 
     async def _chunk_identity_is_current(self, identity: KnowledgeEmbeddingIdentity) -> bool:
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT c.text
@@ -2392,7 +2397,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
     ) -> tuple[int, bool]:
         if isinstance(limit, bool) or type(limit) is not int or limit < 0:
             raise ValueError("`limit` must be a nonnegative integer.")
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT DISTINCT embedding.identity_sha256
@@ -2449,7 +2454,7 @@ class PostgresEmbeddingKnowledgeStore(PostgresKnowledgeStore):
     ) -> tuple[int, bool]:
         if isinstance(limit, bool) or type(limit) is not int or limit < 0:
             raise ValueError("`limit` must be a nonnegative integer.")
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             if expected_deleted_revision is None:
                 await cur.execute(
                     """

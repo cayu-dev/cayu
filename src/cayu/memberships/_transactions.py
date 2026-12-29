@@ -26,6 +26,8 @@ def run_transaction(
     try:
         cursor = connection.cursor()
         try:
+            if commit:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             result = work(cursor)
         finally:
             cursor.close()

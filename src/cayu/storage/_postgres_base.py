@@ -7,7 +7,7 @@ import hmac
 import json
 import re
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
@@ -29,9 +29,9 @@ from cayu.storage._phase_timing import PostgresTimingScope
 from cayu.storage._read_lanes import ReadLane, current_read_lane
 
 try:
-    from psycopg import sql
+    from psycopg import IsolationLevel, sql
     from psycopg.errors import DeadlockDetected, DuplicateTable, UniqueViolation
-    from psycopg.pq import TransactionStatus
+    from psycopg.pq import PipelineStatus, TransactionStatus
     from psycopg_pool import AsyncConnectionPool
 except ModuleNotFoundError as exc:
     raise RuntimeError(
@@ -658,6 +658,87 @@ def bulk_connection_limit(max_size: int) -> int:
     return max(1, max_size // 4)
 
 
+def _can_restore_isolation(conn: Any) -> bool:
+    if conn.closed:
+        return False
+    info = conn.info
+    if info.transaction_status != TransactionStatus.IDLE:
+        return False
+    if getattr(info, "pipeline_status", PipelineStatus.OFF) != PipelineStatus.OFF:
+        return False
+    lock = getattr(conn, "lock", None)
+    return not (lock is not None and lock.locked())
+
+
+def _finish_pooled_connection(conn: Any) -> bool:
+    """Synchronously close the underlying libpq handle when available."""
+    finish = getattr(getattr(conn, "pgconn", None), "finish", None)
+    if callable(finish):
+        finish()
+        return True
+    return False
+
+
+async def _discard_pooled_connection(conn: Any) -> None:
+    """Physically close ``conn`` so the enclosing pool discards instead of reusing it.
+
+    ``AsyncConnection.close()`` on a ``close_returns=True`` pool calls ``putconn``
+    without finishing ``pgconn``; calling it inside ``pool.connection()`` would
+    double-return the connection and leak its mutated isolation level.
+    """
+    if conn.closed or _finish_pooled_connection(conn):
+        return
+    pool = getattr(conn, "_pool", None)
+    if not getattr(pool, "close_returns", False):
+        await conn.close()
+
+
+@asynccontextmanager
+async def checkout_read_committed_connection(pool: Any) -> AsyncIterator[Any]:
+    """Check out a pooled connection at READ COMMITTED and restore its prior level on return.
+
+    Setting ``isolation_level`` on an idle psycopg connection sends no extra query:
+    the driver emits ``BEGIN ISOLATION LEVEL READ COMMITTED`` on the first statement,
+    which stays safe behind transaction-pooled PgBouncer and still lets read paths
+    override to ``REPEATABLE READ``. Restoring the prior level after the transaction
+    settles keeps caller-supplied pools unmutated.
+    """
+    async with pool.connection() as conn:
+        set_isolation = getattr(conn, "set_isolation_level", None)
+        if set_isolation is None:
+            yield conn
+            return
+        prior_isolation = conn.isolation_level
+        changed = prior_isolation is not IsolationLevel.READ_COMMITTED
+        if changed:
+            await set_isolation(IsolationLevel.READ_COMMITTED)
+        unwinding_error: BaseException | None = None
+        try:
+            async with conn:
+                yield conn
+        except BaseException as exc:
+            unwinding_error = exc
+            raise
+        finally:
+            if changed and not conn.closed:
+                if isinstance(unwinding_error, asyncio.CancelledError):
+                    with suppress(Exception):
+                        _finish_pooled_connection(conn)
+                elif _can_restore_isolation(conn):
+                    try:
+                        await set_isolation(prior_isolation)
+                    except Exception:
+                        with suppress(Exception):
+                            await _discard_pooled_connection(conn)
+                    except BaseException:
+                        with suppress(Exception):
+                            _finish_pooled_connection(conn)
+                        raise
+                else:
+                    with suppress(Exception):
+                        await _discard_pooled_connection(conn)
+
+
 class _PostgresStoreBase:
     """Shared async connection-pool management for Postgres-backed stores.
 
@@ -669,6 +750,8 @@ class _PostgresStoreBase:
 
     _min_required_revision = _POSTGRES_MIN_REQUIRED_REVISION
     _supports_read_only = False
+    _read_only: bool = False
+    _bulk_connections: asyncio.Semaphore | None = None
 
     def __init__(
         self,
@@ -771,10 +854,11 @@ class _PostgresStoreBase:
         """Hold one of the store's bulk-lane connection slots when the read is bulk."""
 
         held = _held_bulk_connection_slots.get()
-        if current_read_lane() is not ReadLane.BULK or id(self) in held:
+        bulk_connections = getattr(self, "_bulk_connections", None)
+        if current_read_lane() is not ReadLane.BULK or id(self) in held or bulk_connections is None:
             yield
             return
-        async with self._bulk_connections:
+        async with bulk_connections:
             token = _held_bulk_connection_slots.set(held | {id(self)})
             try:
                 yield
@@ -782,12 +866,17 @@ class _PostgresStoreBase:
                 _held_bulk_connection_slots.reset(token)
 
     @asynccontextmanager
+    async def _checkout_connection(self) -> AsyncIterator[Any]:
+        async with checkout_read_committed_connection(self._pool) as conn:
+            yield conn
+
+    @asynccontextmanager
     async def _connection(self) -> AsyncIterator[Any]:
         async with (
             self._bulk_lane_slot(),
-            PostgresTimingScope(self._pool.connection()) as conn,
+            PostgresTimingScope(self._checkout_connection()) as conn,
         ):
-            if self._read_only:
+            if getattr(self, "_read_only", False):
                 # Keep the guard in the same transaction as the store operation.
                 # Session defaults are not stable behind transaction-pooled PgBouncer.
                 await conn.execute("SET TRANSACTION READ ONLY")
@@ -806,15 +895,30 @@ class _PostgresStoreBase:
         ):
             autocommit = conn.autocommit
             await conn.set_autocommit(True)
+            cancelled = False
             try:
                 yield conn
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             finally:
-                if conn.info.transaction_status == TransactionStatus.IDLE:
-                    await conn.set_autocommit(autocommit)
-                else:
-                    # The statement did not finish (a failed cancel, say). Close the
-                    # connection rather than return it to the pool in autocommit mode.
-                    await conn.close()
+                if not conn.closed:
+                    if cancelled:
+                        with suppress(Exception):
+                            _finish_pooled_connection(conn)
+                    elif _can_restore_isolation(conn):
+                        try:
+                            await conn.set_autocommit(autocommit)
+                        except Exception:
+                            with suppress(Exception):
+                                await _discard_pooled_connection(conn)
+                        except BaseException:
+                            with suppress(Exception):
+                                _finish_pooled_connection(conn)
+                            raise
+                    else:
+                        with suppress(Exception):
+                            await _discard_pooled_connection(conn)
 
     @asynccontextmanager
     async def _ready_connection(self) -> AsyncIterator[Any]:
@@ -931,7 +1035,7 @@ class _PostgresStoreBase:
             )
             async with (
                 lock_retry.transaction(),
-                PostgresTimingScope(self._pool.connection()) as conn,
+                PostgresTimingScope(self._checkout_connection()) as conn,
             ):
                 async with conn.cursor() as cur:
                     await _acquire_schema_transaction_lock(conn, cur)
@@ -1325,7 +1429,10 @@ class _PostgresStoreBase:
             # Record the revision only after every non-transactional object is
             # valid. A competing migrator may have recorded it while this process
             # built or waited for the same index, so re-read under the xact lock.
-            async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            async with (
+                PostgresTimingScope(self._checkout_connection()) as conn,
+                conn.cursor() as cur,
+            ):
                 await _acquire_schema_transaction_lock(conn, cur)
                 await self._preflight_migration_authority(cur)
                 state = await self._read_schema_state(cur)
@@ -1436,7 +1543,10 @@ class _PostgresStoreBase:
     ) -> None:
         after_session_id: str | None = None
         while True:
-            async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            async with (
+                PostgresTimingScope(self._checkout_connection()) as conn,
+                conn.cursor() as cur,
+            ):
                 await cur.execute(
                     cast("LiteralString", batch_sql),
                     (after_session_id, after_session_id),
@@ -1464,7 +1574,10 @@ class _PostgresStoreBase:
     ) -> None:
         after_sequence = 0
         while True:
-            async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            async with (
+                PostgresTimingScope(self._checkout_connection()) as conn,
+                conn.cursor() as cur,
+            ):
                 await cur.execute(cast("LiteralString", batch_sql), (after_sequence,))
                 updated = await cur.fetchall()
                 if updated:

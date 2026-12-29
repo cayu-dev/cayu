@@ -40,7 +40,6 @@ from cayu.sessions.records import EventRecord
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
-from cayu.storage._phase_timing import PostgresTimingScope
 from cayu.storage._postgres_unreturned_claims import limit_row_lock_wait
 
 
@@ -58,7 +57,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
     async def load_state(self, watcher_name: str) -> EventWatcherState:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT
@@ -87,7 +86,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
     async def register_watcher(self, watcher_name: str, query: EventQuery) -> None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             now = await self._watcher_database_now(cur)
             state = await self._load_watcher_state_for_update(cur, watcher_name, now=now)
             queries = with_event_watcher_query(state.queries, query, now=now)
@@ -100,7 +99,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
 
     async def list_watchers(self) -> list[EventWatcherState]:
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT
@@ -125,7 +124,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
     async def forget_watcher(self, watcher_name: str) -> bool:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT delivery_status, lease_expires_at
@@ -165,7 +164,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
     ) -> EventWatcherQuery | None:
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT delivery_status, lease_expires_at, queries_json
@@ -253,7 +252,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         from psycopg.errors import LockNotAvailable
 
         claim, before = lost.claim, lost.before
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await limit_row_lock_wait(conn, claim.lease_expires_at, wait=wait)
             try:
                 # A watcher's first claim also inserts its row. Inserting it here waits for that.
@@ -323,7 +322,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         before it is committed."""
 
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             state = await self._load_watcher_state_for_update(
                 cur, watcher_name, now=await self._watcher_database_now(cur)
             )
@@ -350,7 +349,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
     ) -> EventWatcherClaim:
         claim = copy_event_watcher_claim(claim)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             state = await self._load_watcher_state_for_update(
                 cur, claim.watcher_name, now=await self._watcher_database_now(cur)
             )
@@ -390,7 +389,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
     ) -> EventWatcherDelivery:
         claim = copy_event_watcher_claim(claim)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             state = await self._load_watcher_state_for_update(
                 cur, claim.watcher_name, now=await self._watcher_database_now(cur)
             )
@@ -444,7 +443,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         limit = _validate_dead_letter_limit(limit)
         await self._ensure_ready()
         clause = "" if include_resolved else "AND resolved_at IS NULL"
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 f"""
                 SELECT
@@ -475,7 +474,7 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         event_sequence = _validate_event_sequence(event_sequence)
         await self._ensure_ready()
         now = datetime.now(UTC)
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT

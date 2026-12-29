@@ -952,7 +952,7 @@ def test_postgres_cancelled_mutation_closes_exact_connection_before_return(
         assert caller.cancelled()
         assert caller.cancelling() == 2
         assert connection.closed is True
-        assert connection.executed == ["SET TRANSACTION ISOLATION LEVEL READ COMMITTED"]
+        assert connection.executed == []
         assert connection.commit_count == 0
         assert connection.rollback_count == 1
         assert not any(

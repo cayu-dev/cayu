@@ -159,6 +159,7 @@ class PostgresTaskOutbox(TaskOutbox):
 
         query = sql.SQL("DELETE FROM {} WHERE id = ANY(%s)").format(sql.Identifier(*self._parts))
         async with await psycopg.AsyncConnection.connect(self._dsn) as conn:
+            await conn.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
             await conn.execute(query, (list(ids),))
 
 

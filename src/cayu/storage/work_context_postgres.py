@@ -184,7 +184,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
 
     @asynccontextmanager
     async def _mutation_cursor(self) -> AsyncIterator[Any]:
-        async with PostgresTimingScope(self._pool.connection(), raw=True) as conn:
+        async with PostgresTimingScope(self._checkout_connection(), raw=True) as conn:
             _require_quiescent_postgres_mutation_connection(
                 conn,
                 boundary_name="work-context",
@@ -307,7 +307,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
         if revision is not None:
             _positive_revision(revision, "revision")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             context = await self._load_context(cur, task_id, revision=revision)
             return None if context is None else copy_agent_work_context(context)
 
@@ -317,7 +317,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
     ) -> AgentWorkContextPublicationReceipt | None:
         operation_id = _bounded_identity(operation_id, "operation_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             receipt = await self._load_publication(cur, operation_id)
             return None if receipt is None else copy_agent_work_context_publication_receipt(receipt)
 
@@ -383,7 +383,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
         if revision is not None:
             _positive_revision(revision, "revision")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             checkpoint = await self._load_checkpoint(cur, key, revision=revision)
             return None if checkpoint is None else copy_agent_recall_checkpoint(checkpoint)
 
@@ -488,7 +488,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
     ) -> AgentRecallDeliveryRecord | None:
         delivery_id = _bounded_identity(delivery_id, "delivery_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             record = await self._load_delivery(cur, delivery_id)
             return None if record is None else copy_agent_recall_delivery_record(record)
 
@@ -943,7 +943,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
         if revision is not None:
             _positive_revision(revision, "revision")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             subscription = await self._load_subscription(
                 cur,
                 subscription_id,
@@ -1341,7 +1341,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
     ) -> AgentRecallSubscriptionEvaluation | None:
         evaluation_id = _bounded_identity(evaluation_id, "evaluation_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             evaluation = await self._load_subscription_evaluation(cur, evaluation_id)
             return (
                 None
@@ -1465,7 +1465,7 @@ class PostgresAgentWorkContextStore(postgres_base._PostgresStoreBase, AgentWorkC
     ) -> AgentRecallSubscriptionWake | None:
         wake_id = _bounded_identity(wake_id, "wake_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             wake = await self._load_subscription_wake(cur, wake_id)
             return None if wake is None else copy_agent_recall_subscription_wake(wake)
 

@@ -1115,12 +1115,11 @@ class PostgresSessionStore(
     async def _checked_write_connection(self) -> AsyncIterator[Any]:
         """A connection for one single-statement write, checked as `_ensure_ready` checks.
 
-        On an autocommit connection, the write's first statement is pipelined
-        after a check that fails on the server when the alias configuration is
-        stale, in the same implicit transaction (see `ServerCheckedConnection`):
-        one round trip instead of BEGIN, the write and COMMIT. Each later
-        statement is its own transaction, so only the first may write. A
-        read-only store keeps its transactional guard.
+        On an autocommit connection, ``BEGIN ISOLATION LEVEL READ COMMITTED``,
+        the optional server-side alias check, the write's first statement, and
+        ``COMMIT`` are pipelined in one round trip (see `ServerCheckedConnection`).
+        Each later statement is its own transaction, so only the first may write.
+        A read-only store keeps its transactional guard.
         """
 
         if self._read_only:
@@ -1133,7 +1132,7 @@ class PostgresSessionStore(
         )
         async with self._autocommit_connection() as conn:
             if check is None:
-                yield conn
+                yield alias_checks.ServerCheckedConnection(conn)
                 return
             query, parameters = check
             yield alias_checks.ServerCheckedConnection(

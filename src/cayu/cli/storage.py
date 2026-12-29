@@ -1344,6 +1344,7 @@ def _migrate_postgres(args: argparse.Namespace) -> int:
             await psycopg.AsyncConnection.connect(args.postgres) as conn,
             conn.cursor() as cur,
         ):
+            await conn.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
             state = await postgres_base.read_schema_state(cur)
             planned = await _preflight_postgres_migration(cur, state, codec, args)
             return state, planned, await _postgres_input_empty(cur, state)
@@ -1483,6 +1484,7 @@ def _migrate_postgres(args: argparse.Namespace) -> int:
             await psycopg.AsyncConnection.connect(args.postgres) as conn,
             conn.cursor() as cur,
         ):
+            await conn.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
             await postgres_base.discard_pending_migration_receipt(cur, operation_sha256)
             await conn.commit()
 

@@ -33,6 +33,7 @@ from cayu.runtime.work_attempt_lifecycle import (
 )
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage._phase_timing import PostgresTimingScope, timed_postgres_connection
+from cayu.storage._postgres_base import checkout_read_committed_connection
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._lifecycle import (
     _ensure_exact_owned_active_task_lease,
@@ -434,13 +435,10 @@ class PostgresMutationMixin:
         connection: Any | None = None
         try:
             async with PostgresTimingScope(
-                self._pool.connection(), raw=True
+                checkout_read_committed_connection(self._pool), raw=True
             ) as checked_out_connection:
                 connection = checked_out_connection
                 connection_owner.acquire(connection)
-                # Key admission rechecks require a fresh statement snapshot,
-                # including behind transaction pools and nondefault DB roles.
-                await connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if getattr(self, "_read_only", False):
                     await connection.execute("SET TRANSACTION READ ONLY")
                 yield timed_postgres_connection(connection)
@@ -506,6 +504,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
         _clock_is_injected: bool
         _clock: Callable[[], datetime]
 
+        def _connection(self) -> Any: ...
         async def _ensure_ready(self) -> None: ...
 
         async def _claim_concurrency_key(self, cur: Any, task: Task) -> bool: ...
@@ -1208,7 +1207,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
         if copied is None:
             raise TypeError("reference must be a WorkContractRef.")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             contract = await self._load_work_contract_row(cur, copied)
             return None if contract is None else copy_work_contract(contract)
 
@@ -1218,7 +1217,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> Task | None:
         session_id = require_clean_nonblank(session_id, "session_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "SELECT authority_kind FROM cayu_task_session_execution_authority "
                 "WHERE session_id = %s",
@@ -1255,7 +1254,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     async def require_unretired_task_session(self, session_id: str) -> None:
         session_id = require_clean_nonblank(session_id, "session_id")
         await self._ensure_ready()
-        async with self._pool.connection() as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await self._raise_if_retired_task_session(cur, session_id)
 
     async def admit_ordinary_session_cleanup(self, session_id: str) -> None:
@@ -1816,7 +1815,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> WorkAttemptAdmission | None:
         admission_id = require_clean_nonblank(admission_id, "admission_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             admission = await self._load_work_attempt_admission_row(cur, admission_id)
             return None if admission is None else admission.model_copy(deep=True)
 
@@ -1826,7 +1825,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> WorkAttemptExecutionClaim | None:
         claim_id = require_clean_nonblank(claim_id, "claim_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             claim = await self._load_work_attempt_execution_claim_row(cur, claim_id)
             return None if claim is None else claim.model_copy(deep=True)
 
@@ -1836,7 +1835,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> WorkAttemptAdmission | None:
         task_id = require_clean_nonblank(task_id, "task_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             return await self._load_latest_work_attempt_admission(cur, task_id)
 
     async def _load_latest_work_attempt_admission(
@@ -1891,7 +1890,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> WorkAttemptLifecycleReceipt | None:
         admission_id = require_clean_nonblank(admission_id, "admission_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             return await self._load_work_attempt_lifecycle_receipt(cur, admission_id)
 
     async def enter_work_attempt_execution(
@@ -1979,7 +1978,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> WorkAttemptPreparationHoldReceipt | None:
         hold_id = validate_work_completion_idempotency_key(hold_id)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             return await self._load_work_attempt_preparation_hold(cur, hold_id)
 
     async def hold_work_attempt_preparation(
@@ -2044,7 +2043,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
             params.append(after)
         params.append(limit)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "SELECT admission.admission_id FROM cayu_work_attempt_admissions AS admission "
                 "JOIN (SELECT id FROM cayu_tasks WHERE "
@@ -2644,7 +2643,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     async def load_work_attempt(self, attempt_id: str) -> WorkAttempt | None:
         attempt_id = require_clean_nonblank(attempt_id, "attempt_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             attempt = await self._load_attempt_row(cur, attempt_id)
             return None if attempt is None else attempt.model_copy(deep=True)
 
@@ -2890,7 +2889,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     async def load_completion_proposal(self, proposal_id: str) -> CompletionProposal | None:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             proposal = await self._load_proposal_row(cur, proposal_id)
             return None if proposal is None else proposal.model_copy(deep=True)
 
@@ -2899,7 +2898,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> CompletionProposal | None:
         attempt_id = require_clean_nonblank(attempt_id, "attempt_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "SELECT proposal_id FROM cayu_completion_proposals WHERE attempt_id = %s",
                 (attempt_id,),
@@ -3014,7 +3013,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> CompletionVerifierProfileRecord | None:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             profile = await self._load_verifier_profile_row(cur, proposal_id)
             return None if profile is None else copy_completion_verifier_profile_record(profile)
 
@@ -3024,7 +3023,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> CompletionVerifierProfileRecord | None:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             proposal = await self._load_proposal_row(cur, proposal_id)
             if proposal is None:
                 raise KeyError(f"Completion proposal not found: {proposal_id}")
@@ -3186,7 +3185,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> CompletionVerificationClaim | None:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             claim = await self._load_current_claim(cur, proposal_id)
             return None if claim is None else claim.model_copy(deep=True)
 
@@ -3419,7 +3418,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> CompletionDecision | None:
         decision_id = require_clean_nonblank(decision_id, "decision_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             decision = await self._load_decision_row(cur, decision_id)
             return None if decision is None else decision.model_copy(deep=True)
 
@@ -3429,7 +3428,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> CompletionDecision | None:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             decision = await self._load_decision_for_proposal(cur, proposal_id)
             return None if decision is None else decision.model_copy(deep=True)
 
@@ -3606,7 +3605,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> tuple[CompletionVerifierDispatch, ...]:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             return await self._list_verifier_dispatch_rows(cur, proposal_id)
 
     @staticmethod
@@ -3764,7 +3763,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
     ) -> tuple[CompletionEvaluationRun, ...]:
         proposal_id = require_clean_nonblank(proposal_id, "proposal_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             return await self._list_evaluation_run_rows(cur, proposal_id)
 
     async def apply_completion_decision(
@@ -3913,7 +3912,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
         task_id = require_clean_nonblank(task_id, "task_id")
         idempotency_key = validate_work_completion_idempotency_key(idempotency_key)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             receipt = await self._load_application_receipt(
                 cur,
                 task_id,

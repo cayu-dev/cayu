@@ -16,7 +16,9 @@ is verified.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from typing import Any
 
 from cayu.storage._phase_timing import timed_postgres_connection
@@ -68,42 +70,58 @@ class AliasCheckedConnection:
 
 
 class ServerCheckedConnection(AliasCheckedConnection):
-    """An autocommit connection whose first statement follows a server-side alias check.
+    """An autocommit connection whose first statement runs in a pipelined READ COMMITTED transaction.
 
-    The check statement raises on the server when the alias configuration is
-    stale (schema revision 140), and it shares one pipeline, so one implicit
-    transaction, with the first statement after it. A write there never runs for
-    a stale worker, so a single-statement write is one round trip instead of
-    three (BEGIN, the write with its check, COMMIT). ``failure`` turns the
-    check's error into the store's own.
+    When an alias check is configured, it runs before the first statement and
+    raises on the server when the alias configuration is stale (schema revision
+    140), so a stale write never runs. ``BEGIN ISOLATION LEVEL READ COMMITTED``,
+    the optional check, the first statement, and ``COMMIT`` share one pipeline
+    round trip instead of three (BEGIN, the write with its check, COMMIT).
+    ``failure`` turns the check's error into the store's own.
     """
 
     def __init__(
         self,
         connection: Any,
         *,
-        query: str,
-        parameters: Any,
-        failure: Callable[[BaseException], BaseException | None],
+        query: str | None = None,
+        parameters: Any = None,
+        failure: Callable[[BaseException], BaseException | None] | None = None,
     ) -> None:
         self._connection = connection
-        self._check = (query, parameters)
+        self._check = None if query is None else (query, parameters)
         self._failure = failure
         self._pending = True
 
     async def _run_first(self, statements: Sequence[Callable[[], Awaitable[Any]]]) -> None:
+        if self._check is None and not statements:
+            self._pending = False
+            return
         try:
             async with self._connection.cursor() as checker, self._connection.pipeline():
+                await checker.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 # Before the statements, so a write among them never runs.
-                await checker.execute(*self._check)
+                if self._check is not None:
+                    await checker.execute(*self._check)
                 for statement in statements:
                     await statement()
-        except Exception as error:
-            failure = self._failure(error)
-            if failure is not None:
-                raise failure from None
+                await checker.execute("COMMIT")
+        except BaseException as error:
+            if not isinstance(error, asyncio.CancelledError) and _can_rollback(self._connection):
+                with suppress(Exception):
+                    await self._connection.rollback()
+            if isinstance(error, Exception) and self._failure is not None:
+                failure = self._failure(error)
+                if failure is not None:
+                    raise failure from None
             raise
         self._pending = False
+
+    async def _run_check_alone(self) -> None:
+        raise RuntimeError(
+            "ServerCheckedConnection only supports single-statement pipelined execution; "
+            "named cursors and executemany() are not supported."
+        )
 
 
 class AliasCheckedCursor:
@@ -168,6 +186,20 @@ async def execute_pipelined(statements: Sequence[Statement]) -> None:
     async with timed_postgres_connection(first.connection).pipeline():
         for run in runs:
             await run()
+
+
+def _can_rollback(connection: Any) -> bool:
+    if getattr(connection, "closed", False):
+        return False
+    info = getattr(connection, "info", None)
+    if info is None:
+        return False
+    from psycopg.pq import PipelineStatus, TransactionStatus
+
+    status = getattr(info, "transaction_status", None)
+    if status not in (TransactionStatus.INTRANS, TransactionStatus.INERROR):
+        return False
+    return getattr(info, "pipeline_status", PipelineStatus.OFF) == PipelineStatus.OFF
 
 
 def _is_transaction_setting(query: Any) -> bool:

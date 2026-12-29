@@ -898,7 +898,7 @@ def test_postgres_sees_the_last_commit_under_a_stronger_session_default(
         try:
             await _seed(store, "elsewhere", _OTHER, labels={"module": "setup"})
             async with store._connection() as conn:
-                shown = await (await conn.execute("SHOW transaction_isolation")).fetchone()
+                shown = await (await conn.execute("SHOW default_transaction_isolation")).fetchone()
             assert shown == (level,)
             note = KnowledgeEntry(id="held", text=_FACT, labels=_LABELS)
             [check] = note_checks(KnowledgeNoteRules(similar=_SIMILAR), note, None, now=_AT)
