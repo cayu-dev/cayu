@@ -1,5 +1,152 @@
 # Release notes
 
+## v0.37.0
+
+Upgrade: Stop every 0.36.0 process, then run `cayu storage migrate` (revision 183
+to 194, compatibility floor still 161). On SQLite this is a must: what a process
+still running writes after the migration is lost. On PostgreSQL workers can be
+replaced one after another if no 0.37.0 process queues a turn before the last
+0.36.0 worker is gone. First let running sessions and interrupted closes finish,
+and finish sessions with `budget_limits` on their request. Also finish waiting
+sessions under a managed spending ceiling, with built-in connector tools, or of
+an agent on a model slot that compacts its context: they can be refused with
+`ExecutionProfileMismatchError` until an `ExecutionProfilePolicy` adopts them.
+A deploy can be rolled back to 0.36.0 by redeploying it; read Rolling back first.
+Server contract stays 95 and app manifest schema stays 20.
+
+### Breaking changes
+
+Sessions and approvals:
+
+- Approved calls whose process died now run by themselves when a server or
+  worker starts. Turn it off with `ServerLifecycleConfig(finish_stored_approvals=False)`
+  on the server. For `cayu worker`, only
+  `--orphaned-session-reconcile-interval-seconds off` does, which also stops its
+  recovery of lost sessions.
+- A lost session whose final answer was already stored ends `completed`, not
+  `interrupted`, and `run_once(attempts=N)` returns that answer.
+- `resume`, decisions and answers raise `SessionRunEnding` while the last run is
+  still finishing (try again shortly), and `SessionOwesFiles` when its files
+  weren't saved: recover the session, or give them up with
+  `cayu session discard-sandbox`.
+- `close_session` leaves forks open, also closes sessions below finished
+  children, and is refused when one of those can't be closed or a task that the
+  session waits in can't be found.
+- When Claude Code or Codex stops waiting for a tool, its open approval closes.
+- Invalid tool arguments from a model give a `tool.call.blocked` event, not a
+  failed run.
+- `StructuredOutputSpec` refuses a `$ref` outside the schema: inline it.
+- The HTTP event and transcript routes mask text that looks like a credential.
+- `load_terminal_session_evidence` refuses SQLite sessions with pruned events.
+
+Budgets:
+
+- `GatewayProvider` repeats a request once when its outcome is unknown, which can
+  be charged twice. `RetryPolicy(retry_on_connection_error=False)` prevents it.
+- Under a managed ceiling each call first holds the most it can cost: give the
+  agent an output cap, or raise a low ceiling. `app.budget_policy` no longer
+  shows ceilings.
+- A call that breaks off mid-answer counts as unpriced, and stops a limit with
+  `action="interrupt"` and no reservation unless `allow_unpriced=True`.
+- Tools' own model calls are priced at the model that answered: add its price.
+- Forks and sessions under a reserved cap refuse `mcp_servers`, `container`,
+  `web_search_options` and `plugins` as provider options.
+- Compaction uses the session's model. `ModelCompactor(pin_model=True)` keeps the
+  agent's own.
+
+Workspaces and tasks:
+
+- `SyncBinding` refuses a folder another session still has (`WorkspaceInUse`):
+  give concurrent sessions their own.
+- `[...]` in workspace patterns no longer matches `/`.
+- `LocalRunner.close()` stops running commands (`RunnerClosedError`).
+- File tools report a refusal's code in `structured["error"]`, not `["reason"]`.
+- A dispatch that no worker can run stays `pending` with a `status_reason`, and
+  `app.dispatch` refuses what the sending app couldn't run itself.
+- A `restartable=True` task whose worker loses its lease goes back to `pending`.
+- Skipped and paused series runs end `cancelled`, not `completed`.
+- Retiring or cancelling an external wait leaves its session `interrupted`, not
+  `failed`; `ExternalWaitHost.service_row()` raises for a turn without budget.
+- `PostgresTaskStore(read_only=True)` refuses every write.
+- The PostgreSQL stores need `psycopg_pool` 3.3.4 or newer: raise an older pin.
+- A Cloud-connected worker waits for its settings before it starts work.
+- `cayu check` names more components without an `execution_profile_identity`, and
+  `--deploy` needs an editable install.
+
+Knowledge:
+
+- `KnowledgeMaintenancePlanningConfig` sets no limits of its own any more, and
+  `MAX_KNOWLEDGE_MAINTENANCE_MODEL_CALLS`, `_COST_MICRO_USD`,
+  `_PLANNING_TIMEOUT_SECONDS` and `MAX_KNOWLEDGE_CHECKS_PER_USE` are gone.
+- Rejecting a published merge archives its replacement.
+- `propose_knowledge_edit` needs the entry exactly as it was read, and
+  `knowledge_correction_proposed` and `pending_knowledge_correction` take entries.
+- `unchecked="withhold"` also withholds an entry with an open flag.
+
+Custom stores and workspaces need new arguments:
+
+- `KnowledgeStore`: `expected_sha256` on `append_entry_revision`,
+  `publish_entry_revision` and `delete_entry`; `every_status`, `namespace` and
+  `labels` on `delete_entry`, `read_removals` and `read_maintenance_erasures`.
+- `NoticeStore.raise_notice`: `reopen_if_changed`. `TaskStore.release_task`:
+  `status_reason`. `SessionStore.retire_continuation`: `events`.
+- `Workspace.find_write_obstacle`: `absent`, `conditional_writes`,
+  `conditional_deletes` and `git_modes`.
+
+### Added
+
+- `ToolPolicyDecision.HOLD`: a call waits for approval while the conversation
+  goes on.
+- `keep_in` and `keep_on_stop` keep a coding CLI running when its worker dies or
+  stops, and `continue_kept_runs` goes on with it. `keep=True` on
+  `docker_agent_launch` and `runner_agent_launch` keeps it running inside its
+  sandbox when the controller is replaced.
+- `cayu budget` changes a self-hosted app's amounts while work runs, and records
+  what a call was charged when nobody knew.
+- `@tool(effect=...)` turns a typed function into a tool.
+- `cayu session discard-sandbox` gives up files a lost sandbox still owes.
+- `NativeBinding(exclusive_writes=True)`: one session at a time writes to a local
+  folder.
+- `cayu knowledge delete --hard` and `cayu inbox delete-notices` erase for good.
+- `KnowledgeConsolidation` proposes merges of kept notes, decided in the inbox.
+- `replay_after_worker_loss=True` repeats an approved idempotent call once after
+  its worker died, and `Tool.planned_runs` shows a call's inner runs for approval.
+- `web_page_text`, `fetch_hops`, `npm_packages` and `setup_files` for pages,
+  redirects, private npm packages and offline installs.
+
+### Fixed
+
+- Files of a killed worker are saved before its sandbox goes, and late copy-backs
+  no longer overwrite or delete newer files.
+- Many cases where a lost worker or a cut-off close left a session or task stuck.
+- Expired, stopped or cancelled work no longer starts.
+- Parallel calls and Codex runs can't pass a spending limit together.
+- Unkeyed Gateway requests aren't sent again when that could bill them twice.
+- Checking structured output no longer fetches schemas over the network.
+- `--output` can't overwrite the Cloud login or a command's own database.
+- PostgreSQL works with any default isolation level.
+
+### Known issues
+
+- The knowledge routes answer 404 for an entry id with a slash.
+
+### Rolling back
+
+0.36.0 works on a migrated database, but its `cayu storage status` and
+`cayu storage migrate` fail there: leave them out of that deploy. Before going
+back, on 0.37.0:
+
+- Let queued turns, running sessions, closes, kept coding CLI runs, sessions with
+  `budget_limits` on their request and `run_once(attempts=N)` jobs with a
+  copied-back workspace finish.
+- Decide approvals that use `replay_after_worker_loss`, list planned runs or hold
+  invalid arguments, and held calls.
+- End external waits with `on_timeout="leave"`, and set task series with
+  `skipped_times="shift"` back to `"drop"`.
+- Delete the closed sessions you want gone: 0.36.0 can't delete them.
+- Remove 0.37.0 options from your code. 0.36.0 ignores budget amounts set at run
+  time and workspace claims.
+
 ## v0.36.0
 
 Upgrade: Run `cayu storage migrate`: storage moves from revision 175 to 183,
