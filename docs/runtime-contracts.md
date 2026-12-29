@@ -19770,9 +19770,9 @@ changing a store identity does not migrate existing references or claims.
 across processes with file locks in the temporary directory. Those locks
 exclude only processes that share one kernel and one temporary directory, such
 as the processes of one machine or container. Machines, pods or containers that
-mount the same root on a shared volume don't see each other's locks, so the
-closure-claim contract below doesn't hold between them; use a store whose
-exclusion spans machines, such as `S3ArtifactStore`, there. `cayu check
+mount the same root on a shared volume need a
+[shared artifact lock](shared-artifact-lock.md) with a stable store ID
+or a store whose exclusion spans machines, such as `S3ArtifactStore`. `cayu check
 --deploy` reports a `LocalArtifactStore` that a Cayu Cloud manifest would share
 this way (`cayu guide diagnostics#local-artifact-store-across-machines`).
 
@@ -24192,7 +24192,7 @@ under the artifact lock, including after reopening; missing metadata at the
 original path alone is not proof of completed deletion. Symlinked staging is
 rejected, and removal is directory-synchronized before success.
 The local lock excludes only processes that share one kernel and one temporary
-directory, so local claims hold only between processes on one machine.
+directory. Cross-machine local claims require the shared lock above.
 S3 uses conditional writes for session reservations and
 claim publication, and retains immutable artifact-owner records to prevent ID
 reuse under another owner. These records are retained ownership evidence, not

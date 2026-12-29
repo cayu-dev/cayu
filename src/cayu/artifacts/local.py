@@ -16,6 +16,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import copy_context
+from functools import partial
 from itertools import islice
 from os import PathLike
 from pathlib import Path
@@ -70,6 +71,7 @@ from cayu.artifacts.base import (
     _require_matching_artifact,
     artifact_count_session_ids,
 )
+from cayu.artifacts.locking import ArtifactLock
 from cayu.artifacts.settlement import (
     ArtifactWriteSettlementFailureCode,
     ArtifactWriteSettlementPhase,
@@ -145,14 +147,23 @@ class LocalArtifactStore(ArtifactStore):
     temporary directory, such as the processes of one machine or container. Two
     machines, pods or containers that mount the same root on a shared volume each
     have their own temporary directory and don't see each other's locks, so the
-    closure-claim contract doesn't hold between them: keep such deployments on a
-    store whose exclusion spans machines, such as ``S3ArtifactStore``.
+    closure-claim contract requires an explicit store ID and a shared lock
+    or a store whose exclusion spans machines, such as ``S3ArtifactStore``.
     """
 
     # Public diagnostic metadata; subclasses changing backend must override it.
     storage_kind: ClassVar[Literal["local_disk", "s3", "unknown"]] = "local_disk"
 
-    def __init__(self, root: str | Path, *, store_id: str | None = None) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        store_id: str | None = None,
+        shared_lock: ArtifactLock | None = None,
+    ) -> None:
+        if shared_lock is not None and store_id is None:
+            raise ValueError("A shared artifact lock requires an explicit store_id.")
+        self.shared_lock = shared_lock
         if not isinstance(root, str | PathLike):
             raise TypeError("LocalArtifactStore root must be a string or Path.")
         root_path = Path(root).expanduser().resolve()
@@ -194,6 +205,58 @@ class LocalArtifactStore(ArtifactStore):
         self._write_registry = _ArtifactWriteRegistry()
 
     artifact_access_version = 1
+
+    def ownership_fingerprint(self) -> str:
+        """Digest unfiltered metadata, pin names and closure fences for the shared lock."""
+        from cayu.artifacts._local_closure import metadata_digest
+
+        digest = hashlib.sha256()
+        with _open_store_root(self.root, self._root_identity) as root_fd:
+            if root_fd is None:
+                raise ArtifactStoreUnavailableError("Shared artifacts require directory handles.")
+            for name in sorted(os.listdir(root_fd)):
+                path = self.root / name
+                if _ARTIFACT_ID_PATTERN.fullmatch(name):
+                    with _open_artifact_directory(path, parent_fd=root_fd) as (fd, identity):
+                        assert fd is not None
+                        metadata = _load_metadata_from_directory(path, fd, identity)
+                        pins = sorted(one for one in os.listdir(fd) if one.startswith("pin_"))
+                        digest.update(json.dumps([name, metadata_digest(metadata), pins]).encode())
+                elif name.startswith(".cayu-closure-delete-"):
+                    digest.update(json.dumps(["closure-delete", name]).encode())
+                elif name.startswith(".cayu-closure-") and name.endswith(".json"):
+                    digest.update(name.encode())
+                    fd = _open_artifact_file(
+                        root_fd,
+                        self.root,
+                        self._root_identity,
+                        name,
+                        missing_message="Missing closure fence",
+                    )
+                    with os.fdopen(fd, "rb") as stream:
+                        digest.update(hashlib.file_digest(stream, "sha256").digest())
+        return digest.hexdigest()
+
+    def _coordinated(
+        self, operation: Callable[..., Any], *, publication: bool = False
+    ) -> Callable[..., Any]:
+        if self.shared_lock is None:
+            return operation
+        return partial(self._under_shared_lock, operation, publication)
+
+    def _under_shared_lock(
+        self, operation: Callable[..., Any], publication: bool, *args: Any, **kwargs: Any
+    ) -> Any:
+        assert self.shared_lock is not None
+        entered = False
+        try:
+            with self.shared_lock.hold(self.id, self.ownership_fingerprint):
+                entered = True
+                return operation(*args, **kwargs)
+        except BaseException as exc:
+            if publication and not entered:
+                raise _AbsentLocalArtifactError(exc) from exc
+            raise
 
     @runtime_artifact_operation("create")
     async def put_bytes(
@@ -248,7 +311,7 @@ class LocalArtifactStore(ArtifactStore):
             operation_name="Local artifact publication",
             operation=lambda reporter: _run_local_artifact_write(
                 reporter,
-                callback=callback,
+                callback=self._coordinated(callback, publication=True),
                 root=self.root,
                 root_identity=self._root_identity,
                 artifact=artifact,
@@ -404,14 +467,14 @@ class LocalArtifactStore(ArtifactStore):
 
     async def load_session_closure_claim(self, session_id: str) -> ArtifactClosureClaim | None:
         return await asyncio.to_thread(
-            load_claim, self.root, self._root_identity, self.id, session_id
+            self._coordinated(load_claim), self.root, self._root_identity, self.id, session_id
         )
 
     async def claim_session_closure(
         self, session_id: str, plan_id: str, *, max_records: int, max_bytes: int
     ) -> ArtifactClosureClaim:
         return await asyncio.to_thread(
-            claim_session,
+            self._coordinated(claim_session),
             self.root,
             self._root_identity,
             self.id,
@@ -428,7 +491,7 @@ class LocalArtifactStore(ArtifactStore):
         if claim.store_id != self.id:
             raise ValueError("Artifact closure store conflicts.")
         await asyncio.to_thread(
-            _delete_artifact,
+            self._coordinated(_delete_artifact),
             self.root,
             self._root_identity,
             artifact_id,
@@ -442,18 +505,28 @@ class LocalArtifactStore(ArtifactStore):
 
     async def pin(self, artifact_id: str, *, owner: str) -> None:
         await asyncio.to_thread(
-            _change_artifact_pin, self.root, self._root_identity, artifact_id, owner, True
+            self._coordinated(_change_artifact_pin),
+            self.root,
+            self._root_identity,
+            artifact_id,
+            owner,
+            True,
         )
 
     async def release_pin(self, artifact_id: str, *, owner: str) -> None:
         await asyncio.to_thread(
-            _change_artifact_pin, self.root, self._root_identity, artifact_id, owner, False
+            self._coordinated(_change_artifact_pin),
+            self.root,
+            self._root_identity,
+            artifact_id,
+            owner,
+            False,
         )
 
     async def has_retention_pins(self, artifact_id: str) -> bool | None:
         artifact_id = _validate_artifact_id(artifact_id)
         return await asyncio.to_thread(
-            _artifact_has_pins, self.root, self._root_identity, artifact_id
+            self._coordinated(_artifact_has_pins), self.root, self._root_identity, artifact_id
         )
 
     def _resource_metadata(self, artifact_id: str) -> ArtifactMetadata:
@@ -477,7 +550,7 @@ class LocalArtifactStore(ArtifactStore):
             return asyncio.get_running_loop().run_in_executor(
                 None,
                 copy_context().run,
-                _change_resource_pin,
+                self._coordinated(_change_resource_pin),
                 self.root,
                 self._root_identity,
                 artifact_id,
@@ -491,7 +564,7 @@ class LocalArtifactStore(ArtifactStore):
         pending = asyncio.get_running_loop().run_in_executor(
             None,
             copy_context().run,
-            _change_resource_pin,
+            self._coordinated(_change_resource_pin),
             self.root,
             self._root_identity,
             artifact_id,
@@ -513,7 +586,7 @@ class LocalArtifactStore(ArtifactStore):
     async def delete(self, artifact_id: str) -> None:
         try:
             await asyncio.to_thread(
-                _delete_artifact,
+                self._coordinated(_delete_artifact),
                 self.root,
                 self._root_identity,
                 artifact_id,

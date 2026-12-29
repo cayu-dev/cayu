@@ -57,6 +57,7 @@ def local_artifact_store_findings(root: Path, app: CayuApp) -> tuple[ProjectDiag
         registration.spec.name
         for registration in app.list_environment_registrations()
         if isinstance(registration.environment.artifact_store, LocalArtifactStore)
+        and registration.environment.artifact_store.shared_lock is None
     )
     if not environments:
         return ()

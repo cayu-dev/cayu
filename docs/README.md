@@ -133,6 +133,7 @@ authoritative only where a maintained guide points to the implementation or the
 ## Architecture and implemented design records
 
 - [Architecture](architecture.md)
+- [Coordinate shared artifact roots](shared-artifact-lock.md)
 - [Public concepts and source ownership](public-concepts.md)
 - [Internal collaboration contract foundation](collaboration-contracts.md)
 - [Durable collaboration request acceptance](collaboration-requests.md)
