@@ -155,6 +155,7 @@ class SessionExternalWaitAdapter:
                 wait=await self.waits.inspect(registration.correlation, context=context),
             )
         interrupting = session.status is SessionStatus.INTERRUPTING
+        started_at = self.app._clock()
         await self.app._session_recovery.recover_incomplete_session(
             recovery_request,
             # An interruption already asked for is finished as itself, not decided again.
@@ -176,7 +177,15 @@ class SessionExternalWaitAdapter:
                 and _ExternalExecutionToWait._cleanup_requested(current)
             )
         ):
-            raise ExternalWaitUnavailable("External recovery did not reach its whole-turn wait.")
+            refused = await boundary.refused_by_budget(
+                session,
+                since=started_at,
+                now=self.app._clock(),
+                inactive_for_seconds=inactive_for_seconds,
+            )
+            raise refused or ExternalWaitUnavailable(
+                "External recovery did not reach its whole-turn wait."
+            )
         return SessionExternalWaitReceipt(
             session_id=session_id,
             wait=await self.waits.inspect(registration.correlation, context=context),

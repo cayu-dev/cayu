@@ -2932,7 +2932,10 @@ class RunLimitController:
         execution_identity: ModelStepIdentity | ModelAttemptIdentity | None = None,
         execution_profile_fingerprint: str | None = None,
         auxiliary_request_limits: InferenceLimits | None = None,
+        now: datetime | None = None,
     ) -> LimitEvaluation:
+        """``now`` is the moment whose budget windows are read, by default that of each read."""
+
         budget_limits = request_budget_limits_for_session(
             limits=budget_limits,
             agent_name=agent_name,
@@ -3022,7 +3025,7 @@ class RunLimitController:
         emitted_events: list[Event] = []
         for budget_limit in budget_limits:
             budget_baseline: SessionCostTotals | None = None
-            budget_window_now = self._clock()
+            budget_window_now = self._clock() if now is None else now
             started_at = None
             if budget_limit.scope == "run":
                 if run_budget_authorities is not None:
@@ -3111,11 +3114,13 @@ class RunLimitController:
         billing_identity_state: BillingIdentityState,
         additional_events: list[Event] | None = None,
         usage_tracker: SessionUsageTracker | None = None,
+        now: datetime | None = None,
     ) -> tuple[PricedCost, BudgetCheck]:
         """What an application limit's window cost so far, and whether that reaches it.
-        A read: the caller decides what a reached limit does and which events say so."""
+        A read: the caller decides what a reached limit does and which events say so.
+        The window is the one at ``now``, by default the moment of the call."""
 
-        now = self._clock()
+        now = self._clock() if now is None else now
         cost = await self._priced_cost(
             limit,
             partial(
@@ -3339,13 +3344,14 @@ class RunLimitController:
         )
 
     async def _at_managed_amounts(
-        self, limits: Iterable[_EffectiveBudgetLimit]
+        self, limits: Iterable[_EffectiveBudgetLimit], *, renew: bool = True
     ) -> tuple[_EffectiveBudgetLimit, ...]:
         """``limits`` at the amounts this process knows now, for a check or a reservation.
 
         A run keeps the policy it started with, so its limits hold the amounts of then.
         The ledger learns every answer it wasn't told yet here, before anything can refuse
         the call: a worker the new amount stops makes no reservation that could carry it.
+        Without ``renew`` it isn't told that an amount it was told is still the same.
         """
 
         lookup = self._managed_amount
@@ -3363,7 +3369,13 @@ class RunLimitController:
                 )
                 key = (managed.application_id, limit.budget_limit_id)
                 answer = managed.answer
-                if shared and answer is not None and self._managed_amounts_told.get(key) != answer:
+                told = self._managed_amounts_told.get(key)
+                same = (
+                    answer is not None
+                    and told is not None
+                    and (told.revision, told.amount) == (answer.revision, answer.amount)
+                )
+                if shared and answer is not None and told != answer and (renew or not same):
                     news[key] = answer
                     untold.append(limit)
             current.append(limit)
@@ -3444,6 +3456,7 @@ class RunLimitController:
         *,
         price: Callable[[_EffectiveBudgetLimit, BudgetReservation], Decimal],
         model_attempt_identity: ModelAttemptIdentity,
+        renew: bool = True,
     ) -> tuple[tuple[_EffectiveBudgetLimit, ...], BudgetReservationResult | None]:
         """Each ceiling with the reservation of this call, or the refusal of the call.
 
@@ -3460,7 +3473,7 @@ class RunLimitController:
             raise RuntimeError(
                 "A model call under a spending ceiling must say how much it can use."
             )
-        ceilings = await self._at_managed_amounts(ceilings)
+        ceilings = await self._at_managed_amounts(ceilings, renew=renew)
 
         def refusal(
             ceiling: _EffectiveBudgetLimit, message: str, *, requested: Decimal, actual: Decimal

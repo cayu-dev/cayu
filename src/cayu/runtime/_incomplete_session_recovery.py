@@ -182,6 +182,7 @@ from cayu.runtime._recovery_requests import (
 )
 from cayu.runtime._run_limits import (
     ModelCompletionBudgetSettlementPending,
+    RunLimitController,
     SessionUsageTracker,
     recovered_call_settlement,
 )
@@ -861,6 +862,7 @@ class IncompleteSessionRecovery:
         session_finalization: SessionFinalization,
         session_store: SessionStore,
         resource_access_policy: ResourceAccessPolicy | None,
+        run_limit_controller: RunLimitController,
         task_store: TaskStore | None,
         user_input_evidence: UserInputRecoveryEvidence,
         workspace_observation_recovery: WorkspaceObservationRecovery,
@@ -896,6 +898,7 @@ class IncompleteSessionRecovery:
         self._session_finalization = session_finalization
         self._session_store = session_store
         self._resource_access_policy = resource_access_policy
+        self._run_limit_controller = run_limit_controller
         self._task_store = task_store
         self._user_input_evidence = user_input_evidence
         self._workspace_observation_recovery = workspace_observation_recovery
@@ -2701,6 +2704,7 @@ class IncompleteSessionRecovery:
             from cayu.sessions.external_waits import ExternalWaitUnavailable
 
             raise ExternalWaitUnavailable("The session is being stopped; recover it once it is.")
+        budgeted_recovery = None
         if (
             execution_to_wait is not None
             and external_recovery_record is not None
@@ -2711,7 +2715,7 @@ class IncompleteSessionRecovery:
         ):
             # Before the claim, which would leave the session running, and before what
             # only a turn that goes on needs: its environment, provider and profile.
-            await execution_to_wait.require_recoverable_result(
+            budgeted_recovery = await execution_to_wait.require_recoverable_result(
                 session, checkpoint, external_recovery_record, registered_agent
             )
         orphaned_work_without_environment = False
@@ -2937,6 +2941,34 @@ class IncompleteSessionRecovery:
                         before_mutation=admit_before_mutation,
                     )
             budget_policy_snapshot = copy_budget_policy(self._resolve_budget_policy())
+            owes_its_end = (
+                active_invocation_profile is not None
+                and not active_invocation_execution_profile_is_released(
+                    active_invocation_profile, session_id=session.id, run_epoch=session.run_epoch
+                )
+            )
+            if (
+                budgeted_recovery is not None
+                and active_model_completion is None
+                # The process that ended the turn is gone, and still holds its run. Going on
+                # releases that, and ends at the budget again; the next poll is refused.
+                and not owes_its_end
+            ):
+                # What the turn itself still held is settled above. Its budgets come before the
+                # claim, so a poll that they refuse writes nothing.
+                assert execution_to_wait is not None
+                await execution_to_wait.require_budget(
+                    budgeted_recovery,
+                    session=session,
+                    controller=self._run_limit_controller,
+                    policy=budget_policy_snapshot,
+                    registered_agent=registered_agent,
+                    registered_provider=registered_provider,
+                    routed=(
+                        active_invocation_profile is not None
+                        and active_invocation_profile.profile.model_failover is not None
+                    ),
+                )
             pending_disposition = (
                 None if pending_provider_disposition is None else pending_provider_disposition[0]
             )

@@ -1,5 +1,9 @@
 """Explicit external whole-turn boundary, called with native runtime authority."""
 
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from cayu.collaboration._capabilities import CapabilityDescriptor
@@ -20,6 +24,9 @@ from cayu.sessions.external_waits import (
     ExternalWaitUnavailable,
 )
 from cayu.sessions.records import SessionStatus
+
+if TYPE_CHECKING:
+    from cayu.runtime._model_completion_contracts import ModelCompletionRecoveryContext
 
 #: The limits on a turn that only grow nearer. A budget can be raised or start a new period.
 _TURN_LIMITS = frozenset(
@@ -45,6 +52,24 @@ class TaskTurnNotFinished(ExternalWaitUnavailable):
         super().__init__(
             "External recovery doesn't continue a task's turn that hasn't finished its answer."
         )
+
+
+class TurnWithoutBudget(ExternalWaitUnavailable):
+    """A budget would end the turn again. It can go on once the budget has room."""
+
+    def __init__(self, message: str, *, window_ends_in: timedelta | None = None) -> None:
+        super().__init__(message)
+        #: How long until the budget's calendar window ends, if it has one.
+        self.window_ends_in = window_ends_in
+
+
+class BudgetedRecovery(NamedTuple):
+    """A turn that its budgets may end again when recovery goes on with it."""
+
+    #: What was stored with the turn's last model step.
+    semantics: ModelCompletionRecoveryContext
+    #: Whether it needs another model call. Otherwise only its answer is checked again.
+    calls_model: bool
 
 
 class _ExternalExecutionToWait:
@@ -214,15 +239,23 @@ class _ExternalExecutionToWait:
         self.waits._authorize(self.registration.correlation.request, self.context, "service")
         return native, cleanup_requested
 
-    async def require_recoverable_result(self, session, checkpoint, native, registered_agent):
+    async def require_recoverable_result(
+        self, session, checkpoint, native, registered_agent
+    ) -> BudgetedRecovery | None:
         """Refuse a turn that ended before its result, while its session is at rest.
 
         ``recovered_result`` refuses it too, but only once recovery has claimed
         the session, which then stays running with nobody to run it. What is stored
         decides, so a process without the turn's environment or provider refuses it as
         well.
+
+        Returns what to ask the turn's budgets with, once its last step is settled. None when
+        recovery settles something else first, or parks the turn without asking them.
         """
         from cayu.events import EventType
+        from cayu.runtime._model_completion_contracts import (
+            model_completion_recovery_context_from_stage,
+        )
         from cayu.sessions._checkpoint_mutations import (
             _apply_runtime_publication_checkpoint_mutation,
         )
@@ -254,7 +287,7 @@ class _ExternalExecutionToWait:
         elif unpublished is not None and await self._is_at_provider(session, unpublished):
             # Its provider may have the answer. Only recovery can ask for it.
             await self._refuse_stopped(session, started)
-            return
+            return None
         pointer = model_step_publication_from_checkpoint(checkpoint)
         pending = pending_tool_round_from_checkpoint(checkpoint)
         if (
@@ -271,16 +304,29 @@ class _ExternalExecutionToWait:
             )
         ):
             raise ExternalWaitUnavailable("The turn ended before it had a result to recover.")
+        stage = await self._invocation_store.load_model_completion_stage(
+            session.id, pointer.stage_id
+        )
+        context = None if stage is None else model_completion_recovery_context_from_stage(stage)
+        # A step that isn't published, or an open tool round, is settled by recovery first.
+        settled = context is not None and unpublished is None and pending is None
+        if settled and context.finish_limit is not None:
+            return BudgetedRecovery(context, calls_model=False)
         answered = await self._answered(
-            session, checkpoint, pointer, pending, started, registered_agent
+            session, checkpoint, pointer, pending, started, registered_agent, stage, context
         )
         if answered:
-            # Only the parking is left, whatever ended the turn.
-            return
+            # Only the parking is left, whatever ended the turn. A closed tool round is parked
+            # as it is, and any other answer goes through the turn's budgets again.
+            return (
+                BudgetedRecovery(context, calls_model=False)
+                if settled and pointer.tool_round_id is None
+                else None
+            )
         # Recovering it goes on with another model call, or may have to.
         await self._refuse_stopped(session, started)
         if answered is None:
-            return
+            return None
         if session.status is SessionStatus.FAILED:
             resumed = await self._latest(session, event_type=EventType.SESSION_RESUMED)
             if (
@@ -290,6 +336,112 @@ class _ExternalExecutionToWait:
             ):
                 raise ExternalWaitUnavailable("The turn failed before it was complete.")
             # An earlier recovery failed before it called the model: it can be asked again.
+        if settled and context.task_id is not None and pointer.tool_round_id is not None:
+            # Recovery stops the wait of a task's turn that hasn't finished, budget or not.
+            return None
+        return BudgetedRecovery(context, calls_model=True) if settled else None
+
+    async def refused_by_budget(
+        self, before, *, since, now, inactive_for_seconds
+    ) -> TurnWithoutBudget | None:
+        """Why a budget ended the turn again, or None when it didn't.
+
+        Recovery leaves a session alone that is too fresh. When a budget ended that one, it
+        can be tried once ``inactive_for_seconds`` have passed.
+        """
+        from cayu.budgets.base import BudgetWindow
+        from cayu.events import EventType
+
+        session = await self._invocation_store.load(before.id)
+        if session is None or session.status is not SessionStatus.INTERRUPTED:
+            return None
+        fresh_for = None
+        if session.run_epoch == before.run_epoch:
+            fresh_for = timedelta(seconds=inactive_for_seconds) - (now - session.updated_at)
+            if fresh_for <= timedelta(0):
+                return None  # Something else kept it from running.
+        ended = await self._latest(session, event_type=EventType.SESSION_INTERRUPTED)
+        reached = await self._latest(session, event_type=EventType.BUDGET_LIMIT_REACHED)
+        if ended is None or ended.event.payload.get("limit") != StopLimit.ESTIMATED_COST:
+            return None
+        why, left = ended.event.payload.get("message"), fresh_for
+        if left is None and reached is not None and reached.event.payload.get("message") == why:
+            window = BudgetWindow.model_validate(reached.event.payload["window_details"])
+            if window.kind == "calendar" and (ends := window.until(since)) is not None:
+                left = max(ends - now, timedelta(0))
+        return TurnWithoutBudget(f"A budget ended the turn again: {why}", window_ends_in=left)
+
+    @staticmethod
+    async def require_budget(
+        turn: BudgetedRecovery,
+        *,
+        session,
+        controller,
+        policy,
+        registered_agent,
+        registered_provider,
+        routed: bool,
+    ) -> None:
+        """Refuse a turn that a budget would end again, before anything is written for it.
+
+        A budget can be raised or start a new period, so each recovery asks again. A
+        ``routed`` turn can make its next call to another model than the session's, so what
+        that call reserves is left to the turn.
+        """
+        from cayu.budgets.base import budget_limits_for_session
+        from cayu.runtime._budget_preview import recovered_turn_refusal
+        from cayu.runtime._step_request import step_request_without_messages
+        from cayu.session_metadata import only_answers
+
+        # A run tells the ledger a changed amount before anything refuses it, for the other
+        # workers. This process may be the only one that knows it, so a refused turn does too.
+        await controller._at_managed_amounts(
+            (
+                *budget_limits_for_session(
+                    policy=policy,
+                    agent_name=session.agent_name,
+                    causal_budget_id=session.causal_budget_id,
+                ),
+                *controller.ceilings(),
+            ),
+            renew=False,
+        )
+        if turn.semantics.finish_limit is not None:
+            # The step was its last one because of a limit, so recovery ends the turn there again.
+            # It is refused only here, once what its last call held is settled.
+            raise ExternalWaitUnavailable("The turn finished up for a limit.")
+        refused = await recovered_turn_refusal(
+            controller,
+            policy=policy,
+            semantics=turn.semantics,
+            session=session,
+            provider=registered_provider.provider,
+            provider_name=registered_provider.name,
+            request=(
+                step_request_without_messages(
+                    registered_agent.spec,
+                    model=session.model,
+                    structured_output=turn.semantics.structured_output,
+                    thinking=turn.semantics.thinking,
+                    # A step that finishes up for a limit can only answer too, and whether the
+                    # next one does is decided in the run: by its step, its limits and the time
+                    # left. Only a turn with a structured output has such a step.
+                    answers_only=only_answers(session.metadata)
+                    or (
+                        turn.semantics.structured_output is not None
+                        and turn.semantics.limits.on_limit == "finish"
+                    ),
+                    hosted_tools=registered_agent.hosted_tools,
+                )
+                if turn.calls_model and not routed
+                else None
+            ),
+        )
+        if refused is not None:
+            raise TurnWithoutBudget(
+                f"The turn has no budget to go on: {refused.message}",
+                window_ends_in=refused.window_ends_in,
+            )
 
     @staticmethod
     def require_time_left(session) -> None:
@@ -411,15 +563,12 @@ class _ExternalExecutionToWait:
             raise ExternalWaitUnavailable("A person stopped the turn before it was complete.")
 
     async def _answered(
-        self, session, checkpoint, pointer, pending, started, registered_agent
+        self, session, checkpoint, pointer, pending, started, registered_agent, stage, context
     ) -> bool | None:
         """Whether the turn's last model step completed it.
 
         None when that can't be told, because a tool that completes a turn isn't registered.
         """
-        from cayu.runtime._model_completion_contracts import (
-            model_completion_recovery_context_from_stage,
-        )
         from cayu.runtime._tool_completion import tool_completion_requires_execution
 
         step_id = pointer.logical_step_id
@@ -428,10 +577,6 @@ class _ExternalExecutionToWait:
             return False
         if pending is not None and pending.structured_output_validation is not None:
             return pending.structured_output_validation.valid
-        stage = await self._invocation_store.load_model_completion_stage(
-            session.id, pointer.stage_id
-        )
-        context = None if stage is None else model_completion_recovery_context_from_stage(stage)
         if context is not None and context.structured_output is not None:
             valid = await self._valid_output(session, pointer, stage, context, started)
             if valid is not None:

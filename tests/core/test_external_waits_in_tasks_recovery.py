@@ -75,13 +75,30 @@ def _lookup_then_answers():
 
 
 @asynccontextmanager
-async def hosted(backend, tmp_path, request, *, provider=None, tools=()):
+async def hosted(
+    backend,
+    tmp_path,
+    request,
+    *,
+    provider=None,
+    tools=(),
+    hosted_tools=(),
+    model="model",
+    provider_options=None,
+    **options,
+):
     clock = _Clock(datetime.now(UTC))
     sessions, tasks = _stores(backend, clock, tmp_path, request)
     provider = provider or ScriptedModelProvider([_answer() for _ in range(4)])
-    app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False, clock=clock)
+    app = CayuApp(
+        session_store=sessions, task_store=tasks, enable_logging=False, clock=clock, **options
+    )
     app.register_provider(provider, default=True)
-    app.register_agent(AgentSpec(name="root", model="model"), tools=list(tools))
+    app.register_agent(
+        AgentSpec(name="root", model=model, provider_options=provider_options or {}),
+        tools=list(tools),
+        hosted_tools=hosted_tools,
+    )
     scope = ExternalWaitScope(application_scope="video-" + uuid4().hex, generation=1)
     hosting = app.host_external_waits(
         access_policy=RegistrarPolicy(), context=WORKER, scopes={scope: ("renderer",)}

@@ -48,6 +48,7 @@ from cayu.external_waits import (
     _snapshot,
     _view,
 )
+from cayu.runtime._external_execution_to_wait import TurnWithoutBudget
 from cayu.session_external_waits import SessionExternalWaitAdapter, SessionExternalWaitReceipt
 from cayu.sessions.external_waits import (
     EXTERNAL_WAIT_PAGE_SIZE,
@@ -595,7 +596,10 @@ class ExternalWaitHosting:
         return successor.available_at.isoformat()
 
     async def _service(self, row: ExternalWaitSnapshot) -> str:
-        disposition, failure = await self.host.service_row(row)
+        try:
+            disposition, failure = await self.host.service_row(row)
+        except TurnWithoutBudget:
+            return "pending"
         if failure is not None:
             _logger.warning(
                 "External wait %s requires reconciliation (%s); its service task retries it.",

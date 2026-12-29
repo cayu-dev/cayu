@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-from decimal import Decimal
 
 import pytest
 from tests.core.test_external_wait_hosting import WORKER, _reserve
@@ -15,8 +14,6 @@ from tests.core.test_external_waits_in_tasks import _session_id
 from tests.core.test_external_waits_in_tasks_recovery import _Lookup, hosted
 
 from cayu import Message, RunRequest
-from cayu.budgets.base import BudgetLimit
-from cayu.budgets.pricing import ModelPrice, PriceBook
 from cayu.budgets.run_limits import RunLimits
 from cayu.context import StructuredOutputSpec
 from cayu.deadlines import ExecutionDeadline
@@ -542,65 +539,6 @@ def test_recovery_asks_the_provider_for_an_answer_that_only_it_has(
             )
             prepared = await load_prepared_continuation(app.session_store, wait.continuation)
             assert prepared.ticket.state == ("WAITING" if expected == _PARKED else "ARMING")
-
-    asyncio.run(asyncio.wait_for(scenario(), 120))
-
-
-@pytest.mark.parametrize("answer", ["final", "paused"])
-def test_a_spent_budget_is_tried_again_by_every_poll(answer, tmp_path, request):
-    """A budget may be raised or start a new period, so its turn is not refused for good."""
-
-    async def scenario():
-        text, completed = _ANSWERS[answer]
-        used = {"input_tokens": 1000, "output_tokens": 1000}
-        provider = ScriptedModelProvider(
-            [
-                [
-                    ModelStreamEvent.text_delta(text),
-                    ModelStreamEvent.completed({**completed, "usage": used}),
-                ]
-            ]
-        )
-        async with hosted("memory", tmp_path, request, provider=provider) as (
-            clock,
-            app,
-            hosting,
-            scope,
-            _,
-        ):
-            _, registration = await _reserve(
-                hosting, scope, key=_TASK, deadline=clock() + timedelta(days=30)
-            )
-            await hosting.register(registration, context=WORKER)
-            price = ModelPrice.fixed(
-                provider_name="scripted",
-                model="model",
-                input_per_million=Decimal(1),
-                output_per_million=Decimal(1),
-            )
-            turn = RunRequest(
-                agent_name="root",
-                session_id=_SESSION,
-                messages=[Message.text("user", "Answer.")],
-                budget_limits=(
-                    BudgetLimit(
-                        max_estimated_cost=Decimal("0.000001"),
-                        pricing=PriceBook(prices=(price,)),
-                    ),
-                ),
-            )
-            with pytest.raises(ExternalWaitUnavailable):
-                await hosting.run_to_wait(turn, registration, context=WORKER)
-            for _ in range(3):
-                before = len(await app.session_store.load_events(_SESSION))
-                clock.advance(3600)
-                with pytest.raises(ExternalWaitUnavailable):
-                    await hosting.adapter.recover_to_wait(
-                        registration, context=WORKER, inactive_for_seconds=0
-                    )
-                assert len(await app.session_store.load_events(_SESSION)) > before
-                assert (await app.session_store.load(_SESSION)).status.value == "interrupted"
-            assert len(provider.requests) == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 120))
 

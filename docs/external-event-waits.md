@@ -486,6 +486,13 @@ and the others are serviced. `run()` tries such a wait again after 30 seconds, t
 twice as long each time, up to an hour, and at once when the wait itself changes or the
 process restarts. When the store can't be read, the error is the host's and propagates.
 
+A turn that a budget ended is the row failure `budget`. `run()` tries it again in the same
+way, and also at once when an amount of the application's own budgets or spending ceilings
+changes, and when a calendar window of the budget that refused it ends. When there is room
+for another reason, such as a deleted session, it can take up to an hour until the host
+tries it. Call `recover_to_wait()` to go on at once. The wait's own deadline is still kept
+in the meantime.
+
 `recover_to_wait(registration, context=..., inactive_for_seconds=60)` uses the
 native recovery lease to reconstruct a committed assistant result interrupted
 before parking. It checks the original profile and current wait authorization,
@@ -515,6 +522,14 @@ turn stays pending until it is cancelled or retired. A session that was closed i
 recovered, whatever its turn had reached, and not to retire its wait either.
 A turn whose model call still runs, or may have finished, at its provider is recovered by
 asking the provider, unless it already said that the call failed, expired or was cancelled.
+A turn that a budget would end again is refused before anything is written, whether the
+budget is the application's, its request's or a spending ceiling, and goes on once the
+budget has room. What the ended turn itself still owes is written first, once: the cost of
+its last model call, and the release of its run when its process died before that. A turn
+that needs another model call also needs room for what the budget reserves for it. Not all of
+that is known before the turn is claimed, such as its conversation: a turn that may have room
+is tried, and one that its budget then ends again is the same row failure `budget`. A turn
+whose last step was its last because of a limit (`on_limit="finish"`) is refused for good.
 A turn whose execution deadline has passed is refused as well. While a stop is still
 being settled, recovery is refused until ordinary recovery has settled it.
 A recovery that fails before the turn goes on puts the session back to the status it had,

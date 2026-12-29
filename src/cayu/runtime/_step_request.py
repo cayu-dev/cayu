@@ -23,6 +23,7 @@ from cayu.runtime._fork_cap_requests import (
 if TYPE_CHECKING:
     from cayu.agents import AgentSpec
     from cayu.budgets.base import BudgetLimit
+    from cayu.providers.hosted import HostedTool
 
 
 def sent_provider_options(spec: AgentSpec, *, answers_only: bool) -> dict[str, Any]:
@@ -75,16 +76,20 @@ def step_request_without_messages(
     structured_output: StructuredOutputSpec | None = None,
     thinking: ThinkingConfig | None = None,
     answers_only: bool = False,
+    hosted_tools: tuple[HostedTool, ...] = (),
 ) -> ModelRequest:
     """The least a step of an agent sends, for a question asked before the step is built.
 
     The messages, the tools and the environment's metadata are left out, so its size is never
-    more than the step's. ``thinking`` replaces the agent's own, as it does in a run.
+    more than the step's. ``thinking`` replaces the agent's own, as it does in a run. The
+    agent's ``hosted_tools`` decide how a request is sized, and a step that can only answer
+    sends none.
     """
 
     return ModelRequest(
         model=model,
         messages=[],
+        hosted_tools=() if answers_only else hosted_tools,
         options=step_request_options(
             spec,
             sent_provider_options(spec, answers_only=answers_only),

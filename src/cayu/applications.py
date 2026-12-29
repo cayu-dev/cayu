@@ -2048,6 +2048,7 @@ class CayuApp(
         )
 
         self._incomplete_recovery = IncompleteSessionRecovery(
+            run_limit_controller=self._run_limit_controller,
             structured_output_checks=self._structured_output_checks,
             unregistered_fork_refusal=self._agent_registry.unregistered_fork_refusal,
             session_tasks=self._session_tasks,

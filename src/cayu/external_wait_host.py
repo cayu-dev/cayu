@@ -7,11 +7,13 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import StrictInt
 
 from cayu.external_waits import ExternalWaitContext, ExternalWaitSnapshot, _snapshot
+from cayu.runtime._external_execution_to_wait import TurnWithoutBudget
 from cayu.runtime._external_wait_observation import external_wait_entrance
 from cayu.session_external_waits import SessionExternalWaitAdapter
 from cayu.sessions._session_continuation import ContinuationConflict, ContinuationUnavailable
@@ -37,11 +39,12 @@ class ExternalWaitHostFailure(_Value):
 
     ``failed`` is any other error that kept this wait from being serviced, such as a
     turn that this process can't recover because its tools, environment or provider
-    changed; ``error`` names its type.
+    changed; ``error`` names its type. ``budget`` is a turn that a budget ended, and
+    that can go on once the budget has room.
     """
 
     correlation_key: Identifier
-    kind: Literal["conflict", "fenced", "capacity", "orphaned", "failed"]
+    kind: Literal["conflict", "fenced", "capacity", "orphaned", "failed", "budget"]
     error: Identifier | None = None
 
 
@@ -53,6 +56,8 @@ class _FailedWait:
     revision: int
     pause: timedelta
     retry_at: float
+    #: The application's budget amounts before the try, when a budget refused the turn.
+    amounts: tuple[Decimal, ...] | None = None
 
 
 class ExternalWaitHostPage(_Value):
@@ -100,18 +105,48 @@ class ExternalWaitHost:
         for row in rows:
             key = row.correlation.request.correlation_key
             before = _failed.get(key)
+            resting = None
             if (
                 before is not None
                 and before.revision == row.revision
                 and time.monotonic() < before.retry_at
+                and before.amounts in (None, self._budget_amounts())
             ):
-                pending.append(key)
-                failures.append(before.failure)
-                continue
+                if not self._timeout_is_due(row):
+                    pending.append(key)
+                    failures.append(before.failure)
+                    continue
+                resting = before
+            amounts = self._budget_amounts()
             try:
+                if resting is not None:
+                    # What a timeout asks for may need neither the turn nor its budget. The
+                    # store's clock elects it, and that changes the wait.
+                    current = await self.adapter.waits.observe(
+                        row.correlation, context=self.context
+                    )
+                    if current.revision == row.revision:
+                        pending.append(key)
+                        failures.append(resting.failure)
+                        continue
+                    row = current
                 disposition, failure = await self.service_row(row)
             except PermissionError:
                 raise
+            except TurnWithoutBudget as refused:
+                # Asking a budget can read a whole application's calls, and nothing tells
+                # the wait that a call was corrected or deleted, so it asks less and less
+                # often. A changed amount or a new calendar window makes room at once.
+                _failed[key] = self._try_later(
+                    row,
+                    ExternalWaitHostFailure(correlation_key=key, kind="budget"),
+                    before,
+                    within=refused.window_ends_in,
+                    amounts=amounts,
+                )
+                pending.append(key)
+                failures.append(_failed[key].failure)
+                continue
             except Exception as error:
                 failed = await self._failed_wait(row, error, before)
                 _failed[key] = failed
@@ -147,17 +182,47 @@ class ExternalWaitHost:
         except Exception:
             # Not this wait's trouble but the host's: no other wait could be serviced.
             raise error from None
-        pause = _SERVICE_RETRY_BACKOFF
-        if before is not None and before.revision == row.revision:
-            pause = min(before.pause * 2, _MAX_SERVICE_RETRY_BACKOFF)
-        return _FailedWait(
-            failure=ExternalWaitHostFailure(
+        return self._try_later(
+            row,
+            ExternalWaitHostFailure(
                 correlation_key=request.correlation_key, kind="failed", error=type(error).__name__
             ),
+            before,
+        )
+
+    def _timeout_is_due(self, row: ExternalWaitSnapshot) -> bool:
+        """Whether this process's clock says that the store can elect the wait's timeout."""
+        deadline = row.correlation.request.deadline
+        return row.outcome is None and deadline is not None and self.app._clock() >= deadline
+
+    def _budget_amounts(self) -> tuple[Decimal, ...]:
+        """The amounts of the application's own budgets, as last managed; nothing is read."""
+        policy = self.app._budget_policy
+        limits = () if policy is None else policy.limits
+        return tuple(one.max_estimated_cost for one in (*limits, *self.app._managed_ceilings))
+
+    @staticmethod
+    def _try_later(
+        row: ExternalWaitSnapshot,
+        failure: ExternalWaitHostFailure,
+        before: _FailedWait | None,
+        *,
+        within: timedelta | None = None,
+        amounts: tuple[Decimal, ...] | None = None,
+    ) -> _FailedWait:
+        pause = _SERVICE_RETRY_BACKOFF
+        if before is not None and before.revision == row.revision:
+            # A pause cut short by ``within`` doesn't make the next ones shorter.
+            pause = max(pause, min(before.pause * 2, _MAX_SERVICE_RETRY_BACKOFF))
+        if within is not None:
+            pause = min(pause, within)
+        return _FailedWait(
+            failure=failure,
             # The one that was tried: a change during the try is tried at once.
             revision=row.revision,
             pause=pause,
             retry_at=time.monotonic() + pause.total_seconds(),
+            amounts=amounts,
         )
 
     async def service_row(
@@ -166,9 +231,14 @@ class ExternalWaitHost:
         Literal["settled", "pending"] | None,
         Literal["conflict", "fenced", "capacity", "orphaned"] | None,
     ]:
-        """Service one discovered wait; report a row failure instead of raising it."""
+        """Service one discovered wait; report a row failure instead of raising it.
+
+        A turn that a budget would end again raises, with what is known of when it has room.
+        """
         try:
             disposition = await self._service_row(row)
+        except TurnWithoutBudget:
+            raise
         except (ExternalWaitUnavailable, ContinuationUnavailable):
             return "pending", None
         except (
