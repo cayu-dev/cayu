@@ -7148,7 +7148,10 @@ model-completion recovery (`model_effect_outcome_unknown`). Live recovery/task c
 are counted as deferred, not operator blockers; roots deleted during planning or before
 their recovery finishes, and roots repeatedly changed during planning, are counted as
 skipped.
-Store/infrastructure failures and repeated cursors propagate instead of being relabeled
+A missing reservation or an unavailable budget ledger leaves the affected root
+blocked with `budget_settlement_pending`. The sweep keeps its evidence for retry
+and continues with other roots. Restore the ledger before retrying settlement.
+Session store failures and repeated cursors propagate instead of being relabeled
 as session blockers. Unknown exceptions still propagate. The report describes the
 latest sweep: `sweep_count` increases on each call, and `status` distinguishes
 `not_started`, `running`, `completed`, and `failed`. `completed` remains available

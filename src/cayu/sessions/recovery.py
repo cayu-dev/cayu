@@ -488,6 +488,7 @@ class RecoveryBlockerCode(StrEnum):
     ACTIVE_RECOVERY_CLAIM = "active_recovery_claim"
     ACTIVE_EXECUTION_OWNER = "active_execution_owner"
     ACTIVE_TASK_CLAIM = "active_task_claim"
+    BUDGET_SETTLEMENT_PENDING = "budget_settlement_pending"
     MODEL_EFFECT_OUTCOME_UNKNOWN = "model_effect_outcome_unknown"
     TOOL_EFFECT_OUTCOME_UNKNOWN = "tool_effect_outcome_unknown"
     TOOL_EFFECT_CONTINUATION_REQUIRED = "tool_effect_continuation_required"

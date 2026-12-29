@@ -22156,7 +22156,7 @@ export type RecallItemSelectionReason = 'calibrated_strong_match' | 'calibrated_
 /**
  * RecoveryBlockerCode
  */
-export type RecoveryBlockerCode = 'registration_unavailable' | 'registration_incompatible' | 'active_recovery_claim' | 'active_execution_owner' | 'active_task_claim' | 'model_effect_outcome_unknown' | 'tool_effect_outcome_unknown' | 'tool_effect_continuation_required' | 'tool_approval_required' | 'user_input_required' | 'invalid_durable_state';
+export type RecoveryBlockerCode = 'registration_unavailable' | 'registration_incompatible' | 'active_recovery_claim' | 'active_execution_owner' | 'active_task_claim' | 'budget_settlement_pending' | 'model_effect_outcome_unknown' | 'tool_effect_outcome_unknown' | 'tool_effect_continuation_required' | 'tool_approval_required' | 'user_input_required' | 'invalid_durable_state';
 
 /**
  * RecoveryCleanupPolicyManifest

@@ -546,3 +546,83 @@ def test_startup_reports_live_claims_as_deferred_and_counts_sweeps(monkeypatch):
             assert report.blocked_session_count == 0
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_a_prepared_calls_budget_blocks_only_its_root(startup_store, monkeypatch, outage):
+    from tests.core.test_model_completion_recovery import (
+        _RecordingProvider,
+        _register_runtime,
+        _stage_in_flight_model_boundary,
+    )
+
+    from cayu.budgets.base import BudgetReservationRecoveryContext, InMemoryBudgetLedger
+
+    async def scenario():
+        async with startup_store() as store:
+            provider = _RecordingProvider()
+            app = _register_runtime(store, provider)
+            reservation = BudgetReservationRecoveryContext(
+                reservation_id="unavailable",
+                budget_limit_id="blim_" + "0" * 64,
+                reservation_authority_sha256="1" * 64,
+            )
+            await asyncio.create_task(
+                _stage_in_flight_model_boundary(
+                    store,
+                    session_id="prepared",
+                    provider_name=provider.name,
+                    dispatched=False,
+                    reservation_ids=(reservation.reservation_id,),
+                    budget_reservations=(reservation,),
+                )
+            )
+            await _seed(store, app, "prepared", create=False)
+            await _seed(store, app, "other", SessionStatus.INTERRUPTED)
+            if outage:
+
+                async def offline(*args, **kwargs):
+                    raise OSError("ledger unavailable")
+
+                monkeypatch.setattr(InMemoryBudgetLedger, "list_pending_settlements", offline)
+            assert (
+                await app.resume_pending_interruption_cascades(interrupting_inactive_for_seconds=0)
+                == 1
+            )
+            assert await app.drain_background_interruptions(timeout_s=5)
+            report = await app.get_startup_recovery_status()
+            assert report.status == "completed"
+            [blocked] = report.blocked_sessions
+            assert blocked.session_id == "prepared"
+            assert blocked.blocker_codes == (RecoveryBlockerCode.BUDGET_SETTLEMENT_PENDING,)
+            assert await store.load_active_model_completion_stage("prepared") is not None
+            assert provider.requests == []
+
+    asyncio.run(scenario())
+
+
+def test_interruption_recovery_never_charges_a_shared_scan_to_each_root(monkeypatch):
+    async def scenario():
+        store = InMemorySessionStore()
+        app = _app(store, "one")
+        controller = app._run_limit_controller
+        original = controller.recover_pending_budget_settlements
+        seen = set()
+
+        async def recover(*, session_id=None):
+            if session_id is None:
+                raise KeyError("a different root has lost its reservation")
+            seen.add(session_id)
+            return await original(session_id=session_id)
+
+        monkeypatch.setattr(controller, "recover_pending_budget_settlements", recover)
+        for root in ("first", "second"):
+            await _seed(store, app, root)
+        assert (
+            await app.resume_pending_interruption_cascades(interrupting_inactive_for_seconds=0) == 2
+        )
+        assert await app.drain_background_interruptions(timeout_s=5)
+        assert seen == {"first", "second"}
+        assert not (await app.get_startup_recovery_status()).blocked_sessions
+
+    asyncio.run(scenario())

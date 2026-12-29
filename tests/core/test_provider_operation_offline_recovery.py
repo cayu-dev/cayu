@@ -6530,8 +6530,12 @@ async def assert_budgeted_offline_provider_operation_recovery(
         inactive_for_seconds=0,
     )
     if expect_settlement_acknowledgement_loss:
-        with pytest.raises(RuntimeError, match="acknowledgement lost"):
+        from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
+
+        with pytest.raises(ModelCompletionBudgetSettlementPending) as blocked:
             await app.recover_incomplete_session(request)
+        assert isinstance(blocked.value.__cause__, RuntimeError)
+        assert "acknowledgement lost" in str(blocked.value.__cause__)
     else:
         await app.recover_incomplete_session(request)
     await app.recover_incomplete_session(

@@ -1155,8 +1155,15 @@ def test_startup_survives_a_ledger_that_cannot_settle_the_call(trouble, entry, t
             app, hook, _ = _app(restarted)
             status = await _start_up(app, entry)
             assert status.completed
+            # Preflight cannot see a failure that only happens when charging.
+            # The settlement boundary reports that failure separately.
+            expected = (
+                RecoveryBlockerCode.BUDGET_SETTLEMENT_PENDING
+                if trouble == "cannot charge"
+                else RecoveryBlockerCode.MODEL_EFFECT_OUTCOME_UNKNOWN
+            )
             assert [(item.session_id, item.blocker_codes) for item in status.blocked_sessions] == [
-                (session_id, (RecoveryBlockerCode.MODEL_EFFECT_OUTCOME_UNKNOWN,))
+                (session_id, (expected,))
             ]
             await app.aclose()
         assert hook.stopped == []

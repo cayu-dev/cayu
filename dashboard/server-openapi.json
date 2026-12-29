@@ -44445,6 +44445,7 @@
           "active_recovery_claim",
           "active_execution_owner",
           "active_task_claim",
+          "budget_settlement_pending",
           "model_effect_outcome_unknown",
           "tool_effect_outcome_unknown",
           "tool_effect_continuation_required",

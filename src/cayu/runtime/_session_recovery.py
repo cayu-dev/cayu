@@ -488,10 +488,12 @@ class SessionRecovery:
                                     session.id, (RecoveryBlockerCode.REGISTRATION_INCOMPATIBLE,)
                                 )
                                 continue
-                            except (
-                                ModelCompletionManualRecoveryRequired,
-                                ModelCompletionBudgetSettlementPending,
-                            ):
+                            except ModelCompletionBudgetSettlementPending:
+                                record_blocked(
+                                    session.id, (RecoveryBlockerCode.BUDGET_SETTLEMENT_PENDING,)
+                                )
+                                continue
+                            except ModelCompletionManualRecoveryRequired:
                                 record_blocked(
                                     session.id, (RecoveryBlockerCode.MODEL_EFFECT_OUTCOME_UNKNOWN,)
                                 )

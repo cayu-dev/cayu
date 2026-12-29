@@ -787,11 +787,16 @@ def test_recovery_takes_no_other_prior_settlement_as_its_release(
             ledger.load_reservation = rewritten
             other = _app(stores, provider)
             try:
+                from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
+
                 error, message = refusal
-                with pytest.raises(error, match=message):
+                with pytest.raises(ModelCompletionBudgetSettlementPending) as blocked:
                     await other.recover_incomplete_session(
                         IncompleteSessionRecoveryRequest(session_id=_SESSION)
                     )
+                assert blocked.value.reason == "ledger_error"
+                assert isinstance(blocked.value.__cause__, error)
+                assert message in str(blocked.value.__cause__)
             finally:
                 ledger.load_reservation = load_reservation
                 await other.aclose()
