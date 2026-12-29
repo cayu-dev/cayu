@@ -571,6 +571,503 @@ live owner, and a `ResumeRequest` with the same `budget_limits` continues them;
 `expected_run_epoch` keeps two workers from both continuing one session.
 Deep guide: `cayu guide human-attention`.
 
+### Ask by email and go on when the reply comes
+
+The model does not need to send an email and then make a second call to `ask_user`.
+Register `ask_user` for the model and keep the mail-sending tool (`send_question`)
+outside the model's turn: when the model calls `ask_user`, the session pauses,
+application code sends the question once through `app.run_tool_call_once(...)` under
+the agent's tool policy, and the task completes with `{"paused_session": outcome.session_id}`
+so no worker is held while waiting days for the reply.
+
+Register the `SendQuestion` tool (for example in `proposal_tools=[SendQuestion(mail)]`)
+and its recipient policy from `cayu guide lost-worker#send-something-once-from-a-worker`,
+allowing `ask_user` on the agent and matching `ask-...` sending session IDs against the
+item's pre-approved recipient so an unapproved address pauses for human approval.
+Give `CayuApp` a `HumanReviewPolicy` such as `ToolArgumentReview` (configured with
+`CAYU_HUMAN_REVIEW_KEY` or a keyring, as in
+[Show a person what they approve](#show-a-person-what-they-approve)): pending-action
+rows leave the question text out on purpose, so application code reads it with
+`app.inspect_human_review(session_id, context=...)` and passes the view's `reference`
+to `app.resolve_user_input(...)` when the reply arrives.
+
+```python
+import asyncio
+import contextlib
+import html
+import sqlite3
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from cayu import Message, RunOutcome, RunRequest
+from cayu.approvals import ToolCallProposalStatus, UserInputResponse
+from cayu.approvals.review import HumanReviewContext
+from cayu.deadlines import ExecutionDeadlineExceeded
+from cayu.sessions import (
+    PendingActionKind,
+    PendingActionQuery,
+    SessionQuery,
+    SessionStatus,
+    active_time_limit,
+    run_once,
+)
+from cayu.tasks import (
+    TaskCreate,
+    TaskDeferred,
+    TaskRetryBudget,
+    TaskStatus,
+    complete_managed_task,
+    create_task_once,
+)
+
+QUESTION_REVIEWER = HumanReviewContext(recipient="mail-relay", purpose="approvals")
+
+
+def _normalize_address(address: str) -> str:
+    return address.strip().casefold()
+
+
+def init_question_db(path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS email_questions ("
+            "session_id TEXT NOT NULL, input_id TEXT NOT NULL, "
+            "item_id TEXT NOT NULL, recipient TEXT NOT NULL, "
+            "send_session_id TEXT NOT NULL UNIQUE, message_id TEXT UNIQUE, "
+            "PRIMARY KEY (session_id, input_id))"
+        )
+
+
+def _record_question(
+    path: Path,
+    session_id: str,
+    input_id: str,
+    item_id: str,
+    recipient: str,
+    send_session_id: str,
+) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO email_questions "
+            "(session_id, input_id, item_id, recipient, send_session_id) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, input_id) DO NOTHING",
+            (session_id, input_id, item_id, _normalize_address(recipient), send_session_id),
+        )
+
+
+def _store_message_id(path: Path, send_session_id: str, message_id: str) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "UPDATE email_questions SET message_id = ? "
+            "WHERE send_session_id = ? AND message_id IS NULL",
+            (message_id, send_session_id),
+        )
+
+
+def _find_question(path: Path, message_id: str) -> tuple[str, str, str, str] | None:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        row = conn.execute(
+            "SELECT session_id, input_id, item_id, recipient "
+            "FROM email_questions WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    return None if row is None else (row[0], row[1], row[2], row[3])
+
+
+def _questions_without_message_id(path: Path) -> list[str]:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute(
+            "SELECT send_session_id FROM email_questions WHERE message_id IS NULL"
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def _question_body(view: Any, input_id: str) -> str:
+    if view.kind != "user_input" or view.status != "permitted" or view.interaction_id != input_id:
+        raise RuntimeError(f"Question {input_id!r} cannot be read: {view.status}.")
+    return "\n\n".join(
+        html.unescape(field.text)
+        if field.label == "Question"
+        else f"{html.unescape(field.label)}:\n{html.unescape(field.text)}"
+        for field in view.fields
+    )
+
+
+def _proposal_message_id(outcome: Any) -> str | None:
+    if (
+        outcome is None
+        or outcome.status is not ToolCallProposalStatus.COMPLETED
+        or outcome.result is None
+        or not isinstance(outcome.result.structured, Mapping)
+    ):
+        return None
+    message_id = outcome.result.structured.get("message_id")
+    return message_id if isinstance(message_id, str) else None
+
+
+async def enqueue_email_reply(
+    app: Any,
+    *,
+    mail_id: str,
+    sender: str,
+    in_reply_to: str,
+    body: str,
+    max_wait_seconds: float,
+) -> Any:
+    """Call after authenticating the webhook; queues one task per mail id."""
+    return await create_task_once(
+        app.task_store,
+        TaskCreate(
+            type="email-reply",
+            retry_key=mail_id,
+            restartable=True,
+            retry_budget=TaskRetryBudget(max_attempts=1, max_elapsed_seconds=max_wait_seconds),
+            input={
+                "sender": _normalize_address(sender),
+                "in_reply_to": in_reply_to,
+                "body": body,
+            },
+        ),
+    )
+
+
+def make_email_review_handler(db_path: Path, *, item_limit_s: float, defer_seconds: float) -> Any:
+    async def handle_task(app: Any, task: Any, worker_id: str) -> TaskDeferred | None:
+        if task.type == "review-item":
+            await _handle_review_item(app, task, worker_id)
+            return None
+        if task.type == "email-reply":
+            return await _handle_email_reply(app, task, worker_id)
+        if task.type == "answer-question":
+            await _handle_answer_question(app, task, worker_id)
+            return None
+        raise ValueError(f"Unknown task type: {task.type!r}")
+
+    async def _settle_item_outcome(
+        app: Any,
+        task: Any,
+        worker_id: str,
+        outcome: RunOutcome,
+        *,
+        item_id: str,
+        recipient: str,
+        labels: dict[str, str],
+    ) -> None:
+        if outcome.status is SessionStatus.INTERRUPTED:
+            page = await app.session_store.query_pending_actions(
+                PendingActionQuery(
+                    session_id=outcome.session_id,
+                    kind=PendingActionKind.USER_INPUT,
+                )
+            )
+            if page.actions:
+                [question] = page.actions
+                assert question.input_id is not None
+                send_id = f"ask-{outcome.session_id}-{question.input_id}"
+                view = await app.inspect_human_review(outcome.session_id, context=QUESTION_REVIEWER)
+                body = _question_body(view, question.input_id)
+                await asyncio.to_thread(
+                    _record_question,
+                    db_path,
+                    outcome.session_id,
+                    question.input_id,
+                    item_id,
+                    recipient,
+                    send_id,
+                )
+                sent = await app.run_tool_call_once(
+                    "reviewer",
+                    "send_question",
+                    {"to": recipient, "body": body},
+                    session_id=send_id,
+                    labels=labels,
+                )
+                if (message_id := _proposal_message_id(sent)) is not None:
+                    await asyncio.to_thread(_store_message_id, db_path, send_id, message_id)
+                await complete_managed_task(
+                    app.task_store,
+                    task,
+                    worker_id,
+                    {"paused_session": outcome.session_id},
+                )
+                return
+            if outcome.limit_reached == "execution_deadline":
+                await complete_managed_task(
+                    app.task_store,
+                    task,
+                    worker_id,
+                    {"session_id": outcome.session_id, "status": "time_limit_exceeded"},
+                )
+                return
+            raise RuntimeError(
+                f"{outcome.session_id} paused without a waiting question: "
+                f"{outcome.interruption or outcome.error}"
+            )
+        if not outcome.ok:
+            raise RuntimeError(f"{outcome.session_id} ended {outcome.status}: {outcome.error}")
+        await complete_managed_task(
+            app.task_store,
+            task,
+            worker_id,
+            {"session_id": outcome.session_id, "answer": outcome.final_text},
+        )
+
+    async def _handle_review_item(app: Any, task: Any, worker_id: str) -> None:
+        item_id = task.input["item_id"]
+        recipient = _normalize_address(task.input["to"])
+        if not recipient:
+            raise ValueError("Recipient email address is required.")
+        labels = {"item": item_id}
+        try:
+            async with active_time_limit(
+                app.session_store, item_limit_s, sessions=SessionQuery(labels=labels)
+            ):
+                outcome = await run_once(
+                    app,
+                    RunRequest(
+                        agent_name="reviewer",
+                        session_id=f"review-{item_id}",
+                        messages=[Message.text("user", task.input["prompt"])],
+                        labels=labels,
+                    ),
+                )
+                await _settle_item_outcome(
+                    app,
+                    task,
+                    worker_id,
+                    outcome,
+                    item_id=item_id,
+                    recipient=recipient,
+                    labels=labels,
+                )
+        except ExecutionDeadlineExceeded:
+            await complete_managed_task(
+                app.task_store,
+                task,
+                worker_id,
+                {"session_id": f"review-{item_id}", "status": "time_limit_exceeded"},
+            )
+
+    async def _handle_email_reply(app: Any, task: Any, worker_id: str) -> TaskDeferred | None:
+        in_reply_to = task.input["in_reply_to"]
+        match = await asyncio.to_thread(_find_question, db_path, in_reply_to)
+        if match is None:
+            for send_id in await asyncio.to_thread(_questions_without_message_id, db_path):
+                proposal = await app.read_tool_call_proposal(send_id)
+                if (message_id := _proposal_message_id(proposal)) is not None:
+                    await asyncio.to_thread(_store_message_id, db_path, send_id, message_id)
+            match = await asyncio.to_thread(_find_question, db_path, in_reply_to)
+        if match is None:
+            return TaskDeferred(delay_seconds=defer_seconds)
+        session_id, input_id, item_id, recipient = match
+        if _normalize_address(task.input.get("sender", "")) != recipient:
+            await complete_managed_task(
+                app.task_store,
+                task,
+                worker_id,
+                {"session_id": session_id, "status": "unexpected_sender"},
+            )
+            return None
+        page = await app.session_store.query_pending_actions(
+            PendingActionQuery(session_id=session_id, kind=PendingActionKind.USER_INPUT)
+        )
+        if not any(action.input_id == input_id for action in page.actions):
+            await complete_managed_task(
+                app.task_store,
+                task,
+                worker_id,
+                {"session_id": session_id, "status": "already_settled"},
+            )
+            return None
+        try:
+            validated = UserInputResponse(
+                session_id=session_id,
+                input_id=input_id,
+                answer=task.input.get("body", ""),
+            )
+        except ValidationError:
+            await complete_managed_task(
+                app.task_store,
+                task,
+                worker_id,
+                {"session_id": session_id, "status": "invalid_reply"},
+            )
+            return None
+        queued = await create_task_once(
+            app.task_store,
+            TaskCreate(
+                type="answer-question",
+                retry_key=f"answer:{session_id}:{input_id}",
+                restartable=True,
+                retry_budget=TaskRetryBudget(max_attempts=1, max_elapsed_seconds=None),
+                input={
+                    "session_id": session_id,
+                    "input_id": input_id,
+                    "item_id": item_id,
+                    "recipient": recipient,
+                    "body": validated.answer,
+                },
+            ),
+        )
+        if queued.task is None:
+            result = {"session_id": session_id, "status": "answer_task_deleted"}
+        elif queued.task.status is TaskStatus.COMPLETED:
+            result = {
+                "session_id": session_id,
+                "status": "already_settled",
+                "answer_task_id": queued.task.id,
+            }
+        elif queued.task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+            result = {
+                "session_id": session_id,
+                "status": f"answer_task_{queued.task.status.value}",
+                "answer_task_id": queued.task.id,
+            }
+        elif queued.created:
+            result = {
+                "session_id": session_id,
+                "status": "queued_answer",
+                "answer_task_id": queued.task.id,
+            }
+        else:
+            result = {
+                "session_id": session_id,
+                "status": "answer_already_queued",
+                "answer_task_id": queued.task.id,
+            }
+        await complete_managed_task(app.task_store, task, worker_id, result)
+        return None
+
+    async def _handle_answer_question(app: Any, task: Any, worker_id: str) -> None:
+        session_id = task.input["session_id"]
+        input_id = task.input["input_id"]
+        item_id = task.input["item_id"]
+        recipient = task.input["recipient"]
+        labels = {"item": item_id}
+        try:
+            async with active_time_limit(
+                app.session_store, item_limit_s, sessions=SessionQuery(labels=labels)
+            ) as deadline:
+                page = await app.session_store.query_pending_actions(
+                    PendingActionQuery(session_id=session_id, kind=PendingActionKind.USER_INPUT)
+                )
+                if any(action.input_id == input_id for action in page.actions):
+                    view = await app.inspect_human_review(session_id, context=QUESTION_REVIEWER)
+                    if (
+                        view.kind != "user_input"
+                        or view.interaction_id != input_id
+                        or view.reference is None
+                    ):
+                        await complete_managed_task(
+                            app.task_store,
+                            task,
+                            worker_id,
+                            {"session_id": session_id, "status": "already_settled"},
+                        )
+                        return
+                    response = UserInputResponse(
+                        session_id=session_id,
+                        input_id=input_id,
+                        answer=task.input["body"],
+                        review_reference=view.reference,
+                        execution_deadline=deadline,
+                    )
+                    async with contextlib.aclosing(app.resolve_user_input(response)) as stream:
+                        events = [event async for event in stream]
+                    outcome = RunOutcome.from_events(events)
+                elif task.restart_count > 0:
+                    outcome = RunOutcome.from_events(
+                        await app.session_store.load_events(session_id)
+                    )
+                else:
+                    await complete_managed_task(
+                        app.task_store,
+                        task,
+                        worker_id,
+                        {"session_id": session_id, "status": "already_settled"},
+                    )
+                    return
+                await _settle_item_outcome(
+                    app,
+                    task,
+                    worker_id,
+                    outcome,
+                    item_id=item_id,
+                    recipient=recipient,
+                    labels=labels,
+                )
+        except ExecutionDeadlineExceeded:
+            await complete_managed_task(
+                app.task_store,
+                task,
+                worker_id,
+                {"session_id": session_id, "status": "time_limit_exceeded"},
+            )
+
+    return handle_task
+```
+
+Run one worker over all three task types
+(`TaskQuery(types=("review-item", "email-reply", "answer-question"))`): when item A
+pauses on `ask_user`, its `review-item` task finishes with
+`{"paused_session": outcome.session_id}` and the same worker immediately runs item B.
+
+The `email_questions` row is written before `run_tool_call_once` with the normalized
+`recipient` and with `message_id` left `NULL` until it is known. A send that waits for
+a person's approval has no message id for hours, and Cayu's record of
+`ask-{session_id}-{input_id}` already holds the message id in `result.structured` once
+the tool runs, so no watcher and no "sent" column is needed: whoever looks up a reply
+fills in any missing message ids with `app.read_tool_call_proposal(send_id)`.
+
+Authenticate the incoming reply in the webhook and pass the verified `sender` address
+to `enqueue_email_reply`, which queues it once with `create_task_once`, the mail's own
+id as `retry_key`, `restartable=True`, and a `TaskRetryBudget` with
+`max_elapsed_seconds` (choose `max_wait_seconds` for your service so a reply that
+answers no question of ours still ends). `TaskDeferred(delay_seconds=...)` is only for
+the short gap between the mail service accepting the message and Cayu storing the tool
+result; a handler may return `TaskDeferred` only for a restartable root task with no
+session and no managed schedule. When a row matches, `_handle_email_reply` verifies that the normalized sender
+matches the question's recorded `recipient` — rejecting an unexpected sender without
+settling the question so someone who saw the `Message-ID` cannot hijack the reply —
+checks that `input_id` still waits, and validates the reply body through
+`UserInputResponse` before calling `create_task_once` so a blank or invalid email does
+not consume the `answer:{session_id}:{input_id}` retry key and block a corrected reply.
+It then inspects the returned `TaskOnce` rather than assuming a new task was queued,
+surfacing an earlier failed, cancelled or deleted `answer-question` task explicitly
+instead of reporting `queued_answer`. Handing the continuation to an unbudgeted task
+(`max_elapsed_seconds=None`) keeps the reply task's short matching deadline from being
+bound onto a multi-day review session that may ask another question later.
+
+`_handle_answer_question` answers with `app.resolve_user_input(...)` only if that exact
+`input_id` still waits, and passes the resumed events through `_settle_item_outcome`
+just like the initial turn: a follow-up `ask_user` is recorded and emailed once, a
+failed session raises instead of being hidden, and a completed session records its
+final answer. Duplicate deliveries and second replies after settlement change nothing.
+
+Every session of the item — the review session, every sending session, and each
+resumed continuation — runs inside `active_time_limit` with the same `labels`:
+`_handle_answer_question` passes the remaining `deadline` yielded by
+`active_time_limit` as `UserInputResponse(..., execution_deadline=deadline)` so time
+spent in sending sessions is deducted from the item's shared budget (and an already
+exhausted item ends cleanly without another model turn), while days spent waiting for
+a person's reply or approval do not count. `active_time_limit` leaves out time between
+turns and anything sent outside a session.
+
+A deploy that keeps the agent's tools, policies, model and declared
+`execution_profile_identity` unchanged resumes waiting questions when their replies
+arrive. A deploy that changes any of those — or leaves a custom tool or policy without
+a declared identity — causes `resolve_user_input` to raise
+`ExecutionProfileMismatchError` at the continuation boundary: a waiting question must
+continue under the profile it started with and cannot adopt a changed profile in place.
+Keep those identities stable while questions wait, finish or close waiting sessions
+before changing the agent's tool set, and see
+`cayu guide diagnostics#execution-profile-mismatch`. To stop a whole job while replies
+and deliveries may still arrive, add a shared job label to its tasks and sessions and
+see [Cancel a whole job](#cancel-a-whole-job).
+
 ## Waiting for a webhook
 
 A CI result, a payment or a render job that arrives by webhook, with a deadline, is an
