@@ -77,3 +77,66 @@ async def test_initial_input_is_readable_after_setup_interruption(
             assert await store.load_deferred_interaction_input(sid) is None
         finally:
             await app.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+async def test_operator_interrupt_while_setup_runs_can_resume(
+    backend, sqlite_resources, monkeypatch
+):
+    from cayu.environments import Environment
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions import InterruptSessionRequest, ResumeRequest
+
+    async with sqlite_resources as resources:
+        store = (
+            InMemorySessionStore()
+            if backend == "memory"
+            else resources.own(SQLiteSessionStore(resources.path()))
+        )
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_environment(Environment(EnvironmentSpec(name="local")), default=True)
+        provider = ScriptedModelProvider(
+            [[ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed()]]
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake", system_prompt="Always be concise.")
+        )
+        sid = "interrupt-setup"
+        source = Message.text("user", "Find my order")
+        entered = asyncio.Event()
+
+        async def wait(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def run():
+            async for _ in app.run(
+                RunRequest(session_id=sid, agent_name="assistant", messages=[source])
+            ):
+                pass
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(app._environment_lifecycle, "resolve_factory", wait)
+                owner = asyncio.create_task(run())
+                await asyncio.wait_for(entered.wait(), 10)
+                async for _ in app.interrupt_session(InterruptSessionRequest(session_id=sid)):
+                    pass
+                await asyncio.wait_for(owner, 10)
+            assert not provider.requests
+            assert (await store.load(sid)).status is SessionStatus.INTERRUPTED
+            assert "initial_transcript_pending" not in await store.load_checkpoint(sid)
+            assert await store.load_transcript(sid) == [
+                Message.text("system", "Always be concise."),
+                source,
+            ]
+            async for _ in app.resume(
+                ResumeRequest(session_id=sid, messages=[Message.text("user", "continue")])
+            ):
+                pass
+            assert (await store.load(sid)).status is SessionStatus.COMPLETED
+            assert len(provider.requests) == 1
+        finally:
+            await app.aclose()

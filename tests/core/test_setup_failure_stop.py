@@ -24,8 +24,8 @@ from tests.core.test_sleep_until import _collect, _StableScriptedProvider
 from tests.runtime.runtime_tool_support import SideEffectTool
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
-from cayu.environments.base import EnvironmentSpec
-from cayu.environments.factory import EnvironmentFactory
+from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.environments.factory import EnvironmentFactory, EnvironmentFactoryResult
 from cayu.runtime import _session_control
 from cayu.sessions._invocation_terminal_decision import (
     invocation_terminal_decision_from_checkpoint,
@@ -63,6 +63,8 @@ class _Factory(EnvironmentFactory):
         self.reached = None
 
     async def create(self, request):
+        if self.reached is None:
+            return EnvironmentFactoryResult(environment=Environment(EnvironmentSpec(name="made")))
         await self.reached()
         raise AssertionError("Setup went on.")
 
@@ -117,7 +119,12 @@ async def _end_a_setup(
             patch.setattr(_session_control, "ACTIVE_INTERRUPTED_EVENT_WAIT_ATTEMPTS", 100)
             stop = _Stop(patch, stopper, session_id, timing)
 
+            armed = [True]
+
             async def reached() -> None:
+                # Inject the fault once. Settling a failed factory now also
+                # publishes the initial transcript.
+                armed.clear()
                 if where == "ordinary":
                     await stop.land()
                     if start == "resume":
@@ -135,12 +142,10 @@ async def _end_a_setup(
                 else "replace_initial_transcript_messages"
             )
             read = getattr(app._runtime_session_store, read_in_setup)
-            armed = [True]
 
             async def read_or_break(read_id, *args, **options):
                 current = await sessions.load(read_id)
                 if armed and current.status is SessionStatus.RUNNING:
-                    armed.clear()
                     await reached()
                 return await read(read_id, *args, **options)
 
@@ -189,11 +194,15 @@ async def _end_a_setup(
             "settled_outcome": None if settled is None else settled.outcome.value,
             "task": None if linked is None else linked.status,
         }
+        # Resume retries environment creation now that setup can publish the
+        # transcript on a stop. Do not inject the initial stop on the retry.
+        factory.reached = None
         # An environment factory without a declared identity resumes only in its own app.
         again = (app if start == "run" else other).resume(
             ResumeRequest(session_id=session_id, messages=messages)
         )
-        [outcome] = await asyncio.gather(_collect(again), return_exceptions=True)
+        async with asyncio.timeout(60):
+            [outcome] = await asyncio.gather(_collect(again), return_exceptions=True)
         seen["resumed"] = outcome[-1].type if isinstance(outcome, list) else repr(outcome)
         return seen
     finally:
@@ -295,10 +304,8 @@ def test_the_first_durable_outcome_of_a_failing_setup_is_the_only_one(
         assert raced["hooks"] == ["operator_requested"]
         if stopped_by == "same_app":
             assert stopped == [EventType.SESSION_INTERRUPTED]
-        # A session whose first input was never set up refuses to go on, as documented.
-        assert raced["resumed"] == EventType.SESSION_COMPLETED or (
-            start == "run" and "initial transcript" in raced["resumed"]
-        )
+        assert "initial_transcript_pending" not in raced["checkpoint"]
+        assert raced["resumed"] == EventType.SESSION_COMPLETED
         assert task != "started" or raced["task"] is TaskStatus.RUNNING
     assert not raced["decision_owed"]
     assert not {"pending_session_interrupt", "pending_interruption_cascade"} & {
@@ -442,7 +449,7 @@ def test_a_recovered_setup_failure_keeps_the_first_message(fails, stores, monkey
 
         factory.reached = break_setup
         owner, name = (
-            (app._runtime_session_store, "materialize_deferred_interaction_input")
+            (app._runtime_session_store, "replace_initial_transcript_messages")
             if fails == "the_input"
             else (tasks, "fail_task")
         )

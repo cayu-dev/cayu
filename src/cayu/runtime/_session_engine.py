@@ -518,7 +518,11 @@ from cayu.runtime.tool_completion import (
 )
 from cayu.sessions._checkpoint_mutations import runtime_publication_checkpoint_mutation
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
-from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._checkpoint_publication import (
+    _initial_transcript_pending_interaction_id,
+    _publish_staged_setup_input,
+    _stage_setup_failure_input,
+)
 from cayu.sessions._deadline_replacement import ExecutionDeadlineAdmission
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
@@ -1931,9 +1935,54 @@ class SessionEngine(BeforeStopPolicies):
             pre_run_task_started = False
             setup_returned = False
             setup_group_observation = None
-            interaction_started = True
             messages: list[Message] | None = None
             prompt_contribution_manifest: PromptContributionManifest | None = None
+
+            initial_write_failed = False
+
+            async def publish_initial_messages(staging: bool = False) -> tuple[list[Message], int]:
+                targeted_projection_marker = (
+                    targeted_tool_projection_marker_message(
+                        targeted_tool_grants,
+                        interaction_id=interaction_id,
+                        generation_id=targeted_tool_view_generation_id(
+                            session_id=session.id,
+                            root_invocation_id=session.invocation.root_invocation_id,
+                        ),
+                    )
+                    if targeted_tool_grants
+                    and targeted_tool_projection
+                    is TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS
+                    else None
+                )
+                initial_source_messages = list(request.messages)
+                if targeted_projection_marker is not None:
+                    initial_source_messages.append(targeted_projection_marker)
+                messages = transcript_helpers.initial_messages(
+                    system_prompt=rendered_system_prompt,
+                    request_messages=initial_source_messages,
+                )
+                await self.session_store.replace_initial_transcript_messages(
+                    session.id,
+                    request.messages,
+                    messages,
+                    checkpoint_transform=_stage_setup_failure_input if staging else None,
+                    runtime_suffix_count=int(targeted_projection_marker is not None),
+                )
+                return messages, len(messages) - len(initial_source_messages)
+
+            async def publish_interrupted_setup(staging: bool = False) -> None:
+                # Publication can have committed even when its await was cancelled.
+                # Prepared children have deferred input without a bootstrap marker.
+                deferred = await self.session_store.load_deferred_interaction_input(session.id)
+                if deferred is not None and deferred.interaction_id == interaction_id:
+                    await publish_initial_messages(staging)
+                elif deferred is None and not staging:
+                    checkpoint = await self.session_store.load_checkpoint(session.id)
+                    if _initial_transcript_pending_interaction_id(checkpoint) == interaction_id:
+                        await self.session_store.transform_checkpoint(
+                            session.id, _publish_staged_setup_input(interaction_id)
+                        )
 
             async def abandon_cancelled_setup() -> None:
                 # Once the session is terminal, settlement skips the abandonment callback.
@@ -2109,43 +2158,11 @@ class SessionEngine(BeforeStopPolicies):
                         contributions=prompt_contributions,
                         config=self._request_footprint,
                     )
-                targeted_projection_marker = (
-                    targeted_tool_projection_marker_message(
-                        targeted_tool_grants,
-                        interaction_id=interaction_id,
-                        generation_id=targeted_tool_view_generation_id(
-                            session_id=session.id,
-                            root_invocation_id=session.invocation.root_invocation_id,
-                        ),
-                    )
-                    if targeted_tool_grants
-                    and targeted_tool_projection
-                    is TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS
-                    else None
-                )
-                initial_source_messages = [
-                    *request.messages,
-                    *(() if targeted_projection_marker is None else (targeted_projection_marker,)),
-                ]
-                messages = transcript_helpers.initial_messages(
-                    system_prompt=rendered_system_prompt,
-                    request_messages=initial_source_messages,
-                )
-                if targeted_projection_marker is None:
-                    # Preserve the established call shape for stores that do not
-                    # participate in native targeted-tool projection.
-                    await self.session_store.replace_initial_transcript_messages(
-                        session.id,
-                        request.messages,
-                        messages,
-                    )
-                else:
-                    await self.session_store.replace_initial_transcript_messages(
-                        session.id,
-                        request.messages,
-                        messages,
-                        runtime_suffix_count=1,
-                    )
+                try:
+                    messages, message_start_index = await publish_initial_messages()
+                except Exception:
+                    initial_write_failed = True
+                    raise
                 if pause_after_initial_transcript:
                     # Native fixture preparation admits the exact transcript and
                     # closes its interaction before any model-loop/provider work.
@@ -2162,7 +2179,7 @@ class SessionEngine(BeforeStopPolicies):
                             "agent_name": registered_agent.spec.name,
                             SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY: session_input_contract_evidence(
                                 request,
-                                message_start_index=(len(messages) - len(initial_source_messages)),
+                                message_start_index=message_start_index,
                             ),
                             **(
                                 {}
@@ -2221,8 +2238,7 @@ class SessionEngine(BeforeStopPolicies):
                 if await self._recovery_ownership.interrupt_requested_for_exit(
                     cancellation, lambda: self._session_control.interrupt_requested(session.id)
                 ):
-                    if interaction_started:
-                        await self.session_store.materialize_deferred_interaction_input(session.id)
+                    await publish_interrupted_setup()
                     async for event in self._session_finalization.handle_session_interrupted(
                         session=session,
                         registered_agent=registered_agent,
@@ -2263,6 +2279,8 @@ class SessionEngine(BeforeStopPolicies):
                         started=pre_run_task_started,
                     ),
                     active_run=active_factory_run,
+                    initial_input=publish_interrupted_setup,
+                    initial_write_failed=initial_write_failed,
                 )
                 # Failure settlement is complete before these buffered events
                 # become visible. Closing at a terminal event must still retire
@@ -2283,13 +2301,6 @@ class SessionEngine(BeforeStopPolicies):
                     await settle_cancelled_setup(exc)
                     raise
                 if binding_finalize_explicit_cancellation(exc) is not None:
-
-                    async def prepare_interruption() -> None:
-                        if interaction_started:
-                            await self.session_store.materialize_deferred_interaction_input(
-                                session.id
-                            )
-
                     (
                         _interruption_events,
                         propagated_failure,
@@ -2301,7 +2312,7 @@ class SessionEngine(BeforeStopPolicies):
                         environment_name=_environment_name(registered_environment),
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
-                        prepare_interruption=prepare_interruption,
+                        prepare_interruption=publish_interrupted_setup,
                     )
                     if propagated_failure is exc:
                         raise
@@ -2505,7 +2516,7 @@ class SessionEngine(BeforeStopPolicies):
                     **({} if model_slot_evidence is None else {"model_slot": model_slot_evidence}),
                     SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY: session_input_contract_evidence(
                         request,
-                        message_start_index=(len(messages) - len(initial_source_messages)),
+                        message_start_index=message_start_index,
                     ),
                     **(
                         {}

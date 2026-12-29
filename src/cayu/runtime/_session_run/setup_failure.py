@@ -94,6 +94,8 @@ class SetupFailurePublication:
         task: SetupTask,
         active_run: ActiveSessionRun[SessionUsageTracker] | None,
         input_stays_private: Callable[[], Awaitable[bool]] | None = None,
+        initial_input: Callable[[bool], Awaitable[None]] | None = None,
+        initial_write_failed: bool = False,
     ) -> list[Event]:
         """Settle the failure whole and return its events, or those of the stop that won.
 
@@ -108,6 +110,18 @@ class SetupFailurePublication:
         environment_name = invocation.binding.environment_name
 
         async def publish_input() -> None:
+            # A stop can win after this write but before failure commits.
+            # Keep the same resumable input as an ordinary setup interruption.
+            if initial_input is not None:
+                try:
+                    await initial_input(True)
+                    return
+                except Exception:
+                    # The transcript writer itself can be the failing setup
+                    # step. Preserve the original input for terminal evidence
+                    # and let the failure settle its task in that case.
+                    if not initial_write_failed or ledger.before_abandonment is None:
+                        raise
             if ledger.before_abandonment is not None:
                 await ledger.before_abandonment()
 
@@ -171,7 +185,10 @@ class SetupFailurePublication:
                 raise ended
             clear_current_task_cancellation()
             settled.extend(await self.close_round_of_stop(session, invocation))
-            await publish_input()
+            if initial_input is not None:
+                await initial_input(False)
+            else:
+                await publish_input()
             async for event in self.session_finalization.handle_session_interrupted(
                 session=session,
                 registered_agent=invocation.registered_agent,

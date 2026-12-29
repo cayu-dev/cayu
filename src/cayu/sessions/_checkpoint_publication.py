@@ -468,6 +468,38 @@ def _initial_transcript_pending_interaction_id(
     return require_clean_nonblank(interaction_id, "interaction_id")
 
 
+def _stage_setup_failure_input(
+    session: Session, checkpoint: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Record a full transcript without admitting a failed setup for reuse.
+
+    Called inside the initial transcript write. A racing stop can publish this
+    exact input. Failure keeps the setup marker for allocation cleanup and the
+    refusal of resume before the environment ever started.
+    """
+
+    if _initial_transcript_pending_interaction_id(checkpoint) is not None:
+        assert checkpoint is not None
+        checkpoint[INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY]["staged"] = True
+    return checkpoint
+
+
+def _publish_staged_setup_input(interaction_id: str) -> CheckpointTransform:
+    def publish(session: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+        if _initial_transcript_pending_interaction_id(checkpoint) is None:
+            return checkpoint
+        assert checkpoint is not None
+        if (
+            _initial_transcript_pending_interaction_id(checkpoint) != interaction_id
+            or checkpoint[INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY].get("staged") is not True
+        ):
+            raise RuntimeError("The interrupted setup has no matching staged transcript.")
+        checkpoint.pop(INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY)
+        return checkpoint
+
+    return publish
+
+
 def _checkpoint_after_initial_transcript_publication(
     checkpoint: dict[str, Any] | None,
     *,
@@ -481,6 +513,8 @@ def _checkpoint_after_initial_transcript_publication(
     if pending_interaction_id != interaction_id:
         raise RuntimeError("Initial transcript authority changed before finalization.")
     assert checkpoint is not None
+    if checkpoint[INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY].get("staged") is True:
+        return checkpoint
     updated = copy_durable_json_object(checkpoint, "checkpoint")
     updated.pop(INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY)
     return updated or None
