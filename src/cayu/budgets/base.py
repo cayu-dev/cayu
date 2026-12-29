@@ -2143,6 +2143,8 @@ class BudgetLedger(ABC):
     _producer_budget_readback_version = 0
     # Set by a class whose own ``reserve`` admits by the latest answer any process gave it.
     _reads_managed_amounts = False
+    # Set by a class that records monotonic opening spend for mid-window ceilings.
+    _records_opening_spend = False
 
     def _keeps_managed_amounts(self) -> bool:
         """Whether this ledger may answer with another amount than the limit it was given.
@@ -2160,6 +2162,19 @@ class BudgetLedger(ABC):
             for name in ("reserve", "reserve_batch", "_learn_managed_amounts")
         )
 
+    def _keeps_opening_spend(self) -> bool:
+        """Whether this ledger records opening spend for mid-window spending ceilings."""
+
+        methods = ("reserve", "reserve_batch", "_record_opening_spend", "_completed_settled_amount")
+        return all(
+            name not in vars(self)
+            and next(owner for owner in type(self).__mro__ if name in owner.__dict__).__dict__.get(
+                "_records_opening_spend"
+            )
+            is True
+            for name in methods
+        )
+
     async def _learn_managed_amounts(self, limits: tuple[_EffectiveBudgetLimit, ...]) -> None:
         """Keep each limit's ``managed_amount`` answer, unless it can't hold any more.
 
@@ -2167,6 +2182,20 @@ class BudgetLedger(ABC):
         """
 
         raise NotImplementedError("This BudgetLedger does not keep managed amounts.")
+
+    async def _record_opening_spend(
+        self, *, limit: _EffectiveBudgetLimit, window_start: datetime, amount: Decimal
+    ) -> Decimal:
+        """Record or raise opening spend for ``limit`` in the window starting at ``window_start``."""
+
+        raise NotImplementedError("This BudgetLedger does not record opening spend.")
+
+    async def _completed_settled_amount(
+        self, *, limit: _EffectiveBudgetLimit, since: datetime | None, until: datetime | None
+    ) -> Decimal:
+        """Sum settled amounts in ``[since, until)``, excluding conservative settlements."""
+
+        raise NotImplementedError("This BudgetLedger does not report completed settled amounts.")
 
     def _supports_producer_budget_readback(self) -> bool:
         if (
@@ -2882,6 +2911,7 @@ class InMemoryBudgetLedger(BudgetLedger):
 
     _producer_budget_readback_version = 1
     _reads_managed_amounts = True
+    _records_opening_spend = True
     _keeps_pending_charges = True
 
     def __init__(
@@ -3004,6 +3034,50 @@ class InMemoryBudgetLedger(BudgetLedger):
                     record.reservation_id,
                 )
             return result
+
+    async def _record_opening_spend(
+        self, *, limit: _EffectiveBudgetLimit, window_start: datetime, amount: Decimal
+    ) -> Decimal:
+        from cayu.budgets._opening_spend import (
+            opening_spend_record,
+            validate_existing_opening_spend,
+        )
+
+        record = opening_spend_record(limit, window_start=window_start, amount=amount)
+        async with self._lock:
+            existing = self._records.get(record.reservation_id)
+            if existing is None:
+                self._records[record.reservation_id] = record.model_copy(deep=True)
+                insort(
+                    self._reservation_ids_by_session.setdefault(record.session_id, []),
+                    record.reservation_id,
+                )
+                return record.reserved_amount
+            standing = validate_existing_opening_spend(existing, record)
+            if record.reserved_amount > standing:
+                self._records[record.reservation_id] = record.model_copy(deep=True)
+                return record.reserved_amount
+            return standing
+
+    async def _completed_settled_amount(
+        self, *, limit: _EffectiveBudgetLimit, since: datetime | None, until: datetime | None
+    ) -> Decimal:
+        since_utc = None if since is None else _utc_datetime(since, "since")
+        until_utc = None if until is None else _utc_datetime(until, "until")
+        async with self._lock:
+            return _exact_sum(
+                record.actual_amount or Decimal("0")
+                for record in self._records.values()
+                if record.budget_limit_id == limit.budget_limit_id
+                and record.status == "reconciled"
+                and (since_utc is None or record.updated_at >= since_utc)
+                and (until_utc is None or record.updated_at < until_utc)
+                and (
+                    (settled := self._settlements.get(budget_settlement_id(record.reservation_id)))
+                    is None
+                    or settled.settlement_kind != "conservative"
+                )
+            )
 
     @property
     def reservation_ttl_seconds(self) -> int | None:

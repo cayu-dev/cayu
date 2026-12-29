@@ -303,10 +303,10 @@ retries and failovers, context compaction, `ctx.inference` and `BudgetCharges`.
   the setting that gives it a bound: a model without a known output limit or context window
   when the request sets no output cap, or such input without a known window.
 - **A call whose end is unknown** counts at all it held.
-- **What was spent before the ceiling was set** counts in the check before each call, but
-  isn't in the ledger under it. A call that could cost more than that check left is refused.
-  For the rest of that day or month, calls that run at once can still pass the ceiling
-  together, by what they cost.
+- **What was spent before the ceiling was set** (or while it was cleared) is recorded as
+  opening spend in the ledger before holds are taken, so calls that run at once across
+  workers sharing a bundled ledger stay within the ceiling. Calls already in flight without
+  a hold count once they finish; a custom `BudgetLedger` keeps the pre-call check.
 - **The budget ledger has to be as durable as the sessions**, which `open_application_stores`
   takes care of. With a durable session store and a ledger kept in memory, a ceiling is
   only checked before each call, and a warning says so.

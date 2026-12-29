@@ -30,6 +30,7 @@ from cayu.budgets._batch import (
     stamp_batch,
 )
 from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
+from cayu.budgets._opening_spend import opening_spend_record, validate_existing_opening_spend
 from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge, correction
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
@@ -172,6 +173,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     _producer_budget_readback_version = 1
     _keeps_pending_charges = True
     _reads_managed_amounts = True
+    _records_opening_spend = True
 
     def __init__(
         self,
@@ -461,6 +463,75 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
             except BaseException:
                 await conn.rollback()
                 raise
+
+    async def _record_opening_spend(
+        self, *, limit: _EffectiveBudgetLimit, window_start: datetime, amount: Decimal
+    ) -> Decimal:
+        record = opening_spend_record(limit, window_start=window_start, amount=amount)
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT pg_advisory_xact_lock(%s)", (_budget_advisory_lock_key(limit),)
+                    )
+                    await cur.execute(
+                        cast(
+                            "LiteralString",
+                            f"SELECT {_RECORD_COLUMNS} FROM cayu_budget_reservations "
+                            "WHERE reservation_id = %s FOR UPDATE",
+                        ),
+                        (record.reservation_id,),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        await self._insert_record(cur, record)
+                        standing = record.reserved_amount
+                    else:
+                        standing = validate_existing_opening_spend(
+                            self._record_from_row(row), record
+                        )
+                        if record.reserved_amount > standing:
+                            await cur.execute(
+                                "UPDATE cayu_budget_reservations "
+                                "SET reserved_amount = %s, actual_amount = %s "
+                                "WHERE reservation_id = %s",
+                                (
+                                    record.reserved_amount,
+                                    record.reserved_amount,
+                                    record.reservation_id,
+                                ),
+                            )
+                            standing = record.reserved_amount
+                await conn.commit()
+                return standing
+            except BaseException:
+                await conn.rollback()
+                raise
+
+    async def _completed_settled_amount(
+        self, *, limit: _EffectiveBudgetLimit, since: datetime | None, until: datetime | None
+    ) -> Decimal:
+        await self._ensure_ready()
+        bound_sql = ""
+        params: list[object] = [limit.budget_limit_id]
+        if since is not None:
+            bound_sql += " AND r.updated_at >= %s"
+            params.append(pg_support.to_utc(_utc_datetime(since, "since")))
+        if until is not None:
+            bound_sql += " AND r.updated_at < %s"
+            params.append(pg_support.to_utc(_utc_datetime(until, "until")))
+        query = (
+            "SELECT COALESCE(SUM(r.actual_amount), 0) "
+            "FROM cayu_budget_reservations AS r "
+            "LEFT JOIN cayu_budget_settlements AS s ON s.reservation_id = r.reservation_id "
+            f"WHERE r.budget_limit_id = %s AND r.status = 'reconciled' {bound_sql} "
+            "AND COALESCE(s.settlement_json->>'settlement_kind', '') != 'conservative'"
+        )
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute(query, params)
+            row = await cur.fetchone()
+            return Decimal("0") if row is None or row[0] is None else Decimal(row[0])
 
     async def _stored_amounts(
         self, cur: Any, key: tuple[str, str]

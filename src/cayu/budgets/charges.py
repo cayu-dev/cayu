@@ -221,6 +221,7 @@ class BudgetCharges:
                     model_attempt_identity=identity,
                     allowance=OperationAllowance(wanted.allowance, wanted.unbounded_web_search),
                     admitted_pricing=evaluation.admitted_pricing,
+                    observed_ceiling_spend=evaluation.observed_ceiling_spend,
                     rejection_release_reason="budget charge refused",
                     accepted_record_error="Budget charge reservation did not produce a record.",
                 )

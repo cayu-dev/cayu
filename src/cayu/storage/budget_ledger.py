@@ -24,6 +24,7 @@ from cayu.budgets._batch import (
     stamp_batch,
 )
 from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
+from cayu.budgets._opening_spend import opening_spend_record, validate_existing_opening_spend
 from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge, correction
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
@@ -136,6 +137,7 @@ class SQLiteBudgetLedger(BudgetLedger):
 
     _producer_budget_readback_version = 1
     _reads_managed_amounts = True
+    _records_opening_spend = True
     _keeps_pending_charges = True
 
     def __init__(
@@ -414,6 +416,62 @@ class SQLiteBudgetLedger(BudgetLedger):
             except BaseException:
                 self._connection.rollback()
                 raise
+
+    async def _record_opening_spend(
+        self, *, limit: _EffectiveBudgetLimit, window_start: datetime, amount: Decimal
+    ) -> Decimal:
+        record = opening_spend_record(limit, window_start=window_start, amount=amount)
+        async with self._lock:
+            try:
+                self._connection.execute("BEGIN IMMEDIATE")
+                row = self._connection.execute(
+                    f"SELECT {_RECORD_COLUMNS} FROM cayu_budget_reservations WHERE reservation_id = ?",
+                    (record.reservation_id,),
+                ).fetchone()
+                if row is None:
+                    self._insert_record_unlocked(record)
+                    standing = record.reserved_amount
+                else:
+                    standing = validate_existing_opening_spend(self._record_from_row(row), record)
+                    if record.reserved_amount > standing:
+                        amount_text = str(record.reserved_amount)
+                        self._connection.execute(
+                            "UPDATE cayu_budget_reservations "
+                            "SET reserved_amount = ?, actual_amount = ? WHERE reservation_id = ?",
+                            (amount_text, amount_text, record.reservation_id),
+                        )
+                        standing = record.reserved_amount
+                self._connection.commit()
+                return standing
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    async def _completed_settled_amount(
+        self, *, limit: _EffectiveBudgetLimit, since: datetime | None, until: datetime | None
+    ) -> Decimal:
+        cutoff = sqlite_records.format_optional_datetime(
+            None if since is None else _utc_datetime(since, "since")
+        )
+        upper = sqlite_records.format_optional_datetime(
+            None if until is None else _utc_datetime(until, "until")
+        )
+        async with self._lock:
+            if self._has_no_tables_unlocked():
+                return Decimal("0")
+            rows = self._connection.execute(
+                """
+                SELECT r.actual_amount
+                FROM cayu_budget_reservations AS r
+                LEFT JOIN cayu_budget_settlements AS s ON s.reservation_id = r.reservation_id
+                WHERE r.budget_limit_id = ? AND r.status = 'reconciled'
+                  AND (? IS NULL OR r.updated_at >= ?) AND (? IS NULL OR r.updated_at < ?)
+                  AND COALESCE(json_extract(s.settlement_json, '$.settlement_kind'), '') != 'conservative'
+                """,
+                (limit.budget_limit_id, cutoff, cutoff, upper, upper),
+            ).fetchall()
+        with localcontext(prec=MAX_PREC):
+            return sum((Decimal(row[0] or "0") for row in rows), Decimal("0"))
 
     def _stored_amounts_unlocked(self, key: tuple[str, str]) -> tuple[ManagedAmountAnswer, ...]:
         rows = self._connection.execute(READ_SQL, key).fetchall()

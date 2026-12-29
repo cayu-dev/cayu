@@ -3948,6 +3948,7 @@ class ModelStepRun:
             binding=resolved_budget_binding,
             _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
             admitted_pricing=self._limit_gate.admitted_pricing,
+            observed_ceiling_spend=self._limit_gate.observed_ceiling_spend,
             runtime_tool_step=runtime_tool_step,
             hosted_tools=model_request.hosted_tools,
             may_repeat_requests=self._request_provider.may_repeat_requests,
