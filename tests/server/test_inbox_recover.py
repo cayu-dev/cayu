@@ -353,7 +353,10 @@ def crashed(request, tmp_path, recovery_auth):
         pause=pause,
         secret=secret,
     )
-    lifecycle = ServerLifecycleConfig(orphaned_session_reconcile_interval_seconds=None)
+    # Only the recovery below takes the session over, so it has ended when a test reads the inbox.
+    lifecycle = ServerLifecycleConfig(
+        orphaned_session_reconcile_interval_seconds=None, finish_stored_approvals=False
+    )
     config = ServerConfig.protected(recovery_auth, lifecycle=lifecycle)
     with TestClient(create_server(app, config=config)) as client:
 
