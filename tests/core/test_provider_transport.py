@@ -1900,6 +1900,334 @@ async def test_http_sse_preserves_error_status_when_identity_body_read_fails() -
     assert stream.closed
 
 
+class _FailingBodyByteStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self):
+        yield b'{"error":'
+        raise httpx.ReadError("error response body disconnected")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "unreadable_kind",
+    [
+        "compressed",
+        "oversized_length",
+        "oversized_stream",
+        "idle_timeout",
+        "duration_timeout",
+        "read_error",
+    ],
+)
+async def test_http_sse_passes_unread_header_only_response_to_adapter_on_unreadable_body(
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable_kind: str,
+) -> None:
+    from cayu.providers._rejection_diagnostics import project_rejection_response
+    from cayu.providers.gateway import HttpxGatewayTransport
+
+    monkeypatch.setattr("cayu.providers._http.MAX_PROVIDER_ERROR_BODY_BYTES", 16)
+    headers: dict[str, str] = {
+        "content-type": "application/json",
+        "retry-after": "5",
+        "x-should-retry": "false",
+        "x-cayu-request-id": "req-header-example",
+    }
+    stream: _ChunkedByteStream | _BlockingByteStream | _EndlessByteStream | _FailingBodyByteStream
+    if unreadable_kind == "compressed":
+        headers["content-encoding"] = "gzip"
+        stream = _ChunkedByteStream([gzip.compress(b'{"error":{"message":"compressed"}}')])
+    elif unreadable_kind == "oversized_length":
+        headers["content-length"] = "32"
+        stream = _ChunkedByteStream([b"x" * 32])
+    elif unreadable_kind == "oversized_stream":
+        stream = _ChunkedByteStream([b"x" * 17])
+    elif unreadable_kind == "idle_timeout":
+        stream = _BlockingByteStream()
+    elif unreadable_kind == "duration_timeout":
+        stream = _EndlessByteStream()
+    else:
+        stream = _FailingBodyByteStream()
+
+    error_text_called = False
+    observed_response_not_read = False
+    observed_rejection: dict[str, str] = {}
+
+    def error_response_text(response: httpx.Response) -> str:
+        nonlocal error_text_called
+        error_text_called = True
+        return response.text
+
+    gateway_transport = HttpxGatewayTransport()
+
+    def api_error_from_response(
+        response: httpx.Response, message: str, retry_after_s: float | None
+    ) -> ChatCompletionsAPIError:
+        nonlocal observed_response_not_read, observed_rejection
+        try:
+            _ = response.content
+        except httpx.ResponseNotRead:
+            observed_response_not_read = True
+        observed_rejection = project_rejection_response(response)
+        return gateway_transport._api_error_from_response(response, message, retry_after_s)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, headers=headers, stream=stream, request=request)
+
+    timeout_s = 0.2 if unreadable_kind == "duration_timeout" else 5.0
+    idle_timeout_s = 0.2 if unreadable_kind == "idle_timeout" else 5.0
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = stream_sse_json_events(
+            client=client,
+            url="https://provider.example/v1/stream",
+            headers={},
+            payload={},
+            timeout_s=timeout_s,
+            transport_idle_timeout_s=idle_timeout_s,
+            protocol_idle_timeout_s=5.0,
+            semantic_progress_timeout_s=5.0,
+            absolute_stream_timeout_s=5.0,
+            request_label="Gateway API",
+            response_label="Gateway",
+            api_error=ChatCompletionsAPIError,
+            protocol_error=ChatCompletionsProtocolError,
+            error_response_text=error_response_text,
+            api_error_from_response=api_error_from_response,
+        )
+        with pytest.raises(ChatCompletionsAPIError) as captured:
+            await asyncio.wait_for(events.__anext__(), timeout=10)
+
+    error = captured.value
+    assert error.status_code == 503
+    assert error.retry_after_s == 5.0
+    assert error.retryable is False
+    assert error.request_id == "req-header-example"
+    assert observed_response_not_read is True
+    assert observed_rejection["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert error.rejection_diagnostic["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert not error_text_called
+    if unreadable_kind in {"compressed", "oversized_length"}:
+        assert isinstance(stream, _ChunkedByteStream)
+        assert stream.yielded_chunks == 0
+    assert stream.closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "adapter",
+    ["gw_chat", "gw_resp", "anthropic", "openai", "chat", "vertex", "none"],
+)
+@pytest.mark.parametrize("should_retry", ["false", "true", None])
+async def test_http_sse_unreadable_error_preserves_headers_across_all_adapters(
+    adapter: str,
+    should_retry: str | None,
+) -> None:
+    from cayu.providers._gateway_responses import GatewayResponsesTransport
+    from cayu.providers.anthropic import _anthropic_api_error_from_response
+    from cayu.providers.chat_completions import _chat_api_error_from_response
+    from cayu.providers.gateway import HttpxGatewayTransport
+    from cayu.providers.openai import _openai_api_error_from_response
+    from cayu.providers.vertex import _vertex_api_error_from_response
+
+    compressed = gzip.compress(b'{"error":{"message":"compressed error"}}')
+    stream = _ChunkedByteStream([compressed])
+    status_code = 409 if should_retry == "true" else 429
+    headers = {
+        "content-encoding": "gzip",
+        "content-type": "application/json",
+        "retry-after": "4",
+        "x-cayu-request-id": "req-gateway-example",
+        "x-request-id": "req-openai-example",
+        "request-id": "req-anthropic-example",
+    }
+    if should_retry is not None:
+        headers["x-should-retry"] = should_retry
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, headers=headers, stream=stream, request=request)
+
+    api_error_cls: type[ModelProviderError]
+    callback: Callable[[httpx.Response, str, float | None], Exception] | None
+    if adapter == "gw_chat":
+        api_error_cls = ChatCompletionsAPIError
+        callback = HttpxGatewayTransport()._api_error_from_response
+    elif adapter == "gw_resp":
+        api_error_cls = OpenAIAPIError
+        callback = GatewayResponsesTransport(
+            SharedAsyncClient(), allow_http=False
+        )._api_error_from_response
+    elif adapter == "anthropic":
+        api_error_cls = AnthropicAPIError
+        callback = _anthropic_api_error_from_response
+    elif adapter == "openai":
+        api_error_cls = OpenAIAPIError
+        callback = _openai_api_error_from_response
+    elif adapter == "chat":
+        api_error_cls = ChatCompletionsAPIError
+        callback = _chat_api_error_from_response
+    elif adapter == "vertex":
+        api_error_cls = VertexAPIError
+        callback = _vertex_api_error_from_response
+    else:
+        api_error_cls = OpenAIAPIError
+        callback = None
+
+    error_text_called = False
+
+    def error_response_text(response: httpx.Response) -> str:
+        nonlocal error_text_called
+        error_text_called = True
+        return response.text
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = stream_sse_json_events(
+            client=client,
+            url="https://provider.example/v1/stream",
+            headers={"Authorization": "Bearer secret-token-example"},
+            payload={},
+            timeout_s=1.0,
+            transport_idle_timeout_s=1.0,
+            protocol_idle_timeout_s=1.0,
+            semantic_progress_timeout_s=1.0,
+            absolute_stream_timeout_s=1.0,
+            request_label="Provider API",
+            response_label="Provider",
+            api_error=api_error_cls,
+            protocol_error=OpenAIProtocolError,
+            error_response_text=error_response_text,
+            api_error_from_response=callback,
+        )
+        with pytest.raises(api_error_cls) as captured:
+            await events.__anext__()
+
+    error = captured.value
+    assert not error_text_called
+    assert stream.yielded_chunks == 0
+    assert stream.closed
+    assert error.status_code == status_code
+    assert error.retry_after_s == 4.0
+
+    event = credential_safe_error_event(
+        error,
+        provider_label="Provider",
+        provider_name="provider",
+        credential_values=("secret-token-example",),
+    )
+    assert event.payload["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert event.payload["provider_api_request_mode"] == "streaming"
+
+    if adapter == "none":
+        assert error.response_body is None
+        assert error.retryable is None
+    else:
+        assert error.response_body == "[provider response body omitted]"
+
+    if adapter in {"gw_chat", "gw_resp"}:
+        expected_retryable = None if should_retry is None else (should_retry == "true")
+        assert error.retryable is expected_retryable
+        assert error.request_id == "req-gateway-example"
+        assert error._request_refused is False
+        assert event.payload["provider_api_classification_origin"] == "http"
+    elif adapter in {"anthropic", "openai", "chat"}:
+        if should_retry == "false":
+            assert error.retryable is False
+        elif should_retry is None:
+            assert error.retryable is None
+        else:
+            assert error.retryable is not True
+        assert event.payload["provider_api_classification_origin"] == "http"
+        if adapter == "anthropic":
+            assert error.request_id == "req-anthropic-example"
+        else:
+            assert error.request_id == "req-openai-example"
+    elif adapter == "vertex":
+        assert error.retryable is None
+        assert event.payload["provider_api_classification_origin"] == "http"
+
+    if adapter in {"openai", "gw_resp"}:
+        assert isinstance(error, OpenAIAPIError)
+        assert error.classification_origin == "http"
+        assert error.classification_reason == "explicit_status"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "header_request_id,expected_request_id",
+    [
+        ("req-cleanup-example", "req-cleanup-example"),
+        ("secret-token-example", None),
+    ],
+)
+async def test_http_sse_cleanup_error_and_redaction_preserve_unreadable_error_headers(
+    header_request_id: str,
+    expected_request_id: str | None,
+) -> None:
+    from cayu.providers.gateway import HttpxGatewayTransport
+
+    class FailingCloseByteStream(_ChunkedByteStream):
+        async def aclose(self) -> None:
+            self.closed = True
+            raise httpx.CloseError("close failed")
+
+    stream = FailingCloseByteStream([gzip.compress(b'{"error":{"message":"compressed"}}')])
+    gateway_transport = HttpxGatewayTransport()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            headers={
+                "content-encoding": "gzip",
+                "content-type": "application/json",
+                "x-should-retry": "false",
+                "x-cayu-request-id": header_request_id,
+            },
+            stream=stream,
+            request=request,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = stream_sse_json_events(
+            client=client,
+            url="https://provider.example/v1/stream",
+            headers={"Authorization": "Bearer secret-token-example"},
+            payload={},
+            timeout_s=1.0,
+            transport_idle_timeout_s=1.0,
+            protocol_idle_timeout_s=1.0,
+            semantic_progress_timeout_s=1.0,
+            absolute_stream_timeout_s=1.0,
+            request_label="Gateway API",
+            response_label="Gateway",
+            api_error=ChatCompletionsAPIError,
+            protocol_error=ChatCompletionsProtocolError,
+            error_response_text=lambda response: response.text,
+            api_error_from_response=gateway_transport._api_error_from_response,
+        )
+        with pytest.raises(ProviderStreamCleanupError) as captured:
+            await events.__anext__()
+
+    error = captured.value
+    assert error.status_code == 503
+    assert error.retryable is False
+    assert error.request_id == header_request_id
+    assert stream.yielded_chunks == 0
+    assert stream.closed
+    event = credential_safe_error_event(
+        error,
+        provider_label="Gateway",
+        provider_name="cayu_gateway",
+        credential_values=("secret-token-example",),
+    )
+    assert "secret-token-example" not in json.dumps(event.payload)
+    assert event.payload.get("request_id") == expected_request_id
+
+
 @pytest.mark.anyio
 async def test_http_sse_forces_identity_encoding_case_insensitively() -> None:
     stream = _ChunkedByteStream([b'data: {"ok": true}\n\n'])

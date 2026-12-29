@@ -781,6 +781,10 @@ async def stream_sse_json_events(
     fields) while the shared layer supplies the parsed ``Retry-After`` delay.
     ``raise_context_overflow_from_status`` is reserved for provider statuses
     that are authoritative when the response body cannot be read safely.
+    When an error body cannot be safely read, ``api_error_from_response``
+    receives a header-only unread ``httpx.Response`` (whose ``content`` raises
+    ``httpx.ResponseNotRead``) so adapters can classify response headers
+    without reading or decoding the original body.
     """
     method = require_clean_nonblank(method, "method").upper()
     deadlines = ProviderStreamDeadlines(
@@ -886,21 +890,21 @@ async def stream_sse_json_events(
                     f"{response.status_code}: "
                     f"{error_response_text(error_response) if error_response is not None else OMITTED_PROVIDER_ERROR_BODY}"
                 )
-                if error_response is None:
-                    # The HTTP status and Retry-After header are authoritative
-                    # even when a provider or intermediary supplied a body Cayu
-                    # could not safely read. Do not decode that body.
-                    raise _response_api_error(
-                        httpx.Response(response.status_code, headers=response.headers),
-                        message,
-                        streaming=True,
-                        method=method,
-                        api_error=api_error,
-                        api_error_from_response=None,
-                        request_redactor=request_credential_redactor(response),
+                # The HTTP status and response headers remain authoritative
+                # when a provider or intermediary supplied a body Cayu could
+                # not safely read. Pass an unread header-only response so
+                # adapters read headers without reading or decoding that body.
+                response_for_error = (
+                    error_response
+                    if error_response is not None
+                    else httpx.Response(
+                        response.status_code,
+                        headers=response.headers,
+                        stream=httpx.AsyncByteStream(),
                     )
+                )
                 raise _response_api_error(
-                    error_response,
+                    response_for_error,
                     message,
                     streaming=True,
                     method=method,

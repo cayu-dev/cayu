@@ -8,6 +8,7 @@ not retryable in the body (``"retryable": false``) or with ``x-should-retry: fal
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 
 import httpx
@@ -345,3 +346,87 @@ def test_gateway_style_service_keeps_the_limit_through_its_transport():
     assert failure.retryable is False
     assert failure.limit_refusal == LIMIT_FIELDS
     assert json.loads(json.dumps(limit_payload(failure.error_payload_fields()))) == LIMIT_FIELDS
+
+
+class _UnreadableStreamingErrorBody(httpx.AsyncByteStream):
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.yielded_chunks = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        self.yielded_chunks += 1
+        if self.kind == "gzip":
+            yield gzip.compress(b'{"error":{"type":"rate_limit_error","message":"slow down"}}')
+        else:
+            yield b"x" * 65_537
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai_streaming", "chat_completions"])
+@pytest.mark.parametrize("status_code", [429, 503])
+@pytest.mark.parametrize("kind", ["gzip", "oversized"])
+def test_streaming_unreadable_error_obeys_no_retry_header(tmp_path, protocol, status_code, kind):
+    observed_streams: list[_UnreadableStreamingErrorBody] = []
+
+    def answer(_request):
+        stream = _UnreadableStreamingErrorBody(kind)
+        observed_streams.append(stream)
+        headers = {
+            "content-type": "application/json",
+            "x-should-retry": "false",
+            "retry-after": "12",
+        }
+        if kind == "gzip":
+            headers["content-encoding"] = "gzip"
+        return httpx.Response(status_code, headers=headers, stream=stream)
+
+    calls, events, stored = run_once(tmp_path, protocol, answer)
+    assert len(calls) == 1
+    assert observed_streams[0].closed is True
+    if kind == "gzip":
+        assert observed_streams[0].yielded_chunks == 0
+    for collection in (events, stored):
+        assert not any(event.type is EventType.MODEL_RETRY for event in collection)
+        [error] = [event.payload for event in collection if event.type is EventType.MODEL_ERROR]
+        assert error["status_code"] == status_code
+        assert error["retryable"] is False
+        assert error["retry_disposition"] == "explicit_nonretryable"
+        assert error["retry_after_s"] == 12
+        assert error["provider_rejection_unavailable_reason"] == "body_unavailable"
+        assert error["provider_api_classification_origin"] == "http"
+        assert collection[-1].type is EventType.SESSION_FAILED
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai_streaming", "chat_completions"])
+@pytest.mark.parametrize("status_code", [400, 409])
+def test_streaming_unreadable_error_ignores_should_retry_true_for_non_gateway_adapters(
+    tmp_path, protocol, status_code
+):
+    observed_streams: list[_UnreadableStreamingErrorBody] = []
+
+    def answer(_request):
+        stream = _UnreadableStreamingErrorBody("gzip")
+        observed_streams.append(stream)
+        return httpx.Response(
+            status_code,
+            headers={
+                "content-type": "application/json",
+                "content-encoding": "gzip",
+                "x-should-retry": "true",
+            },
+            stream=stream,
+        )
+
+    calls, events, _ = run_once(tmp_path, protocol, answer)
+    assert len(calls) == 1
+    assert observed_streams[0].yielded_chunks == 0
+    assert observed_streams[0].closed is True
+    [error] = [event.payload for event in events if event.type is EventType.MODEL_ERROR]
+    assert error["status_code"] == status_code
+    assert error.get("retryable") is not True
+    assert error["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert error["provider_api_classification_origin"] == "http"
+    assert events[-1].type is EventType.SESSION_FAILED

@@ -7,6 +7,7 @@ Responses fails here.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import inspect
 import json
 import re
@@ -36,6 +37,7 @@ from cayu.providers.base import (
     ModelStreamEventType,
     ProviderOperationMode,
 )
+from cayu.providers.deadlines import ProviderStreamDeadlines
 from cayu.providers.openai import OpenAIWebSearch
 from cayu.providers.openai_websocket import WebSocketOpenAITransport
 from cayu.providers.retry_policy import RetryPolicy
@@ -958,3 +960,213 @@ async def test_a_session_of_an_earlier_build_is_adopted_on_chat_and_not_on_respo
     assert other.posts == []
     events = await resume(app_for(Gateway("chat_completions"), store=store))
     assert events[-1].type is EventType.SESSION_COMPLETED
+
+
+# --- Unreadable HTTP error bodies keep response headers ---------------------------------
+
+
+class _TrackedUnreadableBody(httpx.AsyncByteStream):
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.yielded_chunks = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        if self.kind == "gzip":
+            self.yielded_chunks += 1
+            yield gzip.compress(b'{"error":{"code":"rate_limited","retryable":true}}')
+        elif self.kind == "oversized":
+            self.yielded_chunks += 1
+            yield b"x" * 65_537
+        elif self.kind == "stalled":
+            await asyncio.Event().wait()
+            yield b""  # pragma: no cover
+        else:
+            self.yielded_chunks += 1
+            yield b'{"error":'
+            raise httpx.ReadError("error body disconnected")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _unreadable_http_response(
+    status_code: int,
+    *,
+    kind: str,
+    should_retry: str | None = None,
+    request_id: str = "req-header-example",
+) -> tuple[httpx.Response, _TrackedUnreadableBody]:
+    stream = _TrackedUnreadableBody(kind)
+    headers = {
+        "content-type": "application/json",
+        "x-cayu-request-id": request_id,
+    }
+    if should_retry is not None:
+        headers["x-should-retry"] = should_retry
+    if kind == "gzip":
+        headers["content-encoding"] = "gzip"
+    return httpx.Response(status_code, headers=headers, stream=stream), stream
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("status_code", [429, 503])
+@pytest.mark.parametrize("kind", ["gzip", "oversized", "stalled", "read_error"])
+async def test_keyed_unreadable_error_obeys_no_retry_header_and_keeps_request_id(
+    api, status_code, kind
+):
+    observed_streams: list[_TrackedUnreadableBody] = []
+
+    def unreadable(_api):
+        response, stream = _unreadable_http_response(status_code, kind=kind, should_retry="false")
+        observed_streams.append(stream)
+        return response
+
+    options = (
+        {
+            "timeout_s": 5.0,
+            "stream_deadlines": ProviderStreamDeadlines(
+                transport_idle_timeout_s=0.1,
+                protocol_idle_timeout_s=5.0,
+                semantic_progress_timeout_s=5.0,
+                absolute_stream_timeout_s=5.0,
+            ),
+        }
+        if kind == "stalled"
+        else {}
+    )
+    gateway = Gateway(api, unreadable, answer, **options)
+    events = await run(app_for(gateway))
+    assert len(gateway.posts) == 1
+    assert events[-1].type is EventType.SESSION_FAILED
+    [error] = [event.payload for event in events if event.type is EventType.MODEL_ERROR]
+    assert error["status_code"] == status_code
+    assert error["retryable"] is False
+    assert error["request_id"] == "req-header-example"
+    assert error["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert error["provider_api_classification_origin"] == "http"
+    assert observed_streams[0].closed is True
+    if kind == "gzip":
+        assert observed_streams[0].yielded_chunks == 0
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("kind", ["gzip", "oversized"])
+async def test_keyed_unreadable_409_obeys_should_retry_true_header(api, kind):
+    observed_streams: list[_TrackedUnreadableBody] = []
+
+    def unreadable(_api):
+        response, stream = _unreadable_http_response(409, kind=kind, should_retry="true")
+        observed_streams.append(stream)
+        return response
+
+    gateway = Gateway(api, unreadable, answer)
+    events = await run(app_for(gateway))
+    assert len(gateway.posts) == 2
+    assert len(set(gateway.keys)) == 1 and gateway.keys[0].startswith("cayu-")
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    assert observed_streams[0].closed is True
+    if kind == "gzip":
+        assert observed_streams[0].yielded_chunks == 0
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("status_code", [409, 503])
+async def test_unkeyed_unreadable_error_never_retries_from_should_retry_true(api, status_code):
+    observed_streams: list[_TrackedUnreadableBody] = []
+
+    def unreadable(_api):
+        response, stream = _unreadable_http_response(status_code, kind="gzip", should_retry="true")
+        observed_streams.append(stream)
+        return response
+
+    gateway = Gateway(api, unreadable, answer)
+    events = await gateway.stream(step_key=None)
+    assert len(gateway.posts) == 1
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["retryable"] is False
+    assert events[-1].payload["request_id"] == "req-header-example"
+    assert events[-1].payload["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert observed_streams[0].yielded_chunks == 0
+    assert observed_streams[0].closed is True
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("status_code", [429, 503])
+@pytest.mark.parametrize("kind", ["gzip", "oversized"])
+async def test_keyed_unreadable_retryable_status_without_header_falls_back_to_status(
+    api, status_code, kind
+):
+    observed_streams: list[_TrackedUnreadableBody] = []
+
+    def unreadable(_api):
+        response, stream = _unreadable_http_response(status_code, kind=kind, should_retry=None)
+        observed_streams.append(stream)
+        return response
+
+    gateway = Gateway(api, unreadable, answer)
+    events = await run(app_for(gateway))
+    assert len(gateway.posts) == 2
+    assert len(set(gateway.keys)) == 1 and gateway.keys[0].startswith("cayu-")
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    [error] = [event.payload for event in events if event.type is EventType.MODEL_ERROR]
+    assert error["status_code"] == status_code
+    assert error["request_id"] == "req-header-example"
+    assert error["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert error["provider_api_classification_origin"] == "http"
+    assert observed_streams[0].closed is True
+    if kind == "gzip":
+        assert observed_streams[0].yielded_chunks == 0
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("kind", ["gzip", "oversized"])
+async def test_keyed_unreadable_409_without_header_does_not_retry(api, kind):
+    observed_streams: list[_TrackedUnreadableBody] = []
+
+    def unreadable(_api):
+        response, stream = _unreadable_http_response(409, kind=kind, should_retry=None)
+        observed_streams.append(stream)
+        return response
+
+    gateway = Gateway(api, unreadable, answer)
+    events = await run(app_for(gateway))
+    assert len(gateway.posts) == 1
+    assert events[-1].type is EventType.SESSION_FAILED
+    [error] = [event.payload for event in events if event.type is EventType.MODEL_ERROR]
+    assert error["status_code"] == 409
+    assert error["request_id"] == "req-header-example"
+    assert error["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert error["provider_api_classification_origin"] == "http"
+    assert observed_streams[0].closed is True
+    if kind == "gzip":
+        assert observed_streams[0].yielded_chunks == 0
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("status_code", [429, 503])
+async def test_unkeyed_unreadable_error_without_header_does_not_retry(api, status_code):
+    observed_streams: list[_TrackedUnreadableBody] = []
+
+    def unreadable(_api):
+        response, stream = _unreadable_http_response(status_code, kind="gzip", should_retry=None)
+        observed_streams.append(stream)
+        return response
+
+    gateway = Gateway(api, unreadable, answer)
+    events = await gateway.stream(step_key=None)
+    assert len(gateway.posts) == 1
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["status_code"] == status_code
+    assert events[-1].payload["retryable"] is False
+    assert events[-1].payload["request_id"] == "req-header-example"
+    assert events[-1].payload["provider_rejection_unavailable_reason"] == "body_unavailable"
+    assert events[-1].payload["provider_api_classification_origin"] == "http"
+    assert observed_streams[0].yielded_chunks == 0
+    assert observed_streams[0].closed is True
