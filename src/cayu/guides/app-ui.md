@@ -271,6 +271,10 @@ It provides:
   `readHumanReviewLongField(sessionId, reference, key)` read the protected review a
   person decides with; settle with its `reference` as `review_reference`. Keep the
   view out of shared caches and storage.
+- `watchJson(url, { onChange, onError, onStop, intervalMs, maxIntervalMs, headers, credentials, renewSignIn, signal })`
+  watches any JSON route of the application without `connect()` or `/api/contract`:
+  same 15-second floor, backoff, hidden-tab pause, `ETag` revalidation and error
+  rules. Never stops as idle; returns a function that stops it.
 
 What the client guarantees, so your code does not have to:
 
@@ -315,13 +319,61 @@ starting new work if the previous watch stopped as idle.
 Do not hand-write polling loops for session events or session lists. If
 `client.js` does not fit, use the same endpoints with the rules below.
 
-`client.js` calls Cayu's operator API, so it is for operators and for applications
+`connect()` calls Cayu's operator API, so it is for operators and for applications
 whose users may use that API. An interface for an application's own users, who
 reach only what a resource-access policy grants them, calls the application's
-scoped routes instead; `cayu guide b2b` shows one, whose pages follow those routes
-with the rules below (its kit's `watchInterval`).
+scoped routes instead: a React app on the generated kit follows them with
+`watchInterval` (`cayu guide b2b`), and a plain page follows any JSON route with
+`watchJson` from `client.js`, without calling `connect()` or reading
+`/api/contract`:
+
+```js
+import { watchJson } from "/client.js"
+
+const stop = watchJson("/jobs", {
+  onChange: (jobs) => {
+    render(jobs)
+    if (jobs.every((job) => job.status !== "running")) stop()
+  },
+  onError: (error) => show(error.kind),
+})
+```
+
+`watchJson` never stops as idle because only the page knows when its records are
+finished, so call the returned `stop` function from `onChange` once nothing is
+active (and when the page goes away). On the route's side, answer with
+`tagged_json` ([Answer an unchanged read with a 304](#answer-an-unchanged-read-with-a-304))
+so each unchanged check sends `If-None-Match` and gets a `304` with no body; a
+route without an `ETag` works too, with answers compared by their JSON.
+
+An application that does not mount Cayu's API can still serve `client.js` on a
+route of its own. Install `cayu[server]` for this example because looking up
+resources in `cayu.server` imports the server package:
+
+```python
+import importlib.resources
+
+from fastapi import FastAPI, Response
+
+app = FastAPI()
+CLIENT_JS = (
+    importlib.resources.files("cayu.server")
+    .joinpath("browser_client/client.js")
+    .read_bytes()
+)
+
+
+@app.get("/client.js")
+async def client_js() -> Response:
+    return Response(CLIENT_JS, media_type="text/javascript")
+```
 
 ## If you must poll
+
+For a plain page following a JSON route of your own, use `watchJson` from
+`client.js` (above) instead of writing these rules by hand, and answer the route
+with `tagged_json` ([Answer an unchanged read with a 304](#answer-an-unchanged-read-with-a-304)).
+When you still write a polling loop yourself:
 
 - Poll only while the tab is visible (`document.visibilityState === "visible"`),
   and pause the timer on `visibilitychange`.

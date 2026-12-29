@@ -400,3 +400,25 @@ def test_watch_inbox_reports_what_changed_in_real_answers_and_nothing_else(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout) == expected
+
+
+def test_app_ui_guide_serving_route_serves_client_js_without_mounting_cayu() -> None:
+    guide = (
+        Path(__file__).resolve().parents[2] / "src" / "cayu" / "guides" / "app-ui.md"
+    ).read_text(encoding="utf-8")
+    section = guide.split("## Follow live sessions with client.js", 1)[1].split("\n## ", 1)[0]
+    match = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert match is not None
+    namespace: dict[str, object] = {}
+    exec(compile(match.group(1), "app-ui.md", "exec"), namespace)
+    app = namespace["app"]
+    assert isinstance(app, FastAPI)
+
+    client = TestClient(app)
+    response = client.get("/client.js")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/javascript")
+    assert response.content == (_CLIENT_DIR / "client.js").read_bytes()
+    assert "export function watchJson" in response.text
+    assert client.get("/api/contract").status_code == 404
+    assert client.get("/cayu/api/contract").status_code == 404

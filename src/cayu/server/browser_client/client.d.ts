@@ -5,7 +5,7 @@
 export declare const CLIENT_VERSION: "1"
 /** Exact server contract version this module was released with. */
 export declare const CONTRACT_VERSION: string
-/** Minimum spacing between watch refreshes (`watchSessions`, `watchTasks`, `watchInbox`). It cannot be lowered. */
+/** Minimum spacing between watch refreshes (`watchSessions`, `watchTasks`, `watchInbox`, `watchJson`). It cannot be lowered. */
 export declare const MIN_WATCH_INTERVAL_MS: 15000
 
 export type SessionStatus =
@@ -764,5 +764,43 @@ export interface CayuClient {
   watchTasks(filter?: WatchTasksFilter, options?: WatchTasksOptions): () => void
 }
 
+export interface WatchJsonOptions<T = unknown> {
+  /** Called with the parsed JSON body whenever it changes. */
+  onChange?: (value: T) => void
+  /** Called once with the non-retryable error that stopped the watch. */
+  onError?: (error: CayuClientError) => void
+  /** Called once when the watch stops. */
+  onStop?: (reason: Exclude<WatchStopReason, "idle">) => void
+  /** Refresh interval. Values below 15000 ms are raised to 15000 ms. */
+  intervalMs?: number
+  /** Ceiling for the backoff applied while nothing changes. Defaults to 120000 ms. */
+  maxIntervalMs?: number
+  /** Extra request headers, for example an `Authorization` header. */
+  headers?: Record<string, string>
+  /** Fetch credentials mode. Defaults to `"same-origin"`. */
+  credentials?: RequestCredentials
+  /**
+   * Load the page again when a sign-in proxy in front of the server answers 401
+   * with `X-Cayu-Sign-In: required`, which signs the person in again; once until a signed-in
+   * answer. The request still fails with `kind` `auth`. Defaults to `true`.
+   */
+  renewSignIn?: boolean
+  /** Fetch implementation. Defaults to `globalThis.fetch`. */
+  fetch?: typeof fetch
+  signal?: AbortSignal
+}
+
 /** Read `/api/contract`, check its version, and return a client. */
 export declare function connect(options?: ConnectOptions): Promise<CayuClient>
+
+/**
+ * Watch any JSON route of the application without connecting to Cayu's API.
+ * `url` is any same-origin or absolute address, relative to the page. Keeps the
+ * 15-second floor, backs off while nothing changes, pauses while hidden, and
+ * sends `If-None-Match` when the last answer had an `ETag` (a `304` counts as
+ * unchanged). Never stops as idle; returns a function that stops the watch.
+ */
+export declare function watchJson<T = unknown>(
+  url: string | URL,
+  options?: WatchJsonOptions<T>,
+): () => void

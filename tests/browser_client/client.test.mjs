@@ -9,6 +9,7 @@ import {
   CLIENT_VERSION,
   CONTRACT_VERSION,
   connect,
+  watchJson,
 } from "../../src/cayu/server/browser_client/client.js"
 
 const API = "http://cayu.test/cayu/api"
@@ -1703,4 +1704,435 @@ test("watchTasks stops on authorization failures and refuses a server without ta
   await flush()
   plain()
   assert.equal(older.requests.length, 2)
+})
+
+function watchServer(respond) {
+  const requests = []
+  const overrides = []
+  const server = {
+    requests,
+    once(handler) {
+      overrides.push(handler)
+    },
+    fetch: async (input, init = {}) => {
+      const request = {
+        input: String(input),
+        init,
+        headers: new Headers(init.headers),
+        at: Date.now(),
+      }
+      requests.push(request)
+      if (init.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError")
+      const next = overrides.shift()
+      return next ? next(request) : respond(request)
+    },
+  }
+  return server
+}
+
+test("watchJson reads its URL directly without /api/contract, keeps the 15 s floor, and backs off on 304", async () => {
+  let jobs = [{ id: "j1", status: "running" }]
+  let etag = 'W/"jobs-1"'
+  const server = watchServer((request) => {
+    if (request.headers.get("If-None-Match") === etag) {
+      return new Response(null, { status: 304, headers: { ETag: etag } })
+    }
+    return json(jobs, { headers: { ETag: etag } })
+  })
+  const changes = []
+  const errors = []
+  const stops = []
+  const stop = watchJson("/jobs", {
+    intervalMs: 1_000,
+    headers: { "X-Custom": "yes" },
+    fetch: server.fetch,
+    onChange: (value) => {
+      changes.push(value.map((job) => `${job.id}:${job.status}`))
+      // Mutating the delivered value in place must not turn a later 304 into a change.
+      value[0].seen = true
+    },
+    onError: (error) => errors.push(error),
+    onStop: (reason) => stops.push(reason),
+  })
+  await flush()
+
+  assert.equal(server.requests.length, 1)
+  assert.equal(server.requests[0].input, "/jobs")
+  assert.equal(server.requests[0].init.credentials, "same-origin")
+  assert.equal(server.requests[0].headers.get("Accept"), "application/json")
+  assert.equal(server.requests[0].headers.get("X-Custom"), "yes")
+  assert.equal(server.requests[0].headers.get("If-None-Match"), null)
+  assert.ok(server.requests.every((request) => !request.input.includes("/contract")))
+  assert.deepEqual(changes, [["j1:running"]])
+
+  await advance(240_000, 1_000)
+  const gaps = server.requests.slice(1).map((request, index) => request.at - server.requests[index].at)
+  assert.deepEqual(gaps, [15_000, 30_000, 60_000, 120_000])
+  assert.ok(server.requests.slice(1).every((request) => request.headers.get("If-None-Match") === etag))
+  assert.deepEqual(changes, [["j1:running"]])
+  assert.deepEqual(errors, [])
+  assert.deepEqual(stops, [])
+
+  // Next refresh at 345 s sees the updated ETag and body, and resets the interval to 15 s.
+  jobs = [{ id: "j1", status: "done" }]
+  etag = 'W/"jobs-2"'
+  await advance(105_000, 1_000)
+  assert.deepEqual(changes, [["j1:running"], ["j1:done"]])
+  const count = server.requests.length
+  await advance(14_000, 1_000)
+  assert.equal(server.requests.length, count)
+  await advance(1_000, 1_000)
+  assert.equal(server.requests.length, count + 1)
+  assert.equal(server.requests.at(-1).headers.get("If-None-Match"), etag)
+
+  stop()
+  await assertQuiet(server)
+  assert.deepEqual(stops, ["stopped"])
+})
+
+test("watchJson compares answers by JSON when the route sends no ETag", async () => {
+  let body = { open: 2, items: ["a", "b"] }
+  const server = watchServer(() => json(body))
+  const changes = []
+  const stop = watchJson(new URL("http://app.test/status"), {
+    maxIntervalMs: 60_000,
+    credentials: "include",
+    fetch: server.fetch,
+    onChange: (value) => changes.push(value),
+  })
+  await flush()
+
+  assert.equal(server.requests[0].input, "http://app.test/status")
+  assert.equal(server.requests[0].init.credentials, "include")
+  assert.deepEqual(changes, [{ open: 2, items: ["a", "b"] }])
+
+  await advance(165_000, 1_000)
+  const gaps = server.requests.slice(1).map((request, index) => request.at - server.requests[index].at)
+  assert.deepEqual(gaps, [15_000, 30_000, 60_000, 60_000])
+  assert.ok(server.requests.every((request) => request.headers.get("If-None-Match") === null))
+  assert.equal(changes.length, 1)
+
+  body = { open: 1, items: ["b"] }
+  await advance(60_000, 1_000)
+  assert.deepEqual(changes, [
+    { open: 2, items: ["a", "b"] },
+    { open: 1, items: ["b"] },
+  ])
+  const count = server.requests.length
+  await advance(15_000, 1_000)
+  assert.equal(server.requests.length, count + 1)
+
+  stop()
+  await assertQuiet(server)
+})
+
+test("watchJson sends nothing while hidden and resumes when visible", async () => {
+  const server = watchServer(() => json({ status: "running" }))
+  const changes = []
+  document.setHidden(true)
+  const stop = watchJson("/jobs", {
+    fetch: server.fetch,
+    onChange: (value) => changes.push(value),
+  })
+  await assertQuiet(server, 5 * 60_000)
+  assert.deepEqual(changes, [])
+
+  document.setHidden(false)
+  await flush()
+  assert.equal(server.requests.length, 1)
+  assert.deepEqual(changes, [{ status: "running" }])
+
+  document.setHidden(true)
+  await assertQuiet(server, 5 * 60_000)
+  stop()
+})
+
+test("watchJson honors Retry-After and recovers once the route answers", async () => {
+  const server = watchServer(() => json({ ok: true }))
+  server.once(() =>
+    json({ detail: "slow down" }, { status: 429, headers: { "Retry-After": "45" } }),
+  )
+  const changes = []
+  const errors = []
+  const stops = []
+  const stop = watchJson("/jobs", {
+    fetch: server.fetch,
+    onChange: (value) => changes.push(value),
+    onError: (error) => errors.push(error),
+    onStop: (reason) => stops.push(reason),
+  })
+  await flush()
+  assert.equal(server.requests.length, 1)
+  assert.deepEqual(changes, [])
+
+  await advance(44_000, 1_000)
+  assert.equal(server.requests.length, 1)
+  await advance(1_000, 1_000)
+  assert.equal(server.requests.length, 2)
+  assert.deepEqual(changes, [{ ok: true }])
+  assert.deepEqual(errors, [])
+  assert.deepEqual(stops, [])
+
+  stop()
+  await assertQuiet(server)
+})
+
+test("watchJson stops on 401, 403 and 404 without retrying", async () => {
+  for (const [status, expectedKind] of [
+    [401, "auth"],
+    [403, "auth"],
+    [404, "not_found"],
+  ]) {
+    const server = watchServer(() => json({ detail: `status ${status}` }, { status }))
+    const errors = []
+    const stops = []
+    watchJson("/jobs", {
+      fetch: server.fetch,
+      onError: (error) => errors.push(error),
+      onStop: (reason) => stops.push(reason),
+    })
+    await flush()
+
+    assert.equal(server.requests.length, 1)
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].kind, expectedKind)
+    assert.equal(errors[0].status, status)
+    assert.deepEqual(stops, ["error"])
+    await assertQuiet(server)
+  }
+})
+
+test("watchJson stops when its returned stop function is called from onChange or via signal", async () => {
+  let jobs = [{ id: "j1", status: "running" }]
+  const server = watchServer(() => json(jobs))
+  const seen = []
+  const stops = []
+  const stop = watchJson("/jobs", {
+    fetch: server.fetch,
+    onChange: (value) => {
+      seen.push(value[0].status)
+      if (value.every((job) => job.status !== "running")) stop()
+    },
+    onStop: (reason) => stops.push(reason),
+  })
+  await flush()
+  assert.deepEqual(seen, ["running"])
+  assert.deepEqual(stops, [])
+
+  jobs = [{ id: "j1", status: "completed" }]
+  await advance(15_000, 1_000)
+  assert.deepEqual(seen, ["running", "completed"])
+  assert.deepEqual(stops, ["stopped"])
+  await assertQuiet(server)
+
+  const controller = new AbortController()
+  const signalServer = watchServer(() => json({ ok: true }))
+  const signalStops = []
+  watchJson("/jobs", {
+    fetch: signalServer.fetch,
+    signal: controller.signal,
+    onStop: (reason) => signalStops.push(reason),
+  })
+  await flush()
+  assert.equal(signalServer.requests.length, 1)
+  controller.abort()
+  await flush()
+  assert.deepEqual(signalStops, ["stopped"])
+  await assertQuiet(signalServer)
+})
+
+test("watchJson validates its url and passes renewSignIn through on marked 401s", async () => {
+  for (const invalid of [undefined, null, "", "   ", 42]) {
+    assert.throws(() => watchJson(invalid), TypeError)
+  }
+  await inPage(async (page) => {
+    const server = watchServer(signInRequired)
+    const errors = []
+    watchJson("/jobs", {
+      fetch: server.fetch,
+      renewSignIn: false,
+      onError: (error) => errors.push(error),
+    })
+    await flush()
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].kind, "auth")
+    assert.equal(page.reloads, 0)
+
+    watchJson("/jobs", {
+      fetch: server.fetch,
+      onError: (error) => errors.push(error),
+    })
+    await flush()
+    assert.equal(errors.length, 2)
+    assert.equal(page.reloads, 1)
+  })
+})
+
+test("an unrelated successful watchJson cannot clear another route's sign-in renewal guard", async () => {
+  await inPage(async (page) => {
+    const publicServer = watchServer(() => json({ ok: true }))
+    const apiServer = new FakeServer()
+    const jobsServer = watchServer(signInRequired)
+
+    // Pre-existing connect()/dashboard guard stays intact across unrelated public watches.
+    page.stored.set("cayu.sign-in-renewal", "1")
+    const stopPublic = watchJson("https://public.example/status", {
+      renewSignIn: false,
+      credentials: "omit",
+      fetch: publicServer.fetch,
+    })
+    const stopSameOriginPublic = watchJson("/status", { fetch: publicServer.fetch })
+    await flush()
+    stopPublic()
+    stopSameOriginPublic()
+    assert.equal(page.stored.get("cayu.sign-in-renewal"), "1")
+
+    const errors = []
+    watchJson("/jobs", {
+      fetch: jobsServer.fetch,
+      onError: (error) => errors.push(error),
+    })
+    await flush()
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].kind, "auth")
+    assert.equal(page.reloads, 0)
+
+    apiServer.once("/contract", signInRequired)
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: apiServer.fetch }), { kind: "auth" })
+    assert.equal(page.reloads, 0)
+  })
+})
+
+test("watchJson clears its guard across query changes and lets other signed-in routes renew", async () => {
+  await inPage(async (page) => {
+    const publicServer = watchServer(() => json({ ok: true }))
+    const jobsServer = watchServer(signInRequired)
+
+    // Cross-origin with default same-origin credentials, or same-origin with omit, never reloads.
+    watchJson("https://other.example/jobs", { fetch: jobsServer.fetch })
+    watchJson("/jobs", { credentials: "omit", fetch: jobsServer.fetch })
+    await flush()
+    assert.equal(page.reloads, 0)
+
+    // /jobs?since=100 reloads once and scopes its guard by origin + pathname (no query string).
+    watchJson("/jobs?since=100", { fetch: jobsServer.fetch })
+    await flush()
+    assert.equal(page.reloads, 1)
+    assert.equal(page.stored.get("cayu.sign-in-renewal.watch"), "watch:https://agent.example/jobs")
+
+    // Anonymous /jobs watch and unrelated public /status watch cannot clear the guard.
+    const stopAnonJobs = watchJson("/jobs?since=200", {
+      credentials: "omit",
+      fetch: publicServer.fetch,
+    })
+    const stopStatus = watchJson("/status", { fetch: publicServer.fetch })
+    await flush()
+    stopAnonJobs()
+    stopStatus()
+    assert.equal(page.stored.get("cayu.sign-in-renewal.watch"), "watch:https://agent.example/jobs")
+
+    // A successful authenticated read on /jobs?since=200 clears the /jobs guard.
+    jobsServer.once(() => json([{ id: "j1", status: "running" }]))
+    const stopJobs = watchJson("/jobs?since=200", { fetch: jobsServer.fetch })
+    await flush()
+    stopJobs()
+    assert.equal(page.stored.size, 0)
+
+    // A later lapse on /jobs?since=200 can reload again.
+    watchJson("/jobs?since=200", { fetch: jobsServer.fetch })
+    await flush()
+    assert.equal(page.reloads, 2)
+  })
+
+  // A stale guard from /jobs/100 does not block /jobs/200 or connect() once they succeed on
+  // the new page, and a persistent 401 after that reload still stops instead of looping.
+  await inPage(async (page) => {
+    const jobsServer = watchServer(signInRequired)
+    const apiServer = new FakeServer()
+
+    watchJson("/jobs/100", { fetch: jobsServer.fetch })
+    await flush()
+    assert.equal(page.reloads, 1)
+    assert.equal(
+      page.stored.get("cayu.sign-in-renewal.watch"),
+      "watch:https://agent.example/jobs/100",
+    )
+
+    // /jobs/200 succeeds on this page, then later expires: it reloads once and replaces the guard.
+    jobsServer.once(() => json({ ok: true }))
+    const stopJobs200 = watchJson("/jobs/200", { fetch: jobsServer.fetch })
+    await flush()
+    stopJobs200()
+    watchJson("/jobs/200", { fetch: jobsServer.fetch })
+    await flush()
+    assert.equal(page.reloads, 2)
+    assert.equal(
+      page.stored.get("cayu.sign-in-renewal.watch"),
+      "watch:https://agent.example/jobs/200",
+    )
+
+    // If /jobs/200 keeps failing right after reload, it does not loop.
+    watchJson("/jobs/200", { fetch: jobsServer.fetch })
+    await flush()
+    assert.equal(page.reloads, 2)
+
+    // connect() succeeds on this page, then later expires: it reloads once, then won't loop.
+    await connect({ apiBaseUrl: API, fetch: apiServer.fetch })
+    apiServer.once("/contract", signInRequired)
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: apiServer.fetch }), { kind: "auth" })
+    assert.equal(page.reloads, 3)
+    assert.equal(page.stored.get("cayu.sign-in-renewal"), "1")
+
+    apiServer.once("/contract", signInRequired)
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: apiServer.fetch }), { kind: "auth" })
+    assert.equal(page.reloads, 3)
+  })
+
+  // Unconditional removal of cayu.sign-in-renewal by the generated app kit on startup
+  // (e.g. /app/whoami succeeding) does not erase watchJson's guard or cause a reload loop.
+  await inPage(async (page) => {
+    const failedServer = watchServer(signInRequired)
+    for (let load = 1; load <= 3; load += 1) {
+      globalThis.sessionStorage.removeItem("cayu.sign-in-renewal")
+      watchJson("/jobs", { fetch: failedServer.fetch })
+      await flush()
+      assert.equal(page.reloads, 1)
+    }
+    assert.equal(page.stored.get("cayu.sign-in-renewal.watch"), "watch:https://agent.example/jobs")
+  })
+
+  // Persistent 401s across many watched routes reload only once total across page loads.
+  await inPage(async (page) => {
+    const publicServer = watchServer(() => json({ ok: true }))
+    const failedServer = watchServer(signInRequired)
+    for (let load = 1; load <= 6; load += 1) {
+      const stopPublic = watchJson("/status", { fetch: publicServer.fetch })
+      for (let i = 1; i <= 5; i += 1) {
+        watchJson(`/jobs/${i}`, { fetch: failedServer.fetch })
+      }
+      await flush()
+      stopPublic()
+      assert.equal(page.reloads, 1)
+    }
+  })
+
+  // Same isolation when a reload is cancelled without unloading the page.
+  await inPage(
+    async (page) => {
+      const publicServer = watchServer(() => json({ ok: true }))
+      const jobsServer = watchServer(signInRequired)
+      watchJson("/jobs", { fetch: jobsServer.fetch })
+      await flush()
+      assert.equal(page.reloads, 1)
+
+      const stopStatus = watchJson("/status", { fetch: publicServer.fetch })
+      await flush()
+      stopStatus()
+
+      watchJson("/jobs", { fetch: jobsServer.fetch })
+      await flush()
+      assert.equal(page.reloads, 1)
+    },
+    { unloads: false },
+  )
 })

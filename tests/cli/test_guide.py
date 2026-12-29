@@ -1030,6 +1030,21 @@ def test_package_shipped_app_ui_guide_states_the_request_rules(capsys) -> None:
     bring_your_own_ui = control_plane.split("## Bring your own UI", 1)[1].split("\n## ", 1)[0]
     assert "../src/cayu/guides/app-ui.md" in bring_your_own_ui
 
+    assert main(["guide", "app-ui#follow-live-sessions-with-clientjs"]) == 0
+    follow_section = capsys.readouterr().out
+    assert "watchJson" in follow_section
+    assert 'importlib.resources.files("cayu.server")' in follow_section
+    assert '.joinpath("browser_client/client.js")' in follow_section
+    assert "#answer-an-unchanged-read-with-a-304" in follow_section
+
+    assert main(["guide", "app-ui#if-you-must-poll"]) == 0
+    poll_section = capsys.readouterr().out
+    assert "watchJson" in poll_section
+    assert "#answer-an-unchanged-read-with-a-304" in poll_section
+
+    assert main(["guide", "app-ui#answer-an-unchanged-read-with-a-304"]) == 0
+    assert capsys.readouterr().out.startswith("## Answer an unchanged read with a 304")
+
 
 def test_b2b_guide_runs_the_generated_application(capsys) -> None:
     assert main(["guide", "b2b", "--json"]) == 0

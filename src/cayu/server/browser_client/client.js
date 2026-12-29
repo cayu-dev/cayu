@@ -28,7 +28,7 @@ const LIFECYCLE_EVENT_TYPES = new Set([
   "session.resumed",
 ])
 
-/** Minimum spacing between watch refreshes (`watchSessions`, `watchTasks`, `watchInbox`). It cannot be lowered. */
+/** Minimum spacing between watch refreshes (`watchSessions`, `watchTasks`, `watchInbox`, `watchJson`). It cannot be lowered. */
 export const MIN_WATCH_INTERVAL_MS = 15_000
 
 const STREAM_HEALTHY_AFTER_MS = 10_000
@@ -39,9 +39,12 @@ const STREAM_HEALTHY_AFTER_MS = 10_000
 const SIGN_IN_REQUIRED_HEADER = "X-Cayu-Sign-In"
 // In sessionStorage once a reload for sign-in unloaded the page, until a signed-in answer, so
 // a proxy that keeps asking gets the `auth` error instead of a reload loop. The Developer
-// dashboard and the generated web app use the same key, so a page that uses several reloads
-// once.
+// dashboard and the generated web app share `SIGN_IN_RENEWING_KEY` for Cayu's API; `watchJson`
+// stores its own guard under `WATCH_SIGN_IN_RENEWING_KEY` so unconditional kit cleanup on
+// `/app/whoami` cannot erase a watched route's guard.
 const SIGN_IN_RENEWING_KEY = "cayu.sign-in-renewal"
+const WATCH_SIGN_IN_RENEWING_KEY = "cayu.sign-in-renewal.watch"
+const SIGN_IN_DEFAULT_SCOPE = "1"
 
 const DEFAULTS = Object.freeze({
   followPollIntervalMs: 2_000,
@@ -86,17 +89,8 @@ export class CayuClientError extends Error {
  * `mount_cayu` places it. Requests use same-origin credentials.
  */
 export async function connect(options = {}) {
-  const fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
   const apiBase = trimSlash(String(options.apiBaseUrl ?? new URL("./api", import.meta.url)))
-  const context = {
-    apiBase,
-    fetch: fetchImpl,
-    headers: { ...(options.headers ?? {}) },
-    credentials: options.credentials ?? "same-origin",
-    renewSignIn: options.renewSignIn ?? true,
-    contract: null,
-    streamPath: null,
-  }
+  const context = requestContext(apiBase, options, SIGN_IN_DEFAULT_SCOPE)
   const contract = await requestJson(context, "/contract", { signal: options.signal })
   if (contract === null || typeof contract !== "object") {
     throw new CayuClientError("contract", "The server returned an invalid contract.")
@@ -119,6 +113,36 @@ export async function connect(options = {}) {
   context.contract = contract
   context.streamPath = sessionFollowStreamPath(contract)
   return new CayuClient(context)
+}
+
+/**
+ * Watch any JSON route of the application without calling `connect()` or `/api/contract`.
+ *
+ * `url` is any same-origin or absolute address, relative to the page. Keeps the
+ * 15-second floor, doubles the interval while nothing changes, pauses while the
+ * page is hidden, and sends `If-None-Match` when the last answer had an `ETag`
+ * (a `304` counts as unchanged). Never stops as idle; call the returned stop
+ * function from `onChange` once nothing is active, or when the page goes away.
+ */
+export function watchJson(url, options = {}) {
+  const target = requireUrl(url)
+  const resolved = options ?? {}
+  const credentials = resolved.credentials ?? "same-origin"
+  const context = requestContext("", resolved, watchSignInScope(target, credentials))
+  const cache = new Map()
+  const unset = Symbol()
+  let lastValue = unset
+  let lastKey = null
+  return startWatch(resolved, async (runner) => {
+    const value = await runner.run((signal) =>
+      requestJsonIfChanged(context, target, cache, signal),
+    )
+    if (value !== lastValue) {
+      lastValue = value
+      lastKey = JSON.stringify(value)
+    }
+    return { value, key: lastKey, idle: false }
+  })
 }
 
 class CayuClient {
@@ -1060,8 +1084,10 @@ async function send(context, path, { signal, headers = {}, method = "GET", body 
       cause: error,
     })
   }
-  if (response.ok) signedIn()
-  else if (context.renewSignIn && signInRequired(response)) renewSignIn()
+  if (context.signInScope !== null) {
+    if (response.ok || response.status === 304) signedIn(context.signInScope)
+    else if (signInRequired(response)) renewSignIn(context.signInScope)
+  }
   return response
 }
 
@@ -1119,36 +1145,54 @@ function signInRequired(response) {
   )
 }
 
-// Pages that already asked for a reload, by their location: a reload a `beforeunload`
-// handler cancelled is asked for once, and the next marked 401 is only the `auth` error.
-const signInReloadsAsked = new WeakSet()
+// Per-page renewal state keyed by `location` so it resets across real reloads:
+// - `signInReloadsAsked` stops a page from asking to reload twice (even when `beforeunload`
+//   cancels unload), and only the asking scope's success clears it;
+// - `signInSucceededScopes` tracks scopes that received a signed-in answer on this page load,
+//   so a scope that proved it was signed in here can still renew once even if an earlier route
+//   left a stale guard in `sessionStorage`, while persistent 401s across N routes reload once.
+const signInReloadsAsked = new WeakMap()
+const signInSucceededScopes = new WeakMap()
 
-// Loads the page again so the sign-in proxy signs the person in, once until a signed-in answer.
-// The request still fails with its `auth` error. The guard is written only when the page
-// actually unloads (`pagehide`), so a reload that never happens can't hold back a later
+function signInStorageKey(scope) {
+  return scope === SIGN_IN_DEFAULT_SCOPE ? SIGN_IN_RENEWING_KEY : WATCH_SIGN_IN_RENEWING_KEY
+}
+
+// Loads the page again so the sign-in proxy signs the person in, once until a signed-in answer
+// for that scope. The request still fails with its `auth` error. The guard is written only when
+// the page actually unloads (`pagehide`), so a reload that never happens can't hold back a later
 // page's error. `reload`, not assigning the same URL: with a fragment that wouldn't load.
-function renewSignIn() {
+function renewSignIn(scope) {
   const page = globalThis
   const location = page.location
-  if (!location || typeof page.addEventListener !== "function") return
+  if (!location || typeof location !== "object" || typeof page.addEventListener !== "function") {
+    return
+  }
   if (signInReloadsAsked.has(location)) return
+  const succeededHere = signInSucceededScopes.get(location)?.has(scope) === true
   let storage
   try {
     // Reading `sessionStorage` throws where the browser blocks storage.
     storage = page.sessionStorage
-    if (!storage || storage.getItem(SIGN_IN_RENEWING_KEY) !== null) return
+    if (!storage) return
+    const guardPresent =
+      storage.getItem(SIGN_IN_RENEWING_KEY) !== null ||
+      storage.getItem(WATCH_SIGN_IN_RENEWING_KEY) !== null
+    if (guardPresent && !succeededHere) return
   } catch {
     return
   }
+  const storageKey = signInStorageKey(scope)
   const remember = () => {
     try {
-      storage.setItem(SIGN_IN_RENEWING_KEY, "1")
+      storage.setItem(storageKey, scope)
     } catch {
       // Storage was readable a moment ago; nothing better to do while unloading.
     }
   }
   page.addEventListener("pagehide", remember, { once: true })
-  signInReloadsAsked.add(location)
+  signInReloadsAsked.set(location, scope)
+  signInSucceededScopes.get(location)?.delete(scope)
   try {
     location.reload()
   } catch {
@@ -1156,11 +1200,25 @@ function renewSignIn() {
   }
 }
 
-function signedIn() {
+function signedIn(scope) {
   const location = globalThis.location
-  if (location) signInReloadsAsked.delete(location)
+  if (location && typeof location === "object") {
+    let scopes = signInSucceededScopes.get(location)
+    if (!scopes) {
+      scopes = new Set()
+      signInSucceededScopes.set(location, scopes)
+    }
+    scopes.add(scope)
+    if (signInReloadsAsked.get(location) === scope) {
+      signInReloadsAsked.delete(location)
+    }
+  }
   try {
-    globalThis.sessionStorage?.removeItem(SIGN_IN_RENEWING_KEY)
+    const storage = globalThis.sessionStorage
+    const storageKey = signInStorageKey(scope)
+    if (storage?.getItem(storageKey) === scope) {
+      storage.removeItem(storageKey)
+    }
   } catch {
     // Nothing was remembered either.
   }
@@ -1242,6 +1300,45 @@ function normalizeSequence(value) {
   if (value === undefined || value === null) return null
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new TypeError("afterSequence must be a non-negative integer.")
+  }
+  return value
+}
+
+function requestContext(apiBase, options, signInScope) {
+  const credentials = options.credentials ?? "same-origin"
+  const renew = options.renewSignIn ?? true
+  return {
+    apiBase,
+    fetch: options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+    headers: { ...(options.headers ?? {}) },
+    credentials,
+    signInScope: renew && credentials !== "omit" ? signInScope : null,
+    contract: null,
+    streamPath: null,
+  }
+}
+
+function watchSignInScope(target, credentials) {
+  const base = globalThis.document?.baseURI || globalThis.location?.href
+  if (base) {
+    try {
+      const pageUrl = new URL(base)
+      const resolved = new URL(target, pageUrl)
+      // Cross-origin `same-origin` requests carry no cookies, so reloading this page
+      // neither signs them in nor proves the person is signed in here.
+      if (credentials === "same-origin" && resolved.origin !== pageUrl.origin) return null
+      return `watch:${resolved.origin}${resolved.pathname}`
+    } catch {
+      // Fall back to the target path when the page has no parseable URL.
+    }
+  }
+  return `watch:${target.split(/[?#]/, 1)[0]}`
+}
+
+function requireUrl(url) {
+  const value = url instanceof URL ? url.href : url
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new TypeError("url must be a non-empty string or URL.")
   }
   return value
 }
