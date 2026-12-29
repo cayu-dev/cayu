@@ -31,7 +31,7 @@ from cayu.sessions.store import SessionStore
 
 #: The number of these rules. Raise it with every new kind of debt and every key that moves to
 #: ``DEBT_CHECKPOINT_KEYS``: the sweeps then look once more at each failed session.
-FAILED_SESSION_RULES = 3
+FAILED_SESSION_RULES = 4
 
 # Every key the runtime keeps in a session's checkpoint is in one of the next two sets.
 # What a sweep over failed sessions finishes, or reads to tell whether there is something.
@@ -39,9 +39,12 @@ DEBT_CHECKPOINT_KEYS = frozenset(
     {
         "abandoned_session",
         "active_invocation_execution_profile",
+        "environment_factory_allocation_intents",
+        "environment_factory_allocation_receipts",
         "environment_factory_reconnect",
         "held_tool_calls_taken",
         "incomplete_session_recovery_claim",
+        "initial_transcript_pending",
         "invocation_terminal_decision",
         "pending_completion_finalization",
         "settled_invocation_terminal_decision",
@@ -72,9 +75,7 @@ OTHER_CHECKPOINT_KEYS = frozenset(
         "environment_factory_allocation_generations",
         "environment_factory_allocation_identity",
         "environment_factory_allocation_identity_binding",
-        "environment_factory_allocation_intents",
         "environment_factory_allocation_owner",
-        "environment_factory_allocation_receipts",
         "environment_factory_pending_disposals",
         "environment_factory_retired_disposals",
         "execution_snapshots",
@@ -86,7 +87,6 @@ OTHER_CHECKPOINT_KEYS = frozenset(
         "held_tool_calls_closed",
         "held_tool_calls_untold",
         "held_tool_calls_waiting",
-        "initial_transcript_pending",
         "invocation_configuration",
         "invocation_lifecycle_receipt",
         "last_model_step_publication",

@@ -2787,8 +2787,10 @@ its status or run, removes the mark. SQLite and PostgreSQL do that with triggers
 holds whichever version of Cayu writes. A session is read again in every sweep while it still
 owes something: a close that hasn't finished, a run that never let go of it, a recovery claim,
 an unfinished environment cleanup, a call whose subagent is still open, a held call that
-nobody has withdrawn yet. So is one whose
-environment isn't registered in the process that sweeps. After an upgrade that adds the mark,
+nobody has withdrawn yet. One that only waits for an environment which isn't registered in the
+process that sweeps is never stored as owing nothing, so a process with the environment
+finishes it. The other process remembers it, and reads it again only once it changed or the
+environment was registered. After an upgrade that adds the mark,
 or that teaches the sweeps a new kind of debt, the first sweep reads every failed session
 once, however old. It stores what it found page by page, so a sweep that is stopped goes on
 where it was. This sweep finishes only what ended in the last seven days and otherwise just

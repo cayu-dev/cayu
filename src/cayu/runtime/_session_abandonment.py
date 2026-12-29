@@ -6,7 +6,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID, uuid5
 
 from cayu._application_provider_registry import ProviderNotRegistered
@@ -53,9 +53,12 @@ from cayu.sessions._abandonment_checkpoint import (
 )
 from cayu.sessions._completion_finalization import (
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    UNSAVED_BIND_CHECKPOINT_KEY,
     files_out_of_reach,
     lost_run_owes_files,
     out_of_reach,
+    pending_completion_finalization_from_checkpoint,
+    settled_by_ended_marker,
     unsaved_bind_from_checkpoint,
 )
 from cayu.sessions._decided_approvals import DecidedApproval, decided_approval
@@ -622,6 +625,34 @@ def _saves_nothing_after_a_stop(value: Any) -> bool:
     return type(value) is dict and value.get("owed_after_stop") is False
 
 
+class _Look(NamedTuple):
+    """What a look at a failed session found."""
+
+    owes: bool
+    #: The environments without which nothing here can go on with it. Empty when there is
+    #: something else to do, or to wait for.
+    missing: frozenset[str] = frozenset()
+
+
+OWES_NOTHING, OWES = _Look(owes=False), _Look(owes=True)
+
+
+def _waits_for_environments(session: Session, checkpoint: dict[str, Any] | None) -> dict[str, str]:
+    """Which keys only an application with the environment that they name can settle."""
+
+    waits: dict[str, str] = {}
+    unsaved = unsaved_bind_from_checkpoint(checkpoint)
+    if unsaved is not None and lost_run_owes_files(session.status, checkpoint):
+        waits[UNSAVED_BIND_CHECKPOINT_KEY] = unsaved["environment_name"]
+    marker = pending_completion_finalization_from_checkpoint(checkpoint)
+    # One that is only kept for its task needs no environment any more.
+    if marker is not None and (
+        settled_by_ended_marker(marker) is None or _sandbox_discard.DISCARD_KEY in marker
+    ):
+        waits[PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY] = marker["environment_name"]
+    return waits
+
+
 # At rest or not by what the record says.
 _AT_REST_WHEN: dict[str, Callable[[Any], bool]] = {
     "durable_subagent_submissions": _submissions_are_settled,
@@ -936,6 +967,13 @@ class SessionAbandonment:
         self._session_recovery = session_recovery
         self._environment_lifecycle = environment_lifecycle
         self._resolve_registered_environment = resolve_registered_environment
+        # For the sweeps with a time limit and for those without: the failed sessions that wait
+        # for an environment which isn't registered here, each with the stamp of that look. The
+        # stamp goes with any change of the session, so until then it isn't read again.
+        self._waits_elsewhere: dict[bool, dict[str, tuple[int, frozenset[str]]]] = {
+            True: {},
+            False: {},
+        }
 
     async def abandon(
         self,
@@ -2464,31 +2502,74 @@ class SessionAbandonment:
             )
         )
 
-    async def _owes_nothing(self, session: Session, checkpoint: dict[str, Any] | None) -> bool:
-        """Whether no sweep has anything to finish for a failed session until it changes.
+    async def _look(
+        self, session: Session, checkpoint: dict[str, Any] | None, *, finishes: bool
+    ) -> _Look:
+        """Whether a sweep has anything to finish for a failed session until it changes.
 
-        Every kind of debt is decided here, whichever sweep finishes it. What only something
-        outside the session can settle, an environment that isn't registered here or a
-        subagent that is still open, counts as owed: nothing would say that it changed.
+        Every kind of debt is decided here, whichever sweep finishes it. ``OWES_NOTHING`` needs
+        an answer to every question. One that needs an environment which isn't registered here
+        has none, and a subagent that is still open counts as owed: nothing in the session
+        would say that it ended.
+
+        It only reads, unless the sweep ``finishes`` this session: then it also says that files
+        may be lost, which else stays owed.
         """
 
-        owes = owes_by_checkpoint(session, checkpoint)
-        if owes is not None:
-            return not owes
-        record = abandoned_session_from_checkpoint(checkpoint)
-        if (
-            (checkpoint or {}).get("environment_factory_reconnect")
-            or settled_invocation_terminal_decision_from_checkpoint(checkpoint) is not None
-        ) and await self._environment_unregistered(session.id):
-            return False
-        if record is not None and (
-            _owed_below(record)
-            or await a_subagent_call_is_open(self._session_store, session, record)
-            or await self._retained(session)
-            or await self._unfinished_abandonment(session) is not None
-        ):
-            return False
-        return not await self._incomplete_recovery.has_unfinished_linked_failure_binding(session)
+        waits = _waits_for_environments(session, checkpoint)
+        owes = owes_by_checkpoint(
+            session,
+            checkpoint and {key: value for key, value in checkpoint.items() if key not in waits},
+        )
+        if owes:
+            return OWES
+        # What only an application with the environment can settle or rule out.
+        elsewhere = set(waits.values())
+        if owes is None:
+            record = abandoned_session_from_checkpoint(checkpoint)
+            unregistered = (
+                None
+                if session.environment_name is None
+                or self._environment_registered(session.environment_name)
+                else session.environment_name
+            )
+            if unregistered is not None and (
+                (checkpoint or {}).get("environment_factory_reconnect")
+                or settled_invocation_terminal_decision_from_checkpoint(checkpoint) is not None
+            ):
+                elsewhere.add(unregistered)
+            if record is not None:
+                if (
+                    _owed_below(record)
+                    or await a_subagent_call_is_open(self._session_store, session, record)
+                    or await self._retained(session)
+                    or await self._unfinished_abandonment(session) is not None
+                ):
+                    return OWES
+                try:
+                    to_clean_up = await self._environments_to_clean_up(session, checkpoint)
+                except Exception:
+                    if unregistered is None:
+                        raise
+                    # Whatever the answer is, it is for an application with the environment.
+                    to_clean_up = {unregistered}
+                # Without the session's own, no other is cleaned up either.
+                elsewhere |= {unregistered} if to_clean_up and unregistered else to_clean_up
+            if await self._incomplete_recovery.has_unfinished_linked_failure_binding(session):
+                return OWES
+            if files_out_of_reach(session.status, checkpoint) is not None:
+                if (
+                    not finishes
+                    or await self._incomplete_recovery.execution_owner(session) == "live"
+                ):
+                    return OWES
+                # Not every sweep says so by itself, and none looks again after this.
+                if (await self._say_files_are_out_of_reach(session)).events:
+                    return OWES
+        if not elsewhere:
+            return OWES_NOTHING
+        missing = frozenset(name for name in elsewhere if not self._environment_registered(name))
+        return _Look(owes=True, missing=missing)
 
     async def _sweep_failed(
         self,
@@ -2504,10 +2585,16 @@ class SessionAbandonment:
         those that ended since ``ended_since`` are finished. An older one is still looked at
         once, and then left to the sweeps without that limit.
 
+        One that only waits for an environment which isn't registered here can't be settled: an
+        application that has it finishes the session. This application remembers it, and until
+        the session changes or the environment is registered, a pass only lists its row.
+
         A store that can't keep this lists every failed session each time, as far back as
         ``ended_since``.
         """
 
+        waits = self._waits_elsewhere[ended_since is not None]
+        still_waiting: set[str] = set()
         results: list[IncompleteSessionRecoveryResult] = []
         cursor: str | None = None
         while True:
@@ -2519,7 +2606,15 @@ class SessionAbandonment:
             stamps = {} if page is None else page.stamps
             if page is None:
                 page = await self._session_store.list_sessions(query)
-            checkpoints = await self._checkpoints_of(stamps)
+            waiting = {
+                session_id
+                for session_id, stamp in stamps.items()
+                if (known := waits.get(session_id)) is not None
+                and known[0] == stamp
+                and not any(map(self._environment_registered, known[1]))
+            }
+            still_waiting |= waiting
+            checkpoints = await self._checkpoints_of(stamps.keys() - waiting)
             settled: dict[str, int] = {}
             for session in page.sessions:
                 recent = ended_since is None or session.updated_at >= ended_since
@@ -2529,6 +2624,8 @@ class SessionAbandonment:
                     # Somebody is changing it, and finishing it would wait for them. It isn't
                     # settled, so the next sweep looks at it.
                     continue
+                if session.id in waiting:
+                    continue
                 read = session.id in checkpoints
                 checkpoint = checkpoints.get(session.id)
                 if not (read and _surely_owes_nothing(session, checkpoint)):
@@ -2537,7 +2634,13 @@ class SessionAbandonment:
                         results.append(result)
                         continue
                     try:
-                        if not read or not await self._owes_nothing(session, checkpoint):
+                        look = (
+                            await self._look(session, checkpoint, finishes=recent) if read else OWES
+                        )
+                        if look.missing:
+                            waits[session.id] = (stamps[session.id], look.missing)
+                            still_waiting.add(session.id)
+                        if look.owes:
                             continue
                     except Exception as exc:
                         logger.info(
@@ -2552,6 +2655,8 @@ class SessionAbandonment:
                     settled, rules=FAILED_SESSION_RULES
                 )
             if page.next_cursor is None or page.next_cursor == cursor:
+                for session_id in waits.keys() - still_waiting:
+                    waits.pop(session_id, None)
                 return results
             cursor = page.next_cursor
 
@@ -2623,13 +2728,7 @@ class SessionAbandonment:
             if record is None:
                 if files_out_of_reach(session.status, checkpoint) is not None:
                     # The recovery that ended it may have been lost before it said so.
-                    said = await self._incomplete_recovery.with_files_out_of_reach(
-                        _unresumed_close(
-                            session.id,
-                            IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
-                            "The session's failed run has ended.",
-                        )
-                    )
+                    said = await self._say_files_are_out_of_reach(session)
                     return said if said.events else None
                 return await self._save_files_left_by_a_recovery(
                     session, checkpoint, inactive_for_seconds=unsaved_for_seconds
@@ -2646,6 +2745,19 @@ class SessionAbandonment:
                 IncompleteSessionRecoveryAction.FAILED,
                 f"Finishing the session's failed outcome failed: {type(exc).__name__}.",
             )
+
+    async def _say_files_are_out_of_reach(
+        self, session: Session
+    ) -> IncompleteSessionRecoveryResult:
+        """Its events are empty when the history says so already, or there is nothing to say."""
+
+        return await self._incomplete_recovery.with_files_out_of_reach(
+            _unresumed_close(
+                session.id,
+                IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
+                "The session's failed run has ended.",
+            )
+        )
 
     async def _save_files_left_by_a_recovery(
         self, session: Session, checkpoint: dict[str, Any] | None, *, inactive_for_seconds: int
@@ -2698,36 +2810,58 @@ class SessionAbandonment:
     ) -> bool:
         """Whether a failed abandoned session still owes cleanup for a registered environment."""
 
+        if session.environment_name is None or not self._environment_registered(
+            session.environment_name
+        ):
+            return False
+        return any(
+            map(
+                self._environment_registered,
+                await self._environments_to_clean_up(session, checkpoint),
+            )
+        )
+
+    async def _environments_to_clean_up(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> set[str]:
+        """The environments that a failed abandoned session still owes a cleanup.
+
+        They needn't be registered here.
+        """
+
         if not checkpoint or session.environment_name is None:
-            return False
-        if not self._environment_registered(session.environment_name):
-            return False
+            return set()
         if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in checkpoint:
-            return True
-        if any(
-            not _sandbox_discard.removes_allocation(self._environment_lifecycle, checkpoint, name)
-            and self._environment_registered(name)
+            return {session.environment_name}
+        pending = {
+            name
             for name in await self._environment_lifecycle.pending_allocation_names(session)
-        ):
-            return True
+            if not _sandbox_discard.removes_allocation(
+                self._environment_lifecycle, checkpoint, name
+            )
+        }
         active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
-        if active_profile is None:
-            return False
-        if await self._environment_lifecycle.has_unsettled_progress(
-            session_id=session.id,
-            interaction_id=active_profile.interaction_id,
-        ):
-            return True
-        return (
-            await self._environment_lifecycle.prepare_terminal_binding_finalization(
+        if session.environment_name in pending or active_profile is None:
+            return pending
+        registered = self._environment_registered(session.environment_name)
+        if (
+            await self._environment_lifecycle.has_unsettled_progress(
+                session_id=session.id,
+                interaction_id=active_profile.interaction_id,
+            )
+            or await self._environment_lifecycle.prepare_terminal_binding_finalization(
                 session=session,
                 execution_profile=active_profile.profile,
-                registered_environment=self._resolve_registered_environment(
-                    session.environment_name
+                registered_environment=(
+                    self._resolve_registered_environment(session.environment_name)
+                    if registered
+                    else None
                 ),
             )
             is not None
-        )
+        ):
+            pending.add(session.environment_name)
+        return pending
 
     async def _unfinished_abandonment(self, session: Session) -> dict[str, Any] | None:
         """The abandonment record of a failed session still missing its evidence, if any."""
