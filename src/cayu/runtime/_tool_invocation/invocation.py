@@ -58,6 +58,7 @@ from cayu.knowledge.checks import (
 from cayu.knowledge.outcomes import _knowledge_session_scope, _KnowledgeSessionReads
 from cayu.knowledge.usage import (
     UnreportedKnowledgeReads,
+    knowledge_lookup_payload,
     knowledge_lookup_scope,
     knowledge_reads_scope,
 )
@@ -1585,6 +1586,23 @@ class ToolInvocation:
             # Counting the lookup is Cayu's bookkeeping, not the tool's: under a resource
             # binding the tool body only reaches the model-facing store surface.
             async with _runtime_owned_store_access():
+                # Lookup identifiers are keys for attribution. A redacted key
+                # could name a different entry, so record an unattributed read.
+                redactor = invocation_secret_scope.redactor
+                if redactor.redact_json_values(payload) != payload:
+                    store_id = payload.get("store_id")
+                    payload = knowledge_lookup_payload(
+                        None,
+                        (),
+                        None,
+                        unreported=True,
+                        store_id=(
+                            store_id
+                            if isinstance(store_id, str)
+                            and redactor.redact_text(store_id) == store_id
+                            else None
+                        ),
+                    )
                 lookup_event = await self.terminals.emit(
                     Event(
                         type=EventType.KNOWLEDGE_LOOKUP,
