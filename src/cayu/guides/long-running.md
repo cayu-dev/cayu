@@ -1164,6 +1164,19 @@ with `hosting.run_to_wait(...)`. Then:
 - `cayu worker` continues the parked session on the event or at the deadline, each
   inside a task, and repairs a task a crash left out.
 
+By default a deadline that passes continues the session with one more model turn,
+in which the model reads that nothing came. When nothing is left for the model to
+do, register the wait with `ExternalWaitRegistration(..., on_timeout="leave")`:
+no model call is made, the session stays interrupted and can be resumed later, and
+a late event starts nothing. Cayu keeps its receipt, not its payload. Read the
+timeout from the session's `custom.cayu.external_wait.timed_out` event through an
+event sink or watcher, or from `outcome.kind == "timeout"` via
+`hosting.waits.inspect(...)`; a task that owns the session fails with
+`ExternalWaitTimedOut`. If no worker is running, the outcome may not appear until
+one services the deadline. A late webhook can set the outcome sooner; wait for
+the timeout event before resuming the session (details:
+`cayu guide docs/external-event-waits#leave-the-session-at-the-deadline`).
+
 Deep guide, with the full example and status codes:
 `cayu guide docs/external-event-waits#run-them-from-cayu-serve-and-cayu-worker`.
 

@@ -3504,6 +3504,28 @@ def test_long_running_event_retry_example_settles_successfully(capsys):
     asyncio.run(scenario())
 
 
+def test_long_running_webhook_section_documents_on_timeout_leave(capsys) -> None:
+    from cayu.sessions.external_waits import (
+        EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE,
+        ExternalWaitRegistration,
+        ExternalWaitTimedOut,
+    )
+
+    assert main(["guide", "long-running#waiting-for-a-webhook"]) == 0
+    section = capsys.readouterr().out
+    normalized = " ".join(section.split())
+    assert section.startswith("## Waiting for a webhook")
+    assert 'on_timeout="leave"' in section
+    assert EXTERNAL_WAIT_TIMED_OUT_EVENT_TYPE in section
+    assert ExternalWaitTimedOut.__name__ in section
+    assert 'outcome.kind == "timeout"' in section
+    assert "hosting.waits.inspect(" in section
+    assert "keeps its receipt, not its payload" in normalized
+    assert "wait for the timeout event before resuming the session" in normalized
+    assert "cayu guide docs/external-event-waits#leave-the-session-at-the-deadline" in section
+    assert ExternalWaitRegistration.model_fields["on_timeout"].default == "continue"
+
+
 def test_host_started_helpers_reference_enforces_shared_cap_and_deletes_by_label(capsys) -> None:
     from decimal import Decimal
 
