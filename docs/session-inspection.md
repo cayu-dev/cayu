@@ -1245,6 +1245,16 @@ waited on a subagent is recorded as failed (`tool.call.failed`) once the subagen
 it doesn't keep the closed session from being deleted. A call of unknown outcome outside Cayu still
 does, and can't be settled after the close: settle it first if you have to delete the session.
 
+If the process that was publishing an interruption is gone, the close publishes it first, so the
+history shows `session.interrupted` and then `session.failed`. Where a recovery took a session over
+and died before it was on record as the owner, the close is refused and says so: run
+`recover_incomplete_session`, then close.
+
+While somebody else is publishing that interruption, the close is refused before anything is
+closed, also when it is one below. If that begins only after the checks, the session and what else
+was open below it are closed, and the error starts with "The session is closed" and names what stays
+open. Repeat the close for the rest, or leave it to the `recover_abandoned_sessions` sweep.
+
 You often don't have to close such a session yourself. `cayu serve` and `cayu
 worker` reconcile, when they start and every minute after a pass, each running session
 whose owner is provably gone and that has been quiet for an hour

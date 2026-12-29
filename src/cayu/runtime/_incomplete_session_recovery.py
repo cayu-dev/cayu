@@ -189,6 +189,7 @@ from cayu.runtime._run_limits import (
 from cayu.runtime._session_abandonment import (
     EXPIRED_APPROVAL_DENIAL_REASON,
     STRANDED_APPROVAL_DENIAL_REASON,
+    InterruptionUnfinished,
     abandoned_session_from_checkpoint,
     abandoned_session_record,
     held_work,
@@ -351,6 +352,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionRecoveryResult,
     IncompleteSessionsRecoveryPage,
     IncompleteSessionsRecoveryRequest,
+    SessionRunEnding,
     _active_unexpired_incomplete_recovery_claim_id,
     _incomplete_recovery_claim_from_checkpoint,
 )
@@ -601,6 +603,18 @@ def _require_undecided_orphan(
             "environment and provider registered."
         )
     return checkpoint
+
+
+def owes_interruption(checkpoint: dict[str, Any] | None) -> bool:
+    """Whether the interruption of an interrupted session is stored but not finished.
+
+    An ending of another kind on top of it would contradict it.
+    """
+
+    return (
+        _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY in (checkpoint or {})
+        or _session_run_operation_from_checkpoint(checkpoint) is not None
+    )
 
 
 _RECORDED_STOP_ENVIRONMENT_CLASSES = frozenset(
@@ -7042,6 +7056,66 @@ class IncompleteSessionRecovery:
             superseded=superseded,
         )
 
+    async def finish_interruption(self, session: Session) -> bool:
+        """Publish what an interrupted session's stopped process left of its interruption.
+
+        Closing would write a failure over it, and the evidence would contradict itself. This
+        publishes what is already decided, so it needs neither the environment nor the
+        execution profile. Returns whether there was anything to finish; the session's run
+        epoch has moved then. Raises ``InterruptionUnfinished`` while somebody else finishes it.
+        """
+
+        if session.status is not SessionStatus.INTERRUPTED or not owes_interruption(
+            await self._session_store.load_checkpoint(session.id)
+        ):
+            return False
+        if self._session_control.has_active_tasks(session.id, exclude_current_control_task=True):
+            raise InterruptionUnfinished
+        try:
+            repaired = await self.terminal_finalization.repair_owned(
+                session=session,
+                inactive_for_seconds=None,
+                previous_status=session.status,
+                required_run_epoch=session.run_epoch,
+                raises_while_ending=True,
+            )
+        except SessionRunEnding as ending:
+            raise InterruptionUnfinished from ending
+        if IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE not in repaired.actions:
+            raise InterruptionUnfinished
+        return True
+
+    async def require_finishable_interruption(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> None:
+        """Refuse what ``finish_interruption`` would refuse now, changing nothing."""
+
+        if session.status is not SessionStatus.INTERRUPTED or not owes_interruption(checkpoint):
+            return
+        if self._session_control.has_active_tasks(session.id, exclude_current_control_task=True):
+            raise InterruptionUnfinished
+        free = False
+
+        def look(
+            _current_session: Session, current: dict[str, Any] | None, store_now: datetime
+        ) -> None:
+            nonlocal free
+            free = _active_unexpired_incomplete_recovery_claim_id(current, now=store_now) is None
+            return None  # Writes nothing.
+
+        try:
+            # The conditions a recovery claims it under, read at store time.
+            await self._session_store.reserve_stalled_run_recovery(
+                session.id,
+                statuses={session.status},
+                inactive_for_seconds=None,
+                checkpoint_transform=look,
+            )
+        except SessionRunEnding as ending:
+            raise InterruptionUnfinished from ending
+        if not free:
+            raise InterruptionUnfinished
+
     async def close_waiting_session(
         self,
         session_id: str,
@@ -7230,6 +7304,8 @@ class IncompleteSessionRecovery:
                 copied, durable_round = copy_durable_record(current or {}, "checkpoint"), {}
             if ABANDONED_SESSION_CHECKPOINT_KEY in copied:
                 raise SessionStatusConflict("Session was already abandoned.")
+            if owes_interruption(copied):
+                raise InterruptionUnfinished
             self._require_no_owed_copy_back(copied)
             # Its children are closed next; nothing will deliver to this wait.
             copied.pop(foreground_child_checkpoint.FOREGROUND_CHILD_WAIT_KEY, None)
