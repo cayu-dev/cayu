@@ -24,7 +24,7 @@ from cayu.events import (
     event_with_runtime_generated_id,
     event_with_runtime_payload_authority,
 )
-from cayu.runtime import _sandbox_discard
+from cayu.runtime import _closed_subagent_calls, _sandbox_discard
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
@@ -954,16 +954,19 @@ class SessionAbandonment:
         # the environment binding of the now-failed session. Admission refuses
         # an abandoned session, so nothing can have continued it in between.
         current = await self._session_store.load(session_id)
+        record = abandoned_session_from_checkpoint(
+            await self._session_store.load_checkpoint(session_id)
+        )
         if (
             current is None
             or current.instance_id != session.instance_id
             or current.status is not SessionStatus.FAILED
-            or abandoned_session_from_checkpoint(
-                await self._session_store.load_checkpoint(session_id)
-            )
-            is None
+            or record is None
         ):
             raise SessionStatusConflict("Abandoned session changed before its cleanup.")
+        await self._incomplete_recovery.settle_closed_subagent_calls(
+            current, record, superseded=self.superseded
+        )
         await self._finish_retired_observations(session_id, passes)
         passes.append(
             await self._session_recovery.recover_incomplete_session(
@@ -1644,7 +1647,27 @@ class SessionAbandonment:
 
         for one in found:
             await self._close_found(session_id, one, reason=reason, closed_by=closed_by)
+        for one in found:
+            # Each was finished before what is below it was closed, so a subagent that it waited
+            # on has only ended by now.
+            await self._settle_calls_of_a_closed(one)
         await self._settle_below(session_id, found)
+
+    async def _settle_calls_of_a_closed(self, one: dict[str, Any]) -> None:
+        session = await self._session_store.load(one["session_id"])
+        if (
+            session is None
+            or session.instance_id != one["instance_id"]
+            or session.status is not SessionStatus.FAILED
+        ):
+            return
+        record = abandoned_session_from_checkpoint(
+            await self._session_store.load_checkpoint(session.id)
+        )
+        if record is not None:
+            await self._incomplete_recovery.settle_closed_subagent_calls(
+                session, record, superseded=self.superseded
+            )
 
     async def _close_found(
         self,
@@ -1935,6 +1958,9 @@ class SessionAbandonment:
                 metadata={},
                 waiting_on=waiting_on,
                 check_only=True,
+                # Stopping the wait first recovers its turn, unless that still runs.
+                publishes_owed_outcome=external_wait is not None
+                and await self._incomplete_recovery.execution_owner(session) != "live",
             )
         return external_wait
 
@@ -2016,6 +2042,9 @@ class SessionAbandonment:
             # first.
             await self._incomplete_recovery.release_abandoned_model_call_invocation(session.id)
             await self._session_recovery.settle_released_open_interaction(session.id)
+        await self._incomplete_recovery.settle_closed_subagent_calls(
+            current, record, superseded=self.superseded
+        )
         await self._finish_retired_observations(session.id, passes)
         try:
             passes.append(
@@ -2777,6 +2806,13 @@ class SessionAbandonment:
                 return False
             assert checkpoint is not None
             if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in checkpoint:
+                return True
+            if await _closed_subagent_calls.subagent_calls_to_settle(
+                store=self._session_store,
+                session=session,
+                record=record,
+                superseded=self.superseded,
+            ):
                 return True
             if checkpoint.get("environment_factory_reconnect") and not (
                 await self._environment_unregistered(session.id)

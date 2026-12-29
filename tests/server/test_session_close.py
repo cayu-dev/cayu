@@ -1068,15 +1068,11 @@ def test_deleting_a_parent_waiting_on_a_subagent_closes_both_once() -> None:
             outcome = await delete_sessions(
                 app, SessionQuery(agent_name="parent"), close_reason="Nobody will approve it."
             )
-            # The one close closes the subagent it waits on too. Deleting the tree is
-            # then the closure's call: here it refuses, since the spawn call the parent
-            # made has no settled effect, and both sessions stay closed.
-            assert outcome.closed == ("parent",), outcome
-            [refusal] = outcome.refused
-            assert refusal.session_id == "parent" and "tool effects" in refusal.reason
+            # The one close closes the subagent it waits on too, and settles the call that
+            # waited on it, so both can go.
+            assert outcome.closed == ("parent",) and not outcome.refused, outcome
             for session_id in ("parent", child.id):
-                stored = await app.session_store.load(session_id)
-                assert stored is not None and stored.status is SessionStatus.FAILED
+                assert await app.session_store.load(session_id) is None
         finally:
             await app.aclose()
 

@@ -82,7 +82,7 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, resource_recovery
 from cayu.runtime import _approval_support as approval_support
-from cayu.runtime import _owed_copy_back, _sandbox_discard
+from cayu.runtime import _closed_subagent_calls, _owed_copy_back, _sandbox_discard
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
@@ -6958,6 +6958,23 @@ class IncompleteSessionRecovery:
                 + _owed_copy_back.GO_ON_WITHOUT_FILES
             )
 
+    async def settle_closed_subagent_calls(
+        self,
+        session: Session,
+        record: dict[str, Any],
+        *,
+        superseded: Callable[[Session], Awaitable[bool]],
+    ) -> None:
+        """See ``_closed_subagent_calls.settle_closed_subagent_calls``."""
+
+        await _closed_subagent_calls.settle_closed_subagent_calls(
+            store=self._session_store,
+            writer=self._event_writer,
+            session=session,
+            record=record,
+            superseded=superseded,
+        )
+
     async def close_waiting_session(
         self,
         session_id: str,
@@ -6966,6 +6983,7 @@ class IncompleteSessionRecovery:
         metadata: dict[str, Any],
         waiting_on: str | None = None,
         check_only: bool = False,
+        publishes_owed_outcome: bool = False,
         unanswered_at_run_epoch: int | None = None,
         open_below: Sequence[dict[str, Any]] | None = None,
         as_found: Session | None = None,
@@ -6988,7 +7006,8 @@ class IncompleteSessionRecovery:
         or input, so a pause that replaced it is not closed instead. A sleeping
         session is refused; its interruption cancels the wake. Raises
         ``SessionStatusConflict`` otherwise. ``check_only`` runs these checks and
-        returns the session without changing it.
+        returns the session without changing it; ``publishes_owed_outcome`` says that the
+        caller publishes the outcome of a turn whose process died before it closes the session.
 
         ``unanswered_at_run_epoch`` closes only what nobody answered and nothing can
         continue: the session is still interrupted at that run epoch, no decision has been
@@ -7040,6 +7059,15 @@ class IncompleteSessionRecovery:
         if PENDING_WAKE_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict("A sleeping session is interrupted, not closed.")
         self._require_no_owed_copy_back(checkpoint)
+        if (
+            not publishes_owed_outcome
+            and owed_decision_of_status(checkpoint, session.status) is not None
+        ):
+            # The store refuses the close until then. A parent asks before it closes itself.
+            raise SessionStatusConflict(
+                "The session has just stopped, and its outcome isn't published yet; "
+                "close it again in a moment."
+            )
         pending_user_input, _intent = user_input_lifecycle_authority_from_checkpoint(
             checkpoint,
             redactor=self._secret_redactor,

@@ -1237,6 +1237,12 @@ window permits immediate recovery. While one of the remaining children is taken 
 and its turn isn't recorded yet, the sweep closes none of them and reports
 `skipped_active` for the closed session; the next sweep, or a repeated close, goes on.
 
+A session that has just stopped, and whose outcome isn't published yet, refuses the close
+before anything is closed, also when it is one below; repeat the close a moment later. A call that
+waited on a subagent is recorded as failed (`tool.call.failed`) once the subagent has ended too, so
+it doesn't keep the closed session from being deleted. A call of unknown outcome outside Cayu still
+does, and can't be settled after the close: settle it first if you have to delete the session.
+
 You often don't have to close such a session yourself. `cayu serve` and `cayu
 worker` reconcile, when they start and every minute after a pass, each running session
 whose owner is provably gone and that has been quiet for an hour

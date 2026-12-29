@@ -262,15 +262,8 @@ def test_a_deletion_closes_a_fork_before_the_child_it_waits_on(
         gone = await delete_sessions(
             world.app, SessionQuery(labels={"job": "source"}), close_reason="Reset"
         )
-        # The calls whose subagents were closed have no outcome, which keeps the tree. All of
-        # it is closed though, and nothing was refused for the order.
-        assert "settled protected tool effects" in gone.refused[0].reason
-        left = await world.store.list_sessions(SessionQuery())
-        ended = {session.id: session.status for session in left.sessions}
-        assert len(ended) == 5
-        source = ended.pop("source")
-        assert source is (SessionStatus.COMPLETED if source_ends else SessionStatus.FAILED)
-        assert set(ended.values()) == {SessionStatus.FAILED}
+        assert gone.done and not gone.refused
+        assert (await world.store.list_sessions(SessionQuery())).sessions == []
 
     _in_world(scenario, "memory", request, sqlite_resources)
 

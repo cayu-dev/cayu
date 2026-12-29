@@ -12,7 +12,10 @@ from cayu.runtime import _session_abandonment
 from cayu.sessions import SessionStatusConflict
 from cayu.sessions.bulk_deletion import delete_sessions
 from cayu.sessions.queries import SessionQuery
-from cayu.sessions.recovery import IncompleteSessionRecoveryAction
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+)
 
 BACKENDS = ["memory", "sqlite", "postgres"]
 NAMES = ("fork", "lowest", "low", "other", "middle", "child", "source")
@@ -256,6 +259,25 @@ async def _still_left_alone(world, by):
     assert await _owes(world) == []
 
 
+async def _low(world, *, claimed):
+    """A session below the child. A recovery only claims one that waits for a person."""
+
+    if claimed:
+        await _below(world, "low", "child", "ask_user", status=SessionStatus.INTERRUPTED)
+    else:
+        await world.source("low", parent="child")
+
+
+async def _claimed(world):
+    """A recovery claims ``low``, which moves its run epoch. No turn begins."""
+
+    before = await world.store.load("low")
+    request = IncompleteSessionRecoveryRequest(session_id="low", inactive_for_seconds=0)
+    await asyncio.create_task(world.app.recover_incomplete_session(request))
+    after = await world.store.load("low")
+    assert after.run_epoch > before.run_epoch and after.status is SessionStatus.INTERRUPTED
+
+
 async def _paused_and_not_released(world, monkeypatch):
     """``low`` waits for an answer, and its turn still holds the run. Returns what lets go."""
 
@@ -282,12 +304,42 @@ async def _paused_and_not_released(world, monkeypatch):
     return lets_go
 
 
+def test_a_turn_that_is_released_before_the_checks_is_closed(
+    monkeypatch, request, sqlite_resources
+):
+    """Its run epoch moves after the list was read. Not released by the checks, it refuses."""
+
+    async def scenario(world):
+        await world.source()
+        await _below(world, "child", "source", "answer")
+        lets_go = await _paused_and_not_released(world, monkeypatch)
+        abandonment = world.app._session_abandonment
+        checks = abandonment._require_closable
+
+        with pytest.raises(SessionStatusConflict, match="'low'.*isn't published yet"):
+            await world.app.close_session("source", reason="No longer needed.")
+        assert await world.status("source") is SessionStatus.INTERRUPTED
+
+        async def lets_go_first(session, *args, **options):
+            if session.id == "source":
+                await lets_go()
+            return await checks(session, *args, **options)
+
+        monkeypatch.setattr(abandonment, "_require_closable", lets_go_first)
+        await world.app.close_session("source", reason="No longer needed.")
+        for name in ("source", "low"):
+            assert await world.status(name) is SessionStatus.FAILED
+        assert await _owes(world) == []
+
+    _in_world(scenario, "memory", request, sqlite_resources)
+
+
 async def _owes(world, name="source"):
     record = (await world.store.load_checkpoint(name))["abandoned_session"]
     return [one["session_id"] for one in record.get("open_below", [])]
 
 
-@pytest.mark.parametrize("moved_by", ["a person", "a release"])
+@pytest.mark.parametrize("moved_by", ["a person", "a claim"])
 @pytest.mark.parametrize(
     "step", ["_close_found", "_require_closable", "close_waiting_session", "_commit"]
 )
@@ -299,10 +351,7 @@ def test_one_that_moves_between_two_steps_is_judged_again(
     async def scenario(world):
         await world.source()
         await _below(world, "child", "source", "answer")
-        if moved_by == "a person":
-            await world.source("low", parent="child")
-        else:
-            lets_go = await _paused_and_not_released(world, monkeypatch)
+        await _low(world, claimed=moved_by == "a claim")
         abandonment = world.app._session_abandonment
         recovery = abandonment._incomplete_recovery
         owner = recovery if step in {"close_waiting_session", "_commit"} else abandonment
@@ -318,7 +367,7 @@ def test_one_that_moves_between_two_steps_is_judged_again(
                 if moved_by == "a person":
                     await asyncio.create_task(world.resume("low", "ask_user"))
                 else:
-                    await lets_go()
+                    await _claimed(world)
             return await original(first, *args, **options)
 
         monkeypatch.setattr(owner, name, moves_first)
@@ -336,7 +385,7 @@ def test_one_that_moves_between_two_steps_is_judged_again(
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
-@pytest.mark.parametrize("then", ["nothing", "a release", "a start's reconciliation"])
+@pytest.mark.parametrize("then", ["nothing", "a claim", "a start's reconciliation"])
 def test_what_a_stopped_close_owes_is_closed_by_the_sweep(
     then, backend, monkeypatch, request, sqlite_resources
 ):
@@ -346,14 +395,11 @@ def test_what_a_stopped_close_owes_is_closed_by_the_sweep(
         await world.source()
         await _below(world, "child", "source", "answer")
         await world.source("other", parent="child")
-        if then == "a release":
-            lets_go = await _paused_and_not_released(world, monkeypatch)
-        else:
-            await world.source("low", parent="child")
+        await _low(world, claimed=then == "a claim")
         await _stop_close_before(world, "low", monkeypatch)
         assert sorted(await _owes(world)) == ["low", "other"]
-        if then == "a release":
-            await lets_go()
+        if then == "a claim":
+            await _claimed(world)
         elif then != "nothing":
             await world.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
             assert await _reasons(world, "source") == ["No longer needed."]
@@ -376,7 +422,7 @@ _MOVES = {
     "runs without a start": "owed",
     "runs": "left alone",
     "asks something new": "left alone",
-    "is released": "closed",
+    "is claimed": "closed",
     "ends": "left alone",
 }
 
@@ -392,14 +438,12 @@ def test_whatever_it_does_is_judged_by_what_the_close_found(
         await world.source()
         await _below(world, "child", "source", "answer")
         await world.source("other", parent="child")
-        lets_go = await _paused_and_not_released(world, monkeypatch)
-        if move != "is released":
-            await lets_go()
+        await _low(world, claimed=move == "is claimed")
         abandonment, turns = world.app._session_abandonment, []
 
         async def moves():
-            if move == "is released":
-                await lets_go()
+            if move == "is claimed":
+                await _claimed(world)
             elif move == "runs without a start":
                 await world.store.update_status("low", SessionStatus.RUNNING)
             elif move == "runs":
@@ -461,7 +505,7 @@ def test_whatever_it_does_is_judged_by_what_the_close_found(
             "runs without a start": SessionStatus.RUNNING,
             "runs": SessionStatus.RUNNING,
             "asks something new": SessionStatus.INTERRUPTED,
-            "is released": SessionStatus.FAILED,
+            "is claimed": SessionStatus.FAILED,
             "ends": SessionStatus.COMPLETED,
         }[move]
         assert await world.status("low") is expected
@@ -627,9 +671,9 @@ def test_one_that_moved_and_lost_events_is_left_to_a_person(monkeypatch, request
     async def scenario(world):
         await world.source()
         await _below(world, "child", "source", "answer")
-        lets_go = await _paused_and_not_released(world, monkeypatch)
+        await _low(world, claimed=True)
         await _stop_close_before(world, "low", monkeypatch)
-        await lets_go()
+        await _claimed(world)
 
         async def pruned(*_):
             return False
