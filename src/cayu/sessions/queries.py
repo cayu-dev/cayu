@@ -155,6 +155,7 @@ class SessionQuery(BaseModel):
     )
     provider_name: str | None = None
     model: str | None = None
+    runtime_name: str | None = None
     environment_name: str | None = None
     parent_session_id: str | None = None
     # Sessions whose invocation provenance names this root session, root included.
@@ -214,6 +215,7 @@ class SessionQuery(BaseModel):
         "agent_name",
         "provider_name",
         "model",
+        "runtime_name",
         "environment_name",
         "parent_session_id",
         "root_session_id",
@@ -377,6 +379,7 @@ def copy_session_query(query: SessionQuery | None) -> SessionQuery:
         agent_names=query.agent_names,
         provider_name=query.provider_name,
         model=query.model,
+        runtime_name=query.runtime_name,
         environment_name=query.environment_name,
         parent_session_id=query.parent_session_id,
         root_session_id=query.root_session_id,
@@ -439,6 +442,8 @@ def _session_matches(session: Session, query: SessionQuery) -> bool:
     if query.provider_name is not None and session.provider_name != query.provider_name:
         return False
     if query.model is not None and session.model != query.model:
+        return False
+    if query.runtime_name is not None and session.runtime_name != query.runtime_name:
         return False
     if query.parent_session_id is not None and session.parent_session_id != query.parent_session_id:
         return False

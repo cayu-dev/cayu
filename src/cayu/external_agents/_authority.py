@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary
@@ -41,6 +42,8 @@ class RunTask:
     handler: HandlerCut | None = None
     #: The run writes down how it ended. A stop is noted, and no longer interrupts it.
     ending: bool = False
+    #: Whether any teardown step in this run observed a closing-loop cancellation.
+    closing_loop: bool = False
 
     @property
     def process_ends(self) -> bool:
@@ -69,6 +72,22 @@ class RunTask:
 
 _runs: WeakKeyDictionary = WeakKeyDictionary()
 _own_tasks: WeakKeyDictionary[asyncio.Task, RunTask] = WeakKeyDictionary()
+_current_run: ContextVar[RunTask | None] = ContextVar("_current_external_run", default=None)
+
+
+def note_closing_loop() -> None:
+    """Record that the current external run observed a closing-loop cancellation."""
+
+    run = _current_run.get()
+    if run is not None:
+        run.closing_loop = True
+
+
+def closing_loop_noted() -> bool:
+    """Whether the current external run already observed a closing-loop cancellation."""
+
+    run = _current_run.get()
+    return run is not None and run.closing_loop
 
 
 def cancel_run_once(
@@ -98,8 +117,12 @@ async def in_a_task_of_its_own(operation: Callable[[RunTask], Coroutine[Any, Any
     """
 
     async def owned(run: RunTask) -> _T:
-        with deadline_owned_through(caller):
-            return await operation(run)
+        token = _current_run.set(run)
+        try:
+            with deadline_owned_through(caller):
+                return await operation(run)
+        finally:
+            _current_run.reset(token)
 
     run = RunTask()
     caller = asyncio.current_task()
@@ -126,15 +149,27 @@ async def in_a_task_of_its_own(operation: Callable[[RunTask], Coroutine[Any, Any
     return task.result()
 
 
-async def despite_a_closing_loop(work: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+async def despite_a_closing_loop(
+    work: Callable[[], Coroutine[Any, Any, _T]],
+    *,
+    on_cancelled: Callable[[], None] | None = None,
+) -> _T:
     """Do ``work`` for a run that is ending, which only an event loop that closes interrupts.
 
     That cancels every task once, this one and the one that does the work.
     """
 
     outcome = await await_shielded_task_outcome(asyncio.create_task(work()))
+    if outcome.cancellation is not None or isinstance(outcome.error, asyncio.CancelledError):
+        note_closing_loop()
+        if on_cancelled is not None:
+            on_cancelled()
     if isinstance(outcome.error, asyncio.CancelledError):
         outcome = await await_shielded_task_outcome(asyncio.create_task(work()))
+        if outcome.cancellation is not None:
+            note_closing_loop()
+            if on_cancelled is not None:
+                on_cancelled()
     if isinstance(outcome.error, asyncio.CancelledError):
         raise ExternalAgentError("The end of an external run was interrupted twice.")
     if outcome.error is not None:

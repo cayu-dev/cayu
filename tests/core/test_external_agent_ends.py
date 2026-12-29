@@ -48,7 +48,7 @@ from cayu.tasks import (
     run_task_worker,
 )
 
-_ENDS = {
+_ENDS: dict[EventType | str, SessionStatus] = {
     EventType.SESSION_COMPLETED: SessionStatus.COMPLETED,
     EventType.SESSION_FAILED: SessionStatus.FAILED,
     EventType.SESSION_INTERRUPTED: SessionStatus.INTERRUPTED,
@@ -93,9 +93,19 @@ class _Run:
 
     name, provider_name, model = "vendor", "test", "test"
 
-    def __init__(self, *, close_fails: bool, task_store: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        close_fails: bool,
+        task_store: Any = None,
+        fail_stream: bool = False,
+        always_fail_close: bool = False,
+    ) -> None:
         self.close_fails = close_fails
+        self.fail_stream = fail_stream
+        self.always_fail_close = always_fail_close
         self.closes = 0
+        self.closed = False
         self.cleanup_cancels = 0
         self.learned: str | None = None
         self.session_id: str | None = None
@@ -123,14 +133,17 @@ class _Run:
         async def close() -> None:
             self.closes += 1
             await asyncio.sleep(0)
-            if self.close_fails and self.closes == 1:
+            if self.always_fail_close or (self.close_fails and self.closes == 1):
                 raise OSError("The CLI is still there.")
+            self.closed = True
 
         self.session_id = context.session_id
         self.begun.set()
         try:
             yield ExternalAgentEvent("usage", {"input_tokens": 3}, "usage")
             await asyncio.sleep(0)
+            if self.fail_stream:
+                raise RuntimeError("The CLI crashed.")
             yield ExternalAgentEvent("result", {"output": "answer"}, "result")
         finally:
             try:
@@ -194,7 +207,7 @@ class _Run:
         else:
             self.stopping.append(asyncio.create_task(interrupt()))
 
-    async def ended(self) -> SessionStatus:
+    async def ended(self, *, closing: bool = False) -> SessionStatus:
         """The session, its one last event and its task agree, and the CLI was closed."""
 
         await asyncio.gather(*self.stopping)
@@ -203,9 +216,17 @@ class _Run:
         assert session is not None
         events = await self.app.session_store.load_events(self.session_id)
         assert [_ENDS[event.type] for event in events if event.type in _ENDS] == [session.status]
+        assert self.app.task_store is not None
         [task] = await self.app.task_store.list_tasks(TaskQuery(session_id=self.session_id))
         assert task.status is _TASKS[session.status]
-        assert self.closes == 1 + self.close_fails
+        if session.status is SessionStatus.COMPLETED:
+            transcript = await self.app.session_store.load_transcript(self.session_id)
+            assert sum(message.role == "assistant" for message in transcript) == 1
+        assert self.closed
+        if closing:
+            assert self.closes >= 1 + self.close_fails
+        else:
+            assert self.closes == 1 + self.close_fails
         return session.status
 
 
@@ -298,10 +319,108 @@ def test_a_stop_at_any_turn(monkeypatch, stops, close_fails) -> None:
 
 
 @pytest.mark.parametrize("close_fails", [False, True], ids=["closes", "closes-later"])
-def test_a_loop_that_closes_cancels_the_caller_at_any_turn(close_fails) -> None:
+def test_a_loop_that_closes_cancels_the_caller_at_any_turn(close_fails, caplog) -> None:
     async def scenario() -> None:
         walked = await _walk(("closing",), close_fails, [])
         assert walked and {run.learned for run in walked} == {"cancelled"}
+        unconfirmed = 0
+        for run in walked:
+            if not run.closed:
+                # If the closing loop cancels close() before its first failing try runs,
+                # the single bounded final retry hits that OSError and leaves the unconfirmed
+                # run open for explicit recovery rather than hanging shutdown.
+                assert close_fails and run.closes == 1
+                assert run.session_id is not None
+                session = await run.app.session_store.load(run.session_id)
+                assert session is not None and session.status is SessionStatus.RUNNING
+                assert run.app.task_store is not None
+                [task] = await run.app.task_store.list_tasks(TaskQuery(session_id=run.session_id))
+                assert task.status is TaskStatus.RUNNING
+                events = await run.app.session_store.load_events(run.session_id)
+                assert not [event for event in events if event.type in _ENDS]
+                unconfirmed += 1
+                continue
+            await run.ended(closing=True)
+        assert unconfirmed <= (1 if close_fails else 0)
+
+    with caplog.at_level("WARNING", logger=recording.__name__):
+        asyncio.run(scenario())
+    assert not any("A kept run couldn't be settled" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("mode", "prior_stop"),
+    [
+        ("from_start", None),
+        ("fail_stream", None),
+        ("normal", "caller"),
+        ("normal", "operator"),
+    ],
+    ids=["from-start", "fail-stream", "after-caller-cancel", "after-operator-interrupt"],
+)
+def test_a_loop_that_closes_settles_every_setup_and_failure_turn(mode, prior_stop, caplog) -> None:
+    async def scenario() -> None:
+        walked: list[_Run] = []
+        while True:
+            run = _Run(close_fails=False, fail_stream=(mode == "fail_stream"))
+            caller = asyncio.create_task(run.call())
+            if mode != "from_start":
+                await run.begun.wait()
+            if prior_stop is not None:
+                run.stop(prior_stop, caller)
+            for _ in walked:
+                await asyncio.sleep(0)
+            if caller.done():
+                break
+            run.stop("closing", caller)
+            await asyncio.wait({caller})
+            run.learned = "cancelled" if caller.cancelled() else caller.result()
+            walked.append(run)
+        assert walked and {run.learned for run in walked} == {"cancelled"}
+        for run in walked:
+            await asyncio.gather(*run.stopping, return_exceptions=True)
+            sessions = (await run.app.session_store.list_sessions()).sessions
+            assert run.app.task_store is not None
+            tasks = await run.app.task_store.list_tasks(TaskQuery())
+            if not sessions:
+                assert all(task.status is TaskStatus.CANCELLED for task in tasks)
+                continue
+            [session] = sessions
+            events = await run.app.session_store.load_events(session.id)
+            assert [_ENDS[event.type] for event in events if event.type in _ENDS] == [
+                session.status
+            ]
+            assert len(tasks) == 1 and tasks[0].status is _TASKS[session.status]
+            if session.status is SessionStatus.COMPLETED:
+                transcript = await run.app.session_store.load_transcript(session.id)
+                assert sum(message.role == "assistant" for message in transcript) == 1
+            if run.begun.is_set():
+                assert run.closed
+
+    with caplog.at_level("WARNING", logger=recording.__name__):
+        asyncio.run(scenario())
+    assert not any("A kept run couldn't be settled" in rec.message for rec in caplog.records)
+
+
+def test_a_closing_loop_exits_bounded_when_close_keeps_failing() -> None:
+    async def scenario() -> None:
+        run = _Run(close_fails=True, always_fail_close=True)
+        caller = asyncio.create_task(run.call())
+        await run.begun.wait()
+        while run.closes < 2:
+            await asyncio.sleep(0)
+        run.stop("closing", caller)
+        await asyncio.wait_for(asyncio.wait({caller}), timeout=5.0)
+        assert caller.cancelled()
+        assert run.closes >= 3 and not run.closed
+        assert run.session_id is not None
+        session = await run.app.session_store.load(run.session_id)
+        assert session is not None and session.status is SessionStatus.RUNNING
+        assert run.app.task_store is not None
+        [task] = await run.app.task_store.list_tasks(TaskQuery(session_id=run.session_id))
+        assert task.status is TaskStatus.RUNNING
+        events = await run.app.session_store.load_events(run.session_id)
+        assert not [event for event in events if event.type in _ENDS]
 
     asyncio.run(scenario())
 
@@ -339,14 +458,15 @@ def test_an_operators_interrupt_leaves_the_worker_running() -> None:
         # A worker refuses a store whose methods aren't its own, so this one has its plain turns.
         run = _Run(close_fails=False, task_store=InMemoryTaskStore())
 
-        async def handler(_app: Any, task: Any, worker_id: str) -> str:
-            return await run.call(
+        async def handler(_app: Any, task: Any, worker_id: str) -> None:
+            await run.call(
                 task_id=task.id,
                 task_worker_id=worker_id,
                 task_lease_expires_at=task.lease_expires_at,
             )
 
         store = run.app.task_store
+        assert store is not None
         job = await store.create_task(TaskCreate(type="job"))
         worker = asyncio.create_task(
             run_task_worker(run.app, store, handler, worker_id="worker", max_tasks=1)
@@ -363,7 +483,11 @@ def test_an_operators_interrupt_leaves_the_worker_running() -> None:
         assert not worker.cancelled()
         worker.result()
         await asyncio.gather(*run.stopping)
-        return None if ended else (await store.load_task(job.id)).status
+        if ended:
+            return None
+        loaded = await store.load_task(job.id)
+        assert loaded is not None
+        return loaded.status
 
     async def scenario() -> None:
         seen = []
@@ -396,6 +520,7 @@ def _app() -> CayuApp:
 async def _status(app: CayuApp) -> SessionStatus:
     assert app.task_store is not None
     [task] = await app.task_store.list_tasks(TaskQuery())
+    assert task.session_id is not None
     session = await app.session_store.load(task.session_id)
     assert session is not None
     return session.status

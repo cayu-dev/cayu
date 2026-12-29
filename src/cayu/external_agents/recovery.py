@@ -36,6 +36,82 @@ from cayu.tasks.scheduling import TaskScheduleCancelRequest
 from cayu.tasks.store import TaskStore
 
 _SETTLED_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+_TERMINAL_EVENTS = {
+    SessionStatus.COMPLETED: EventType.SESSION_COMPLETED,
+    SessionStatus.FAILED: EventType.SESSION_FAILED,
+    SessionStatus.INTERRUPTED: EventType.SESSION_INTERRUPTED,
+}
+
+
+async def _publish_recovery_event(app: CayuApp, event: Event) -> None:
+    # Reuse the durable timestamp on retry. Newly discovered unknown spend
+    # belongs to the current budget window, not the session's creation time.
+    records = await app.session_store.query_events(
+        EventQuery(session_id=event.session_id, event_id=event.id, limit=1)
+    )
+    if records:
+        event = event.model_copy(update={"timestamp": records[0].event.timestamp})
+    try:
+        persisted = await app._event_writer.persist_exact_replay(event)
+    except Exception:
+        # A concurrent recovery may have won the first timestamp. Replay
+        # still verifies every other field rather than adopting its payload.
+        records = await app.session_store.query_events(
+            EventQuery(session_id=event.session_id, event_id=event.id, limit=1)
+        )
+        if not records:
+            raise
+        persisted = await app._event_writer.persist_exact_replay(
+            event.model_copy(update={"timestamp": records[0].event.timestamp})
+        )
+    [delivered] = await app._event_writer.fan_out_persisted([persisted])
+    app._session_control.queue_out_of_band_event(delivered)
+
+
+async def _publish_missing_interrupted_events(app: CayuApp, session: Session) -> None:
+    interrupted_id = f"external-crash-interrupt-{session.instance_id}-{session.run_epoch}"
+    ended = [
+        record
+        for record in await app.session_store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_types=(EventType.SESSION_INTERRUPTED, EventType.SESSION_FAILED),
+                limit=2,
+            )
+        )
+        if record.event.id != interrupted_id
+    ]
+    if ended:
+        return
+    await _publish_recovery_event(
+        app,
+        Event(
+            id=f"external-crash-usage-{session.instance_id}-{session.run_epoch}",
+            type=EventType.MODEL_COMPLETED,
+            session_id=session.id,
+            agent_name=session.agent_name,
+            payload={
+                "provider_name": session.provider_name,
+                "model": session.model,
+                "usage": {},
+                "external_agent": True,
+                "usage_outcome": "unknown_after_crash",
+            },
+        ),
+    )
+    await _publish_recovery_event(
+        app,
+        Event(
+            id=interrupted_id,
+            type=EventType.SESSION_INTERRUPTED,
+            session_id=session.id,
+            agent_name=session.agent_name,
+            payload={
+                "external_agent": True,
+                "reason": "supervisor_recovered_external_harness",
+            },
+        ),
+    )
 
 
 async def lease_left(task_store: TaskStore, task: Task) -> float:
@@ -82,18 +158,30 @@ async def recover_external_agent_run(
         raise ValueError("External recovery requires an existing external-agent session.")
     tasks = await app.task_store.list_tasks(TaskQuery(session_id=session_id))
     if any(
-        (keep_in is None and task.worker_id is not None and not _task_cancellation_requested(task))
-        or (keep_in is None and task.restartable and task.interrupted_handoff_id is None)
+        (
+            task.status not in _SETTLED_TASK_STATUSES
+            and (
+                (
+                    keep_in is None
+                    and task.worker_id is not None
+                    and not _task_cancellation_requested(task)
+                )
+                or (keep_in is None and task.restartable and task.interrupted_handoff_id is None)
+            )
+        )
         or task.retry_series is not None
         or task.work_contract is not None
         for task in tasks
     ):
         raise ValueError("Worker-owned external tasks require exact-lease task recovery.")
-    if session.status in {
-        SessionStatus.COMPLETED,
-        SessionStatus.FAILED,
-        SessionStatus.INTERRUPTED,
-    } and all(task.status in _SETTLED_TASK_STATUSES for task in tasks):
+    terminal_event = _TERMINAL_EVENTS.get(session.status)
+    if (
+        terminal_event is not None
+        and all(task.status in _SETTLED_TASK_STATUSES for task in tasks)
+        and await app.session_store.event_exists(
+            EventQuery(session_id=session_id, event_type=terminal_event, limit=1)
+        )
+    ):
         if keep_in is not None and (Path(keep_in) / session.id).exists():
             with claimed(Path(keep_in).resolve() / session.id):
                 await join_cleanup(
@@ -108,28 +196,7 @@ async def recover_external_agent_run(
         raise ValueError("A running external harness cannot recover itself.")
 
     async def publish(event: Event) -> None:
-        # Reuse the durable timestamp on retry. Newly discovered unknown spend
-        # belongs to the current budget window, not the session's creation time.
-        records = await app.session_store.query_events(
-            EventQuery(session_id=session_id, event_id=event.id, limit=1)
-        )
-        if records:
-            event = event.model_copy(update={"timestamp": records[0].event.timestamp})
-        try:
-            persisted = await app._event_writer.persist_exact_replay(event)
-        except Exception:
-            # A concurrent recovery may have won the first timestamp. Replay
-            # still verifies every other field rather than adopting its payload.
-            records = await app.session_store.query_events(
-                EventQuery(session_id=session_id, event_id=event.id, limit=1)
-            )
-            if not records:
-                raise
-            persisted = await app._event_writer.persist_exact_replay(
-                event.model_copy(update={"timestamp": records[0].event.timestamp})
-            )
-        [delivered] = await app._event_writer.fan_out_persisted([persisted])
-        app._session_control.queue_out_of_band_event(delivered)
+        await _publish_recovery_event(app, event)
 
     async def take_from_its_worker() -> None:
         """Leave the task without a worker. The store refuses it while a lease is valid."""

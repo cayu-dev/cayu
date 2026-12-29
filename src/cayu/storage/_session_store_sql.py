@@ -353,6 +353,13 @@ def build_session_query_sql(
         clauses,
         params,
         dialect=dialect,
+        column="runtime_name",
+        value=query.runtime_name,
+    )
+    _append_session_field_filter(
+        clauses,
+        params,
+        dialect=dialect,
         column="environment_name",
         value=query.environment_name,
     )

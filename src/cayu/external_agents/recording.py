@@ -104,6 +104,7 @@ from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.worker import complete_managed_task, fail_managed_task
 
 _LOGGER = logging.getLogger(__name__)
+_SETTLED_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
 
 # What a session names as its model when the CLI picks one: the session is created before
 # the CLI starts, and a session's model doesn't change afterwards.
@@ -731,6 +732,61 @@ class _Ending(Enum):
     FINISHED = "it completed, and its files go"
 
 
+async def _emit_session_event_once(
+    app: CayuApp,
+    target_session: Session,
+    recorder: ExternalAgentRecorder | None,
+    event_id: str,
+    event_type: EventType | str,
+    payload: dict[str, Any],
+    *,
+    check_event_type: bool = False,
+) -> None:
+    async def finish_persisted(event: Event) -> None:
+        [delivered] = await app._event_writer.fan_out_persisted([event])
+        app._session_control.queue_out_of_band_event(delivered)
+
+    existing = await app.session_store.query_events(
+        EventQuery(session_id=target_session.id, event_id=event_id, limit=1)
+    )
+    if existing:
+        await finish_persisted(existing[0].event)
+        return
+    if check_event_type:
+        existing_type = await app.session_store.query_events(
+            EventQuery(session_id=target_session.id, event_type=event_type, limit=1)
+        )
+        if existing_type:
+            await finish_persisted(existing_type[0].event)
+            return
+    try:
+        if recorder is not None:
+            await recorder._emit(event_type, payload, {"id": event_id})
+        else:
+            await app.emit_event(
+                Event(
+                    id=event_id,
+                    type=event_type,
+                    session_id=target_session.id,
+                    agent_name=target_session.agent_name,
+                    payload=app._secret_redactor.redact_json(
+                        {
+                            "provider_name": target_session.provider_name,
+                            "model": target_session.model,
+                            **payload,
+                        }
+                    ),
+                )
+            )
+    except ValueError:
+        existing = await app.session_store.query_events(
+            EventQuery(session_id=target_session.id, event_id=event_id, limit=1)
+        )
+        if not existing:
+            raise
+        await finish_persisted(existing[0].event)
+
+
 async def _settle_task(
     app: CayuApp, task: Task, request: RunRequest, *, error: dict[str, Any] | None
 ) -> None:
@@ -1013,11 +1069,18 @@ async def _run_external_agent(
         run.handler.left = kept_run_wait(current), current.run_epoch
         return True
 
-    async def stop_left_or_rejoined(record: RunRecord, epoch: int) -> bool:
+    async def stop_left_or_rejoined(
+        record: RunRecord,
+        epoch: int,
+        *,
+        on_cancelled: Callable[[], None] | None = None,
+    ) -> bool:
         """Stop the CLI, which runs whether the adapter came to own it or not."""
 
         try:
-            await despite_a_closing_loop(lambda: stop_kept_run(record, epoch))
+            await despite_a_closing_loop(
+                lambda: stop_kept_run(record, epoch), on_cancelled=on_cancelled
+            )
         except Exception:
             return False
         return True
@@ -1271,14 +1334,53 @@ async def _run_external_agent(
                 raise ExternalAgentError(_TASK_STOPPED)
         run.ending = True
         answer = Message.text("assistant", str(app._secret_redactor.redact_json(output)))
-        # The controller before this one may have died just after writing it.
-        if rejoined is None or answer not in (await app.session_store.load_transcript(session.id)):
-            await app.session_store.append_transcript_messages(session.id, [answer])
-        await app.session_store.transition_status(
-            session.id, from_statuses={SessionStatus.RUNNING}, to_status=SessionStatus.COMPLETED
+
+        async def store_answer() -> None:
+            assert session is not None
+            if answer not in await app.session_store.load_transcript(session.id):
+                await app.session_store.append_transcript_messages(session.id, [answer])
+
+        completed_attempted = False
+
+        async def mark_completed() -> None:
+            nonlocal completed_attempted
+            assert session is not None
+            if completed_attempted:
+                latest = await app.session_store.load(session.id)
+                if (
+                    latest is not None
+                    and (latest.instance_id, latest.run_epoch)
+                    == (session.instance_id, session.run_epoch)
+                    and latest.status is SessionStatus.COMPLETED
+                ):
+                    return
+            completed_attempted = True
+            await app.session_store.transition_status(
+                session.id, from_statuses={SessionStatus.RUNNING}, to_status=SessionStatus.COMPLETED
+            )
+
+        async def finish_completed_task() -> None:
+            assert app.task_store is not None
+            assert attached is not None
+            now = await app.task_store.load_task(attached.id)
+            if now is None or now.status is not TaskStatus.COMPLETED:
+                await _settle_task(app, attached, request, error=None)
+
+        await despite_a_closing_loop(store_answer)
+        await despite_a_closing_loop(mark_completed)
+        await despite_a_closing_loop(
+            partial(
+                _emit_session_event_once,
+                app,
+                session,
+                recorder,
+                f"external-ended-{session.instance_id}-{session.run_epoch}",
+                EventType.SESSION_COMPLETED,
+                {"external_agent": adapter.name},
+                check_event_type=True,
+            )
         )
-        await recorder.emit(EventType.SESSION_COMPLETED, {"external_agent": adapter.name})
-        await _settle_task(app, attached, request, error=None)
+        await despite_a_closing_loop(finish_completed_task)
         ending = _Ending.FINISHED
         return ExternalAgentResult(session.id, attached.id, output)
     except BaseException as failure:
@@ -1301,26 +1403,45 @@ async def _run_external_agent(
             )
             raise asyncio.CancelledError from None
         cli_stopped = True
+        loop_closing = False
+
+        def mark_loop_closing() -> None:
+            nonlocal loop_closing
+            loop_closing = True
+
         if rejoined is None and kept is not None and kept.left:
             # The adapter left the CLI alone, and something else ends the run after all.
             record = read_run(kept.directories[0].parent, kept.session)
-            cli_stopped = await stop_left_or_rejoined(record, kept.session.run_epoch)
+            cli_stopped = await stop_left_or_rejoined(
+                record, kept.session.run_epoch, on_cancelled=mark_loop_closing
+            )
         if rejoined is not None:
             with suppress(Exception):
                 rejoined.look()
             if not isinstance(failure, ExternalCleanupIncomplete):
                 cli_stopped = await stop_left_or_rejoined(
-                    rejoined.record, rejoined.kept.session.run_epoch
+                    rejoined.record,
+                    rejoined.kept.session.run_epoch,
+                    on_cancelled=mark_loop_closing,
                 )
             with suppress(Exception):
                 rejoined.look_again()
         if isinstance(failure, ExternalCleanupIncomplete) and authority is not None:
-            if recorder is not None:
+            if recorder is not None and session is not None:
                 with suppress(Exception):
-                    await recorder.emit(
-                        "custom.external_agent.cleanup_pending", {"external_agent": True}
+                    await despite_a_closing_loop(
+                        partial(
+                            _emit_session_event_once,
+                            app,
+                            session,
+                            recorder,
+                            f"external-cleanup-pending-{session.instance_id}-{session.run_epoch}",
+                            "custom.external_agent.cleanup_pending",
+                            {"external_agent": True},
+                        ),
+                        on_cancelled=mark_loop_closing,
                     )
-            await settle_external_cleanup(failure, authority.quiesced)
+            await settle_external_cleanup(failure, authority.quiesced, closing_loop=loop_closing)
             if expired():
                 failure = ExecutionDeadlineExceeded(request.execution_deadline, "cleanup")
                 failure.__dict__["execution_deadline"] = request.execution_deadline.inspection()
@@ -1353,9 +1474,9 @@ async def _run_external_agent(
             nonlocal operator_interrupted
             # The adapter stream has joined its cleanup. Retire the observer
             # before our own terminal transition can look like lost authority.
-            await stop_monitor()
+            await despite_a_closing_loop(stop_monitor)
             if recorder is not None:
-                await recorder.settle_usage(ending=True)
+                await despite_a_closing_loop(partial(recorder.settle_usage, ending=True))
             assert app.task_store is not None
             overran = expired()
             error: dict[str, Any] = {
@@ -1369,7 +1490,7 @@ async def _run_external_agent(
                 error["message"] = _CLI_LOST
             if task_stopped and _enclosing_task_cancelled():
                 error["reason"] = INTERRUPTION_REASON_TASK_CANCELLED
-            current = await app.session_store.load(session_id)
+            current = await despite_a_closing_loop(partial(app.session_store.load, session_id))
             operator_interrupted = (
                 not overran
                 and session is not None
@@ -1378,20 +1499,32 @@ async def _run_external_agent(
                 and current.run_epoch == session.run_epoch
                 and current.status is SessionStatus.INTERRUPTING
             )
+            target_session = session if session is not None else current
             if current is not None and current.status is SessionStatus.COMPLETED:
-                if recorder is not None and not await app.session_store.event_exists(
-                    EventQuery(
-                        session_id=session_id, event_type=EventType.SESSION_COMPLETED, limit=1
+                assert target_session is not None
+                await despite_a_closing_loop(
+                    partial(
+                        _emit_session_event_once,
+                        app,
+                        target_session,
+                        recorder,
+                        f"external-ended-{target_session.instance_id}-{target_session.run_epoch}",
+                        EventType.SESSION_COMPLETED,
+                        {"external_agent": adapter.name},
+                        check_event_type=True,
                     )
-                ):
-                    await recorder.emit(
-                        EventType.SESSION_COMPLETED, {"external_agent": adapter.name}
-                    )
+                )
                 if attached is not None:
-                    # What stopped the run may have come just after this was stored.
-                    now = await app.task_store.load_task(attached.id)
-                    if now is None or now.status is not TaskStatus.COMPLETED:
-                        await _settle_task(app, attached, request, error=None)
+
+                    async def finish_already_completed_task() -> None:
+                        assert app.task_store is not None
+                        assert attached is not None
+                        # What stopped the run may have come just after this was stored.
+                        now = await app.task_store.load_task(attached.id)
+                        if now is None or now.status is not TaskStatus.COMPLETED:
+                            await _settle_task(app, attached, request, error=None)
+
+                    await despite_a_closing_loop(finish_already_completed_task)
                 return
             if (
                 recorder is not None
@@ -1408,7 +1541,7 @@ async def _run_external_agent(
                     await despite_a_closing_loop(
                         partial(store_log, rejoined, recorder, ending=True)
                     )
-                await recorder.check_usage_at_the_end()
+                await despite_a_closing_loop(recorder.check_usage_at_the_end)
             cancelled = (
                 operator_interrupted
                 or task_stopped
@@ -1418,83 +1551,134 @@ async def _run_external_agent(
                     and (stopped or run.caller_cancelled)
                 )
             )
+            target_status = SessionStatus.INTERRUPTED if cancelled else SessionStatus.FAILED
             if current is not None:
-                await app.session_store.transition_status(
-                    session_id,
-                    from_statuses={
-                        SessionStatus.PENDING,
-                        SessionStatus.RUNNING,
-                        SessionStatus.INTERRUPTING,
-                    },
-                    to_status=SessionStatus.INTERRUPTED if cancelled else SessionStatus.FAILED,
-                )
-            if recorder is not None:
-                recorder.text_stream.abort()
-                if recorder.usage_refused or (
-                    launched
-                    and not recorder.gateway_usage_authoritative
-                    and not (answered and rejoined is not None and rejoined.known)
-                ):
-                    # An interrupted loop may have incurred an unreported call,
-                    # even if earlier steps supplied complete usage.
-                    await recorder.emit(
-                        EventType.MODEL_COMPLETED,
-                        {
-                            "usage": {},
-                            "external_agent": True,
-                            "usage_outcome": "unknown_after_interruption",
+                ended_attempted = False
+
+                async def mark_ended() -> None:
+                    nonlocal ended_attempted
+                    if ended_attempted:
+                        latest = await app.session_store.load(session_id)
+                        if (
+                            latest is not None
+                            and target_session is not None
+                            and (latest.instance_id, latest.run_epoch)
+                            == (target_session.instance_id, target_session.run_epoch)
+                            and latest.status is target_status
+                        ):
+                            return
+                    ended_attempted = True
+                    await app.session_store.transition_status(
+                        session_id,
+                        from_statuses={
+                            SessionStatus.PENDING,
+                            SessionStatus.RUNNING,
+                            SessionStatus.INTERRUPTING,
                         },
+                        to_status=target_status,
                     )
-                await recorder.emit(
-                    EventType.SESSION_INTERRUPTED if cancelled else EventType.SESSION_FAILED, error
-                )
-            # A storage acknowledgement can fail after attaching the task.
-            # Recover only the exact session and owner this entrance created.
-            settling_task = attached
-            if settling_task is None:
-                candidate = await app.task_store.load_task(task_id)
-                if (
-                    candidate is not None
-                    and candidate.session_id == session_id
-                    and candidate.worker_id == request.task_worker_id
-                ):
-                    settling_task = candidate
-            # Worker cancellation settlement belongs to the worker (including
-            # restartable shutdown and operator cancellation).
-            if settling_task is not None:
-                if operator_interrupted and request.task_worker_id is not None:
-                    async with managed_task_lease_mutation(
-                        task_id=settling_task.id,
-                        worker_id=request.task_worker_id,
-                        handoff_id=settling_task.interrupted_handoff_id,
-                        presented_lease_expires_at=request.task_lease_expires_at,
-                    ) as managed:
-                        await app.task_store.request_claimed_task_cancellation(
-                            settling_task.id,
-                            request.task_worker_id,
-                            managed.lease_expires_at,
-                            {"error": "ExternalAgentInterrupted"},
-                            claim_generation=managed.claim_generation,
+
+                await despite_a_closing_loop(mark_ended)
+            if target_session is not None:
+                if recorder is not None:
+                    recorder.text_stream.abort()
+                    if recorder.usage_refused or (
+                        launched
+                        and not recorder.gateway_usage_authoritative
+                        and not (answered and rejoined is not None and rejoined.known)
+                    ):
+                        # An interrupted loop may have incurred an unreported call,
+                        # even if earlier steps supplied complete usage.
+                        await despite_a_closing_loop(
+                            partial(
+                                _emit_session_event_once,
+                                app,
+                                target_session,
+                                recorder,
+                                (
+                                    f"external-unknown-usage-{target_session.instance_id}"
+                                    f"-{target_session.run_epoch}"
+                                ),
+                                EventType.MODEL_COMPLETED,
+                                {
+                                    "usage": {},
+                                    "external_agent": True,
+                                    "usage_outcome": "unknown_after_interruption",
+                                },
+                            )
                         )
-                elif not cancelled:
-                    await _settle_task(app, settling_task, request, error=error)
-                elif request.task_worker_id is None:
-                    await app.task_store.cancel_task(settling_task.id)
-            elif implicit_task:
+                await despite_a_closing_loop(
+                    partial(
+                        _emit_session_event_once,
+                        app,
+                        target_session,
+                        recorder,
+                        f"external-ended-{target_session.instance_id}-{target_session.run_epoch}",
+                        EventType.SESSION_INTERRUPTED if cancelled else EventType.SESSION_FAILED,
+                        error,
+                        check_event_type=True,
+                    )
+                )
+
+            async def settle_task() -> None:
                 assert app.task_store is not None
-                owned_task = await app.task_store.load_task(task_id)
-                if owned_task is not None and owned_task.worker_id is None:
-                    if cancelled:
-                        await app.task_store.cancel_task(task_id)
-                    else:
-                        await app.task_store.fail_task(task_id, error)
+                # A storage acknowledgement can fail after attaching the task.
+                # Recover only the exact session and owner this entrance created.
+                settling_task = attached
+                if settling_task is None:
+                    candidate = await app.task_store.load_task(task_id)
+                    if (
+                        candidate is not None
+                        and candidate.session_id == session_id
+                        and candidate.worker_id == request.task_worker_id
+                    ):
+                        settling_task = candidate
+                # Worker cancellation settlement belongs to the worker (including
+                # restartable shutdown and operator cancellation).
+                if settling_task is not None:
+                    now = await app.task_store.load_task(settling_task.id)
+                    if now is None or now.status in _SETTLED_TASK_STATUSES:
+                        return
+                    if operator_interrupted and request.task_worker_id is not None:
+                        if _task_cancellation_requested(now):
+                            return
+                        async with managed_task_lease_mutation(
+                            task_id=settling_task.id,
+                            worker_id=request.task_worker_id,
+                            handoff_id=settling_task.interrupted_handoff_id,
+                            presented_lease_expires_at=request.task_lease_expires_at,
+                        ) as managed:
+                            await app.task_store.request_claimed_task_cancellation(
+                                settling_task.id,
+                                request.task_worker_id,
+                                managed.lease_expires_at,
+                                {"error": "ExternalAgentInterrupted"},
+                                claim_generation=managed.claim_generation,
+                            )
+                    elif not cancelled:
+                        await _settle_task(app, settling_task, request, error=error)
+                    elif request.task_worker_id is None:
+                        await app.task_store.cancel_task(settling_task.id)
+                elif implicit_task:
+                    owned_task = await app.task_store.load_task(task_id)
+                    if (
+                        owned_task is not None
+                        and owned_task.worker_id is None
+                        and owned_task.status not in _SETTLED_TASK_STATUSES
+                    ):
+                        if cancelled:
+                            await app.task_store.cancel_task(task_id)
+                        else:
+                            await app.task_store.fail_task(task_id, error)
+
+            await despite_a_closing_loop(settle_task)
 
         try:
             await settle()
             if cli_stopped:
                 ending = _Ending.SETTLED
         except BaseException as settlement_error:
-            if kept is not None and ending is _Ending.KEPT:
+            if kept is not None and kept.directories and ending is _Ending.KEPT:
                 _LOGGER.warning(
                     "A kept run couldn't be settled, and nothing tries again by itself: "
                     "session_id=%s error_type=%s. Its log is still there. Call "
@@ -1527,25 +1711,27 @@ async def _run_external_agent(
         if run.handler is not None:
             run.handler.can_leave.clear()
         try:
-            await join_cleanup(release())
+            await despite_a_closing_loop(release)
         finally:
             app._session_control.unregister_active_control_task(session_id, owner)
             _deactivate_session_run_fence(session_id)
             release_run(app, session_id)
-            await access.aclose()
-            if kept is not None:
-                try:
-                    if ending is not _Ending.KEPT:
-                        await kept.discard(app.session_store)
-                except Exception as exc:
-                    # The run has ended all the same. Recovering it deletes them.
-                    _LOGGER.warning(
-                        "The files of a kept run were left behind: session_id=%s error_type=%s",
-                        session_id,
-                        type(exc).__name__,
-                    )
-                finally:
-                    # The claim of a run that is left ends with this process: only then may
-                    # the next one have the run.
-                    if run.handler is None or run.handler.left is None:
-                        kept.release()
+            try:
+                await access.aclose()
+            finally:
+                if kept is not None:
+                    try:
+                        if ending is not _Ending.KEPT:
+                            await despite_a_closing_loop(partial(kept.discard, app.session_store))
+                    except Exception as exc:
+                        # The run has ended all the same. Recovering it deletes them.
+                        _LOGGER.warning(
+                            "The files of a kept run were left behind: session_id=%s error_type=%s",
+                            session_id,
+                            type(exc).__name__,
+                        )
+                    finally:
+                        # The claim of a run that is left ends with this process: only then may
+                        # the next one have the run.
+                        if run.handler is None or run.handler.left is None:
+                            kept.release()

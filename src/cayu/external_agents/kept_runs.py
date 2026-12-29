@@ -9,6 +9,7 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cayu.events import EventType
 from cayu.external_agents._kept import (
     _ENDED,
     RunClaim,
@@ -19,12 +20,19 @@ from cayu.external_agents._kept import (
     in_hand,
     kept_run_wait,
     read_run,
+    stop_kept_run,
 )
 from cayu.external_agents.base import ExternalAgentError
 from cayu.external_agents.environment import join_cleanup
-from cayu.external_agents.recovery import lease_left, recover_external_agent_run
+from cayu.external_agents.recovery import (
+    _TERMINAL_EVENTS,
+    _publish_missing_interrupted_events,
+    lease_left,
+    recover_external_agent_run,
+)
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions._process_liveness import current_process_identity
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import Session, SessionStatus
 from cayu.tasks import (
     Task,
@@ -208,10 +216,32 @@ class _KeptWork:
             # waits for this run and which no other worker claims.
             await self._settle(session)
             return False
-        if interrupted or (over and session.status in _ENDED):
-            # Only its files are left. The task of an interrupted session is requeued or
-            # continued as after any lost worker.
+        if over and session.status in _ENDED:
+            if not await self.app.session_store.event_exists(
+                EventQuery(
+                    session_id=session.id,
+                    event_type=_TERMINAL_EVENTS[session.status],
+                    limit=1,
+                )
+            ):
+                await self._settle(session)
+                return False
             record = self._record(session)
+            await join_cleanup(discard_kept_run(self.app.session_store, session, record))
+            return False
+        if interrupted:
+            # Only its files (and any missing terminal event) are left. The task of an
+            # interrupted session is requeued or continued as after any lost worker.
+            record = self._record(session)
+            if not await self.app.session_store.event_exists(
+                EventQuery(
+                    session_id=session.id,
+                    event_type=EventType.SESSION_INTERRUPTED,
+                    limit=1,
+                )
+            ):
+                await join_cleanup(stop_kept_run(record, session.run_epoch))
+                await _publish_missing_interrupted_events(self.app, session)
             await join_cleanup(discard_kept_run(self.app.session_store, session, record))
             return False
         if task.worker_id is not None:

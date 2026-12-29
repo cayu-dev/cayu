@@ -16,7 +16,9 @@ from functools import partial
 from importlib import import_module
 from typing import Any
 
-from cayu.external_agents._cleanup import close_external_guest
+from cayu._task_wait import await_shielded_task_outcome
+from cayu.external_agents._authority import note_closing_loop
+from cayu.external_agents._cleanup import ExternalCleanupIncomplete, close_external_guest
 from cayu.external_agents._codex_transport import BoundedCodexTransport
 from cayu.external_agents._process_exit import (
     exit_observation,
@@ -38,6 +40,29 @@ from cayu.external_agents.environment import (
     join_cleanup,
     scrub_external_environment,
 )
+
+
+async def _run_teardown_thread(func: Callable[[], None]) -> bool:
+    """Run one blocking teardown call in a thread and wait for it even if the loop closes.
+
+    Returns whether this task received a cancellation while waiting for the thread.
+    """
+
+    def run() -> BaseException | None:
+        try:
+            func()
+            return None
+        except BaseException as error:
+            return error
+
+    future = asyncio.get_running_loop().run_in_executor(None, run)
+    outcome = await await_shielded_task_outcome(future)
+    if outcome.cancellation is not None:
+        note_closing_loop()
+    failure = outcome.result if outcome.result is not None else outcome.error
+    if failure is not None:
+        raise failure
+    return outcome.cancellation is not None
 
 
 def _turn_codes(turn: dict[str, Any]) -> dict[str, Any]:
@@ -408,23 +433,43 @@ class CodexAgentAdapter:
                     with futures_lock:
                         for future in tuple(futures):
                             future.cancel()
-                    # Cancelling the SDK future also cancels its approval task,
-                    # even if the SDK thread registers it after closing starts.
-                    # A second cancellation can interrupt the callback's cleanup.
-                    await asyncio.gather(*approval_tasks, return_exceptions=True)
                     try:
-                        # Removing the guest releases blocked stdin writers before
-                        # the SDK closes that same buffered pipe and joins them.
-                        await close_external_guest(launch.close)
+                        # Cancelling the SDK future also cancels its approval task,
+                        # even if the SDK thread registers it after closing starts.
+                        # A second cancellation can interrupt the callback's cleanup.
+                        await asyncio.gather(*approval_tasks, return_exceptions=True)
                     finally:
-                        if client is not None:
-                            await asyncio.to_thread(client.stop_transport)
+                        cleanup_failure: ExternalCleanupIncomplete | None = None
+                        try:
+                            # Removing the guest releases blocked stdin writers before
+                            # the SDK closes that same buffered pipe and joins them.
+                            await close_external_guest(launch.close)
+                        except ExternalCleanupIncomplete as exc:
+                            cleanup_failure = exc
+                            raise
+                        finally:
                             try:
-                                with suppress(BrokenPipeError):
-                                    await asyncio.to_thread(client.close)
+                                if client is not None:
+                                    try:
+                                        if (
+                                            await _run_teardown_thread(client.stop_transport)
+                                            and cleanup_failure is not None
+                                        ):
+                                            cleanup_failure.interrupted = True
+                                    finally:
+                                        try:
+                                            with suppress(BrokenPipeError):
+                                                if (
+                                                    await _run_teardown_thread(client.close)
+                                                    and cleanup_failure is not None
+                                                ):
+                                                    cleanup_failure.interrupted = True
+                                        finally:
+                                            if pending is not None:
+                                                await asyncio.gather(
+                                                    pending, return_exceptions=True
+                                                )
                             finally:
-                                if pending is not None:
-                                    await asyncio.gather(pending, return_exceptions=True)
                                 sdk_thread.shutdown(wait=False)
 
                 await join_cleanup(close())

@@ -804,6 +804,14 @@ so rolling budgets include it; retries reuse the durable receipt timestamp.
 Generic native-session recovery refuses external sessions because it cannot
 recover vendor state or infer that a detached container is stopped.
 
+To discover active external sessions on startup, list them with
+`SessionQuery(runtime_name="external_agent", status=...)` for `SessionStatus.PENDING`,
+`SessionStatus.RUNNING`, and `SessionStatus.INTERRUPTING`. A crash during settlement
+can also leave a `COMPLETED`, `FAILED`, or `INTERRUPTED` session without its matching
+terminal event or with an unfinished task. To find those runs too, omit the status
+filter and check the terminal events and attached tasks. Follow the ownership and
+quiescence requirements above before calling `recover_external_agent_run`.
+
 Supported request controls are agent name, messages, metadata, labels, deadline,
 budget limits and exact ordinary-task ownership. Native-loop settings such as
 `max_steps`, structured-output tools, thinking and environment selection are
