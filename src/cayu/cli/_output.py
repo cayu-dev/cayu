@@ -8,12 +8,17 @@ import re
 import stat
 import sys
 from collections.abc import Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal, TextIO
 
 OutputKind = Literal["text", "json", "jsonl"]
 _OUTPUT_KINDS: frozenset[str] = frozenset({"text", "json", "jsonl"})
 _noted_output: list[OutputKind] = []
+# The parsed arguments of a running command that signs in to Cayu Cloud for its Agent.
+_CLOUD_COMMAND: ContextVar[argparse.Namespace | None] = ContextVar(
+    "cayu_cli_cloud_command", default=None
+)
 
 
 def add_output_options(
@@ -134,7 +139,14 @@ _DATABASE_HEADERS = (
 _DATABASE_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
-class OutputIsDatabase(OSError):
+class OutputRefused(OSError):
+    """An output that isn't opened, since writing it would destroy what is there.
+
+    Raised before the command did any work, so there is nothing to look up before a retry.
+    """
+
+
+class OutputIsDatabase(OutputRefused):
     """The file named for a command's output is a SQLite database, or one of its files."""
 
     def __init__(self, path: str | Path) -> None:
@@ -237,17 +249,48 @@ def _starts_like_database(path: Path) -> bool:
 
 
 @contextlib.contextmanager
+def keeping_cloud_login(args: argparse.Namespace) -> Iterator[None]:
+    """While the command runs, refuse an output that would replace what it signs in with.
+
+    An `--application` command signs in after its output is opened, which empties the file.
+    """
+
+    from cayu.cli._cloud_login_files import remembering_piped_context
+
+    named = getattr(args, "application", None) is not None
+    token = _CLOUD_COMMAND.set(args if named else None)
+    try:
+        with remembering_piped_context():
+            yield
+    finally:
+        _CLOUD_COMMAND.reset(token)
+
+
+def _refuse_cloud_login_output(path: str) -> None:
+    args = _CLOUD_COMMAND.get()
+    if args is None:
+        return
+    from cayu.cli._read_targets import cloud_login_output_conflict
+
+    conflict = cloud_login_output_conflict(path, getattr(args, "context", None))
+    if conflict is not None:
+        raise OutputRefused(conflict)
+
+
+@contextlib.contextmanager
 def output_destination(path: str | None, *, database: str | Path | None = None) -> Iterator[TextIO]:
     """Redirect stdout to an explicit destination while leaving stderr alone.
 
     A SQLite database, or one of its files, is refused before it is opened; ``database`` is
-    the one the command uses, as ``refuse_database_output`` takes it.
+    the one the command uses, as ``refuse_database_output`` takes it. So is a file that an
+    `--application` command signs in to Cayu Cloud with (``keeping_cloud_login``).
     """
 
     if path is None:
         yield sys.stdout
         return
     refuse_database_output(path, database)
+    _refuse_cloud_login_output(path)
     with (
         Path(path).open("w", encoding="utf-8") as stream,
         contextlib.redirect_stdout(stream),

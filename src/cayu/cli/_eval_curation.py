@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import secrets
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -63,6 +62,7 @@ from cayu.cli._cloud_evals import (
     render_run_detail,
     render_runs,
 )
+from cayu.cli._cloud_login_files import cloud_login_files, same_file
 from cayu.cli._output import output_destination, refuse_database_output
 
 COMMANDS = frozenset(
@@ -421,7 +421,7 @@ def _output_collision(args: argparse.Namespace) -> str | None:
 
     written = _named_files(args, _WRITTEN_FILES)
     if args.output is not None:
-        written.append(("--output", Path(args.output).expanduser()))
+        written.append(("--output", Path(args.output)))
     if not written:
         # Nothing is written, so nothing is read here either.
         return None
@@ -433,7 +433,7 @@ def _output_collision(args: argparse.Namespace) -> str | None:
     read = [*_named_files(args, _READ_FILES), *_cloud_files(args)]
     for index, (option, path) in enumerate(written):
         for other, other_path in [*written[index + 1 :], *read]:
-            if _same_file(path, other_path):
+            if same_file(path, other_path):
                 return f"{option} and {other} name the same file."
     return None
 
@@ -447,65 +447,11 @@ def _named_files(args: argparse.Namespace, names: Sequence[str]) -> list[tuple[s
 
 
 def _cloud_files(args: argparse.Namespace) -> list[tuple[str, Path]]:
-    """The files an `--application` command may sign in to Cayu Cloud with: the active
-    selection, the context it selects (`--context`, `CAYU_CLOUD_CONTEXT` or the selection), the
-    API key file or install login that context or `CAYU_CLOUD_API_KEY_FILE` names, and the saved
-    login."""
+    """The files an `--application` command may sign in to Cayu Cloud with."""
 
     if getattr(args, "application", None) is None:
         return []
-    from cayu.cli._cloud_auth import _default_auth_path
-    from cayu.cli.cloud import (
-        CloudCommandError,
-        _active_config_path,
-        _context_file_path,
-        _read_context,
-        _selected_context_path,
-    )
-
-    files = [
-        ("the Cloud selection", _active_config_path()),
-        ("the Cloud login", _default_auth_path()),
-    ]
-    key_file = os.environ.get("CAYU_CLOUD_API_KEY_FILE")
-    if key_file:
-        files.append(("the Cloud API key file", Path(key_file).expanduser()))
-    try:
-        context = _selected_context_path(getattr(args, "context", None))
-        if context is not None:
-            files.append(("the Cloud context", context))
-            if _rereadable(context):
-                selected = _read_context(context)
-                # A context signs in with an API-key file or with its install's own login.
-                key, label = (
-                    ("login_file", "the Cloud login")
-                    if "login_file" in selected
-                    else ("api_key_file", "the Cloud API key file")
-                )
-                files.append((label, _context_file_path(context, str(selected[key]))))
-    except CloudCommandError:
-        # No valid context is selected; signing in reports that.
-        pass
-    return files
-
-
-def _rereadable(path: Path) -> bool:
-    """Whether signing in can still read ``path`` after this check reads it: a regular file,
-    not a pipe or a descriptor (`/dev/stdin`) that one read drains."""
-
-    resolved = path.resolve()
-    return resolved.parts[1:2] not in {("dev",), ("proc",)} and resolved.is_file()
-
-
-def _same_file(first: Path, second: Path) -> bool:
-    if first.resolve() == second.resolve():
-        return True
-    try:
-        return first.samefile(second)
-    except OSError:
-        # A file that doesn't exist yet, or that can't be read, is no file already named
-        # twice; writing it reports what is wrong.
-        return False
+    return cloud_login_files(getattr(args, "context", None))
 
 
 def _execute(args: argparse.Namespace) -> dict[str, Any]:

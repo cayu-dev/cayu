@@ -142,6 +142,7 @@ from cayu.cli._cloud_kept_changes import (
     raise_acknowledgement_unsupported,
     raise_kept_change_refusal,
 )
+from cayu.cli._cloud_login_files import context_text
 from cayu.cli._cloud_notifications import CHANGES as NOTIFICATION_CHANGES
 from cayu.cli._cloud_notifications import (
     add_notifications_parser,
@@ -8448,7 +8449,7 @@ def _service_failure_message(issues: Sequence[dict[str, Any]], *, status: str) -
 
 def _read_context(path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text())
+        payload = json.loads(context_text(path))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise CloudCommandError("context_invalid", "Could not read Cayu Cloud context.") from exc
     # It signs in with an API-key file or with the saved login `login --api-url` made.

@@ -166,20 +166,19 @@ def run_read_command(
 def cloud_login_output_conflict(output: str, context: Path | None) -> str | None:
     """Why ``--output`` can't be written by an ``--application`` command, or None.
 
-    Cloud authentication reads the effective context, including implicit selection, and
-    the configuration that selects it; the output must overwrite neither.
+    Cloud authentication reads the effective context, including implicit selection, the
+    configuration that selects it, the key file or login it names, and the saved login; the
+    output must overwrite none of them.
     """
 
-    from cayu.cli.cloud import CloudCommandError, _active_config_path, _selected_context_path
+    from cayu.cli._cloud_login_files import cloud_login_files, same_file
+    from cayu.cli.cloud import CloudCommandError, _selected_context_path
 
     try:
-        destination = Path(output).expanduser()
-        for source in (_selected_context_path(context), _active_config_path()):
-            if source is not None and (
-                destination.resolve() == source.resolve()
-                or (destination.exists() and source.exists() and destination.samefile(source))
-            ):
-                return "output must not refer to an input file."
+        destination = Path(output)  # As it is opened: a name may begin with `~`.
+        _selected_context_path(context)  # Raises when the selection can't be read.
+        if any(same_file(destination, source) for _, source in cloud_login_files(context)):
+            return "output must not refer to an input file."
     except (OSError, ValueError, CloudCommandError):
         return "could not safely resolve the Cloud context before writing output."
     return None

@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from cayu.cli._output import add_output_options, print_table, terminal_safe
+from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
 
 SCHEMA_VERSION = "1"
 
@@ -80,6 +80,16 @@ def add_knowledge_change_parser(commands: Any) -> None:
 
 
 def run_knowledge_changed(args: argparse.Namespace) -> int:
+    try:
+        # Opened first: a path that can't be written costs no recheck.
+        with output_destination(args.output, database=args.sqlite):
+            return _recheck(args)
+    except OSError as exc:
+        print(f"error: could not write output: {exc}", file=sys.stderr)
+        return 1
+
+
+def _recheck(args: argparse.Namespace) -> int:
     from cayu.cli._cloud_agent_api import CayuApiError
 
     try:

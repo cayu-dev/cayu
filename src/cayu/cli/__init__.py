@@ -393,7 +393,7 @@ def _run_command(arguments: list[str]) -> int:
     selected = _selected_command(arguments)
     parser = _build_parser(() if selected is None else (selected,))
     args = parser.parse_args(attach_cursor_values(parser, arguments))
-    from cayu.cli._output import note_output_kind, parsed_output_kind
+    from cayu.cli._output import keeping_cloud_login, note_output_kind, parsed_output_kind
 
     note_output_kind(parsed_output_kind(args))
     runner = getattr(args, "_runner", None)
@@ -402,7 +402,7 @@ def _run_command(arguments: list[str]) -> int:
 
         if names_organization_alone(args):
             parser.error("--organization applies only with --application")
-        with acting_as_named(args):
+        with acting_as_named(args), keeping_cloud_login(args):
             return runner(args)
 
     parser.print_help()

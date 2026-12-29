@@ -21,7 +21,7 @@ from tests.evals.test_corpus_execution import _corpus
 from cayu.cli import cloud as cloud_cli
 from cayu.cli import main
 from cayu.cli._cloud_agent_api import basic_authorization
-from cayu.cli._eval_curation import _rereadable
+from cayu.cli._cloud_login_files import _rereadable
 
 _BASIC = basic_authorization("operator", _PASSWORD)
 
@@ -214,7 +214,7 @@ def test_the_output_check_reads_no_sign_in_file_signing_in_reads_again(
     _refused(capsys, "corpora", "list", "--application", "unknown", "--context", str(context))
     assert reads == [context]
 
-    # A pipe, or a descriptor such as /dev/stdin, is never read to find its key file.
+    # A pipe, or a descriptor such as /dev/stdin, can be read once: the command keeps its text.
     fifo = tmp_path / "context.fifo"
     os.mkfifo(fifo)
     assert (_rereadable(fifo), _rereadable(Path("/dev/stdin")), _rereadable(context)) == (

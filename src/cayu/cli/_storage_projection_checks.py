@@ -14,7 +14,7 @@ import json
 import sys
 from typing import Any
 
-from cayu.cli._output import add_output_options
+from cayu.cli._output import add_output_options, output_destination
 
 
 def add_check_trace_parser(inner: Any) -> None:
@@ -74,21 +74,23 @@ def run_check_trace(args: argparse.Namespace, open_store: Any) -> int:
         finally:
             await store.close()
 
-    results = asyncio.run(check())
-    if args.output_format == "json":
-        print(json.dumps({"sessions": results}, indent=2, sort_keys=True))
-    else:
-        for item in results:
-            if not item["found"]:
-                print(f"{item['session_id']}: not found")
-            elif item["matches"]:
-                print(f"{item['session_id']}: {item['checked_events']} events match")
-            else:
-                shown = ", ".join(str(value) for value in item["mismatched_sequences"][:20])
-                print(
-                    f"{item['session_id']}: {len(item['mismatched_sequences'])} of "
-                    f"{item['checked_events']} events differ (sequences {shown})"
-                )
+    # Opened first: a path that can't be written costs no check.
+    with output_destination(args.output, database=args.sqlite):
+        results = asyncio.run(check())
+        if args.output_format == "json":
+            print(json.dumps({"sessions": results}, indent=2, sort_keys=True))
+        else:
+            for item in results:
+                if not item["found"]:
+                    print(f"{item['session_id']}: not found")
+                elif item["matches"]:
+                    print(f"{item['session_id']}: {item['checked_events']} events match")
+                else:
+                    shown = ", ".join(str(value) for value in item["mismatched_sequences"][:20])
+                    print(
+                        f"{item['session_id']}: {len(item['mismatched_sequences'])} of "
+                        f"{item['checked_events']} events differ (sequences {shown})"
+                    )
     if any(not item["found"] for item in results):
         print("error: a session was not found.", file=sys.stderr)
         return 1

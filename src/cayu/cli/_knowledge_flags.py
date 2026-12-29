@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 from urllib.parse import quote
 
-from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
+from cayu.cli._output import (
+    OutputRefused,
+    add_output_options,
+    output_destination,
+    print_table,
+    terminal_safe,
+)
 from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
 from cayu.cli.knowledge import _bounded_int
 from cayu.cli.store_targets import SessionStoreTarget
@@ -1065,6 +1071,9 @@ def _run_mutation(args: argparse.Namespace) -> int:
                 else:
                     print(f"error: {terminal_safe(message)}", file=sys.stderr)
                 return 1
+    except OutputRefused as exc:
+        print(f"error: could not write output: {exc}", file=sys.stderr)
+        return 1
     except OSError:
         print(
             "error: could not write command output; inspect the entry before retrying.",

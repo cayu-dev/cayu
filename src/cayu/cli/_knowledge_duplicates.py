@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
-from cayu.cli._output import output_destination, terminal_safe
+from cayu.cli._output import OutputRefused, output_destination, terminal_safe
 from cayu.cli.session import _redact_sensitive
 
 #: The most proposals one command drops.
@@ -102,6 +102,9 @@ def run_drop_duplicates(args: argparse.Namespace) -> int:
                         )
                     )
             return 0
+    except OutputRefused as exc:
+        print(f"error: could not write output: {exc}", file=sys.stderr)
+        return 1
     except OSError:
         print(
             "error: could not write command output; run the same command again to replay "

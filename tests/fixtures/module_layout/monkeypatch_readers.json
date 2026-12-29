@@ -764,7 +764,7 @@
     "_login_api_url",
     "_selected_context",
     "_selected_login",
-    "cayu.cli._eval_curation:_cloud_files",
+    "cayu.cli._cloud_login_files:cloud_login_files",
     "cloud_client"
   ],
   "cayu.cli.cloud:_requested_candidate": [

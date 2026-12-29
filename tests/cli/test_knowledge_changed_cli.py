@@ -175,3 +175,43 @@ def test_changed_rechecks_through_a_running_agent(agent, capsys) -> None:
 
     code, out = _json(capsys, *SOURCE, *server, "--namespace", "elsewhere")
     assert code == 0 and (out["result"]["resting"], out["result"]["checked"]) == (0, 0)
+
+
+def test_changed_writes_its_answer_to_the_output_file(tmp_path: Path, agent, capsys) -> None:
+    app, store, _ = agent
+    for item in _entries():
+        asyncio.run(store.create_entry(item))
+    app.knowledge_checks.register(file_checks().checks[0])
+    command = ["knowledge", "changed", *SOURCE, "--fingerprint", "b2", "--deadline-seconds", "10"]
+    command += ["--server-url", "http://localhost", "--output"]
+
+    # A file that can't be written is told before anything is rechecked.
+    assert main([*command, str(tmp_path / "missing" / "out.json")]) == 1
+    refused = capsys.readouterr()
+    assert refused.out == "" and "could not write output" in refused.err
+    assert asyncio.run(store.read_confirmation("returns")) is None
+
+    report = tmp_path / "out.json"
+    assert main([*command, str(report), "--json"]) == 0
+    assert capsys.readouterr().out == ""
+    assert json.loads(report.read_text(encoding="utf-8"))["result"]["confirmed"] == 1
+    assert main([*command, str(report), "--table"]) == 0
+    assert capsys.readouterr().out == ""
+    assert "confirmed" in report.read_text(encoding="utf-8")
+
+
+def test_changed_never_writes_its_answer_over_the_store(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "app.db"
+
+    async def seed() -> None:
+        store = SQLiteKnowledgeStore(path, access_scope=SCOPE)
+        await store.create_entry(_entries()[0])
+        await store.close()
+
+    asyncio.run(seed())
+    before = path.read_bytes()
+    command = ["knowledge", "changed", *SOURCE, "--deadline-seconds", "10", "--sqlite", str(path)]
+    command += ["--checks", f"{__name__}:file_checks", "--output", str(path)]
+    assert main(command) == 1
+    assert "could not write output" in capsys.readouterr().err
+    assert path.read_bytes() == before

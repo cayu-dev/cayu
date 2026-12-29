@@ -19,7 +19,7 @@ from cayu._validation import (
 )
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, add_wake_options
 from cayu.cli._json_inputs import json_object_file
-from cayu.cli._output import add_output_options, output_destination, terminal_safe
+from cayu.cli._output import OutputRefused, add_output_options, output_destination, terminal_safe
 from cayu.cli._read_targets import _positive_seconds
 
 
@@ -543,6 +543,9 @@ def run_action(args: argparse.Namespace) -> int:
                 else:
                     print(f"error: {terminal_safe(message)}", file=sys.stderr)
                 return 1
+    except OutputRefused as exc:
+        print(f"error: could not write output: {exc}", file=sys.stderr)
+        return 1
     except OSError:
         print(
             "error: could not write command output; inspect the server before retrying a mutation.",
