@@ -588,6 +588,198 @@ The session is the only record, so keep it as long as you may ask again. After
 `run_once`. After session retention with `mode="delete"` nothing is left to say that the
 call was made, and it is made again.
 
+## From a webhook to a posted result
+
+When an incoming webhook carries a job with several items, admit the event once
+and queue one restartable task for the whole job instead of queueing each item
+from the HTTP handler. Write the event's id (a primary key), the job row, its
+item rows and one outbox row in the same transaction, with `restartable=True`
+and a deterministic `task_id` from `cayu.webhooks.webhook_task_id(provider, event_id)`.
+A repeated delivery hits the event primary key and changes nothing.
+`create_task_once` isn't used here: it creates the task on the store's own
+connection, so it cannot join your transaction, and it refuses a request that
+names its `task_id`.
+
+```python
+import asyncio
+import contextlib
+import hashlib
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from cayu import Message, RunRequest
+from cayu.sessions import run_once
+from cayu.tasks import (
+    TaskCreate,
+    TaskQuery,
+    complete_managed_task,
+    current_task_cancellation,
+    run_task_worker,
+    task_steps,
+)
+from cayu.tasks.outbox import (
+    SQLiteTaskOutbox,
+    run_task_outbox,
+    task_outbox_ddl,
+    task_outbox_row,
+)
+from cayu.webhooks import webhook_task_id
+
+
+def init_job_db(path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS webhook_events ("
+            "provider TEXT NOT NULL, event_id TEXT NOT NULL, task_id TEXT NOT NULL, "
+            "PRIMARY KEY (provider, event_id))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS job_items ("
+            "job_id TEXT NOT NULL, item_id TEXT NOT NULL, position INTEGER NOT NULL, "
+            "payload TEXT NOT NULL, PRIMARY KEY (job_id, item_id))"
+        )
+        conn.execute(task_outbox_ddl("task_outbox", dialect="sqlite"))
+
+
+def admit_webhook_job(
+    path: Path,
+    provider: str,
+    event_id: str,
+    job_id: str,
+    items: list[tuple[str, str]],
+) -> tuple[str, bool]:
+    task_id = webhook_task_id(provider, event_id)
+    outbox = task_outbox_row(
+        TaskCreate(
+            task_id=task_id,
+            type="webhook-job",
+            restartable=True,
+            input={"job_id": job_id},
+        )
+    )
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO webhook_events (provider, event_id, task_id) VALUES (?, ?, ?) "
+            "ON CONFLICT (provider, event_id) DO NOTHING",
+            (provider, event_id, task_id),
+        )
+        if cursor.rowcount == 0:
+            return task_id, False
+        conn.execute("INSERT INTO jobs (id, task_id) VALUES (?, ?)", (job_id, task_id))
+        conn.executemany(
+            "INSERT INTO job_items (job_id, item_id, position, payload) VALUES (?, ?, ?, ?)",
+            [(job_id, item_id, pos, payload) for pos, (item_id, payload) in enumerate(items)],
+        )
+        conn.execute(
+            "INSERT INTO task_outbox (id, request_json) VALUES (:id, :request_json)",
+            outbox,
+        )
+    return task_id, True
+
+
+def _load_job_items(path: Path, job_id: str) -> list[tuple[str, str]]:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return conn.execute(
+            "SELECT item_id, payload FROM job_items WHERE job_id = ? ORDER BY position",
+            (job_id,),
+        ).fetchall()
+
+
+def _item_key(task_id: str, item_id: str) -> str:
+    raw = f"{len(task_id)}:{task_id}:{item_id}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def make_job_handler(path: Path, post_result):
+    async def handle_job(app, task, worker_id) -> None:
+        steps = task_steps(app.task_step_store, task)
+        cancel = current_task_cancellation()
+        posted: dict[str, Any] = {}
+        items = await asyncio.to_thread(_load_job_items, path, task.input["job_id"])
+        for item_id, payload in items:
+            if cancel is not None and cancel.requested:
+                return
+            key = _item_key(task.id, item_id)
+            outcome = await run_once(
+                app,
+                RunRequest(
+                    agent_name="reviewer",
+                    session_id=f"review-{key}",
+                    messages=[Message.text("user", payload)],
+                ),
+                attempts=3,
+            )
+            if cancel is not None and cancel.requested:
+                return
+            if not outcome.ok:
+                raise RuntimeError(f"Item {item_id} ended {outcome.status}: {outcome.error}")
+            posted[item_id] = await steps.run(
+                f"post:{key}",
+                lambda item_id=item_id, text=outcome.final_text, key=key: post_result(
+                    item_id, text, idempotency_key=f"post-{key}"
+                ),
+            )
+        if cancel is not None and cancel.requested:
+            return
+        await complete_managed_task(app.task_store, task, worker_id, {"posted": posted})
+        await steps.clear()
+
+    return handle_job
+
+
+async def run_job_worker(
+    app,
+    path: Path,
+    post_result,
+    *,
+    worker_id: str,
+    reconcile_abandoned_after_s: float = 120,
+    execution_grace_s: float = 30,
+    stop: asyncio.Event | None = None,
+    **worker_options: Any,
+) -> None:
+    outbox_stop = asyncio.Event()
+    async with asyncio.TaskGroup() as group:
+        group.create_task(run_task_outbox(app.task_store, SQLiteTaskOutbox(path), stop=outbox_stop))
+        try:
+            await run_task_worker(
+                app,
+                app.task_store,
+                make_job_handler(path, post_result),
+                worker_id=worker_id,
+                query=TaskQuery(type="webhook-job"),
+                reconcile_abandoned_after_s=reconcile_abandoned_after_s,
+                restart_abandoned=True,
+                execution_grace_s=execution_grace_s,
+                stop=stop,
+                **worker_options,
+            )
+        finally:
+            outbox_stop.set()
+```
+
+For each item, the handler derives a collision-free key from `task.id` and the
+item id, runs the agent with `run_once` under that session id, and posts the
+result inside `steps.run(...)` with an idempotency key built from the same
+pair. If the worker is lost after the receiver accepted a post and before the
+step was saved, the restarted worker reuses the finished session from
+`run_once` without calling the model again and sends the same idempotency key
+so the receiver deduplicates the write.
+
+Before each item, the handler reads `current_task_cancellation().requested` and
+returns when it is true, so no new item starts. A post already under way is
+awaited; the worker gives it `execution_grace_s` before it cancels the handler,
+then settles the task as cancelled.
+
+Cayu owns the task, the saved steps and the agent sessions; the application
+keeps only the event ids, the jobs and their items. When an item needs to wait
+for a person's reply instead of posting at once, see
+`cayu guide long-running#waiting-for-an-outside-reply`.
+
 ## Putting it together
 
 ```python

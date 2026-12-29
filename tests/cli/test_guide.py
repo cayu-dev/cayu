@@ -2463,3 +2463,389 @@ def test_lost_worker_outbox_guide_example_queues_committed_rows_only(
     with contextlib.closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT id FROM invoices ORDER BY id").fetchall() == [("inv-1",)]
         assert conn.execute("SELECT id FROM task_outbox").fetchall() == []
+
+
+def test_lost_worker_webhook_job_guide_example_handles_duplicates_loss_and_cancel(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import contextlib
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    from cayu import AgentSpec, CayuApp
+    from cayu.evals.testing import ScriptedModelProvider
+    from cayu.providers.base import ModelStreamEvent
+    from cayu.storage import SQLiteSessionStore, SQLiteTaskStepStore, SQLiteTaskStore
+    from cayu.tasks import TaskQuery, TaskStatus, current_task_cancellation
+    from cayu.tasks.outbox import SQLiteTaskOutbox, drain_task_outbox
+    from cayu.webhooks import webhook_task_id
+
+    assert main(["guide", "lost-worker#from-a-webhook-to-a-posted-result"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## From a webhook to a posted result\n")
+    for expected in (
+        "cayu.webhooks.webhook_task_id(provider, event_id)",
+        "create_task_once",
+        "restartable=True",
+        "run_once",
+        "steps.run(",
+        "current_task_cancellation().requested",
+        "execution_grace_s",
+        "cayu guide long-running#waiting-for-an-outside-reply",
+    ):
+        assert expected in section, expected
+    assert "run_tool_call_once" not in section
+    assert main(["guide", "long-running#waiting-for-an-outside-reply"]) == 0
+    assert capsys.readouterr().out.startswith("## Waiting for an outside reply\n")
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 1
+    namespace: dict[str, Any] = {}
+    exec(compile(snippets[0], "lost-worker-webhook-job-example", "exec"), namespace)
+
+    # Key encoding must not collide across hyphens, colons or run_once attempt suffixes.
+    item_key = namespace["_item_key"]
+    assert item_key("a-b", "c") != item_key("a", "b-c")
+    assert item_key("a:b", "c") != item_key("a", "b:c")
+    assert item_key("task-1", "item-1~attempt-2") != item_key("task-1", "item-1")
+
+    class FakeReceiver:
+        def __init__(self) -> None:
+            self.accepted: dict[str, dict[str, str]] = {}
+            self.requests = 0
+
+        async def post(self, item_id: str, result: str, *, idempotency_key: str) -> dict[str, str]:
+            self.requests += 1
+            return self.accepted.setdefault(
+                idempotency_key, {"item_id": item_id, "result": result, "key": idempotency_key}
+            )
+
+    def make_app(
+        db_path: Path,
+        responses: list[list[ModelStreamEvent]],
+        *,
+        clock: Any = None,
+        step_store: Any = None,
+    ) -> tuple[CayuApp, ScriptedModelProvider]:
+        provider = ScriptedModelProvider(responses)
+        app = CayuApp(
+            session_store=SQLiteSessionStore(db_path),
+            task_store=SQLiteTaskStore(db_path, clock=clock, ownership_clock=clock),
+            task_step_store=step_store or SQLiteTaskStepStore(db_path),
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="reviewer", model="scripted"))
+        return app, provider
+
+    async def wait_for_status(
+        store: SQLiteTaskStore, task_id: str, target: TaskStatus, stop: asyncio.Event
+    ) -> Any:
+        try:
+            async with asyncio.timeout(15):
+                while True:
+                    loaded = await store.load_task(task_id)
+                    if loaded is not None and loaded.status is target:
+                        return loaded
+                    await asyncio.sleep(0.02)
+        finally:
+            stop.set()
+
+    items = [("item-1:a", "Review item 1."), ("item-2~attempt-2", "Review item 2.")]
+
+    # 1. Repeated webhook: admitted twice before drain and once after -> one task, one result/item.
+    async def case_repeated_webhook() -> None:
+        db = tmp_path / "repeated.db"
+        namespace["init_job_db"](db)
+        task_id, admitted = namespace["admit_webhook_job"](db, "forge", "evt-1", "job-1", items)
+        assert admitted is True
+        assert task_id == webhook_task_id("forge", "evt-1")
+        dup_id, dup_admitted = namespace["admit_webhook_job"](
+            db, "forge", "evt-1", "job-duplicate", [("other", "Should not be written.")]
+        )
+        assert (dup_id, dup_admitted) == (task_id, False)
+
+        receiver = FakeReceiver()
+        app, provider = make_app(
+            db,
+            [
+                [ModelStreamEvent.text_delta("ok-1"), ModelStreamEvent.completed()],
+                [ModelStreamEvent.text_delta("ok-2"), ModelStreamEvent.completed()],
+            ],
+        )
+        stop = asyncio.Event()
+        try:
+            worker = asyncio.create_task(
+                namespace["run_job_worker"](
+                    app,
+                    db,
+                    receiver.post,
+                    worker_id="worker-1",
+                    reconcile_abandoned_after_s=1,
+                    execution_grace_s=2,
+                    stop=stop,
+                    poll_interval_s=0.02,
+                )
+            )
+            task = await wait_for_status(app.task_store, task_id, TaskStatus.COMPLETED, stop)
+            await asyncio.wait_for(worker, 15)
+            assert len(await app.task_store.list_tasks(TaskQuery())) == 1
+            assert task.restartable is True
+            assert len(receiver.accepted) == 2 and receiver.requests == 2
+            assert {r["item_id"]: r["result"] for r in receiver.accepted.values()} == {
+                "item-1:a": "ok-1",
+                "item-2~attempt-2": "ok-2",
+            }
+            assert len(provider.requests) == 2
+            late_id, late_admitted = namespace["admit_webhook_job"](
+                db, "forge", "evt-1", "job-late", items
+            )
+            assert (late_id, late_admitted) == (task_id, False)
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                assert conn.execute("SELECT id FROM jobs").fetchall() == [("job-1",)]
+                assert conn.execute("SELECT id FROM task_outbox").fetchall() == []
+            # When run_task_worker returns without stop set, run_job_worker stops the outbox too.
+            await asyncio.wait_for(
+                namespace["run_job_worker"](
+                    app,
+                    db,
+                    receiver.post,
+                    worker_id="worker-bounded",
+                    stop=None,
+                    max_tasks=0,
+                ),
+                5,
+            )
+        finally:
+            await app.aclose()
+
+    asyncio.run(case_repeated_webhook())
+
+    # 2. Worker lost before the first item: restarted worker completes the job once.
+    async def case_lost_before_first_item() -> None:
+        db = tmp_path / "lost_before.db"
+        namespace["init_job_db"](db)
+        task_id, admitted = namespace["admit_webhook_job"](db, "forge", "evt-2", "job-2", items)
+        assert admitted is True
+
+        now = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+        def clock() -> datetime:
+            return now[0]
+
+        receiver = FakeReceiver()
+        first_store = SQLiteTaskStore(db, clock=clock, ownership_clock=clock)
+        try:
+            await drain_task_outbox(first_store, SQLiteTaskOutbox(db))
+            claimed = await first_store.claim_task(
+                "worker-lost", TaskQuery(type="webhook-job"), lease_seconds=5
+            )
+            assert claimed is not None and claimed.id == task_id
+            assert claimed.lease_expires_at is not None
+            await first_store.mark_claimed_task_execution_started(
+                claimed.id, "worker-lost", claimed.lease_expires_at
+            )
+        finally:
+            await first_store.close()
+
+        # Worker-lost is gone and its lease expired past single-worker reconciliation delay.
+        now[0] += timedelta(seconds=30)
+        app, provider = make_app(
+            db,
+            [
+                [ModelStreamEvent.text_delta("ok-1"), ModelStreamEvent.completed()],
+                [ModelStreamEvent.text_delta("ok-2"), ModelStreamEvent.completed()],
+            ],
+            clock=clock,
+        )
+        stop = asyncio.Event()
+        try:
+            worker = asyncio.create_task(
+                namespace["run_job_worker"](
+                    app,
+                    db,
+                    receiver.post,
+                    worker_id="worker-2",
+                    reconcile_abandoned_after_s=1,
+                    execution_grace_s=2,
+                    stop=stop,
+                    poll_interval_s=0.02,
+                    reclaim_every_s=0.02,
+                )
+            )
+            task = await wait_for_status(app.task_store, task_id, TaskStatus.COMPLETED, stop)
+            await asyncio.wait_for(worker, 15)
+            assert len(await app.task_store.list_tasks(TaskQuery())) == 1
+            assert task.restart_count == 1
+            assert len(receiver.accepted) == 2 and receiver.requests == 2
+            assert {r["item_id"]: r["result"] for r in receiver.accepted.values()} == {
+                "item-1:a": "ok-1",
+                "item-2~attempt-2": "ok-2",
+            }
+            assert len(provider.requests) == 2
+        finally:
+            await app.aclose()
+
+    asyncio.run(case_lost_before_first_item())
+
+    # 3. Worker lost after receiver accepted item 1 and before the step was saved.
+    async def case_lost_after_post_before_step_save() -> None:
+        class SimulatedWorkerCrash(BaseException):
+            pass
+
+        class CrashOnFirstSaveStepStore(SQLiteTaskStepStore):
+            def __init__(self, path: Path) -> None:
+                super().__init__(path)
+                self.crashed = False
+
+            async def save_step(self, task_id: str, step: str, result: Any) -> Any:
+                if not self.crashed:
+                    self.crashed = True
+                    raise SimulatedWorkerCrash("worker died after post, before save_step")
+                return await super().save_step(task_id, step, result)
+
+        db = tmp_path / "lost_after_post.db"
+        namespace["init_job_db"](db)
+        task_id, admitted = namespace["admit_webhook_job"](db, "forge", "evt-3", "job-3", items)
+        assert admitted is True
+
+        now = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+        def clock() -> datetime:
+            return now[0]
+
+        receiver = FakeReceiver()
+
+        crashing_steps = CrashOnFirstSaveStepStore(db)
+        app1, provider1 = make_app(
+            db,
+            [[ModelStreamEvent.text_delta("ok-1"), ModelStreamEvent.completed()]],
+            clock=clock,
+            step_store=crashing_steps,
+        )
+        try:
+            await drain_task_outbox(app1.task_store, SQLiteTaskOutbox(db))
+            claimed = await app1.task_store.claim_task(
+                "worker-1", TaskQuery(type="webhook-job"), lease_seconds=5
+            )
+            assert claimed is not None and claimed.lease_expires_at is not None
+            await app1.task_store.mark_claimed_task_execution_started(
+                claimed.id, "worker-1", claimed.lease_expires_at
+            )
+            handler = namespace["make_job_handler"](db, receiver.post)
+            with pytest.raises(SimulatedWorkerCrash):
+                await handler(app1, claimed, "worker-1")
+            assert len(receiver.accepted) == 1 and receiver.requests == 1
+            assert await crashing_steps.list_steps(task_id) == []
+            assert len(provider1.requests) == 1
+        finally:
+            await app1.aclose()
+
+        # Fresh worker on the same durable stores after lease expiry.
+        now[0] += timedelta(seconds=30)
+        app2, provider2 = make_app(
+            db,
+            [[ModelStreamEvent.text_delta("ok-2"), ModelStreamEvent.completed()]],
+            clock=clock,
+        )
+        stop = asyncio.Event()
+        try:
+            worker = asyncio.create_task(
+                namespace["run_job_worker"](
+                    app2,
+                    db,
+                    receiver.post,
+                    worker_id="worker-2",
+                    reconcile_abandoned_after_s=1,
+                    execution_grace_s=2,
+                    stop=stop,
+                    poll_interval_s=0.02,
+                    reclaim_every_s=0.02,
+                )
+            )
+            task = await wait_for_status(app2.task_store, task_id, TaskStatus.COMPLETED, stop)
+            await asyncio.wait_for(worker, 15)
+            assert len(await app2.task_store.list_tasks(TaskQuery())) == 1
+            assert task.restart_count == 1
+            # Receiver deduplicated item 1's repeat (3 HTTP calls -> 2 accepted results).
+            assert receiver.requests == 3
+            assert len(receiver.accepted) == 2
+            assert {r["item_id"]: r["result"] for r in receiver.accepted.values()} == {
+                "item-1:a": "ok-1",
+                "item-2~attempt-2": "ok-2",
+            }
+            # Item 1's completed session was reused by run_once; worker 2 called the model once.
+            assert len(provider2.requests) == 1
+        finally:
+            await app2.aclose()
+
+    asyncio.run(case_lost_after_post_before_step_save())
+
+    # 4. Cancelling during the first post: that post finishes, and no other item starts.
+    async def case_cancel_during_first_post() -> None:
+        db = tmp_path / "cancel_in_flight.db"
+        namespace["init_job_db"](db)
+        task_id, admitted = namespace["admit_webhook_job"](db, "forge", "evt-4", "job-4", items)
+        assert admitted is True
+
+        receiver = FakeReceiver()
+        first_post_entered = asyncio.Event()
+        allow_first_post_finish = asyncio.Event()
+        captured_signal: list[Any] = []
+
+        async def blocking_first_post(
+            item_id: str, result: str, *, idempotency_key: str
+        ) -> dict[str, str]:
+            if item_id == items[0][0]:
+                captured_signal.append(current_task_cancellation())
+                first_post_entered.set()
+                await allow_first_post_finish.wait()
+            return await receiver.post(item_id, result, idempotency_key=idempotency_key)
+
+        app, provider = make_app(
+            db,
+            [
+                [ModelStreamEvent.text_delta("ok-1"), ModelStreamEvent.completed()],
+                [ModelStreamEvent.text_delta("ok-2"), ModelStreamEvent.completed()],
+            ],
+        )
+        stop = asyncio.Event()
+        cancel_error = {"code": "operator", "message": "stop remaining items"}
+        try:
+            worker = asyncio.create_task(
+                namespace["run_job_worker"](
+                    app,
+                    db,
+                    blocking_first_post,
+                    worker_id="worker-1",
+                    reconcile_abandoned_after_s=120,
+                    execution_grace_s=5,
+                    stop=stop,
+                    lease_seconds=3,
+                    poll_interval_s=0.02,
+                )
+            )
+            await asyncio.wait_for(first_post_entered.wait(), 10)
+            await app.task_store.cancel_task(task_id, cancel_error)
+            assert len(captured_signal) == 1 and captured_signal[0] is not None
+            await asyncio.wait_for(captured_signal[0].wait(), 10)
+            allow_first_post_finish.set()
+
+            task = await wait_for_status(app.task_store, task_id, TaskStatus.CANCELLED, stop)
+            await asyncio.wait_for(worker, 15)
+            assert len(await app.task_store.list_tasks(TaskQuery())) == 1
+            assert task.error == cancel_error
+            assert len(receiver.accepted) == 1 and receiver.requests == 1
+            assert {r["item_id"]: r["result"] for r in receiver.accepted.values()} == {
+                "item-1:a": "ok-1"
+            }
+            # Item 2 never started: only one model call and only item 1's session/step exist.
+            assert len(provider.requests) == 1
+            assert await app.session_store.load(f"review-{item_key(task_id, items[0][0])}")
+            assert await app.session_store.load(f"review-{item_key(task_id, items[1][0])}") is None
+            saved_steps = await app.task_step_store.list_steps(task_id)
+            assert [step.step for step in saved_steps] == [f"post:{item_key(task_id, items[0][0])}"]
+        finally:
+            await app.aclose()
+
+    asyncio.run(case_cancel_during_first_post())
