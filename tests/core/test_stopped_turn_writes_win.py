@@ -91,4 +91,6 @@ def test_recovery_looks_first_and_keeps_what_someone_else_wrote(
     source.mkdir()
     (tmp_path / "target").mkdir()
     given()
+    # The turn leaves this one alone, which shows recovery that the target is still its own.
+    (source / "left.txt").write_text("left alone")
     asyncio.run(asyncio.wait_for(scenario(), 90))

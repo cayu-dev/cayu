@@ -1105,7 +1105,8 @@ class SessionRunEnding(SessionExecutionInProgress):
 
 
 GO_ON_WITHOUT_FILES = (
-    "If its sandbox is gone for good, give those files up: "
+    "If its sandbox is gone for good, or you have copied out of it by hand what you need, give "
+    "those files up: "
     "CayuApp.discard_session_sandbox(session_id, reason=...), or `cayu session discard-sandbox`."
 )
 

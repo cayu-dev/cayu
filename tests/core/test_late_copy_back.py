@@ -425,6 +425,8 @@ def test_a_drain_writes_nothing_while_a_recovery_is_at_work(workers, monkeypatch
 def test_late_deletions_leave_a_file_that_is_back(workers, monkeypatch):
     async def scenario():
         first = workers()
+        # Its target must keep one: a recovery takes one that lost them all for another.
+        (first.source / "other.txt").write_text("other")
         await first.interrupt_with_copy_back_owed()
         # A run that only deleted: nothing is written before its deletions.
         for name in ("answer.txt", "kept.txt"):
@@ -442,11 +444,11 @@ def test_late_deletions_leave_a_file_that_is_back(workers, monkeypatch):
         late = asyncio.create_task(first.app.drain_environment_cleanups(timeout_s=30))
         await asyncio.wait_for(past_the_first_check.reached.wait(), 30)
         await _recover(second)
-        assert _files(second) == {}
+        assert _files(second) == {"other.txt": "other"}
         (second.source / "kept.txt").write_text("back")
         past_the_first_check.opened.set()
         assert await late
-        assert _files(second) == {"kept.txt": "back"}
+        assert _files(second) == {"kept.txt": "back", "other.txt": "other"}
         await first.close()
         await second.close()
 

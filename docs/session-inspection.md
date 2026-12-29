@@ -1183,6 +1183,10 @@ gone for good, give the files up:
 cayu session discard-sandbox SESSION_ID --reason "The container was removed."
 ```
 
+Do the same after you have copied what you need out of a sandbox that is still there, for example
+one that recovery refused because none of the files that went in are left. Look through all of it
+first: what is still in it can be deleted after this command.
+
 The files are lost. With `--recover-first` the command first tries once more to copy them back,
 also when a worker still holds the session for that, and gives them up only if it fails. The
 answer says what became of the sandbox. The command opens the project's application in this

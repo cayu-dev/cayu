@@ -2868,6 +2868,7 @@ def test_sync_binding_recovered_delete_rejects_unrelated_directory(
     source_root.mkdir()
     target_root.mkdir()
     (source_root / "package").write_bytes(b"before")
+    (source_root / "kept.txt").write_bytes(b"untouched")
     source = LocalWorkspace(source_root, workspace_id="source")
     target = LocalWorkspace(target_root, workspace_id="target")
 

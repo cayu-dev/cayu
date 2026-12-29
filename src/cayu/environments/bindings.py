@@ -2516,6 +2516,8 @@ class SyncBinding(WorkspaceBinding):
                 limit=self.max_files,
                 role="target",
             )
+            if state.recovered:
+                await self._require_target_of_the_bind(bound.workspace, state, target_paths)
             settled = await self._settle_failed_copy_back(
                 state_key, state, source_workspace, target_paths
             )
@@ -3962,6 +3964,58 @@ class SyncBinding(WorkspaceBinding):
             )
             raise
         return bound
+
+    async def _require_target_of_the_bind(
+        self, target: Workspace, state: _SyncBindingState, target_paths: tuple[str, ...]
+    ) -> None:
+        """Refuse a recovered target without one file that was copied into it.
+
+        Recovery finds a target by its id. One whose disk went with the lost machine, or that
+        was made anew, then looks like a run that deleted every file, and copying that back
+        would empty the source. A file in place of a directory, or the other way round, is the
+        run's work and shows that this is its target.
+
+        ``target_paths`` are those that come back. If they show nothing, files that went in and
+        that ``copy_back_pattern`` leaves out still can. Where nothing went in, nothing can show
+        it, and there is no file that this copy-back could delete.
+        """
+
+        copied_in = {*state.source_paths}
+
+        def is_the_target(paths: tuple[str, ...]) -> bool:
+            swapped = _sync_replaced_directories(paths, copied_in)[0]
+            return bool(swapped) or not copied_in.isdisjoint(paths)
+
+        if not copied_in or is_the_target(target_paths):
+            return
+        held = {*target_paths}
+        if self.copy_back_pattern is not None:
+            listed = await target.list(self.pattern, limit=self.max_files)
+            if is_the_target(tuple(listed.paths)):
+                return
+            held.update(listed.paths)
+            # The run may have made more files than one listing holds. Then ask for each file
+            # that went in, up to the first that is there.
+            for path in sorted(copied_in) if listed.truncated else ():
+                try:
+                    await target.read_bytes(path, max_bytes=1)
+                except (FileNotFoundError, NotADirectoryError, IsADirectoryError, ValueError):
+                    continue  # A ValueError is a link there, which shows nothing.
+                return
+        others = (
+            f"It does hold other files, such as {min(held)!r}."
+            if held
+            else "No other file there matches the binding's patterns."
+        )
+        raise RuntimeError(
+            f"The target workspace {target.id!r} has none of the {len(copied_in)} files that were "
+            f"copied into it. {others} Either it was emptied, replaced or lost, or the run deleted "
+            "or renamed them all. SyncBinding can't tell which, so this copy-back changed nothing "
+            "in the source. If the files can come back, for example with the target's disk, "
+            "recover the session again then. Otherwise look through the target, also for files "
+            "that those patterns leave out, and copy the run's work out by hand. Only then discard "
+            "the sandbox: what is left there can be deleted after that."
+        )
 
     def _record_sync_state(self, state_key: str, state: _SyncBindingState) -> None:
         with self._state_lock:

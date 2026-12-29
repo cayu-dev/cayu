@@ -75,6 +75,7 @@ def test_recovered_delete_rejects_source_mode_drift(tmp_path: Path) -> None:
     source_path = source_root / "script.sh"
     source_path.write_bytes(b"echo important\n")
     source_path.chmod(0o644)
+    (source_root / "kept.txt").write_bytes(b"untouched")
     source = LocalWorkspace(source_root, workspace_id="source")
     target = LocalWorkspace(target_root, workspace_id="target")
 
