@@ -124,6 +124,28 @@ def test_duration_snapshot_rejects_more_than_five_percent_unknown_tests(
         )
 
 
+def test_a_stale_duration_snapshot_is_only_reported_on_pull_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".test_durations").write_text("{}", encoding="utf-8")
+    items = [SimpleNamespace(nodeid=f"tests/test_example.py::test_{index}") for index in range(3)]
+    monkeypatch.setenv("CAYU_REQUIRE_CURRENT_TEST_DURATIONS", "report")
+    lines: list[str] = []
+
+    _require_current_test_durations(
+        SimpleNamespace(
+            rootpath=tmp_path,
+            getoption=lambda *_args: None,
+            get_terminal_writer=lambda: SimpleNamespace(line=lines.append),
+        ),
+        items,
+    )
+    [line] = lines
+    assert line.startswith("::warning ")
+    assert "3 of 3 collected tests lack timings" in line
+
+
 def test_duration_snapshot_allows_a_small_new_test_tail(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -177,9 +177,10 @@ Pull requests, `main`, and release tags run the Python 3.14 test suite without
 coverage instrumentation. CI balances general tests across six single-process jobs
 from the committed `.test_durations` snapshot, combines stress and process tests in
 one isolated lane, and splits Postgres conformance across two isolated jobs.
-CI permits a small tail of newly collected tests, but rejects the snapshot once more
-than 5% of tests have no recorded duration so the sharding model cannot silently drift
-back into a long critical path.
+CI permits a small tail of newly collected tests. Once more than 5% of tests have no
+recorded duration, pull requests and `main` show a warning and the nightly fails, so the
+sharding model cannot silently drift back into a long critical path. Its timings then
+refresh the snapshot.
 
 ## Current Coverage Map
 

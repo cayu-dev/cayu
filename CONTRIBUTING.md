@@ -416,8 +416,9 @@ test runs in exactly one shard of its lane. Print the plan with
 files with `python3 scripts/ci_shard_plan.py --lane general-3`.
 
 A single unsharded collection job runs alongside the shards. It reports import and
-collection errors directly, rejects a duration snapshot after more than 5% of collected tests
-lack timings, and fails if a collected test belongs to a lane whose shards would not collect
+collection errors directly, checks whether more than 5% of collected tests lack timings
+(a warning on pull requests and `main`, a failure where every store runs, such as the
+nightly), and fails if a collected test belongs to a lane whose shards would not collect
 its file (for example a `host_journey` marker applied from a helper the test module never
 names). Run it locally with `python3 scripts/run_ci.py --lane collection` (no Docker daemon
 required).

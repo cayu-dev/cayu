@@ -406,10 +406,9 @@ def _require_current_test_durations(
     # to one shard's smaller scope can reject valid shards.
     if config.getoption("ci_shard", None):
         return
-    required = (
-        os.environ.get(_REQUIRE_CURRENT_TEST_DURATIONS_ENV_VAR, "").strip().lower()
-        in _TRUTHY_ENV_VALUES
-    )
+    setting = os.environ.get(_REQUIRE_CURRENT_TEST_DURATIONS_ENV_VAR, "").strip().lower()
+    report_only = setting == "report"
+    required = report_only or setting in _TRUTHY_ENV_VALUES
     if not required or not items:
         return
     snapshot_path = Path(config.rootpath) / ".test_durations"
@@ -424,13 +423,18 @@ def _require_current_test_durations(
     if len(unknown) <= allowed:
         return
     examples = ", ".join(unknown[:5])
-    raise pytest.UsageError(
+    stale = (
         ".test_durations is stale: "
         f"{len(unknown)} of {len(items)} collected tests lack timings "
         f"(maximum {allowed}); merge CI timings with "
         "`python3 scripts/merge_test_durations.py --run <run-id>`. "
         f"First missing tests: {examples}"
     )
+    if not report_only:
+        raise pytest.UsageError(stale)
+    # GitHub Actions shows a line that starts this way on the run's page. Collection
+    # captures a plain print.
+    config.get_terminal_writer().line(f"::warning title=Stale test timings::{stale}")
 
 
 def pytest_collection_modifyitems(

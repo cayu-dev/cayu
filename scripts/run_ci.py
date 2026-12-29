@@ -667,6 +667,11 @@ def _run_test_collection(
     # Serial full collection gates import errors, the duration snapshot and the
     # shard plan. Keep it off xdist: a worker can mask a UsageError as an
     # internal worker-finished assertion before any test has executed.
+    # A test without a timing only makes the shards less even, and enough of them pile
+    # up from changes that each passed. So a pull request or a push to main, which run
+    # the SQLite stores, only reports it. The nightly, whose artifacts are what
+    # refreshes the snapshot, runs every store and fails.
+    current_durations = "1" if runner.stores == "all" else "report"
     return runner.run(
         f"Python 3.14 test collection, duration snapshot and shard plan ({runner.stores} stores)",
         (
@@ -683,7 +688,7 @@ def _run_test_collection(
             *(("--ci-collected", str(collected)) if collected is not None else ()),
             *(("--ci-lanes", str(lanes)) if lanes is not None else ()),
         ),
-        env=_store_env(runner, {"CAYU_REQUIRE_CURRENT_TEST_DURATIONS": "1"}),
+        env=_store_env(runner, {"CAYU_REQUIRE_CURRENT_TEST_DURATIONS": current_durations}),
     )
 
 

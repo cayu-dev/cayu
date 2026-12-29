@@ -77,11 +77,16 @@ def test_collection_gate_runs_alongside_hosted_test_matrices() -> None:
     assert _run_test_collection(runner, collected=Path("/tmp/ids.txt")) is True
     assert len(runner.evidence) == 1
     command = runner.evidence[0].command
-    assert "CAYU_REQUIRE_CURRENT_TEST_DURATIONS=1" in command
+    assert "CAYU_REQUIRE_CURRENT_TEST_DURATIONS=report" in command
     assert "CAYU_TEST_STORES=sqlite" in command
     assert "--collect-only -qq -n 0" in command
     assert "-p scripts.ci_test_shards --ci-check-plan --ci-collected /tmp/ids.txt" in command
     assert "--splits" not in command
+
+    # Every pull request inherits a stale snapshot, so only the run that refreshes it fails.
+    nightly = LocalCiRunner(root=_ROOT, dry_run=True, keep_going=False, stores="all")
+    assert _run_test_collection(nightly) is True
+    assert "CAYU_REQUIRE_CURRENT_TEST_DURATIONS=1" in nightly.evidence[0].command
 
 
 def test_static_lane_checks_source_size_with_the_committed_policy() -> None:
