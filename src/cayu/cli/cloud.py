@@ -6710,6 +6710,7 @@ def _service(
             _raise_paused_without_service(exc, arguments, application_id)
             raise
         _service_status(result)
+        from cayu.cli._cloud_database_health import server_warnings
         from cayu.cli._cloud_email_status import email_warnings, with_email_message
         from cayu.cli._cloud_gateway_agent_models import unapproved_model_warnings
         from cayu.cli._cloud_worker_handoff import (
@@ -6748,6 +6749,7 @@ def _service(
                 service=result,
                 suggestion=_suggestion_prefix(arguments),
             ),
+            *server_warnings(client, application_id=application_id, service=result),
         ]
         if warnings:
             return {"operation": "service.status", "result": result, "warnings": warnings}

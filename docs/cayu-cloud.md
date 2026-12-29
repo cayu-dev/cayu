@@ -2665,16 +2665,14 @@ Connections of the Agent's role now:
   TOTAL  ACTIVE  IDLE  IDLE IN TX  OTHER  WAITING ON LOCKS
   7      1       6     0           0      0
 
-PgBouncer for this Agent (120 samples from 2 tasks):
-  Queries: 51120 (14.2/s), average 1.1 ms
-  Transactions: average 3.4 ms
-  Wait for a server connection: average 0.02 ms, longest 0.0 ms
-  Most in a minute: 0 clients waiting, 4 server connections
+Server connections now (every database): 41 of 600, warning at 360
+
+PgBouncer: this Agent goes through PgBouncer; Cloud doesn't read PgBouncer's figures here (agent_uses_pgbouncer).
 
 Shared db.t4g.small (every Agent of the install):
   CPU: average 18.5%, max 61.0%
   CPU credits: now 140.2, lowest 132.0
-  Connections: at most 88
+  Connections: at most 88 of 600
 ```
 
 - The round trips are measured by Cloud as it answers, from its API in the Agent's network
@@ -2683,9 +2681,22 @@ Shared db.t4g.small (every Agent of the install):
   is spent in PgBouncer, its load balancer, or the Agent's own CPU.
 - The connections are the Agent role's connections to its database now. Through PgBouncer they
   are its server connections; the Agent's direct `LISTEN` connections count too.
-- PgBouncer's figures cover the window: how many queries ran and the average query and
-  transaction time it measured for the Agent's database, how long clients waited for a server connection (on average and the
-  longest), and the most waiting clients and server connections in any minute.
+- The server connections are the database server's connections now, every Agent's database
+  together, of its `max_connections`, and the line Cayu Cloud warns at. `cayu cloud service
+  status` reads this count alone (waiting at most 5 seconds in all, or `--timeout-seconds` if
+  shorter) and warns with both numbers when it is at or above that line, or when the server
+  refused Cloud's check for want of connections; below the line, or against a Cayu Cloud that
+  doesn't report the count, it adds nothing. When the server is full, the line reads
+  `unavailable (the server has no connection left)`.
+- The PgBouncer line says which address the Agent's running processes were given, with Cloud's
+  code: `agent_uses_pgbouncer` (through PgBouncer), `agent_uses_direct_address` (PgBouncer runs
+  but the install doesn't route Agents through it), `agent_not_republished_since_routing` (the
+  Agent moves to PgBouncer at its next publication), `agent_address_mixed` (a publication stopped
+  part-way; deploy again), `agent_not_running` or `agent_address_unknown`. Where the install runs
+  no PgBouncer it says so. Where Cloud reports PgBouncer's own figures, they cover the window:
+  how many queries ran and the average query and transaction time it measured for the Agent's
+  database, how long clients waited for a server connection (on average and the longest), and
+  the most waiting clients and server connections in any minute.
 - The instance's figures cover the window too. Every Agent of the install shares the instance;
   CPU credits apply only to burstable classes (`db.t*`), whose CPU slows down when they run out.
 

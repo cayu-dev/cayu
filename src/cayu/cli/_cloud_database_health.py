@@ -10,9 +10,15 @@ CPU credits.
 - Round trips: measured by Cloud as it answers, from its API in the Agent's network straight to
   the instance (connecting, then ten ``SELECT 1``).
 - Connections: the Agent role's connections to its database now, by state.
-- Pooler: what PgBouncer measured for the Agent's database over the window (`--window`; Cayu
-  Cloud decides how long when it is left out): average query, transaction and wait times, the
-  longest wait, and the most waiting clients and server connections in any minute.
+- Server: the database server's connections now, every database's together, of its
+  ``max_connections``, and the line Cloud warns at (``warn_at``). The server is shared by
+  every Agent of the install. `cayu cloud service status` reads this part alone
+  (`server_warnings`) and warns when the count is at or above the line.
+- Pooler: which address the Agent's running processes were given (PgBouncer's or the direct
+  one) where Cloud reports it, or what PgBouncer measured for the Agent's database over the
+  window (`--window`; Cayu Cloud decides how long when it is left out): average query,
+  transaction and wait times, the longest wait, and the most waiting clients and server
+  connections in any minute.
 - Instance: the shared instance's CPU, CPU credit balance and connections over the window.
 
 A part Cloud can't read is shown as unavailable with its reason. Nothing is changed, and the
@@ -25,12 +31,15 @@ commands print, with `schema_version` in its result.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import re
+import threading
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, cast
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_releases import _when, add_output_argument, render_failure
 from cayu.cli._cloud_settings import _cell, _table
@@ -55,15 +64,38 @@ _POOLER = (
     "max_client_waiting",
     "max_server_connections",
 )
-_PARTS = ("round_trips", "connections", "pooler", "instance")
+_SERVER = ("connections", "max_connections", "warn_at")
+_PARTS = ("round_trips", "connections", "server", "pooler", "instance")
 _REASONS = {
     "database_unreachable": "Cloud couldn't reach the database",
+    "too_many_connections": "the server has no connection left",
     "no_pooler": "PgBouncer doesn't front this install's Agents",
     "no_samples": "no PgBouncer lines for this Agent in the window (no traffic, or an older pooler)",
     "no_instance_metrics": "this install reports no instance metrics",
     "metrics_not_permitted": "Cloud may not read these metrics yet",
     "metrics_unreadable": "Cloud couldn't read these metrics",
 }
+# Which address the Agent's running processes were given, as Cloud reads it from them: an
+# answer rather than a part Cloud failed to read, so printed with its code.
+_ADDRESSES = {
+    "agent_uses_pgbouncer": "this Agent goes through PgBouncer; Cloud doesn't read PgBouncer's "
+    "figures here",
+    "agent_uses_direct_address": "PgBouncer runs, but this install doesn't route Agents through "
+    "it; this Agent uses the direct address",
+    "agent_not_republished_since_routing": "this Agent still uses the direct address; it moves "
+    "to PgBouncer at its next publication",
+    "agent_address_mixed": "this Agent's processes use different addresses; deploy it again",
+    "agent_not_running": "this Agent has no running service",
+    "agent_address_unknown": "Cloud couldn't tell which address this Agent's service was given",
+}
+# The longest `cayu cloud service status` waits for the server's connections, from the read's
+# start to its whole answer; a Cloud that ignores `parts` answers in
+# full, which can take longer, and then nothing is added.
+SERVER_READ_TIMEOUT_SECONDS = 5.0
+_INSTALL_SHARED = (
+    "Every Agent of this Cayu Cloud shares that server, and a new connection fails once it is "
+    "full; tell the install's operator."
+)
 
 
 def window_minutes(value: str) -> int:
@@ -118,6 +150,7 @@ def health_summary(answer: Mapping[str, Any], application_id: str) -> dict[str, 
         "window": {"start": _time(window.get("start")), "end": _time(window.get("end"))},
         "round_trips": _round_trips(answer.get("round_trips")),
         "connections": _fields(answer.get("connections"), _CONNECTIONS),
+        "server": _server(answer.get("server")),
         "pooler": _fields(answer.get("pooler"), _POOLER),
         "instance": None
         if not instance
@@ -171,10 +204,29 @@ def render_database_health(result: Mapping[str, Any]) -> str:
                 )
             ),
         ]
-    pooler = shown["pooler"]
+    server = shown["server"]
     lines.append("")
-    if pooler is None:
-        lines.append(_missing("PgBouncer", unavailable.get("pooler")))
+    if server is not None:
+        count = f"{_cell(server['connections'])} of {_cell(server['max_connections'])}"
+        lines.append(
+            f"Server connections now (every database): {count}, "
+            + (
+                f"at or above the warning line ({_cell(server['warn_at'])})"
+                if server["above_warning"]
+                else f"warning at {_cell(server['warn_at'])}"
+            )
+        )
+    elif "server" in unavailable:
+        lines.append(_missing("Server connections", unavailable["server"]))
+    else:
+        lines.append("Server connections: not reported by this Cayu Cloud.")
+    pooler = shown["pooler"]
+    reason = unavailable.get("pooler")
+    lines.append("")
+    if pooler is None and reason in _ADDRESSES:
+        lines.append(f"PgBouncer: {_ADDRESSES[reason]} ({reason}).")
+    elif pooler is None:
+        lines.append(_missing("PgBouncer", reason))
     else:
         lines += [
             f"PgBouncer for this Agent ({_cell(pooler['samples'])} samples from "
@@ -211,9 +263,83 @@ def render_database_health(result: Mapping[str, Any]) -> str:
                 else f"now {_cell(credits['latest'])}, lowest {_cell(credits['min'])}"
             ),
             "  Connections: "
-            + ("-" if connections_max is None else f"at most {_cell(connections_max['max'])}"),
+            + (
+                "-"
+                if connections_max is None
+                else f"at most {_cell(connections_max['max'])}"
+                + ("" if server is None else f" of {_cell(server['max_connections'])}")
+            ),
         ]
     return "\n".join(lines)
+
+
+def server_warnings(
+    client: CloudApiClient, *, application_id: str, service: Mapping[str, Any]
+) -> list[str]:
+    """For `cayu cloud service status`: one warning when the Agent database server's connections
+    are at or above the line Cloud warns at, or when it refused Cloud's check for want of them.
+
+    Read best effort with ``?parts=server``, and only for an Agent whose status names a database:
+    the status stands without it, and nothing is said below the line, for a part Cloud didn't send
+    (an older Cloud), for any failed read, or for one unanswered within
+    `SERVER_READ_TIMEOUT_SECONDS` (or the client's shorter timeout) in all. HTTPX bounds each
+    connect and read on its own, so the read runs on a daemon thread the status stops waiting
+    for at that deadline, with the login's current key and no refresh, which an abandoned thread
+    could cut off between spending the refresh token and saving its replacement.
+    """
+
+    database = service.get("database")
+    if not isinstance(database, Mapping) or database.get("provisioned") is not True:
+        return []
+    limit = min(client.timeout_seconds, SERVER_READ_TIMEOUT_SECONDS)
+    try:
+        fixed = client.with_current_key()
+    except (CloudApiError, CloudAuthError):
+        return []
+    quick = dataclasses.replace(fixed, timeout_seconds=limit, agent_start_wait_seconds=0.0)
+    answers: list[Mapping[str, Any]] = []
+    errors: list[BaseException] = []
+    finished = threading.Event()
+
+    def read() -> None:
+        try:
+            answers.append(
+                quick.request(
+                    "GET",
+                    f"/v1/applications/{application_id}/service/database",
+                    query={"parts": "server"},
+                )
+            )
+        except (CloudApiError, CloudAuthError):
+            pass
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    threading.Thread(target=read, name="cayu-database-server-read", daemon=True).start()
+    if not finished.wait(limit):
+        return []
+    if errors:
+        raise errors[0]
+    if not answers:
+        return []
+    shown = health_summary(answers[0], application_id)
+    server = shown["server"]
+    if server is None:
+        if shown["unavailable"].get("server") == "too_many_connections":
+            return [
+                "The Agent database server refused Cloud's connection check: it has no "
+                f"connection left. {_INSTALL_SHARED}"
+            ]
+        return []
+    if not server["above_warning"] or None in (server[name] for name in _SERVER):
+        return []
+    return [
+        f"The Agent database server has {_cell(server['connections'])} of "
+        f"{_cell(server['max_connections'])} connections in use, at or above its warning line "
+        f"({_cell(server['warn_at'])}). {_INSTALL_SHARED}"
+    ]
 
 
 def _missing(part: str, reason: object) -> str:
@@ -262,6 +388,13 @@ def _fields(value: object, names: tuple[str, ...]) -> dict[str, Any] | None:
         return None
     fields = _mapping(value)
     return {name: _scalar(fields.get(name)) for name in names}
+
+
+def _server(value: object) -> dict[str, Any] | None:
+    fields = _fields(value, _SERVER)
+    if fields is None:
+        return None
+    return {**fields, "above_warning": _mapping(value).get("above_warning") is True}
 
 
 def _round_trips(value: object) -> dict[str, Any] | None:

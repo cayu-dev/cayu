@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from cayu.cli import _cloud_api, main
+from cayu.cli import _cloud_api, _cloud_database_health, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
-from cayu.cli._cloud_database_health import window_minutes
+from cayu.cli._cloud_database_health import SERVER_READ_TIMEOUT_SECONDS, window_minutes
 
 _AGENT = "/v1/applications/acme-agent"
 _HEALTH = f"{_AGENT}/service/database"
@@ -54,6 +56,7 @@ _ANSWER: dict[str, Any] = {
         "max_client_waiting": 0,
         "max_server_connections": 4,
     },
+    "server": {"connections": 41, "max_connections": 600, "warn_at": 360, "above_warning": False},
     "instance": {
         "shared": True,
         "instance_class": "db.t4g.small",
@@ -63,33 +66,56 @@ _ANSWER: dict[str, Any] = {
     },
     "unavailable": {},
 }
+_STATUS = f"{_AGENT}/service"
+_SERVER_ONLY = f"{_HEALTH}?parts=server"
+_SERVICE: dict[str, Any] = {
+    "application_id": "acme-agent",
+    "status": "running",
+    "database": {"name": "acme_agent", "provisioned": True, "schema_revision": 12},
+}
+# Cloud's answer to `?parts=server`: the other parts not asked for.
+_SERVER_ANSWER: dict[str, Any] = {
+    **_ANSWER,
+    "round_trips": None,
+    "connections": None,
+    "pooler": None,
+    "instance": None,
+    "unavailable": dict.fromkeys(
+        ("round_trips", "connections", "pooler", "instance"), "not_requested"
+    ),
+}
 
 
 class _Cloud:
-    def __init__(self, routes: dict[tuple[str, str], httpx.Response]) -> None:
+    def __init__(self, routes: dict[tuple[str, str], httpx.Response | Exception]) -> None:
         self.routes = {_LIST: _AGENTS, **routes}
         self.requests: list[httpx.Request] = []
+        self.timeouts: list[object] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return self.routes[(request.method, request.url.raw_path.decode())]
+        answer = self.routes[(request.method, request.url.raw_path.decode())]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 @pytest.fixture
 def cloud(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> Callable[[dict[tuple[str, str], httpx.Response]], _Cloud]:
+) -> Callable[[dict[tuple[str, str], httpx.Response | Exception]], _Cloud]:
     monkeypatch.setenv("CAYU_CLOUD_CONFIG", str(tmp_path / "cloud-config.json"))
     monkeypatch.delenv("CAYU_CLOUD_CONTEXT", raising=False)
 
-    def install(routes: dict[tuple[str, str], httpx.Response]) -> _Cloud:
+    def install(routes: dict[tuple[str, str], httpx.Response | Exception]) -> _Cloud:
         fake = _Cloud(routes)
         real_client = httpx.Client
-        monkeypatch.setattr(
-            _cloud_api.httpx,
-            "Client",
-            lambda **kwargs: real_client(transport=httpx.MockTransport(fake), **kwargs),
-        )
+
+        def client(**kwargs: Any) -> httpx.Client:
+            fake.timeouts.append(kwargs.get("timeout"))
+            return real_client(transport=httpx.MockTransport(fake), **kwargs)
+
+        monkeypatch.setattr(_cloud_api.httpx, "Client", client)
         monkeypatch.setattr(
             cloud_cli,
             "_cloud_client",
@@ -131,8 +157,10 @@ def test_the_table_shows_every_part(cloud, capsys: pytest.CaptureFixture[str]) -
     assert "Queries: 51120 (14.2/s), average 1.1 ms" in out
     assert "Wait for a server connection: average 0.02 ms, longest 0.0 ms" in out
     assert "Most in a minute: 0 clients waiting, 4 server connections" in out
+    assert "Server connections now (every database): 41 of 600, warning at 360" in out
     assert "Shared db.t4g.small (every Agent of the install):" in out
     assert "CPU credits: now 140.2, lowest 132.0" in out
+    assert "Connections: at most 88 of 600" in out
 
 
 def test_json_keeps_only_the_known_fields(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -151,6 +179,7 @@ def test_json_keeps_only_the_known_fields(cloud, capsys: pytest.CaptureFixture[s
             "instance_class": "agents.cluster.example.internal:5432",
         },
         "pooler": {**_ANSWER["pooler"], "avg_query_ms": "secret"},
+        "server": {**_ANSWER["server"], "warn_at": "secret", "host": "agents.example"},
         "observed_at": "postgresql://admin:secret@host/db",
         "unavailable": {"pooler": "postgresql://admin:secret@host/db"},
     }
@@ -168,6 +197,7 @@ def test_json_keeps_only_the_known_fields(cloud, capsys: pytest.CaptureFixture[s
     assert result["round_trips"] == {**_ANSWER["round_trips"], "connect_ms": None, "path": None}
     assert result["pooler"] == {**_ANSWER["pooler"], "avg_query_ms": None}
     assert result["instance"] == {**_ANSWER["instance"], "instance_class": None}
+    assert result["server"] == {**_ANSWER["server"], "warn_at": None}
     assert result["observed_at"] is None
     assert result["unavailable"] == {}
     for text in ("secret", "agents.cluster", "endpoint", "dsn"):
@@ -296,3 +326,281 @@ def test_help_states_no_window_of_clouds(capsys: pytest.CaptureFixture[str]) -> 
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Cayu Cloud decides when it is left out" in help_text
     assert "6h" not in help_text and "(15m)" not in help_text
+
+
+@pytest.mark.parametrize(
+    ("code", "words"),
+    [
+        ("no_pooler", "PgBouncer: unavailable (PgBouncer doesn't front this install's Agents)."),
+        (
+            "agent_uses_pgbouncer",
+            "PgBouncer: this Agent goes through PgBouncer; Cloud doesn't read PgBouncer's figures "
+            "here (agent_uses_pgbouncer).",
+        ),
+        (
+            "agent_uses_direct_address",
+            "PgBouncer: PgBouncer runs, but this install doesn't route Agents through it; this "
+            "Agent uses the direct address (agent_uses_direct_address).",
+        ),
+        (
+            "agent_not_republished_since_routing",
+            "PgBouncer: this Agent still uses the direct address; it moves to PgBouncer at its "
+            "next publication (agent_not_republished_since_routing).",
+        ),
+        (
+            "agent_address_mixed",
+            "PgBouncer: this Agent's processes use different addresses; deploy it again "
+            "(agent_address_mixed).",
+        ),
+        (
+            "agent_not_running",
+            "PgBouncer: this Agent has no running service (agent_not_running).",
+        ),
+        (
+            "agent_address_unknown",
+            "PgBouncer: Cloud couldn't tell which address this Agent's service was given "
+            "(agent_address_unknown).",
+        ),
+        # A code this CLI doesn't know yet is shown as Cloud sent it.
+        ("agent_uses_a_newer_pooler", "PgBouncer: unavailable (agent_uses_a_newer_pooler)."),
+    ],
+)
+def test_each_pooler_answer_has_its_words(
+    cloud, capsys: pytest.CaptureFixture[str], code: str, words: str
+) -> None:
+    answer = {**_ANSWER, "pooler": None, "unavailable": {"pooler": code}}
+    cloud({("GET", _HEALTH): httpx.Response(200, json=answer)})
+
+    code_, out = _run([], capsys)
+
+    assert code_ == 0, out
+    assert words in out
+
+
+@pytest.mark.parametrize(
+    ("server", "unavailable", "line"),
+    [
+        (
+            {"connections": 360, "max_connections": 600, "warn_at": 360, "above_warning": True},
+            {},
+            "Server connections now (every database): 360 of 600, at or above the warning line "
+            "(360)",
+        ),
+        (
+            None,
+            {"server": "too_many_connections"},
+            "Server connections: unavailable (the server has no connection left).",
+        ),
+        (
+            None,
+            {"server": "database_unreachable"},
+            "Server connections: unavailable (Cloud couldn't reach the database).",
+        ),
+    ],
+)
+def test_the_server_line_says_where_the_count_stands(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    server: dict[str, Any] | None,
+    unavailable: dict[str, str],
+    line: str,
+) -> None:
+    answer = {**_ANSWER, "server": server, "unavailable": unavailable}
+    cloud({("GET", _HEALTH): httpx.Response(200, json=answer)})
+
+    code, out = _run([], capsys)
+
+    assert code == 0, out
+    assert line in out
+
+
+def test_a_cloud_without_the_server_part_says_it_isnt_reported(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = {key: value for key, value in _ANSWER.items() if key != "server"}
+    cloud({("GET", _HEALTH): httpx.Response(200, json=answer)})
+
+    code, out = _run([], capsys)
+
+    assert code == 0, out
+    assert "Server connections: not reported by this Cayu Cloud." in out
+    assert "Connections: at most 88\n" in out + "\n"
+
+
+def _status(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    code = main(["cloud", "service", "status", "--application", "Acme Agent"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    return json.loads(out)
+
+
+def _status_cloud(
+    cloud: Callable[[dict[tuple[str, str], httpx.Response | Exception]], _Cloud],
+    database: httpx.Response | Exception,
+    service: dict[str, Any] = _SERVICE,
+) -> _Cloud:
+    return cloud(
+        {
+            ("GET", _STATUS): httpx.Response(200, json=service),
+            ("GET", f"{_AGENT}/worker-exits"): httpx.Response(200, json={"exits": []}),
+            ("GET", _SERVER_ONLY): database,
+        }
+    )
+
+
+@pytest.mark.parametrize(("connections", "warns"), [(360, True), (512, True), (359, False)])
+def test_service_status_warns_at_or_above_the_line(
+    cloud, capsys: pytest.CaptureFixture[str], connections: int, warns: bool
+) -> None:
+    server = {
+        "connections": connections,
+        "max_connections": 600,
+        "warn_at": 360,
+        "above_warning": connections >= 360,
+    }
+    fake = _status_cloud(cloud, httpx.Response(200, json={**_SERVER_ANSWER, "server": server}))
+
+    output = _status(capsys)
+
+    asked = [request for request in fake.requests if request.url.path.endswith("/database")]
+    assert [str(request.url.query, "ascii") for request in asked] == ["parts=server"]
+    if warns:
+        assert output["warnings"] == [
+            f"The Agent database server has {connections} of 600 connections in use, at or "
+            "above its warning line (360). Every Agent of this Cayu Cloud shares that server, "
+            "and a new connection fails once it is full; tell the install's operator."
+        ]
+    else:
+        assert "warnings" not in output
+    assert output["result"]["status"] == "running"
+
+
+def test_service_status_reads_the_server_with_a_short_timeout(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = _status_cloud(cloud, httpx.Response(200, json=_SERVER_ANSWER))
+
+    _status(capsys)
+
+    def timeouts(path: str) -> list[object]:
+        return [
+            fake.timeouts[index]
+            for index, request in enumerate(fake.requests)
+            if request.url.path == path
+        ]
+
+    assert SERVER_READ_TIMEOUT_SECONDS == 5
+    assert timeouts(_HEALTH) == [SERVER_READ_TIMEOUT_SECONDS]
+    # The status itself keeps the client's own timeout.
+    assert timeouts(_STATUS) == [30.0]
+
+
+def test_service_status_warns_when_the_server_is_full(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full = {
+        **_SERVER_ANSWER,
+        "server": None,
+        "unavailable": {**_SERVER_ANSWER["unavailable"], "server": "too_many_connections"},
+    }
+    _status_cloud(cloud, httpx.Response(200, json=full))
+
+    output = _status(capsys)
+
+    assert output["warnings"] == [
+        "The Agent database server refused Cloud's connection check: it has no connection "
+        "left. Every Agent of this Cayu Cloud shares that server, and a new connection fails "
+        "once it is full; tell the install's operator."
+    ]
+
+
+# How long the slow body holds its rest: past the deadline, so a status that waited would warn.
+_SLOW_BODY_SECONDS = 5.0
+
+
+class _SlowBody(httpx.SyncByteStream):
+    """A body whose headers and first half come at once and whose rest comes only after
+    `release`, or `_SLOW_BODY_SECONDS`: past the deadline."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+        self.release = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        half = len(self.body) // 2
+        yield self.body[:half]
+        self.release.wait(_SLOW_BODY_SECONDS)
+        yield self.body[half:]
+
+
+def test_service_status_stops_waiting_for_a_slow_body_at_the_deadline(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deadline = 0.3
+    monkeypatch.setattr(_cloud_database_health, "SERVER_READ_TIMEOUT_SECONDS", deadline)
+    full = {"connections": 600, "max_connections": 600, "warn_at": 360, "above_warning": True}
+    body = _SlowBody(json.dumps({**_SERVER_ANSWER, "server": full}).encode())
+    _status_cloud(
+        cloud,
+        httpx.Response(200, headers={"Content-Type": "application/json"}, stream=body),
+    )
+
+    started = time.monotonic()
+    try:
+        output = _status(capsys)
+    finally:
+        body.release.set()
+
+    assert time.monotonic() - started < deadline + 2
+    assert "warnings" not in output
+    assert output["result"]["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    "database",
+    [
+        # A Cloud from before the part ignores `parts` and answers in full without it.
+        httpx.Response(200, json={key: value for key, value in _ANSWER.items() if key != "server"}),
+        httpx.Response(
+            200,
+            json={
+                **_SERVER_ANSWER,
+                "server": None,
+                "unavailable": {**_SERVER_ANSWER["unavailable"], "server": "database_unreachable"},
+            },
+        ),
+        # The other parts not asked for say nothing either.
+        httpx.Response(200, json={**_SERVER_ANSWER, "server": None}),
+        httpx.Response(404, json={"detail": {"code": "agent_database_not_found", "message": "x"}}),
+        httpx.Response(404, json={"detail": "Not Found"}),
+        httpx.Response(503, json={"detail": "Service Unavailable"}, headers={"Retry-After": "1"}),
+        httpx.ReadTimeout("timed out"),
+    ],
+)
+def test_service_status_adds_nothing_it_cannot_tell(
+    cloud, capsys: pytest.CaptureFixture[str], database: httpx.Response | Exception
+) -> None:
+    _status_cloud(cloud, database)
+
+    output = _status(capsys)
+
+    assert "warnings" not in output
+    assert output["result"]["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    "service",
+    [
+        {k: v for k, v in _SERVICE.items() if k != "database"},
+        {**_SERVICE, "database": None},
+    ],
+)
+def test_service_status_of_an_agent_without_a_database_reads_nothing_more(
+    cloud, capsys: pytest.CaptureFixture[str], service: dict[str, Any]
+) -> None:
+    fake = _status_cloud(cloud, httpx.Response(500), service=service)
+
+    output = _status(capsys)
+
+    assert "warnings" not in output
+    assert not [request for request in fake.requests if request.url.path.endswith("/database")]
