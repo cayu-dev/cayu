@@ -757,6 +757,7 @@ def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
 
     references = re.findall(r"`cayu guide ([A-Za-z0-9/#-]+)`", section)
     assert "lost-worker" in references
+    assert "lost-worker#queue-a-task-with-your-own-rows" in references
     assert "tool-effects#act-once-recovery" in references
     for reference in references:
         assert main(["guide", reference]) == 0, reference
@@ -776,6 +777,13 @@ def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
     from cayu.budgets import BudgetLimit, ModelPrice, RunLimits, default_price_book
     from cayu.sessions import run_once
     from cayu.tasks import create_task_once, current_task_cancellation, task_steps
+    from cayu.tasks.outbox import (
+        PostgresTaskOutbox,
+        SQLiteTaskOutbox,
+        run_task_outbox,
+        task_outbox_ddl,
+        task_outbox_row,
+    )
     from cayu.tools import ToolCapabilityCeiling
 
     assert {"execution_deadline", "parent_session_id", "tool_capability_ceiling"} <= set(
@@ -795,6 +803,11 @@ def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
             create_task_once,
             current_task_cancellation,
             task_steps,
+            PostgresTaskOutbox,
+            SQLiteTaskOutbox,
+            run_task_outbox,
+            task_outbox_ddl,
+            task_outbox_row,
             ToolCapabilityCeiling,
         )
     )
@@ -2038,3 +2051,91 @@ def test_long_running_event_retry_example_settles_successfully(capsys):
         assert deliveries == [("one", {"message": "hello"})]
 
     asyncio.run(scenario())
+
+
+def test_lost_worker_outbox_guide_example_queues_committed_rows_only(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import contextlib
+    import sqlite3
+
+    from cayu import CayuApp
+    from cayu.storage.sqlite import SQLiteTaskStore
+    from cayu.tasks import TaskQuery, TaskStatus, complete_managed_task
+
+    assert main(["guide", "lost-worker#queue-a-task-with-your-own-rows"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## Queue a task with your own rows\n")
+    for name in (
+        'task_outbox_ddl("task_outbox", dialect="sqlite")',
+        "task_outbox_row",
+        "SQLiteTaskOutbox",
+        "PostgresTaskOutbox",
+        "run_task_outbox",
+    ):
+        assert name in section, name
+
+    snippet = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert snippet is not None
+    namespace: dict[str, Any] = {}
+    exec(compile(snippet.group(1), "lost-worker-outbox-example", "exec"), namespace)
+
+    path = tmp_path / "app.db"
+    namespace["init_db"](path)
+
+    committed_id = namespace["admit_invoice"](path, "inv-1")
+
+    rolled_back_id: str | None = None
+    with (
+        contextlib.closing(sqlite3.connect(path)) as conn,
+        pytest.raises(RuntimeError, match="abort before commit"),
+        conn,
+    ):
+        rolled_back_id = namespace["record_invoice"](conn, "inv-2")
+        raise RuntimeError("abort before commit")
+    assert rolled_back_id is not None
+
+    async def scenario() -> None:
+        store = SQLiteTaskStore(path)
+        app = CayuApp(task_store=store, enable_logging=False)
+        stop = asyncio.Event()
+        handled: list[str] = []
+
+        async def handle_task(app: CayuApp, task: Any, worker_id: str) -> None:
+            try:
+                handled.append(task.id)
+                await complete_managed_task(
+                    app.task_store,
+                    task,
+                    worker_id,
+                    {"invoice": task.input["invoice"]},
+                )
+            finally:
+                stop.set()
+
+        try:
+            await asyncio.wait_for(
+                namespace["run_worker_with_outbox"](
+                    app, path, handle_task, worker_id="jobs-1", stop=stop
+                ),
+                timeout=15,
+            )
+            tasks = await store.list_tasks(TaskQuery())
+            assert len(tasks) == 1
+            [task] = tasks
+            assert task.id == committed_id
+            assert task.type == "review"
+            assert task.restartable is True
+            assert task.input == {"invoice": "inv-1"}
+            assert task.status is TaskStatus.COMPLETED
+            assert task.result == {"invoice": "inv-1"}
+            assert await store.load_task(rolled_back_id) is None
+            assert handled == [committed_id]
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT id FROM invoices ORDER BY id").fetchall() == [("inv-1",)]
+        assert conn.execute("SELECT id FROM task_outbox").fetchall() == []

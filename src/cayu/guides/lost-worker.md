@@ -234,6 +234,88 @@ that finished.
 A restart clears `task.started_at`, and the next attempt sets its own. To show when
 the whole run began, read `task.first_started_at or task.started_at`.
 
+## Queue a task with your own rows
+
+`app.create_task` and `create_task_once` commit on the task store's own
+connection, so they cannot join your database transaction. When handling an
+event means writing rows of your own (an event id, a job row or items) and
+queueing a task for them, a crash between the two commits either loses the task
+or leaves a task for rows that rolled back.
+
+Queue the task through an outbox table in your database instead. Create the
+table with `task_outbox_ddl`, write `task_outbox_row(TaskCreate(...))` in the
+same transaction as your rows, and run `run_task_outbox` beside the worker to
+drain queued rows into `app.task_store`:
+
+```python
+import asyncio
+import contextlib
+import sqlite3
+from pathlib import Path
+
+from cayu.tasks import TaskCreate, run_task_worker
+from cayu.tasks.outbox import (
+    SQLiteTaskOutbox,
+    run_task_outbox,
+    task_outbox_ddl,
+    task_outbox_row,
+)
+
+
+def init_db(path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS invoices (id TEXT PRIMARY KEY)")
+        conn.execute(task_outbox_ddl("task_outbox", dialect="sqlite"))
+
+
+def record_invoice(conn: sqlite3.Connection, invoice_id: str) -> str:
+    row = task_outbox_row(
+        TaskCreate(type="review", restartable=True, input={"invoice": invoice_id})
+    )
+    conn.execute("INSERT INTO invoices (id) VALUES (?)", (invoice_id,))
+    conn.execute(
+        "INSERT INTO task_outbox (id, request_json) VALUES (:id, :request_json)",
+        row,
+    )
+    return row["id"]
+
+
+def admit_invoice(path: Path, invoice_id: str) -> str:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        return record_invoice(conn, invoice_id)
+
+
+async def run_worker_with_outbox(
+    app,
+    path: Path,
+    handle_task,
+    *,
+    worker_id: str,
+    stop: asyncio.Event | None = None,
+) -> None:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(run_task_outbox(app.task_store, SQLiteTaskOutbox(path), stop=stop))
+        group.create_task(
+            run_task_worker(app, app.task_store, handle_task, worker_id=worker_id, stop=stop)
+        )
+```
+
+`task_outbox_row` assigns a `task_id` when the request has none and uses it as
+the outbox row's `id`. Your transaction commits the request and your rows
+together. `run_task_outbox` drains committed requests in write order. If it
+stops after creating a task but before removing the row, the next drain skips
+creation as long as the task still exists. If the store refuses a request
+(for example, because its parent is missing), the drain logs the refusal and
+removes the row without creating a task. Call
+`await drain_task_outbox(app.task_store, outbox)` to run one pass on demand.
+
+For PostgreSQL, create the table with
+`task_outbox_ddl("app.task_outbox", dialect="postgresql")` and pass
+`PostgresTaskOutbox(dsn, table="app.task_outbox")` to `run_task_outbox`.
+For an unqualified `"task_outbox"` table, use `PostgresTaskOutbox(dsn)`.
+Implement `TaskOutbox` for another database. See
+`cayu guide docs/triggering-runs#queue-a-task-with-the-applications-own-rows`.
+
 ## Hand the task over on a deploy
 
 On Cayu Cloud a worker run with `--until-idle` finishes on the release it started from,
