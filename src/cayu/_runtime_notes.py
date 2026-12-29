@@ -18,10 +18,17 @@ def with_runtime_note(message: Message, text: str) -> Message:
     return Message(role=message.role, content=(note, *message.content))
 
 
+def runtime_note_of(message: Message) -> str | None:
+    if message.role is not MessageRole.USER or not begins_with_runtime_note(message.content):
+        return None
+    note = message.content[0]
+    return note.text if type(note) is TextPart else None
+
+
 def without_runtime_note(message: Message) -> Message:
     """What the caller sent. A message of one part is theirs, whatever it says."""
 
-    if message.role is not MessageRole.USER or not begins_with_runtime_note(message.content):
+    if runtime_note_of(message) is None:
         return message
     return Message(role=message.role, content=message.content[1:])
 

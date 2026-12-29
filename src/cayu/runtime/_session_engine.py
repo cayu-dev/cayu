@@ -5188,7 +5188,7 @@ class SessionEngine(BeforeStopPolicies):
                 )
             if request.messages and not continuing_recovery_boundary:
                 claimed_checkpoint = await self._tool_round_executor.invocation.held_calls.tell(
-                    claimed_checkpoint, interaction_source_messages
+                    loaded_session, claimed_checkpoint, interaction_source_messages
                 )
             if (
                 required_foreground_terminal is not None

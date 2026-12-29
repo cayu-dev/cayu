@@ -175,8 +175,8 @@ Snowflake tools and those of connector packages say so; its file, command and em
 - The next `app.resume(...)` with a message tells the model how each call ended that it was told
   waits: it ran, failed, or was denied, expired or closed. That is a note at the start of the
   message, once. It doesn't hold what the tool returned, because the conversation doesn't have the
-  taint labels of that. Give the agent a tool that reads what it needs. A fork that copies the
-  checkpoint is told too. One that doesn't, and the successor of a rollover, are not.
+  taint labels of that. Give the agent a tool that reads what it needs. A fork and the
+  successor of a rollover are told too, each once, if their own access lets them read the call.
 - If the model makes the same call again while one waits, it gets the same id and nobody is asked
   twice. The same goes for one that was approved and hasn't finished. Once it ran, failed or was
   denied, the same call asks again. A request whose time to answer is over, or that this build of

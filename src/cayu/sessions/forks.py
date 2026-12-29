@@ -1222,16 +1222,28 @@ def _prepare_profiled_fork_checkpoint_result(
     *,
     supports_model_failover: bool,
     fork: Session,
-    transcript_cursor: int,
+    transcript: Sequence[Message],
     relationship: SessionForkProfileRelationship,
     source_checkpoint_present: bool,
     copied_checkpoint: Mapping[str, Any] | None,
     source_configuration: InvocationConfiguration | None,
 ) -> dict[str, Any] | None:
-    """Validate copied state and initialize the child's own routing origin and settings."""
+    """Validate copied state and initialize the child's own routing origin and settings.
 
+    A fork that copies no checkpoint still gets the held calls that it believes to wait, so that
+    a later turn tells it how they ended (``cayu.runtime._held_tool_call_outcomes``).
+    """
+
+    from cayu.runtime._held_tool_call_outcomes import UNTOLD_CHECKPOINT_KEY, untold_in_transcript
+
+    untold: dict[str, str] = {}
     if not relationship.copy_checkpoint:
-        if copied_checkpoint is not None:
+        if copied_checkpoint is None:
+            untold = untold_in_transcript(transcript)
+        else:
+            # The rollover carries them beside the seed, which has only the summary.
+            copied_checkpoint = dict(copied_checkpoint)
+            untold = copied_checkpoint.pop(UNTOLD_CHECKPOINT_KEY, {})
             # The one state such a fork may start with is a rollover's seed, which
             # its metadata names by digest.
             if not is_successor_seed(fork, copied_checkpoint):
@@ -1265,6 +1277,10 @@ def _prepare_profiled_fork_checkpoint_result(
         checkpoint = {} if checkpoint is None else checkpoint
         checkpoint[CHECKPOINT_SCHEMA_VERSION_KEY] = CURRENT_CHECKPOINT_SCHEMA_VERSION
         checkpoint[INVOCATION_CONFIGURATION_CHECKPOINT_KEY] = configuration.model_dump(mode="json")
+    if untold:
+        checkpoint = {} if checkpoint is None else checkpoint
+        checkpoint.setdefault(CHECKPOINT_SCHEMA_VERSION_KEY, CURRENT_CHECKPOINT_SCHEMA_VERSION)
+        checkpoint[UNTOLD_CHECKPOINT_KEY] = untold
     binding = relationship.selected_profile.model_failover
     if binding is None:
         return checkpoint
@@ -1283,7 +1299,7 @@ def _prepare_profiled_fork_checkpoint_result(
         candidate_index=index,
         origin_id=relationship.request_sha256,
         source_run_epoch=0,
-        source_transcript_cursor=transcript_cursor,
+        source_transcript_cursor=len(transcript),
         projection_cursor=0,
     )
     updated = {} if checkpoint is None else checkpoint

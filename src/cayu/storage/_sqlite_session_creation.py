@@ -702,7 +702,7 @@ async def create_fork(
                 copied_checkpoint = _prepare_profiled_fork_checkpoint_result(
                     supports_model_failover=supports_model_failover(),
                     fork=fork,
-                    transcript_cursor=len(copied_messages),
+                    transcript=copied_messages,
                     relationship=profile_relationship,
                     source_checkpoint_present=source_checkpoint_present,
                     copied_checkpoint=copied_checkpoint,

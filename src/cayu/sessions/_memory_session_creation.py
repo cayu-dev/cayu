@@ -871,7 +871,7 @@ async def create_fork(
             copied_checkpoint = session_fork_rules._prepare_profiled_fork_checkpoint_result(
                 supports_model_failover=state.supports_model_failover_stage_protocol(),
                 fork=fork,
-                transcript_cursor=len(copied_transcript),
+                transcript=copied_transcript,
                 relationship=profile_relationship,
                 source_checkpoint_present=source_checkpoint_present,
                 copied_checkpoint=copied_checkpoint,

@@ -30,12 +30,14 @@ limits, and the taint labels the call was held for.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from cayu._resource_access_errors import ResourceAccessDenied
 from cayu._runtime_notes import with_runtime_note
 from cayu._validation import canonical_durable_json_bytes
 from cayu.approvals._recorded_decision import closed_approval_decision
@@ -46,6 +48,7 @@ from cayu.budgets.base import BudgetLimit, inherited_causal_budget_limits
 from cayu.deadlines import leave_enclosing_deadlines
 from cayu.events import Event, EventType
 from cayu.messages import Message, MessageRole
+from cayu.resource_access import effective_bounds
 from cayu.runtime._approval_support import pending_approval_expired
 from cayu.runtime._held_tool_call_outcomes import remember_told, tell_outcomes
 from cayu.runtime._held_tool_call_stop import (
@@ -542,7 +545,9 @@ class HeldToolCalls:
             return None
         return _told(call)
 
-    async def tell(self, checkpoint: dict[str, Any], messages: list[Message]) -> dict[str, Any]:
+    async def tell(
+        self, session: Session, checkpoint: dict[str, Any], messages: list[Message]
+    ) -> dict[str, Any]:
         """Begin the turn's last message of the user with how held calls ended.
 
         Returns the checkpoint that admits the turn, without the calls that the note tells.
@@ -551,30 +556,42 @@ class HeldToolCalls:
         users = [index for index, each in enumerate(messages) if each.role is MessageRole.USER]
         if not users:
             return checkpoint
-        note, checkpoint = await tell_outcomes(checkpoint, self.outcomes)
+        note, checkpoint = await tell_outcomes(checkpoint, partial(self.outcomes, session))
         if note is not None:
             messages[users[-1]] = with_runtime_note(messages[users[-1]], note)
         return checkpoint
 
-    async def outcomes(self, untold: Mapping[str, str]) -> dict[str, str]:
+    async def outcomes(self, session: Session, untold: Mapping[str, str]) -> dict[str, str | None]:
         """How each of these ended, in the words of its result, by the proposal's ID.
 
-        A call that can still run, or be asked about again, isn't in it.
+        A call that can still run, or be asked about again, isn't in it. ``session`` may go on
+        from the one that held the call, for somebody else. What its own access doesn't let it
+        read is None at once, as a deleted one is, so not even whether the call ended is learned.
         """
 
-        ended: dict[str, str] = {}
+        ended: dict[str, str | None] = {}
+        may_read = await self._reads_of(session)
         for session_id in untold:
-            call = await read_held_call(self._app, session_id)
+            held = await self._app.session_store.load(session_id)
+            readable = held is not None and may_read(held.labels)
+            call = await read_held_call(self._app, session_id) if readable else None
             if call is None:
-                ended[session_id] = (
-                    f"The request to approve this call, {session_id}, was deleted, so whether it "
-                    "ran isn't known."
-                )
+                ended[session_id] = None
             elif call.standing in {HeldCallStanding.SETTLED, HeldCallStanding.LAPSED}:
                 told = _told(call).reason
                 assert told is not None
                 ended[session_id] = told
         return ended
+
+    async def _reads_of(self, session: Session) -> Callable[[Mapping[str, str]], bool]:
+        binding = session.invocation.resource_access
+        if binding is None:
+            return lambda labels: True
+        try:
+            bounds = await effective_bounds(binding, self._app.resource_access_policy)
+        except ResourceAccessDenied:
+            return lambda labels: False
+        return bounds.matches
 
     async def _read_stopped(self, session_id: str) -> HeldCall | None:
         call = await read_held_call(self._app, session_id)

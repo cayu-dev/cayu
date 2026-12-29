@@ -118,6 +118,7 @@ from cayu.runtime._fork_source_snapshot import (
     fork_source_checkpoint_sha256,
     strip_source_owned_fork_checkpoint_state,
 )
+from cayu.runtime._held_tool_call_outcomes import carry_untold
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -2305,7 +2306,7 @@ class SessionFork:
             if seed is not None:
                 seed.require_source(current_source)
                 require_rollover_checkpoint(current_source, source_checkpoint, seed)
-                return seed.checkpoint()
+                return carry_untold(source_checkpoint, seed.checkpoint())
             if not request.copy_checkpoint:
                 # Nothing is copied, so a pending approval stays with the source.
                 return None

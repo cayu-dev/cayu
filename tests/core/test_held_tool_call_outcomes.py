@@ -101,7 +101,7 @@ async def untold(app: CayuApp) -> dict:
         ("denied", "a person denied this call"),
         ("expired", "nobody approved this call in time"),
         ("closed", "was closed"),
-        ("deleted", "was deleted"),
+        ("deleted", "can't be seen"),
     ],
 )
 def test_the_next_turn_says_once_how_a_held_call_ended(became, how) -> None:

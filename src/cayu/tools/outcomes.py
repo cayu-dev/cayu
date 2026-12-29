@@ -42,14 +42,19 @@ def tool_call_held(payload: Mapping[str, Any]) -> bool:
 def tool_result_held(structured: Mapping[str, Any] | None) -> bool:
     """``tool_call_held`` for a reader that has only the result's ``structured`` part."""
 
+    told = held_in_result(structured)
+    return told is not None and told[1] in STATUSES_STILL_HELD
+
+
+def held_in_result(structured: Mapping[str, Any] | None) -> tuple[str, object] | None:
+    """The session a result says its call was held in, and the status it names."""
+
     if structured is None or structured.get("decision") != "deny":
-        return False
+        return None
     metadata = structured.get("metadata")
-    return (
-        type(metadata) is dict
-        and type(metadata.get(HELD_TOOL_CALL_KEY)) is str
-        and metadata.get(HELD_TOOL_CALL_STATUS_KEY) in STATUSES_STILL_HELD
-    )
+    if type(metadata) is not dict or type(name := metadata.get(HELD_TOOL_CALL_KEY)) is not str:
+        return None
+    return name, metadata.get(HELD_TOOL_CALL_STATUS_KEY)
 
 
 def held_tool_call_ran(payload: Mapping[str, Any]) -> bool:
