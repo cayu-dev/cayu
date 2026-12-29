@@ -1526,7 +1526,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
         for snippet in re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
         if not re.match(r"# [a-z_/]+\.py\n", snippet)
     ]
-    assert len(snippets) == 20
+    assert len(snippets) == 22
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)
@@ -3349,3 +3349,299 @@ def test_lost_worker_webhook_job_guide_example_handles_duplicates_loss_and_cance
             await app.aclose()
 
     asyncio.run(case_cancel_during_first_post())
+
+
+def test_long_running_weekly_report_and_slack_post_once_guides(capsys) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cayu import CayuApp
+    from cayu.connectors.slack.testing import FakeSlack
+    from cayu.tasks import (
+        InMemoryTaskStepStore,
+        InMemoryTaskStore,
+        TaskCreate,
+        TaskQuery,
+        TaskRecurrence,
+        TaskSeries,
+        TaskStatus,
+        TaskStepUnresolved,
+        reconcile_abandoned_tasks,
+        run_task_worker,
+        series_task_handler,
+        task_steps,
+    )
+
+    # 1. durable-service-tools#post-to-slack-once resolves and runs against FakeSlack.
+    assert main(["guide", "durable-service-tools#post-to-slack-once"]) == 0
+    slack_section = capsys.readouterr().out
+    assert slack_section.startswith("## Post to Slack once")
+    assert "post_once" in slack_section
+    assert "find_post" in slack_section
+    slack_snippets = re.findall(r"```python\n(.*?)```", slack_section, re.DOTALL)
+    assert len(slack_snippets) == 1
+    slack_ns: dict[str, Any] = {}
+    exec(compile(slack_snippets[0], "durable-service-tools#post-to-slack-once", "exec"), slack_ns)
+
+    async def case_durable_service_slack_post_once() -> None:
+        fake = FakeSlack()
+        channel = fake.add_channel("digests")
+        alerts = fake.add_channel("alerts")
+        step_store = InMemoryTaskStepStore()
+        steps = task_steps(step_store, "digest-2026-12-21")
+        ts1 = await slack_ns["post_slack_digest"](
+            fake.client(), steps, channel.id, "2026-12-21", "Daily digest"
+        )
+        ts2 = await slack_ns["post_slack_digest"](
+            fake.client(), steps, channel.id, "2026-12-21", "Daily digest"
+        )
+        assert ts1 == ts2 == fake.posts[0].ts
+        # A second channel or day on the same steps object uses its own step key and still posts.
+        ts_other_channel = await slack_ns["post_slack_digest"](
+            fake.client(), steps, alerts.id, "2026-12-21", "Daily digest"
+        )
+        ts_next_day = await slack_ns["post_slack_digest"](
+            fake.client(), steps, channel.id, "2026-12-22", "Next day digest"
+        )
+        assert ts_other_channel == fake.posts[1].ts and ts_other_channel != ts1
+        assert ts_next_day == fake.posts[2].ts
+        assert len(fake.posts) == 3
+        assert not fake.unanswered
+
+    asyncio.run(case_durable_service_slack_post_once())
+
+    # 2. long-running#send-a-scheduled-report-once runs end-to-end against FakeSlack.
+    assert main(["guide", "long-running#send-a-scheduled-report-once"]) == 0
+    report_section = capsys.readouterr().out
+    assert report_section.startswith("## Send a scheduled report once")
+    assert "cayu guide durable-service-tools#post-to-slack-once" in report_section
+    assert "cayu guide durable-service-tools#write-to-github-once" in report_section
+    assert "cayu guide lost-worker#claim-an-effect-with-act_once" in report_section
+    assert "propose_tool_call_once" in report_section
+    report_snippets = re.findall(r"```python\n(.*?)```", report_section, re.DOTALL)
+    assert len(report_snippets) == 2
+    ns: dict[str, Any] = {}
+    for snippet in report_snippets:
+        exec(compile(snippet, "long-running#send-a-scheduled-report-once", "exec"), ns)
+
+    # 2a. Worker lost after Slack accepted the post and before act_once saved the step result.
+    async def case_lost_worker_after_slack_post() -> None:
+        class SimulatedWorkerCrash(BaseException):
+            pass
+
+        class CrashBeforeSlackStepSave(InMemoryTaskStepStore):
+            def __init__(self, target_step: str) -> None:
+                super().__init__()
+                self.target_step = target_step
+                self.crashed = False
+
+            async def save_step(self, task_id: str, step: str, result: Any) -> Any:
+                if step == self.target_step and not self.crashed:
+                    self.crashed = True
+                    raise SimulatedWorkerCrash("worker lost after Slack post")
+                return await super().save_step(task_id, step, result)
+
+        fake = FakeSlack()
+        channel = fake.add_channel("reports")
+        # Monday 2026-12-21 09:00 America/New_York == 14:00 UTC (ISO week 2026-W52).
+        now = [datetime(2026, 12, 21, 14, 0, tzinfo=UTC)]
+        task_store = InMemoryTaskStore(clock=lambda: now[0], ownership_clock=lambda: now[0])
+        step_store = CrashBeforeSlackStepSave(f"slack:{channel.id}")
+        app = CayuApp(task_store=task_store, task_step_store=step_store, enable_logging=False)
+        build_calls = 0
+
+        async def build_report(week: str) -> str:
+            nonlocal build_calls
+            build_calls += 1
+            return f"Weekly report for {week}"
+
+        handler = ns["make_weekly_report_handler"](fake.client(), build_report)
+        wrapped = series_task_handler(app.task_store, handler)
+        try:
+            saved = await app.task_store.save_task_series(
+                ns["weekly_report_series"](channel.id, start_at=now[0])
+            )
+            assert saved.next_task_id is not None
+            claimed = await app.task_store.claim_task(
+                "worker-1", TaskQuery(type="weekly-report"), lease_seconds=5
+            )
+            assert claimed is not None and claimed.id == saved.next_task_id
+            assert claimed.lease_expires_at is not None
+            await app.task_store.mark_claimed_task_execution_started(
+                claimed.id, "worker-1", claimed.lease_expires_at
+            )
+            with pytest.raises(SimulatedWorkerCrash):
+                await wrapped(app, claimed, "worker-1")
+
+            # Slack received the post, the claim is stored, and the step result is not saved yet.
+            assert len(fake.posts) == 1
+            steps = task_steps(step_store, "weekly-report-2026-W52")
+            assert await steps.claim(f"slack:{channel.id}") is not None
+            assert await steps.load(f"slack:{channel.id}") is None
+
+            # Lease expires, expired claims are fenced, and a replacement worker restarts the task.
+            now[0] += timedelta(seconds=30)
+            await app.task_store.reclaim_expired()
+            restarted = await reconcile_abandoned_tasks(
+                app.task_store,
+                live_worker_ids=set(),
+                validator_id="test.registry",
+                validator_version="1",
+                settlement="restart",
+            )
+            assert [task.id for task in restarted] == [claimed.id]
+            await run_task_worker(
+                app,
+                app.task_store,
+                wrapped,
+                worker_id="worker-2",
+                query=TaskQuery(type="weekly-report"),
+                max_tasks=1,
+            )
+            finished = await app.task_store.load_task(claimed.id)
+            assert finished is not None
+            assert finished.status is TaskStatus.COMPLETED
+            assert finished.restart_count == 1
+            assert finished.result == {
+                "week": "2026-W52",
+                "channel_id": channel.id,
+                "ts": fake.posts[0].ts,
+            }
+            # find_post reconciled the claim without posting a second message.
+            assert len(fake.posts) == 1
+            post_calls = [call for call in fake.requests if call.api_method == "chat.postMessage"]
+            assert len(post_calls) == 1
+            assert build_calls == 1
+            assert not fake.unanswered
+
+            # When Slack doesn't show a claimed post, the probe raises LookupError -> TaskStepUnresolved.
+            other_channel = fake.add_channel("reports-empty")
+            unposted_task = await app.create_task(
+                TaskCreate(
+                    type="weekly-report",
+                    concurrency_key="weekly-report",
+                    restartable=True,
+                    input={"channel_id": other_channel.id},
+                )
+            )
+            unposted_week = ns["report_week"](unposted_task)
+            unresolved_steps = task_steps(step_store, f"weekly-report-{unposted_week}")
+            await unresolved_steps.begin(f"slack:{other_channel.id}")
+            with pytest.raises(TaskStepUnresolved) as exc_info:
+                await handler(app, unposted_task, "worker-2")
+            assert isinstance(exc_info.value.__cause__, LookupError)
+            assert len(fake.posts) == 1
+            assert not fake.unanswered
+        finally:
+            await app.aclose()
+
+    asyncio.run(case_lost_worker_after_slack_post())
+
+    # 2b. Scheduled run and "run now" in the same week share concurrency_key and post once.
+    async def case_scheduled_and_run_now_same_week() -> None:
+        from zoneinfo import ZoneInfo
+
+        fake = FakeSlack()
+        channel = fake.add_channel("reports")
+        ny = ZoneInfo("America/New_York")
+        now = [datetime.now(UTC)]
+        task_store = InMemoryTaskStore(clock=lambda: now[0], ownership_clock=lambda: now[0])
+        step_store = InMemoryTaskStepStore()
+        app = CayuApp(task_store=task_store, task_step_store=step_store, enable_logging=False)
+        active = 0
+        max_active = 0
+
+        async def build_report(week: str) -> str:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.02)
+                return f"Weekly report for {week}"
+            finally:
+                active -= 1
+
+        handler = ns["make_weekly_report_handler"](fake.client(), build_report)
+        wrapped = series_task_handler(app.task_store, handler)
+        try:
+            # Trigger "run now" and schedule Monday 09:00 America/New_York of that same ISO week.
+            manual_task = await ns["run_weekly_report_now"](app, channel.id)
+            expected_week = ns["report_week"](manual_task)
+            created_ny = manual_task.created_at.astimezone(ny)
+            monday_date = created_ny.date() - timedelta(days=created_ny.weekday())
+            monday = datetime(
+                monday_date.year, monday_date.month, monday_date.day, 9, 0, tzinfo=ny
+            ).astimezone(UTC)
+            # Saving an updated series with requeue=True replaces a future occurrence queued under
+            # an older template (missing concurrency_key, restartable, and channel_id).
+            now[0] = monday - timedelta(hours=1)
+            older = await app.task_store.save_task_series(
+                TaskSeries(
+                    series_id="weekly-report",
+                    recurrence=TaskRecurrence(
+                        cron="0 9 * * MON", timezone="America/New_York", start_at=monday
+                    ),
+                    task=TaskCreate(type="weekly-report", input={"team": "orders"}),
+                )
+            )
+            assert older.next_task_id is not None
+            saved = await app.task_store.save_task_series(
+                ns["weekly_report_series"](channel.id, start_at=monday), requeue=True
+            )
+            assert saved.next_task_id is not None and saved.next_task_id != older.next_task_id
+            withdrawn = await app.task_store.load_task(older.next_task_id)
+            assert withdrawn is not None and withdrawn.status is TaskStatus.CANCELLED
+            assert withdrawn.error is not None
+            assert withdrawn.error["code"] == "task_series_occurrence_withdrawn"
+            scheduled_task = await app.task_store.load_task(saved.next_task_id)
+            assert scheduled_task is not None
+            assert scheduled_task.restartable is True
+            assert scheduled_task.input == {"channel_id": channel.id}
+            assert ns["report_week"](scheduled_task) == expected_week
+
+            # Both tasks are due at Monday + 10 s (within misfire grace) in the same ISO week.
+            now[0] = monday + timedelta(seconds=10)
+
+            assert manual_task.id != scheduled_task.id
+            assert scheduled_task.concurrency_key == manual_task.concurrency_key == "weekly-report"
+
+            # While one task holds the concurrency_key, a second worker cannot claim the other.
+            held = await app.task_store.claim_task(
+                "probe-worker", TaskQuery(type="weekly-report"), lease_seconds=5
+            )
+            assert held is not None
+            blocked = await app.task_store.claim_task(
+                "other-worker", TaskQuery(type="weekly-report"), lease_seconds=5
+            )
+            assert blocked is None
+            await app.task_store.release_task(
+                held.id, "probe-worker", claim_generation=held.claim_generation
+            )
+
+            # Run both tasks through one worker with concurrency=2: they serialize and post once.
+            await run_task_worker(
+                app,
+                app.task_store,
+                wrapped,
+                worker_id="weekly-reports",
+                query=TaskQuery(type="weekly-report"),
+                concurrency=2,
+                max_tasks=2,
+            )
+            done_scheduled = await app.task_store.load_task(scheduled_task.id)
+            done_manual = await app.task_store.load_task(manual_task.id)
+            assert done_scheduled is not None and done_scheduled.status is TaskStatus.COMPLETED
+            assert done_manual is not None and done_manual.status is TaskStatus.COMPLETED
+            assert max_active == 1
+            assert len(fake.posts) == 1
+            expected = {
+                "week": expected_week,
+                "channel_id": channel.id,
+                "ts": fake.posts[0].ts,
+            }
+            assert done_scheduled.result == expected
+            assert done_manual.result == expected
+            assert not fake.unanswered
+        finally:
+            await app.aclose()
+
+    asyncio.run(case_scheduled_and_run_now_same_week())

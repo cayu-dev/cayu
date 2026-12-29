@@ -752,6 +752,142 @@ The task store records each run's status and result and the next one queued. Do
 not keep a "last ran at" or run-history table of your own. Deep guide:
 `cayu guide docs/task-scheduling#recurring-series`.
 
+## Send a scheduled report once
+
+A scheduled run and a "run now" action are two separate tasks. Run both through
+one handler wrapped in `series_task_handler` (which passes non-series tasks
+through unchanged), and give both the same `concurrency_key` — on the series'
+`TaskCreate` template as well as on the "run now" task — so they never run at
+the same time:
+
+```python
+from datetime import UTC, datetime
+
+from cayu.tasks import (
+    TaskCreate,
+    TaskQuery,
+    TaskRecurrence,
+    TaskSeries,
+    run_task_worker,
+    series_task_handler,
+)
+
+
+def weekly_report_series(channel_id, *, start_at=None):
+    return TaskSeries(
+        series_id="weekly-report",
+        recurrence=TaskRecurrence(
+            cron="0 9 * * MON",
+            timezone="America/New_York",
+            start_at=start_at or datetime.now(UTC),
+        ),
+        task=TaskCreate(
+            type="weekly-report",
+            concurrency_key="weekly-report",
+            restartable=True,
+            input={"channel_id": channel_id},
+        ),
+    )
+
+
+async def run_weekly_report_now(app, channel_id):
+    return await app.create_task(
+        TaskCreate(
+            type="weekly-report",
+            concurrency_key="weekly-report",
+            restartable=True,
+            input={"channel_id": channel_id},
+        )
+    )
+
+
+async def serve_weekly_reports(app, channel_id, report_handler, *, stop=None):
+    await app.task_store.save_task_series(weekly_report_series(channel_id), requeue=True)
+    await run_task_worker(
+        app,
+        app.task_store,
+        series_task_handler(app.task_store, report_handler),
+        worker_id="weekly-reports",
+        query=TaskQuery(type="weekly-report"),
+        stop=stop,
+    )
+```
+
+Passing `requeue=True` replaces a future queued occurrence when the series'
+task template or timetable changes (for example, adding `concurrency_key`,
+`restartable=True`, or a new `channel_id`); `reconcile_task_series` does the
+same for a configured list of series. An occurrence that is already due,
+claimed, or running finishes as it is: pass `withdraw_due=True` (with
+`requeue=True`) to drop a due unclaimed occurrence whose time left the
+timetable, or run `cayu task series skip ID` to drop an already-due occurrence
+by hand.
+
+`task_steps(app.task_step_store, task)` keys steps by `task.id`, so a scheduled
+run and a "run now" task in the same week would each claim their own step and
+post twice. Key the steps by the report's week instead: derive the week from
+`task_occurrence(task)` for a scheduled occurrence, and from `task.created_at`
+for a "run now" task (which has no occurrence), so a rerun after a restart
+computes the exact same week. Claim the send with
+`task_steps(app.task_step_store, f"weekly-report-{week}").act_once(f"slack:{channel_id}", ...)`
+(`cayu guide lost-worker#claim-an-effect-with-act_once`). The shared
+`concurrency_key` keeps the two tasks serialized, because a claim's probe may
+decide whether an effect happened only when no other run can still be acting.
+
+Send the message through `slack.post_once`, with `slack.find_post` as the
+`reconcile` probe (`cayu guide durable-service-tools#post-to-slack-once`). If a
+worker is lost after Slack accepted the post and before `act_once` saves the
+step result, the rerun finds the message by its metadata key and saves its `ts`
+without posting a second message. When Slack doesn't show the post, the probe
+raises `LookupError`, leaving the claim for a person (`TaskStepUnresolved`),
+because Slack can't prove that a message wasn't posted:
+
+```python
+from zoneinfo import ZoneInfo
+
+from cayu.connectors import slack
+from cayu.tasks import complete_managed_task, task_occurrence, task_steps
+
+
+def report_week(task, *, timezone="America/New_York"):
+    occurrence = task_occurrence(task)
+    at = occurrence[1] if occurrence is not None else task.created_at
+    year, week, _ = at.astimezone(ZoneInfo(timezone)).isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def make_weekly_report_handler(slack_client, build_report, *, timezone="America/New_York"):
+    async def handle_weekly_report(app, task, worker_id):
+        channel_id = task.input["channel_id"]
+        week = report_week(task, timezone=timezone)
+        key = f"acme-reports/weekly-report/{week}"
+        steps = task_steps(app.task_step_store, f"weekly-report-{week}")
+        text = await steps.run("build-report", lambda: build_report(week))
+
+        async def send(claim):
+            return (await slack.post_once(slack_client, channel_id, text, key=key)).ts
+
+        async def find_sent(claim):
+            found = await slack.find_post(slack_client, channel_id, key)
+            if found is None:
+                raise LookupError("Slack doesn't show the post")
+            return found.ts
+
+        ts = await steps.act_once(f"slack:{channel_id}", send, reconcile=find_sent)
+        await complete_managed_task(
+            app.task_store, task, worker_id, {"week": week, "channel_id": channel_id, "ts": ts}
+        )
+
+    return handle_weekly_report
+```
+
+A GitHub comment goes through `comment_once` instead
+(`cayu guide durable-service-tools#write-to-github-once`). A finding that needs
+a person's approval before acting goes through `app.propose_tool_call_once(...)`
+([Approval without a model turn](#approval-without-a-model-turn)) with the
+evidence's digest in the `subject`, so a denial stands until the evidence
+changes; keep denials across deleted sessions with `DenialMemory`
+([Remember what a person denied](#remember-what-a-person-denied)).
+
 ## Event retry policy
 
 Choose the event's completion contract before setting timeouts. A service that

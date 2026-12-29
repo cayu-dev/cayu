@@ -224,6 +224,52 @@ The marker on GitHub is the record that the write happened. Do not keep
 "sending" or "sent" rows for a comment or an issue. See
 `cayu guide docs/connector-toolkits#write-once`.
 
+## Post to Slack once
+
+Application code that posts a digest or a report to Slack from work that can
+restart doesn't need a "sent" table either. `cayu.connectors.slack.post_once`
+carries a digest of your key in Slack message metadata and checks the channel's
+history before it posts. When a second message would be worse than none, claim
+the post in a task step with `act_once` and look it up with `find_post`:
+
+```python
+from cayu.connectors import slack
+
+
+async def post_slack_digest(client: slack.SlackClient, steps, channel_id, day, text):
+    key = f"acme-digest/{day}"
+
+    async def send(claim):
+        return (await slack.post_once(client, channel_id, text, key=key)).ts
+
+    async def find_sent(claim):
+        found = await slack.find_post(client, channel_id, key)
+        if found is None:
+            raise LookupError("Slack doesn't show the post")  # stays claimed, for a person
+        return found.ts
+
+    return await steps.act_once(f"post-digest:{channel_id}:{day}", send, reconcile=find_sent)
+```
+
+`post_once(client, channel, text, key=...)` looks among what the slot's own bot
+posted for a message carrying `key`'s digest, and returns a `PostedOnce` whose
+`outcome` is `found`, `updated` (with `update=True` and changed content), or
+`created`. For a message with replies, `post_thread_once(client, channel, text,
+replies, key=...)` posts and updates the parent and each reply in place. Pass a
+channel ID when you have one so Slack's channel list isn't read on every call,
+and start `key` with the application's name because applications sharing one
+Slack connection post as the same bot.
+
+Slack can't prove that a message was never posted: `None` from `find_post` means
+only that Slack doesn't show it (or someone deleted it). Raising `LookupError`
+in the probe leaves the claim for a person (`TaskStepUnresolved`), while
+returning `TASK_STEP_NOT_DONE` posts again. Two callers posting the same key at
+once can both find nothing and both post, so give a key to one task at a time
+(for example with a shared `concurrency_key`; see
+`cayu guide long-running#send-a-scheduled-report-once`). Test against
+`cayu.connectors.slack.testing.FakeSlack` without Slack or the network. See
+`cayu guide docs/connector-toolkits#post-once`.
+
 ## Reading admission errors
 
 `app.run` creates a new session. For an ordinary next conversational turn:
