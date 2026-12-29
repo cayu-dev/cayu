@@ -143,7 +143,9 @@ with `EgressDestinationDeniedError` (including on redirects), and connects only
 to the addresses it checked. `PublicHttpTransport` decides addresses only; it
 leaves timeouts, response size, and the number of redirects to the application.
 See `cayu guide docs/web-fetch#an-applications-own-requests` for bounded
-streaming across redirects.
+streaming across redirects. For a site audit that records every redirect hop,
+status, header, body hash and failure reason, use `fetch_hops` from
+`cayu.egress`.
 
 To convert a fetched response to plain text (and optionally resolved links) the
 way `WebFetchTool` does, pass its body to `web_page_text` from `cayu.tools`

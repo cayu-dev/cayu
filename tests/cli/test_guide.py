@@ -715,6 +715,7 @@ def test_public_pages_reference_example_refuses_loopback_without_network(capsys)
     assert main(["guide", "tool-effects#fetch-public-pages-with-webfetchtool"]) == 0
     tool_effects = " ".join(capsys.readouterr().out.split())
     assert "When your own code fetches" in tool_effects
+    assert "`fetch_hops`" in tool_effects
     assert "cayu guide references#public-pages" in tool_effects
 
     assert main(["guide", "references#public-pages"]) == 0
@@ -723,6 +724,7 @@ def test_public_pages_reference_example_refuses_loopback_without_network(capsys)
     normalized = " ".join(section.split())
     assert "`WebFetchTool()`" in section
     assert "`PublicHttpTransport`" in section
+    assert "`fetch_hops`" in section
     assert "timeouts, response size, and the number of redirects" in normalized
 
     example = re.search(r"```python\n(.*?)```", section, re.DOTALL)

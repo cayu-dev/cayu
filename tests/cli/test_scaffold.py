@@ -3465,6 +3465,7 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
         ("cayu.tools", "WebFetchTool"),
         ("cayu.tools", "WebFetchHttpTransport"),
         ("cayu.egress", "PublicHttpTransport"),
+        ("cayu.egress", "fetch_hops"),
         ("cayu.tools", "terminal_payload_limit"),
         ("cayu.connectors.github", "comment_once"),
         ("cayu.connectors.github", "file_issue_once"),
@@ -3511,6 +3512,7 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
     ]
     assert "`cayu.tools.WebFetchTool`" in web_page_row
     assert "`cayu.egress.PublicHttpTransport`" in web_page_row
+    assert "`cayu.egress.fetch_hops`" in web_page_row
 
 
 def _fake_cayu_checkout(root: Path, *, version: str = "9.9.0") -> Path:

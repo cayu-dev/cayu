@@ -1388,6 +1388,10 @@
           "PodNetworkProxyExposure",
           "VpcTaskProxyExposure"
         ],
+        "cayu.egress.public_fetch": [
+          "FetchedHop",
+          "fetch_hops"
+        ],
         "cayu.egress.public_http": [
           "PublicHttpTransport"
         ],

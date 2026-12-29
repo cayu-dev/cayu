@@ -692,11 +692,13 @@ or a hosted adapter; see
 Do not write a second fetch tool beside it; one without admission lets a model
 read the deployment's own network.
 
-When your own code fetches public pages (a scheduled scan, a package index, or a
-site audit that records every hop's status, headers, type and body), give your
-HTTPX client `cayu.egress.PublicHttpTransport`. It makes the same address check
-part of opening each connection and leaves statuses, types and bodies to you;
-pass the response body to `web_page_text` from `cayu.tools` to get the same
+When your own code fetches public pages (a scheduled scan or a package index),
+give your HTTPX client `cayu.egress.PublicHttpTransport`. For a site audit that
+records every hop's status, headers, redirect target, body hash and why a chain
+ended, use `fetch_hops` from `cayu.egress`, which runs over
+`PublicHttpTransport` by default. `PublicHttpTransport` makes the same address
+check part of opening each connection and leaves statuses, types and bodies to
+you; pass the response body to `web_page_text` from `cayu.tools` to get the same
 plain text `WebFetchTool` extracts, without a default byte bound or the tool's
 `<untrusted_web_content>` lines. See `cayu guide references#public-pages` and
 `cayu guide docs/web-fetch#an-applications-own-requests`.

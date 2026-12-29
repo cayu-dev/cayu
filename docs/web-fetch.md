@@ -302,42 +302,50 @@ boundaries instead.
 
 ## An application's own requests
 
-`WebFetchTool` returns text to a model. Application code that needs the raw
-responses, such as a site audit that records every hop, gives its own HTTPX client
-`PublicHttpTransport`:
+`WebFetchTool` returns text to a model. Application code that audits a site and
+needs every hop's status, headers, redirect target, body hash and failure reason
+can call `fetch_hops` from `cayu.egress`, which runs over `PublicHttpTransport`
+by default:
 
 ```python
-import httpx
+from contextlib import aclosing
 
-from cayu.egress import PublicHttpTransport
+from cayu.egress import FetchedHop, fetch_hops
 
 
-async def audit(url: str, *, max_hops: int, max_bytes: int) -> list[dict]:
-    hops = []
-    async with httpx.AsyncClient(transport=PublicHttpTransport()) as client:
-        request = client.build_request("GET", url, headers={"Accept-Encoding": "identity"})
-        while request is not None and len(hops) < max_hops:
-            response = await client.send(request, stream=True)
-            body = bytearray()
-            try:
-                # As sent: decompressing first could use far more memory than max_bytes.
-                async for chunk in response.aiter_raw():
-                    body.extend(chunk[: max_bytes - len(body)])
-                    if len(body) >= max_bytes:
-                        break
-            finally:
-                await response.aclose()
-            hops.append(
-                {
-                    "url": str(request.url),
-                    "status": response.status_code,
-                    "headers": response.headers.multi_items(),
-                    "body": bytes(body),
-                }
-            )
-            request = response.next_request
+async def audit(
+    url: str,
+    *,
+    max_hops: int,
+    keep_bytes: int = 65_536,
+    max_body_bytes: int | None = None,
+) -> list[FetchedHop]:
+    hops: list[FetchedHop] = []
+    async with aclosing(
+        fetch_hops(
+            url,
+            keep_bytes=keep_bytes,
+            max_body_bytes=max_body_bytes,
+        )
+    ) as stream:
+        async for hop in stream:
+            hops.append(hop)
+            if len(hops) >= max_hops:
+                break
     return hops
 ```
+
+Each `FetchedHop` is yielded as soon as that hop finishes and before the next
+connection is opened, with `body_bytes`, `body_sha256` (when the body was read
+to its end) and the first `keep_bytes` bytes measured as sent, before
+decompression. A chain that ends badly ends with a hop carrying `error`
+(`destination_denied`, `connect_failed`, `timeout`, `connection_lost` or
+`invalid_redirect`) instead of raising. There is no built-in redirect limit, so
+a redirect loop continues until the caller stops; leaving `max_body_bytes=None`
+reads each hop's whole body from an untrusted site, which means unbounded time
+and traffic (though not memory, since only `keep_bytes` are kept). Application
+code that needs other HTTP methods or its own HTTPX client can pass
+`PublicHttpTransport` directly to `httpx.AsyncClient(transport=PublicHttpTransport())`.
 
 Every status, header, content type and body reaches the caller. Opening a
 connection resolves the host once, refuses it (`EgressDestinationDeniedError`)

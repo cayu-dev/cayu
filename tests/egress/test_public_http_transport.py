@@ -12,7 +12,12 @@ import httpcore
 import httpx
 import pytest
 
-from cayu.egress import EgressDestinationDeniedError, PublicHttpTransport, public_http
+from cayu.egress import (
+    EgressDestinationDeniedError,
+    PublicHttpTransport,
+    public_fetch,
+    public_http,
+)
 
 PUBLIC = "93.184.216.34"
 PUBLIC_V6 = "2606:2800:220:1:248:1893:25c8:1946"
@@ -252,14 +257,20 @@ def test_the_documented_audit_bounds_compressed_bodies_and_keeps_repeated_header
     _resolver(monkeypatch, {"example.com": [[PUBLIC], [PUBLIC]]})
     namespace: dict = {}
     exec(source.group(1), namespace)
-    namespace["PublicHttpTransport"] = lambda: _transport(network)
+    monkeypatch.setattr(public_fetch, "PublicHttpTransport", lambda: _transport(network))
     first, second = asyncio.run(
-        namespace["audit"]("http://example.com/", max_hops=3, max_bytes=100)
+        namespace["audit"]("http://example.com/", max_hops=3, keep_bytes=100, max_body_bytes=100)
     )
-    assert (first["status"], first["body"]) == (302, b"go")
-    assert [value for name, value in first["headers"] if name == "set-cookie"] == ["a=1", "b=2"]
+    assert (first.status, first.body, first.body_complete) == (302, b"go", True)
+    assert [value for name, value in first.headers if name == "set-cookie"] == ["a=1", "b=2"]
     # The bytes as sent: nothing was decompressed to apply the limit.
-    assert (second["status"], second["body"]) == (200, compressed[:100])
+    assert (second.status, second.body, second.body_bytes, second.body_complete) == (
+        200,
+        compressed[:100],
+        100,
+        False,
+    )
+    assert second.body_sha256 is None
 
 
 def test_the_documented_audit_refuses_a_redirect_to_a_private_address(monkeypatch) -> None:
@@ -271,9 +282,16 @@ def test_the_documented_audit_refuses_a_redirect_to_a_private_address(monkeypatc
     _resolver(monkeypatch, {"example.com": [[PUBLIC]], "internal.example": [["::ffff:10.0.0.1"]]})
     namespace: dict = {}
     exec(source.group(1), namespace)
-    namespace["PublicHttpTransport"] = lambda: _transport(network)
-    with pytest.raises(EgressDestinationDeniedError):
-        asyncio.run(namespace["audit"]("http://example.com/", max_hops=3, max_bytes=100))
+    monkeypatch.setattr(public_fetch, "PublicHttpTransport", lambda: _transport(network))
+    first, second = asyncio.run(
+        namespace["audit"]("http://example.com/", max_hops=3, keep_bytes=100, max_body_bytes=100)
+    )
+    assert (first.status, first.next_url, first.error) == (302, "http://internal.example/", None)
+    assert (second.status, second.url, second.error) == (
+        None,
+        "http://internal.example/",
+        "destination_denied",
+    )
     assert network.connected == [(PUBLIC, 80)]
 
 
