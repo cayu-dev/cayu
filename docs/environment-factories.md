@@ -1997,13 +1997,17 @@ durable record is what cleans it up instead:
   the binding can no longer describe it after finalize (Docker coding removes
   its container); then, unless the factory proves it gone, it reconnects to
   the allocation and discards it, as recovery does, and keeps the record as
-  an orphan if that disposal fails or can't be confirmed. A resumed run that
-  can't reconnect to a kept allocation starts a fresh one, and work that
-  existed only in the old one is lost; the old one stays owned as an orphan,
-  so recovery or a hand release can dispose of it. A resumed owner never
-  claims an orphan. With a store that ends with the process, nothing could
-  resume the run, so the release disposes of everything as for any other
-  outcome.
+  an orphan if that disposal fails or can't be confirmed. If reconnecting to a
+  kept allocation fails transiently (a retryable provider, network or timeout
+  failure, or what the factory's `is_reconnect_error_retryable(request, error)`
+  hook classifies as retryable), the resume fails and keeps the record so a
+  later retry can reconnect to the same allocation. A lasting reconnect failure
+  (such as a binding that disposed of the allocation without disposal proof)
+  starts a fresh one, and work that existed only in the old one is lost; the
+  old one stays owned as an orphan, so recovery or a hand release can dispose
+  of it. A resumed owner never claims an orphan. With a store that ends with
+  the process, nothing could resume the run, so the release disposes of
+  everything as for any other outcome.
 - An owner that crashed and is never resumed keeps its allocation, since
   nothing ends it. Resume a workflow run and let it finish, or release the
   allocation by hand (see "Releasing a crashed run's allocation by hand"
@@ -2427,11 +2431,12 @@ How it recovers and fences:
   MicroVM (`allocation_scope="parent"` or `"causal_budget"`): a crashed run
   reconnects to it when it resumes, and recovery reaps it once the run has
   ended. An interrupted run's shared MicroVM is suspended and kept, with its
-  record, for the run to resume; a resume that can't reconnect to it starts a
-  fresh one and leaves the old one as an orphan for cleanup. Only a workflow
-  run can own a shared MicroVM, because termination goes through durable
-  finalization and an agent session publishes its success before its scope is
-  released.
+  record, for the run to resume; a transient control-plane or sidecar failure
+  during reconnect refuses the resume and keeps the record for a retry, while
+  a lasting failure starts a fresh one and leaves the old one as an orphan
+  for cleanup. Only a workflow run can own a shared MicroVM, because
+  termination goes through durable finalization and an agent session publishes
+  its success before its scope is released.
 - The binding suspends the MicroVM when a session is interrupted and
   terminates it for any other outcome, returning only after the control plane
   reports `SUSPENDED` or `TERMINATED`. `is_allocation_disposed` is True only

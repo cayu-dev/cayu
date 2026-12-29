@@ -810,3 +810,296 @@ def test_a_resumed_allocation_isnt_orphaned_by_a_later_transient_reconnect_failu
     assert kept["allocation_session_id"] == resumed["allocation_session_id"]
     assert orphans == {}
     assert world.model.created_ids() == [microvm]
+
+
+class _BotocoreStyleError(Exception):
+    def __init__(self, code: str, *, status: int = 400) -> None:
+        super().__init__(code)
+        self.response = {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        }
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        pytest.param(
+            lambda: __import__(
+                "cayu.runners.aws_lambda_microvm", fromlist=["LambdaMicroVMEndpointTransientError"]
+            ).LambdaMicroVMEndpointTransientError("sidecar briefly unreachable"),
+            id="endpoint-transient",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "cayu.runners.aws_lambda_microvm", fromlist=["LambdaMicroVMEndpointThrottled"]
+            ).LambdaMicroVMEndpointThrottled("sidecar throttled"),
+            id="endpoint-throttled",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "cayu.runners.aws_lambda_microvm", fromlist=["LambdaMicroVMLifecycleInProgress"]
+            ).LambdaMicroVMLifecycleInProgress("microvm suspending"),
+            id="lifecycle-in-progress",
+        ),
+        pytest.param(
+            lambda: _BotocoreStyleError("ThrottlingException", status=429),
+            id="control-plane-throttling",
+        ),
+        pytest.param(
+            lambda: BaseExceptionGroup(
+                "Lambda MicroVM attachment failed.",
+                [
+                    __import__(
+                        "cayu.runners.aws_lambda_microvm",
+                        fromlist=["LambdaMicroVMEndpointTransientError"],
+                    ).LambdaMicroVMEndpointTransientError("sidecar timeout"),
+                    RuntimeError("cleanup failed"),
+                ],
+            ),
+            id="exception-group-with-transient-primary",
+        ),
+    ],
+)
+def test_a_transient_reconnect_error_keeps_a_kept_shared_allocation_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_error
+) -> None:
+    from cayu.environments.aws_lambda_microvm import LambdaMicroVMEnvironmentFactory
+
+    world = LambdaWorld(tmp_path)
+    create = LambdaMicroVMEnvironmentFactory.create
+    outage = [True]
+
+    async def briefly_unavailable(self, request):
+        if outage[0] and request.operation is EnvironmentFactoryOperation.RECONNECT:
+            raise make_error()
+        return await create(self, request)
+
+    async def scenario():
+        try:
+            interrupted = await _interrupt_after_plan(world)
+            monkeypatch.setattr(LambdaMicroVMEnvironmentFactory, "create", briefly_unavailable)
+            failing = world.app(
+                call("read_plan"),
+                done(),
+                agents={"planner": [WritePlan()], "solver": [_ReadPlan()]},
+            )
+            with pytest.raises(Exception):
+                async for _ in _PlanThenSolve(failing, solve=True).run("run-interrupted"):
+                    pass
+            after_outage = (
+                await failing._runtime_session_store.load_checkpoint("run-interrupted") or {}
+            )
+            outage[0] = False
+            resumed = world.app(
+                call("read_plan"),
+                done(),
+                agents={"planner": [WritePlan()], "solver": [_ReadPlan()]},
+            )
+            async for _ in _PlanThenSolve(resumed, solve=True).run("run-interrupted"):
+                pass
+            finished = await resumed._runtime_session_store.load_checkpoint("run-interrupted") or {}
+            return interrupted, after_outage, finished
+        finally:
+            await world.close()
+
+    interrupted, after_outage, finished = asyncio.run(scenario())
+    (microvm,) = world.model.created_ids()
+    (kept_before,) = _checkpoint_records(interrupted)[0].values()
+    records_after, orphans_after = _checkpoint_records(after_outage)
+    (kept_after,) = records_after.values()
+    assert kept_after["allocation_session_id"] == kept_before["allocation_session_id"]
+    assert kept_after["kept_for_resume"] is True
+    assert orphans_after == {}
+    assert world.state(microvm) == "TERMINATED"
+    assert _checkpoint_records(finished) == ({}, {})
+
+
+def test_a_transient_reconnect_error_during_completion_release_keeps_a_kept_shared_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When all steps were journaled before interruption, ctx.completed() retries instead of orphaning."""
+
+    from cayu.environments.aws_lambda_microvm import LambdaMicroVMEnvironmentFactory
+    from cayu.runners.aws_lambda_microvm import LambdaMicroVMEndpointTransientError
+
+    class _PlanThenComplete(WorkflowBase):
+        spec = WorkflowSpec(name="plan-then-complete")
+
+        def __init__(self, app, *, complete: bool) -> None:
+            super().__init__(app)
+            self._complete = complete
+
+        async def run(self, session_id: str):
+            ctx = self.context(session_id)
+            yield await ctx.start()
+            await step(ctx, agent="planner", step_id="plan", prompt="plan", run_options=_SHARED)
+            if self._complete:
+                yield await ctx.completed()
+
+    world = LambdaWorld(tmp_path)
+    create = LambdaMicroVMEnvironmentFactory.create
+    outage = [True]
+
+    async def briefly_unavailable(self, request):
+        if outage[0] and request.operation is EnvironmentFactoryOperation.RECONNECT:
+            raise LambdaMicroVMEndpointTransientError("sidecar briefly unreachable")
+        return await create(self, request)
+
+    async def scenario():
+        try:
+            first = world.app(call("write_plan"), done(), agents={"planner": [WritePlan()]})
+            async for _ in _PlanThenComplete(first, complete=False).run("run-complete-retry"):
+                pass
+            await first._environment_lifecycle.shared_allocations.end_owner(
+                "run-complete-retry", outcome="interrupted"
+            )
+            monkeypatch.setattr(LambdaMicroVMEnvironmentFactory, "create", briefly_unavailable)
+            failing = world.app(done(), agents={"planner": [WritePlan()]})
+            with pytest.raises(Exception):
+                async for _ in _PlanThenComplete(failing, complete=True).run("run-complete-retry"):
+                    pass
+            after_outage = (
+                await failing._runtime_session_store.load_checkpoint("run-complete-retry") or {}
+            )
+            outage[0] = False
+            finishing = world.app(done(), agents={"planner": [WritePlan()]})
+            async for _ in _PlanThenComplete(finishing, complete=True).run("run-complete-retry"):
+                pass
+            finished = (
+                await finishing._runtime_session_store.load_checkpoint("run-complete-retry") or {}
+            )
+            return after_outage, finished
+        finally:
+            await world.close()
+
+    after_outage, finished = asyncio.run(scenario())
+    (microvm,) = world.model.created_ids()
+    records_after, orphans_after = _checkpoint_records(after_outage)
+    (kept,) = records_after.values()
+    assert kept["kept_for_resume"] is True
+    assert orphans_after == {}
+    assert world.state(microvm) == "TERMINATED"
+    assert _checkpoint_records(finished) == ({}, {})
+
+
+def test_a_post_reconnect_store_failure_preserves_and_keeps_a_kept_shared_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store error after factory.create(RECONNECT) succeeds never orphans the live MicroVM."""
+
+    from cayu.environments.aws_lambda_microvm import LambdaMicroVMEnvironmentFactory
+    from cayu.environments.factory import EnvironmentFactoryReleaseAction
+    from cayu.runtime._shared_allocation_records import SharedAllocationRecords
+
+    world = LambdaWorld(tmp_path)
+    original_create = LambdaMicroVMEnvironmentFactory.create
+    original_update = SharedAllocationRecords.update
+    release_actions: list[EnvironmentFactoryReleaseAction] = []
+    fail_update = [True]
+
+    async def spy_create(self, request):
+        result = await original_create(self, request)
+        if request.operation is not EnvironmentFactoryOperation.RECONNECT:
+            return result
+        inner_release = result.release
+
+        async def spy_release(action: EnvironmentFactoryReleaseAction) -> None:
+            release_actions.append(action)
+            if inner_release is not None:
+                await inner_release(action)
+
+        from dataclasses import replace
+
+        return replace(result, release=spy_release)
+
+    async def failing_update(self, record_id, current, **changes):
+        if fail_update[0] and changes.get("kept_for_resume") is False:
+            fail_update[0] = False
+            raise RuntimeError("store write interrupted after reconnect")
+        return await original_update(self, record_id, current, **changes)
+
+    async def scenario():
+        try:
+            interrupted = await _interrupt_after_plan(world)
+            monkeypatch.setattr(LambdaMicroVMEnvironmentFactory, "create", spy_create)
+            monkeypatch.setattr(SharedAllocationRecords, "update", failing_update)
+            failing = world.app(
+                call("read_plan"),
+                done(),
+                agents={"planner": [WritePlan()], "solver": [_ReadPlan()]},
+            )
+            with pytest.raises(Exception):
+                async for _ in _PlanThenSolve(failing, solve=True).run("run-interrupted"):
+                    pass
+            after_failure = (
+                await failing._runtime_session_store.load_checkpoint("run-interrupted") or {}
+            )
+            resumed = world.app(
+                call("read_plan"),
+                done(),
+                agents={"planner": [WritePlan()], "solver": [_ReadPlan()]},
+            )
+            async for _ in _PlanThenSolve(resumed, solve=True).run("run-interrupted"):
+                pass
+            finished = await resumed._runtime_session_store.load_checkpoint("run-interrupted") or {}
+            return interrupted, after_failure, finished
+        finally:
+            await world.close()
+
+    interrupted, after_failure, finished = asyncio.run(scenario())
+    (microvm,) = world.model.created_ids()
+    (kept_before,) = _checkpoint_records(interrupted)[0].values()
+    records_after, orphans_after = _checkpoint_records(after_failure)
+    (kept_after,) = records_after.values()
+    assert release_actions == [EnvironmentFactoryReleaseAction.PRESERVE]
+    assert kept_after["allocation_session_id"] == kept_before["allocation_session_id"]
+    assert kept_after["kept_for_resume"] is True
+    assert orphans_after == {}
+    assert world.state(microvm) == "TERMINATED"
+    assert _checkpoint_records(finished) == ({}, {})
+
+
+def test_a_disposed_kept_shared_allocation_checks_disposal_once_and_replaces_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cayu.environments.aws_lambda_microvm import LambdaMicroVMEnvironmentFactory
+
+    world = LambdaWorld(tmp_path)
+    create = LambdaMicroVMEnvironmentFactory.create
+    disposal_checks = [0]
+
+    async def gone_reconnect(self, request):
+        if request.operation is EnvironmentFactoryOperation.RECONNECT:
+            raise RuntimeError("microvm already gone")
+        return await create(self, request)
+
+    async def proven_gone(self, request):
+        disposal_checks[0] += 1
+        return True
+
+    async def scenario():
+        try:
+            await _interrupt_after_plan(world)
+            monkeypatch.setattr(LambdaMicroVMEnvironmentFactory, "create", gone_reconnect)
+            monkeypatch.setattr(
+                LambdaMicroVMEnvironmentFactory, "is_allocation_disposed", proven_gone
+            )
+            app = world.app(
+                call("read_plan"),
+                done(),
+                agents={"planner": [WritePlan()], "solver": [_ReadPlan()]},
+            )
+            async for _ in _PlanThenSolve(app, solve=True).run("run-interrupted"):
+                pass
+            return await app._runtime_session_store.load_checkpoint("run-interrupted") or {}
+        finally:
+            await world.close()
+
+    finished = asyncio.run(scenario())
+    first, second = world.model.created_ids()
+    assert disposal_checks[0] == 1
+    assert world.state(second) == "TERMINATED"
+    assert first != second
+    # Proven disposed allocations are replaced cleanly with no orphan left behind.
+    assert _checkpoint_records(finished) == ({}, {})

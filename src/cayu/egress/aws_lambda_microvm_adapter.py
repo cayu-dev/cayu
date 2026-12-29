@@ -76,6 +76,7 @@ from cayu.runners._lambda_microvm_allocation import (
 from cayu.runners.aws_lambda_microvm import (
     LambdaMicroVMEndpointTransport,
     _control_client,
+    _is_lambda_reconnect_error_retryable,
     lambda_microvm_run_options,
     read_microvm_state,
 )
@@ -835,6 +836,9 @@ class LambdaMicroVMEgressAdapter(SandboxEgressAdapter):
         finally:
             await close_control_client(control_client, owns_client)
         return state in {"TERMINATED", None}
+
+    def is_reconnect_error_retryable(self, error: BaseException) -> bool | None:
+        return _is_lambda_reconnect_error_retryable(error)
 
     async def finalize_runner(
         self,

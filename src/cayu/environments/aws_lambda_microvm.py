@@ -78,6 +78,7 @@ from cayu.runners.aws_lambda_microvm import (
     LambdaMicroVMProtocolError,
     LambdaMicroVMRunner,
     _control_client,
+    _is_lambda_reconnect_error_retryable,
     lambda_microvm_run_options,
     read_microvm_state,
     terminate_microvm_confirmed,
@@ -541,6 +542,14 @@ class LambdaMicroVMEnvironmentFactory(EnvironmentFactory):
         finally:
             await close_control_client(control_client, owns_client)
         return state in {"TERMINATED", None}
+
+    def is_reconnect_error_retryable(
+        self,
+        request: EnvironmentFactoryRequest,
+        error: BaseException,
+    ) -> bool | None:
+        del request
+        return _is_lambda_reconnect_error_retryable(error)
 
     async def recover_finalization_disposal(
         self,

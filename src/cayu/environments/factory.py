@@ -1009,6 +1009,24 @@ class EnvironmentFactory(ABC):
         del request
         return False
 
+    def is_reconnect_error_retryable(
+        self,
+        request: EnvironmentFactoryRequest,
+        error: BaseException,
+    ) -> bool | None:
+        """Classify whether a failed RECONNECT on a kept allocation should be retried.
+
+        Return ``True`` for a transient provider, transport or lock failure so
+        the runtime refuses the attempt and keeps the allocation record for a
+        retry. Return ``False`` for a lasting failure (such as an allocation
+        whose binding disposed of it without disposal proof) so a kept
+        allocation can be replaced. Return ``None`` (the default) to let the
+        runtime classify the error from its built-in transient error rules.
+        Wrappers must forward this hook.
+        """
+        del request, error
+        return None
+
     async def discard_unreachable_allocation(
         self,
         request: EnvironmentFactoryRequest,

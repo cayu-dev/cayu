@@ -985,6 +985,16 @@ class SandboxEgressAdapter(ABC):
         del reconnect_metadata
         return False
 
+    def is_reconnect_error_retryable(self, error: BaseException) -> bool | None:
+        """Classify whether a failed RECONNECT error is temporary and worth retrying.
+
+        Return ``True`` for a transient provider or transport failure, ``False``
+        for a lasting failure, or ``None`` (the default) to defer to the
+        runtime's built-in transient error rules.
+        """
+        del error
+        return None
+
     def reconnect_metadata(self, runner: Runner) -> dict[str, Any]:
         """Return durable identity required to reattach to ``runner``."""
         return {}

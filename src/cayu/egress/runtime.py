@@ -1414,6 +1414,15 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
             return False
         return await adapter.is_allocation_disposed(adapter.validate_reconnect_metadata(identity))
 
+    def is_reconnect_error_retryable(
+        self,
+        request: EnvironmentFactoryRequest,
+        error: BaseException,
+    ) -> bool | None:
+        del request
+        adapter = self._adapter or self._resolve_adapter(None)
+        return adapter.is_reconnect_error_retryable(error)
+
     async def create(self, request: EnvironmentFactoryRequest) -> EnvironmentFactoryResult:
         return await self._create(request, allocation=None)
 

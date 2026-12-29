@@ -215,6 +215,7 @@ class DeferredMaterialization:
         self._admission: MaterializationAdmission | None = None
         self._dispose_unmaterialized = dispose_unmaterialized
         self._finalized = False
+        self._runner_materialized = False
         self.runner = DeferredRunner(
             self,
             default_cwd=default_cwd,
@@ -230,6 +231,10 @@ class DeferredMaterialization:
     @property
     def is_materialized(self) -> bool:
         return self._state is not None
+
+    @property
+    def _materializer_succeeded(self) -> bool:
+        return self._runner_materialized
 
     @property
     def materialized_runner(self) -> Runner | None:
@@ -318,6 +323,7 @@ class DeferredMaterialization:
                     runner, binding = await self._materialize(mode)
                     if not isinstance(runner, Runner) or isinstance(runner, DeferredRunner):
                         raise TypeError("Deferred materialization must return a concrete Runner.")
+                    self._runner_materialized = True
                     if mode == "use" and run_admission and self._admission is not None:
                         # Live admission before copy-in, so a refused runner never
                         # receives workspace content or runs the triggering call.
@@ -953,6 +959,7 @@ class DeferredWorkspaceBinding(WorkspaceBinding):
             raise ValueError("Deferred binding recovery state has an unsupported format.")
         # Recovery must reach the exact resource that holds unpublished output.
         live, binding = await self._deferred._materialize("recover")
+        self._deferred._runner_materialized = True
         if binding is None:
             raise RuntimeError("Deferred recovery requires the factory's real binding.")
         inner_bound = await binding._recover_completion_finalization(

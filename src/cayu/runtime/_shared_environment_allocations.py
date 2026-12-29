@@ -51,10 +51,19 @@ import asyncio
 import contextlib
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+import httpx
+
+from cayu._exception_groups import exception_cause, exception_group_children
+from cayu.egress.errors import (
+    DockerEgressReconnectError,
+    EgressReconnectNotFoundError,
+    InvalidEgressReconnectMetadataError,
+    UnsupportedEgressReconnectError,
+)
 from cayu.environments._cleanup_handoff import keep_cleanup_owners
 from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments._finalization_disposal import finalization_disposal_checkpoint
@@ -83,6 +92,13 @@ from cayu.environments.process_ownership import current_process_local_owner
 from cayu.environments.shared_allocations import (
     AllocationSharingScope,
     allocation_sharing_scope,
+)
+from cayu.runners._sidecar_transport import (
+    SidecarEndpointTransientError,
+    SidecarEndpointUnauthorized,
+    SidecarLifecycleInProgress,
+    SidecarOwnershipUnverified,
+    SidecarProtocolError,
 )
 from cayu.runtime._copy_back_claim import start_apart_from_session
 from cayu.runtime._shared_allocation_intents import SharedAllocationIntentContext
@@ -1263,32 +1279,50 @@ class SharedEnvironmentAllocations:
                 operation=EnvironmentFactoryOperation.RECONNECT,
                 reconnect_metadata=record.reconnect_metadata,
             )
+            result: EnvironmentFactoryResult | None = None
+            bound: BoundWorkspace | None = None
             try:
-                result = await factory.create(reconnect)
-                _require_result(result)
+                created = await factory.create(reconnect)
+                _require_result(created)
+                result = created
                 # A deferred factory's RECONNECT only rebuilds a placeholder; it
                 # finds a missing resource when the binding recovers, here. So a
-                # failed adoption gets the same disposal check as a failed
-                # reconnect.
-                return await self._adopt_reconnected(
-                    key,
-                    factory,
-                    result,
-                    record,
-                    generation,
-                    attempt_id,
-                    bind=create,
-                    workflow_owner=claimant.workflow,
-                )
-            except (SharedAllocationClaimLost, SharedAllocationScopeClosedError):
-                raise
-            except Exception as failure:
+                # failed bind for a deferred factory gets the same disposal and
+                # retryability check as a failed reconnect.
+                if record.state == "live" or create:
+                    bound = await self._bind_and_check(
+                        key,
+                        factory,
+                        result,
+                        allocation_session_id=record.allocation_session_id,
+                        agent_name=record.agent_name,
+                        generation=generation,
+                        recovery_state=record.binding_state if record.state == "live" else None,
+                        workflow_owner=claimant.workflow,
+                    )
+            except BaseException as failure:
+                binding = None if result is None else result.environment.binding
+                if result is None:
+                    reconnect_failed = True
+                elif isinstance(binding, DeferredWorkspaceBinding):
+                    reconnect_failed = not binding.materialization._materializer_succeeded
+                else:
+                    reconnect_failed = factory.deferred_materialization
+                if result is not None:
+                    await _preserve_resources(result, into=failure, background=self._background)
+                if not isinstance(failure, Exception) or isinstance(
+                    failure, (SharedAllocationClaimLost, SharedAllocationScopeClosedError)
+                ):
+                    raise
                 # Another session's claim says nothing about the allocation, which is still there.
-                refused = isinstance(failure, (WorkspaceInUse, WorkspaceChangedSinceLoss))
+                if isinstance(failure, (WorkspaceInUse, WorkspaceChangedSinceLoss)):
+                    raise
+                disposed = await _positively_disposed(factory, reconnect)
                 if (
                     record.kept_for_resume
-                    and not refused
-                    and not await _positively_disposed(factory, reconnect)
+                    and reconnect_failed
+                    and not disposed
+                    and not _is_retryable_reconnect_error(factory, reconnect, failure)
                 ):
                     # An interrupted release left this for the resume, but it
                     # can't be reconnected (its binding may have disposed of it
@@ -1320,9 +1354,9 @@ class SharedEnvironmentAllocations:
                         attempt_id,
                         workflow_owner=claimant.workflow,
                     )
-                if not await _positively_disposed(factory, reconnect):
-                    # The allocation may hold the run's only copy of its work;
-                    # keep the record for a retry.
+                if not disposed:
+                    # The allocation may hold the run's only copy of its work, or
+                    # the reconnect failure is temporary; keep the record for a retry.
                     raise
                 _LOGGER.warning(
                     "The shared allocation of environment %r that workflow run %s "
@@ -1337,6 +1371,15 @@ class SharedEnvironmentAllocations:
                     )
                     return None
                 record = await records.replace_with_fresh(record_id, record)
+            else:
+                return await self._finish_reconnected_adoption(
+                    key,
+                    factory,
+                    result,
+                    bound,
+                    record,
+                    attempt_id,
+                )
         if not create:
             return None
         previous = claim.previous
@@ -1359,38 +1402,20 @@ class SharedEnvironmentAllocations:
             ),
         )
 
-    async def _adopt_reconnected(
+    async def _finish_reconnected_adoption(
         self,
         key: SharedAllocationKey,
         factory: EnvironmentFactory,
         result: EnvironmentFactoryResult,
+        bound: BoundWorkspace | None,
         record: SharedAllocationRecord,
-        generation: int,
         attempt_id: str,
-        *,
-        bind: bool,
-        workflow_owner: bool,
     ) -> _SharedAllocation:
-        """Attach to a reconnected allocation without disposing of it on failure."""
+        """Persist a reconnected allocation's live state without disposing of it on failure."""
 
         records = self._records
         assert records is not None
         binding = result.environment.binding
-        bound: BoundWorkspace | None = None
-        if record.state == "live" or bind:
-            # A live allocation's bound workspace is rebuilt from its recorded
-            # state, so nothing is copied in again. One that was created but
-            # never bound has no work yet, so binding it now copies the source in.
-            bound = await self._bind_and_check(
-                key,
-                factory,
-                result,
-                allocation_session_id=record.allocation_session_id,
-                agent_name=record.agent_name,
-                generation=generation,
-                recovery_state=record.binding_state if record.state == "live" else None,
-                workflow_owner=workflow_owner,
-            )
         try:
             if record.state == "created" and bound is not None and binding is not None:
                 record = await records.update(
@@ -1405,10 +1430,11 @@ class SharedEnvironmentAllocations:
                 # failed reconnect may be all that stands between the run and
                 # newer work in it, so it is kept for a retry again.
                 record = await records.update(key.record_id, record, kept_for_resume=False)
-        except BaseException:
+        except BaseException as failure:
             if bound is not None and binding is not None:
                 with contextlib.suppress(Exception):
                     binding.abandon(bound)
+            await _preserve_resources(result, into=failure, background=self._background)
             raise
         return _SharedAllocation(
             key=key,
@@ -2703,6 +2729,169 @@ def _binding_recovery_state(
         return None
 
 
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 425, 429})
+_BOTOCORE_TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "InternalServerException",
+        "ServiceUnavailableException",
+        "ThrottlingException",
+        "TooManyRequestsException",
+        "RequestTimeout",
+        "RequestTimeoutException",
+        "SlowDown",
+        "PriorRequestNotComplete",
+    }
+)
+_BOTOCORE_TRANSIENT_ERROR_TYPES = frozenset(
+    {
+        "ConnectTimeoutError",
+        "ConnectionClosedError",
+        "EndpointConnectionError",
+        "ReadTimeoutError",
+        "ProxyConnectionError",
+    }
+)
+_DOCKER_EGRESS_TRANSIENT_RECONNECT_CODES = frozenset(
+    {
+        "daemon_unavailable",
+        "state_unavailable",
+        "ownership_conflict",
+        "ownership_uncertain",
+        "control_server_unavailable",
+    }
+)
+
+
+def _is_transient_http_status(status: object) -> bool:
+    return type(status) is int and (status in _TRANSIENT_HTTP_STATUS_CODES or 500 <= status <= 599)
+
+
+def _is_transient_botocore_error(error: BaseException) -> bool | None:
+    if type(error).__name__ in _BOTOCORE_TRANSIENT_ERROR_TYPES:
+        return True
+    try:
+        response = getattr(error, "response", None)
+    except Exception:
+        return None
+    if not isinstance(response, Mapping):
+        return None
+    saw_botocore_shape = False
+    details = response.get("Error")
+    if isinstance(details, Mapping):
+        code = details.get("Code")
+        if type(code) is str:
+            saw_botocore_shape = True
+            if code in _BOTOCORE_TRANSIENT_ERROR_CODES:
+                return True
+    metadata = response.get("ResponseMetadata")
+    if isinstance(metadata, Mapping):
+        status = metadata.get("HTTPStatusCode")
+        if type(status) is int:
+            saw_botocore_shape = True
+            if _is_transient_http_status(status):
+                return True
+    return False if saw_botocore_shape else None
+
+
+def _is_default_retryable_reconnect_error(error: BaseException) -> bool | None:
+    if isinstance(
+        error,
+        (
+            TimeoutError,
+            ConnectionError,
+            SidecarEndpointTransientError,
+            SidecarLifecycleInProgress,
+            SidecarOwnershipUnverified,
+            SidecarEndpointUnauthorized,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+    if isinstance(
+        error,
+        (
+            SidecarProtocolError,
+            EgressReconnectNotFoundError,
+            InvalidEgressReconnectMetadataError,
+            UnsupportedEgressReconnectError,
+        ),
+    ):
+        return False
+    if isinstance(error, httpx.HTTPStatusError):
+        try:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+        except Exception:
+            return None
+        return _is_transient_http_status(status) if type(status) is int else None
+    if isinstance(error, DockerEgressReconnectError):
+        return error.code in _DOCKER_EGRESS_TRANSIENT_RECONNECT_CODES
+    return _is_transient_botocore_error(error)
+
+
+def _factory_reconnect_retryable(
+    factory: EnvironmentFactory,
+    request: EnvironmentFactoryRequest,
+    error: BaseException,
+) -> bool | None:
+    try:
+        decision = factory.is_reconnect_error_retryable(request, error)
+    except Exception:
+        _LOGGER.warning(
+            "Environment factory %r failed while classifying a reconnect error (%s); "
+            "falling back to built-in rules.",
+            request.environment_name,
+            type(error).__name__,
+            exc_info=True,
+        )
+        return None
+    return decision if type(decision) is bool else None
+
+
+def _is_retryable_reconnect_error(
+    factory: EnvironmentFactory,
+    request: EnvironmentFactoryRequest,
+    error: BaseException,
+) -> bool:
+    """Whether a failed RECONNECT on a kept allocation is temporary and should be retried."""
+
+    top_decision = _factory_reconnect_retryable(factory, request, error)
+    if top_decision is not None:
+        return top_decision
+    pending: list[BaseException] = [error]
+    visited: set[int] = set()
+    found_retryable = False
+    while pending:
+        node = pending.pop()
+        identity = id(node)
+        if identity in visited:
+            continue
+        visited.add(identity)
+        decision = None if node is error else _factory_reconnect_retryable(factory, request, node)
+        if decision is None:
+            try:
+                explicit = getattr(node, "retryable", None)
+            except Exception:
+                explicit = None
+            if type(explicit) is bool:
+                decision = explicit
+        if decision is None:
+            decision = _is_default_retryable_reconnect_error(node)
+        if decision is False:
+            return False
+        if decision is True:
+            found_retryable = True
+        cause = exception_cause(node)
+        if cause is not None:
+            pending.append(cause)
+        if isinstance(node, BaseExceptionGroup):
+            children = exception_group_children(node)
+            if children is not None:
+                pending.extend(reversed(children))
+    return found_retryable
+
+
 async def _positively_disposed(
     factory: EnvironmentFactory, request: EnvironmentFactoryRequest
 ) -> bool:
@@ -2712,6 +2901,45 @@ async def _positively_disposed(
         return await factory.is_allocation_disposed(request) is True
     except Exception:
         return False
+
+
+async def _preserve_resources(
+    result: EnvironmentFactoryResult,
+    *,
+    into: BaseException | None = None,
+    background: set[asyncio.Task[None]] | None = None,
+) -> None:
+    """Detach host-side handles of a reconnected result without disposing of the allocation."""
+
+    if result.release is None:
+        return
+    try:
+        await asyncio.wait_for(
+            result.release(EnvironmentFactoryReleaseAction.PRESERVE),
+            timeout=result.release_timeout_s,
+        )
+    except Exception as error:
+        handed_off: list[asyncio.Task[None]] = []
+        keep_cleanup_owners(error, into=handed_off)
+        if into is not None:
+            keep_cleanup_owners(handed_off, into=into)
+        if background is not None:
+            for task in handed_off:
+                if task.done():
+                    continue
+                background.add(task)
+
+                def _retire(completed: asyncio.Task[None]) -> None:
+                    background.discard(completed)
+                    if not completed.cancelled():
+                        completed.exception()
+
+                task.add_done_callback(_retire)
+        _LOGGER.warning(
+            "Preserving host handles of a reconnected shared allocation failed; "
+            "keeping the primary error.",
+            exc_info=True,
+        )
 
 
 async def _await_cleanup_successors(entry: _SharedAllocation) -> None:
@@ -2863,6 +3091,13 @@ class _SharedAllocationFactory(EnvironmentFactory):
         # The shared allocation has no per-session durable intent.
         del request
         return None
+
+    def is_reconnect_error_retryable(
+        self,
+        request: EnvironmentFactoryRequest,
+        error: BaseException,
+    ) -> bool | None:
+        return self._inner.is_reconnect_error_retryable(request, error)
 
     async def create(self, request: EnvironmentFactoryRequest) -> EnvironmentFactoryResult:
         if request.reconnect_metadata:

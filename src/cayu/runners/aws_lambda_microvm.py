@@ -17,6 +17,7 @@ from math import isfinite
 from typing import Any, ClassVar, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
+from cayu._exception_groups import exception_cause
 from cayu._task_wait import (
     CapturedAwaitableOutcome,
     await_shielded_task_outcome,
@@ -2429,6 +2430,35 @@ def _is_transient_control_error(error: BaseException) -> bool:
         _client_error_code(error) in _LAMBDA_TRANSIENT_CONTROL_ERROR_CODES
         or type(error).__name__ in _LAMBDA_TRANSIENT_CONTROL_ERROR_TYPES
     )
+
+
+def _is_lambda_reconnect_error_retryable(error: BaseException) -> bool | None:
+    """Classify one Lambda MicroVM reconnect error without walking causes or groups."""
+
+    if isinstance(error, (LambdaMicroVMProtocolError, LambdaMicroVMAllocationTerminated)):
+        return False
+    if _is_transient_control_error(error):
+        return True
+    if isinstance(error, LambdaMicroVMError):
+        message = str(error)
+        if message.startswith(
+            (
+                "Cannot attach to Lambda MicroVM in state ",
+                "Cannot resume Lambda MicroVM in state ",
+                "Lambda MicroVM entered unexpected state ",
+            )
+        ):
+            return False
+        if message == "A Lambda MicroVM attachment or its cleanup is still pending.":
+            return True
+        if exception_cause(error) is None and message.startswith(
+            (
+                "Lambda MicroVM did not finish suspending within ",
+                "Lambda MicroVM did not become ready within ",
+            )
+        ):
+            return True
+    return None
 
 
 def _boto3_module() -> Any:

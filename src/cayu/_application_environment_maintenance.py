@@ -672,6 +672,16 @@ class _ForeignRecordFactory(EnvironmentFactory):
     def secret_resolution_scope(self) -> Literal["static", "dynamic"]:
         return self._secret_resolution_scope
 
+    def is_reconnect_error_retryable(
+        self,
+        request: EnvironmentFactoryRequest,
+        error: BaseException,
+    ) -> bool | None:
+        del request
+        if isinstance(error, EnvironmentRebuildMismatch):
+            return True
+        return None
+
     async def create(self, request: EnvironmentFactoryRequest) -> EnvironmentFactoryResult:
         del request
         raise EnvironmentRebuildMismatch(self._session_id, self._environment_name)
