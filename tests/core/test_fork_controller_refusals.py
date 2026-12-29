@@ -270,7 +270,8 @@ def test_a_source_with_an_operation_in_progress_answers_409_for_snapshot_and_for
     assert controller_server.calls == []
 
 
-def test_completed_source_with_elapsed_worker_deadline_refuses_before_streaming(monkeypatch):
+async def _elapsed_worker_deadline(monkeypatch, *, status=SessionStatus.COMPLETED):
+    """A host whose ``trunk`` ran under a worker's default deadline that has since passed."""
     from datetime import UTC, datetime, timedelta
 
     import cayu.deadlines as deadlines
@@ -282,18 +283,134 @@ def test_completed_source_with_elapsed_worker_deadline_refuses_before_streaming(
         def now(cls, tz=None):
             return now
 
+    monkeypatch.setattr(deadlines, "datetime", Clock)
+    toolset, controller_server = _controller_toolset()
+    store = InMemorySessionStore()
+    provider = ScriptedProvider([_completed("closed"), _completed("Because accruals moved.")])
+    app, _journal = _host_app(store, provider, toolset=toolset)
+    with deadlines.default_run_deadline(
+        deadlines.ExecutionDeadline.after(60, source="task_worker")
+    ):
+        await _run_trunk(app)
+    if status is not SessionStatus.COMPLETED:
+        await store.update_status("trunk", status)
+    source = await store.load("trunk")
+    assert source.status is status and source.execution_deadline.expires_at is not None
+    now += timedelta(minutes=2)
+    return app, store, controller_server, source
+
+
+@pytest.mark.parametrize("status", [SessionStatus.COMPLETED, SessionStatus.FAILED])
+def test_a_controller_replays_an_ended_source_past_its_worker_deadline(monkeypatch, status):
     async def scenario():
-        nonlocal now
-        toolset, controller_server = _controller_toolset()
-        store = InMemorySessionStore()
-        app, _journal = _host_app(store, ScriptedProvider([_completed("closed")]), toolset=toolset)
-        with deadlines.default_run_deadline(
-            deadlines.ExecutionDeadline.after(60, source="task_worker")
-        ):
-            await _run_trunk(app)
+        app, store, _controller, source = await _elapsed_worker_deadline(monkeypatch, status=status)
+        server = _controller_server(app)
+        body = _fork_request("later", transcript_cursor=1, copy_checkpoint=False)
+        payload = body.model_dump(mode="json")
+        forked = await _http(server, "POST", "/fork-controller/fork", json=payload)
+        assert forked.status_code == 200, forked.text
+        fork = await store.load("later")
+        assert fork.execution_deadline.expires_at is None
+        await _drain(
+            app.fork_controller_access(SUBJECT).resume(
+                ResumeRequest(session_id="later", messages=[Message.text("user", "Why?")])
+            )
+        )
+        assert (await store.load("later")).status is SessionStatus.COMPLETED
+        after = await store.load("trunk")
+        assert (after.metadata, after.status) == (source.metadata, source.status)
+
+    asyncio.run(scenario())
+
+
+def test_a_controller_replays_a_finished_tasks_session_past_its_deadline(monkeypatch):
+    """The session ran in a real worker's handler, whose task has completed."""
+    from datetime import datetime, timedelta
+
+    import cayu.deadlines as deadlines
+    from cayu.tasks import (
+        InMemoryTaskStore,
+        TaskCreate,
+        TaskHandlerOutcome,
+        TaskQuery,
+        run_task_worker,
+    )
+
+    skipped = timedelta()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + skipped
+
+    monkeypatch.setattr(deadlines, "datetime", Clock)
+
+    async def scenario():
+        nonlocal skipped
+        toolset, _controller = _controller_toolset()
+        store, tasks = InMemorySessionStore(), InMemoryTaskStore()
+        provider = ScriptedProvider([_completed("closed"), _completed("Because accruals moved.")])
+        app, _journal = _host_app(store, provider, toolset=toolset, task_store=tasks)
+
+        async def handle(runtime, task, worker_id):
+            await _run_trunk(runtime)
+            return TaskHandlerOutcome.COMPLETED
+
+        await tasks.create_task(TaskCreate(task_id="close", type="close"))
+        assert (
+            await run_task_worker(
+                app,
+                tasks,
+                handle,
+                worker_id="worker",
+                query=TaskQuery(type="close"),
+                max_tasks=1,
+                execution_timeout_s=3600,
+            )
+            == 1
+        )
         source = await store.load("trunk")
         assert source.status is SessionStatus.COMPLETED
-        now += timedelta(minutes=2)
+        assert source.execution_deadline.source == "task_worker"
+        skipped = timedelta(hours=8)
+        controller = app.fork_controller_access(SUBJECT)
+        await _drain(
+            controller.fork(_fork_request("later", transcript_cursor=1, copy_checkpoint=False))
+        )
+        await _drain(
+            controller.resume(
+                ResumeRequest(session_id="later", messages=[Message.text("user", "Why?")])
+            )
+        )
+        assert (await store.load("later")).status is SessionStatus.COMPLETED
+        assert (await store.load("trunk")).metadata == source.metadata
+
+    asyncio.run(scenario())
+
+
+def test_a_controllers_replay_takes_the_time_limit_it_is_made_under(monkeypatch):
+    import cayu.deadlines as deadlines
+
+    async def scenario():
+        app, store, _controller, _source = await _elapsed_worker_deadline(monkeypatch)
+        limit = deadlines.ExecutionDeadline.after(30, source="replay_worker")
+        with deadlines.default_run_deadline(limit):
+            await _drain(
+                app.fork_controller_access(SUBJECT).fork(
+                    _fork_request("later", transcript_cursor=1, copy_checkpoint=False)
+                )
+            )
+        stored = (await store.load("later")).execution_deadline
+        assert (stored.expires_at, stored.source) == (limit.expires_at, "replay_worker")
+
+    asyncio.run(scenario())
+
+
+def test_an_interrupted_source_past_its_deadline_refuses_before_streaming(monkeypatch):
+    async def scenario():
+        app, store, controller_server, source = await _elapsed_worker_deadline(
+            monkeypatch, status=SessionStatus.INTERRUPTED
+        )
         body = _fork_request("later", transcript_cursor=1, copy_checkpoint=False)
         response = await _http(
             _controller_server(app),
@@ -306,7 +423,19 @@ def test_completed_source_with_elapsed_worker_deadline_refuses_before_streaming(
         assert controller_server.calls == []
         return response
 
-    monkeypatch.setattr(deadlines, "datetime", Clock)
-    response = asyncio.run(scenario())
-    detail = _refusal(response, 422, "execution_deadline_expired")
+    detail = _refusal(asyncio.run(scenario()), 422, "execution_deadline_expired")
     assert detail["message"] == "The execution deadline for this operation has expired."
+
+
+def test_an_ordinary_fork_keeps_its_ended_sources_deadline(monkeypatch):
+    from cayu.deadlines import ExecutionDeadlineExceeded
+
+    async def scenario():
+        app, store, _controller, _source = await _elapsed_worker_deadline(monkeypatch)
+        with pytest.raises(ExecutionDeadlineExceeded):
+            await _drain(
+                app.fork_session(ForkSessionRequest(source_session_id="trunk", session_id="later"))
+            )
+        assert await store.load("later") is None
+
+    asyncio.run(scenario())

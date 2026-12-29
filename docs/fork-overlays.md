@@ -299,7 +299,7 @@ session the controller may not read. Anything else unexpected stays a 500.
 | `session_status_conflict` | 422 | The session's status doesn't allow the request, such as a resume of a fork that is still running. |
 | `session_awaiting_settlement` | 409 | The fork waits on an approval, an answer, a wake or a tool call of unknown outcome; resume it once that is settled. |
 | `fork_workspace_unavailable` | 409 | The fork's isolated workspace is gone, so it can't run again; make a new fork. |
-| `execution_deadline_expired` | 422 | The session's execution deadline has passed. |
+| `execution_deadline_expired` | 422 | The session's execution deadline has passed. A fork takes its source's deadline, except a controller's fork of a completed or failed source, which is bounded as a new run and by the controller's caps. |
 | `shutting_down` | 503 | The host is shutting down. |
 | `execution_profile_mismatch` | 409 | The session's execution profile differs from this resume's: the host changed since the session last ran or, for `provider_request_policy`, the resume leaves out the `thinking` or `failover` the session ran with; `changed_component_classes` lists where. |
 | `execution_profile_migration_required` | 409 | The host's policy requires a migration first; `changed_component_classes` lists where. |

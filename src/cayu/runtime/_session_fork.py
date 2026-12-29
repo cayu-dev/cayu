@@ -38,6 +38,7 @@ from cayu.deadlines import (
     ExecutionDeadlineExceeded,
     current_execution_deadline,
     effective_deadline,
+    new_run_execution_deadline,
 )
 from cayu.egress.transitions import require_forkable_egress_authority_transition
 from cayu.environments.rebuild import EnvironmentRebuildRecord
@@ -255,6 +256,8 @@ from cayu.workspaces.revisions import WorkspaceForkLineage, WorkspaceForkLineage
 logger = logging.getLogger(__name__)
 
 _FORKABLE_SESSION_STATUSES = _session_checkpoint_admission._RESUMABLE_SESSION_STATUSES
+# An interrupted session may be waiting for an approval or an answer, so it hasn't ended.
+_ENDED_SESSION_STATUSES = frozenset({SessionStatus.COMPLETED, SessionStatus.FAILED})
 _INTERRUPTED_FORK_WITHOUT_CHECKPOINT_MESSAGE = (
     "Interrupted sessions can be forked without checkpoint state only at a transcript_cursor."
 )
@@ -1433,8 +1436,14 @@ class SessionFork:
             raise
         if seed is not None:
             seed.require_source(source_session)
-        fork_deadline = effective_deadline(
-            current_execution_deadline(), source_session.execution_deadline
+        # A controller's fork of a session that ended replays it apart from the
+        # work that session did, so the time that work had doesn't bound it: it is
+        # bounded as a new run is, and by the controller's caps. Every other fork
+        # may carry on its source's work and never outlives it.
+        fork_deadline = (
+            new_run_execution_deadline()
+            if verified_controller is not None and source_session.status in _ENDED_SESSION_STATUSES
+            else effective_deadline(current_execution_deadline(), source_session.execution_deadline)
         )
         fork_deadline.require_admission("fork")
         # Only first-time creation executes against source authority. Keep the
