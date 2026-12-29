@@ -1250,21 +1250,12 @@ def test_session_store_conformance_reconstructs_active_user_input_supersession(
         release_handler = asyncio.Event()
         session_id = f"user-input-active-supersession-{session_store_case[0]}"
         try:
-            real_lease = recovery_ownership_module._INCOMPLETE_RECOVERY_CLAIM_LEASE
-            monkeypatch.setattr(
-                recovery_ownership_module,
-                "_INCOMPLETE_RECOVERY_CLAIM_LEASE",
-                timedelta(seconds=1),
-            )
+            # Speed up the heartbeat without making a database round trip
+            # compete with a short lease.
             monkeypatch.setattr(
                 recovery_ownership_module,
                 "_INCOMPLETE_RECOVERY_CLAIM_HEARTBEAT_INTERVAL_SECONDS",
                 0.02,
-            )
-            monkeypatch.setattr(
-                recovery_ownership_module,
-                "_INCOMPLETE_RECOVERY_CLAIM_HEARTBEAT_RETRY_SECONDS",
-                0.01,
             )
             awaiting_event_id: str | None = None
             original_publish = store.publish_runtime_publication
@@ -1346,30 +1337,30 @@ def test_session_store_conformance_reconstructs_active_user_input_supersession(
                 assert claimed_checkpoint is not None
                 durable_claim = claimed_checkpoint["incomplete_session_recovery_claim"]
 
-                # The live worker is delayed beyond the original lease before
-                # it can enter terminal publication. Its retained handoff must
-                # renew the exact claim rather than letting a peer take it.
-                await asyncio.sleep(1.2)
-                renewed_checkpoint = await store.load_checkpoint(session_id)
-                assert renewed_checkpoint is not None
-                renewed_claim = renewed_checkpoint["incomplete_session_recovery_claim"]
-                assert renewed_claim["claim_id"] == durable_claim["claim_id"]
-                assert renewed_claim["claim_expires_at"] > durable_claim["claim_expires_at"]
-
-                # The one-second lease has done its part. The rest publishes under the real
-                # lease, so a store write slower than a second doesn't end the ownership.
-                monkeypatch.setattr(
-                    recovery_ownership_module, "_INCOMPLETE_RECOVERY_CLAIM_LEASE", real_lease
-                )
-                short_until = datetime.fromisoformat(renewed_claim["claim_expires_at"])
+                # Wait for a committed renewal while terminal publication is blocked.
+                original_expiry = datetime.fromisoformat(durable_claim["claim_expires_at"])
                 async with asyncio.timeout(10):
-                    while (
-                        datetime.fromisoformat(renewed_claim["claim_expires_at"]) - short_until
-                        < real_lease / 2
-                    ):
-                        await asyncio.sleep(0.02)
+                    while True:
                         renewed_checkpoint = await store.load_checkpoint(session_id)
+                        assert renewed_checkpoint is not None
                         renewed_claim = renewed_checkpoint["incomplete_session_recovery_claim"]
+                        assert renewed_claim["claim_id"] == durable_claim["claim_id"]
+                        if (
+                            datetime.fromisoformat(renewed_claim["claim_expires_at"])
+                            > original_expiry
+                        ):
+                            break
+                        await asyncio.sleep(0.02)
+
+                # At the original expiry a peer could take the old claim, but
+                # the renewed one still excludes it.
+                check_claim = (
+                    recovery_ownership_module._checkpoint_without_active_incomplete_recovery_claim
+                )
+                expired = check_claim(claimed_checkpoint, now=original_expiry)
+                assert expired is not None and "incomplete_session_recovery_claim" not in expired
+                with pytest.raises(RuntimeError, match="active incomplete-session recovery"):
+                    check_claim(renewed_checkpoint, now=original_expiry)
 
                 peer_store = await _open_peer_store(session_store_case, store)
                 peer_app = CayuApp(session_store=peer_store, enable_logging=False)
