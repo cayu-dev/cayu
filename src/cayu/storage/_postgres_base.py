@@ -69,12 +69,42 @@ _POSTGRES_MIN_REQUIRED_REVISION = 18
 _INTERRUPTED_HANDOFF_MIGRATION_BATCH_SIZE = 256
 
 
+def _decode_encoding_name(value: object) -> str | None:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        text = bytes(value).decode("ascii", errors="replace").strip()
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    return text or None
+
+
+async def _require_utf8_database_encoding(cur: Any) -> None:
+    connection = getattr(cur, "connection", None)
+    info = getattr(connection, "info", None)
+    parameter_status = getattr(info, "parameter_status", None)
+    raw = parameter_status("server_encoding") if callable(parameter_status) else None
+    encoding = _decode_encoding_name(raw)
+    if encoding is None:
+        await cur.execute("SHOW server_encoding")
+        row = await cur.fetchone()
+        encoding = _decode_encoding_name(None if row is None else row[0])
+    if encoding is None or encoding.upper() != "UTF8":
+        reported = encoding or "unknown"
+        raise schema.UnsupportedDatabaseEncoding(
+            f"This database's encoding is {reported}; Cayu needs UTF8. "
+            "Create it with `createdb -E UTF8 -T template0 NAME`."
+        )
+
+
 async def read_schema_state(cur: Any) -> schema.SchemaState:
     """Read the recorded schema state from an open cursor without applying DDL.
 
     Returns :data:`schema.UNINITIALIZED` (rather than raising) when the
     bookkeeping table is absent, so it is safe to call against any database.
+    Refuses any PostgreSQL database whose ``server_encoding`` is not ``UTF8``.
     """
+    await _require_utf8_database_encoding(cur)
     # to_regclass returns NULL (not an error) when the table is absent, so an
     # uninitialized database reads as UNINITIALIZED rather than raising.
     await cur.execute("SELECT to_regclass('cayu_schema_migrations')")
@@ -856,8 +886,6 @@ class _PostgresStoreBase:
                     cur,
                     read_only=self._read_only,
                 )
-                if self._schema_mode is not schema.SchemaMode.VALIDATE:
-                    await cur.execute(postgres_schema_history.MIGRATIONS_TABLE_DDL)
                 state = await self._read_schema_state(cur)
                 if self._schema_mode is schema.SchemaMode.VALIDATE:
                     schema.validate(
@@ -867,6 +895,7 @@ class _PostgresStoreBase:
                     await self._validate_postgres_schema(cur, state)
                 elif self._schema_mode is schema.SchemaMode.CREATE:
                     if state.revision == schema.UNINITIALIZED:
+                        await cur.execute(postgres_schema_history.MIGRATIONS_TABLE_DDL)
                         await self._apply_pending(cur, state)
                     else:
                         schema.validate(

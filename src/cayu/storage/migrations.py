@@ -1042,6 +1042,10 @@ class SchemaTooNew(SchemaError):
     """The database was migrated past what this binary understands (upgrade the app)."""
 
 
+class UnsupportedDatabaseEncoding(SchemaError):
+    """The database encoding is not UTF-8 (recreate the database with UTF8)."""
+
+
 @dataclass(frozen=True)
 class SchemaState:
     """The schema state read from a database."""
@@ -1210,6 +1214,7 @@ __all__ = [
     "SchemaTooNew",
     "SchemaTooOld",
     "SchemaUninitialized",
+    "UnsupportedDatabaseEncoding",
     "observe_migration_progress",
     "pending",
     "report_revision_committed",

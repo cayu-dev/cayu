@@ -9,11 +9,13 @@ These skip automatically when Postgres is unavailable (see ``conftest.py``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from dataclasses import replace
 from uuid import uuid4
 
 import pytest
+from tests.conftest import _disposable_postgres_database
 from tests.core.task_invocation_fixtures import task_backed_session_invocation
 
 from cayu.cli import main
@@ -1220,6 +1222,82 @@ def test_cli_migrate_and_status_bring_a_new_database_to_head(
     assert status["up_to_date"] is True
     assert status["database"]["revision"] == status["application"]["latest_revision"]
     assert status["database"]["revision"] == schema.REVISIONS[-1].revision
+
+
+@pytest.mark.parametrize("encoding", ["SQL_ASCII", "LATIN1"])
+def test_non_utf8_postgres_database_is_refused_without_creating_cayu_tables(
+    _postgres_server_dsn: str,
+    capsys: pytest.CaptureFixture[str],
+    encoding: str,
+) -> None:
+    expected_message = (
+        f"This database's encoding is {encoding}; Cayu needs UTF8. "
+        "Create it with `createdb -E UTF8 -T template0 NAME`."
+    )
+
+    async def cayu_relations(dsn: str) -> list[object]:
+        import psycopg
+
+        async with await psycopg.AsyncConnection.connect(dsn) as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT c.relname "
+                "FROM pg_catalog.pg_class AS c "
+                "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = current_schema() AND c.relname LIKE %s",
+                ("cayu\\_%",),
+            )
+            return [row[0] for row in await cur.fetchall()]
+
+    with contextlib.contextmanager(_disposable_postgres_database)(
+        _postgres_server_dsn, encoding=encoding
+    ) as dsn:
+        assert main(["storage", "migrate", "--postgres", dsn]) == 1
+        assert json.loads(capsys.readouterr().out)["error"]["message"] == expected_message
+        assert asyncio.run(cayu_relations(dsn)) == []
+
+        assert main(["storage", "status", "--postgres", dsn]) == 1
+        assert json.loads(capsys.readouterr().out)["error"]["message"] == expected_message
+        assert asyncio.run(cayu_relations(dsn)) == []
+
+        async def check_store_mode(mode: SchemaMode) -> None:
+            store = PostgresSessionStore(dsn, schema_mode=mode)
+            try:
+                with pytest.raises(schema.UnsupportedDatabaseEncoding) as exc_info:
+                    await store.ensure_schema()
+                assert isinstance(exc_info.value, SchemaError)
+                assert str(exc_info.value) == expected_message
+            finally:
+                await store.close()
+            assert await cayu_relations(dsn) == []
+
+        for mode in (SchemaMode.VALIDATE, SchemaMode.CREATE, SchemaMode.MIGRATE):
+            asyncio.run(check_store_mode(mode))
+
+        async def check_autocommit_caller_pool_create() -> None:
+            from psycopg_pool import AsyncConnectionPool
+
+            pool = AsyncConnectionPool(
+                dsn,
+                min_size=1,
+                max_size=2,
+                open=False,
+                kwargs={"autocommit": True},
+            )
+            await pool.open()
+            try:
+                store = PostgresSessionStore(pool=pool, schema_mode=SchemaMode.CREATE)
+                try:
+                    with pytest.raises(schema.UnsupportedDatabaseEncoding) as exc_info:
+                        await store.ensure_schema()
+                    assert isinstance(exc_info.value, SchemaError)
+                    assert str(exc_info.value) == expected_message
+                finally:
+                    await store.close()
+            finally:
+                await pool.close()
+            assert await cayu_relations(dsn) == []
+
+        asyncio.run(check_autocommit_caller_pool_create())
 
 
 def test_cli_migrate_records_postgres_operation_identity(

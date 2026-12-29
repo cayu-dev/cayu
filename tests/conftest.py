@@ -548,7 +548,7 @@ def _postgres_server_dsn() -> str:
         container.stop()
 
 
-def _disposable_postgres_database(server_dsn: str):
+def _disposable_postgres_database(server_dsn: str, encoding: str | None = None):
     """A database of its own on the shared disposable server, dropped afterwards."""
     from uuid import uuid4
 
@@ -557,8 +557,14 @@ def _disposable_postgres_database(server_dsn: str):
     from psycopg.conninfo import make_conninfo
 
     database = f"cayu_test_{uuid4().hex}"
+    if encoding is None:
+        create_statement = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database))
+    else:
+        create_statement = sql.SQL(
+            "CREATE DATABASE {} ENCODING {} LOCALE 'C' TEMPLATE template0"
+        ).format(sql.Identifier(database), sql.Literal(encoding))
     with psycopg.connect(server_dsn, autocommit=True) as connection:
-        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        connection.execute(create_statement)
     try:
         yield make_conninfo(server_dsn, dbname=database)
     finally:
