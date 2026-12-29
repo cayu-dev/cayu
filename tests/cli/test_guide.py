@@ -1016,6 +1016,122 @@ def test_package_shipped_provider_guide_is_agent_discoverable(capsys) -> None:
     assert "`gpt-6-luna`" in subscription
 
 
+def test_hosted_web_search_guide_reuses_transcript_evidence_across_restart(
+    capsys, tmp_path: Path
+) -> None:
+    from cayu.evals import ScriptedModelProvider
+    from cayu.providers import ModelStreamEvent
+    from cayu.storage import SQLiteSessionStore
+
+    ref = "cayu guide providers#search-the-web-with-the-providers-own-tool"
+    for run_once_section in (
+        "lost-worker#reuse-finished-sessions-with-run_once",
+        "long-running#reuse-finished-sessions-on-a-rerun",
+    ):
+        assert main(["guide", run_once_section]) == 0
+        assert ref in capsys.readouterr().out
+
+    assert main(["guide", "providers#search-the-web-with-the-providers-own-tool"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## Search the web with the provider's own tool")
+    assert "cayu guide references#cost-control" in section
+    assert "docs/web-fetch.md" not in section
+
+    assert main(["guide", "references#cost-control"]) == 0
+    assert capsys.readouterr().out.startswith("## cost-control")
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 1
+    namespace: dict[str, Any] = {}
+    exec(
+        compile(snippets[0], "providers#search-the-web-with-the-providers-own-tool", "exec"),
+        namespace,
+    )
+
+    class HostedSearchScriptedProvider(ScriptedModelProvider):
+        def preflight_hosted_tools(self, **_options: Any) -> None:
+            """Accept the agent's registered hosted web search."""
+
+    answer = "Python 3.13 is available on python.org."
+    expected_citations = [
+        {"title": "Download Python", "url": "https://www.python.org/downloads/"},
+    ]
+    expected_sources = [
+        {"title": "Download Python", "url": "https://www.python.org/downloads/"},
+        {"api": "python-release-feed"},
+    ]
+    search_script = [
+        [
+            ModelStreamEvent.hosted_tool_call(
+                {
+                    "tool_type": "web_search",
+                    "hosted_tool": "web_search",
+                    "call_id": "ws-1",
+                    "status": "completed",
+                    "billed_searches": 1,
+                    "action": {
+                        "type": "search",
+                        "query": "latest python release",
+                        "sources": [
+                            {
+                                "type": "url",
+                                "url": "https://www.python.org/downloads/",
+                                "title": "Download Python",
+                            },
+                            {"type": "api", "name": "python-release-feed"},
+                        ],
+                    },
+                }
+            ),
+            ModelStreamEvent.text_delta(answer),
+            ModelStreamEvent.citation(
+                {
+                    "citation_type": "url_citation",
+                    "url": "https://www.python.org/downloads/",
+                    "title": "Download Python",
+                    "start_index": 0,
+                    "end_index": len(answer),
+                }
+            ),
+            ModelStreamEvent.completed({"finish_reason": "stop"}),
+        ]
+    ]
+
+    db = tmp_path / "hosted-search.db"
+
+    async def scenario() -> None:
+        provider1 = HostedSearchScriptedProvider(search_script)
+        app1 = namespace["build_research_app"](SQLiteSessionStore(db), provider=provider1)
+        try:
+            first = await namespace["ask_with_search"](
+                app1, "release", 1, "What is the latest Python release?"
+            )
+            assert len(provider1.requests) == 1
+            assert first == {
+                "session_id": "q-release-r1",
+                "answer": answer,
+                "citations": expected_citations,
+                "sources": expected_sources,
+            }
+            usage = await app1.get_session_usage(first["session_id"])
+            assert usage.usage.hosted_tools.web_search_calls == 1
+        finally:
+            await app1.aclose()
+
+        provider2 = HostedSearchScriptedProvider([])
+        app2 = namespace["build_research_app"](SQLiteSessionStore(db), provider=provider2)
+        try:
+            second = await namespace["ask_with_search"](
+                app2, "release", 1, "What is the latest Python release?"
+            )
+            assert len(provider2.requests) == 0
+            assert second == first
+        finally:
+            await app2.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_scaffold_guide_references_resolve(capsys) -> None:
     scaffold_sources = sorted((Path(__file__).parents[2] / "src/cayu/cli").glob("scaffold*.py"))
     references = {

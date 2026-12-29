@@ -1287,6 +1287,11 @@ case. A session deleted with `app.delete_session(...)` raises `RunOnceSessionDel
 decide yourself whether to do it under a new id. Messages are not compared:
 give each distinct piece of work its own session id.
 
+When the agent uses the model provider's hosted web search, the transcript of
+`outcome.session_id` keeps the search calls, sources and citations too, so a
+rerun reads them back without searching again; see
+`cayu guide providers#search-the-web-with-the-providers-own-tool`.
+
 ## Restart tests
 
 ```python

@@ -366,6 +366,120 @@ set `may_repeat_requests = True` on the **provider**, where the budget reads it:
 vendor SDK with retries on, an HTTP client with transport retries, or a connection that
 resends after it breaks. The default is `False`, and nothing checks it.
 
+## Search the web with the provider's own tool
+
+OpenAI and Anthropic can run web searches inside a model turn instead of calling a
+tool in your application. Register the search as typed `hosted_tools` authority on the
+agent, separately from Cayu-executed `tools`:
+
+```python
+from cayu import AgentSpec, CayuApp, Message, RunRequest
+from cayu.messages import CitationPart, HostedToolCallPart, WebSearchSource
+from cayu.providers import OpenAIProvider, OpenAIWebSearch
+from cayu.sessions import run_once
+
+
+def build_research_app(session_store, *, provider=None) -> CayuApp:
+    app = CayuApp(session_store=session_store)
+    app.register_provider(provider or OpenAIProvider(), default=True)
+    app.register_agent(
+        AgentSpec(name="researcher", model="gpt-5.6-luna"),
+        hosted_tools=[
+            OpenAIWebSearch(
+                max_uses=3,
+                allowed_domains=("python.org",),
+                include_sources=True,
+            )
+        ],
+    )
+    return app
+
+
+async def ask_with_search(app: CayuApp, question_id: str, repeat: int, question: str) -> dict:
+    outcome = await run_once(
+        app,
+        RunRequest(
+            agent_name="researcher",
+            session_id=f"q-{question_id}-r{repeat}",
+            messages=[Message.text("user", question)],
+        ),
+        attempts=3,
+    )
+    if not outcome.ok:
+        raise RuntimeError(f"{outcome.session_id} ended {outcome.status}: {outcome.error}")
+
+    citations = []
+    sources = []
+    for message in await app.session_store.load_transcript(outcome.session_id):
+        for part in message.content:
+            if type(part) is CitationPart:
+                citations.append({"title": part.title, "url": part.url})
+            elif type(part) is HostedToolCallPart and part.action is not None:
+                for source in part.action.sources:
+                    if isinstance(source, WebSearchSource):
+                        sources.append({"title": source.title, "url": source.url})
+                    else:
+                        sources.append({"api": source.name})
+    return {
+        "session_id": outcome.session_id,
+        "answer": outcome.final_text,
+        "citations": citations,
+        "sources": sources,
+    }
+```
+
+This is provider-owned execution. The provider owns the outbound requests, results,
+retries, quota and billing; Cayu's local tool policy, approvals, runner, DNS policy
+and egress proxy do not mediate it. User or model prose cannot enable search or widen
+its registration-time filters. Search results, source records and citations are
+retained as untrusted external evidence.
+
+`OpenAIWebSearch` sends OpenAI's native `web_search` tool through `OpenAIProvider`
+(and the experimental `OpenAISubscriptionProvider`, which refuses `max_uses`).
+`max_uses` caps the searches of one response (sent as OpenAI's `max_tool_calls`;
+leave it out and the model decides). `include_sources=True` (the default) keeps the
+complete list of consulted sources separately from the subset cited inline.
+`allowed_domains` and `blocked_domains` take bare domain names, `search_context_size`
+is `"low"`, `"medium"` or `"high"`, and `external_web_access=False` asks OpenAI for
+cache-only access. Preflight admits a model whose catalog entry sets
+`hosted_web_search=True`; a model the catalog does not know is sent to OpenAI, where a
+refusal raises `HostedToolCapabilityError`.
+
+`AnthropicWebSearch(max_uses=...)` is registered the same way with `AnthropicProvider`
+(`hosted_tools=[AnthropicWebSearch(max_uses=3)]`, with optional `allowed_domains` or
+`blocked_domains`, not both, and `user_location=AnthropicWebSearchLocation(...)`), and
+has no `include_sources`. Cayu keeps Anthropic's search results and citations with the
+assistant message and replays them while the agent still has the tool. `VertexProvider`
+and `BedrockProvider` refuse it, and the agent cannot also register a tool named
+`web_search`.
+
+Cayu stores the answer, its inline citations (`CitationPart`, with offsets normalized
+over the final assistant text) and its terminal search calls (`HostedToolCallPart`,
+with the returned sources in `action.sources`) in the session's transcript, and records
+completed search counts in `await app.get_session_usage(outcome.session_id)` under
+`usage.hosted_tools.web_search_calls`. Give each question and repeat one stable
+`session_id` (not a retry or restart counter), run it with `run_once`, and read the
+transcript of `outcome.session_id` (the attempt that answered). On a rerun after the
+session completed, `run_once` returns the stored `RunOutcome` without calling the model
+or searching again, and `load_transcript(outcome.session_id)` returns the same
+citations and sources.
+
+Because the session store keeps the answer, citations, sources and search counts, a
+results table of the application's own can be rebuilt from those sessions for as long
+as they are kept. There is no need to wrap the provider in order to save an answer
+first or decide retries from a local row.
+
+This is not an exactly-once boundary: a stream lost after a search started has an
+unknown outcome and sending the request again may search and bill again, and a worker
+killed after the answer was stored and before the session was completed can still
+search and pay again on a rerun.
+
+Under a cost budget without `allow_unpriced=True`, set `max_uses` on the hosted search
+tool so Cayu can bound the searches of each step, and make sure the limit's price book
+has a search price (`web_search_per_thousand`) for the model. Search results also count
+as input tokens, so a budget's `reservation` needs a `max_input_tokens` with room for
+them; see `cayu guide references#cost-control`.
+
 ## Explicit fallback targets
 
 Use `RunRequest.failover=ModelFailoverPolicy(...)` with explicit provider/model pairs

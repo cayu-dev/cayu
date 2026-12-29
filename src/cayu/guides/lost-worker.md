@@ -451,6 +451,11 @@ last one ([below](#make-external-effects-safe-to-repeat)). Messages are not
 compared: give each distinct piece of work its own id. Don't reuse the task's
 `restart_count` in these ids, or a restart would rerun every session.
 
+For an agent that uses the model provider's hosted web search, the transcript of
+`outcome.session_id` keeps the search calls, sources and citations too, so a
+rerun reads them back without searching again; see
+`cayu guide providers#search-the-web-with-the-providers-own-tool`.
+
 ## Save other steps with `task_steps`
 
 Not every step is a session: a git checkout, a file written to a volume, a
