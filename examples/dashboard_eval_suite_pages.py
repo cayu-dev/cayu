@@ -145,8 +145,10 @@ async def exercise_large_suite_pages(page, base, target, selected):
                 while True:
                     # Poll the bounded lifecycle endpoint until publication;
                     # the complete view is exercised below after it settles.
+                    # The loopback server can close an idle connection during
+                    # browser navigation. Retry one reset on this read only.
                     result = await page.request.get(
-                        f"{base}/api/evals/run-views/{run_selector}/status"
+                        f"{base}/api/evals/run-views/{run_selector}/status", max_retries=1
                     )
                     assert result.ok, await result.text()
                     status = (await result.json())["status"]
