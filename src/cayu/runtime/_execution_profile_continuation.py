@@ -38,6 +38,7 @@ from cayu.execution_profiles import (
     ExecutionProfileDecision,
     ExecutionProfileDecisionKind,
     ExecutionProfileIdentity,
+    changed_execution_profile_components,
     execution_profile_decision_payload,
     execution_profile_egress_authority_change,
 )
@@ -71,6 +72,7 @@ from cayu.runtime.tool_completion import ToolCompletionPolicy, copy_tool_complet
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
     active_invocation_execution_profile_from_checkpoint,
+    execution_profile_from_session_metadata,
 )
 from cayu.sessions._interaction_transitions import (
     QUEUED_INTERACTION_PROFILE_HANDOFF_PAYLOAD_KEY,
@@ -86,7 +88,7 @@ from cayu.sessions.interactions import (
     INTERACTION_LIFECYCLE_EVENT_TYPES,
     INTERACTION_TERMINAL_EVENT_TYPES,
 )
-from cayu.sessions.records import Session
+from cayu.sessions.records import PendingActionSession, Session
 from cayu.sessions.store import SessionStore
 from cayu.tools.exposure import tool_capability_ceiling_from_session_metadata
 from cayu.vaults.redaction import SecretRedactor
@@ -466,6 +468,76 @@ class ExecutionProfileContinuation:
         policies: tuple[LoopPolicy, ...],
     ) -> tuple[str, ...]:
         return tuple(self.policy_identity_registry.identity_for(policy) for policy in policies)
+
+    def session_profile_differs(
+        self,
+        *,
+        session: Session | PendingActionSession,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_provider: runtime_records.RegisteredProvider,
+        budget_policy: BudgetPolicy | None = None,
+    ) -> bool:
+        """Whether ``session``'s recorded profile differs from this process, with zero store reads."""
+
+        try:
+            metadata = (
+                session.metadata if isinstance(session, Session) else session.profile_metadata
+            )
+            expected = execution_profile_from_session_metadata(metadata)
+            if expected.schema_version < 4:
+                return True
+            provider_options, provider_options_process_local = _execution_profile_provider_options(
+                registered_agent.spec.provider_options,
+                provider=registered_provider.provider,
+                model=session.model,
+                process_identity=self._execution_profile_process_identity,
+            )
+            effective_thinking = registered_agent.spec.thinking
+            app_limit_ids = app_budget_execution_profile_ids(
+                policy=budget_policy,
+                agent_name=registered_agent.spec.name,
+                causal_budget_id=session.causal_budget_id,
+            )
+            candidate, _ = execution_profile_admission.candidate_execution_profile_for_session(
+                session=session,
+                expected_profile=expected,
+                registered_agent=registered_agent,
+                registered_provider=registered_provider,
+                runtime_version=_runtime_version(),
+                runtime_build_provenance=current_runtime_build_provenance(),
+                redactor=self._secret_redactor,
+                process_identity=self._execution_profile_process_identity,
+                registered_environment=self._get_registered_environment_for_session(
+                    session.environment_name
+                ),
+                runtime_hooks=self._runtime_hooks,
+                loop_policies=self._loop_policies,
+                loop_policy_identities=self._loop_policy_execution_profile_identities,
+                provider_options=provider_options,
+                provider_options_process_local=provider_options_process_local,
+                thinking=(
+                    None
+                    if effective_thinking is None
+                    else thinking_config_payload(effective_thinking)
+                ),
+                app_budget_limit_ids=app_limit_ids,
+                invocation_semantics_available=False,
+                tool_capability_ceiling=tool_capability_ceiling_from_session_metadata(
+                    metadata
+                ).tool_names,
+                resolve_provider=self._get_registered_provider,
+                resolve_candidate_provider_options=lambda provider, model: (
+                    _execution_profile_provider_options(
+                        registered_agent.spec.provider_options,
+                        provider=provider.provider,
+                        model=model,
+                        process_identity=self._execution_profile_process_identity,
+                    )
+                ),
+            )
+            return bool(changed_execution_profile_components(expected, candidate))
+        except Exception:
+            return True
 
     async def validate(
         self,

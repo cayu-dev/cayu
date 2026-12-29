@@ -71,6 +71,7 @@ WALKED = {
         "_settle_plan",
     ),
     "runtime/_execution_profile_admission.py": (
+        "candidate_execution_profile_for_session",
         "prepare_execution_profile_continuation",
         "require_matching_recovery_failover_policy",
         "resolve_model_failover_execution_profile",

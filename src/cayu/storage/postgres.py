@@ -7787,7 +7787,11 @@ class PostgresSessionStore(
             "cayu_sessions.metadata -> 'cayu:execution_deadline' AS execution_deadline, "
             "cayu_sessions.metadata ->> 'cayu:execution_deadline_origin' "
             "AS execution_deadline_origin, "
-            "cayu_sessions.metadata -> 'cayu:task_event_deadline' AS task_event_deadline"
+            "cayu_sessions.metadata -> 'cayu:task_event_deadline' AS task_event_deadline, "
+            "cayu_sessions.metadata -> 'cayu:execution_profile' AS execution_profile, "
+            "cayu_sessions.metadata -> 'cayu:tool_capability_ceiling' AS tool_capability_ceiling, "
+            "cayu_sessions.metadata -> 'cayu:fork_simulated_tools' AS fork_simulated_tools, "
+            "cayu_sessions.metadata -> 'cayu:fork_overlay' AS fork_overlay"
         )
         candidate_select_sql = cast(
             "LiteralString",

@@ -211,7 +211,7 @@ function ItemCard({
   const name = item.tool_name ?? item.title;
   // One decision settles every call of the Agent's step: what is approved is named in full.
   const calls = decidedCalls(item, review);
-  const released = calls?.filter((call) => call.on_grant === "eligible").length;
+  const released = calls?.filter((call) => call.on_grant === "eligible" || call.on_grant === "unchecked").length;
   const more = released === undefined ? " and any other call of this step" : released > 1 ? ` and ${released - 1} more` : "";
   const actions = question
     ? [{ id: "answer", label: "Send answer", disabledReason: unread ?? withheld ?? (typed ? undefined : "Choose or type an answer.") }]
@@ -306,8 +306,18 @@ function ItemCard({
   );
 }
 
-const ON_GRANT = { eligible: "may run if you approve", denied: "refused by the Agent's policy, doesn't run", withheld: "can't run" };
-const ON_ANSWER = { ...ON_GRANT, eligible: "may run when you answer" };
+const ON_GRANT = {
+  eligible: "may run if you approve",
+  denied: "refused by the Agent's policy, doesn't run",
+  withheld: "can't run",
+  refused: "approval would be refused; deny so the agent can ask again",
+  unchecked: "checked when opened",
+};
+const ON_ANSWER = {
+  ...ON_GRANT,
+  eligible: "may run when you answer",
+  refused: "would be refused under current policy",
+};
 
 type Calls = NonNullable<InboxItem["approval"]>["calls"];
 
@@ -325,7 +335,20 @@ function decidedCalls(item: InboxItem, review: Review | null): Calls {
     planned_runs: planned_runs?.map((run) => ({ tool_name: plain(run.tool_name), place: plain(run.place), reason: null })),
   }));
   if (listed.length && reviewed.length && listed.length !== reviewed.length) return undefined;
-  if (listed.length) return listed;
+  if (listed.length) {
+    if (reviewed.length && listed.some((call) => call.on_grant === "unchecked")) {
+      return listed.map((call, index) => {
+        const checked = reviewed[index]!;
+        if (call.on_grant !== "unchecked") return call;
+        return {
+          ...call,
+          on_grant: checked.on_grant,
+          ...(checked.on_grant === "refused" ? { planned_runs: undefined } : {}),
+        };
+      });
+    }
+    return listed;
+  }
   return reviewed.length ? reviewed : undefined;
 }
 

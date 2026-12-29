@@ -417,7 +417,7 @@
                 "calls": [
                   {
                     "tool_name": "send",
-                    "on_grant": "eligible",
+                    "on_grant": "unchecked",
                     "reason": "Approve it."
                   }
                 ]

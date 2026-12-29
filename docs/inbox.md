@@ -290,6 +290,10 @@ content came before it:
   call, and denying runs none. `on_grant` says what approving does with each: `eligible`
   runs, `denied` was refused by the policy, and `withheld` can't run because nothing
   allows it. A withheld call has no `tool_name`, since the model may have made it up.
+  When the session's execution profile changed since it paused, the list marks `eligible`
+  calls `unchecked` without reading checkpoints or running policies, and opening the item
+  re-checks them read-only, marking any call the current profile would refuse `refused`
+  (deny so the agent can ask again).
   A call that the policy
   [held](../src/cayu/guides/outside-text.md#hold-the-call-and-let-the-conversation-go-on) isn't
   listed: it has an item of its own, and this decision leaves it alone.

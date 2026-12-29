@@ -8329,7 +8329,19 @@ class SQLiteSessionStore(
                 ) AS execution_deadline_origin,
                 json_extract(
                     cayu_sessions.metadata_json, '$."cayu:task_event_deadline"'
-                ) AS task_event_deadline_json
+                ) AS task_event_deadline_json,
+                json_extract(
+                    cayu_sessions.metadata_json, '$."cayu:execution_profile"'
+                ) AS execution_profile_json,
+                json_extract(
+                    cayu_sessions.metadata_json, '$."cayu:tool_capability_ceiling"'
+                ) AS tool_capability_ceiling_json,
+                json_extract(
+                    cayu_sessions.metadata_json, '$."cayu:fork_simulated_tools"'
+                ) AS fork_simulated_tools_json,
+                json_extract(
+                    cayu_sessions.metadata_json, '$."cayu:fork_overlay"'
+                ) AS fork_overlay_json
             FROM cayu_checkpoints
                 INDEXED BY idx_cayu_checkpoints_pending_control_action
             JOIN cayu_sessions ON cayu_sessions.id = cayu_checkpoints.session_id

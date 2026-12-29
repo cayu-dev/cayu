@@ -11,6 +11,7 @@ import html
 from typing import Any
 
 from cayu.approvals.review import HumanReviewContext, HumanReviewDenied
+from cayu.runtime._human_review_inspection import skip_paused_call_revalidation
 from cayu.server.auth import AuthContext
 from cayu.server.inbox import InboxItem, InboxItemReview
 from cayu.sessions.pending_actions import PendingActionRecord
@@ -39,7 +40,8 @@ async def with_review(
     if context is None or item.kind != "approval" or not cayu_app.human_review_configured:
         return item
     try:
-        view = await cayu_app.inspect_human_review(action.session.id, context=context)
+        with skip_paused_call_revalidation():
+            view = await cayu_app.inspect_human_review(action.session.id, context=context)
     except (HumanReviewDenied, KeyError, ValueError):
         return item
     status = view.status

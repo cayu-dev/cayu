@@ -776,7 +776,11 @@ def _notice_state(
 
 
 def _inbox_approval(
-    context: dict[str, Any] | None, action: PendingActionRecord, cayu_app: Any
+    context: dict[str, Any] | None,
+    action: PendingActionRecord,
+    cayu_app: Any,
+    *,
+    unchecked: bool = False,
 ) -> InboxApproval | None:
     """The inbox's view of a pending action's redacted ``approval_context``."""
 
@@ -798,19 +802,22 @@ def _inbox_approval(
             )
             for source in context.get("taint_sources", [])
         ],
-        calls=_inbox_calls(action.approval_calls, cayu_app),
+        calls=_inbox_calls(action.approval_calls, cayu_app, unchecked=unchecked),
     )
 
 
 def _inbox_calls(
-    calls: tuple[PendingApprovalCall, ...] | None, cayu_app: Any
+    calls: tuple[PendingApprovalCall, ...] | None,
+    cayu_app: Any,
+    *,
+    unchecked: bool = False,
 ) -> list[InboxApprovalCall] | None:
     if calls is None:
         return None
     return [
         InboxApprovalCall(
             tool_name=cayu_app.redact_json(call.tool_name),
-            on_grant=call.on_grant,
+            on_grant="unchecked" if unchecked and call.on_grant == "eligible" else call.on_grant,
             reason=cayu_app.redact_json(call.reason),
             planned_runs=[
                 InboxPlannedRun(**cayu_app.redact_json(run.model_dump()))
@@ -819,6 +826,44 @@ def _inbox_calls(
         )
         for call in calls
     ]
+
+
+def _with_revalidated_calls(item: InboxItem, revalidation: Any, cayu_app: Any) -> InboxItem:
+    """Replace profile-mismatched ``unchecked`` outcomes with read-only revalidation results."""
+
+    if revalidation is None:
+        return item
+    listed = (
+        item.question_calls
+        if item.kind == "question"
+        else None
+        if item.approval is None
+        else item.approval.calls
+    )
+    if listed is None or len(listed) != len(revalidation.settled_call_ids):
+        return item
+    updated: list[InboxApprovalCall] = []
+    for call_id, call in zip(revalidation.settled_call_ids, listed, strict=True):
+        if call.on_grant not in {"eligible", "unchecked"}:
+            updated.append(call)
+        elif call_id in revalidation.refusals:
+            updated.append(
+                call.model_copy(
+                    update={
+                        "on_grant": "refused",
+                        "reason": cayu_app.redact_json(revalidation.refusals[call_id]),
+                        "planned_runs": [],
+                    }
+                )
+            )
+        elif call_id in revalidation.unchecked:
+            updated.append(call.model_copy(update={"on_grant": "unchecked"}))
+        else:
+            updated.append(call.model_copy(update={"on_grant": "eligible"}))
+    if item.kind == "question":
+        return item.model_copy(update={"question_calls": updated})
+    assert item.approval is not None
+    return item.model_copy(update={"approval": item.approval.model_copy(update={"calls": updated})})
 
 
 def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
@@ -987,6 +1032,12 @@ def inbox_operations(
         locator = _SessionLocator(
             kind, projected["session"]["id"], action.event.sequence, action.attention_id
         )
+        differs = getattr(cayu_app, "_session_execution_profile_differs", None)
+        unchecked = (
+            kind in {"approval", "question"}
+            and differs is not None
+            and bool(differs(action.session))
+        )
         return InboxItem(
             id=_session_item_id(locator),
             kind=kind,
@@ -1005,12 +1056,14 @@ def inbox_operations(
                 if cayu_app.human_review_configured
                 else "no_review_policy"
             ),
-            approval=_inbox_approval(projected.get("approval_context"), action, cayu_app)
+            approval=_inbox_approval(
+                projected.get("approval_context"), action, cayu_app, unchecked=unchecked
+            )
             if kind == "approval"
             else None,
             question=projected["question"],
             options=projected["options"],
-            question_calls=_inbox_calls(action.question_calls, cayu_app),
+            question_calls=_inbox_calls(action.question_calls, cayu_app, unchecked=unchecked),
             decisions=(
                 []
                 if stored
@@ -3326,6 +3379,28 @@ def inbox_operations(
             state = state.model_copy(update={"item": choices_for(state.item, auth_context)})
         if isinstance(source, _CheckedNotice):
             return await notice_item_state(source, auth_context)
+        if (
+            isinstance(source, _SessionItem)
+            and source.kind in {"approval", "question"}
+            and source.pending is not None
+            and state.item is not None
+        ):
+            revalidate = getattr(cayu_app, "_revalidated_pending_calls", None)
+            if revalidate is not None:
+                expected_action_id = (
+                    source.pending.approval_id
+                    if source.kind == "approval"
+                    else source.pending.input_id
+                )
+                revalidation = await revalidate(
+                    source.session,
+                    expected_kind=source.kind,
+                    expected_action_id=expected_action_id,
+                )
+                if revalidation is not None:
+                    state = state.model_copy(
+                        update={"item": _with_revalidated_calls(state.item, revalidation, cayu_app)}
+                    )
         if (
             isinstance(source, _SessionItem)
             and source.kind == "approval"

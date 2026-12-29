@@ -345,15 +345,19 @@ def test_no_output_has_more_of_a_review_than_its_own_fields(
     ]
 
 
-@pytest.mark.parametrize("decision", ["approve", "deny"])
-def test_a_decision_says_every_call_it_settled(shown, capsys, decision) -> None:
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [("approve", "approved"), ("deny", "denied, doesn't run")],
+)
+def test_a_decision_says_every_call_it_settled(shown, capsys, decision, expected) -> None:
     shown("ask_send", "refuse_delete")
     assert main(["inbox", "list", "--json"]) == 0
     [item] = json.loads(capsys.readouterr().out)["items"]
     assert main(["inbox", decision, item["id"], "--reason", "Read both."]) == 0
     out = capsys.readouterr().out
-    assert "This settled 2 calls:\n1. ask_send: runs if approved\n" in out
+    assert f"This settled 2 calls:\n1. ask_send: {expected}\n" in out
     assert "\n2. refuse_delete: denied by the policy, doesn't run\n" in out
+    assert "runs if approved" not in out
 
 
 def test_a_decision_says_when_the_calls_it_settled_are_not_known(
@@ -381,7 +385,14 @@ def test_a_question_names_the_calls_that_go_on_with_the_answer(shown, capsys) ->
     assert main(["inbox", "list", "--json"]) == 0
     [item] = json.loads(capsys.readouterr().out)["items"]
     assert main(["inbox", "answer", item["id"], "Oslo"]) == 0
-    assert "This settled 3 calls:\n" + "\n".join(calls) in capsys.readouterr().out
+    settled_out = capsys.readouterr().out
+    assert (
+        "This settled 3 calls:\n"
+        "1. ask_user: answered\n"
+        "2. allow_read: answered\n"
+        "3. refuse_delete: denied by the policy, doesn't run"
+    ) in settled_out
+    assert "goes on when answered" not in settled_out
 
 
 def test_a_question_alone_in_its_step_says_nothing_more(shown, capsys) -> None:

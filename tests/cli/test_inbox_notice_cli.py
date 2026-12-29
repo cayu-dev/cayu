@@ -294,7 +294,7 @@ def test_no_written_text_can_pass_for_a_row(
     monkeypatch.setattr(inbox_cli.sys.stdout, "isatty", lambda: terminal, raising=False)
     inbox_cli._print_state(_written(text))
     out = capsys.readouterr().out
-    rows = {"kind", "title", "answer", "reason", "decides", "options", "taint from", "relies on"}
+    rows = {"kind", "title", "answer", "reason", "settled", "options", "taint from", "relies on"}
     assert rows <= {line[:17].strip() for line in out.splitlines()}
     if terminal:
         for line in out.splitlines():

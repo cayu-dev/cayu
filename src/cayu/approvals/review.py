@@ -133,7 +133,7 @@ class HumanReviewPlannedRun(_ReviewModel):
 class HumanReviewCall(_ReviewModel):
     tool_call_id: str = Field(max_length=512)
     tool_name: str = Field(max_length=512)
-    on_grant: Literal["eligible", "denied", "withheld"]
+    on_grant: Literal["eligible", "denied", "withheld", "refused", "unchecked"]
     planned_runs: tuple[HumanReviewPlannedRun, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )

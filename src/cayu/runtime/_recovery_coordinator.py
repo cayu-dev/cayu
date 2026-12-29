@@ -48,10 +48,6 @@ from cayu.approvals.review import (
     HumanReviewReference,
     HumanReviewSource,
     HumanReviewView,
-    build_long_field,
-    build_review,
-    require_current_review,
-    require_review_authority,
 )
 from cayu.approvals.tools import (
     PendingToolApproval,
@@ -137,6 +133,7 @@ from cayu.observability.hooks import RuntimeHookPhase
 from cayu.releases import release_event_fields
 from cayu.runtime import _approval_publication as approval_publication
 from cayu.runtime import _approval_support as approval_support
+from cayu.runtime import _human_review_inspection as human_review_inspection
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _resume_ledger as resume_ledger
 from cayu.runtime import _runtime_records as runtime_records
@@ -236,9 +233,12 @@ from cayu.runtime._manual_recovery_publication import (
 from cayu.runtime._owed_copy_back import failed_run_marker, stores_marker
 from cayu.runtime._paused_tool_round import ApprovalRoundPause, PausedToolRound, UserInputRoundPause
 from cayu.runtime._pending_profile_adoption import (
+    PausedCallRevalidationResult,
     PendingProfileAdoption,
     adopted_pause_profile_fingerprints,
     approval_deferred_component_classes,
+    coordinator_paused_call_adoption,
+    coordinator_profile_differs,
     decide_pending_profile_adoption,
     require_paused_round_exposure,
     revalidate_paused_tool_calls,
@@ -323,7 +323,7 @@ from cayu.runtime._session_finalization import (
 )
 from cayu.runtime._session_preparation import _require_native_structured_output_support
 from cayu.runtime._stored_approval import StoredApproval, closed_with_grant, resolution_digest
-from cayu.runtime._stranded_approval_denial import require_stranded_approval_review
+from cayu.runtime._stranded_approval_denial import StrandedApprovalReviewCheck
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import (
     _RECOVERY_RESUMABLE_SESSION_STATUSES,
@@ -642,14 +642,32 @@ class RecoveryCoordinator:
             lineage_or_allowance_refuses=lineage_or_allowance_refuses,
         )
 
+    def session_execution_profile_differs(self, session: Any) -> bool:
+        return coordinator_profile_differs(self, session)
+
+    async def inspect_paused_call_adoption(
+        self, session: Session, checkpoint: dict[str, Any] | None, **kwargs: Any
+    ) -> PausedCallRevalidationResult | None:
+        return await coordinator_paused_call_adoption(self, session, checkpoint, **kwargs)
+
+    async def _review_revalidation(
+        self, session: Session, checkpoint: dict[str, Any] | None, *references: Any
+    ) -> PausedCallRevalidationResult | None:
+        if self._human_review_policy is None or not any(references):
+            return None
+        return await self.inspect_paused_call_adoption(session, checkpoint)
+
     def _build_human_review(
         self,
         session: Session,
         checkpoint: dict[str, Any] | None,
         context: HumanReviewContext,
+        *,
+        revalidation: PausedCallRevalidationResult | None = None,
     ) -> HumanReviewView:
-        policy, source, content = self._human_review_source(session, checkpoint)
-        return self._review_view(session, policy, source, content, context)
+        return human_review_inspection.build_human_review(
+            self, session, checkpoint, context, revalidation=revalidation
+        )
 
     def _review_view(
         self,
@@ -659,216 +677,44 @@ class RecoveryCoordinator:
         content: object,
         context: HumanReviewContext,
     ) -> HumanReviewView:
-        return build_review(
-            policy=policy,
-            context=context,
-            source=source,
-            session_id=session.id,
-            session_instance_id=session.instance_id,
-            authoritative_content=content,
-            redactor=self._secret_redactor,
-            now=self._clock(),
-        )
+        return human_review_inspection.review_view(self, session, policy, source, content, context)
 
     def _human_review_source(
-        self, session: Session, checkpoint: dict[str, Any] | None
+        self,
+        session: Session,
+        checkpoint: dict[str, Any] | None,
+        *,
+        revalidation: PausedCallRevalidationResult | None = None,
     ) -> tuple[HumanReviewPolicy, HumanReviewSource, object]:
-        policy = self._human_review_policy
-        if policy is None:
-            raise HumanReviewDenied()
-        approval = pending_approval_reader.pending_approval_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
+        return human_review_inspection.human_review_source(
+            self, session, checkpoint, revalidation=revalidation
         )
-        if approval is not None:
-            approval, pending_round = _pending_approval_and_round_for_atomic_claim(
-                checkpoint,
-                approval_id=approval.approval_id,
-                tool_round_id=approval.tool_round_id,
-                gating_tool_call_id=approval.tool_call_id,
-                redactor=self._secret_redactor,
-                runtime_session=session,
-            )
-            pending = approval
-            kind = "tool_approval"
-            interaction_id = approval.approval_id
-            scope = approval.secret_resolution_scope
-            content = [approval.model_dump(mode="json"), pending_round.model_dump(mode="json")]
-            resolution_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
-                checkpoint, redactor=self._secret_redactor
-            )
-            question, options = None, ()
-            expires_at = approval.expires_at
-        else:
-            pending, resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-                checkpoint,
-                redactor=self._secret_redactor,
-                current_run_epoch=session.run_epoch,
-                runtime_session=session,
-            )
-            if (
-                pending is None
-                or pending.session_id != session.id
-                or pending.session_instance_id != session.instance_id
-            ):
-                raise HumanReviewConflict()
-            kind = "user_input"
-            interaction_id = pending.input_id
-            scope = (
-                "unknown"
-                if pending.assistant_publication is None
-                else pending.assistant_publication.secret_resolution_scope
-            )
-            content = pending.model_dump(mode="json")
-            question, options = pending.question, tuple(pending.options)
-            expires_at = None
-        if resolution_intent is not None:
-            # Publication progress can change the checkpoint after a decision
-            # was accepted. Bind a fresh recovery view to that exact progress
-            # and claim; it must never become a new grant to execute the round.
-            content = [content, resolution_intent.model_dump(mode="json")]
-        reviewed = approval_support.reviewed_calls(pending.tool_calls)
-        if len(reviewed.calls) > 128:
-            raise HumanReviewConflict()
-        executable = resolution_intent is None and all(
-            pending_approval_reader.effective_tool_policy_evidence(call)
-            is not ToolPolicyEvidence.AMBIGUOUS
-            for call in pending.tool_calls
-        )
-        source = HumanReviewSource(
-            kind=kind,
-            interaction_id=interaction_id,
-            tool_round_id=pending.tool_round_id,
-            tool_call_id=pending.tool_call_id,
-            secret_resolution_scope=scope,
-            calls=reviewed.calls,
-            arguments_by_call=reviewed.arguments_by_call,
-            planned_arguments_by_call=reviewed.planned_arguments_by_call,
-            question=question,
-            options=options,
-            expires_at=expires_at,
-            executable=executable,
-        )
-        return policy, source, content
 
     async def inspect_human_review(
         self,
         session_id: str,
         context: HumanReviewContext,
+        *,
+        revalidate_paused_calls: bool = True,
     ) -> HumanReviewView:
-        session = await self._session_store.load(session_id)
-        if session is None:
-            raise HumanReviewDenied()
-        _refuse_controller_fork(session)
-        policy = require_review_authority(
-            self._human_review_policy,
-            context,
-            session_id=session.id,
-            session_metadata=session.metadata,
-            action="inspect",
+        return await human_review_inspection.inspect_human_review(
+            self, session_id, context, revalidate_paused_calls=revalidate_paused_calls
         )
-        unavailable = HumanReviewView(
-            status="unavailable",
-            session_id=session_id,
-            guidance="No current review is available; refresh pending interactions.",
-        )
-        try:
-            checkpoint = await self._session_store.load_checkpoint(session_id)
-            if session.status in {
-                SessionStatus.COMPLETED,
-                SessionStatus.INTERRUPTING,
-            }:
-                return unavailable
-            approval_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
-                checkpoint, redactor=self._secret_redactor
-            )
-            _pending, intent = user_input_lifecycle_authority_from_checkpoint(
-                checkpoint,
-                redactor=self._secret_redactor,
-                current_run_epoch=session.run_epoch,
-                runtime_session=session,
-            )
-            if (
-                session.status is SessionStatus.FAILED
-                and approval_intent is None
-                and intent is None
-            ):
-                return unavailable
-            result = self._build_human_review(session, checkpoint, context)
-            # Never return a view read across incarnation, claim or checkpoint changes.
-            current = await self._session_store.load(session_id)
-            if (
-                current != session
-                or await self._session_store.load_checkpoint(session_id) != checkpoint
-            ):
-                return unavailable
-            policy.audit(action="inspect", status=result.status)
-            return result
-        except Exception:
-            return unavailable
 
     async def read_human_review_long_field(
         self, session_id: str, reference: HumanReviewReference, key: str
     ) -> HumanReviewLongFieldView:
-        session = await self._session_store.load(session_id)
-        if session is None:
-            raise HumanReviewDenied()
-        _refuse_controller_fork(session)
-        for action in ("inspect", "decide"):
-            require_review_authority(
-                self._human_review_policy,
-                reference.context,
-                session_id=session.id,
-                session_metadata=session.metadata,
-                action=action,
-            )
-        checkpoint = await self._session_store.load_checkpoint(session_id)
-        if session.status in {SessionStatus.COMPLETED, SessionStatus.INTERRUPTING}:
-            raise HumanReviewConflict()
-        try:
-            policy, source, content = self._human_review_source(session, checkpoint)
-            current = self._review_view(session, policy, source, content, reference.context)
-        except Exception:
-            raise HumanReviewConflict() from None
-        # Only the exact current, permitted view the approver holds opens its long fields.
-        require_current_review(reference, current, denying=False)
-        result = build_long_field(
-            policy=policy,
-            context=reference.context,
-            source=source,
-            view=current,
-            key=key,
-            redactor=self._secret_redactor,
+        return await human_review_inspection.read_human_review_long_field(
+            self, session_id, reference, key
         )
-        if (
-            await self._session_store.load(session_id) != session
-            or await self._session_store.load_checkpoint(session_id) != checkpoint
-        ):
-            raise HumanReviewConflict()
-        try:
-            policy.audit(action="inspect", status=f"long_field_{result.status}")
-        except Exception:
-            raise HumanReviewDenied() from None
-        return result
 
     async def require_human_review_resolution_authority(
         self,
         session_id: str,
         reference: HumanReviewReference | None,
     ) -> None:
-        session = await self._session_store.load(session_id)
-        if session is not None:
-            _refuse_controller_fork(session)
-        if self._human_review_policy is None and reference is None:
-            return
-        if reference is None or session is None:
-            raise HumanReviewDenied()
-        require_review_authority(
-            self._human_review_policy,
-            reference.context,
-            session_id=session_id,
-            session_metadata=session.metadata,
-            action="decide",
+        await human_review_inspection.require_human_review_resolution_authority(
+            self, session_id, reference
         )
 
     def _require_human_review_decision(
@@ -879,32 +725,21 @@ class RecoveryCoordinator:
         *,
         denying: bool,
         accepted_request: bool = False,
+        revalidation: PausedCallRevalidationResult | None = None,
     ) -> None:
-        if reference is None and self._human_review_policy is None:
-            return
-        if reference is None:
-            raise HumanReviewDenied()
-        policy = require_review_authority(
-            self._human_review_policy,
-            reference.context,
-            session_id=session.id,
-            session_metadata=session.metadata,
-            action="decide",
+        human_review_inspection.require_human_review_decision(
+            self,
+            reference,
+            session,
+            checkpoint,
+            denying=denying,
+            accepted_request=accepted_request,
+            revalidation=revalidation,
         )
-        # Callers may reuse an accepted decision only after matching its exact
-        # durable request digest inside this same atomic claim. Its original
-        # view is not a new decision against mutable publication progress.
-        if not accepted_request:
-            current = self._build_human_review(session, checkpoint, reference.context)
-            require_current_review(reference, current, denying=denying)
-        try:
-            policy.audit(action="decide", status="denied" if denying else "accepted")
-        except Exception:
-            raise HumanReviewDenied() from None
 
     @property
     def require_tool_approval_review(self) -> Callable[..., None]:
-        return partial(require_stranded_approval_review, self)
+        return StrandedApprovalReviewCheck(self)
 
     async def _exact_persisted_user_input_manual_recovery(
         self,
@@ -1592,6 +1427,12 @@ class RecoveryCoordinator:
         registered_environment = invocation_context.registered_environment
         budget_policy_snapshot = invocation_context.budget_policy
         claimed_intent: UserInputResolutionIntent | None = None
+        review_revalidation = await self._review_revalidation(
+            loaded_session,
+            checkpoint,
+            getattr(response, "review_reference", None),
+            None if effect_reconciliation is None else effect_reconciliation.review_reference,
+        )
 
         def claim_exact_user_input(
             current_session: Session,
@@ -1619,6 +1460,7 @@ class RecoveryCoordinator:
                         and selected_effect_terminal.reconciliation_request_digest
                         == reconciliation_request_digest(effect_reconciliation)
                     ),
+                    revalidation=review_revalidation,
                 )
             # A due timer, not a person, answers a sleep; its authority was
             # proven above and no human decision exists to review.
@@ -1633,6 +1475,7 @@ class RecoveryCoordinator:
                     current_checkpoint,
                     denying=False,
                     accepted_request=current_intent is not None,
+                    revalidation=review_revalidation,
                 )
             claimed_checkpoint, claimed_intent = checkpoint_with_user_input_resolution_intent(
                 current_checkpoint,
@@ -1998,6 +1841,9 @@ class RecoveryCoordinator:
         registered_environment = invocation_context.registered_environment
         budget_policy_snapshot = invocation_context.budget_policy
         claimed_intent: UserInputResolutionIntent | None = None
+        review_revalidation = await self._review_revalidation(
+            loaded_session, checkpoint, request.review_reference
+        )
 
         def claim_exact_user_input_recovery(
             current_session: Session,
@@ -2024,6 +1870,7 @@ class RecoveryCoordinator:
                     and current_intent.resolution_stage == "manual-recovery"
                     and current_intent.resolution_request_digest == resolution_request_digest
                 ),
+                revalidation=review_revalidation,
             )
             claimed_checkpoint, claimed_intent = checkpoint_with_user_input_resolution_intent(
                 current_checkpoint,
@@ -2518,6 +2365,9 @@ class RecoveryCoordinator:
         pending_round: pending_rounds.PendingToolRound | None = None
         claimed_intent: pending_approval_reader.ApprovalResolutionIntent | None = None
         decision_admitted = False
+        review_revalidation = await self._review_revalidation(
+            loaded_session, checkpoint, request.review_reference
+        )
 
         def claim_exact_approval(
             _current_session: Session,
@@ -2570,6 +2420,7 @@ class RecoveryCoordinator:
                     checkpoint,
                     denying=request.decision is ToolApprovalDecision.DENY,
                     accepted_request=accepted_request,
+                    revalidation=review_revalidation,
                 )
             claimed_checkpoint = _checkpoint_with_legacy_approval_round(
                 checkpoint,
@@ -3104,6 +2955,9 @@ class RecoveryCoordinator:
         pending_approval: PendingToolApproval | None = None
         pending_round: pending_rounds.PendingToolRound | None = None
         claimed_resolution_intent: pending_approval_reader.ApprovalResolutionIntent | None = None
+        review_revalidation = await self._review_revalidation(
+            loaded_session, checkpoint, request.review_reference
+        )
 
         def claim_exact_approval(
             _current_session: Session,
@@ -3121,7 +2975,11 @@ class RecoveryCoordinator:
             if pending_approval != candidate_approval or pending_round != candidate_round:
                 raise RuntimeError("Pending tool approval changed before it was claimed.")
             self._require_human_review_decision(
-                request.review_reference, _current_session, checkpoint, denying=True
+                request.review_reference,
+                _current_session,
+                checkpoint,
+                denying=True,
+                revalidation=review_revalidation,
             )
             current_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
                 checkpoint,

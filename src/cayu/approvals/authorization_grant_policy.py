@@ -41,6 +41,7 @@ from cayu.runtime.execution_identity import (
 )
 from cayu.tools.policy import (
     TOOL_POLICY_DRY_RUN_METADATA_KEY,
+    TOOL_POLICY_REAUTHORIZATION_METADATA_KEY,
     ToolPolicy,
     ToolPolicyDecision,
     ToolPolicyRequest,
@@ -311,7 +312,33 @@ class ToolAuthorizationGrantPolicy(ToolPolicy):
             )
         grant = grants[0]
         if request.metadata.get(TOOL_POLICY_DRY_RUN_METADATA_KEY) is True:
-            # A preview records no grant use and draws no sample: the call never runs.
+            if request.metadata.get(TOOL_POLICY_REAUTHORIZATION_METADATA_KEY) is True:
+                bucket = tool_authorization_grant_sample_bucket(
+                    grant_id=grant.grant_id,
+                    session_id=request.session.id,
+                    tool_call_id=request.tool_call_id,
+                    tool_round_id=request.tool_round_id,
+                )
+                if bucket < grant.sampled_review_rate_bps:
+                    evidence = {
+                        **grant.evidence_payload(),
+                        "decision": ToolAuthorizationGrantUseDecision.SAMPLED_REVIEW.value,
+                        "sample_bucket": bucket,
+                        "sampled_review_rate_bps": grant.sampled_review_rate_bps,
+                    }
+                    sampled_result = base.model_copy(
+                        update={
+                            "reason": "Authorization grant selected this call for sampled review.",
+                            "metadata": {
+                                **base.metadata,
+                                TOOL_AUTHORIZATION_GRANT_METADATA_KEY: evidence,
+                            },
+                        }
+                    )
+                    return self._with_offer(
+                        sampled_result, grantable=False, reason="sampled_review"
+                    )
+            # A preview records no grant use: the call does not run here.
             return ToolPolicyResult(
                 decision=ToolPolicyDecision.ALLOW,
                 reason=(

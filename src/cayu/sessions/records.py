@@ -443,6 +443,14 @@ def _require_bounded_session_id(value: str, field_name: str) -> str:
     return value
 
 
+_PENDING_ACTION_PROFILE_METADATA_KEYS = (
+    "cayu:execution_profile",
+    "cayu:tool_capability_ceiling",
+    "cayu:fork_simulated_tools",
+    "cayu:fork_overlay",
+)
+
+
 class PendingActionSession(BaseModel):
     """Bounded session identity embedded in pending-action query results."""
 
@@ -466,6 +474,8 @@ class PendingActionSession(BaseModel):
     updated_at: datetime
     labels: dict[str, str] = Field(default_factory=dict)
     execution_deadline: ExecutionDeadlineReport | None = None
+    # Runtime-owned profile keys read from the same session row for zero-extra-read drift checks.
+    profile_metadata: dict[str, Any] = Field(default_factory=dict, exclude=True, repr=False)
 
     @classmethod
     def from_session(cls, session: Session) -> PendingActionSession:
@@ -488,6 +498,11 @@ class PendingActionSession(BaseModel):
             execution_deadline=ExecutionDeadlineReport.from_metadata(
                 session.metadata, top_level=session.parent_session_id is None
             ),
+            profile_metadata={
+                key: session.metadata[key]
+                for key in _PENDING_ACTION_PROFILE_METADATA_KEYS
+                if key in session.metadata
+            },
         )
 
     @field_validator(

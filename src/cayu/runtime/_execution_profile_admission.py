@@ -68,7 +68,7 @@ from cayu.sessions._model_failover import (
     ModelTarget,
     copy_model_failover_policy,
 )
-from cayu.sessions.records import Session
+from cayu.sessions.records import PendingActionSession, Session
 from cayu.tools.discovery import (
     ToolDiscoveryProjectionKind,
     resolve_tool_discovery_projection,
@@ -790,6 +790,157 @@ def require_matching_recovery_failover_policy(
         )
 
 
+def candidate_execution_profile_for_session(
+    *,
+    session: Session | PendingActionSession,
+    expected_profile: ExecutionProfileIdentity,
+    registered_agent: runtime_records.RegisteredAgentState,
+    registered_provider: runtime_records.RegisteredProvider,
+    runtime_version: str | None,
+    redactor: SecretRedactor,
+    runtime_build_provenance: RuntimeBuildProvenance | None = None,
+    process_identity: str = "standalone-profile-builder",
+    registered_environment: runtime_records.RegisteredEnvironment | None = None,
+    runtime_hooks: tuple[runtime_records.RegisteredRuntimeHook, ...] = (),
+    loop_policies: tuple[Any, ...] = (),
+    loop_policy_identities: tuple[ExecutionProfileBehaviorIdentity | None, ...] = (),
+    invocation_loop_policies: tuple[Any, ...] | None = None,
+    invocation_loop_policy_identities: tuple[ExecutionProfileBehaviorIdentity | None, ...] = (),
+    invocation_loop_policy_instance_identities: tuple[str | None, ...] = (),
+    provider_options: Mapping[str, Any] | None = None,
+    provider_options_process_local: bool = False,
+    thinking: Mapping[str, Any] | None = None,
+    app_budget_limit_ids: tuple[str, ...] = (),
+    request_budget_limit_ids: tuple[str, ...] = (),
+    structured_output: Mapping[str, Any] | None = None,
+    finalization: Mapping[str, Any] | None = None,
+    invocation_semantics_available: bool = False,
+    tool_capability_ceiling: tuple[str, ...] | None = None,
+    resolve_provider: Callable[[str], runtime_records.RegisteredProvider] | None = None,
+    resolve_candidate_provider_options: Callable[
+        [runtime_records.RegisteredProvider, str], tuple[Mapping[str, Any] | None, bool]
+    ]
+    | None = None,
+    resolve_identity: Callable[..., ExecutionProfileIdentity] = resolve_execution_profile_identity,
+) -> tuple[ExecutionProfileIdentity, ModelFailoverProfileResolution | None]:
+    """Build the current in-memory candidate profile for a session's stored profile."""
+
+    def candidate_profile(
+        provider: runtime_records.RegisteredProvider,
+        model: str,
+        expected: ExecutionProfileIdentity,
+    ) -> ExecutionProfileIdentity:
+        options, options_process_local = (
+            (provider_options, provider_options_process_local)
+            if resolve_candidate_provider_options is None
+            else resolve_candidate_provider_options(provider, model)
+        )
+        candidate = resolve_identity(
+            registered_agent=registered_agent,
+            provider_name=provider.name,
+            model=model,
+            durable_system_prompt=None,
+            runtime_name="cayu",
+            runtime_version=runtime_version,
+            runtime_build_provenance=runtime_build_provenance,
+            redactor=redactor,
+            process_identity=process_identity,
+            registered_environment=registered_environment,
+            runtime_hooks=runtime_hooks,
+            loop_policies=loop_policies,
+            loop_policy_identities=loop_policy_identities,
+            invocation_loop_policies=(
+                () if invocation_loop_policies is None else invocation_loop_policies
+            ),
+            invocation_loop_policy_identities=invocation_loop_policy_identities,
+            invocation_loop_policy_instance_identities=(invocation_loop_policy_instance_identities),
+            registered_provider=provider,
+            provider_options=options,
+            provider_options_process_local=options_process_local,
+            thinking=thinking,
+            app_budget_limit_ids=app_budget_limit_ids,
+            request_budget_limit_ids=request_budget_limit_ids,
+            structured_output=structured_output,
+            # When only authenticating a stored invocation, its authoritative
+            # components replace these temporary construction inputs below.
+            finalization={} if finalization is None else finalization,
+            # A tool a later release dropped is profile drift, not a malformed
+            # ceiling: leaving it out yields a candidate that differs from the
+            # stored profile, so recovery refuses with a profile mismatch and a
+            # session stranded by it can still be closed.
+            tool_capability_ceiling=(
+                None
+                if tool_capability_ceiling is None
+                # In the current registration's order, so reordered tools read as a
+                # changed profile too.
+                else tuple(
+                    name for name in registered_agent.tools if name in tool_capability_ceiling
+                )
+            ),
+        )
+        # A simulating fork's tools have their effects taken away, as when it ran.
+        session_metadata = (
+            session.metadata if isinstance(session, Session) else session.profile_metadata
+        )
+        candidate = _execution_profile_with_simulated_tools(
+            candidate,
+            sorted(fork_simulated_tools(session_metadata)),
+            stand_ins=sorted(fork_stand_in_tools(session_metadata)),
+        )
+        if invocation_loop_policies is None and expected.schema_version >= 2:
+            candidate = execution_profile_with_component(
+                candidate,
+                expected.component(ExecutionProfileComponentClass.INVOCATION_POLICIES),
+            )
+        candidate = execution_profile_with_component(
+            candidate,
+            expected.component(ExecutionProfileComponentClass.DURABLE_SYSTEM_PROJECTION),
+        )
+        if expected.schema_version >= 4 and not invocation_semantics_available:
+            for component_class in (
+                ExecutionProfileComponentClass.PROVIDER_REQUEST_POLICY,
+                ExecutionProfileComponentClass.INVOCATION_BUDGET_POLICY,
+                ExecutionProfileComponentClass.STRUCTURED_OUTPUT,
+                ExecutionProfileComponentClass.FINALIZATION,
+            ):
+                candidate = execution_profile_with_component(
+                    candidate,
+                    expected.component(component_class),
+                )
+        return candidate
+
+    if expected_profile.model_failover is not None:
+        binding = expected_profile.model_failover
+        if resolve_provider is None or resolve_candidate_provider_options is None:
+            raise ValueError(
+                "Failover continuation requires every candidate configuration resolver."
+            )
+        expected_profiles = {
+            (target.provider_name, target.model): stored.as_profile()
+            for target, stored in zip(
+                binding.plan.candidates, binding.candidate_profiles, strict=True
+            )
+        }
+        model_failover = resolve_model_failover_execution_profile(
+            policy=ModelFailoverPolicy(
+                fallbacks=tuple(
+                    ModelTarget(provider_name=target.provider_name, model=target.model)
+                    for target in binding.plan.candidates[1:]
+                ),
+                max_total_attempts=binding.plan.max_total_attempts,
+            ),
+            primary=ModelTarget(provider_name=registered_provider.name, model=session.model),
+            registered_primary=registered_provider,
+            resolve_provider=resolve_provider,
+            resolve_candidate_profile=lambda provider, model: candidate_profile(
+                provider, model, expected_profiles[(provider.name, model)]
+            ),
+            redactor=redactor,
+        )
+        return model_failover.profile, model_failover
+    return candidate_profile(registered_provider, session.model, expected_profile), None
+
+
 def prepare_execution_profile_continuation(
     *,
     session: Session,
@@ -913,123 +1064,44 @@ def prepare_execution_profile_continuation(
             "Pending recovery state does not reference the active invocation execution profile."
         )
 
-    def candidate_profile(
-        provider: runtime_records.RegisteredProvider,
-        model: str,
-        expected: ExecutionProfileIdentity,
-    ) -> ExecutionProfileIdentity:
-        options, options_process_local = (
-            (provider_options, provider_options_process_local)
-            if resolve_candidate_provider_options is None
-            else resolve_candidate_provider_options(provider, model)
-        )
-        candidate = resolve_execution_profile_identity(
-            registered_agent=registered_agent,
-            provider_name=provider.name,
-            model=model,
-            durable_system_prompt=None,
-            runtime_name="cayu",
-            runtime_version=runtime_version,
-            runtime_build_provenance=runtime_build_provenance,
-            redactor=redactor,
-            process_identity=process_identity,
-            registered_environment=registered_environment,
-            runtime_hooks=runtime_hooks,
-            loop_policies=loop_policies,
-            loop_policy_identities=loop_policy_identities,
-            invocation_loop_policies=(
-                () if invocation_loop_policies is None else invocation_loop_policies
-            ),
-            invocation_loop_policy_identities=invocation_loop_policy_identities,
-            invocation_loop_policy_instance_identities=(invocation_loop_policy_instance_identities),
-            registered_provider=provider,
-            provider_options=options,
-            provider_options_process_local=options_process_local,
-            thinking=thinking,
-            app_budget_limit_ids=app_budget_limit_ids,
-            request_budget_limit_ids=request_budget_limit_ids,
-            structured_output=structured_output,
-            # When only authenticating a stored invocation, its authoritative
-            # components replace these temporary construction inputs below.
-            finalization={} if finalization is None else finalization,
-            # A tool a later release dropped is profile drift, not a malformed
-            # ceiling: leaving it out yields a candidate that differs from the
-            # stored profile, so recovery refuses with a profile mismatch and a
-            # session stranded by it can still be closed.
-            tool_capability_ceiling=(
-                None
-                if tool_capability_ceiling is None
-                # In the current registration's order, so reordered tools read as a
-                # changed profile too.
-                else tuple(
-                    name for name in registered_agent.tools if name in tool_capability_ceiling
-                )
-            ),
-        )
-        # A simulating fork's tools have their effects taken away, as when it ran.
-        candidate = _execution_profile_with_simulated_tools(
-            candidate,
-            sorted(fork_simulated_tools(session.metadata)),
-            stand_ins=sorted(fork_stand_in_tools(session.metadata)),
-        )
-        if invocation_loop_policies is None and expected.schema_version >= 2:
-            candidate = execution_profile_with_component(
-                candidate,
-                expected.component(ExecutionProfileComponentClass.INVOCATION_POLICIES),
-            )
-        candidate = execution_profile_with_component(
-            candidate,
-            expected.component(ExecutionProfileComponentClass.DURABLE_SYSTEM_PROJECTION),
-        )
-        if expected.schema_version >= 4 and not invocation_semantics_available:
-            for component_class in (
-                ExecutionProfileComponentClass.PROVIDER_REQUEST_POLICY,
-                ExecutionProfileComponentClass.INVOCATION_BUDGET_POLICY,
-                ExecutionProfileComponentClass.STRUCTURED_OUTPUT,
-                ExecutionProfileComponentClass.FINALIZATION,
-            ):
-                candidate = execution_profile_with_component(
-                    candidate,
-                    expected.component(component_class),
-                )
-        return candidate
+    def candidate_profile(**kwargs: Any) -> ExecutionProfileIdentity:
+        return resolve_execution_profile_identity(**kwargs)
 
     model_failover = None
     if frozen_candidate_profile is not None:
         if type(frozen_candidate_profile) is not ExecutionProfileIdentity:
             raise TypeError("frozen_candidate_profile must be an ExecutionProfileIdentity or None.")
         candidate = frozen_candidate_profile
-    elif snapshot.profile.model_failover is not None:
-        binding = snapshot.profile.model_failover
-        if resolve_provider is None or resolve_candidate_provider_options is None:
-            raise ValueError(
-                "Failover continuation requires every candidate configuration resolver."
-            )
-        expected_profiles = {
-            (target.provider_name, target.model): stored.as_profile()
-            for target, stored in zip(
-                binding.plan.candidates, binding.candidate_profiles, strict=True
-            )
-        }
-        model_failover = resolve_model_failover_execution_profile(
-            policy=ModelFailoverPolicy(
-                fallbacks=tuple(
-                    ModelTarget(provider_name=target.provider_name, model=target.model)
-                    for target in binding.plan.candidates[1:]
-                ),
-                max_total_attempts=binding.plan.max_total_attempts,
-            ),
-            primary=ModelTarget(provider_name=registered_provider.name, model=session.model),
-            registered_primary=registered_provider,
-            resolve_provider=resolve_provider,
-            resolve_candidate_profile=lambda provider, model: candidate_profile(
-                provider, model, expected_profiles[(provider.name, model)]
-            ),
-            redactor=redactor,
-        )
-        candidate = model_failover.profile
     else:
-        candidate = candidate_profile(registered_provider, session.model, snapshot.profile)
+        candidate, model_failover = candidate_execution_profile_for_session(
+            session=session,
+            expected_profile=snapshot.profile,
+            registered_agent=registered_agent,
+            registered_provider=registered_provider,
+            runtime_version=runtime_version,
+            redactor=redactor,
+            runtime_build_provenance=runtime_build_provenance,
+            process_identity=process_identity,
+            registered_environment=registered_environment,
+            runtime_hooks=runtime_hooks,
+            loop_policies=loop_policies,
+            loop_policy_identities=loop_policy_identities,
+            invocation_loop_policies=invocation_loop_policies,
+            invocation_loop_policy_identities=invocation_loop_policy_identities,
+            invocation_loop_policy_instance_identities=invocation_loop_policy_instance_identities,
+            provider_options=provider_options,
+            provider_options_process_local=provider_options_process_local,
+            thinking=thinking,
+            app_budget_limit_ids=app_budget_limit_ids,
+            request_budget_limit_ids=request_budget_limit_ids,
+            structured_output=structured_output,
+            finalization=finalization,
+            invocation_semantics_available=invocation_semantics_available,
+            tool_capability_ceiling=tool_capability_ceiling,
+            resolve_provider=resolve_provider,
+            resolve_candidate_provider_options=resolve_candidate_provider_options,
+            resolve_identity=candidate_profile,
+        )
     return ExecutionProfileContinuationPlan(
         snapshot=snapshot,
         candidate_profile=candidate,

@@ -34,7 +34,13 @@ import type {
   RecoveryRequest,
 } from "../types"
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
-import { approvalMarks, decidedCalls } from "./inbox-approval"
+import {
+  activeDetailForCalls,
+  approvalMarks,
+  decidedCalls,
+  hasUncheckedCalls,
+  withDetailCalls,
+} from "./inbox-approval"
 import { mergedNoteState, mergeOutOfDate, mergeSummary, notesFor } from "./inbox-merge"
 import { noticeFields, noticeLines, noticeLink } from "./inbox-notice"
 import { noLongerWaits, proposalQuery } from "./inbox-proposal"
@@ -162,6 +168,7 @@ export function InboxCard({
   })
   // What a waiting approval rests on is read only when the person opens that section.
   const [reliedOpen, setReliedOpen] = useState(false)
+  const [reliedBaseUpdatedAt, setReliedBaseUpdatedAt] = useState<number | null>(null)
   // While open it is read again on the Inbox's own cadence, and on each reopening: the
   // list never carries it, so a doubt raised meanwhile reaches the card only this way.
   const { pollMs = 10_000 } = host.inbox
@@ -173,6 +180,14 @@ export function InboxCard({
     refetchInterval: pollMs,
     retry: false,
   })
+  const toggleRelied = (open: boolean) => {
+    if (open && !reliedOpen) {
+      setReliedBaseUpdatedAt(reliedOn.dataUpdatedAt)
+      setCheckedCalls(null)
+    }
+    if (!open) setReliedBaseUpdatedAt(null)
+    setReliedOpen(open)
+  }
   // What the open section last showed. A read that ends after it was closed isn't seen.
   const shown = reliedOpen ? reliedOn.data?.knowledge_relied_on?.digest : undefined
   const seen = useRef<string | undefined>(undefined)
@@ -180,6 +195,35 @@ export function InboxCard({
     if (shown) seen.current = shown
   }, [shown])
   const queryClient = useQueryClient()
+  // Explicit single-item read for profile-changed items whose listed outcomes are unchecked.
+  const [checkedCalls, setCheckedCalls] = useState<{
+    forItem: InboxItem
+    state: InboxItemState
+    updatedAt: number
+  } | null>(null)
+  const [checkingCalls, setCheckingCalls] = useState(false)
+  const [checkCallsError, setCheckCallsError] = useState(false)
+  const callCheckRequest = useRef<AbortController | null>(null)
+  useEffect(() => () => callCheckRequest.current?.abort(), [])
+  const checkCalls = async () => {
+    if (!api.item || checkingCalls) return
+    callCheckRequest.current?.abort()
+    const controller = new AbortController()
+    callCheckRequest.current = controller
+    const target = item
+    setCheckingCalls(true)
+    setCheckCallsError(false)
+    try {
+      const state = await api.item(target.id, controller.signal)
+      if (!controller.signal.aborted) {
+        setCheckedCalls({ forItem: target, state, updatedAt: Date.now() })
+      }
+    } catch {
+      if (!controller.signal.aborted) setCheckCallsError(true)
+    } finally {
+      if (!controller.signal.aborted) setCheckingCalls(false)
+    }
+  }
   // Kept by the host until sent, so a sign-in reload or gate can't drop what was typed.
   const [answer, setAnswer] = useDraft(`inbox:${item.id}:answer`, "")
   const [reason, setReason] = useDraft(`inbox:${item.id}:reason`, "")
@@ -213,7 +257,7 @@ export function InboxCard({
     onError: (error) => {
       if (!isKnowledgeChangedConflict(error)) return
       // Show what it rests on now, before the next approval can name it as seen.
-      setReliedOpen(true)
+      toggleRelied(true)
       void reliedOn.refetch()
     },
   })
@@ -237,6 +281,43 @@ export function InboxCard({
   // Decided elsewhere, expired or closed since the Inbox was read.
   const goneSince = !decided && item.kind === "knowledge" && noLongerWaits(knowledgeSource.error)
   const ended = decided || goneSince
+  const activeDetail = activeDetailForCalls({
+    item,
+    reliedOpen,
+    reliedData: reliedOn.data,
+    reliedDataUpdatedAt: reliedOn.dataUpdatedAt,
+    reliedBaseUpdatedAt,
+    checked: checkedCalls,
+  })
+  const displayItem = withDetailCalls(item, activeDetail)
+  const listedUnchecked = hasUncheckedCalls(item)
+  const stillUnchecked = hasUncheckedCalls(displayItem)
+  const needsCallCheck =
+    (item.kind === "approval" || item.kind === "question") &&
+    !ended &&
+    !!api.item &&
+    listedUnchecked
+  const callCheckAction = needsCallCheck ? (
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={checkingCalls || (reliedOpen && reliedOn.isFetching)}
+        onClick={() => void checkCalls()}
+      >
+        {checkingCalls || (reliedOpen && reliedOn.isFetching)
+          ? "Checking…"
+          : stillUnchecked
+            ? "Check calls"
+            : "Recheck calls"}
+      </Button>
+      {checkCallsError && (
+        <span role="alert" className="text-destructive">
+          Calls couldn't be checked.
+        </span>
+      )}
+    </div>
+  ) : null
   const knowledgeReady =
     !readsKnowledge ||
     (!!knowledgeSource.data &&
@@ -363,7 +444,8 @@ export function InboxCard({
             ))}
           </ul>
         )}
-        <DecidedCalls item={item} />
+        <DecidedCalls item={displayItem} />
+        {callCheckAction}
       </>
     )
     actions = (
@@ -389,7 +471,8 @@ export function InboxCard({
     body = (
       <>
         <p className="leading-relaxed">{item.question}</p>
-        <DecidedCalls item={item} />
+        <DecidedCalls item={displayItem} />
+        {callCheckAction}
       </>
     )
     actions = answering
@@ -667,7 +750,7 @@ export function InboxCard({
           <details
             className="text-xs text-muted-foreground"
             open={reliedOpen}
-            onToggle={(event) => setReliedOpen(event.currentTarget.open)}
+            onToggle={(event) => toggleRelied(event.currentTarget.open)}
           >
             <summary className="cursor-pointer">Knowledge it rests on</summary>
             <div className="mt-2 space-y-1">

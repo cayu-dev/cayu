@@ -365,6 +365,16 @@ def pending_action_session_from_row(
     row: sqlite3.Row,
     labels: dict[str, str] | None = None,
 ) -> PendingActionSession:
+    keys = set(row.keys())
+    profile_metadata: dict[str, Any] = {}
+    for column, meta_key in (
+        ("execution_profile_json", "cayu:execution_profile"),
+        ("tool_capability_ceiling_json", "cayu:tool_capability_ceiling"),
+        ("fork_simulated_tools_json", "cayu:fork_simulated_tools"),
+        ("fork_overlay_json", "cayu:fork_overlay"),
+    ):
+        if column in keys and row[column] is not None:
+            profile_metadata[meta_key] = json.loads(row[column])
     return PendingActionSession(
         id=row["id"],
         instance_id=row["instance_id"],
@@ -411,6 +421,7 @@ def pending_action_session_from_row(
             },
             top_level=row["parent_session_id"] is None,
         ),
+        profile_metadata=profile_metadata,
     )
 
 

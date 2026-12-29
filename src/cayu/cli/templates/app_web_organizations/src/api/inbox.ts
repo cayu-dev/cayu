@@ -6,7 +6,7 @@ import type { Requester } from "@kit/data";
  * Cayu's scoped routes under /app/resources, which decide what the person may see and settle.
  * Text in an item comes from the Agent and its model: show it as text, never as markup.
  */
-const onGrant = z.enum(["eligible", "denied", "withheld"]);
+const onGrant = z.enum(["eligible", "denied", "withheld", "refused", "unchecked"]);
 // Runs the call's tool will make in other places, as it planned them; absent when it planned none.
 const plannedRun = z.object({ tool_name: z.string(), place: z.string(), reason: z.string().nullable() });
 const calls = z.array(

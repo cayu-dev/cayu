@@ -22,7 +22,7 @@ from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 from uuid import uuid4
 
 from cayu import _application_accounting as accounting
@@ -9831,3 +9831,27 @@ class CayuApp(
         event_batches.validate_workflow_event_batch(events, allow_cayu_internal=False)
         emitted = await self._event_writer.emit_many(session_id, events)
         return [await self._project_emitted_event_for_public_api(event) for event in emitted]
+
+    def _session_execution_profile_differs(self, session: Any) -> bool:
+        """Whether ``session``'s execution profile differs from this process (zero store reads)."""
+
+        return self._recovery_coordinator.session_execution_profile_differs(session)
+
+    async def _revalidated_pending_calls(
+        self,
+        session: Session,
+        *,
+        expected_kind: Literal["approval", "question"],
+        expected_action_id: str | None,
+    ) -> Any:
+        """Read-only revalidation for a profile-changed pending approval or question."""
+
+        if not self._session_execution_profile_differs(session):
+            return None
+        checkpoint = await self.session_store.load_checkpoint(session.id)
+        return await self._recovery_coordinator.inspect_paused_call_adoption(
+            session,
+            checkpoint,
+            expected_kind=expected_kind,
+            expected_action_id=expected_action_id,
+        )

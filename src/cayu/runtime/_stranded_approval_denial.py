@@ -9,7 +9,8 @@ continuation is refused before anything resumed.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from cayu.approvals.tools import (
@@ -36,6 +37,7 @@ def require_stranded_approval_review(
     checkpoint: dict[str, Any] | None,
     *,
     accepted_request: bool = False,
+    revalidation: Any = None,
 ) -> None:
     """Validate human review before settling a denial outside the approval claim."""
     coordinator._require_human_review_decision(
@@ -44,7 +46,35 @@ def require_stranded_approval_review(
         checkpoint,
         denying=request.decision is ToolApprovalDecision.DENY,
         accepted_request=accepted_request,
+        revalidation=revalidation,
     )
+
+
+class StrandedApprovalReviewCheck:
+    """Callable review check with async precomputation for profile-changed pauses."""
+
+    def __init__(self, coordinator: RecoveryCoordinator) -> None:
+        self._coordinator = coordinator
+
+    async def prepare(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> Callable[..., None]:
+        revalidation = await self._coordinator.inspect_paused_call_adoption(session, checkpoint)
+        return partial(
+            require_stranded_approval_review, self._coordinator, revalidation=revalidation
+        )
+
+    def __call__(
+        self,
+        request: ToolApprovalRequest,
+        session: Session,
+        checkpoint: dict[str, Any] | None,
+        *,
+        accepted_request: bool = False,
+    ) -> None:
+        require_stranded_approval_review(
+            self._coordinator, request, session, checkpoint, accepted_request=accepted_request
+        )
 
 
 async def replay_stranded_denial(

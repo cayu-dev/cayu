@@ -146,6 +146,16 @@ def pending_action_session_from_row(
     row: tuple[Any, ...],
     labels: dict[str, str] | None = None,
 ) -> PendingActionSession:
+    profile_metadata = {
+        meta_key: row[idx]
+        for idx, meta_key in (
+            (17, "cayu:execution_profile"),
+            (18, "cayu:tool_capability_ceiling"),
+            (19, "cayu:fork_simulated_tools"),
+            (20, "cayu:fork_overlay"),
+        )
+        if len(row) > idx and row[idx] is not None
+    }
     return PendingActionSession(
         id=row[0],
         instance_id=row[13],
@@ -176,6 +186,7 @@ def pending_action_session_from_row(
             },
             top_level=row[4] is None,
         ),
+        profile_metadata=profile_metadata,
     )
 
 

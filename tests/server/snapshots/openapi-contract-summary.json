@@ -32340,7 +32340,9 @@
           "enum": [
             "eligible",
             "denied",
-            "withheld"
+            "withheld",
+            "refused",
+            "unchecked"
           ],
           "title": "On Grant",
           "type": "string"
@@ -32810,11 +32812,13 @@
       "description": "One of the calls that approving, or answering a question, lets go on.",
       "properties": {
         "on_grant": {
-          "description": "What approving or answering does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.",
+          "description": "What approving or answering does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. refused: the current profile would refuse this call if approved or answered; deny so the agent can ask again. unchecked: the session's execution profile changed and this call has not been checked yet (open the item to check it). Denying runs none of them.",
           "enum": [
             "eligible",
             "denied",
-            "withheld"
+            "withheld",
+            "refused",
+            "unchecked"
           ],
           "title": "On Grant",
           "type": "string"

@@ -8847,6 +8847,13 @@ class IncompleteSessionRecovery:
             "denied_at": self._clock().isoformat(),
         }
 
+        prepare_review = getattr(require_review, "prepare", None)
+        check_review = (
+            await prepare_review(session, checkpoint)
+            if prepare_review is not None and request.review_reference is not None
+            else require_review
+        )
+
         def end_with_denial(
             current_session: Session, current: dict[str, Any] | None
         ) -> dict[str, Any]:
@@ -8860,7 +8867,7 @@ class IncompleteSessionRecovery:
             ):
                 raise RuntimeError("Tool approval was claimed before its denial ended the session.")
             require_expired_session_deadline(current_session)
-            require_review(request, current_session, current)
+            check_review(request, current_session, current)
             copied, durable_round = self._checkpoint_without_pending_approval_round(
                 current_session, current, pending_round, pending_approval
             )

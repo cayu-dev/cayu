@@ -329,7 +329,7 @@ export interface InboxItem {
      */
     calls?: {
       tool_name: string | null
-      on_grant: "eligible" | "denied" | "withheld"
+      on_grant: "eligible" | "denied" | "withheld" | "refused" | "unchecked"
       reason: string | null
       /** The runs its tool will make in other places if it runs. Absent when it planned none. */
       planned_runs?: {
@@ -362,7 +362,7 @@ export interface InboxItem {
    */
   question_calls?: {
     tool_name: string | null
-    on_grant: "eligible" | "denied" | "withheld"
+    on_grant: "eligible" | "denied" | "withheld" | "refused" | "unchecked"
     reason: string | null
     /** The runs its tool will make in other places if it runs. Absent when it planned none. */
     planned_runs?: {
@@ -698,7 +698,7 @@ export interface HumanReviewView {
   calls?: {
     tool_call_id: string
     tool_name: string
-    on_grant: "eligible" | "denied" | "withheld"
+    on_grant: "eligible" | "denied" | "withheld" | "refused" | "unchecked"
     /** The runs its tool planned in other places. Their arguments are in `fields`. */
     planned_runs?: { tool_name: string; place: string }[]
   }[]

@@ -1575,16 +1575,27 @@ class ReviewedCalls(NamedTuple):
     planned_arguments_by_call: dict[str, tuple[dict[str, Any], ...]]
 
 
-def reviewed_calls(round_calls: Iterable[PendingToolCallApproval]) -> ReviewedCalls:
+def reviewed_calls(
+    round_calls: Iterable[PendingToolCallApproval],
+    *,
+    revalidation: Any = None,
+) -> ReviewedCalls:
     """What a review of a round shows its policy, while it waits and once it was decided."""
 
     settled = pending_approval_reader.settled_calls(round_calls)
+
+    def _on_grant(call: PendingToolCallApproval):
+        stored = pending_approval_reader.call_on_grant(call)
+        return (
+            stored if revalidation is None else revalidation.on_grant_for(call.tool_call_id, stored)
+        )
+
     return ReviewedCalls(
         tuple(
             HumanReviewCall(
                 tool_call_id=call.tool_call_id,
                 tool_name=call.tool_name,
-                on_grant=pending_approval_reader.call_on_grant(call),
+                on_grant=_on_grant(call),
                 planned_runs=tuple(
                     HumanReviewPlannedRun(tool_name=run.tool_name, place=run.place)
                     for run in call.planned_runs

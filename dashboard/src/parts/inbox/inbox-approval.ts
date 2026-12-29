@@ -4,7 +4,7 @@
  * shown as escaped text like the rest of the item.
  */
 
-import type { InboxItem } from "../types"
+import type { InboxItem, InboxItemState } from "../types"
 
 type ApprovalContext = NonNullable<InboxItem["approval"]>
 
@@ -18,8 +18,14 @@ const ON_GRANT = {
   eligible: "runs if you approve",
   denied: "denied by the policy, doesn't run",
   withheld: "can't run, since nothing allows it",
+  refused: "approval would be refused; deny so the agent can ask again",
+  unchecked: "checked when opened",
 } as const
-const ON_ANSWER = { ...ON_GRANT, eligible: "goes on when you answer" } as const
+const ON_ANSWER = {
+  ...ON_GRANT,
+  eligible: "goes on when you answer",
+  refused: "would be refused under current policy",
+} as const
 
 /**
  * Every call one decision or answer settles, a line each: `null` when it is only the one the
@@ -60,6 +66,73 @@ export function decidedCalls(item: {
       reason: run.reason ?? null,
     })),
   }))
+}
+
+/** True when any listed call outcome was deferred until the item is read on its own. */
+export function hasUncheckedCalls(item: {
+  kind?: InboxItem["kind"]
+  question_calls?: InboxItem["question_calls"]
+  approval?: ApprovalContext | null
+}): boolean {
+  const calls = (item.kind === "question" ? item.question_calls : item.approval?.calls) ?? []
+  return calls.some((call) => call.on_grant === "unchecked")
+}
+
+/**
+ * Detail read eligible to override a listed item's call outcomes:
+ * - A fresh read from an open knowledge section (`dataUpdatedAt > reliedBaseUpdatedAt`), or
+ * - An explicit check performed for the current listed item reference (`checked.forItem === item`).
+ *
+ * When both are present, whichever completed more recently wins (preferring the explicit check
+ * on a timestamp tie). A disabled query's cached data is never used, so closing the knowledge
+ * section and receiving a newer unchecked listing after a redeploy never resurrects stale outcomes.
+ */
+export function activeDetailForCalls(options: {
+  item: InboxItem
+  reliedOpen: boolean
+  reliedData?: InboxItemState | null
+  reliedDataUpdatedAt: number
+  reliedBaseUpdatedAt: number | null
+  checked: { forItem: InboxItem; state: InboxItemState; updatedAt: number } | null
+}): InboxItemState | null {
+  const { item, reliedOpen, reliedData, reliedDataUpdatedAt, reliedBaseUpdatedAt, checked } =
+    options
+  const freshRelied =
+    reliedOpen &&
+    reliedData &&
+    reliedBaseUpdatedAt !== null &&
+    reliedDataUpdatedAt > reliedBaseUpdatedAt
+      ? reliedData
+      : null
+  const currentCheck = checked && checked.forItem === item ? checked : null
+  if (freshRelied && currentCheck) {
+    return currentCheck.updatedAt >= reliedDataUpdatedAt ? currentCheck.state : freshRelied
+  }
+  if (currentCheck) return currentCheck.state
+  return freshRelied
+}
+
+/**
+ * Replaces a listed item's call outcomes with the revalidated ones from a single-item read,
+ * when that read is still pending for the same item.
+ */
+export function withDetailCalls(item: InboxItem, detail?: InboxItemState | null): InboxItem {
+  if (!detail || detail.status !== "pending" || !detail.item || detail.item.id !== item.id)
+    return item
+  if (item.kind === "question") {
+    return detail.item.question_calls != null
+      ? { ...item, question_calls: detail.item.question_calls }
+      : item
+  }
+  if (item.kind === "approval" && detail.item.approval?.calls != null) {
+    return {
+      ...item,
+      approval: item.approval
+        ? { ...item.approval, calls: detail.item.approval.calls }
+        : detail.item.approval,
+    }
+  }
+  return item
 }
 
 export interface ApprovalMarks {

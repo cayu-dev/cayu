@@ -271,7 +271,12 @@ export function ProtectedReviewPart({
             <ul>
               {view.calls?.map((call) => (
                 <li key={call.tool_call_id}>
-                  {reviewText(call.tool_name)} ({reviewText(call.tool_call_id)}): {call.on_grant}
+                  {reviewText(call.tool_name)} ({reviewText(call.tool_call_id)}):{" "}
+                  {call.on_grant === "refused"
+                    ? kind === "tool_approval"
+                      ? "refused (deny so the agent can ask again)"
+                      : "refused (would be refused under current policy)"
+                    : call.on_grant}
                 </li>
               ))}
             </ul>

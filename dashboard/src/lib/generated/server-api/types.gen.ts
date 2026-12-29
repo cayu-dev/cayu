@@ -15066,7 +15066,7 @@ export type HumanReviewCall = {
     /**
      * On Grant
      */
-    on_grant: 'eligible' | 'denied' | 'withheld';
+    on_grant: 'eligible' | 'denied' | 'withheld' | 'refused' | 'unchecked';
     /**
      * Planned Runs
      */
@@ -15336,9 +15336,9 @@ export type InboxApprovalCall = {
     /**
      * On Grant
      *
-     * What approving or answering does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.
+     * What approving or answering does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. refused: the current profile would refuse this call if approved or answered; deny so the agent can ask again. unchecked: the session's execution profile changed and this call has not been checked yet (open the item to check it). Denying runs none of them.
      */
-    on_grant: 'eligible' | 'denied' | 'withheld';
+    on_grant: 'eligible' | 'denied' | 'withheld' | 'refused' | 'unchecked';
     /**
      * Planned Runs
      *
