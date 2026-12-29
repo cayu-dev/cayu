@@ -751,6 +751,12 @@ def test_the_container_of_a_lost_run_stays_until_its_files_are_saved(workers, co
                 lost = asyncio.create_task(_recover(second, lease_lost=True))
                 await asyncio.wait_for(never.reached.wait(), 60)
                 await second.lose_lease()
+
+                async def unreachable(*_args, **_kwargs):
+                    raise RuntimeError("store unreachable")
+
+                # Its heartbeat could still renew the claim, and for the normal lease by then.
+                second.app._recovery_ownership.renew_claim = unreachable
             else:
                 result = await _recover(second, lease_lost=True)
                 assert IncompleteSessionRecoveryAction.FAILED in result.actions
