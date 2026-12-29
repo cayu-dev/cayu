@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -67,8 +68,12 @@ from cayu.tasks.parked_continuation import (
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.runners.base import Runner
+    from cayu.sandbox_broker.client import SandboxBrokerClient
+    from cayu.storage._kept_external_run_schema import StoredKeptExternalRun
     from cayu.tasks.store import TaskStore
     from cayu.tasks.worker import RecoveredInterruptedTaskHandler
+    from cayu.tools.base import RunnerHandle
 
 _LOGGER = logging.getLogger(__name__)
 _NOT_TRIED = object()
@@ -99,18 +104,27 @@ async def continue_kept_runs(
     app: CayuApp,
     handler: RecoveredInterruptedTaskHandler,
     *,
-    keep_in: str | os.PathLike[str],
+    keep_in: str | os.PathLike[str] | None = None,
     worker_id: str,
     lease_seconds: int = 300,
     stop: asyncio.Event | None = None,
+    sandbox_broker: SandboxBrokerClient | None = None,
+    runner: Runner | RunnerHandle | None = None,
+    docker_path: str | None = None,
 ) -> None:
-    """Go on with the runs that a worker which is gone left in ``keep_in``, on the same host.
+    """Go on with the runs that a worker which is gone left kept.
 
-    Run it beside ``run_task_worker`` when a worker starts. It looks into ``keep_in`` once. For
-    each run it finds it waits until the process that had it has ended and the lease of its
-    worker has expired, takes the task over, and calls ``handler(app, task, worker_id)``, which
-    calls ``rejoin_external_agent_run`` with ``task_worker_id`` and ``task_lease_expires_at``.
-    It returns when none of these runs is left to wait for.
+    Pass ``keep_in`` to scan a local directory on the same host, or omit
+    ``keep_in`` (``None``) to continue durable sandbox-kept runs recorded in
+    ``app.session_store``.
+
+    Run it beside ``run_task_worker`` when a worker starts. It looks once for
+    kept runs. For each run it finds it waits until the process that had it has
+    ended and the lease of its worker has expired, takes the task over, and
+    calls ``handler(app, task, worker_id)``, which calls
+    ``rejoin_external_agent_run`` with ``task_worker_id`` and
+    ``task_lease_expires_at``. It returns when none of these runs is left to
+    wait for.
 
     A run whose task was cancelled meanwhile is settled instead. A run that can't be taken over
     or rejoined is left as it is, and named in the log.
@@ -122,6 +136,24 @@ async def continue_kept_runs(
         raise ValueError("Going on with kept runs requires their task store.")
     if not declares_parked_handoffs(app.task_store):
         raise ValueError("Going on with kept runs requires a task store with parked handoffs.")
+    if keep_in is None:
+        stored_runs = await app.session_store.list_kept_external_runs()
+        durable_runs = [
+            _DurableKeptWork(
+                app,
+                stored,
+                handler,
+                worker_id,
+                lease_seconds,
+                stop,
+                sandbox_broker=sandbox_broker,
+                runner=runner,
+                docker_path=docker_path,
+            )
+            for stored in stored_runs
+        ]
+        await asyncio.gather(*(run.go_on() for run in durable_runs))
+        return
     root = Path(keep_in).resolve()
     if not root.exists():
         return
@@ -438,16 +470,303 @@ class _KeptWork:
             )
 
 
+class _DurableKeptWork:
+    """One durable sandbox-kept run loaded from ``app.session_store``."""
+
+    def __init__(
+        self,
+        app: CayuApp,
+        stored: StoredKeptExternalRun,
+        handler: RecoveredInterruptedTaskHandler,
+        worker_id: str,
+        lease_seconds: int,
+        stop: asyncio.Event | None,
+        *,
+        sandbox_broker: SandboxBrokerClient | None = None,
+        runner: Runner | RunnerHandle | None = None,
+        docker_path: str | None = None,
+    ) -> None:
+        assert app.task_store is not None
+        self.app = app
+        self.task_store = app.task_store
+        self.session_id = stored.session_id
+        self.handler = handler
+        self.worker_id = worker_id
+        self.lease_seconds = lease_seconds
+        self.stop = stop
+        self.sandbox_broker = sandbox_broker
+        self.runner = runner
+        self.docker_path = docker_path
+        self.tried = False
+
+    async def go_on(self) -> None:
+        try:
+            while await self._step():
+                pass
+        except _Stopping:
+            pass
+        except _Left as left:
+            self._log(str(left), left.way_out)
+        except ValueError as refused:
+            self._log(str(self.app.redact_json(str(refused))).removesuffix("."))
+        except Exception as error:
+            self._log(f"going on with it failed ({type(error).__name__})")
+
+    def _log(self, why: str, way_out: str = _WAY_OUT) -> None:
+        _LOGGER.warning(
+            "A kept run is left as it is: %s. To get it out, %s: session_id=%s",
+            why,
+            way_out,
+            self.app.redact_json(self.session_id),
+        )
+
+    async def _until_stop(self, waiting: Coroutine[Any, Any, None]) -> None:
+        events = [event for event in (self.stop, process_stop_event()) if event is not None]
+        wait = asyncio.create_task(waiting)
+        stops = [asyncio.create_task(event.wait()) for event in events]
+        try:
+            await asyncio.wait((wait, *stops), return_when=asyncio.FIRST_COMPLETED)
+            if any(event.is_set() for event in events):
+                raise _Stopping
+            wait.result()
+        finally:
+            for task in (wait, *stops):
+                task.cancel()
+            await asyncio.gather(wait, *stops, return_exceptions=True)
+
+    async def _step(self) -> bool:
+        from cayu.external_agents._sandbox_kept import (
+            discard_durable_kept_run,
+            parse_stored_sandbox_run,
+            stop_durable_sandbox_run,
+        )
+
+        if self.app._session_control._active_control_tasks.get(self.session_id):
+            return False
+        stored = await self.app.session_store.load_kept_external_run(self.session_id)
+        if stored is None:
+            return False
+        session = await self.app.session_store.load(self.session_id)
+        if session is None or session.runtime_name != "external_agent":
+            raise _Left("the session store doesn't know its session")
+        tasks = await self.task_store.list_tasks(TaskQuery(session_id=session.id))
+        if len(tasks) != 1 or tasks[0].session_instance_id != session.instance_id:
+            raise _Left("the task store doesn't know its task")
+        task = tasks[0]
+        if task.claim_generation == 0:
+            raise _Left("no worker had it, so rejoin_external_agent_run goes on with it")
+        over = task.status in TERMINAL_TASK_STATUSES
+        cancelled = not over and _task_cancellation_requested(task)
+        interrupted = session.status is SessionStatus.INTERRUPTED and not cancelled
+        if interrupted and not over and await self._handoff(session, task) is not None:
+            await self._settle(session)
+            return False
+        if over and session.status in _ENDED:
+            if not await self.app.session_store.event_exists(
+                EventQuery(
+                    session_id=session.id,
+                    event_type=_TERMINAL_EVENTS[session.status],
+                    limit=1,
+                )
+            ):
+                await self._settle(session)
+                return False
+            record = parse_stored_sandbox_run(stored, session)
+            await join_cleanup(
+                discard_durable_kept_run(
+                    self.app.session_store,
+                    session,
+                    record,
+                    docker_path=self.docker_path,
+                    sandbox_broker=self.sandbox_broker,
+                    runner=self.runner,
+                )
+            )
+            return False
+        if interrupted:
+            record = parse_stored_sandbox_run(stored, session)
+            if not await self.app.session_store.event_exists(
+                EventQuery(
+                    session_id=session.id,
+                    event_type=EventType.SESSION_INTERRUPTED,
+                    limit=1,
+                )
+            ):
+                rc = await join_cleanup(
+                    stop_durable_sandbox_run(
+                        record,
+                        record.controller_epoch,
+                        docker_path=self.docker_path,
+                        sandbox_broker=self.sandbox_broker,
+                        runner=self.runner,
+                    )
+                )
+                if rc != 0:
+                    raise ExternalAgentError("The kept CLI was not confirmed stopped.")
+                await _publish_missing_interrupted_events(self.app, session)
+            await join_cleanup(
+                discard_durable_kept_run(
+                    self.app.session_store,
+                    session,
+                    record,
+                    docker_path=self.docker_path,
+                    sandbox_broker=self.sandbox_broker,
+                    runner=self.runner,
+                )
+            )
+            return False
+        if task.worker_id is not None:
+            left = await lease_left(self.task_store, task)
+            if left > 0:
+                await self._until_stop(asyncio.sleep(left))
+                return True
+        if over or cancelled or session.status is not SessionStatus.RUNNING:
+            await self._settle(session)
+            return False
+        if task.worker_id is not None:
+            await self._take_from_its_worker(session, task)
+            return True
+        if self.tried:
+            if process_stopping():
+                raise _Stopping
+            raise _Left("it wasn't rejoined")
+        await self._rejoin(session, task)
+        return True
+
+    async def _handoff(self, session: Session, task: Task) -> str | None:
+        if task.worker_id is not None or task.interrupted_handoff_id is None:
+            return None
+        receipt = await self.task_store.load_interrupted_task_handoff_receipt(
+            task.id, task.interrupted_handoff_id
+        )
+        if receipt is None or receipt.request.parked != kept_run_wait(session):
+            return None
+        return receipt.request.handoff_id
+
+    async def _settle(self, session: Session) -> None:
+        await recover_external_agent_run(
+            self.app,
+            session.id,
+            evidence_id=f"kept-run:{session.instance_id}:{session.run_epoch}",
+            sandbox_broker=self.sandbox_broker,
+            runner=self.runner,
+            docker_path=self.docker_path,
+        )
+
+    async def _take_from_its_worker(self, session: Session, task: Task) -> None:
+        from cayu.tasks.worker import _settle_interrupted_task_handoff_with_retry
+
+        try:
+            await _settle_interrupted_task_handoff_with_retry(
+                self.app,
+                self.task_store,
+                interrupted_task_handoff_request(
+                    task, session_run_epoch=session.run_epoch, parked=kept_run_wait(session)
+                ),
+                recover_expired=True,
+            )
+        except TaskInterruptedHandoffConflict:
+            now = await self.task_store.load_task(task.id)
+            if now is None or _task_cancellation_requested(now):
+                return
+            if (now.claim_generation, now.lease_expires_at, now.status) == (
+                task.claim_generation,
+                task.lease_expires_at,
+                task.status,
+            ):
+                raise _Left("the task store says that its worker's lease hasn't expired") from None
+
+    async def _handle(self, app: CayuApp, owned: Task, worker_id: str) -> TaskHandlerOutcome | None:
+        stop = process_stop_event()
+        if stop is None or not owned.restartable:
+            return await self.handler(app, owned, worker_id)
+        me = asyncio.current_task()
+        assert me is not None
+        cut = HandlerCut(owned.id, me)
+
+        async def watch() -> None:
+            await stop.wait()
+            await cut.can_leave.wait()
+            cut.cancel()
+
+        watching = asyncio.create_task(watch())
+        try:
+            with cut.bind():
+                return await self.handler(app, owned, worker_id)
+        except asyncio.CancelledError:
+            if not cut.only_the_process_ends:
+                raise
+            me.uncancel()
+            if cut.left is None:
+                raise ExternalAgentError("The run ended as its worker's process stopped.") from None
+            return TaskHandlerOutcome.SESSION_INTERRUPTED
+        finally:
+            watching.cancel()
+
+    async def _rejoin(self, session: Session, task: Task) -> None:
+        from cayu.tasks.worker import _worker_should_stop
+
+        if _worker_should_stop(self.app, self.stop):
+            raise _Stopping
+        handoff_id = await self._handoff(session, task)
+        if handoff_id is None:
+            raise _Left("its task waits for something else")
+
+        async def rejoins() -> bool:
+            now = await self.app.session_store.load(session.id)
+            return (
+                now is not None
+                and now.instance_id == session.instance_id
+                and now.status is SessionStatus.RUNNING
+            )
+
+        async def step(app: CayuApp, owned: Task, worker_id: str) -> TaskHandlerOutcome | None:
+            try:
+                outcome = await self._handle(app, owned, worker_id)
+            except Exception as error:
+                if not await rejoins():
+                    raise
+                _LOGGER.warning(
+                    "The handler didn't rejoin a kept run (%s: %s): session_id=%s",
+                    type(error).__name__,
+                    app.redact_json(str(error)),
+                    app.redact_json(session.id),
+                )
+                return TaskHandlerOutcome.SESSION_INTERRUPTED
+            return TaskHandlerOutcome.SESSION_INTERRUPTED if await rejoins() else outcome
+
+        self.tried = True
+        if not await run_under_parked_claim(
+            self.app,
+            task_id=task.id,
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            handoff_id=handoff_id,
+            parked=kept_run_wait(session),
+            operation=f"cayu.kept-run.v1:{handoff_id}",
+            worker_id=self.worker_id,
+            lease_seconds=self.lease_seconds,
+            step=step,
+        ):
+            now = await self.task_store.load_task(task.id)
+            if now is None or now.status in TERMINAL_TASK_STATUSES:
+                return
+            raise _Left(
+                "its task can't be claimed now, for example because another task with the same "
+                "concurrency key runs"
+            )
+
+
 @dataclass(frozen=True)
 class KeptRunInfo:
-    """What is known about one kept run directory in ``keep_in``.
+    """What is known about one kept run (local ``keep_in`` directory or durable sandbox record).
 
-    Never exposes prompts, tool outputs, log contents, or the keeper's control nonce.
+    Never exposes prompts, tool outputs, log contents, signing keys, or the keeper's control nonce.
     """
 
     session_id: str
     instance_id: str | None
-    directory: Path
+    directory: Path | None
     state_directory: Path | None
     age_seconds: float
     created_at: datetime
@@ -463,6 +782,10 @@ class KeptRunInfo:
     corrupt: bool
     can_drop: bool
     drop_refusal: str | None
+    backend: str = "local"
+    container_id: str | None = None
+    sandbox_id: str | None = None
+    keeper_command_id: str | None = None
 
 
 # Derived from the keeper's 20ms lock-wait step (_keeper.py); long enough to outlast a
@@ -1097,20 +1420,228 @@ async def _unsettled_task_refusal(
     return None
 
 
+async def _probe_durable_cli_running(
+    stored: StoredKeptExternalRun,
+    *,
+    docker_path: str | None,
+    sandbox_broker: SandboxBrokerClient | None,
+    runner: Runner | RunnerHandle | None = None,
+) -> bool | None:
+    from cayu.external_agents._sandbox_kept import (
+        BROKERED_SANDBOX_BACKEND,
+        DOCKER_BACKEND,
+        SIDECAR_RUNNER_BACKEND,
+        docker_find_kept_run,
+        parse_stored_sandbox_run,
+        runner_find_kept_run,
+        unwrap_runner,
+    )
+
+    if stored.backend == DOCKER_BACKEND:
+        docker = docker_path or shutil.which("docker")
+        if docker is None:
+            return None
+        try:
+            record = parse_stored_sandbox_run(stored)
+            alive, _ = await docker_find_kept_run(docker, record)
+            return alive
+        except Exception:
+            return None
+    if stored.backend == BROKERED_SANDBOX_BACKEND:
+        sandbox_id = stored.locator.get("sandbox_id")
+        if not isinstance(sandbox_id, str) or not sandbox_id:
+            return None
+        broker = sandbox_broker
+        if runner is not None:
+            from cayu.sandbox_broker.runner import BrokeredSandboxRunner
+
+            inner = unwrap_runner(runner)
+            if isinstance(inner, BrokeredSandboxRunner) and inner.sandbox_id == sandbox_id:
+                broker = inner.broker
+        if broker is None:
+            return None
+        from cayu.sandbox_broker.client import SandboxBrokerError, SandboxNotFoundError
+
+        try:
+            sandbox = await broker.get(sandbox_id)
+        except SandboxNotFoundError:
+            return False
+        except Exception:
+            return None
+        if sandbox.status != "ready":
+            return False
+        keeper_cmd = stored.locator.get("keeper_command_id")
+        if isinstance(keeper_cmd, str) and keeper_cmd:
+            try:
+                cmd = await broker.get_command(sandbox_id, keeper_cmd, wait_seconds=0)
+                return not cmd.finished
+            except SandboxBrokerError as error:
+                if error.status == 404 or error.code == "command_not_found":
+                    return False
+                return None
+            except Exception:
+                return None
+        return None
+    if runner is not None:
+        if stored.backend == SIDECAR_RUNNER_BACKEND:
+            from cayu.runners._sidecar_runner import SidecarProtocolRunner
+
+            inner = unwrap_runner(runner)
+            if not isinstance(inner, SidecarProtocolRunner):
+                return None
+            expected_resource = stored.locator.get("resource_id")
+            if expected_resource and getattr(inner, "_resource_id", None) != expected_resource:
+                return None
+            keeper_cmd = stored.locator.get("keeper_command_id")
+            if not getattr(inner, "_owner_claimed", False) and (
+                not isinstance(keeper_cmd, str)
+                or keeper_cmd not in getattr(inner, "_carry_requested", ())
+            ):
+                # Probing through an unclaimed sidecar without carry_commands would claim
+                # the sidecar and cancel a still-running keeper; refuse to assume it stopped.
+                return None
+        discover = getattr(runner, "interactive_process_capability", None)
+        capability = None if discover is None else discover()
+        if capability is None:
+            return None
+        try:
+            record = parse_stored_sandbox_run(stored)
+            alive, _ = await runner_find_kept_run(capability, record)
+            return alive
+        except Exception:
+            return None
+    return None
+
+
+async def _list_durable_kept_runs(
+    session_store: SessionStore,
+    *,
+    task_store: TaskStore | None = None,
+    sandbox_broker: SandboxBrokerClient | None = None,
+    runner: Runner | RunnerHandle | None = None,
+    docker_path: str | None = None,
+) -> list[KeptRunInfo]:
+    stored_runs = await session_store.list_kept_external_runs()
+    now = datetime.now(UTC)
+    infos: list[KeptRunInfo] = []
+    for stored in stored_runs:
+        current = await _load_session_for_kept_run(session_store, stored.session_id)
+        if current is None:
+            session_exists = False
+            session_status = None
+            session_matches_instance: bool | None = None
+        else:
+            session_exists = True
+            session_status = current.status
+            session_matches_instance = current.instance_id == stored.instance_id
+        settlement_refusal: str | None = None
+        if current is not None:
+            settlement_refusal = await _missing_terminal_event_refusal(
+                session_store, current, run_instance_id=stored.instance_id
+            )
+        if settlement_refusal is None and task_store is not None and current is not None:
+            settlement_refusal = await _unsettled_task_refusal(
+                task_store,
+                stored.session_id,
+                session=current,
+                run_instance_id=stored.instance_id,
+            )
+        cli_running = await _probe_durable_cli_running(
+            stored,
+            docker_path=docker_path,
+            sandbox_broker=sandbox_broker,
+            runner=runner,
+        )
+        deadline_passed = now >= stored.expires_at
+        can_drop = True
+        drop_refusal: str | None = None
+        if cli_running is True:
+            can_drop = False
+            drop_refusal = (
+                "CLI keeper or guard is still running; use rejoin_external_agent_run or "
+                "recover_external_agent_run, or wait for its deadline"
+            )
+        elif cli_running is None:
+            can_drop = False
+            drop_refusal = (
+                "CLI liveness could not be verified; pass the run's sandbox_broker, runner, "
+                "or docker_path so its state can be checked before dropping"
+            )
+        elif (
+            session_exists
+            and session_matches_instance is not False
+            and session_status is not None
+            and session_status not in _ENDED
+        ):
+            can_drop = False
+            drop_refusal = (
+                f"session is still {session_status.value}; use rejoin_external_agent_run or "
+                "recover_external_agent_run"
+            )
+        elif settlement_refusal is not None:
+            can_drop = False
+            drop_refusal = settlement_refusal
+        loc = stored.locator
+        container_id = loc.get("container_id") if isinstance(loc.get("container_id"), str) else None
+        sandbox_id = loc.get("sandbox_id") if isinstance(loc.get("sandbox_id"), str) else None
+        keeper_command_id = (
+            loc.get("keeper_command_id") if isinstance(loc.get("keeper_command_id"), str) else None
+        )
+        infos.append(
+            KeptRunInfo(
+                session_id=stored.session_id,
+                instance_id=stored.instance_id,
+                directory=None,
+                state_directory=None,
+                age_seconds=max(0.0, (now - stored.created_at).total_seconds()),
+                created_at=stored.created_at,
+                expires_at=stored.expires_at,
+                deadline_passed=deadline_passed,
+                same_host=None,
+                cli_running=cli_running,
+                controller_pid=None,
+                controller_alive=None,
+                session_exists=session_exists,
+                session_status=session_status,
+                session_matches_instance=session_matches_instance,
+                corrupt=False,
+                can_drop=can_drop,
+                drop_refusal=drop_refusal,
+                backend=stored.backend,
+                container_id=container_id,
+                sandbox_id=sandbox_id,
+                keeper_command_id=keeper_command_id,
+            )
+        )
+    return infos
+
+
 async def list_kept_runs(
-    keep_in: str | os.PathLike[str],
+    keep_in: str | os.PathLike[str] | None = None,
     *,
     session_store: SessionStore | None = None,
     task_store: TaskStore | None = None,
+    sandbox_broker: SandboxBrokerClient | None = None,
+    runner: Runner | RunnerHandle | None = None,
+    docker_path: str | None = None,
 ) -> list[KeptRunInfo]:
-    """List the kept run directories currently in ``keep_in`` in a single on-demand scan.
+    """List kept runs in ``keep_in`` (local disk) or ``session_store`` (durable sandbox runs).
 
-    Ignores unrelated subdirectories that contain no kept-run files. Reads ``controller``
-    without taking ``flock`` so concurrent controllers, ``rejoin_external_agent_run``,
-    ``continue_kept_runs``, and ``recover_external_agent_run`` never contend on the claim
-    lock. Never exposes prompts, tool outputs, log contents, or the keeper's control nonce.
+    Pass ``keep_in`` to inspect a local directory, or omit ``keep_in`` (``None``)
+    with ``session_store`` to list durable sandbox-kept runs. Never exposes
+    prompts, tool outputs, log contents, signing keys, or control nonces.
     """
 
+    if keep_in is None:
+        if session_store is None:
+            raise ValueError("list_kept_runs requires either keep_in or session_store.")
+        return await _list_durable_kept_runs(
+            session_store,
+            task_store=task_store,
+            sandbox_broker=sandbox_broker,
+            runner=runner,
+            docker_path=docker_path,
+        )
     scanned_runs = await asyncio.to_thread(_scan_kept_runs_sync, keep_in)
     infos: list[KeptRunInfo] = []
     for scanned in scanned_runs:
@@ -1184,24 +1715,113 @@ def _remove_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+async def _drop_durable_kept_run(
+    session_id: str,
+    *,
+    session_store: SessionStore,
+    task_store: TaskStore | None = None,
+    sandbox_broker: SandboxBrokerClient | None = None,
+    runner: Runner | RunnerHandle | None = None,
+    docker_path: str | None = None,
+) -> bool:
+    from cayu.external_agents._sandbox_kept import (
+        parse_stored_sandbox_run,
+        stop_durable_sandbox_run,
+    )
+
+    stored = await session_store.load_kept_external_run(session_id)
+    if stored is None:
+        return False
+    current = await _load_session_for_kept_run(session_store, session_id)
+    if (
+        current is not None
+        and current.status not in _ENDED
+        and current.instance_id == stored.instance_id
+    ):
+        raise ValueError(
+            f"Session {session_id!r} is still {current.status.value}; use "
+            "rejoin_external_agent_run or recover_external_agent_run instead of "
+            "dropping its kept run."
+        )
+    if current is not None:
+        missing_event_refusal = await _missing_terminal_event_refusal(
+            session_store, current, run_instance_id=stored.instance_id
+        )
+        if missing_event_refusal is not None:
+            raise ValueError(missing_event_refusal)
+    if task_store is not None and current is not None:
+        task_refusal = await _unsettled_task_refusal(
+            task_store, session_id, session=current, run_instance_id=stored.instance_id
+        )
+        if task_refusal is not None:
+            raise ValueError(task_refusal)
+    cli_running = await _probe_durable_cli_running(
+        stored,
+        docker_path=docker_path,
+        sandbox_broker=sandbox_broker,
+        runner=runner,
+    )
+    if cli_running is True:
+        raise ValueError(_KEEPER_RUNNING_REFUSAL)
+    if cli_running is None:
+        raise ValueError(
+            "CLI liveness could not be verified; pass the run's sandbox_broker, runner, "
+            "or docker_path before dropping."
+        )
+    claimed_row = await session_store.claim_kept_external_run(
+        session_id,
+        instance_id=stored.instance_id,
+        expected_epoch=stored.controller_epoch,
+        new_epoch=stored.controller_epoch + 1,
+        owner_token=secrets.token_hex(16),
+    )
+    if claimed_row is None:
+        raise ValueError("Another controller modified this kept run concurrently.")
+    record = parse_stored_sandbox_run(claimed_row)
+    rc = await stop_durable_sandbox_run(
+        record,
+        record.controller_epoch,
+        docker_path=docker_path,
+        sandbox_broker=sandbox_broker,
+        runner=runner,
+    )
+    if rc != 0:
+        raise ExternalAgentError("The kept sandbox resources could not be confirmed stopped.")
+    return await session_store.delete_kept_external_run(session_id, instance_id=stored.instance_id)
+
+
 async def drop_kept_run(
-    keep_in: str | os.PathLike[str],
+    keep_in: str | os.PathLike[str] | None,
     session_id: str,
     *,
     session_store: SessionStore | None = None,
     task_store: TaskStore | None = None,
     allow_without_session_store: bool = False,
+    sandbox_broker: SandboxBrokerClient | None = None,
+    runner: Runner | RunnerHandle | None = None,
+    docker_path: str | None = None,
 ) -> bool:
-    """Remove one kept run directory and its companion ``state-*`` directory from ``keep_in``.
+    """Remove one kept run (local ``keep_in`` directory or durable sandbox record).
 
-    Returns ``True`` when the directory was removed and ``False`` when no run directory existed
-    for ``session_id``. Refuses directories that contain no kept-run files (without creating a
-    claim file), refuses while a controller holds ``controller`` (``RunHeld``) or a keeper or
-    guard holds ``lock``, refuses while the matching session is still open in ``session_store``,
-    and when ``task_store`` is supplied refuses while an unsettled worker task still needs the
-    kept run. When ``session_store`` is ``None``, requires ``allow_without_session_store=True``.
+    Pass ``keep_in`` to drop a local kept-run directory, or ``keep_in=None`` with
+    ``session_store`` to drop a durable sandbox-kept run record (and remove its
+    stopped/dead container when applicable). Refuses while the matching session
+    is still open, lacks its terminal event, has an unsettled worker task, or
+    while its CLI keeper is still running.
     """
 
+    if keep_in is None:
+        if session_store is None:
+            raise ValueError("Dropping a durable kept run (keep_in=None) requires session_store.")
+        require_clean_nonblank(session_id, "session_id")
+        return await _drop_durable_kept_run(
+            session_id,
+            session_store=session_store,
+            task_store=task_store,
+            sandbox_broker=sandbox_broker,
+            runner=runner,
+            docker_path=docker_path,
+        )
     import fcntl
 
     _require_posix()

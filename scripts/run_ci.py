@@ -1023,6 +1023,7 @@ _DOCKER_CODING_TESTS = (
     "tests/environments/test_docker_fork_live.py",
     "tests/environments/test_docker_late_copy_back.py",
     "tests/environments/test_docker_orphan_cleanup_live.py",
+    "tests/environments/test_external_agent_sandbox_keep_live.py",
     "tests/environments/test_terminal_disposal_retirement_live.py",
     "tests/evals/test_workflow_eval_target_docker_live.py",
 )

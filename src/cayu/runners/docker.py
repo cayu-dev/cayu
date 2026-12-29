@@ -2626,6 +2626,8 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         allocation_identity: str | None = None,
         _execution_environment_authority: ExecutionEnvironmentAuthority | None = None,
         _process_local_owner: str | None = None,
+        _labels: Mapping[str, str] | None = None,
+        _sleep_seconds: int | None = None,
     ) -> DockerRunner:
         """Start a long-lived container and return a runner bound to it.
 
@@ -2858,6 +2860,13 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     "--label",
                     f"{DOCKER_PROCESS_LOCAL_OWNER_LABEL}={_process_local_owner}",
                 ]
+            if _labels is not None:
+                for label_key, label_value in _labels.items():
+                    run_argv += [
+                        "--label",
+                        f"{require_clean_nonblank(label_key, '_labels')}="
+                        f"{require_clean_nonblank(label_value, '_labels')}",
+                    ]
             if network is not None:
                 run_argv += ["--network", require_clean_nonblank(network, "network")]
             for host_entry in extra_hosts:
@@ -2881,7 +2890,11 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     f"source={immutable_mount.source_path},"
                     f"target={immutable_mount.target_path},readonly",
                 ]
-            if strict_mode:
+            if _sleep_seconds is not None:
+                if type(_sleep_seconds) is not int or _sleep_seconds < 1:
+                    raise ValueError("_sleep_seconds must be a positive integer.")
+                run_argv += ["--entrypoint", "sleep", image, str(_sleep_seconds)]
+            elif strict_mode:
                 # Ignore image-authored ENTRYPOINT/CMD startup hooks. The exact
                 # admitted command path starts only through later docker exec.
                 run_argv += ["--entrypoint", "sleep", image, "infinity"]

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import secrets
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,12 @@ from cayu.external_agents._kept import (
     ask_keeper,
     claimed,
     read_run,
+)
+from cayu.external_agents._sandbox_kept import (
+    SIDECAR_RUNNER_BACKEND,
+    SandboxKeepBase,
+    SandboxRunRecord,
+    parse_stored_sandbox_run,
 )
 from cayu.external_agents.base import (
     ExternalAgentContext,
@@ -42,13 +50,18 @@ async def rejoin_external_agent_run(
     session_id: str,
     adapter: ClaudeAgentAdapter,
     *,
-    keep_in: str | os.PathLike[str],
+    keep_in: str | os.PathLike[str] | None = None,
     output_schema: dict[str, Any] | None = None,
     authorize: Callable[[str, dict[str, Any], str], Awaitable[bool]] | None = None,
     task_worker_id: str | None = None,
     task_lease_expires_at: datetime | None = None,
 ) -> ExternalAgentResult:
-    """Collect or go on with a run whose launcher had ``keep_in``, on the same host.
+    """Collect or go on with a kept run after the process that started it is gone.
+
+    Pass ``keep_in`` for a local/Linux run kept on disk, or omit ``keep_in``
+    (``None``) for a sandbox-kept run (``docker_agent_launch(..., keep=True)``
+    or ``runner_agent_launch(..., keep=True)``) whose locator and signing key
+    live in ``app.session_store``.
 
     Pass the adapter, schema and ``authorize`` the run was started with. What the CLI did
     meanwhile is recorded, a tool request it is waiting on goes to ``authorize``, and the
@@ -72,6 +85,23 @@ async def rejoin_external_agent_run(
         )
     if app.task_store is None:
         raise ValueError("Rejoining a run requires its task store.")
+    if keep_in is None:
+
+        async def rejoin_sandbox(run: RunTask) -> ExternalAgentResult:
+            rejoined, request, prompt = await _take_over_sandbox(
+                app, session_id, adapter, output_schema, run, task_worker_id
+            )
+            request = request.model_copy(
+                update={
+                    "task_worker_id": task_worker_id,
+                    "task_lease_expires_at": task_lease_expires_at,
+                }
+            )
+            return await _go_on(
+                app, adapter, run, rejoined, request, prompt, output_schema, authorize
+            )
+
+        return await in_a_task_of_its_own(rejoin_sandbox)
     directory = Path(keep_in).resolve() / (await _running_session(app, session_id)).id
 
     async def rejoin(run: RunTask) -> ExternalAgentResult:
@@ -214,7 +244,7 @@ async def _compare(
     )
     async with adapter.launch(context) as launch:
         launch.protect_secrets(protect)
-    if launch.keep is None or launch.keep.root != record.directory.parent:
+    if not isinstance(launch.keep, Keep) or launch.keep.root != record.directory.parent:
         raise ValueError("The adapter's launcher doesn't have the keep_in the run is in.")
     differing = record.differences(adapter.kept_settings(output_schema), redactor)
     if differing:
@@ -222,6 +252,141 @@ async def _compare(
             f"The run was started with something else for: {', '.join(differing)}. Rejoin it "
             "with what it was started with, or settle it with recover_external_agent_run."
         )
+    return launch.keep, redactor
+
+
+async def _take_over_sandbox(
+    app: CayuApp,
+    session_id: str,
+    adapter: ClaudeAgentAdapter,
+    output_schema: dict[str, Any] | None,
+    run: RunTask,
+    worker_id: str | None,
+) -> tuple[RejoinedRun, RunRequest, str]:
+    """Verify sandbox identity, HMAC log, and settings, then fence and claim the run."""
+
+    session = await _running_session(app, session_id)
+    task = await _own_task(app, session, worker_id)
+    stored = await app.session_store.load_kept_external_run(session.id)
+    if stored is None:
+        raise ValueError("The session store holds no kept run of this session.")
+    record = parse_stored_sandbox_run(stored, session)
+    sandbox_keep, redactor = await _compare_sandbox(app, session, adapter, record, output_schema)
+    try:
+        owner = await app.inspect_session_execution(session_id)
+        if owner.state not in {"owner_lost", "unknown"}:
+            raise ValueError(f"The store still shows the run's owner {owner.state}. Try again.")
+        claimed_stored = None
+        if record.backend == SIDECAR_RUNNER_BACKEND:
+            # Probing a fresh sidecar runner claims sidecar ownership on first command,
+            # so serialize contenders on the durable record before touching the sidecar.
+            new_epoch = max(session.run_epoch + 1, record.controller_epoch + 1)
+            claimed_stored = await run.whole(
+                app.session_store.claim_kept_external_run(
+                    session_id,
+                    instance_id=session.instance_id,
+                    expected_epoch=record.controller_epoch,
+                    new_epoch=new_epoch,
+                    owner_token=secrets.token_hex(16),
+                )
+            )
+            if claimed_stored is None:
+                raise ValueError("Another controller took over this kept run.")
+        alive, raw_log = await sandbox_keep.find(record)
+        parsed_log = record.parse_log(raw_log)
+        prompt = parsed_log.prompt
+        if prompt is None:
+            raise ValueError("The CLI was never given its prompt.")
+        if claimed_stored is None:
+            new_epoch = max(session.run_epoch + 1, record.controller_epoch + 1)
+            claimed_stored = await run.whole(
+                app.session_store.claim_kept_external_run(
+                    session_id,
+                    instance_id=session.instance_id,
+                    expected_epoch=record.controller_epoch,
+                    new_epoch=new_epoch,
+                    owner_token=secrets.token_hex(16),
+                )
+            )
+            if claimed_stored is None:
+                raise ValueError("Another controller took over this kept run.")
+        taken = await run.whole(
+            app.session_store.fence_stalled_run(
+                session_id, statuses={SessionStatus.RUNNING}, inactive_for_seconds=0
+            )
+        )
+        if taken is None:
+            raise ValueError("The store shows that the run has an owner again.")
+        if taken.run_epoch != session.run_epoch + 1:
+            _deactivate_session_run_fence(session_id)
+            raise ValueError("The run changed while it was taken over. Try again.")
+        claimed_record = parse_stored_sandbox_run(claimed_stored, taken)
+        lost = (not alive) and (parsed_log.ended is None)
+        rejoined = RejoinedRun(
+            claimed_record,
+            KeptRun(
+                taken,
+                claimed_record.budget_limits,
+                lambda: False,
+                lambda: redactor,
+                session_store=app.session_store,
+                joins_sandbox=sandbox_keep,
+                sandbox_record=claimed_record,
+                is_durable_kept=True,
+            ),
+            task,
+            lost=lost,
+        )
+        request = RunRequest(
+            agent_name=taken.agent_name,
+            session_id=session_id,
+            task_id=task.id,
+            messages=[],
+            labels=taken.labels,
+            execution_deadline=claimed_record.deadline,
+            budget_limits=claimed_record.budget_limits,
+        )
+        return rejoined, request, prompt
+    except BaseException:
+        with suppress(Exception):
+            await sandbox_keep.release_resources()
+        raise
+
+
+async def _compare_sandbox(
+    app: CayuApp,
+    session: Session,
+    adapter: ClaudeAgentAdapter,
+    record: SandboxRunRecord,
+    output_schema: dict[str, Any] | None,
+) -> tuple[SandboxKeepBase, SecretRedactor]:
+    """Compare adapter settings, secrets, and sandbox locator before claiming the run."""
+
+    redactor = app._secret_redactor
+
+    def protect(value: str) -> None:
+        nonlocal redactor
+        redactor = redactor.with_secret(value)
+
+    context = ExternalAgentContext(
+        session.id, "", record.deadline, output_schema, protect_secret=protect
+    )
+    async with adapter.launch(context) as launch:
+        launch.protect_secrets(protect)
+    if not isinstance(launch.keep, SandboxKeepBase):
+        raise ValueError("The adapter's launcher does not have keep=True enabled for this sandbox.")
+    differing = record.differences(adapter.kept_settings(output_schema), redactor)
+    if differing:
+        raise ValueError(
+            f"The run was started with something else for: {', '.join(differing)}. Rejoin it "
+            "with what it was started with, or settle it with recover_external_agent_run."
+        )
+    try:
+        await launch.keep.verify_rejoin(record)
+    except BaseException:
+        with suppress(Exception):
+            await launch.keep.release_resources()
+        raise
     return launch.keep, redactor
 
 

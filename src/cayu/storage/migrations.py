@@ -47,6 +47,7 @@ from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._failed_session_look_schema import FAILED_SESSION_LOOK_REVISION
 from cayu.storage._interrupted_session_work_schema import INTERRUPTED_SESSION_WORK_REVISION
+from cayu.storage._kept_external_run_schema import KEPT_EXTERNAL_RUNS_REVISION
 from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION
 from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
@@ -1078,6 +1079,14 @@ REVISIONS: tuple[Revision, ...] = (
     # reprice events since the last checkpoint. Older binaries never read or write it.
     Revision(
         revision=COST_CHECKPOINT_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_kept_external_runs keeps durable sandbox locators, verification material,
+    # and controller epochs for external-agent runs that outlive their controller
+    # container. Older binaries never read or write it.
+    Revision(
+        revision=KEPT_EXTERNAL_RUNS_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

@@ -240,7 +240,7 @@ def _serialize_run(info: KeptRunInfo) -> dict[str, Any]:
     return {
         "session_id": info.session_id,
         "instance_id": info.instance_id,
-        "directory": str(info.directory),
+        "directory": None if info.directory is None else str(info.directory),
         "state_directory": None if info.state_directory is None else str(info.state_directory),
         "age_seconds": round(info.age_seconds, 3),
         "created_at": info.created_at.isoformat(),

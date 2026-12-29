@@ -66,6 +66,7 @@ from cayu.external_agents._kept import (
     read_run,
     stop_kept_run,
 )
+from cayu.external_agents._sandbox_kept import SandboxKeepBase, SandboxRunRecord
 from cayu.external_agents.base import (
     ExternalAgentAdapter,
     ExternalAgentBudgetExceeded,
@@ -247,7 +248,7 @@ class ExternalAgentRecorder:
     async def _observe(self, event_type: str, payload: dict[str, Any], observed: str) -> None:
         """Store what the CLI said, unless an earlier controller of a kept run has."""
 
-        if self.kept is None or not self.kept.directories:
+        if self.kept is None or not self.kept.is_kept:
             await self.emit(event_type, payload)
             return
         from cayu._validation import canonical_durable_json_bytes
@@ -347,7 +348,7 @@ class ExternalAgentRecorder:
                 except Exception:
                     # The session of a kept run stays open for this: the next process that has
                     # it checks again. Any other run ends here, as well as it can.
-                    if self.kept is None or not self.kept.directories:
+                    if self.kept is None or not self.kept.is_kept:
                         return
                     raise
 
@@ -671,7 +672,7 @@ class ExternalAgentRecorder:
 class RejoinedRun:
     """A kept run this process has taken over: its session at the new epoch, and its task."""
 
-    record: RunRecord
+    record: RunRecord | SandboxRunRecord
     kept: KeptRun
     task: Task
     # Whether its keeper was gone by then and hadn't written how the CLI ended. The log holds
@@ -686,13 +687,37 @@ class RejoinedRun:
 
     def look(self) -> None:
         if self.found is None:
+            assert isinstance(self.record, RunRecord)
             late = self.record.deadline.expired
             found = self.record.log()
             self.over, self.found = late or self.lost or found.ended is not None, found
 
     def look_again(self) -> None:
         if self.found is not None:
+            assert isinstance(self.record, RunRecord)
             self.last = self.found if self.found.ended is not None else self.record.log()
+
+    async def alook(self) -> None:
+        if self.found is None:
+            late = self.record.deadline.expired
+            if isinstance(self.record, SandboxRunRecord):
+                assert self.kept.joins_sandbox is not None
+                raw = await self.kept.joins_sandbox.read_log(self.record)
+                found = self.record.parse_log(raw)
+            else:
+                found = self.record.log()
+            self.over, self.found = late or self.lost or found.ended is not None, found
+
+    async def alook_again(self) -> None:
+        if self.found is not None:
+            if self.found.ended is not None:
+                self.last = self.found
+            elif isinstance(self.record, SandboxRunRecord):
+                assert self.kept.joins_sandbox is not None
+                raw = await self.kept.joins_sandbox.read_log(self.record)
+                self.last = self.record.parse_log(raw)
+            else:
+                self.last = self.record.log()
 
     @property
     def ended_before(self) -> bool:
@@ -1070,17 +1095,25 @@ async def _run_external_agent(
         return True
 
     async def stop_left_or_rejoined(
-        record: RunRecord,
+        record: RunRecord | SandboxRunRecord,
         epoch: int,
         *,
+        sandbox_keep: SandboxKeepBase | None = None,
         on_cancelled: Callable[[], None] | None = None,
     ) -> bool:
         """Stop the CLI, which runs whether the adapter came to own it or not."""
 
+        async def _stop() -> None:
+            if isinstance(record, SandboxRunRecord):
+                assert sandbox_keep is not None
+                rc = await sandbox_keep.stop_run(record, epoch)
+                if rc != 0:
+                    raise ExternalAgentError("The kept CLI was not confirmed stopped.")
+            else:
+                await stop_kept_run(record, epoch)
+
         try:
-            await despite_a_closing_loop(
-                lambda: stop_kept_run(record, epoch), on_cancelled=on_cancelled
-            )
+            await despite_a_closing_loop(_stop, on_cancelled=on_cancelled)
         except Exception:
             return False
         return True
@@ -1244,6 +1277,7 @@ async def _run_external_agent(
                     request.budget_limits,
                     lambda: recorder.gateway_usage_authoritative,
                     lambda: recorder.redactor,
+                    session_store=app.session_store,
                 )
                 attached = await app._session_tasks.start_task(
                     task_id=task_id,
@@ -1282,7 +1316,7 @@ async def _run_external_agent(
                 request.execution_deadline.require_admission("external agent launch")
                 await recorder.check_budget()
             else:
-                rejoined.look()
+                await rejoined.alook()
                 await run.whole(store_log(rejoined, recorder))
                 booked = True
                 run.heed()
@@ -1411,21 +1445,35 @@ async def _run_external_agent(
 
         if rejoined is None and kept is not None and kept.left:
             # The adapter left the CLI alone, and something else ends the run after all.
-            record = read_run(kept.directories[0].parent, kept.session)
-            cli_stopped = await stop_left_or_rejoined(
-                record, kept.session.run_epoch, on_cancelled=mark_loop_closing
-            )
+            if kept.started_by_sandbox is not None and kept.sandbox_record is not None:
+                cli_stopped = await stop_left_or_rejoined(
+                    kept.sandbox_record,
+                    kept.started_by_sandbox.epoch,
+                    sandbox_keep=kept.started_by_sandbox,
+                    on_cancelled=mark_loop_closing,
+                )
+            elif kept.directories:
+                record = read_run(kept.directories[0].parent, kept.session)
+                cli_stopped = await stop_left_or_rejoined(
+                    record, kept.session.run_epoch, on_cancelled=mark_loop_closing
+                )
         if rejoined is not None:
             with suppress(Exception):
-                rejoined.look()
+                await rejoined.alook()
             if not isinstance(failure, ExternalCleanupIncomplete):
+                stop_epoch = (
+                    rejoined.record.controller_epoch
+                    if isinstance(rejoined.record, SandboxRunRecord)
+                    else rejoined.kept.session.run_epoch
+                )
                 cli_stopped = await stop_left_or_rejoined(
                     rejoined.record,
-                    rejoined.kept.session.run_epoch,
+                    stop_epoch,
+                    sandbox_keep=rejoined.kept.joins_sandbox,
                     on_cancelled=mark_loop_closing,
                 )
             with suppress(Exception):
-                rejoined.look_again()
+                await rejoined.alook_again()
         if isinstance(failure, ExternalCleanupIncomplete) and authority is not None:
             if recorder is not None and session is not None:
                 with suppress(Exception):
@@ -1680,7 +1728,7 @@ async def _run_external_agent(
             if cli_stopped:
                 ending = _Ending.SETTLED
         except BaseException as settlement_error:
-            if kept is not None and kept.directories and ending is _Ending.KEPT:
+            if kept is not None and kept.is_kept and ending is _Ending.KEPT:
                 _LOGGER.warning(
                     "A kept run couldn't be settled, and nothing tries again by itself: "
                     "session_id=%s error_type=%s. Its log is still there. Call "
@@ -1733,6 +1781,9 @@ async def _run_external_agent(
                             type(exc).__name__,
                         )
                     finally:
+                        if kept.joins_sandbox is not None or kept.started_by_sandbox is not None:
+                            with suppress(Exception):
+                                await despite_a_closing_loop(kept.release_sandbox_resources)
                         # The claim of a run that is left ends with this process: only then may
                         # the next one have the run.
                         if run.handler is None or run.handler.left is None:

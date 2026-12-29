@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from cayu.applications import CayuApp
 from cayu.events import Event, EventType
@@ -22,6 +24,12 @@ from cayu.external_agents._kept import (
     read_run,
     stop_kept_run,
 )
+from cayu.external_agents._sandbox_kept import (
+    SandboxRunRecord,
+    discard_durable_kept_run,
+    parse_stored_sandbox_run,
+    stop_durable_sandbox_run,
+)
 from cayu.external_agents.base import ExternalAgentError
 from cayu.external_agents.environment import join_cleanup
 from cayu.runtime.application_lifecycle import _admitted_entrance
@@ -34,6 +42,11 @@ from cayu.tasks.abandoned import _declaring_worker_actor
 from cayu.tasks.handoff import interrupted_task_handoff_request
 from cayu.tasks.scheduling import TaskScheduleCancelRequest
 from cayu.tasks.store import TaskStore
+
+if TYPE_CHECKING:
+    from cayu.runners.base import Runner
+    from cayu.sandbox_broker.client import SandboxBrokerClient
+    from cayu.tools.base import RunnerHandle
 
 _SETTLED_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
 _TERMINAL_EVENTS = {
@@ -130,6 +143,9 @@ async def recover_external_agent_run(
     quiesce: Callable[[Session], Awaitable[None]] | None = None,
     evidence_id: str,
     keep_in: str | os.PathLike[str] | None = None,
+    sandbox_broker: SandboxBrokerClient | None = None,
+    runner: Runner | RunnerHandle | None = None,
+    docker_path: str | None = None,
 ) -> Session:
     """Settle an abandoned unleased external run after positive quiescence.
 
@@ -143,12 +159,23 @@ async def recover_external_agent_run(
     successful recovery.
 
     For a run whose launcher had ``keep_in``, pass that directory in place of ``quiesce``:
-    its keeper stops the CLI, and the run's files are deleted once it is settled. It raises
-    ``ValueError`` and changes nothing while another process has the run, or while the lease of
-    the task's worker hasn't expired.
+    its keeper stops the CLI, and the run's files are deleted once it is settled. For a
+    sandbox-kept run (``docker_agent_launch(..., keep=True)`` or
+    ``runner_agent_launch(..., keep=True)``), omit both ``quiesce`` and ``keep_in`` (supply
+    ``sandbox_broker`` or ``runner`` for remote runners). It raises ``ValueError`` and
+    changes nothing while another process has the run, or while the lease of the task's
+    worker hasn't expired.
     """
-    if (quiesce is None) == (keep_in is None):
+    if quiesce is not None and keep_in is not None:
         raise ValueError("External recovery takes either quiesce or keep_in.")
+    durable_stored = None
+    if quiesce is None and keep_in is None:
+        try:
+            durable_stored = await app.session_store.load_kept_external_run(session_id)
+        except NotImplementedError:
+            durable_stored = None
+        if durable_stored is None:
+            raise ValueError("External recovery takes either quiesce or keep_in.")
     if not evidence_id.strip() or len(evidence_id) > 512:
         raise ValueError("External recovery requires a bounded quiescence evidence ID.")
     if app.task_store is None:
@@ -156,17 +183,22 @@ async def recover_external_agent_run(
     session = await app.session_store.load(session_id)
     if session is None or session.runtime_name != "external_agent":
         raise ValueError("External recovery requires an existing external-agent session.")
+    is_kept_recovery = keep_in is not None or durable_stored is not None
     tasks = await app.task_store.list_tasks(TaskQuery(session_id=session_id))
     if any(
         (
             task.status not in _SETTLED_TASK_STATUSES
             and (
                 (
-                    keep_in is None
+                    not is_kept_recovery
                     and task.worker_id is not None
                     and not _task_cancellation_requested(task)
                 )
-                or (keep_in is None and task.restartable and task.interrupted_handoff_id is None)
+                or (
+                    not is_kept_recovery
+                    and task.restartable
+                    and task.interrupted_handoff_id is None
+                )
             )
         )
         or task.retry_series is not None
@@ -187,6 +219,18 @@ async def recover_external_agent_run(
                 await join_cleanup(
                     discard_kept_run(app.session_store, session, read_run(keep_in, session))
                 )
+        elif durable_stored is not None and durable_stored.instance_id == session.instance_id:
+            sandbox_record = parse_stored_sandbox_run(durable_stored, session)
+            await join_cleanup(
+                discard_durable_kept_run(
+                    app.session_store,
+                    session,
+                    sandbox_record,
+                    docker_path=docker_path,
+                    sandbox_broker=sandbox_broker,
+                    runner=runner,
+                )
+            )
         return session
 
     caller = asyncio.current_task()
@@ -208,7 +252,7 @@ async def recover_external_agent_run(
             if _task_cancellation_requested(task):
                 # Its cancellation is settled with the lost claim, once the session has ended.
                 expired = await lease_left(app.task_store, task) <= 0
-            elif keep_in is None:
+            elif not is_kept_recovery:
                 raise ValueError("Worker-owned external tasks require exact-lease task recovery.")
             else:
                 try:
@@ -226,10 +270,31 @@ async def recover_external_agent_run(
                 raise ValueError("The lease of the task's worker hasn't expired. Try again then.")
 
     async def recover() -> Session:
-        if keep_in is None:
+        if keep_in is None and durable_stored is None:
             # Only a task whose cancellation its worker didn't settle still names one here.
             await take_from_its_worker()
             return await settle(None)
+        if durable_stored is not None:
+            own = app._session_control._active_control_tasks.get(session_id)
+            if not own:
+                owner = await app.inspect_session_execution(session_id)
+                if owner.state not in {"owner_lost", "unknown", "terminal"}:
+                    raise ValueError(
+                        f"The store still shows the run's owner {owner.state}. Try again."
+                    )
+            sandbox_record = parse_stored_sandbox_run(durable_stored, session)
+            await take_from_its_worker()
+            claimed_row = await app.session_store.claim_kept_external_run(
+                session.id,
+                instance_id=session.instance_id,
+                expected_epoch=sandbox_record.controller_epoch,
+                new_epoch=max(session.run_epoch, sandbox_record.controller_epoch) + 1,
+                owner_token=secrets.token_hex(16),
+            )
+            if claimed_row is None:
+                raise ValueError("Another process has gone on with the run meanwhile.")
+            return await settle(parse_stored_sandbox_run(claimed_row, session))
+        assert keep_in is not None
         # A run that is this application's own holds the claim until it is stopped below.
         own = app._session_control._active_control_tasks.get(session_id)
         with nullcontext() if own else claimed(Path(keep_in).resolve() / session.id):
@@ -237,7 +302,7 @@ async def recover_external_agent_run(
             await take_from_its_worker()
             return await settle(record)
 
-    async def settle(record: RunRecord | None) -> Session:
+    async def settle(record: RunRecord | SandboxRunRecord | None) -> Session:
         assert app.task_store is not None
         stopped = "External harness quiesced for recovery."
         if record is not None:
@@ -251,14 +316,25 @@ async def recover_external_agent_run(
             # A run of this application hears of the recovery first. Otherwise it could take
             # the end of its CLI for a failure of its own.
             cancel_run_once(targets, message=stopped)
-            try:
-                await stop_kept_run(record, session.run_epoch)
-            except ExternalAgentError:
-                if targets:
-                    # That run stops its CLI as well, and may be deleting the files.
-                    await asyncio.wait(targets, timeout=STOP_TIMEOUT_S)
-                if record.directory.exists():
-                    raise
+            if isinstance(record, SandboxRunRecord):
+                rc = await stop_durable_sandbox_run(
+                    record,
+                    record.controller_epoch,
+                    docker_path=docker_path,
+                    sandbox_broker=sandbox_broker,
+                    runner=runner,
+                )
+                if rc != 0:
+                    raise ExternalAgentError("The kept CLI was not confirmed stopped.")
+            else:
+                try:
+                    await stop_kept_run(record, session.run_epoch)
+                except ExternalAgentError:
+                    if targets:
+                        # That run stops its CLI as well, and may be deleting the files.
+                        await asyncio.wait(targets, timeout=STOP_TIMEOUT_S)
+                    if record.directory.exists():
+                        raise
         if quiesce is not None:
             await quiesce(session)
         confirm_quiescence(app, session)
@@ -406,7 +482,16 @@ async def recover_external_agent_run(
                 )
             else:
                 await app.task_store.cancel_task(task.id, {"error": "ExternalHarnessAbandoned"})
-        if record is not None and record.directory.exists():
+        if isinstance(record, SandboxRunRecord):
+            await discard_durable_kept_run(
+                app.session_store,
+                session,
+                record,
+                docker_path=docker_path,
+                sandbox_broker=sandbox_broker,
+                runner=runner,
+            )
+        elif record is not None and record.directory.exists():
             await discard_kept_run(app.session_store, session, record)
         return current
 

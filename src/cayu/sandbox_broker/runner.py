@@ -21,7 +21,7 @@ from hashlib import sha256
 from typing import Any, BinaryIO, Protocol, TypeVar, cast
 
 from cayu._task_wait import run_thread_to_completion
-from cayu._validation import canonical_durable_json_bytes
+from cayu._validation import canonical_durable_json_bytes, require_clean_nonblank
 from cayu.environments._dependency_install import CodingDependencyInstaller
 from cayu.environments.admission import (
     ExecutionAdmissionCandidate,
@@ -1054,6 +1054,7 @@ class _BrokeredInteractiveProcessCapability(RunnerInteractiveProcessCapability):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         timeout_s: int | None = None,
+        command_id: str | None = None,
     ) -> RunnerInteractiveProcess:
         runner = self._runner
         runner._ensure_exec_open()
@@ -1064,12 +1065,18 @@ class _BrokeredInteractiveProcessCapability(RunnerInteractiveProcessCapability):
         timeout_seconds = runner._timeout_seconds(validate_timeout(timeout_s))
         relative_cwd = posixpath.relpath(working_dir, BROKERED_SANDBOX_ROOT)
         runner._require_lease()
-        command_id = f"cayu-{secrets.token_hex(16)}"
+        resolved_command_id = (
+            f"cayu-{secrets.token_hex(16)}"
+            if command_id is None
+            else require_clean_nonblank(command_id, "command_id")
+        )
         dispatch = _Dispatch(default_timeout=timeout_s is None)
-        process = _BrokeredInteractiveProcess(runner, command_id, timeout_seconds, dispatch)
+        process = _BrokeredInteractiveProcess(
+            runner, resolved_command_id, timeout_seconds, dispatch
+        )
         try:
             await runner._start(
-                command_id,
+                resolved_command_id,
                 argv,
                 dispatch,
                 cwd=None if relative_cwd == "." else relative_cwd,
@@ -1078,7 +1085,7 @@ class _BrokeredInteractiveProcessCapability(RunnerInteractiveProcessCapability):
                 interactive=True,
             )
         except asyncio.CancelledError as cancellation:
-            if not await runner._settle_cancelled(command_id, dispatch):
+            if not await runner._settle_cancelled(resolved_command_id, dispatch):
                 self.retain_failed_start(cancellation, process)
             raise
         except (SandboxNotReadyError, SandboxNotFoundError) as error:

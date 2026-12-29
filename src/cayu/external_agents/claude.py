@@ -6,6 +6,7 @@ See ``cayu guide external-agents`` for setup and examples.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, suppress
 from dataclasses import dataclass
@@ -400,7 +401,7 @@ class ClaudeAgentAdapter:
         final_usage: set[str | None] = set()
         kept = context.kept
         # Only a run's first controller asks the launcher for a CLI; a later one joins it.
-        joining = kept is not None and kept.joins is not None
+        joining = kept is not None and (kept.joins is not None or kept.joins_sandbox is not None)
         async with kept.rejoin() if joining else self.launch(context) as launch:
             # The latest quota state the CLI reported, for the reset time if it ends the run.
             rate_limit: Any = None
@@ -416,7 +417,8 @@ class ClaudeAgentAdapter:
                             "keep_in doesn't support an MCP server in this process."
                         )
                     settings = self.kept_settings(context.output_schema)
-                    executable = launch.keep.begin(context, settings)
+                    started = launch.keep.begin(context, settings)
+                    executable = str(await started) if inspect.isawaitable(started) else started
                 options = sdk.ClaudeAgentOptions(
                     model=self.model,
                     cwd=launch.cwd,

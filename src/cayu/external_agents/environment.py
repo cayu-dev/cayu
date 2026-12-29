@@ -33,6 +33,7 @@ from cayu.runners.docker import DockerRunner
 from cayu.vaults.base import SecretResolver
 
 if TYPE_CHECKING:
+    from cayu.sandbox_broker.client import SandboxBrokerClient
     from cayu.tools.base import RunnerHandle
 
 _T = TypeVar("_T")
@@ -116,6 +117,9 @@ async def docker_agent_launch(
     environment: Mapping[str, str],
     allocation_identity: str | None = None,
     workspace_read_only: bool = False,
+    close_timeout_s: float = 10.0,
+    keep: bool = False,
+    keep_on_stop: bool = False,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Allocate one CLI container and tunnel SDK stdio through ``docker exec``.
 
@@ -123,7 +127,24 @@ async def docker_agent_launch(
     egress is the service proxy. CLI images contain their SDK-matching binary;
     no host home, Docker socket, or service credential is mounted. The checkout
     is the sole host mount. Container removal joins all guest descendants.
+
+    With ``keep=True``, the keeper runs inside the container (in a root-owned
+    ``0700`` directory while the CLI drops to the workspace's ``uid:gid``),
+    signs its framed log with an HMAC-SHA256 chain, bounds PID 1 to the run's
+    deadline, and persists the run record in ``app.session_store`` so another
+    controller container can rejoin with ``rejoin_external_agent_run``. Claude
+    Code only; ``ExternalAgentGateway`` grants are rejected. With
+    ``keep_on_stop=True``, a stopping task worker leaves the container and CLI
+    running for the next worker's ``continue_kept_runs``.
     """
+    if type(keep) is not bool:
+        raise TypeError("keep must be a bool.")
+    if type(keep_on_stop) is not bool:
+        raise TypeError("keep_on_stop must be a bool.")
+    if keep_on_stop and not keep:
+        raise ValueError("keep_on_stop needs keep=True.")
+    if not close_timeout_s > 0:
+        raise ValueError("close_timeout_s must be positive.")
     if not network or network in {"host", "bridge", "default"}:
         raise ValueError("An isolated, deployment-owned Docker network is required.")
     if not Path(cli).is_absolute():
@@ -136,6 +157,35 @@ async def docker_agent_launch(
     if docker is None:
         raise RuntimeError("Docker is required for the external agent launcher.")
     await _require_internal_network(docker, network)
+    if keep:
+        from cayu.external_agents._cleanup import close_external_guest
+        from cayu.external_agents._sandbox_kept import DockerSandboxKeep
+
+        sandbox_keep = DockerSandboxKeep(
+            docker_path=docker,
+            image=image,
+            cli=cli,
+            workspace=root,
+            network=network,
+            environment=environment,
+            allocation_identity=allocation_identity,
+            workspace_read_only=workspace_read_only,
+            close_timeout_s=close_timeout_s,
+            on_stop=keep_on_stop,
+        )
+        try:
+            with TemporaryDirectory(prefix="cayu-external-host-") as host_home:
+                yield ExternalAgentLaunch(
+                    str(root / "not-started"),
+                    str(root),
+                    sandbox_keep.close,
+                    {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": host_home},
+                    _guest_secret_values(environment),
+                    keep=sandbox_keep,
+                )
+        finally:
+            await close_external_guest(sandbox_keep.close)
+        return
     runner = await DockerRunner.create(
         f"cayu-external-{uuid4().hex}",
         image=image,
@@ -290,7 +340,7 @@ def _no_interactive_processes(runner: Runner | RunnerHandle | None) -> str:
 @asynccontextmanager
 async def runner_agent_launch(
     *,
-    runner: Runner | RunnerHandle | None,
+    runner: Runner | RunnerHandle | None = None,
     cli: str,
     environment: Mapping[str, str],
     cwd: str | None = None,
@@ -301,6 +351,10 @@ async def runner_agent_launch(
     guest_secret_env: Mapping[str, LoginSource] | None = None,
     guest_secret_files: Mapping[str, LoginSource] | None = None,
     secret_resolver: SecretResolver | None = None,
+    close_timeout_s: float = 10.0,
+    keep: bool = False,
+    keep_on_stop: bool = False,
+    sandbox_broker: SandboxBrokerClient | None = None,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Run the CLI inside any runner that can open interactive processes.
 
@@ -334,6 +388,14 @@ async def runner_agent_launch(
     launch gets a guest ``HOME`` of its own, which its processes share, so a
     login the CLI refreshes is kept between them; ``close`` removes it.
     """
+    if type(keep) is not bool:
+        raise TypeError("keep must be a bool.")
+    if type(keep_on_stop) is not bool:
+        raise TypeError("keep_on_stop must be a bool.")
+    if keep_on_stop and not keep:
+        raise ValueError("keep_on_stop needs keep=True.")
+    if not close_timeout_s > 0:
+        raise ValueError("close_timeout_s must be positive.")
     if not Path(cli).is_absolute():
         raise ValueError("The guest CLI path must be absolute.")
     guest_environment = _validated_guest_environment(environment)
@@ -343,6 +405,67 @@ async def runner_agent_launch(
     guest_home = guest_environment.pop("HOME", _GUEST_HOME)
     if type(max_processes) is not int or max_processes < 1:
         raise ValueError("max_processes must be a positive integer.")
+    if keep:
+        from cayu.external_agents._cleanup import close_external_guest
+        from cayu.external_agents._sandbox_kept import (
+            RunnerSandboxKeep,
+            require_reconnectable_runner,
+        )
+
+        capability_secrets: tuple[str, ...] = ()
+        if runner is not None:
+            require_reconnectable_runner(runner)
+            discover = getattr(runner, "interactive_process_capability", None)
+            capability = None if discover is None else discover()
+            if capability is None:
+                raise ValueError(_no_interactive_processes(runner))
+            if (login_env or login_files) and capability.environment_in_arguments:
+                raise ValueError(
+                    "This runner passes environment values as command arguments, which would "
+                    "expose a guest login; use the runner it wraps."
+                )
+            capability_secrets = capability.secret_values
+        elif sandbox_broker is None:
+            raise ValueError(_no_interactive_processes(runner))
+        login = await resolve_guest_login(
+            login_env, login_files, secret_resolver, home_prefix=_GUEST_HOME
+        )
+        guest_home = login.home or guest_home
+        declared_secrets = tuple(
+            dict.fromkeys(
+                (
+                    *_guest_secret_values(guest_environment),
+                    *login.secret_values,
+                    *capability_secrets,
+                )
+            )
+        )
+        sandbox_keep = RunnerSandboxKeep(
+            runner=runner,
+            sandbox_broker=sandbox_broker,
+            cli=cli,
+            environment=guest_environment,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            guest_home=guest_home,
+            login=login,
+            close_timeout_s=close_timeout_s,
+            on_stop=keep_on_stop,
+        )
+        try:
+            yield ExternalAgentLaunch(
+                "not-started",
+                os.getcwd(),
+                sandbox_keep.close,
+                {"PATH": "/usr/bin:/bin"},
+                declared_secrets,
+                mcp_servers=dict(mcp_servers or {}),
+                codex_config_overrides=tuple(codex_config_overrides),
+                keep=sandbox_keep,
+            )
+        finally:
+            await close_external_guest(sandbox_keep.close)
+        return
     # A tool's runner may be any RunnerHandle, which need not have the method.
     discover = getattr(runner, "interactive_process_capability", None)
     capability = None if discover is None else discover()

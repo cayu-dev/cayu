@@ -70,6 +70,10 @@ from cayu.storage._interrupted_session_work_schema import (
     INTERRUPTED_SESSION_WORK_REVISION,
     SQLITE_INTERRUPTED_SESSION_WORK_DDL,
 )
+from cayu.storage._kept_external_run_schema import (
+    KEPT_EXTERNAL_RUNS_REVISION,
+    SQLITE_KEPT_EXTERNAL_RUNS_DDL,
+)
 from cayu.storage._knowledge_erasure_schema import (
     KNOWLEDGE_ERASURE_REVISION,
     SQLITE_KNOWLEDGE_ERASURE_DDL,
@@ -1008,6 +1012,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     INTERRUPTED_SESSION_WORK_REVISION: SQLITE_INTERRUPTED_SESSION_WORK_DDL,
     # Durable aggregate cost checkpoints per scope, price book, and budget window.
     COST_CHECKPOINT_REVISION: SQLITE_COST_CHECKPOINT_DDL,
+    # Durable sandbox-kept external-agent run records for cross-container rejoin.
+    KEPT_EXTERNAL_RUNS_REVISION: SQLITE_KEPT_EXTERNAL_RUNS_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",

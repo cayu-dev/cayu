@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from cayu.sessions._invocation_lifecycle import InvocationLifecycleCommand
     from cayu.sessions._source_ending import SourceEnding
     from cayu.sessions._workspace_claims import WorkspaceClaim
+    from cayu.storage._kept_external_run_schema import StoredKeptExternalRun
 from uuid import uuid4
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, compact_json_utf8_size
@@ -6863,3 +6864,44 @@ class SessionStore(ABC):
         A supplied root guard runs on bounded opaque evidence in the same read
         snapshot before the marker is interpreted.
         """
+
+    async def save_kept_external_run(self, run: StoredKeptExternalRun) -> None:
+        """Persist a durable kept external-agent run record."""
+        raise NotImplementedError("This SessionStore does not support durable kept external runs.")
+
+    async def load_kept_external_run(self, session_id: str) -> StoredKeptExternalRun | None:
+        """Load one durable kept external-agent run record by session ID."""
+        raise NotImplementedError("This SessionStore does not support durable kept external runs.")
+
+    async def list_kept_external_runs(self) -> list[StoredKeptExternalRun]:
+        """List all durable kept external-agent run records."""
+        raise NotImplementedError("This SessionStore does not support durable kept external runs.")
+
+    async def claim_kept_external_run(
+        self,
+        session_id: str,
+        *,
+        instance_id: str,
+        expected_epoch: int,
+        new_epoch: int,
+        owner_token: str,
+    ) -> StoredKeptExternalRun | None:
+        """Atomically advance a durable kept run's controller epoch via CAS."""
+        raise NotImplementedError("This SessionStore does not support durable kept external runs.")
+
+    async def update_kept_external_run_locator(
+        self,
+        session_id: str,
+        *,
+        instance_id: str,
+        expected_epoch: int,
+        locator: Mapping[str, Any],
+    ) -> bool:
+        """Update a durable kept run's sandbox locator under its current epoch."""
+        raise NotImplementedError("This SessionStore does not support durable kept external runs.")
+
+    async def delete_kept_external_run(
+        self, session_id: str, *, instance_id: str | None = None
+    ) -> bool:
+        """Delete a durable kept external-agent run record."""
+        raise NotImplementedError("This SessionStore does not support durable kept external runs.")

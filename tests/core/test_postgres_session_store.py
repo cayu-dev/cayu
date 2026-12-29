@@ -106,6 +106,7 @@ from cayu.support_bundles import (
 pytestmark = pytest.mark.usefixtures("postgres_dsn")
 
 _TABLES = (
+    "cayu_kept_external_runs",
     "cayu_task_session_closure_claims",
     "cayu_session_closure_progress",
     "cayu_session_closure_tombstones",

@@ -297,6 +297,7 @@ from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._creation_fence import MemoryCreationFenceMixin
 from cayu.storage._failed_session_looks import MemoryFailedSessionLooksMixin
 from cayu.storage._interrupted_session_work import MemoryInterruptedSessionWorkMixin
+from cayu.storage._kept_external_run_store import MemoryKeptExternalRunMixin
 from cayu.storage._session_execution import MemorySessionExecutionMixin
 from cayu.storage._workspace_claims import MemoryWorkspaceClaimsMixin
 from cayu.tools.exposure import ToolCapabilityCeiling
@@ -412,6 +413,7 @@ class InMemorySessionStore(
     MemorySessionExecutionMixin,
     MemoryWorkspaceClaimsMixin,
     MemoryFailedSessionLooksMixin,
+    MemoryKeptExternalRunMixin,
     MemoryInterruptedSessionWorkMixin,
     MemoryCreationFenceMixin,
     SessionStore,
@@ -1047,6 +1049,7 @@ class InMemorySessionStore(
         self._deferred_interaction_inputs: dict[str, DeferredInteractionInput] = {}
         self._checkpoints: dict[str, dict[str, Any]] = {}
         self._failure_looks = {}
+        self._kept_external_runs = {}
         self._recall_receipts: dict[str, RecallReceipt] = {}
         self._recall_receipt_ids_by_session: dict[str, set[str]] = {}
         self._recall_receipt_page_keys_by_session: dict[str, list[tuple[datetime, str]]] = {}

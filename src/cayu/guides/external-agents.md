@@ -1190,6 +1190,74 @@ else deletes them. They stay when the store can't confirm at that moment that th
 ended; recovering the run then deletes them. A run that nobody comes back to stays on disk after its deadline, so when your
 service starts, rejoin or recover every run it finds in `KEEP_IN`.
 
+#### Keep a run going inside its sandbox across controller replacement
+
+`keep_in` keeps the keeper on the controller's own filesystem, so replacing the controller's
+container ends the keeper and the CLI with it. When the CLI runs in a sandbox that outlives the
+controller — a container on a persistent Docker host, a Cayu Cloud `BrokeredSandboxRunner`, or a
+`SidecarProtocolRunner` (`KubernetesSandboxRunner` / `LambdaMicroVMRunner`) — pass `keep=True`
+(and optionally `keep_on_stop=True` for restartable task workers) to `docker_agent_launch` or
+`runner_agent_launch` instead:
+
+```python
+adapter = ClaudeAgentAdapter(
+    model="claude-sonnet-4-6",
+    launch=lambda _context: docker_agent_launch(
+        image="my-claude-image",
+        cli="/usr/local/bin/claude",
+        workspace=checkout,
+        network="my-internal-net",
+        environment=env,
+        keep=True,
+        keep_on_stop=True,
+    ),
+)
+```
+
+- **No shared local directory.** The keeper runs inside the sandbox and the run's immutable
+  locator, 32-byte HMAC-SHA256 signing key, settings digest, deadline, budget limits, and
+  monotonic controller epoch live in `app.session_store` (`cayu_kept_external_runs`). Call
+  `rejoin_external_agent_run`, `continue_kept_runs`, `recover_external_agent_run`,
+  `list_kept_runs`, and `drop_kept_run` with `keep_in=None` (the default on rejoin/continue/list)
+  from any replacement controller container sharing the store.
+- **Docker (`docker_agent_launch(..., keep=True)`).** The container's PID 1 is bounded to
+  `deadline + close_timeout_s` (never `sleep infinity`) and labeled with the session, instance,
+  and expiry so even a crash before the store write cannot leak a running container forever. The
+  keeper runs as container root inside `/run/cayu-keeper` (`0700`) and drops the CLI child to the
+  workspace's `uid:gid`. Rejoin attaches by immutable container ID, verifies image, network,
+  workspace mount, and labels, and removes the container once the session is settled (or reads the
+  signed log via `docker cp` if the container already stopped after its deadline).
+- **Brokered sandboxes (`runner_agent_launch(..., keep=True)` on `BrokeredSandboxRunner`).** The
+  keeper runs as a long-running interactive command bounded by the remaining deadline, while each
+  controller's stand-in connects through a separate relay command. A replacement controller passes
+  `runner=None, sandbox_broker=broker_client, keep=True` (or its own reattached
+  `BrokeredSandboxRunner`) so Cayu reattaches by `sandbox_id` and starts a fresh
+  `SandboxLeaseKeeper` to keep renewing the sandbox lease. If no controller returns, the keeper
+  stops the CLI at the deadline and the broker destroys the sandbox when its unrenewed lease
+  lapses. A guest login home (`guest_secret_env` / `guest_secret_files`) stays intact when leaving
+  on `keep_on_stop=True` and is removed on final settlement or explicit cancellation.
+- **Sidecar runners (`KubernetesSandboxRunner`, `LambdaMicroVMRunner`).** Start the initial runner
+  with a numbered `owner_epoch` (at least `1`) so the sidecar's owner fence enables carry-over.
+  When creating the replacement runner, pass a strictly higher `owner_epoch` together with
+  `carry_commands=(keeper_command_id,)` (from `list_kept_runs(session_store=...)`) so its owner
+  claim carries the running keeper forward instead of cancelling it. Rejoin verifies `carry_commands`
+  before claiming the sidecar. On `keep_on_stop=True`, the stopping controller calls
+  `runner.detach_commands()` so closing its runner leaves the keeper running.
+- **What cannot survive controller replacement.** In-process `ExternalAgentGateway` grants,
+  in-process SDK MCP servers, and egress adapters with `supports_reconnect=False` die with the
+  controller container and are rejected up front when `keep=True` is set. Use a model endpoint
+  that outlives the controller (such as an external gateway or guest login).
+- **Signed log verification and shared-UID trust note.** The keeper receives its 32-byte `mac_key`
+  and `nonce` once over private stdin (never argv, environment, or disk) after calling Linux
+  `prctl(PR_SET_DUMPABLE, 0)` and `prctl(PR_SET_CHILD_SUBREAPER, 1)`. Every log frame carries a
+  sequence number and hash-chained HMAC-SHA256 tag verified strictly on the controller host; any
+  truncation, modification, replay, or forged `END` frame fails verification, and a killed sandbox
+  without a signed `END` fails cleanly rather than fabricating completion. On Docker, root-only
+  `/run/cayu-keeper` (`0700`) separates the keeper from the non-root CLI. On shared-UID sandboxes
+  such as `BrokeredSandboxRunner` (`system_execution_mode="shared"`), protecting the keeper's
+  in-memory `mac_key` against same-UID `/proc/<pid>/mem` reads relies on the sandbox kernel
+  enforcing `PR_SET_DUMPABLE=0` and dropping `CAP_SYS_PTRACE`.
+
 #### List and drop kept directories nobody comes back to
 
 When a service was removed or moved, stopped using `keep_in`, or its session was deleted, inspect

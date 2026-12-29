@@ -18,9 +18,12 @@ from enum import Enum
 from pathlib import Path
 from secrets import token_hex
 from tempfile import mkdtemp
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu.budgets.base import BudgetLimit
+
+if TYPE_CHECKING:
+    from cayu.external_agents._sandbox_kept import SandboxKeepBase, SandboxRunRecord
 from cayu.deadlines import ExecutionDeadline
 from cayu.external_agents._cleanup import close_external_guest
 from cayu.external_agents.base import ExternalAgentContext, ExternalAgentError, ExternalAgentLaunch
@@ -233,24 +236,45 @@ class KeptRun:
     process_ends: Callable[[], bool] = lambda: False
     # Whether the CLI is left to the next process. Decided once, before anything stops it.
     left: bool | None = None
+    # Durable sandbox-kept run fields (used when ``keep=True`` on Docker/Runner launchers).
+    session_store: SessionStore | None = None
+    joins_sandbox: SandboxKeepBase | None = None
+    started_by_sandbox: SandboxKeepBase | None = None
+    sandbox_record: SandboxRunRecord | None = None
+    is_durable_kept: bool = False
+
+    @property
+    def is_kept(self) -> bool:
+        return bool(self.directories) or self.is_durable_kept
 
     @property
     def keeps_on_stop(self) -> bool:
         keep = self.joins or self.started_by
-        return keep is not None and keep.on_stop
+        if keep is not None:
+            return keep.on_stop
+        sandbox_keep = self.joins_sandbox or self.started_by_sandbox
+        return sandbox_keep is not None and sandbox_keep.on_stop
 
     def leave(self) -> bool:
         """Whether the CLI goes on without this process. The first call decides it."""
 
         if self.left is None:
             keep = self.joins or self.started_by
-            self.left = (
-                keep is not None
-                and keep.on_stop
-                and self.process_ends()
-                # Nobody can go on with a CLI that doesn't have its prompt yet.
-                and _was_prompted(keep.root / self.session.id)
-            )
+            if keep is not None:
+                self.left = (
+                    keep.on_stop
+                    and self.process_ends()
+                    # Nobody can go on with a CLI that doesn't have its prompt yet.
+                    and _was_prompted(keep.root / self.session.id)
+                )
+            else:
+                sandbox_keep = self.joins_sandbox or self.started_by_sandbox
+                self.left = (
+                    sandbox_keep is not None
+                    and sandbox_keep.on_stop
+                    and self.process_ends()
+                    and sandbox_keep.was_prompted
+                )
         return self.left
 
     @asynccontextmanager
@@ -261,6 +285,12 @@ class KeptRun:
         be gone: the program it names needs only the run's own directory.
         """
 
+        if self.joins_sandbox is not None and self.sandbox_record is not None:
+            async with self.joins_sandbox.rejoin_launch(
+                self, self.sandbox_record, reading=self.reading
+            ) as launch:
+                yield launch
+            return
         assert self.joins is not None
         keep = self.joins
 
@@ -279,6 +309,8 @@ class KeptRun:
     def joined(self) -> bool:
         """Whether the program that speaks for the CLI ran for this controller."""
 
+        if self.joins_sandbox is not None:
+            return self.joins_sandbox.joined
         from cayu.external_agents import _keeper
 
         assert self.joins is not None
@@ -289,6 +321,8 @@ class KeptRun:
     def was_read(self) -> bool:
         """Whether all that the log held was passed on the last time it was read."""
 
+        if self.joins_sandbox is not None:
+            return self.joins_sandbox.was_read
         from cayu.external_agents import _keeper
 
         assert self.joins is not None
@@ -296,7 +330,25 @@ class KeptRun:
         return (directory / _keeper.was_read(self.session.run_epoch)).exists()
 
     async def discard(self, store: SessionStore) -> None:
+        if self.is_durable_kept:
+            current = await store.load(self.session.id)
+            if (
+                current is not None
+                and current.instance_id == self.session.instance_id
+                and current.status in _ENDED
+            ):
+                sandbox_keep = self.joins_sandbox or self.started_by_sandbox
+                if sandbox_keep is not None:
+                    await sandbox_keep.discard_resources()
+                await store.delete_kept_external_run(
+                    self.session.id, instance_id=self.session.instance_id
+                )
         await _delete_after_the_end(store, self.session, self.directories)
+
+    async def release_sandbox_resources(self) -> None:
+        sandbox_keep = self.joins_sandbox or self.started_by_sandbox
+        if sandbox_keep is not None:
+            await sandbox_keep.release_resources()
 
     def release(self) -> None:
         if self.claim is not None:

@@ -14,6 +14,7 @@ from cayu.tasks.handler_cancellation import _captured_task_cancellation
 
 if TYPE_CHECKING:
     from cayu.external_agents._kept import Keep, KeptRun
+    from cayu.external_agents._sandbox_kept import SandboxKeepBase
 
 
 @dataclass(frozen=True)
@@ -137,9 +138,9 @@ class ExternalAgentLaunch:
     # Why the sandbox's host stopped a guest process, if it did
     # (``RunnerInteractiveProcess.interrupted``). None: the launcher can't tell.
     interrupted: Callable[[], str | None] | None = None
-    # Set by a launcher with ``keep_in``: its ``begin`` returns the program to start in
-    # place of ``executable``.
-    keep: Keep | None = None
+    # Set by a launcher with ``keep_in`` or ``keep=True``: its ``begin`` returns the
+    # program to start in place of ``executable``.
+    keep: Keep | SandboxKeepBase | None = None
 
     def protect_secrets(self, protector: Callable[[str], None] | None) -> None:
         if protector is not None:
