@@ -348,7 +348,7 @@ class _ExternalExecutionToWait:
             ):
                 raise ExternalWaitUnavailable("The turn failed before it was complete.")
             # An earlier recovery failed before it called the model: it can be asked again.
-        if settled and context.task_id is not None and pointer.tool_round_id is not None:
+        if settled and context.task_id is not None:
             # Recovery stops the wait of a task's turn that hasn't finished, budget or not.
             return None
         return BudgetedRecovery(context, calls_model=True) if settled else None
@@ -767,8 +767,23 @@ class _ExternalExecutionToWait:
         # The stage was published by the task's own run, so it names the task. An
         # unfinished round would run again without the task's claim; a closed one is
         # refused by recovery unless it completed the turn.
-        if boundary.pending_tool_round is not None and semantics.task_id is not None:
-            raise TaskTurnNotFinished()
+        if semantics.task_id is not None:
+            if boundary.pending_tool_round is not None:
+                raise TaskTurnNotFinished()
+            if pointer.tool_round_id is None:
+                # A published model response may still need a repair or a
+                # provider-requested follow-up. Only parking is claim-free.
+                from cayu.events import EventType
+
+                started = await self._latest(
+                    boundary.session,
+                    event_type=EventType.MODEL_STARTED,
+                    interaction_id=semantics.interaction_id,
+                )
+                if not await self._answered(
+                    boundary.session, None, pointer, None, started, None, stage, semantics
+                ):
+                    raise TaskTurnNotFinished()
         return semantics, await self.recorded_repairs(
             boundary.session, semantics.interaction_id, pointer.logical_step_id
         )
