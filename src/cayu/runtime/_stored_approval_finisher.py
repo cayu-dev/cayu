@@ -19,7 +19,7 @@ from cayu.runtime._stored_approval import LeftToOthers
 from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed, ReleaseDraining
 from cayu.sessions._completion_finalization import owed_marker
 from cayu.sessions._decided_approvals import DecidedApproval
-from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.records import SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import SessionExecutionInProgress, SessionOwesFiles
 
 if TYPE_CHECKING:
@@ -39,15 +39,29 @@ class StoredApprovalFinisher:
         self._mine: set[asyncio.Task[None]] = set()
         self._listed = True
 
-    async def read_store(self) -> None:
+    async def list_for_startup(self) -> list[DecidedApproval]:
+        """Read the store once at startup; mark unsupported stores as unlisted."""
+
         try:
-            found = await self._app._runtime_session_store.list_decided_approvals()
+            return await self._app._runtime_session_store.list_decided_approvals()
         except NotImplementedError:
             # Not half of them either: a pass meets only those whose sessions it reads.
             self._listed = False
             logger.info("The session store can't list decided approvals; none is finished here.")
-        else:
-            self.offer(found)
+            return []
+
+    async def read_store(self, *, only_interrupted: bool = False) -> None:
+        found = await self.list_for_startup()
+        if not self._listed:
+            return
+        if only_interrupted:
+            found = [
+                decided
+                for decided in found
+                if decided.session_status in (None, SessionStatus.INTERRUPTED)
+                and not decided.has_pending_interrupt
+            ]
+        self.offer(found)
 
     def offer(self, found: Iterable[DecidedApproval]) -> None:
         """Take on the decisions this process hasn't tried and can run."""

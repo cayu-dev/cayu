@@ -69,11 +69,16 @@ async def settle_prepared_tool_effects(
     owner = ToolEffectStateOwner(store)
     events: list[Event] = []
     # The model learns a person changed the gating call even when it never ran.
-    resolution_intent = (
-        approval_resolution_intent_from_checkpoint(await store.load_checkpoint(session.id))
-        if isinstance(pending, PendingToolApproval)
-        else None
-    )
+    if isinstance(pending, PendingToolApproval):
+        from cayu.sessions import _page_reads as page_reads
+        from cayu.sessions._pending_approval_reader import APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY
+
+        fields = await page_reads.load_checkpoint_fields_or_full(
+            store, session.id, (APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,)
+        )
+        resolution_intent = approval_resolution_intent_from_checkpoint(fields)
+    else:
+        resolution_intent = None
     identity = ToolRoundIdentity(
         model_step_id=pending.model_step_id,
         model_attempt_id=pending.model_attempt_id,

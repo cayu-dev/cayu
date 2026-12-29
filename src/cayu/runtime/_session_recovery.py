@@ -116,9 +116,11 @@ from cayu.sessions._invocation_scope import (
     _activate_session_interaction,
     _activate_session_run_fence,
     _current_session_interaction_id,
+    _current_session_invocation_settlement_transition,
     _deactivate_session_interaction,
     _deactivate_session_run_fence,
     _latest_session_invocation_interaction_is_settled,
+    _mark_session_interaction_settled,
     _set_session_interaction_recovered_active_through,
 )
 from cayu.sessions._model_stage import ModelCompletionManualRecoveryRequest
@@ -1053,8 +1055,15 @@ class SessionRecovery:
     ) -> None:
         """Release a public recovery epoch after exact interaction settlement."""
 
+        from cayu.sessions import _page_reads as page_reads
+        from cayu.sessions.checkpoints import ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY
+
         session = await self.session_store.load(session_id)
-        checkpoint = await self.session_store.load_checkpoint(session_id)
+        checkpoint = await page_reads.load_checkpoint_fields_or_full(
+            self.session_store,
+            session_id,
+            (ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY,),
+        )
         active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
         if (
             session is None
@@ -1062,11 +1071,21 @@ class SessionRecovery:
             or active_profile.run_epoch != session.run_epoch
         ):
             return
-        settlement = await self.session_store.load_invocation_settlement_transition(
-            session_id,
-            expected_session_instance_id=session.instance_id,
-            expected_active_invocation_profile=active_profile,
-        )
+        settlement = _current_session_invocation_settlement_transition(session_id)
+        if (
+            settlement is None
+            or settlement.event.interaction_id != active_profile.interaction_id
+            or settlement.to_status is not session.status
+        ):
+            settlement = await self.session_store.load_invocation_settlement_transition(
+                session_id,
+                expected_session_instance_id=session.instance_id,
+                expected_active_invocation_profile=active_profile,
+            )
+            if settlement is not None:
+                _mark_session_interaction_settled(
+                    session_id, active_profile.interaction_id, settlement
+                )
         if settlement is None:
             return
         if (

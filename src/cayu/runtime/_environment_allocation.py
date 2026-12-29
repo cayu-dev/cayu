@@ -40,7 +40,10 @@ from cayu.runtime._environment_allocation_records import (
     load_allocation_event,
     publish_allocation_step,
 )
-from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._checkpoint_publication import (
+    INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY,
+    _initial_transcript_pending_interaction_id,
+)
 from cayu.sessions._completion_finalization import pending_completion_finalization_from_checkpoint
 from cayu.sessions.forks import session_fork_profile_relationship
 from cayu.sessions.records import CheckpointTransform, Session
@@ -70,6 +73,25 @@ _ENVIRONMENT_FACTORY_CHECKPOINT_MAY_BE_COMMITTED_ATTRIBUTE = (
 )
 
 CheckpointTransformFactory = Callable[[dict[str, Any]], CheckpointTransform]
+_UNREAD_ALLOCATION_CHECKPOINT: Any = object()
+
+
+async def load_allocation_intents_checkpoint(
+    store: SessionStore, session_id: str
+) -> dict[str, Any] | None:
+    """Load pending environment allocation intents and receipts, falling back when bounded."""
+
+    from cayu.sessions import _page_reads as page_reads
+
+    return await page_reads.load_checkpoint_fields_or_full(
+        store,
+        session_id,
+        (
+            ENVIRONMENT_FACTORY_ALLOCATION_INTENTS_CHECKPOINT_KEY,
+            ENVIRONMENT_FACTORY_ALLOCATION_RECEIPTS_CHECKPOINT_KEY,
+            INITIAL_TRANSCRIPT_PENDING_CHECKPOINT_KEY,
+        ),
+    )
 
 
 def environment_allocation_parent_session_id(session: Session) -> str | None:

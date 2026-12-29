@@ -171,9 +171,13 @@ async def _require_visible_task(app: CayuApp, session_id: str, action: str) -> N
 async def _held_wait(
     session_store: SessionStore, session_id: str, states: frozenset[str]
 ) -> ParkedExternalWait | None:
-    return await _wait_in(
-        session_store, session_id, await session_store.load_checkpoint(session_id), states
+    from cayu.sessions import _page_reads as page_reads
+    from cayu.sessions._session_continuation_store import ROOT_KEY
+
+    checkpoint = await page_reads.load_checkpoint_fields_or_full(
+        session_store, session_id, (ROOT_KEY,)
     )
+    return await _wait_in(session_store, session_id, checkpoint, states)
 
 
 async def _wait_in(

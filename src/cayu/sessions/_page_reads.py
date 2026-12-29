@@ -81,6 +81,22 @@ async def page_reads_are_bounded() -> bool:
     return _query_bounds.get() is not None or await current_data_bounds() is not None
 
 
+async def load_checkpoint_fields_or_full(
+    store: SessionStore,
+    session_id: str,
+    keys: Sequence[str],
+) -> dict[str, Any] | None:
+    """Read only ``keys`` from one checkpoint, falling back to ``load_checkpoint`` when bounded."""
+
+    if await page_reads_are_bounded():
+        return await store.load_checkpoint(session_id)
+    try:
+        fields = await store.load_checkpoint_fields([session_id], keys)
+    except NotImplementedError:
+        return await store.load_checkpoint(session_id)
+    return fields.get(session_id)
+
+
 def counts_as_child_run(parent: Session, child: Session) -> bool:
     """A direct, non-fork child whose retained lineage names this parent incarnation."""
 

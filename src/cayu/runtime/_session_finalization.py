@@ -1271,6 +1271,19 @@ def _raise_primary_with_secondary_failure(
     raise primary
 
 
+_PENDING_INTERACTION_ACTION_CHECKPOINT_KEYS = (
+    "foreground_child_wait",
+    "foreground_child_terminal",
+    _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
+    PENDING_WAKE_CHECKPOINT_KEY,
+    pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    "pending_user_input",
+    "user_input_resolution_intent",
+    "pending_tool_round",
+    "session_continuations",
+)
+
+
 def _pending_interaction_action_kind(
     checkpoint: dict[str, Any] | None,
     *,
@@ -1618,7 +1631,14 @@ class SessionFinalization:
         ):
             if settlement_status is None:
                 return None
-            checkpoint = await self.session_store.load_checkpoint(session.id)
+            from cayu.sessions import _page_reads as page_reads
+            from cayu.sessions.checkpoints import ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY
+
+            checkpoint = await page_reads.load_checkpoint_fields_or_full(
+                self.session_store,
+                session.id,
+                (ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY,),
+            )
             active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
             if active_profile is not None:
                 if (
@@ -1637,6 +1657,8 @@ class SessionFinalization:
                     expected_active_invocation_profile=active_profile,
                 )
                 if settlement is not None and settlement.to_status is settlement_status:
+                    if not allow_released_invocation_authority:
+                        _mark_session_interaction_settled(session.id, interaction_id, settlement)
                     return None
             # An equal pause reason does not prove equal session settlement.
             # Recovery may retain the same round while changing FAILED to
@@ -2762,7 +2784,17 @@ class SessionFinalization:
         pending_action_kind: str | None = None
         outcome_checkpoint: dict[str, Any] | None = None
         if to_status is not SessionStatus.COMPLETED and terminal_decision is None:
-            outcome_checkpoint = await self.session_store.load_checkpoint(session.id)
+            narrow_outcome_read = owed_outcome is None
+            if narrow_outcome_read:
+                from cayu.sessions import _page_reads as page_reads
+
+                outcome_checkpoint = await page_reads.load_checkpoint_fields_or_full(
+                    self.session_store,
+                    session.id,
+                    _PENDING_INTERACTION_ACTION_CHECKPOINT_KEYS,
+                )
+            else:
+                outcome_checkpoint = await self.session_store.load_checkpoint(session.id)
             pending_action_kind = _pending_interaction_action_kind(
                 outcome_checkpoint,
                 run_epoch=session.run_epoch,
@@ -2770,6 +2802,22 @@ class SessionFinalization:
                     interaction_id if to_status is SessionStatus.INTERRUPTED else None
                 ),
             )
+            if (
+                pending_action_kind is None
+                and narrow_outcome_read
+                and outcome_checkpoint is not None
+                and "session_continuations" in outcome_checkpoint
+            ):
+                # An unparked external wait verifies invocation authority from
+                # the active profile and receipt ledger in the full checkpoint.
+                outcome_checkpoint = await self.session_store.load_checkpoint(session.id)
+                pending_action_kind = _pending_interaction_action_kind(
+                    outcome_checkpoint,
+                    run_epoch=session.run_epoch,
+                    interrupting_interaction_id=(
+                        interaction_id if to_status is SessionStatus.INTERRUPTED else None
+                    ),
+                )
             if (
                 pending_action_kind is None
                 and to_status is SessionStatus.INTERRUPTED

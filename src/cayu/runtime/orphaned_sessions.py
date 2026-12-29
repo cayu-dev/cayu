@@ -11,15 +11,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from math import isfinite
 from typing import TYPE_CHECKING
 
 from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed, ReleaseDraining
+from cayu.sessions import _page_reads as page_reads
+from cayu.sessions.records import SessionStatus
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.runtime._stored_approval_finisher import StoredApprovalFinisher
+    from cayu.sessions._decided_approvals import DecidedApproval
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +76,116 @@ async def run_orphaned_session_reconciliation(
         await _reconcile_until(app, stop, interval_seconds, inactive_for_seconds, None)
 
 
+def _is_immediately_finishable(decided: DecidedApproval) -> bool:
+    return decided.session_status is SessionStatus.INTERRUPTED and not decided.has_pending_interrupt
+
+
+class _OrderedApprovalStream:
+    """Stream recovered decisions to ``finisher`` while keeping oldest-first start order."""
+
+    def __init__(
+        self,
+        finisher: StoredApprovalFinisher,
+        registered_agents: Collection[str],
+    ) -> None:
+        self._finisher = finisher
+        self._registered_agents = registered_agents
+        self._offered_in_pass: set[tuple[str, int, str]] = set()
+        self._snapshot_sessions: set[str] = set()
+        self._pending: dict[str, DecidedApproval] = {}
+        self._ready: list[DecidedApproval] = []
+        self._deferred_for_flush: list[DecidedApproval] = []
+        self._streaming_enabled = False
+        self.priority_session_ids: tuple[str, ...] = ()
+
+    def load_snapshot(self, decisions: Sequence[DecidedApproval]) -> tuple[str, ...]:
+        """Establish global oldest-first order for this pass and release the ready prefix."""
+
+        self._snapshot_sessions.clear()
+        self._pending.clear()
+        self._ready.clear()
+        for decided in sorted(decisions):
+            if decided.agent_name not in self._registered_agents:
+                continue
+            self._snapshot_sessions.add(decided.session_id)
+            if _is_immediately_finishable(decided):
+                self._ready.append(decided)
+            else:
+                self._pending.setdefault(decided.session_id, decided)
+        self._streaming_enabled = True
+        self.priority_session_ids = tuple(self._pending)
+        self._release_ready()
+        return self.priority_session_ids
+
+    def defer_snapshot(self, decisions: Sequence[DecidedApproval]) -> None:
+        """Hold startup decisions until end-of-pass sorting when streaming is disabled."""
+
+        for decided in decisions:
+            if (
+                decided.agent_name in self._registered_agents
+                and decided.session_status in (None, SessionStatus.INTERRUPTED)
+                and not decided.has_pending_interrupt
+            ):
+                self._deferred_for_flush.append(decided)
+
+    def _offer_once(self, decisions: Iterable[DecidedApproval]) -> None:
+        fresh: list[DecidedApproval] = []
+        for decided in sorted(decisions):
+            key = (decided.session_id, decided.run_epoch, decided.approval_id)
+            if key in self._offered_in_pass:
+                continue
+            self._offered_in_pass.add(key)
+            fresh.append(decided)
+        if not fresh:
+            return
+        try:
+            self._finisher.offer(fresh)
+        except Exception:
+            logger.exception("Offering stored decisions failed.")
+
+    def _release_ready(self) -> None:
+        blocker = next(iter(self._pending.values()), None)
+        if blocker is None:
+            ready_now = self._ready
+            self._ready = []
+        else:
+            ready_now = [decided for decided in self._ready if decided < blocker]
+            if not ready_now:
+                return
+            self._ready = [decided for decided in self._ready if not (decided < blocker)]
+        self._offer_once(ready_now)
+
+    def on_decided(self, decided: DecidedApproval) -> None:
+        key = (decided.session_id, decided.run_epoch, decided.approval_id)
+        if key in self._offered_in_pass:
+            if decided.session_id in self._pending:
+                self._pending.pop(decided.session_id)
+                self._release_ready()
+            return
+        if not self._streaming_enabled or decided.session_id not in self._snapshot_sessions:
+            self._deferred_for_flush.append(decided)
+            return
+        self._pending.pop(decided.session_id, None)
+        self._ready.append(decided)
+        self._ready.sort()
+        self._release_ready()
+
+    def on_priority_done(self, session_id: str) -> None:
+        if session_id in self._pending:
+            self._pending.pop(session_id)
+            self._release_ready()
+
+    def flush_remaining(self, fallback_decisions: Iterable[DecidedApproval]) -> None:
+        self._pending.clear()
+        for decided in (*self._deferred_for_flush, *fallback_decisions):
+            key = (decided.session_id, decided.run_epoch, decided.approval_id)
+            if key not in self._offered_in_pass:
+                self._ready.append(decided)
+        self._deferred_for_flush.clear()
+        self._ready.sort()
+        self._release_ready()
+
+
 async def _reconcile_until(
     app: CayuApp,
     stop: asyncio.Event,
@@ -81,10 +195,59 @@ async def _reconcile_until(
 ) -> None:
     store_read = False
     while not stop.is_set():
-        try:
-            results = await app.reconcile_orphaned_sessions(
-                inactive_for_seconds=inactive_for_seconds
+        if app._admission.sealed:
+            return
+        ordered_stream: _OrderedApprovalStream | None = None
+        prepare_startup: Callable[[], Awaitable[tuple[str, ...]]] | None = None
+        startup_attempted = False
+        if finisher is not None and not store_read:
+            ordered_stream = _OrderedApprovalStream(
+                finisher,
+                app._agent_registry.registrations,
             )
+
+            async def _read_startup_decisions(
+                stream: _OrderedApprovalStream = ordered_stream,
+            ) -> tuple[str, ...]:
+                nonlocal store_read, startup_attempted
+                startup_attempted = True
+                try:
+                    bounded = await page_reads.page_reads_are_bounded()
+                    startup_decisions = await finisher.list_for_startup()
+                    store_read = True
+                    if finisher._listed:
+                        if bounded:
+                            stream.defer_snapshot(startup_decisions)
+                        else:
+                            return stream.load_snapshot(startup_decisions)
+                except Exception:
+                    logger.exception(
+                        "Reading the stored decisions failed; it retries next interval."
+                    )
+                return ()
+
+            if app._admission.release_admission is None:
+                await _read_startup_decisions()
+            else:
+                # Wait until reconcile_orphaned_sessions passes release admission before
+                # consuming the startup scan of stored decisions.
+                prepare_startup = _read_startup_decisions
+
+        stream_scope = (
+            app._session_abandonment._streaming_decided_approvals(
+                ordered_stream.on_decided,
+                priority_session_ids=ordered_stream.priority_session_ids,
+                on_priority_done=ordered_stream.on_priority_done,
+                prepare_startup=prepare_startup,
+            )
+            if ordered_stream is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with stream_scope:
+                results = await app.reconcile_orphaned_sessions(
+                    inactive_for_seconds=inactive_for_seconds
+                )
         except ReleaseDraining:
             # A replacement can start before selection. Do not consume the
             # first scan of stored decisions while this release is paused.
@@ -102,14 +265,17 @@ async def _reconcile_until(
                     sum(IncompleteSessionRecoveryAction.FAILED not in r.actions for r in results),
                     sum(IncompleteSessionRecoveryAction.FAILED in r.actions for r in results),
                 )
-        if finisher is not None:
+            if prepare_startup is not None and not startup_attempted:
+                await prepare_startup()
+        if ordered_stream is not None:
             try:
-                if store_read:
-                    finisher.offer(app._session_abandonment.decided_approvals)
-                else:
-                    await finisher.read_store()
-                    store_read = True
+                ordered_stream.flush_remaining(app._session_abandonment.decided_approvals)
             except Exception:
-                logger.exception("Reading the stored decisions failed; it retries next interval.")
+                logger.exception("Finishing stored decisions failed; it retries next interval.")
+        elif finisher is not None and store_read:
+            try:
+                finisher.offer(app._session_abandonment.decided_approvals)
+            except Exception:
+                logger.exception("Finishing stored decisions failed; it retries next interval.")
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=interval_seconds)

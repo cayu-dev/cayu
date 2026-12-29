@@ -8,13 +8,17 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from cayu._task_wait import await_shielded_task_outcome, unexpected_child_cancellation_error
-from cayu._validation import canonical_durable_json_bytes, require_clean_nonblank
+from cayu._validation import (
+    canonical_durable_json_bytes,
+    copy_durable_json_value,
+    require_clean_nonblank,
+)
 from cayu.approvals.tools import PendingToolApproval, PendingToolCallApproval, ToolApprovalDecision
 from cayu.approvals.user_input import (
     USER_INPUT_SUPERSESSION_INTENT_KEY,
     PendingUserInput,
+    _user_input_lifecycle_authority_from_owned_checkpoint,
     pending_user_input_identity,
-    user_input_lifecycle_authority_from_checkpoint,
 )
 from cayu.approvals.wakes import (
     WAKE_SCHEDULED_INTERRUPTION_TYPE,
@@ -591,6 +595,8 @@ class ModelCompletionRecovery:
         registered_agent: runtime_records.RegisteredAgentState | None = None,
         registered_provider: runtime_records.RegisteredProvider | None = None,
         registered_environment: runtime_records.RegisteredEnvironment | None = None,
+        initial_checkpoint: dict[str, Any] | None = None,
+        initial_checkpoint_loaded: bool = False,
     ) -> ModelCompletionBoundaryReconciliation:
         """Promote terminal model evidence or verify an already-published boundary."""
 
@@ -636,6 +642,7 @@ class ModelCompletionRecovery:
                 session_id=session.id
             )
         active = await self._session_store.load_active_model_completion_stage(session.id)
+        had_active_stage = active is not None
         state: Literal[
             "none",
             "prepared_abandoned",
@@ -814,18 +821,38 @@ class ModelCompletionRecovery:
                 )
                 state = "promoted"
 
-        checkpoint = await self._session_store.load_checkpoint(session.id)
+        checkpoint = (
+            initial_checkpoint
+            if not had_active_stage and initial_checkpoint_loaded
+            else await self._session_store.load_checkpoint(session.id)
+        )
         pointer = model_completion_publication.model_step_publication_from_checkpoint(checkpoint)
         tool_receipt: RuntimePublicationReceipt | None = None
-        pending_round = pending_round_reader.pending_tool_round_from_checkpoint(checkpoint)
-        pending_approval = pending_approval_reader.pending_approval_from_checkpoint(checkpoint)
-        pending_user_input, _resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            current_run_epoch=session.run_epoch,
-            runtime_session=session,
-        )
+        if checkpoint is None:
+            pending_round = None
+            pending_approval = None
+            pending_user_input = None
+        else:
+            copied_checkpoint = copy_durable_json_value(checkpoint, "checkpoint")
+            try:
+                pending_round = pending_round_reader._pending_tool_round_from_owned_checkpoint(
+                    checkpoint, copied_checkpoint
+                )
+                pending_approval = pending_approval_reader._pending_approval_from_owned_checkpoint(
+                    checkpoint, copied_checkpoint
+                )
+                pending_user_input, _resolution_intent = (
+                    _user_input_lifecycle_authority_from_owned_checkpoint(
+                        checkpoint,
+                        copied_checkpoint,
+                        redactor=self._secret_redactor,
+                        consume_on_rejection=True,
+                        current_run_epoch=session.run_epoch,
+                        runtime_session=session,
+                    )
+                )
+            finally:
+                copied_checkpoint = None
         asleep = pending_session_wake_from_checkpoint(checkpoint)
         if asleep is not None:
             if pending_user_input is not None:
@@ -865,6 +892,8 @@ class ModelCompletionRecovery:
                 state=state,
                 session=session,
                 recovery_events=recovery_events,
+                checkpoint=checkpoint,
+                checkpoint_loaded=True,
             )
 
         completion_event, completed_stage = await self.reconcile_published_model_budget(
@@ -1176,6 +1205,8 @@ class ModelCompletionRecovery:
                 None if tool_receipt is None else tool_receipt.model_copy(deep=True)
             ),
             structured_output_events=structured_events,
+            checkpoint=checkpoint,
+            checkpoint_loaded=True,
         )
 
     async def _model_pause_retired_by_terminal_decision(

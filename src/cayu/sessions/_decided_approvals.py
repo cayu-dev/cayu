@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
+from cayu.sessions.records import SessionStatus
 
 if TYPE_CHECKING:
     from cayu.sessions.records import Session
@@ -22,7 +23,9 @@ _APPROVAL = pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
 SQLITE_DECIDED_APPROVALS_SQL = f"""
     SELECT cayu_sessions.id, cayu_sessions.run_epoch, cayu_sessions.agent_name,
         json_extract(state_json, '$.{_INTENT}.approval_id'),
-        json_extract(state_json, '$.{_INTENT}.pause_resolved_at')
+        json_extract(state_json, '$.{_INTENT}.pause_resolved_at'),
+        cayu_sessions.status,
+        json_type(state_json, '$.pending_session_interrupt') IS NOT NULL
     FROM cayu_checkpoints INDEXED BY idx_cayu_checkpoints_pending_action_counts
     CROSS JOIN cayu_sessions ON cayu_sessions.id = cayu_checkpoints.session_id
     WHERE pending_action_flags <> 0 AND (pending_action_flags & {DECIDED_APPROVAL_FLAG}) <> 0
@@ -30,7 +33,9 @@ SQLITE_DECIDED_APPROVALS_SQL = f"""
 POSTGRES_DECIDED_APPROVALS_SQL = f"""
     SELECT cayu_sessions.id, cayu_sessions.run_epoch, cayu_sessions.agent_name,
         cayu_checkpoints.state #>> '{{{_INTENT},approval_id}}',
-        cayu_checkpoints.state #>> '{{{_INTENT},pause_resolved_at}}'
+        cayu_checkpoints.state #>> '{{{_INTENT},pause_resolved_at}}',
+        cayu_sessions.status,
+        cayu_checkpoints.state ? 'pending_session_interrupt'
     FROM cayu_checkpoints
     JOIN cayu_sessions ON cayu_sessions.id = cayu_checkpoints.session_id
     WHERE pending_action_flags <> 0 AND (pending_action_flags & {DECIDED_APPROVAL_FLAG}) <> 0
@@ -175,6 +180,26 @@ def stored_decision(
     }
 
 
+def _normalize_decided_at(value: datetime | None) -> datetime:
+    if value is None:
+        return datetime.min.replace(tzinfo=UTC)
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def _parse_decided_at(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return _normalize_decided_at(raw)
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return _normalize_decided_at(parsed)
+
+
 @dataclass(frozen=True)
 class DecidedApproval:
     session_id: str
@@ -182,13 +207,16 @@ class DecidedApproval:
     agent_name: str
     approval_id: str
     decided_at: datetime | None
+    session_status: SessionStatus | None = None
+    has_pending_interrupt: bool = False
 
     def __lt__(self, other: DecidedApproval) -> bool:
         """The older decision goes first; one without a time is from an old release."""
 
-        first = datetime.min.replace(tzinfo=UTC)
-        mine, theirs = (self.decided_at or first), (other.decided_at or first)
-        return (mine, self.session_id) < (theirs, other.session_id)
+        return (_normalize_decided_at(self.decided_at), self.session_id) < (
+            _normalize_decided_at(other.decided_at),
+            other.session_id,
+        )
 
 
 def decided_approval(session: Session, checkpoint: dict[str, Any] | None) -> DecidedApproval | None:
@@ -197,20 +225,39 @@ def decided_approval(session: Session, checkpoint: dict[str, Any] | None) -> Dec
     intent = (checkpoint or {}).get(_INTENT)
     if not isinstance(intent, dict) or (checkpoint or {}).get(_APPROVAL) is None:
         return None
-    at = intent.get("pause_resolved_at")
+    approval_id = intent.get("approval_id")
+    if type(approval_id) is not str:
+        return None
     return DecidedApproval(
         session_id=session.id,
         run_epoch=session.run_epoch,
         agent_name=session.agent_name,
-        approval_id=intent["approval_id"],
-        decided_at=None if at is None else datetime.fromisoformat(at),
+        approval_id=approval_id,
+        decided_at=_parse_decided_at(intent.get("pause_resolved_at")),
+        session_status=session.status,
+        has_pending_interrupt="pending_session_interrupt" in (checkpoint or {}),
     )
 
 
 def decided_approvals(rows: Iterable[Sequence[Any]]) -> list[DecidedApproval]:
     """The rows of either statement, the oldest decision first."""
 
-    return sorted(
-        DecidedApproval(session, epoch, agent, approval, at and datetime.fromisoformat(at))
-        for session, epoch, agent, approval, at in rows
-    )
+    result: list[DecidedApproval] = []
+    for row in rows:
+        session, epoch, agent, approval, at, *rest = row
+        if type(approval) is not str:
+            continue
+        status = SessionStatus(rest[0]) if rest and rest[0] is not None else None
+        pending_interrupt = bool(rest[1]) if len(rest) >= 2 else False
+        result.append(
+            DecidedApproval(
+                session,
+                epoch,
+                agent,
+                approval,
+                _parse_decided_at(at),
+                session_status=status,
+                has_pending_interrupt=pending_interrupt,
+            )
+        )
+    return sorted(result)

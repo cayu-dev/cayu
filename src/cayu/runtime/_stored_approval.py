@@ -371,7 +371,9 @@ class StoredApproval:
         if session is None:
             raise KeyError(f"Session not found: {self._session_id}")
         self._require_current(checkpoint, app._secret_redactor)
-        if session.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
+        if session.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING} or (
+            self.automatic and _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY in (checkpoint or {})
+        ):
             raise SessionExecutionInProgress(session.id, session.status)
         if not self.automatic:
             # A started call decides what a person can do next, whatever stopped the session.

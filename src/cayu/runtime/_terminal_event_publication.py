@@ -387,7 +387,12 @@ class TerminalEventPublication:
         session: Session,
         expected_run_operation_epoch: int | None = None,
     ) -> Event:
-        checkpoint = await self.session_store.load_checkpoint(session.id)
+        from cayu.sessions import _page_reads as page_reads
+        from cayu.sessions._terminal_evidence import _SESSION_RUN_OPERATION_CHECKPOINT_KEY
+
+        checkpoint = await page_reads.load_checkpoint_fields_or_full(
+            self.session_store, session.id, (_SESSION_RUN_OPERATION_CHECKPOINT_KEY,)
+        )
         run_operation = _session_run_operation_from_checkpoint(checkpoint)
         if run_operation is None:
             return event

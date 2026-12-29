@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -48,6 +50,7 @@ from cayu.runtime.execution_profiles import (
     ExecutionProfileIdentityStrength,
     ExecutionProfileMismatchError,
 )
+from cayu.sessions import _page_reads as page_reads
 from cayu.sessions._abandonment_checkpoint import (
     ABANDONED_SESSION_CHECKPOINT_KEY,
     NEXT_SESSION_FIELD,
@@ -79,6 +82,7 @@ from cayu.sessions._invocation_terminal_decision import (
 )
 from cayu.sessions._paired_writes import OWED_OUTCOME_STATUSES, owed_decision_of_status
 from cayu.sessions._pending_approval_reader import (
+    APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
     PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
     pending_approval_from_checkpoint,
 )
@@ -957,6 +961,37 @@ def _merged_recovery_results(
             }
         )
     )
+
+
+_DECIDED_APPROVAL_CHECKPOINT_KEYS = (
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
+    _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
+)
+_ON_DECIDED_APPROVAL: ContextVar[Callable[[DecidedApproval], None] | None] = ContextVar(
+    "cayu_on_decided_approval", default=None
+)
+_PRIORITY_RECOVERY_SESSION_IDS: ContextVar[tuple[str, ...]] = ContextVar(
+    "cayu_priority_recovery_session_ids", default=()
+)
+_ON_PRIORITY_RECOVERY_DONE: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "cayu_on_priority_recovery_done", default=None
+)
+_PREPARE_STARTUP_PRIORITY_IDS: ContextVar[Callable[[], Awaitable[tuple[str, ...]]] | None] = (
+    ContextVar(
+        "cayu_prepare_startup_priority_ids",
+        default=None,
+    )
+)
+_UNRECOVERED_ACTIONS = frozenset(
+    {
+        IncompleteSessionRecoveryAction.FAILED,
+        IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,
+        IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,
+        IncompleteSessionRecoveryAction.SKIPPED_TERMINAL,
+        IncompleteSessionRecoveryAction.SKIPPED_UNREGISTERED_AGENT,
+    }
+)
 
 
 class SessionAbandonment:
@@ -2379,8 +2414,175 @@ class SessionAbandonment:
                 raise RuntimeError("Abandoned-session recovery returned a repeated cursor.")
             cursor = page.next_cursor
 
+    @contextmanager
+    def _streaming_decided_approvals(
+        self,
+        callback: Callable[[DecidedApproval], None],
+        *,
+        priority_session_ids: Sequence[str] = (),
+        on_priority_done: Callable[[str], None] | None = None,
+        prepare_startup: Callable[[], Awaitable[tuple[str, ...]]] | None = None,
+    ) -> Iterator[None]:
+        token = _ON_DECIDED_APPROVAL.set(callback)
+        priority_token = _PRIORITY_RECOVERY_SESSION_IDS.set(tuple(priority_session_ids))
+        done_token = _ON_PRIORITY_RECOVERY_DONE.set(on_priority_done)
+        startup_token = _PREPARE_STARTUP_PRIORITY_IDS.set(prepare_startup)
+        try:
+            yield
+        finally:
+            _PREPARE_STARTUP_PRIORITY_IDS.reset(startup_token)
+            _ON_PRIORITY_RECOVERY_DONE.reset(done_token)
+            _PRIORITY_RECOVERY_SESSION_IDS.reset(priority_token)
+            _ON_DECIDED_APPROVAL.reset(token)
+
+    def _record_decided_approval(
+        self,
+        decided: DecidedApproval,
+        on_decided_approval: Callable[[DecidedApproval], None] | None,
+    ) -> None:
+        key = (decided.session_id, decided.run_epoch, decided.approval_id)
+        if any(
+            (existing.session_id, existing.run_epoch, existing.approval_id) == key
+            for existing in self.decided_approvals
+        ):
+            return
+        self.decided_approvals.append(decided)
+        if on_decided_approval is not None:
+            try:
+                on_decided_approval(decided)
+            except Exception as exc:
+                logger.warning(
+                    "Could not hand off decided approval for session %s: error_type=%s",
+                    decided.session_id,
+                    type(exc).__name__,
+                )
+
+    async def _offer_interrupted_decided_approval(
+        self,
+        session: Session,
+        on_decided_approval: Callable[[DecidedApproval], None] | None,
+    ) -> None:
+        try:
+            fields = await page_reads.load_checkpoint_fields_or_full(
+                self._session_store, session.id, _DECIDED_APPROVAL_CHECKPOINT_KEYS
+            )
+            if (
+                fields is None
+                or _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY in fields
+                or not isinstance(fields.get(APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY), dict)
+                or fields.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY) is None
+            ):
+                return
+            current = await self._session_store.load(session.id)
+            if (
+                current is None
+                or current.instance_id != session.instance_id
+                or current.status is not SessionStatus.INTERRUPTED
+            ):
+                return
+            decided = decided_approval(current, fields)
+        except Exception as exc:
+            logger.warning(
+                "Could not inspect decided approval after recovering session %s: error_type=%s",
+                session.id,
+                type(exc).__name__,
+            )
+            return
+        if decided is not None:
+            self._record_decided_approval(decided, on_decided_approval)
+
+    async def _offer_recovered_decided_approval(
+        self,
+        session: Session,
+        result: IncompleteSessionRecoveryResult,
+        on_decided_approval: Callable[[DecidedApproval], None] | None,
+    ) -> None:
+        if result.status is not SessionStatus.INTERRUPTED or _UNRECOVERED_ACTIONS.intersection(
+            result.actions
+        ):
+            return
+        await self._offer_interrupted_decided_approval(session, on_decided_approval)
+
+    async def _reconcile_priority_sessions(
+        self,
+        priority_ids: Sequence[str],
+        *,
+        inactive_for_seconds: int,
+        terminal_cutoff: datetime,
+        attempted: set[tuple[str, str]],
+        results: list[IncompleteSessionRecoveryResult],
+        notify_decided: Callable[[DecidedApproval], None] | None,
+        on_priority_done: Callable[[str], None] | None,
+    ) -> None:
+        for priority_id in priority_ids:
+            try:
+                try:
+                    session = await self._session_store.load(priority_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not load priority session %s during reconciliation: error_type=%s",
+                        priority_id,
+                        type(exc).__name__,
+                    )
+                    continue
+                if session is None:
+                    continue
+                identity = (session.id, session.instance_id)
+                if identity in attempted:
+                    continue
+                result: IncompleteSessionRecoveryResult | None = None
+                if session.status is SessionStatus.INTERRUPTED:
+                    if session.updated_at >= terminal_cutoff:
+                        result = await self._reconcile_orphaned_isolated(
+                            session,
+                            inactive_for_seconds=0,
+                            fast_only=True,
+                            unsaved_for_seconds=inactive_for_seconds,
+                            on_decided_approval=notify_decided,
+                        )
+                    else:
+                        await self._offer_interrupted_decided_approval(session, notify_decided)
+                elif session.status in (SessionStatus.RUNNING, SessionStatus.INTERRUPTING):
+                    result = await self._reconcile_orphaned_isolated(
+                        session,
+                        inactive_for_seconds=0,
+                        fast_only=True,
+                        unsaved_for_seconds=inactive_for_seconds,
+                        on_decided_approval=notify_decided,
+                    )
+                    if result is None and (
+                        inactive_for_seconds == 0
+                        or self._incomplete_recovery.session_is_inactive(
+                            session, inactive_for_seconds=inactive_for_seconds
+                        )
+                    ):
+                        result = await self._reconcile_orphaned_isolated(
+                            session,
+                            inactive_for_seconds=inactive_for_seconds,
+                            fast_only=False,
+                            unsaved_for_seconds=inactive_for_seconds,
+                            on_decided_approval=notify_decided,
+                        )
+                if result is not None:
+                    attempted.add(identity)
+                    results.append(result)
+                    await self._offer_recovered_decided_approval(session, result, notify_decided)
+            finally:
+                if on_priority_done is not None:
+                    try:
+                        on_priority_done(priority_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not settle priority recovery for session %s: error_type=%s",
+                            priority_id,
+                            type(exc).__name__,
+                        )
+
     async def reconcile_orphaned(
-        self, *, inactive_for_seconds: int
+        self,
+        *,
+        inactive_for_seconds: int,
+        on_decided_approval: Callable[[DecidedApproval], None] | None = None,
     ) -> list[IncompleteSessionRecoveryResult]:
         """Run ``CayuApp.reconcile_orphaned_sessions``' sweep, unprojected.
 
@@ -2416,10 +2618,35 @@ class SessionAbandonment:
 
         if type(inactive_for_seconds) is not int or inactive_for_seconds < 0:
             raise ValueError("inactive_for_seconds must be a non-negative integer.")
+        notify_decided = (
+            on_decided_approval if on_decided_approval is not None else _ON_DECIDED_APPROVAL.get()
+        )
+        priority_ids = _PRIORITY_RECOVERY_SESSION_IDS.get()
+        on_priority_done = _ON_PRIORITY_RECOVERY_DONE.get()
+        prepare_startup = _PREPARE_STARTUP_PRIORITY_IDS.get()
         self.decided_approvals = []
         results: list[IncompleteSessionRecoveryResult] = []
         attempted: set[tuple[str, str]] = set()
         terminal_cutoff = datetime.now(UTC) - _UNFINISHED_TERMINAL_LOOKBACK
+        if not priority_ids and prepare_startup is not None:
+            try:
+                priority_ids = await prepare_startup()
+            except Exception as exc:
+                logger.warning(
+                    "Could not prepare startup decided-approval order: error_type=%s",
+                    type(exc).__name__,
+                )
+                priority_ids = ()
+        if priority_ids:
+            await self._reconcile_priority_sessions(
+                priority_ids,
+                inactive_for_seconds=inactive_for_seconds,
+                terminal_cutoff=terminal_cutoff,
+                attempted=attempted,
+                results=results,
+                notify_decided=notify_decided,
+                on_priority_done=on_priority_done,
+            )
         # Keep ordinary selection on the store's clock. The second
         # keyset-paged scan requires positive native owner loss; it does not
         # replace the inactivity window for unattested runs with a local clock.
@@ -2469,10 +2696,14 @@ class SessionAbandonment:
                             inactive_for_seconds=0 if fast_only else inactive_for_seconds,
                             fast_only=fast_only,
                             unsaved_for_seconds=inactive_for_seconds,
+                            on_decided_approval=notify_decided,
                         )
                         if result is not None:
                             attempted.add(identity)
                             results.append(result)
+                            await self._offer_recovered_decided_approval(
+                                session, result, notify_decided
+                            )
                     if (
                         page.next_cursor is None
                         or page.next_cursor == cursor
@@ -2890,7 +3121,9 @@ class SessionAbandonment:
             return {session.environment_name}
         pending = {
             name
-            for name in await self._environment_lifecycle.pending_allocation_names(session)
+            for name in await self._environment_lifecycle.pending_allocation_names(
+                session, checkpoint=checkpoint
+            )
             if not _sandbox_discard.removes_allocation(
                 self._environment_lifecycle, checkpoint, name
             )
@@ -3008,6 +3241,7 @@ class SessionAbandonment:
         inactive_for_seconds: int,
         fast_only: bool = False,
         unsaved_for_seconds: int = 0,
+        on_decided_approval: Callable[[DecidedApproval], None] | None = None,
     ) -> IncompleteSessionRecoveryResult | None:
         try:
             if session.runtime_name == "external_agent" or not self._agent_registered(
@@ -3023,7 +3257,7 @@ class SessionAbandonment:
                     await self._held_calls.withdraw_taken(session.id)
                 if _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY not in (checkpoint or {}):
                     if (decided := decided_approval(session, checkpoint)) is not None:
-                        self.decided_approvals.append(decided)
+                        self._record_decided_approval(decided, on_decided_approval)
                         return None
                     return await self._save_files_left_by_a_recovery(
                         session, checkpoint, inactive_for_seconds=unsaved_for_seconds

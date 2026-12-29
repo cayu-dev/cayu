@@ -36,6 +36,7 @@ from cayu.approvals.user_input import (
     USER_INPUT_RESOLUTION_INTENT_CHECKPOINT_KEY,
     PendingUserInput,
     UserInputPauseState,
+    _user_input_lifecycle_authority_from_owned_checkpoint,
     ambiguous_pending_user_input_from_checkpoint,
     pause_belongs_to_invocation,
     pending_user_input_interruption_payload,
@@ -1935,7 +1936,12 @@ class IncompleteSessionRecovery:
             await before_mutation()
             mutation_admitted = True
 
-        async def recover_owned(target: Session) -> IncompleteSessionRecoveryResult:
+        async def recover_owned(
+            target: Session,
+            *,
+            initial_checkpoint: dict[str, Any] | None = None,
+            initial_checkpoint_loaded: bool = False,
+        ) -> IncompleteSessionRecoveryResult:
             hook_events: list[Event] = []
             result = await self._recover_incomplete_session_owned(
                 approval_hook_events=hook_events,
@@ -1962,6 +1968,8 @@ class IncompleteSessionRecovery:
                 participant_context=participant_context,
                 interrupt_for_manual_tool_recovery=interrupt_for_manual_tool_recovery,
                 on_unvalidated_recorded_stop=on_unvalidated_recorded_stop,
+                initial_checkpoint=initial_checkpoint,
+                initial_checkpoint_loaded=initial_checkpoint_loaded,
             )
             if not hook_events:
                 return result
@@ -1987,9 +1995,11 @@ class IncompleteSessionRecovery:
             session, read_only=read_only_environment
         ):
             source_checkpoint = await self._session_store.load_checkpoint(session.id)
+            checkpoint_mutated = False
             if taken_calls(source_checkpoint):
                 await admit_once()
                 await self._held_calls.withdraw_taken(session.id)
+                checkpoint_mutated = True
             source_failure = invocation_terminal_decision_from_checkpoint(source_checkpoint) or (
                 settled_invocation_terminal_decision_from_checkpoint(source_checkpoint)
             )
@@ -1998,12 +2008,20 @@ class IncompleteSessionRecovery:
                     session=session,
                     inactive_for_seconds=inactive_for_seconds,
                     before_mutation=admit_once,
+                    checkpoint=source_checkpoint,
+                    checkpoint_loaded=not checkpoint_mutated,
                 )
                 if execution_to_wait is None and not interrupt_for_manual_tool_recovery
                 else None
             )
             if closed_round is None:
-                result = await recover_owned(session)
+                result = await recover_owned(
+                    session,
+                    initial_checkpoint=source_checkpoint,
+                    initial_checkpoint_loaded=(
+                        not checkpoint_mutated and execution_to_wait is None
+                    ),
+                )
             elif closed_round.actions != (IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND,):
                 return closed_round
             else:
@@ -2320,6 +2338,8 @@ class IncompleteSessionRecovery:
         abandon_unknown_tool_effects: bool = False,
         open_below: Sequence[dict[str, Any]] | None = None,
         on_unvalidated_recorded_stop: Callable[[], None] | None = None,
+        initial_checkpoint: dict[str, Any] | None = None,
+        initial_checkpoint_loaded: bool = False,
     ) -> IncompleteSessionRecoveryResult:
 
         external_recovery_record = None
@@ -2364,7 +2384,11 @@ class IncompleteSessionRecovery:
                 return committed
             raise RuntimeError("Zero-work interruption authority changed before publication.")
 
-        checkpoint = await self._session_store.load_checkpoint(session.id)
+        checkpoint = (
+            initial_checkpoint
+            if initial_checkpoint_loaded and execution_to_wait is None
+            else await self._session_store.load_checkpoint(session.id)
+        )
         # A published linked failure reads as terminal to the public projection while
         # its owner may still be fanning it out or running AFTER_SESSION_FAILED hooks.
         # Replaying it would release that live owner's invocation.
@@ -2531,7 +2555,9 @@ class IncompleteSessionRecovery:
             )
         pending_allocations = tuple(
             name
-            for name in await self._environment_lifecycle.pending_allocation_names(session)
+            for name in await self._environment_lifecycle.pending_allocation_names(
+                session, checkpoint=checkpoint
+            )
             if not _sandbox_discard.removes_allocation(
                 self._environment_lifecycle, checkpoint, name
             )
@@ -3301,7 +3327,9 @@ class IncompleteSessionRecovery:
                 upgrade_takeover = (
                     active_invocation_profile is not None
                     and is_takeover_of(session)
-                    and await invocation_runtime_changed(self._session_store, session)
+                    and await invocation_runtime_changed(
+                        self._session_store, session, active=active_invocation_profile
+                    )
                 )
                 # Publishing a decided stop runs no model or tool of this session. Work
                 # that recovery settles first does need the exact profile: a retained
@@ -3940,9 +3968,22 @@ class IncompleteSessionRecovery:
                 # round owner's exact recorded/staged evidence before inspecting
                 # missing command results. Completed sibling tools need not
                 # implement command recovery; unknown effects remain fenced.
-                pending = pending_round_reader.pending_tool_round_from_checkpoint(
-                    await self._session_store.load_checkpoint(claim.session.id)
-                )
+                pending = None
+                if (
+                    not interrupt_for_manual_tool_recovery
+                    and registered_environment is not None
+                    and registered_environment.factory_backed
+                    and invocation_context is not None
+                ):
+                    from cayu.sessions import _page_reads as page_reads
+
+                    pending = pending_round_reader.pending_tool_round_from_checkpoint(
+                        await page_reads.load_checkpoint_fields_or_full(
+                            self._session_store,
+                            claim.session.id,
+                            (pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY,),
+                        )
+                    )
                 settled_call_ids: set[str] = set()
                 if (
                     not interrupt_for_manual_tool_recovery
@@ -5382,23 +5423,13 @@ class IncompleteSessionRecovery:
             completion_finalization.pending_completion_finalization_from_checkpoint(checkpoint)
         )
         provider_interrupt_payload = _provider_cancellation_interrupt_payload(checkpoint)
-        pending_approval = pending_approval_reader.pending_approval_from_checkpoint(
+        pending_approval, pending_user_input, pending_tool_round = self._read_checkpoint_gates(
             checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-        )
-        pending_user_input, _resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            current_run_epoch=session.run_epoch,
-            runtime_session=session,
-        )
-        pending_tool_round = pending_round_reader.pending_tool_round_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            runtime_session=session,
+            session=session,
+            approval_consume_on_rejection=True,
+            user_input_consume_on_rejection=True,
+            round_consume_on_rejection=True,
+            round_runtime_session=session,
         )
         environment_name = _environment_name(registered_environment)
         closed_event_id = _closed_interaction_of_stop(
@@ -5846,9 +5877,17 @@ class IncompleteSessionRecovery:
             # The native recovery claim has checked inactivity and fenced the old
             # owner. Settle only eligible ordinary dispatches under that same claim,
             # before generic recovery encounters their missing terminal response.
-            events.extend(await recover_abandoned_model(session, invocation_context))
+            abandoned_events = await recover_abandoned_model(session, invocation_context)
+            events.extend(abandoned_events)
+            previous_session = session
             session = await self._recovery_ownership.require_session(session.id)
-            checkpoint = await self._session_store.load_checkpoint(session.id)
+            if (
+                abandoned_events
+                or session.status is not previous_session.status
+                or session.run_epoch != previous_session.run_epoch
+                or previous_session.status is not SessionStatus.RUNNING
+            ):
+                checkpoint = await self._session_store.load_checkpoint(session.id)
             model_interrupted = session.status is SessionStatus.INTERRUPTED
             if model_interrupted:
                 actions.append(IncompleteSessionRecoveryAction.INTERRUPTED_ABANDONED)
@@ -5960,8 +5999,10 @@ class IncompleteSessionRecovery:
                 is not None
             )
             session = await self._recovery_ownership.require_session(session.id)
-        active_model_stage = await self._session_store.load_active_model_completion_stage(
-            session.id
+        active_model_stage = (
+            await self._session_store.load_active_model_completion_stage(session.id)
+            if provider_operation_addressed
+            else None
         )
         if decided_stop_call is not None:
             model_boundary = ModelCompletionBoundaryReconciliation(state="none", session=session)
@@ -5983,6 +6024,8 @@ class IncompleteSessionRecovery:
                     registered_agent=registered_agent,
                     registered_provider=registered_provider,
                     registered_environment=registered_environment,
+                    initial_checkpoint=checkpoint,
+                    initial_checkpoint_loaded=not provider_operation_addressed,
                 )
             )
         session = model_boundary.session
@@ -6000,6 +6043,10 @@ class IncompleteSessionRecovery:
                 ),
             )
         if model_boundary.state == "provider_operation_unavailable":
+            if active_model_stage is None:
+                active_model_stage = await self._session_store.load_active_model_completion_stage(
+                    session.id
+                )
             if active_model_stage is None:
                 raise RuntimeError(
                     "Unavailable provider operation has no active model-completion stage."
@@ -6095,16 +6142,19 @@ class IncompleteSessionRecovery:
             and model_boundary.completion_event is not None
         ):
             events.append(copy_event(model_boundary.completion_event))
-        checkpoint = await self._session_store.load_checkpoint(session.id)
-        pending_approval = pending_approval_reader.pending_approval_from_checkpoint(checkpoint)
-        pending_user_input, _resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            current_run_epoch=session.run_epoch,
-            runtime_session=session,
+        checkpoint = (
+            model_boundary.checkpoint
+            if model_boundary.checkpoint_loaded
+            else await self._session_store.load_checkpoint(session.id)
         )
-        pending_tool_round = pending_round_reader.pending_tool_round_from_checkpoint(checkpoint)
+        pending_approval, pending_user_input, pending_tool_round = self._read_checkpoint_gates(
+            checkpoint,
+            session=session,
+            approval_consume_on_rejection=False,
+            user_input_consume_on_rejection=True,
+            round_consume_on_rejection=False,
+            round_runtime_session=None,
+        )
         pending_wake = pending_session_wake_from_checkpoint(checkpoint)
         if pending_user_input is not None:
             pause_state = await self._user_input_evidence.classify_pause(
@@ -6508,19 +6558,32 @@ class IncompleteSessionRecovery:
                         message="Session changed during recovery; recovery skipped.",
                     )
                 raise
-            session = await self._recovery_ownership.require_session(session.id)
             checkpoint = await self._session_store.load_checkpoint(session.id)
-            pending_approval = pending_approval_reader.pending_approval_from_checkpoint(
-                checkpoint,
-                redactor=self._secret_redactor,
-                consume_on_rejection=True,
-            )
-            pending_tool_round = pending_round_reader.pending_tool_round_from_checkpoint(
-                checkpoint,
-                redactor=self._secret_redactor,
-                consume_on_rejection=True,
-                runtime_session=session,
-            )
+            if checkpoint is None:
+                pending_approval = None
+                pending_tool_round = None
+            else:
+                copied_checkpoint = copy_durable_json_value(checkpoint, "checkpoint")
+                try:
+                    pending_approval = (
+                        pending_approval_reader._pending_approval_from_owned_checkpoint(
+                            checkpoint,
+                            copied_checkpoint,
+                            redactor=self._secret_redactor,
+                            consume_on_rejection=True,
+                        )
+                    )
+                    pending_tool_round = (
+                        pending_round_reader._pending_tool_round_from_owned_checkpoint(
+                            checkpoint,
+                            copied_checkpoint,
+                            redactor=self._secret_redactor,
+                            consume_on_rejection=True,
+                            runtime_session=session,
+                        )
+                    )
+                finally:
+                    copied_checkpoint = None
 
         workspace_recovery_events = (
             await self._workspace_observation_recovery.recover_workspace_observations(
@@ -8987,27 +9050,63 @@ class IncompleteSessionRecovery:
             tool_call_ids=tuple(call.tool_call_id for call in pending.tool_calls),
         )
 
+    def _read_checkpoint_gates(
+        self,
+        checkpoint: dict[str, Any] | None,
+        *,
+        session: Session,
+        approval_consume_on_rejection: bool,
+        user_input_consume_on_rejection: bool,
+        round_consume_on_rejection: bool,
+        round_runtime_session: Session | None,
+    ) -> tuple[
+        PendingToolApproval | None,
+        PendingUserInput | None,
+        pending_rounds.PendingToolRound | None,
+    ]:
+        if checkpoint is None:
+            return None, None, None
+        copied = copy_durable_json_value(checkpoint, "checkpoint")
+        try:
+            approval = pending_approval_reader._pending_approval_from_owned_checkpoint(
+                checkpoint,
+                copied,
+                redactor=self._secret_redactor if approval_consume_on_rejection else None,
+                consume_on_rejection=approval_consume_on_rejection,
+            )
+            user_input, _ = _user_input_lifecycle_authority_from_owned_checkpoint(
+                checkpoint,
+                copied,
+                redactor=self._secret_redactor,
+                consume_on_rejection=user_input_consume_on_rejection,
+                current_run_epoch=session.run_epoch,
+                runtime_session=session,
+            )
+            pending_round = pending_round_reader._pending_tool_round_from_owned_checkpoint(
+                checkpoint,
+                copied,
+                redactor=self._secret_redactor if round_consume_on_rejection else None,
+                consume_on_rejection=round_consume_on_rejection,
+                runtime_session=round_runtime_session,
+            )
+            return approval, user_input, pending_round
+        finally:
+            checkpoint = None
+            copied = None
+
     def _retained_work_from_checkpoint(
         self,
         checkpoint: dict[str, Any] | None,
         *,
         session: Session,
     ) -> _RetainedWork:
-        approval = pending_approval_reader.pending_approval_from_checkpoint(
-            checkpoint, redactor=self._secret_redactor, consume_on_rejection=True
-        )
-        user_input, _intent = user_input_lifecycle_authority_from_checkpoint(
+        approval, user_input, round_now = self._read_checkpoint_gates(
             checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            current_run_epoch=session.run_epoch,
-            runtime_session=session,
-        )
-        round_now = pending_round_reader.pending_tool_round_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            runtime_session=session,
+            session=session,
+            approval_consume_on_rejection=True,
+            user_input_consume_on_rejection=True,
+            round_consume_on_rejection=True,
+            round_runtime_session=session,
         )
         wake = pending_session_wake_from_checkpoint(checkpoint)
         if wake is not None and (
@@ -9219,8 +9318,15 @@ class IncompleteSessionRecovery:
 
     async def _record_stopped_turn(self, session: Session) -> list[Event]:
         """Record the turn a decided stop ended, if its worker died before doing so."""
+        from cayu.sessions import _page_reads as page_reads
+        from cayu.sessions.checkpoints import INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY
+
         decision = invocation_terminal_decision_from_checkpoint(
-            await self._session_store.load_checkpoint(session.id)
+            await page_reads.load_checkpoint_fields_or_full(
+                self._session_store,
+                session.id,
+                (INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY,),
+            )
         )
         if decision is None or decision.outcome is not InvocationTerminalOutcome.INTERRUPTED:
             return []
@@ -9262,6 +9368,8 @@ class IncompleteSessionRecovery:
         session: Session,
         inactive_for_seconds: int | None,
         before_mutation: RecoveryMutationHook,
+        checkpoint: dict[str, Any] | None = None,
+        checkpoint_loaded: bool = False,
     ) -> IncompleteSessionRecoveryResult | None:
         """Close the round of an interrupted session whose interaction has already ended.
 
@@ -9270,7 +9378,23 @@ class IncompleteSessionRecovery:
         profile the round ran under is all it needs.
         """
 
-        checkpoint = await self._session_store.load_checkpoint(session.id)
+        if session.status is not SessionStatus.INTERRUPTED:
+            return None
+        if not checkpoint_loaded:
+            from cayu.sessions import _page_reads as page_reads
+            from cayu.sessions.checkpoints import ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY
+
+            checkpoint = await page_reads.load_checkpoint_fields_or_full(
+                self._session_store,
+                session.id,
+                (
+                    ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY,
+                    pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+                    PENDING_USER_INPUT_CHECKPOINT_KEY,
+                    USER_INPUT_RESOLUTION_INTENT_CHECKPOINT_KEY,
+                    pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY,
+                ),
+            )
         profile = await round_outlived_interaction(self._session_store, session, checkpoint)
         if profile is None:
             return None

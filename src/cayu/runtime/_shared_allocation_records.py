@@ -509,9 +509,14 @@ class SharedAllocationRecords:
     async def load(self, owner_session_id: str) -> SharedAllocationSnapshot | None:
         """Return the owner's records, or None when the owner session doesn't exist."""
 
+        from cayu.sessions import _page_reads as page_reads
+
         if await self._store.load(owner_session_id) is None:
             return None
-        _, snapshot = _read(await self._store.load_checkpoint(owner_session_id))
+        fields = await page_reads.load_checkpoint_fields_or_full(
+            self._store, owner_session_id, (SHARED_ALLOCATIONS_CHECKPOINT_KEY,)
+        )
+        _, snapshot = _read(fields)
         return snapshot
 
     async def _mutate(

@@ -664,6 +664,8 @@ class ModelCompletionBoundaryReconciliation:
     completed_stage: ModelCompletionStage | None = None
     closed_tool_receipt: RuntimePublicationReceipt | None = None
     structured_output_events: tuple[Event, ...] = ()
+    checkpoint: dict[str, Any] | None = None
+    checkpoint_loaded: bool = False
 
     @property
     def blocks_provider_dispatch(self) -> bool:

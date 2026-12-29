@@ -182,12 +182,26 @@ class WorkspaceObservationRecovery:
         ):
             raise RuntimeError("Workspace recovery substituted frozen invocation authority.")
 
+        from cayu.sessions import _page_reads as page_reads
+        from cayu.sessions._pending_tool_round import PENDING_TOOL_ROUND_CHECKPOINT_KEY
+        from cayu.sessions.checkpoints import WORKSPACE_OBSERVATIONS_CHECKPOINT_KEY
+
         recovered_events: list[Event] = []
         checkpoint = await await_workspace_observation_store_read(
-            lambda: self._session_store.load_checkpoint(session.id),
+            lambda: page_reads.load_checkpoint_fields_or_full(
+                self._session_store,
+                session.id,
+                (WORKSPACE_OBSERVATIONS_CHECKPOINT_KEY, PENDING_TOOL_ROUND_CHECKPOINT_KEY),
+            ),
             operation="Workspace observation recovery checkpoint read",
         )
         observations = workspace_observations_from_checkpoint(checkpoint)
+        if observations:
+            checkpoint = await await_workspace_observation_store_read(
+                lambda: self._session_store.load_checkpoint(session.id),
+                operation="Workspace observation recovery checkpoint read",
+            )
+            observations = workspace_observations_from_checkpoint(checkpoint)
         pending_round = pending_round_reader.pending_tool_round_from_checkpoint(
             checkpoint,
             redactor=self._secret_redactor,

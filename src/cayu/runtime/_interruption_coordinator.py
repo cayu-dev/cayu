@@ -1565,7 +1565,11 @@ class BackgroundInterruptionCoordinator:
         *,
         default: dict[str, Any],
     ) -> dict[str, Any]:
-        checkpoint = await self._session_store.load_checkpoint(session_id)
+        from cayu.sessions import _page_reads as page_reads
+
+        checkpoint = await page_reads.load_checkpoint_fields_or_full(
+            self._session_store, session_id, (_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,)
+        )
         if checkpoint is None:
             return copy_json_value(default, "interrupt_payload")
         copied_checkpoint = copy_durable_record(checkpoint, "checkpoint")

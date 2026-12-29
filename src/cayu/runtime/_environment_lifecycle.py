@@ -201,6 +201,7 @@ from cayu.runtime._egress_allocation_parking import (
     finalize_allocation,
 )
 from cayu.runtime._environment_allocation import (
+    _UNREAD_ALLOCATION_CHECKPOINT,
     ENVIRONMENT_FACTORY_ALLOCATION_IDENTITY_BINDING_CHECKPOINT_KEY,
     ENVIRONMENT_FACTORY_ALLOCATION_IDENTITY_CHECKPOINT_KEY,
     ENVIRONMENT_FACTORY_ALLOCATION_INTENTS_CHECKPOINT_KEY,
@@ -214,6 +215,7 @@ from cayu.runtime._environment_allocation import (
     checkpoint_object_map,
     environment_allocation_parent_session_id,
     environment_allocation_source_owner_session_id,
+    load_allocation_intents_checkpoint,
     set_checkpoint_allocation_identity,
 )
 from cayu.runtime._environment_allocation import (
@@ -1887,9 +1889,12 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             ),
         )
 
-    async def pending_allocation_names(self, session: Session) -> tuple[str, ...]:
+    async def pending_allocation_names(
+        self, session: Session, *, checkpoint: dict[str, Any] | None = _UNREAD_ALLOCATION_CHECKPOINT
+    ) -> tuple[str, ...]:
         """Inventory durable setup authority independently of binding events."""
-        checkpoint = await self._session_store.load_checkpoint(session.id)
+        if checkpoint is _UNREAD_ALLOCATION_CHECKPOINT:
+            checkpoint = await load_allocation_intents_checkpoint(self._session_store, session.id)
         records = (checkpoint or {}).get(ENVIRONMENT_FACTORY_ALLOCATION_INTENTS_CHECKPOINT_KEY, {})
         if type(records) is not dict:
             raise ValueError("Environment allocation intents must be an object.")
