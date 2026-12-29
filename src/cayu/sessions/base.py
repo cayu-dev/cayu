@@ -602,6 +602,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionsRecoveryRequest as IncompleteSessionsRecoveryRequest,
 )
 from cayu.sessions.recovery import SessionExecutionInProgress as SessionExecutionInProgress
+from cayu.sessions.recovery import SessionOwesFiles as SessionOwesFiles
 from cayu.sessions.recovery import SessionRunEnding as SessionRunEnding
 from cayu.sessions.recovery import (
     copy_incomplete_session_recovery_request as copy_incomplete_session_recovery_request,

@@ -782,6 +782,22 @@ class SessionTaskLifecycle:
                 checkpoint
             )
             if (
+                failure_decision.outcome is InvocationTerminalOutcome.INTERRUPTED
+                and failure_decision.task_id in (None, task.id)
+                and decision_active_profile is not None
+                and invocation_terminal_decision_matches_recovery_profile(
+                    failure_decision,
+                    session_id=session.id,
+                    session_instance_id=session.instance_id,
+                    current_run_epoch=session.run_epoch,
+                    interaction_id=decision_active_profile.interaction_id,
+                    execution_profile_fingerprint=(decision_active_profile.profile.fingerprint),
+                )
+            ):
+                # A turn that paused owes its task no failure. Its worker may be lost before
+                # it has settled the pause, and a recovery that fails is a later run.
+                return False, ()
+            if (
                 decision_active_profile is None
                 or decision_active_profile.session_id != session.id
                 or decision_active_profile.run_epoch != session.run_epoch
@@ -1526,6 +1542,40 @@ class SessionTaskLifecycle:
                 admit_session=False,
             )
         return task_id, session_instance_id, replay_events if replayed_failure else None
+
+    async def require_task_goes_on(
+        self,
+        task_id: str,
+        *,
+        session: Session,
+        task_worker_id: str | None,
+        task_handoff_id: str | None,
+        any_worker: bool,
+    ) -> None:
+        """Refuse to go on with a task that saving the files of its last turn took away.
+
+        The recovery that saved them fails the task of a turn that couldn't tell it, or gives
+        it back to be tried again. Then somebody else may have it already. Nothing of the new
+        turn is stored yet. ``any_worker`` is for a caller that doesn't say who has the task.
+        """
+
+        task = None if self.task_store is None else await self.task_store.load_task(task_id)
+        if (
+            task is None
+            or task.status is not TaskStatus.RUNNING
+            or (task.session_id, task.session_instance_id) != (session.id, session.instance_id)
+            or not (
+                any_worker
+                or (
+                    task.worker_id == task_worker_id
+                    and (task_worker_id is None or task.interrupted_handoff_id == task_handoff_id)
+                )
+            )
+        ):
+            raise TaskClaimLost(
+                "The files of the session's last turn are saved, but its task ended or was "
+                "given to somebody else meanwhile, so the new turn did not begin."
+            )
 
     async def linked_resume_task_id(
         self,

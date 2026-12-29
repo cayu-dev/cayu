@@ -154,6 +154,10 @@ from cayu.session_metadata import (
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._completion_finalization import (
+    keeps_next_turn_waiting,
+    pending_completion_finalization_from_checkpoint,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     EXECUTION_PROFILE_METADATA_KEY,
     execution_profile_session_metadata,
@@ -224,7 +228,10 @@ from cayu.sessions.records import (
     SessionStatus,
     _fork_source_session_instance_fingerprint,
 )
-from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
+from cayu.sessions.recovery import (
+    GO_ON_WITHOUT_FILES,
+    _incomplete_recovery_claim_from_checkpoint,
+)
 from cayu.sessions.requests import (
     ForkSessionRequest,
     _fork_initial_invocation_request_sha256,
@@ -337,6 +344,18 @@ def _validate_fork_source_checkpoint_state(
             "Interrupted session cannot be forked because checkpoint state is missing.",
         )
     require_no_pending_wake(source_checkpoint)
+    # A cursor fork is the way to go on beside a session that owes files. It takes none of them.
+    if not cursor_fork and keeps_next_turn_waiting(
+        pending_completion_finalization_from_checkpoint(source_checkpoint)
+    ):
+        raise _fork_refused(
+            ForkRefusalReason.SOURCE_NEEDS_RECOVERY,
+            "Session still has to copy its workspace back, and a fork could delete those files. "
+            "Fork it once its last run has finished. If that run is gone, recover the session "
+            f"first (recover_incomplete_session). {GO_ON_WITHOUT_FILES} To go on beside it as it "
+            "is, fork it at a position of its transcript without its checkpoint "
+            "(copy_checkpoint=False, transcript_cursor=...).",
+        )
     pending_user_input, _ = user_input_lifecycle_authority_from_checkpoint(
         source_checkpoint,
         redactor=redactor,

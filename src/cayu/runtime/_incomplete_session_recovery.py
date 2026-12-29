@@ -4707,7 +4707,8 @@ class IncompleteSessionRecovery:
         completing = completion_finalization.fails_its_task(marker, session.status)
         terminal_status = (
             SessionStatus.INTERRUPTED
-            if stopped or marker["outcome"] == "interrupted"
+            if stopped
+            or (marker["outcome"] == "interrupted" and session.status is not SessionStatus.FAILED)
             else SessionStatus.FAILED
         )
         terminal_event_type = {
@@ -5177,6 +5178,8 @@ class IncompleteSessionRecovery:
             # Retrying copy-back leaves that continuation untouched.
             if provider_interrupt_payload is not None or (
                 pending_completion_finalization["outcome"] != "interrupted"
+                # A turn that has ended may leave its round open. That one waits for a person.
+                and session.status is SessionStatus.RUNNING
                 # Files that were given up conflict with nothing.
                 and completion_finalization.DISCARD_KEY not in pending_completion_finalization
                 and (

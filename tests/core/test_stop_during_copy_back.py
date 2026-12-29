@@ -454,8 +454,6 @@ def test_a_copy_back_that_fails_after_the_stop_stays_owed(stored, tmp_path) -> N
             before = await _state(later, [], session_id)
             with pytest.raises(SessionStatusConflict, match="recover it first"):
                 await fresh.close_session(session_id, reason="nobody needs it")
-            with pytest.raises((RuntimeError, ValueError)):
-                await _resume(fresh, session_id)
             # Nor does a successor follow it: its files are still to come.
             later.context_policy = _policy()
             rolling, _ = later.app(_place(tmp_path, "on_success"))

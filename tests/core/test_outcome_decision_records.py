@@ -237,9 +237,11 @@ def test_a_session_keeps_its_decided_status_while_its_outcome_is_owed(
     assert owed_decision_of_status(checkpoint, status) == decision
     assert owed_decision_of_status(checkpoint, SessionStatus.COMPLETED) is None
     with pytest.raises(SessionRunFenced, match="keeps its terminal status"):
-        require_ending_may_change(status, SessionStatus.RUNNING, checkpoint)
-    require_ending_may_change(status, status, checkpoint)
-    require_ending_may_change(SessionStatus.RUNNING, SessionStatus.FAILED, checkpoint)
+        require_ending_may_change(status, SessionStatus.RUNNING, checkpoint, session_id="s")
+    require_ending_may_change(status, status, checkpoint, session_id="s")
+    require_ending_may_change(
+        SessionStatus.RUNNING, SessionStatus.FAILED, checkpoint, session_id="s"
+    )
 
 
 def test_rebuilt_events_carry_the_payload_authority_their_producer_attested() -> None:

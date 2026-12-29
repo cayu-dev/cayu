@@ -3084,7 +3084,10 @@ class InMemorySessionStore(
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
             paired_writes.require_ending_may_change(
-                session.status, to_status, self._checkpoints.get(session_id)
+                session.status,
+                to_status,
+                self._checkpoints.get(session_id),
+                session_id=session_id,
             )
 
             now = self._ownership_clock()
@@ -3274,7 +3277,10 @@ class InMemorySessionStore(
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
             paired_writes.require_ending_may_change(
-                session.status, to_status, self._checkpoints.get(session_id)
+                session.status,
+                to_status,
+                self._checkpoints.get(session_id),
+                session_id=session_id,
             )
             from cayu.sessions._standing_admission import current_standing_admission
 

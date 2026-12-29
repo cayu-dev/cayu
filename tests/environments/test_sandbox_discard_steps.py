@@ -173,9 +173,6 @@ async def _stop(app):
 
 async def _resume(app):
     request = ResumeRequest(session_id=SESSION, messages=[Message.text("user", "go on")])
-    # The first one only takes the claim of the lost recovery away.
-    with contextlib.suppress(ValueError):
-        return [event async for event in app.resume(request)]
     return [event async for event in app.resume(request)]
 
 
@@ -258,7 +255,8 @@ async def _goes_on(containers, root, step, comes, away, then, caplog):
         after = await _step(store, containers)
         if before[0] != "settled" and after[0] == "settled" and await _discards(store):
             where, said = _told(results, caplog)
-            assert where == "result", (follower, where, said)
+            # A new turn has no result of its own. Its events tell it.
+            assert where == ("events" if follower == "resume" else "result"), (follower, said)
             assert containers.first in said, said
             if containers.left():
                 assert "may still be" in said
@@ -293,18 +291,21 @@ async def _goes_on(containers, root, step, comes, away, then, caplog):
             [container] = containers.left()
             for word in (container.removeprefix("guest-"), "provider docker", "may still be"):
                 assert word in discards[0]["error"], discards[0]["error"]
-        interrupted = (await store.load(SESSION)).status is SessionStatus.INTERRUPTED
-        # Only closing ends it. A resume that comes too early is refused and costs nothing.
-        assert interrupted or comes == "close"
+        status = (await store.load(SESSION)).status
+        # Only closing ends it. A resume settles the files first, and then its turn runs.
+        interrupted = status is SessionStatus.INTERRUPTED
+        goes_on = interrupted or (comes == "resume" and status is SessionStatus.COMPLETED)
+        assert goes_on or comes == "close"
         saved = _files(worker)
-        if then == "resume" and interrupted:
+        if then == "resume" and goes_on:
             if step[0] == "settled":
                 # The lost process may still have the claim of its recovery.
                 await _recover(app)
-            assert (await worker.resume())[-1].type is EventType.SESSION_COMPLETED
+            ended = (await worker.resume())[-1]
+            assert ended.type is EventType.SESSION_COMPLETED, ended.payload.get("error")
             assert _files(worker) == {**saved, "next.txt": "next turn"}
         else:
-            if interrupted:
+            if goes_on:
                 await _close(app)
             for _ in range(2):
                 [result] = await _recover(app)

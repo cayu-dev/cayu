@@ -42,7 +42,6 @@ from cayu.sessions import (
     SessionRunEnding,
 )
 from cayu.sessions.authority import SessionRunFenced
-from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskStatus, TaskStoreDispatcher
 
 ASKED = {EventType.TOOL_CALL_APPROVAL_REQUESTED, EventType.SESSION_AWAITING_USER_INPUT}
@@ -485,13 +484,8 @@ def test_a_message_after_an_ended_turn_says_whether_waiting_helps(workers, monke
         await held.reached.wait()
         ended = await first.store.load(first.session_id)
         assert ended.status.value == turn
-        if turn == "failed":
-            with pytest.raises(SessionRunEnding, match=r"shortly.*recover_incomplete_session"):
-                await first.resume()
-        else:
-            # Only a failed turn's error changed.
-            with pytest.raises(SessionRunFenced):
-                await first.resume()
+        with pytest.raises(SessionRunEnding, match=r"shortly.*recover_incomplete_session"):
+            await first.resume()
         # The run lets go by moving the epoch, so waiting doesn't help who names it.
         pinned = ResumeRequest(
             session_id=first.session_id,
@@ -507,14 +501,7 @@ def test_a_message_after_an_ended_turn_says_whether_waiting_helps(workers, monke
                 "executing"
             ):
                 await asyncio.sleep(0.1)
-            # Waiting alone doesn't end this one, as the error said.
-            with pytest.raises(SessionRunFenced, match="still owns"):
-                await second.resume()
-            await second.app.recover_incomplete_session(
-                IncompleteSessionRecoveryRequest(
-                    session_id=first.session_id, inactive_for_seconds=1
-                )
-            )
+            # Waiting alone doesn't end this one. The next message saves its files first.
         else:
             # The application that still finishes the run queues the next turn.
             dispatcher = TaskStoreDispatcher(Worker.tasks)

@@ -50,6 +50,23 @@ def _retain_cleanup_execution_profile(
         raise RuntimeError("Environment cleanup owner execution profile changed.")
 
 
+def _is_of_an_earlier_stage(current: InvocationContext, given: InvocationContext) -> bool:
+    """Whether ``given`` is the run of ``current`` with its environment as it was before.
+
+    A run has one environment, which is registered, made, bound and released in turn. Whoever
+    began the run may only have the context it began with when a later stage failed.
+    """
+
+    now, before = current.registered_environment, given.registered_environment
+    return (
+        now is not None
+        and before is not None
+        and before is not now
+        and before.spec == now.spec
+        and given.binding == current.binding
+    )
+
+
 def _retain_cleanup_invocation_context(
     owner: _ActiveEnvironmentSetup,
     invocation_context: InvocationContext | None,
@@ -79,7 +96,11 @@ def _retain_cleanup_invocation_context(
     if current is not None:
         if current.registered_environment is not owner.registered_environment:
             raise RuntimeError("Environment cleanup owner lost its retained environment context.")
-        if invocation_context.registered_environment is not owner.registered_environment:
+        earlier = _is_of_an_earlier_stage(current, invocation_context)
+        if (
+            invocation_context.registered_environment is not owner.registered_environment
+            and not earlier
+        ):
             raise RuntimeError("Environment cleanup context does not own the retained environment.")
         stable_authority_changed = (
             current.profile is not invocation_context.profile
@@ -91,7 +112,8 @@ def _retain_cleanup_invocation_context(
             or current.budget_policy is not invocation_context.budget_policy
             or current.tool_capability_ceiling != invocation_context.tool_capability_ceiling
             or current.targeted_tool_grants != invocation_context.targeted_tool_grants
-            or current.recovery_claim_id != invocation_context.recovery_claim_id
+            # A recovery drops its claim once that is settled, while the owner may still hold it.
+            or invocation_context.recovery_claim_id not in (None, current.recovery_claim_id)
         )
         exact_queued_successor = (
             isinstance(current.binding, AdmittedInvocationBinding)
@@ -120,7 +142,8 @@ def _retain_cleanup_invocation_context(
             and not exact_queued_successor
         ):
             raise RuntimeError("Environment cleanup owner invocation context changed.")
-        owner.invocation_context = invocation_context
+        if not earlier:
+            owner.invocation_context = invocation_context
         return
     if invocation_context.registered_environment is not owner.registered_environment:
         raise RuntimeError("Environment cleanup context does not own the retained environment.")

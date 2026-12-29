@@ -3811,7 +3811,7 @@ class SessionEngine(BeforeStopPolicies):
                     "Foreground continuation lost its exact retained checkpoint."
                 )
 
-        if preparation.recovery_required:
+        if preparation.recovery_required or preparation.recovered_run_epoch is not None:
             loaded_session = await self.session_store.load(request.session_id)
             if (
                 loaded_session is None

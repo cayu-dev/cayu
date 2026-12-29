@@ -1104,6 +1104,34 @@ class SessionRunEnding(SessionExecutionInProgress):
         )
 
 
+GO_ON_WITHOUT_FILES = (
+    "If its sandbox is gone for good, give those files up: "
+    "CayuApp.discard_session_sandbox(session_id, reason=...), or `cayu session discard-sandbox`."
+)
+
+
+class SessionOwesFiles(SessionStatusConflict):
+    """The session's last turn left files that still have to be copied to its workspace.
+
+    A turn that began now would bind the workspace without them and delete them, so nothing
+    was changed: a pending approval, question or wake is still open. Waiting doesn't help.
+    The same call is accepted once the files are copied back or given up.
+    """
+
+    def __init__(self, session_id: str, status: SessionStatus) -> None:
+        self.session_id = session_id
+        self.status = status
+        super().__init__(
+            f"Session {session_id!r} is {status.value} and still has to copy its workspace "
+            "back, and nobody is doing that now. Recover it first: "
+            "CayuApp.recover_incomplete_session(IncompleteSessionRecoveryRequest("
+            f"session_id=...)). {GO_ON_WITHOUT_FILES}"
+        )
+
+    def __reduce__(self):
+        return type(self), (self.session_id, self.status)
+
+
 _INTERRUPTION_CASCADE_ATTEMPT_ID_MAX_CHARS = 128
 
 

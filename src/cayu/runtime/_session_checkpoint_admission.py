@@ -118,6 +118,32 @@ async def _require_predecessor_let_go(
         raise
 
 
+async def _require_waiting_helps(
+    engine: SessionEngine,
+    session: Session,
+    ending: SessionRunEnding,
+    *,
+    expected_run_epoch: int | None,
+) -> None:
+    """Refuse a message for good if it can't go on once the last run has let go either.
+
+    Letting go moves the run epoch, so a caller that names it is fenced then too. And a
+    session that waits for a decision takes no message before it.
+    """
+    if expected_run_epoch is not None:
+        raise _PredecessorNotReleased(
+            "The previous invocation still owns terminal hooks or trailing cleanup."
+        ) from ending
+    checkpoint = await engine.session_store.load_checkpoint(session.id)
+    _reject_unresumable_session_checkpoint(
+        session,
+        checkpoint,
+        redactor=engine._secret_redactor,
+        allow_active_operation=True,
+        allow_pending_tool_round=True,
+    )
+
+
 def _newer_resume_profile(
     session: Session,
     checkpoint: dict[str, Any] | None,

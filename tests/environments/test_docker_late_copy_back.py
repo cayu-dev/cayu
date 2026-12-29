@@ -29,6 +29,7 @@ from cayu.sessions.records import SessionStatusConflict
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionsRecoveryRequest,
+    SessionOwesFiles,
 )
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.workspaces import LocalWorkspace
@@ -55,7 +56,9 @@ class _Fake:
         monkeypatch.setattr(docker_coding, "_run_toolchain_admission_probes", admitted)
 
         async def remove(runner):
-            shutil.rmtree(self.path(runner.container_id), ignore_errors=True)
+            # A test can move ``root`` on while a worker is still closing.
+            path = getattr(runner, "opened_at", None) or self.path(runner.container_id)
+            shutil.rmtree(path, ignore_errors=True)
             runner._container_removed = True
 
         monkeypatch.setattr(DockerRunner, "container_exists", self._exists)
@@ -93,13 +96,14 @@ class _Fake:
         def open_container(container_id, requirements):
             container = _SharedContainer(self.path(container_id), container_id, requirements)
             container.close_action = "remove"
+            container.opened_at = self.path(container_id)
             vars(container)["_cayu_execution_environment_authority"] = (
                 factory.execution_environment_authority()
             )
             return container
 
         async def create(_name, *, requirements, **_kwargs):
-            container_id = f"{len(self.created) + 1:x}" * 64
+            container_id = f"{len(self.created) + 1:012x}".ljust(64, "0")
             self.created.append(container_id)
             self.path(container_id).mkdir()
             return open_container(container_id, requirements)
@@ -400,7 +404,7 @@ def test_the_first_worker_saves_and_removes_after_a_failed_recovery(workers, con
 
 @pytest.mark.parametrize("obstacle", ["source", "container"])
 def test_a_turn_that_can_not_save_the_earlier_files_leaves_them_owed(workers, containers, obstacle):
-    """The next turn ends without a sandbox, and the same worker can still save them."""
+    """The next turn does not begin, and the same worker can still save them."""
 
     async def scenario():
         first = workers()
@@ -409,11 +413,11 @@ def test_a_turn_that_can_not_save_the_earlier_files_leaves_them_owed(workers, co
         with _read_only(second):
             await _recover(second)
             if obstacle == "source":
-                events = await second.resume()
+                with pytest.raises(SessionOwesFiles):
+                    await second.resume()
         if obstacle == "container":
-            with containers.unresponsive():
-                events = await second.resume()
-        assert events[-1].type is EventType.SESSION_FAILED
+            with containers.unresponsive(), pytest.raises(SessionOwesFiles):
+                await second.resume()
         assert _files(second) == {"kept.txt": "kept"}
         assert len(containers.created) == 1
         assert MARKER in await second.store.load_checkpoint(second.session_id)

@@ -16,9 +16,10 @@ from cayu.approvals.tools import ToolApprovalFinishRefused
 from cayu.runtime._session_drives import drive_session
 from cayu.runtime._stored_approval import LeftToOthers
 from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+from cayu.sessions._completion_finalization import owed_marker
 from cayu.sessions._decided_approvals import DecidedApproval
 from cayu.sessions.records import SessionStatusConflict
-from cayu.sessions.recovery import SessionExecutionInProgress
+from cayu.sessions.recovery import SessionExecutionInProgress, SessionOwesFiles
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -31,6 +32,9 @@ class StoredApprovalFinisher:
         self._app = app
         # One try for each run of a session: what refuses it here refuses it again.
         self._tried: set[tuple[str, int, str]] = set()
+        # Those whose files could not be saved. Each attempt to save them is a new run, here
+        # or in another process, so the run alone doesn't say that something has changed.
+        self._owed: set[tuple[str, str]] = set()
         self._mine: set[asyncio.Task[None]] = set()
         self._listed = True
 
@@ -73,6 +77,23 @@ class StoredApprovalFinisher:
 
     async def _finish(self, decided: DecidedApproval) -> None:
         session_id = decided.session_id
+        owed = (session_id, decided.approval_id)
+        if owed in self._owed:
+            # Asked again at the next pass, unless the answer is that they are settled: the run
+            # that is saving them now ends without a new one.
+            self._tried.discard((session_id, decided.run_epoch, decided.approval_id))
+            try:
+                if await owed_marker(self._app._runtime_session_store, session_id) is not None:
+                    return
+            except Exception as error:
+                logger.warning(
+                    "Could not read whether session %s still owes files: error_type=%s",
+                    session_id,
+                    type(error).__name__,
+                )
+                return
+            self._tried.add((session_id, decided.run_epoch, decided.approval_id))
+            self._owed.discard(owed)
         stream = self._app._finish_stored_approval(session_id, decided.approval_id)
         began = False
         # A run that hangs shows as this line without a second one.
@@ -87,6 +108,11 @@ class StoredApprovalFinisher:
             # Its owner may live. When it doesn't, the next pass stops this same run.
             self._tried.discard((session_id, decided.run_epoch, decided.approval_id))
             logger.info("Left the stored decision of session %s for now: %s", session_id, refused)
+            return
+        except SessionOwesFiles as refused:
+            # Once: a person has to settle it, and then the next pass finishes the decision.
+            self._owed.add(owed)
+            logger.warning("Left the stored decision of session %s: %s", session_id, refused)
             return
         except SessionStatusConflict:
             return  # Another process was first, or a person ended the session.

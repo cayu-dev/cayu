@@ -9350,14 +9350,15 @@ class CayuApp(
         # returns the recorded resolution without continuing the session, so
         # it must not wait for (or take over) the execution that disposition
         # started.
-        if (
-            session is not None
-            and task_id is None
-            and not await self._is_provider_resolution_replay(request)
-        ):
-            for event in await self._session_recovery.recover_abandoned_execution(
-                session, participant_context=context
-            ):
+        if session is not None and not await self._is_provider_resolution_replay(request):
+            recovery = self._session_recovery
+            # Files of the ended turn are saved for a task's continuation as well.
+            recover = (
+                recovery.recover_abandoned_execution
+                if task_id is None
+                else recovery.save_owed_files
+            )
+            for event in await recover(session, participant_context=context):
                 yield await self._project_emitted_event_for_public_api(event)
         session_id = request.session_id
         task_worker_id = request.task_worker_id
@@ -9449,10 +9450,15 @@ class CayuApp(
         # As for provider resolution, an elected task continuation keeps its own
         # recovery and approval-failure replay authority (approval-close and
         # task-failure receipts); generic recovery must not fence it first.
-        if session is not None and task_id is None:
-            for event in await self._session_recovery.recover_abandoned_execution(
-                session, participant_context=participant_context
-            ):
+        if session is not None:
+            recovery = self._session_recovery
+            # Files of the ended turn are saved for a task's continuation as well.
+            recover = (
+                recovery.recover_abandoned_execution
+                if task_id is None
+                else recovery.save_owed_files
+            )
+            for event in await recover(session, participant_context=participant_context):
                 yield event
         await stored_approvals.require_continuable(self, request, stored)
         try:
@@ -9856,6 +9862,11 @@ class CayuApp(
             for event in replay_events:
                 yield event
             return
+        if session is not None:
+            for event in await self._session_recovery.save_owed_files(
+                session, participant_context=participant_context
+            ):
+                yield event
         session_id = request.session_id
         task_worker_id = request.task_worker_id
         task_handoff_id = request.task_handoff_id

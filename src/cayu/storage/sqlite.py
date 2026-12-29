@@ -3817,7 +3817,10 @@ class SQLiteSessionStore(
                 admission_source = current if to_status is SessionStatus.RUNNING else None
                 if current is not None and current.status in OWED_OUTCOME_STATUSES:
                     require_ending_may_change(
-                        current.status, to_status, self._load_checkpoint_unlocked(session_id)
+                        current.status,
+                        to_status,
+                        self._load_checkpoint_unlocked(session_id),
+                        session_id=session_id,
                     )
                 placeholders = ", ".join("?" for _ in allowed_statuses)
                 params: list[object] = [
@@ -3975,7 +3978,10 @@ class SQLiteSessionStore(
                 self._require_ended_run_let_go_unlocked(loaded, updated_at)
                 if loaded.status in OWED_OUTCOME_STATUSES:
                     require_ending_may_change(
-                        loaded.status, to_status, self._load_checkpoint_unlocked(session_id)
+                        loaded.status,
+                        to_status,
+                        self._load_checkpoint_unlocked(session_id),
+                        session_id=session_id,
                     )
                 if to_status is SessionStatus.RUNNING:
                     self._require_external_wait_admission_unlocked(loaded)

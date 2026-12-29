@@ -364,6 +364,22 @@ async def _deliver(
     # the gate stops does.
     try:
         if asleep:
+            # Before anything of the wake is stored: if the files that the last turn left
+            # can't be saved, the session still sleeps, and a later delivery finds it so.
+            await app._session_recovery.save_owed_files(session)
+            current = await app.session_store.load(session_id)
+            if current is None or current.run_epoch != session.run_epoch:
+                # Saving them took the session, or another delivery did meanwhile, and it may
+                # sleep under another wake by now. So this wake is checked from the start.
+                return await _deliver(
+                    app,
+                    session_id=session_id,
+                    wake_id=wake_id,
+                    task_worker_id=task_worker_id,
+                    task_handoff_id=task_handoff_id,
+                    early=early,
+                    asked=asked,
+                )
             await close_pending_wake(
                 session_store=app.session_store,
                 event_writer=app._event_writer,

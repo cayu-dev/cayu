@@ -18,7 +18,6 @@ from cayu import EventType, SessionStatus
 from cayu.evals import ScriptedModelProvider
 from cayu.runtime import _failure_ownership
 from cayu.runtime._session_finalization import SessionFinalization
-from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.tasks import TaskCreate, TaskStatus
@@ -138,8 +137,8 @@ def test_who_ends_the_task(workers, tasks, monkeypatch, turn, saved_by, task_id)
             )
             if saved_by != "another worker":
                 await _failed_recovery(second)
-            # A turn may start if the last one ended its cleanup, and owes no task its end.
-            goes_on = turn == "stopped" or (turn.startswith("completed") and task_id is None)
+            # The next turn saves the files itself. It may start unless a failed turn's task ended.
+            goes_on = turn in ("stopped", "cut short") or task_id is None
             if saved_by == "the next turn" and goes_on:
                 events = await second.resume()
                 assert events[-1].type is EventType.SESSION_COMPLETED, events[-1].payload
@@ -149,7 +148,7 @@ def test_who_ends_the_task(workers, tasks, monkeypatch, turn, saved_by, task_id)
                     assert (await tasks.load_task(task_id)).status is TaskStatus.COMPLETED
                 return
             if saved_by == "the next turn":
-                with pytest.raises((SessionRunFenced, TaskClaimLost)):
+                with pytest.raises(TaskClaimLost):
                     await second.resume()
             await _recover_once_lost(second)
         await _assert_ended(second, tasks, turn, task_id)

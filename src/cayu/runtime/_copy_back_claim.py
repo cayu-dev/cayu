@@ -354,3 +354,42 @@ async def settle_before_next_turn(
     owner.copy_back_claim.next_run = invocation_context.binding
     await lifecycle._settle_retained_environment_cleanups(only={session_id})
     await _settled_attempt(owner)
+
+
+async def settle_kept_here(
+    lifecycle: EnvironmentLifecycle, session: Session
+) -> BaseException | None:
+    """Let the cleanup that this process still keeps of the session's last run try again.
+
+    It owns no turn, so the session stays free meanwhile. Whoever waits here can be stopped,
+    and the cleanup goes on. Returns why it failed again, if it is still this process's to
+    make: a recovery would only repeat the same cleanup, under a new claim.
+    """
+
+    owner = lifecycle._active_environment_setups.get(session.id)
+    if owner is None or not owner.cleanup_started:
+        return None
+    await _settled_attempt(owner)
+    tries_again = owner.cleanup_ready_for_retry
+    await lifecycle._settle_retained_environment_cleanups(only={session.id})
+    await _settled_attempt(owner)
+    if not lifecycle._has_retained_environment_cleanup(session.id):
+        # The run lets go of the session right after its cleanup, in a task of its own.
+        releases = lifecycle._deferred_run_fence_release_tasks.items()
+        ending = {task for key, task in releases if key[0] == session.id and not task.done()}
+        if ending:
+            await asyncio.wait(ending)
+        return None
+    if (
+        not tries_again
+        or owner.cleanup_error is None
+        or owner.invocation_context is None
+        or lifecycle._active_environment_setups.get(session.id) is not owner
+    ):
+        return None
+    try:
+        # It may have failed before it asked the store.
+        await _require_owed(lifecycle._session_store, session.id, owner)
+    except (CopyBackSettled, CopyBackUnconfirmed):
+        return None
+    return owner.cleanup_error

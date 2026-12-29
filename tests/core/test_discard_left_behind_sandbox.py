@@ -33,7 +33,6 @@ from cayu.sessions import InMemorySessionStore
 from cayu.sessions._completion_finalization import (
     pending_completion_finalization_from_checkpoint,
 )
-from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import SessionStatusConflict
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
@@ -158,14 +157,10 @@ async def _after_the_answer(case, store, answer, follower):
     if follower == "resume":
         go_on = ResumeRequest(session_id=SESSION_ID, messages=[Message.text("user", "go on")])
         if decided:
-            before = await store.load(SESSION_ID)
-            # The first try can only have fenced a recovery whose process died.
-            for _ in range(2):
-                with pytest.raises((SessionRunFenced, ValueError), match="given up|fenced"):
-                    async for _ in case.app(store, "complete").resume(go_on):
-                        pass
-            assert (await store.load(SESSION_ID)).status is before.status
-            assert discard_is_unfinished(await store.load_checkpoint(SESSION_ID))
+            # The files were given up, so the next turn finishes that first and then runs.
+            events = [event async for event in case.app(store, "complete").resume(go_on)]
+            assert events[-1].type is EventType.SESSION_COMPLETED
+            assert not discard_is_unfinished(await store.load_checkpoint(SESSION_ID))
     if follower == "recovery":
         await _recover(case.app(store, "complete"))
     else:

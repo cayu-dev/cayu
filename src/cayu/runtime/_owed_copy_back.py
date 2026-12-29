@@ -33,7 +33,7 @@ from cayu.sessions._completion_finalization import (
     fails_its_task,
     pending_completion_finalization_from_checkpoint,
     same_completion_marker,
-    settled_by_ended_marker,
+    still_has_files_to_copy,
 )
 from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalOutcome,
@@ -41,6 +41,7 @@ from cayu.sessions._invocation_terminal_decision import (
 )
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES
+from cayu.sessions.recovery import GO_ON_WITHOUT_FILES
 
 if TYPE_CHECKING:
     from cayu.execution_profiles import ExecutionProfileIdentity
@@ -53,22 +54,6 @@ if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
 
 logger = logging.getLogger(__name__)
-
-GO_ON_WITHOUT_FILES = (
-    "If its sandbox is gone for good, give those files up: "
-    "CayuApp.discard_session_sandbox(session_id, reason=...), or `cayu session discard-sandbox`."
-)
-
-
-def still_has_files_to_copy(marker: dict[str, Any] | None) -> bool:
-    """Whether recovering ``marker`` copies files, and doesn't only finish what comes after."""
-
-    return (
-        marker is not None
-        and settled_by_ended_marker(marker) is None
-        # Stored once only the sandbox is left to dispose of.
-        and marker.get("disposal_state") is None
-    )
 
 
 async def way_on_after_failed_recovery(store: SessionStore, session_id: str) -> str:

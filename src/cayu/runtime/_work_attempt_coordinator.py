@@ -68,6 +68,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
     IncompleteSessionRecoveryResult,
+    SessionOwesFiles,
     SessionRunEnding,
 )
 from cayu.sessions.requests import ResumeRequest, RunRequest
@@ -1368,6 +1369,8 @@ class WorkAttemptCoordinator:
                     raise WorkAttemptRecoveryRequired(
                         "The session's earlier run is still finishing."
                     ) from exc
+                except SessionOwesFiles as exc:
+                    raise WorkAttemptRecoveryRequired(str(exc)) from exc
                 except SessionRunFenced as exc:
                     raise WorkAttemptRecoveryRequired(
                         "Session authority changed after recovery was claimed."

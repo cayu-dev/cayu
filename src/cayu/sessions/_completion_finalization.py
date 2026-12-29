@@ -21,8 +21,8 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
 from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.checkpoints import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
 
-PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY = "pending_completion_finalization"
 #: Set for a completed producer turn, so that recovery copies its edits back.
 TURN_COMPLETED_KEY = "turn_completed"
 #: Takes the marker's place when it is cleared: whose copy-back it was, and whether it was
@@ -148,6 +148,51 @@ def settled_by_ended_marker(marker: dict[str, Any] | None) -> dict[str, Any] | N
     }
 
 
+def still_has_files_to_copy(marker: dict[str, Any] | None) -> bool:
+    """Whether recovering ``marker`` copies files, and doesn't only finish what comes after."""
+
+    return (
+        marker is not None
+        and settled_by_ended_marker(marker) is None
+        # Stored once only the sandbox is left to dispose of.
+        and marker.get("disposal_state") is None
+    )
+
+
+def keeps_next_turn_waiting(marker: dict[str, Any] | None) -> bool:
+    """Whether a turn that began now would lose files, or meet a sandbox that was given up."""
+
+    return marker is not None and (still_has_files_to_copy(marker) or DISCARD_KEY in marker)
+
+
+async def owed_marker(store: sessions.SessionStore, session_id: str) -> dict[str, Any] | None:
+    """The marker that keeps the next turn of ``session_id`` waiting, if it has one."""
+
+    fields = await store.load_checkpoint_fields(
+        [session_id], [PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY]
+    )
+    marker = pending_completion_finalization_from_checkpoint(fields.get(session_id))
+    return marker if keeps_next_turn_waiting(marker) else None
+
+
+def require_no_files_owed(
+    session_id: str, status: sessions.SessionStatus, checkpoint: dict[str, Any] | None
+) -> None:
+    """Refuse to let a turn begin that would bind a workspace whose files are still owed.
+
+    Binding it afresh clears what the last turn left there. Nothing here says whether that
+    turn's owner still lives, so ask that first.
+    """
+
+    marker = (checkpoint or {}).get(PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY)
+    if marker is not None and keeps_next_turn_waiting(
+        pending_completion_finalization_from_checkpoint(checkpoint)
+    ):
+        from cayu.sessions.recovery import SessionOwesFiles
+
+        raise SessionOwesFiles(session_id, status)
+
+
 def checkpoint_without_marker(
     checkpoint: dict[str, Any] | None, expected: dict[str, Any], *, copied: bool
 ) -> dict[str, Any] | None:
@@ -213,14 +258,15 @@ def completion_finalization_statuses(
 
     A marker keeps the outcome of its turn, which decides what is copied back. A stop can
     win over a completed turn, and recovery ends one whose worker was lost as failed. A
-    failure is decided before its copy-back begins, so no stop follows it.
+    failure is decided before its copy-back begins, so no stop follows it. A paused session
+    could fail while it still owed its files, before a turn was refused until they are copied.
     """
 
     status = sessions.SessionStatus
     return {
         "completed": frozenset({status.INTERRUPTING, status.INTERRUPTED, status.FAILED}),
         "failed": frozenset({status.FAILED}),
-        "interrupted": frozenset({status.INTERRUPTING, status.INTERRUPTED}),
+        "interrupted": frozenset({status.INTERRUPTING, status.INTERRUPTED, status.FAILED}),
     }[marker["outcome"]]
 
 

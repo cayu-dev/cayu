@@ -538,6 +538,7 @@ from cayu.sessions.recovery import RecoveryRegistrationEvidence as RecoveryRegis
 from cayu.sessions.recovery import RecoveryRegistrationStatus as RecoveryRegistrationStatus
 from cayu.sessions.recovery import RecoveryTaskClaimEvidence as RecoveryTaskClaimEvidence
 from cayu.sessions.recovery import SessionExecutionInProgress as SessionExecutionInProgress
+from cayu.sessions.recovery import SessionOwesFiles as SessionOwesFiles
 from cayu.sessions.recovery import SessionRunEnding as SessionRunEnding
 from cayu.sessions.recovery import StaleRecoveryPlanError as StaleRecoveryPlanError
 from cayu.sessions.recovery import StartupRecoveryBlockedSession as StartupRecoveryBlockedSession
@@ -940,6 +941,7 @@ __all__ = [
     "SessionOperationalSnapshot",
     "SessionOrder",
     "SessionOutcome",
+    "SessionOwesFiles",
     "SessionQuery",
     "SessionQueuedMessage",
     "SessionQueuedMessagesPending",

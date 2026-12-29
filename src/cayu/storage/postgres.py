@@ -3399,6 +3399,7 @@ class PostgresSessionStore(
                         admission_source.status,
                         to_status,
                         await self._load_checkpoint(cur, session_id),
+                        session_id=session_id,
                     )
                 updated_at = await self._session_store_now(cur)
                 params: list[object] = [
@@ -3550,7 +3551,10 @@ class PostgresSessionStore(
                     await self._require_ended_run_let_go(cur, loaded, updated_at)
                     if loaded.status in OWED_OUTCOME_STATUSES:
                         require_ending_may_change(
-                            loaded.status, to_status, await self._load_checkpoint(cur, session_id)
+                            loaded.status,
+                            to_status,
+                            await self._load_checkpoint(cur, session_id),
+                            session_id=session_id,
                         )
                     if to_status is SessionStatus.RUNNING:
                         await self._require_external_wait_admission(cur, loaded)

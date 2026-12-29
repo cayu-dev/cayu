@@ -128,6 +128,14 @@ class RequestedStop:
     taken_up: bool = False
 
 
+@dataclass(eq=False)
+class SavingFiles:
+    """A continuation that saves the files of the session's last turn before it begins."""
+
+    task: asyncio.Task[Any]
+    stopped: bool = False
+
+
 @dataclass
 class ActiveSessionRun(Generic[UsageTrackerT]):
     """The process-local owner and turn state for one active session run."""
@@ -242,6 +250,7 @@ class SessionControl(Generic[UsageTrackerT]):
         )
         self._active_runs: dict[str, dict[asyncio.Task[Any], ActiveSessionRun[UsageTrackerT]]] = {}
         self._active_control_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+        self._saving_files: dict[str, list[SavingFiles]] = {}
         # Outermost first: a resolver's stream carries the one of the run it continues.
         self._forwarded_streams: dict[str, list[ForwardedStream]] = {}
         # Per task, how many: it may start one with the stream of an earlier one still open.
@@ -492,6 +501,37 @@ class SessionControl(Generic[UsageTrackerT]):
         finally:
             if not already_owned:
                 self.unregister_active_control_task(session_id, task)
+
+    @contextlib.contextmanager
+    def saving_files(self, session_id: str) -> Iterator[SavingFiles]:
+        """Let a stop of the session reach a continuation that isn't a run of it yet."""
+
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("Saving a session's files requires a current task.")
+        saving = SavingFiles(task)
+        self._saving_files.setdefault(session_id, []).append(saving)
+        try:
+            yield saving
+        finally:
+            others = self._saving_files[session_id]
+            others.remove(saving)
+            if not others:
+                del self._saving_files[session_id]
+
+    async def stop_saving_files(self, session_id: str) -> None:
+        """End the continuations that still save files, so that none of them begins its turn."""
+
+        current = asyncio.current_task()
+        saving = [one for one in self._saving_files.get(session_id, ()) if one.task is not current]
+        for one in saving:
+            if not one.stopped:
+                one.stopped = True
+                one.task.cancel()
+        for _ in range(ACTIVE_INTERRUPTED_EVENT_WAIT_ATTEMPTS):
+            if not any(one in self._saving_files.get(session_id, ()) for one in saving):
+                return
+            await asyncio.sleep(ACTIVE_INTERRUPTED_EVENT_WAIT_INTERVAL_S)
 
     def stopped_handoff_heartbeats(self) -> set[asyncio.Future[Any]]:
         """Heartbeats of unaccepted terminal-finalization handoffs still renewing."""

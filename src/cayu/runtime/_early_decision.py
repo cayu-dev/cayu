@@ -26,7 +26,11 @@ from cayu.sessions._pending_approval_reader import (
     pending_approval_from_checkpoint,
 )
 from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
-from cayu.sessions.recovery import SessionRunEnding
+from cayu.sessions.recovery import (
+    SessionExecutionInProgress,
+    SessionOwesFiles,
+    SessionRunEnding,
+)
 from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import TaskClaimLost, TaskStatus
 
@@ -61,11 +65,19 @@ def says_early(
                 async for event in owned:
                     started = True
                     yield event
+        except SessionOwesFiles:
+            # The asking run is over and its files couldn't be saved. Waiting won't help.
+            raise
         except (SessionStatusConflict, TaskClaimLost) as refusal:
             if started or asking is None:
                 raise
             early = await _still_waited_for(app, asking, decision)
             if early is None:
+                if isinstance(refusal, SessionRunEnding) and not await _is_open(app, decision):
+                    # Saving the files came too early, but nobody asked for this decision.
+                    raise SessionExecutionInProgress(
+                        decision.session_id, refusal.status
+                    ) from refusal
                 raise
             raise early from refusal
 
@@ -172,6 +184,41 @@ async def _with_task_advice(
     return SessionRunEnding(session.id, session.status, task="run" if tasks else None)
 
 
+async def _is_open(app: CayuApp, decision: ToolApprovalRequest | UserInputResponse) -> bool:
+    """Whether ``decision`` names the open request, also one that is decided but not finished.
+
+    A look that fails says yes, so that the refusal stays as it is.
+    """
+
+    redactor = app._secret_redactor
+    try:
+        store = app._runtime_session_store
+        session = await store.load(decision.session_id)
+        checkpoint = await store.load_checkpoint(decision.session_id)
+        if session is None:
+            return False
+        if isinstance(decision, UserInputResponse):
+            requests = user_input_lifecycle_authority_from_checkpoint(
+                checkpoint,
+                redactor=redactor,
+                current_run_epoch=session.run_epoch,
+                runtime_session=session,
+            )
+            return any(one is not None and one.input_id == decision.input_id for one in requests)
+        approval = pending_approval_from_checkpoint(checkpoint, redactor=redactor)
+        return approval is not None and _names(decision, approval)
+    except Exception:
+        return True
+
+
+def _names(decision: ToolApprovalRequest, approval: Any) -> bool:
+    return (approval.approval_id, approval.tool_round_id, approval.tool_call_id) == (
+        decision.approval_id,
+        decision.tool_round_id,
+        decision.tool_call_id,
+    )
+
+
 def _is_waited_for(
     app: CayuApp,
     session: Session,
@@ -190,7 +237,6 @@ def _is_waited_for(
     approval = pending_approval_from_checkpoint(checkpoint, redactor=redactor)
     return (
         approval is not None
-        and (approval.approval_id, approval.tool_round_id, approval.tool_call_id)
-        == (decision.approval_id, decision.tool_round_id, decision.tool_call_id)
+        and _names(decision, approval)
         and approval_resolution_intent_from_checkpoint(checkpoint, redactor=redactor) is None
     )

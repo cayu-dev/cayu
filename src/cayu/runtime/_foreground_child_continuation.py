@@ -29,7 +29,7 @@ from cayu.sessions._foreground_child_checkpoint import (
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.pending_actions import pending_action_evidence_round_from_checkpoint
 from cayu.sessions.records import Session, SessionStatus
-from cayu.sessions.recovery import SessionRunEnding
+from cayu.sessions.recovery import SessionOwesFiles, SessionRunEnding
 from cayu.sessions.store import SessionStore
 from cayu.tasks.records import TaskClaimLost, TaskStatus
 
@@ -417,7 +417,8 @@ async def continue_foreground_parent(
             settle=settle,
             task_store=app.task_store,
         )
-    except (SessionRunEnding, _PredecessorNotReleased):
+    except (SessionRunEnding, SessionOwesFiles, _PredecessorNotReleased):
         # The parent's last run hasn't let go of it, for example because another process
-        # still copies its workspace back. The event stays owed, as while that run is active here.
+        # still copies its workspace back, or its files couldn't be copied back. The event
+        # stays owed, as while that run is active here.
         return False

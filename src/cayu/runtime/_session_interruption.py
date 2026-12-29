@@ -238,6 +238,7 @@ class SessionInterruption:
             redactor=self._secret_redactor,
             store_resolved_session_id=store_resolved_session_id,
         )
+        await self._session_control.stop_saving_files(request.session_id)
         loaded_session = await self.session_store.load(request.session_id)
         if loaded_session is None:
             raise KeyError(f"Session not found: {request.session_id}")

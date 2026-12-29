@@ -3025,6 +3025,12 @@ To keep the owing session as it is and go on beside it, fork it at the end of it
 its checkpoint (`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a
 session of its own, starts from the source as it is now, and doesn't owe the lost files.
 
+What a session owes is checked for that session only. Two sessions whose bindings use one fixed
+target directory aren't protected from each other: once the worker of the first is lost, a turn of
+the second clears the directory, and with it the files that the first still owes. Give each session
+a target of its own, for example with an environment factory, or recover the first before the second
+runs. A fork that goes on beside its source counts as a second session here.
+
 `"overwrite"` can still lose a change that someone else makes to a source file during a copy-back.
 That also holds when a worker pauses in the middle of one and goes on after the session has moved to
 another worker, and when two workers have both made their last check: they write the same files, and

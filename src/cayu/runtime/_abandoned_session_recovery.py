@@ -90,6 +90,8 @@ class AbandonedExecution:
     expired_attached_task: _ExpiredAttachedTaskAuthority | None = None
     # Whether this is the reconciliation of an orphan, which nobody asked to stop.
     reconciles_orphan: bool = False
+    # Whether only the files of a turn that has ended are saved. Nothing is taken over.
+    saves_owed_files: bool = False
 
     def require_matches(self, session: Session) -> None:
         if (session.id, session.instance_id, session.run_epoch) != (
@@ -142,6 +144,26 @@ def _abandoned_execution(
 
 
 @contextmanager
+def saving_owed_files(session: Session, retain_run_epoch: Callable[[int], None]) -> Iterator[None]:
+    """Bind a recovery to the ended run whose files it saves, and learn the epoch it claims."""
+
+    token = _ABANDONED_EXECUTION.set(
+        AbandonedExecution(
+            session.id,
+            session.instance_id,
+            session.run_epoch,
+            session.status,
+            retain_recovery_run_epoch=retain_run_epoch,
+            saves_owed_files=True,
+        )
+    )
+    try:
+        yield
+    finally:
+        _ABANDONED_EXECUTION.reset(token)
+
+
+@contextmanager
 def _without_abandoned_execution() -> Iterator[None]:
     """Drop takeover authority when an independently owned terminal phase begins."""
     token = _ABANDONED_EXECUTION.set(None)
@@ -155,9 +177,10 @@ def abandoned_execution_takeover(session: Session) -> bool:
     """Whether recovering ``session`` is part of a continuation's takeover of it."""
 
     current = _ABANDONED_EXECUTION.get()
-    return current is not None and (session.id, session.instance_id) == (
-        current.session_id,
-        current.session_instance_id,
+    return (
+        current is not None
+        and not current.saves_owed_files
+        and (session.id, session.instance_id) == (current.session_id, current.session_instance_id)
     )
 
 
@@ -248,6 +271,45 @@ def retain_abandoned_execution_recovery(session: Session) -> None:
         expected.retain_recovery_run_epoch(session.run_epoch)
 
 
+async def require_recovered_run(
+    store: SessionStore, session: Session, recovery_run_epoch: int | None
+) -> Session:
+    """Reload ``session`` and refuse it unless its last run is the recovery's own.
+
+    A fresh read alone cannot identify our recovery: another continuation may already have
+    completed, or the public id may have been reused.
+    """
+
+    current = await store.load(session.id)
+    if current is None or current.instance_id != session.instance_id:
+        raise SessionStatusConflict("The session was replaced before this turn could resume.")
+    if recovery_run_epoch is None or current.run_epoch not in {
+        recovery_run_epoch,
+        recovery_run_epoch + 1,
+    }:
+        raise SessionStatusConflict("The session run changed before this turn could resume.")
+    if current.run_epoch != recovery_run_epoch:
+        # Cleanup advances the epoch once more. Accept that change only
+        # with the exact durable release receipt for our recovery claim.
+        checkpoint = await store.load_checkpoint(session.id)
+        profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if profile is None or profile.run_epoch != recovery_run_epoch:
+            raise SessionStatusConflict("The session run changed before this turn could resume.")
+        try:
+            require_released_invocation_command_authority(
+                current,
+                checkpoint,
+                session_id=session.id,
+                session_instance_id=session.instance_id,
+                active_profile=profile,
+            )
+        except SessionRunFenced as exc:
+            raise SessionStatusConflict(
+                "The session run changed before this turn could resume."
+            ) from exc
+    return current
+
+
 async def recover_abandoned_execution(
     *,
     store: SessionStore,
@@ -273,38 +335,8 @@ async def recover_abandoned_execution(
         nonlocal recovery_run_epoch
         recovery_run_epoch = run_epoch
 
-    async def require_recovered_run() -> None:
-        # A fresh read alone cannot identify our recovery: another continuation
-        # may already have completed, or the public id may have been reused.
-        current = await store.load(session.id)
-        if current is None or current.instance_id != session.instance_id:
-            raise SessionStatusConflict("The session was replaced before this turn could resume.")
-        if recovery_run_epoch is None or current.run_epoch not in {
-            recovery_run_epoch,
-            recovery_run_epoch + 1,
-        }:
-            raise SessionStatusConflict("The session run changed before this turn could resume.")
-        if current.run_epoch != recovery_run_epoch:
-            # Cleanup advances the epoch once more. Accept that change only
-            # with the exact durable release receipt for our recovery claim.
-            checkpoint = await store.load_checkpoint(session.id)
-            profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
-            if profile is None or profile.run_epoch != recovery_run_epoch:
-                raise SessionStatusConflict(
-                    "The session run changed before this turn could resume."
-                )
-            try:
-                require_released_invocation_command_authority(
-                    current,
-                    checkpoint,
-                    session_id=session.id,
-                    session_instance_id=session.instance_id,
-                    active_profile=profile,
-                )
-            except SessionRunFenced as exc:
-                raise SessionStatusConflict(
-                    "The session run changed before this turn could resume."
-                ) from exc
+    async def require_recovered() -> None:
+        current = await require_recovered_run(store, session, recovery_run_epoch)
         if current.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
             raise SessionExecutionInProgress(session.id, current.status)
         if retain_recovery_run_epoch is not None:
@@ -324,17 +356,14 @@ async def recover_abandoned_execution(
         if recovery_run_epoch is not None:
             # The settlement ran its own fenced recovery (a lost call from another
             # Cayu build is terminalized from its record), which already ended the run.
-            await require_recovered_run()
+            await require_recovered()
             return settled
-        result = await recover(
-            IncompleteSessionRecoveryRequest(
-                session_id=session.id,
-                inactive_for_seconds=0,
-                reason=ABANDONED_EXECUTION_RECOVERED,
-                metadata={"previous_run_epoch": session.run_epoch},
-            )
+        from cayu.runtime._owed_files_first import recover_or_say_what_is_owed
+
+        result = await recover_or_say_what_is_owed(
+            store, session, recover, reason=ABANDONED_EXECUTION_RECOVERED
         )
     if result.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
         raise SessionExecutionInProgress(session.id, result.status)
-    await require_recovered_run()
+    await require_recovered()
     return (*settled, *result.events)

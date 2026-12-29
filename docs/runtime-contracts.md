@@ -3272,6 +3272,9 @@ finishing. If its process is gone, waiting isn't enough: `resume()` raises `Sess
 until `recover_incomplete_session(...)` has finished the run. A `resume()` with
 `expected_run_epoch` gets `SessionRunFenced` from the start, because the epoch it names is
 over once the run has let go: load the session again.
+An interrupted turn that nobody has to decide is answered the same way while it still copies
+its files. A lost turn that still owes files is handled as the next section says: once its
+execution lease has expired, `resume()` saves them and goes on without that call.
 
 What Cayu does by itself comes back later instead of failing: a queued dispatch returns to
 its queue, a due wake gets its next attempt, a subagent's end stays owed to the parent that
@@ -3285,6 +3288,38 @@ executes it, so it holds across processes. A run whose process is gone counts as
 until its execution lease expires (`SessionExecutionConfig.lease_seconds`). A caller on the
 same host can see that the process is dead and doesn't wait for that. A custom store without
 session execution ownership can't tell, and accepts the call as before.
+
+### Files that a lost run still owes
+
+When the process of a run is gone, or its copy-back failed, the files of its last turn are
+still in the sandbox. The next turn would bind the workspace without them and delete them.
+So everything that goes on from an ended session saves them first: a new message, a queued
+dispatch, an approval, a denial, an answer, a due wake and `recover_tool_round`. This runs
+the same recovery as `recover_incomplete_session(...)`, and it also works beside an open tool
+round, which stays open for a person.
+
+If the files can't be saved, the call is refused with `SessionOwesFiles`, a
+`SessionStatusConflict` whose cause is the failure. Nothing was decided: the approval,
+question, wake or round is still open. Waiting doesn't help here. The same call is accepted
+once `recover_incomplete_session(...)` has copied the files back, or once a person has given
+them up with `discard_session_sandbox(...)`. The store repeats the check in the write that
+begins the turn, so no path begins one over files that are owed.
+
+What Cayu does by itself is not lost: a queued dispatch returns to its queue and doesn't hold
+up those behind it, and a due wake gets its next attempt. A stored decision that the server
+finishes is tried once and logged once, and is taken up again when the files are settled.
+
+Until the files are saved, the session keeps the status of its last turn. `interrupt_session(...)`
+in the same application ends a continuation that is still saving them: its call raises
+`SessionStatusConflict` and no turn begins. A stop from another process finds a session that has
+already ended and changes nothing, so send it again once the turn runs. If the last turn failed
+before it could tell its task, saving its files also fails the task, and a `resume` that carried
+the task on raises `TaskClaimLost`.
+
+A fork of such a session is refused as `source_needs_recovery`. Only a fork from a transcript
+position without the checkpoint is accepted, because it goes on beside the session and owes
+nothing. If both use one fixed target directory, the first turn of that fork still deletes the owed
+files, so recover the source first there, or give the fork an environment of its own.
 
 ### A stop during a workspace copy-back
 

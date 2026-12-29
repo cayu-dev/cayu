@@ -35,6 +35,7 @@ from cayu.sessions._completion_finalization import (
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
     TURN_COMPLETED_KEY,
     pending_completion_finalization_from_checkpoint,
+    require_no_files_owed,
 )
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
@@ -240,6 +241,8 @@ def require_ending_may_change(
     status: SessionStatus,
     to_status: SessionStatus,
     checkpoint: dict[str, Any] | None,
+    *,
+    session_id: str,
 ) -> None:
     """Refuse moving a session off its decided status while that outcome is owed.
 
@@ -248,6 +251,8 @@ def require_ending_may_change(
 
     A session that was closed for good never runs again, whoever asks: every store
     method that can set ``running`` comes through here or calls ``require_not_closed``.
+    One that still owes files doesn't run before they are copied back or given up. A store
+    asks before this whether the last run has let go, since that is the answer to wait for.
     """
 
     if to_status is not status and owed_decision_of_status(checkpoint, status) is not None:
@@ -256,6 +261,8 @@ def require_ending_may_change(
         )
     if to_status is SessionStatus.RUNNING:
         require_not_closed(checkpoint)
+        if status in OWED_OUTCOME_STATUSES:
+            require_no_files_owed(session_id, status, checkpoint)
 
 
 def require_owed_decision_authority(

@@ -8,6 +8,9 @@ dispatch of a session, so the later ones wait with it. Nothing here decides on a
 Why it was put back  Not asked for until
 ===================  ========================================================================
 Its session is busy  The session's status or run epoch changes, or its run may be lost.
+Its session owes     The files are saved or given up, or the time has passed after which this
+files                dispatcher recovers a silent session. That tries to save them again.
+                     Where that time is zero, it waits like "anything else".
 Only another worker  The session's status or run epoch changes, or it is deleted, or this
 can start it         application registers something or gets other settings.
 Its session's alias  The key of that public alias is accepted. A store's keys are set when it
@@ -29,6 +32,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
+from cayu.sessions._completion_finalization import owed_marker
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_is_released,
@@ -61,6 +65,8 @@ class RefusingSession:
     # When recovery may take the session from a run that was lost. ``None``: no run has it,
     # or it doesn't matter.
     busy_until: datetime | None
+    # Whether files of its last turn have to be saved first. ``busy_until`` is the next try.
+    owes_files: bool = False
 
     def moved(self, session: Session) -> bool:
         # Releasing an ended run's hooks and cleanup raises the epoch too.
@@ -298,6 +304,28 @@ class HeldDispatches:
             _warn_unread(exc)
             return None
 
+    async def read_owing(self, runtime: object, session_id: str) -> RefusingSession | None:
+        """The session that refused a dispatch because its files couldn't be saved."""
+
+        app = application_of(runtime)
+        if app is None or not self._dispatcher.can_hold:
+            return None
+        if not self._stalled_after:
+            # The time would have passed at once, and this dispatch would come first again.
+            return None
+        try:
+            private_id, _ = await app._resolve_public_session_authority(session_id)
+            session = (await _load(app, (private_id,))).get(private_id)
+        except Exception as exc:
+            _warn_unread(exc)
+            return None
+        if session is None:
+            return None
+        until = app._clock() + self._stalled_after
+        return RefusingSession(
+            session.id, session.status, session.run_epoch, until, owes_files=True
+        )
+
     async def look_again(self, runtime: object, tasks: TaskStore) -> None:
         """Read the sessions that are waited for, and stop passing over what may start.
 
@@ -375,9 +403,21 @@ class HeldDispatches:
     async def _still_busy(
         self, app: CayuApp, busy: RefusingSession, session: Session | None
     ) -> RefusingSession | None:
-        if session is None or busy.moved(session):
+        if session is None:
             return None
         now = app._clock()
+        if busy.owes_files:
+            assert busy.busy_until is not None
+            if now >= busy.busy_until:
+                return None
+            if not busy.moved(session):
+                return busy
+            # Each attempt to save the files is a run too, whoever makes it.
+            if await owed_marker(app._runtime_session_store, session.id) is None:
+                return None
+            return replace(busy, status=session.status, run_epoch=session.run_epoch)
+        if busy.moved(session):
+            return None
         if busy.busy_until is None or now < busy.busy_until:
             return busy
         until = await self._may_be_lost_at(app, session)

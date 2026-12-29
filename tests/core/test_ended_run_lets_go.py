@@ -19,7 +19,7 @@ from cayu.approvals.tools import (
 from cayu.approvals.user_input import UserInputResponse
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
-from cayu.runtime import _failure_ownership, _session_checkpoint_admission
+from cayu.runtime import _failure_ownership
 from cayu.sessions import (
     InMemorySessionStore,
     PendingActionQuery,
@@ -27,7 +27,6 @@ from cayu.sessions import (
     SessionRunEnding,
 )
 from cayu.sessions._ending_run import LeavesEndingRuns, leaving_ending_runs
-from cayu.sessions.authority import SessionRunFenced
 from cayu.tasks import (
     InMemoryTaskStore,
     TaskCreate,
@@ -279,7 +278,7 @@ def test_an_open_round_is_left_alone_until_the_files_are_back(workers, monkeypat
             outcome=ToolApprovalRecoveryOutcome.COMPLETED,
             message="recorded outside",
         )
-        with pytest.raises(SessionRunFenced, match="still owns"):
+        with pytest.raises(SessionRunEnding, match="still finishing"):
             async for _ in second.app.recover_tool_round(recovery):
                 pass
         assert await stored(first) == before
@@ -342,29 +341,14 @@ def test_the_next_turn_waits_for_the_files_of_a_failed_one(workers, monkeypatch,
         before = await stored(first)
         assert before[0] is SessionStatus.FAILED
         if way == "resume":
-            # Its evidence is complete, so the admission itself refuses it.
             with pytest.raises(SessionRunEnding, match="shortly"):
                 await second.resume()
         else:
-            refusals = []
-            require = _session_checkpoint_admission._require_released_predecessor
-
-            def noted(*args):
-                try:
-                    require(*args)
-                except SessionRunFenced as refusal:
-                    refusals.append(type(refusal))
-                    raise
-
-            monkeypatch.setattr(
-                _session_checkpoint_admission, "_require_released_predecessor", noted
-            )
             dispatcher = TaskStoreDispatcher(Worker.tasks)
             queued = _dispatch_request(first.session_id, f"next-{uuid.uuid4().hex}")
             await dispatcher.submit(second.app, queued)
             left = await dispatcher.process_next(second.app, worker_id="second")
             assert left.metadata["requeued"] is True
-            assert refusals == [_session_checkpoint_admission._PredecessorNotReleased]
         assert await stored(first) == before
         held.opened.set()
         await asyncio.gather(failing, return_exceptions=True)

@@ -26,6 +26,7 @@ from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_checkpoint_admission as session_checkpoint_admission
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime._continuation_deadline import _ResumeDeadlineState
+from cayu.runtime._copy_back_claim import settle_kept_here
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
@@ -48,6 +49,7 @@ from cayu.runtime._model_completion_contracts import (
 from cayu.runtime._model_errors import (
     detach_billing_identity_cancellation_group,
 )
+from cayu.runtime._owed_files_first import save_owed_files
 from cayu.runtime._recovery_coordinator import (
     RecoveryCoordinator,
 )
@@ -120,6 +122,7 @@ from cayu.sessions._invocation_scope import (
     _set_session_interaction_recovered_active_through,
 )
 from cayu.sessions._model_stage import ModelCompletionManualRecoveryRequest
+from cayu.sessions._paired_writes import OWED_OUTCOME_STATUSES
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.cleanup import RecoveryCleanupSupervisor
 from cayu.sessions.event_queries import EventOrder, EventQuery
@@ -140,6 +143,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionsRecoveryPage,
     IncompleteSessionsRecoveryRequest,
     RecoveryBlockerCode,
+    SessionRunEnding,
     StartupRecoveryBlockedSession,
     StartupRecoveryResult,
     copy_incomplete_session_recovery_request,
@@ -542,7 +546,13 @@ class SessionRecovery:
     ) -> tuple[Event, ...]:
         from cayu.runtime._abandoned_session_recovery import recover_abandoned_execution
 
-        await self._require_participant_execution(session, participant_context)
+        saved = await self.save_owed_files(
+            session,
+            participant_context=participant_context,
+            retain_recovery_run_epoch=retain_recovery_run_epoch,
+        )
+        if saved or session.status in OWED_OUTCOME_STATUSES:
+            return saved
         return await recover_abandoned_execution(
             store=self.session_store,
             session=session,
@@ -553,6 +563,45 @@ class SessionRecovery:
             settle_model_dispatch=self._settle_abandoned_model_dispatch,
             replays_tool_calls=replays_tool_calls,
             retain_recovery_run_epoch=retain_recovery_run_epoch,
+        )
+
+    async def save_owed_files(
+        self,
+        session: Session,
+        *,
+        participant_context: CollaborationAccessContext | None = None,
+        retain_recovery_run_epoch: Callable[[int], None] | None = None,
+    ) -> tuple[Event, ...]:
+        """Copy back what the ended turn of ``session`` left behind, before it goes on."""
+
+        await self._require_participant_execution(session, participant_context)
+        with self._session_control.saving_files(session.id) as saving:
+            try:
+                saved = await save_owed_files(
+                    store=self.session_store,
+                    session=session,
+                    recover=lambda request: self.recover_incomplete_session(
+                        request, participant_context=participant_context
+                    ),
+                    settle_kept_here=lambda: settle_kept_here(self._environment_lifecycle, session),
+                    retain_recovery_run_epoch=retain_recovery_run_epoch,
+                )
+            except asyncio.CancelledError:
+                # Its caller may have cancelled it as well, and that goes first.
+                if not saving.stopped or saving.task.uncancel():
+                    raise
+            except Exception:
+                if saving.stopped:
+                    saving.task.uncancel()
+                raise
+            else:
+                if not saving.stopped:
+                    return saved
+                if saving.task.uncancel():
+                    raise asyncio.CancelledError
+        raise SessionStatusConflict(
+            "The session was stopped while the files of its last turn were saved, so the new "
+            "turn did not begin."
         )
 
     async def _settle_abandoned_model_dispatch(
@@ -1552,16 +1601,49 @@ class SessionRecovery:
 
             def retain_recovery_run_epoch(run_epoch: int) -> None:
                 nonlocal preparation
-                preparation = replace(preparation, recovered_run_epoch=run_epoch)
+                planned = preparation.deadline_admission
+                if (
+                    planned is not None
+                    and planned.expected_run_epoch == preparation.loaded_session.run_epoch
+                ):
+                    # Planned for the ended run whose files were just saved, in a run of its own.
+                    planned = planned.model_copy(update={"expected_run_epoch": run_epoch})
+                preparation = replace(
+                    preparation, recovered_run_epoch=run_epoch, deadline_admission=planned
+                )
 
-            recovery_events = await self.recover_abandoned_execution(
-                preparation.loaded_session,
-                participant_context=participant_context,
-                replays_tool_calls=True,
-                retain_recovery_run_epoch=retain_recovery_run_epoch,
-            )
+            try:
+                recovery_events = await self.recover_abandoned_execution(
+                    preparation.loaded_session,
+                    participant_context=participant_context,
+                    replays_tool_calls=True,
+                    retain_recovery_run_epoch=retain_recovery_run_epoch,
+                )
+            except SessionRunEnding as ending:
+                if required_foreground_continuation is None:
+                    await session_checkpoint_admission._require_waiting_helps(
+                        self._engine,
+                        preparation.loaded_session,
+                        ending,
+                        expected_run_epoch=request.expected_run_epoch,
+                    )
+                raise
             for event in recovery_events:
                 yield event
+            if (
+                task_id is not None
+                # A task that the turn is to start was never the last turn's.
+                and not start_task_on_enter
+                and preparation.recovered_run_epoch is not None
+            ):
+                await self._session_tasks.require_task_goes_on(
+                    task_id,
+                    session=preparation.loaded_session,
+                    task_worker_id=request.task_worker_id,
+                    task_handoff_id=request.task_handoff_id,
+                    any_worker=required_foreground_wait is not None
+                    and request.task_worker_id is None,
+                )
         else:
             await self._require_participant_execution(
                 preparation.loaded_session, participant_context

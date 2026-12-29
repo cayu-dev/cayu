@@ -121,7 +121,11 @@ from cayu.sessions.records import (
     SessionStatusConflict,
     SessionToolEffectPending,
 )
-from cayu.sessions.recovery import IncompleteSessionRecoveryAction, IncompleteSessionRecoveryRequest
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+    SessionOwesFiles,
+)
 from cayu.sessions.requests import ResumeRequest
 from cayu.tasks._cancellation import (
     _cancellation_drain_holds,
@@ -1937,7 +1941,8 @@ class TaskStoreDispatcher(Dispatcher):
                     recovery = _StalledSessionRecovery()
                     # A closed session never frees up.
                     rejection = failure if isinstance(failure, SessionClosedConflict) else None
-                    if rejection is None:
+                    # The turn has just tried to save the files itself, and could not.
+                    if rejection is None and not isinstance(failure, SessionOwesFiles):
                         recovery = await self._recover_stalled_session(durable_runtime, request)
                         rejection = recovery.permanent_rejection
                     if rejection is not None:
@@ -1949,7 +1954,12 @@ class TaskStoreDispatcher(Dispatcher):
                             error=rejection,
                             envelope=envelope,
                         )
-                    session = await held.read_refusing(durable_runtime, request.session_id)
+                    read = (
+                        held.read_owing
+                        if isinstance(failure, SessionOwesFiles)
+                        else held.read_refusing
+                    )
+                    session = await read(durable_runtime, request.session_id)
                     released = await self._release_drained_dispatch_claim(
                         task=task,
                         worker_id=worker_id,

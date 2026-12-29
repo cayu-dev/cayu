@@ -20,6 +20,7 @@ WORKSPACE_OBSERVATIONS_CHECKPOINT_KEY = "workspace_observations"
 INVOCATION_CONFIGURATION_CHECKPOINT_KEY = "invocation_configuration"
 ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY = "active_invocation_execution_profile"
 INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY = "invocation_lifecycle_receipt"
+PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY = "pending_completion_finalization"
 INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY = "invocation_terminal_decision"
 SETTLED_INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY = "settled_invocation_terminal_decision"
 INVOCATION_LIFECYCLE_RECEIPT_LEDGER_RECORD_TYPE = "cayu.invocation-lifecycle-command-receipt-ledger"
@@ -550,7 +551,9 @@ def decode_runtime_checkpoint(
 # Root fields no migration derives from another field: each is kept, or dropped
 # for an older schema, on its own. So they decode from a read of just themselves
 # and the schema version exactly as they do inside the whole checkpoint.
-_SELF_CONTAINED_ROOT_FIELDS = frozenset({BROWSER_CONTROLS_CHECKPOINT_KEY})
+_SELF_CONTAINED_ROOT_FIELDS = frozenset(
+    {BROWSER_CONTROLS_CHECKPOINT_KEY, PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY}
+)
 
 
 def require_self_contained_checkpoint_fields(keys: tuple[str, ...]) -> None:
