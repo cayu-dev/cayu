@@ -116,9 +116,8 @@ def test_an_outlived_final_observation_is_held_behind_the_workspace_fence() -> N
         call
         for call in calls
         if isinstance(call.func, ast.Attribute)
-        and call.func.attr == "fail_closed"
-        and ast.unparse(call.args[0])
-        == "workspace_mutation_task_settlement_probe(observation_task)"
+        and call.func.attr == "retain_final_observer"
+        and [ast.unparse(arg) for arg in call.args] == ["observation_task"]
     ]
     # The cancellation, unproven-settlement, pending-cancellation and timeout paths.
     assert len(tracked) == 1

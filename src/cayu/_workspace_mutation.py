@@ -137,6 +137,31 @@ class WorkspaceMutationProcessFence:
             )
         )
 
+    def retain_final_observer(self, task: asyncio.Future[Any]) -> None:
+        """Let the exact observer prove settlement even when its app stays idle."""
+        owner = _SettlementProbeOwner(
+            scope=self._scope, probe=workspace_mutation_task_settlement_probe(task)
+        )
+        owners = self._root._owners
+        owners.append(owner)
+
+        def finished(observed: asyncio.Future[Any]) -> None:
+            if observed.cancelled() or observed.exception() is not None or owner not in owners:
+                return
+            outcome = observed.result()
+            if type(outcome) is not CapturedAwaitableOutcome:
+                return
+            # A cancelled observer can leave opaque work running. A process
+            # signal still belongs to the waiter that joins the probe.
+            if outcome.error is not None and exception_tree_contains(
+                outcome.error,
+                (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit),
+            ):
+                return
+            owners.remove(owner)
+
+        task.add_done_callback(finished)
+
     def has_uncertain_mutations(self) -> bool:
         """Whether this scope still holds a mutation that has not proved quiescence."""
 

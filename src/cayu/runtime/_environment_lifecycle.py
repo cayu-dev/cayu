@@ -49,7 +49,6 @@ from cayu._validation import (
 )
 from cayu._workspace_mutation import (
     WorkspaceMutationSettlementError,
-    workspace_mutation_task_settlement_probe,
 )
 from cayu.capabilities import CapabilityState
 from cayu.configuration import DEFAULT_MAX_ENVIRONMENT_LIFECYCLE_OWNERS
@@ -873,6 +872,9 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         setup_owner = self._active_environment_setups.get(session_id)
         if setup_owner is None:
             return False
+        # A final observer can outlive both settlement tasks after its timeout.
+        if setup_owner.registered_environment.workspace_mutation_fence.has_uncertain_mutations():
+            return True
         return not setup_owner.cleanup_ready_for_retry or any(
             task is not None and not task.done()
             for task in (setup_owner.cleanup_settlement_task, setup_owner.admission_settlement_task)
@@ -8869,9 +8871,7 @@ async def _observe_final_workspace_revision(
         )
     except BaseException:
         if not observation_task.done():
-            registered_environment.workspace_mutation_fence.fail_closed(
-                workspace_mutation_task_settlement_probe(observation_task)
-            )
+            registered_environment.workspace_mutation_fence.retain_final_observer(observation_task)
         raise
     if observation_task.done():
         operation_registry.release(observation_task)
@@ -8897,13 +8897,9 @@ async def _observe_final_workspace_revision(
         # work in a thread, executor, subprocess, SDK, or remote service. A
         # cancelled task is therefore retained as fail-closed evidence even
         # when caller cancellation arrived in the same scheduling turn.
-        registered_environment.workspace_mutation_fence.fail_closed(
-            workspace_mutation_task_settlement_probe(observation_task)
-        )
+        registered_environment.workspace_mutation_fence.retain_final_observer(observation_task)
     if observation_outcome.cancellation is not None and not observation_task.done():
-        registered_environment.workspace_mutation_fence.fail_closed(
-            workspace_mutation_task_settlement_probe(observation_task)
-        )
+        registered_environment.workspace_mutation_fence.retain_final_observer(observation_task)
     if observation_outcome.cancellation is not None:
         restore_workspace_observation_cancellation_requests(
             observation_outcome.cancellation_requests_consumed
@@ -8921,9 +8917,7 @@ async def _observe_final_workspace_revision(
         # Do not cancel an opaque observer: cancellation of its coroutine does
         # not stop a thread, executor job, subprocess, or remote request. Keep
         # the exact task behind the environment fence until it really settles.
-        registered_environment.workspace_mutation_fence.fail_closed(
-            workspace_mutation_task_settlement_probe(observation_task)
-        )
+        registered_environment.workspace_mutation_fence.retain_final_observer(observation_task)
         raise WorkspaceMutationSettlementError(
             "Final workspace revision observation did not settle after its deadline."
         ) from None
