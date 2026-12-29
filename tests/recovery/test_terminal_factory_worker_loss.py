@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from tests.core.late_copy_back_support import forget_the_bind
 from tests.recovery.test_named_check_durable_recovery import build_app, wait_file
 
 from cayu.sessions import (
@@ -90,7 +91,12 @@ def test_terminal_recovery_disposes_allocation_after_policy_planning_worker_loss
                             )
                         )
 
+                    if fault is not None:
+                        # Its files aren't known to be owed, so the first recovery leaves
+                        # the container to the one that follows the stop.
+                        await forget_the_bind(store, "recovery-check")
                     first = await execute("recover-policy")
+                    assert (tmp_path / "disposed").exists() is (fault is None)
                     assert first.items[0].error_code is None, first
                     assert not provider.requests
                     assert not (tmp_path / "started").exists()

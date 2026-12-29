@@ -21,7 +21,10 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
 from cayu.sessions.authority import SessionRunFenced
-from cayu.sessions.checkpoints import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+from cayu.sessions.checkpoints import (
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    UNSAVED_BIND_CHECKPOINT_KEY,
+)
 
 #: Set for a completed producer turn, so that recovery copies its edits back.
 TURN_COMPLETED_KEY = "turn_completed"
@@ -100,6 +103,77 @@ def pending_completion_finalization_from_checkpoint(
     return marker
 
 
+def unsaved_bind_from_checkpoint(checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Which bind's files nobody has saved or recorded as owed yet (``runtime/_unsaved_bind``)."""
+
+    raw = (checkpoint or {}).get(UNSAVED_BIND_CHECKPOINT_KEY)
+    if raw is None:
+        return None
+    if (
+        type(raw) is not dict
+        or raw.get("version") != 1
+        or type(raw.get("owed_after_stop")) is not bool
+        or type(raw.get("reattaches", True)) is not bool
+        or any(
+            type(raw.get(name)) is not str or not raw[name].strip()
+            for name in ("environment_name", "binding_generation_id", "bind_id", "operation_key")
+        )
+    ):
+        raise ValueError("The checkpoint's unsaved bind has an unsupported format.")
+    return copy_durable_json_object(raw, "unsaved bind")
+
+
+def out_of_reach(unsaved: dict[str, Any]) -> bool:
+    """Whether its bind recorded that no other process can reattach to it.
+
+    A key that doesn't say so may still be reached.
+    """
+
+    return unsaved.get("reattaches") is False
+
+
+def files_out_of_reach(
+    status: sessions.SessionStatus, checkpoint: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The key of a failed session whose files only the lost process could reach."""
+
+    unsaved = unsaved_bind_from_checkpoint(checkpoint)
+    if (
+        status is sessions.SessionStatus.FAILED
+        and unsaved is not None
+        and unsaved["owed_after_stop"]
+        and out_of_reach(unsaved)
+    ):
+        return unsaved
+    return None
+
+
+def lost_run_owes_files(status: sessions.SessionStatus, checkpoint: dict[str, Any] | None) -> bool:
+    """Whether a session that has ended owes the files of a run that was lost before its end.
+
+    Files that only the lost process could reach can't be saved. A failed session then owes
+    nothing, as when its own worker ends it. Any other one waits for a person, since what it
+    goes on with would delete them.
+    """
+
+    unsaved = unsaved_bind_from_checkpoint(checkpoint)
+    return (
+        unsaved is not None
+        and unsaved["owed_after_stop"]
+        and not (status is sessions.SessionStatus.FAILED and out_of_reach(unsaved))
+    )
+
+
+def has_unsettled_copy_back(
+    status: sessions.SessionStatus, checkpoint: dict[str, Any] | None
+) -> bool:
+    """Whether an ended session still has a copy-back to make, or the rest of one to finish."""
+
+    return pending_completion_finalization_from_checkpoint(
+        checkpoint
+    ) is not None or lost_run_owes_files(status, checkpoint)
+
+
 def marker_bind_id(marker: dict[str, Any]) -> str:
     """Which bind owes the copy-back of ``marker``.
 
@@ -115,6 +189,7 @@ def checkpoint_with_owed_copy_back(
     """Store ``marker`` in ``checkpoint``. How an earlier copy-back ended says nothing now."""
 
     checkpoint.pop(SETTLED_COPY_BACK_CHECKPOINT_KEY, None)
+    checkpoint.pop(UNSAVED_BIND_CHECKPOINT_KEY, None)
     checkpoint[PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY] = marker
     return checkpoint
 
@@ -166,13 +241,27 @@ def keeps_next_turn_waiting(marker: dict[str, Any] | None) -> bool:
 
 
 async def owed_marker(store: sessions.SessionStore, session_id: str) -> dict[str, Any] | None:
-    """The marker that keeps the next turn of ``session_id`` waiting, if it has one."""
+    """What keeps the next turn of a session that has ended waiting, if anything does.
+
+    That is its marker, or the bind of a lost run, of which recovery makes the marker.
+    """
 
     fields = await store.load_checkpoint_fields(
-        [session_id], [PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY]
+        [session_id],
+        [PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY, UNSAVED_BIND_CHECKPOINT_KEY],
     )
-    marker = pending_completion_finalization_from_checkpoint(fields.get(session_id))
-    return marker if keeps_next_turn_waiting(marker) else None
+    checkpoint = fields.get(session_id)
+    marker = pending_completion_finalization_from_checkpoint(checkpoint)
+    if keeps_next_turn_waiting(marker):
+        return marker
+    unsaved = unsaved_bind_from_checkpoint(checkpoint)
+    if unsaved is None or not unsaved["owed_after_stop"]:
+        return None
+    if out_of_reach(unsaved):
+        session = await store.load(session_id)
+        if session is None or not lost_run_owes_files(session.status, checkpoint):
+            return None
+    return unsaved
 
 
 def require_no_files_owed(
@@ -185,8 +274,9 @@ def require_no_files_owed(
     """
 
     marker = (checkpoint or {}).get(PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY)
-    if marker is not None and keeps_next_turn_waiting(
-        pending_completion_finalization_from_checkpoint(checkpoint)
+    if lost_run_owes_files(status, checkpoint) or (
+        marker is not None
+        and keeps_next_turn_waiting(pending_completion_finalization_from_checkpoint(checkpoint))
     ):
         from cayu.sessions.recovery import SessionOwesFiles
 

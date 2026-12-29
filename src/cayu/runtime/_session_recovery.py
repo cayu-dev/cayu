@@ -553,7 +553,8 @@ class SessionRecovery:
         )
         if saved or session.status in OWED_OUTCOME_STATUSES:
             return saved
-        return await recover_abandoned_execution(
+        epochs: list[int] = []
+        recovered = await recover_abandoned_execution(
             store=self.session_store,
             session=session,
             locally_active=self._session_control.has_active_tasks(session.id),
@@ -562,8 +563,22 @@ class SessionRecovery:
             ),
             settle_model_dispatch=self._settle_abandoned_model_dispatch,
             replays_tool_calls=replays_tool_calls,
-            retain_recovery_run_epoch=retain_recovery_run_epoch,
+            retain_recovery_run_epoch=epochs.append,
         )
+        ended = await self.session_store.load(session.id) if epochs else None
+        if ended is not None and (ended.instance_id, ended.run_epoch) == (
+            session.instance_id,
+            epochs[-1],
+        ):
+            # The run it just ended was lost with its files still in its sandbox.
+            recovered += await self.save_owed_files(
+                ended,
+                participant_context=participant_context,
+                retain_recovery_run_epoch=epochs.append,
+            )
+        if epochs and retain_recovery_run_epoch is not None:
+            retain_recovery_run_epoch(epochs[-1])
+        return recovered
 
     async def save_owed_files(
         self,
@@ -906,7 +921,14 @@ class SessionRecovery:
                 request.session_id,
                 invocation_context=retained_invocation_context,
             )
-        return await self._reap_shared_allocations(reconciled)
+        _deactivate_session_interaction(request.session_id)
+        saved = await self._incomplete_recovery.save_files_of_lost_run(
+            reconciled,
+            reason=request.reason,
+            metadata=request.metadata,
+            before_mutation=before_mutation,
+        )
+        return await self._reap_shared_allocations(saved)
 
     async def settle_released_open_interaction(self, session_id: str) -> Event | None:
         """Fail the interaction a lost run left open, once its session failed for good.
@@ -1111,7 +1133,14 @@ class SessionRecovery:
                     result.session_id,
                     invocation_context=invocation_context,
                 )
-            return await self._reap_shared_allocations(reconciled)
+            _deactivate_session_interaction(result.session_id)
+            saved = await self._incomplete_recovery.save_files_of_lost_run(
+                reconciled,
+                reason=request.reason,
+                metadata=request.metadata,
+                before_mutation=lambda: admit_before_mutation(result.session_id),
+            )
+            return await self._reap_shared_allocations(saved)
 
         async def settle_abandoned_model(
             session: Session, invocation_context: InvocationContext

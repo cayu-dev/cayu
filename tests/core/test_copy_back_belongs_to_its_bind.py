@@ -6,13 +6,14 @@ A static environment keeps its generation in every turn, so each bind has an id 
 import asyncio
 
 import pytest
-from tests.core.late_copy_back_support import MARKER, Gate, Worker
+from tests.core.late_copy_back_support import MARKER, Gate, Worker, forget_the_bind
 from tests.core.test_late_copy_back import SAVED, _files, _recover, backends
 from tests.core.test_late_copy_back import workers as workers
 
 from cayu import SessionStatus
 from cayu.runtime import _failure_ownership
 from cayu.sessions._completion_finalization import copy_back_finished
+from cayu.sessions.checkpoints import UNSAVED_BIND_CHECKPOINT_KEY
 from cayu.sessions.requests import InterruptSessionRequest
 
 SETTLED = "settled_copy_back"
@@ -77,6 +78,8 @@ def test_a_takeover_without_a_marker_does_not_pass_for_a_save(workers, monkeypat
         running = Gate()
         turn = asyncio.create_task(first.resume(while_model_runs=running))
         await asyncio.wait_for(running.reached.wait(), 20)
+        # As a release leaves it that doesn't record its binds.
+        await forget_the_bind(first.store, first.session_id)
         await first.lose_lease()
         second = workers()
         for name in ("process_retains_environment_cleanup", "process_has_active_session"):
@@ -97,6 +100,44 @@ def test_a_takeover_without_a_marker_does_not_pass_for_a_save(workers, monkeypat
         await second.resume(writes="third turn")
         assert await first.app.drain_environment_cleanups(timeout_s=20)
         assert _files(second) == {**SAVED, "next.txt": "third turn"}
+        assert (await first.close()).settled
+        assert (await second.close()).settled
+
+    asyncio.run(asyncio.wait_for(scenario(), 90))
+
+
+@backends
+@pytest.mark.parametrize("kind", ["static", "reattached"])
+def test_a_takeover_saves_the_files_of_the_run_it_ends(workers, monkeypatch, kind):
+    """The worker that lost the session wakes up later. Its files are saved, so it copies none."""
+
+    monkeypatch.setattr(Worker, "kind", kind)
+
+    async def scenario():
+        first = workers()
+        await first.run()
+        settled = (await first.store.load_checkpoint(first.session_id))[SETTLED]
+        running = Gate()
+        turn = asyncio.create_task(first.resume(while_model_runs=running))
+        await asyncio.wait_for(running.reached.wait(), 20)
+        await first.lose_lease()
+        second = workers()
+        for name in ("process_retains_environment_cleanup", "process_has_active_session"):
+            monkeypatch.setattr(_failure_ownership, name, lambda *_, **__: False)
+        while not (second.source / "next.txt").exists():
+            await _recover(second, lease_lost=True)
+            await asyncio.sleep(0.1)
+        checkpoint = await second.store.load_checkpoint(second.session_id)
+        assert MARKER not in checkpoint and UNSAVED_BIND_CHECKPOINT_KEY not in checkpoint
+        assert checkpoint[SETTLED]["copied"] is True
+        assert checkpoint[SETTLED]["bind_id"] != settled["bind_id"]
+        assert _files(second) == {**SAVED, "next.txt": "next turn"}
+
+        (second.source / "next.txt").write_text("edited since")
+        running.opened.set()
+        await asyncio.gather(turn, return_exceptions=True)
+        assert await first.app.drain_environment_cleanups(timeout_s=20)
+        assert _files(second) == {**SAVED, "next.txt": "edited since"}
         assert (await first.close()).settled
         assert (await second.close()).settled
 

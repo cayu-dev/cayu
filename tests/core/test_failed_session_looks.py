@@ -12,10 +12,14 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.core.late_copy_back_support import Worker
 from tests.core.test_close_below_finished_children import _below, _cleaned
 from tests.core.test_close_leaves_forks_alone import MESSAGES, _in_world, _World
 from tests.core.test_delete_a_session_that_waits_on_a_subagent import _below as _subagent_of
 from tests.core.test_delete_a_session_that_waits_on_a_subagent import _waits
+from tests.core.test_files_of_a_lost_run import LOST, _files, _lose, _owes, equip
+from tests.core.test_files_of_a_lost_run import tasks as lost_run_tasks  # noqa: F401
+from tests.core.test_late_copy_back import workers as workers
 
 from cayu import EventType, RunRequest, SessionStatus
 from cayu.runtime import _failed_session_debts, _session_abandonment
@@ -363,6 +367,72 @@ def test_held_calls_that_are_not_withdrawn_are_owed_without_a_close(request, sql
         assert _failed_session_debts.owes_by_checkpoint(session, checkpoint) is False
 
     _in_world(scenario, "memory", request, sqlite_resources)
+
+
+@pytest.mark.parametrize(
+    ("after_stop", "reach", "owed"),
+    [
+        (True, {}, True),
+        (True, {"reattaches": True}, True),
+        # Nothing is owed, but its history has to say so.
+        (True, {"reattaches": False}, None),
+        (False, {"reattaches": True}, False),
+    ],
+)
+def test_files_of_a_lost_run_are_owed_without_a_close(
+    after_stop, reach, owed, request, sqlite_resources
+):
+    unsaved = {
+        "version": 1,
+        "environment_name": "sync",
+        "binding_generation_id": "generation",
+        "bind_id": "bind",
+        "operation_key": "operation",
+        "owed_after_stop": after_stop,
+        **reach,
+    }
+
+    async def scenario(world):
+        await _fails(world, "source")
+        session = await world.store.load("source")
+        assert _failed_session_debts.owes_by_checkpoint(session, {"unsaved_bind": unsaved}) is owed
+
+    _in_world(scenario, "memory", request, sqlite_resources)
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+@pytest.mark.parametrize("sweep", [_reconciles, _recovers])
+def test_a_sweep_that_cannot_reach_the_files_leaves_them_to_one_that_can(
+    workers, sweep, monkeypatch
+):
+    """Nothing in the session changes between the two."""
+
+    async def scenario():
+        await _lose(workers, "model").close()
+        with monkeypatch.context() as patch:
+            patch.setattr(Worker, "register_sandbox", lambda self: None)
+            elsewhere = equip(workers(), "model")
+        async with asyncio.timeout(60):
+            while (
+                await elsewhere.store._inspect_session_execution_owner(elsewhere.session_id)
+            ).state != "owner_lost":
+                await asyncio.sleep(0.1)
+        await elsewhere.app.close_session(elsewhere.session_id, reason="No longer needed.")
+        for _ in range(2):
+            await sweep(elsewhere)
+        checkpoint = await elsewhere.store.load_checkpoint(elsewhere.session_id)
+        assert {"abandoned_session", "unsaved_bind"} <= checkpoint.keys()
+        assert "pending_completion_finalization" not in checkpoint
+        assert _files(elsewhere) == {"kept.txt": "kept"}
+        await elsewhere.close()
+
+        worker = equip(workers(), "model")
+        await _recovers(worker)
+        assert _files(worker) == LOST
+        assert not await _owes(worker)
+        await worker.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 240))
 
 
 def test_a_store_without_looks_lists_as_before(monkeypatch, request, sqlite_resources):

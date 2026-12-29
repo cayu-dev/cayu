@@ -34,7 +34,11 @@ from cayu.exceptions import EnvironmentInUse
 from cayu.runtime._environment_allocation import environment_allocation_parent_session_id
 from cayu.runtime._environment_lifecycle import _PENDING_ALLOCATION_DISPOSAL_KEY
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
-from cayu.sessions._completion_finalization import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+from cayu.sessions._completion_finalization import (
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    lost_run_owes_files,
+    unsaved_bind_from_checkpoint,
+)
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.queries import SessionQuery
 from cayu.sessions.records import Session, SessionStatus
@@ -201,11 +205,17 @@ def _checkpoint_owes_environment_cleanup(
 async def _session_owes_environment_cleanup(
     app: CayuApp, session: Session, environment_name: str
 ) -> bool:
-    if _checkpoint_owes_environment_cleanup(
-        await app.session_store.load_checkpoint(session.id), environment_name
-    ):
+    checkpoint = await app.session_store.load_checkpoint(session.id)
+    if _checkpoint_owes_environment_cleanup(checkpoint, environment_name):
         return True
     try:
+        unsaved = unsaved_bind_from_checkpoint(checkpoint)
+        if (
+            unsaved is not None
+            and unsaved["environment_name"] == environment_name
+            and lost_run_owes_files(session.status, checkpoint)
+        ):
+            return True
         pending = await app._environment_lifecycle.pending_allocation_names(session)
     except ValueError:
         return True  # State the lifecycle cannot read cannot be shown to be clean.

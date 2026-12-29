@@ -1506,10 +1506,12 @@ def test_empty_queue_checkpoint_publication_retains_epoch_and_rejects_pending(
                 checkpoint_mutation=checkpoint_mutation,
             )
             installed = await store.load_checkpoint(session_id)
+            # The marker takes the place of the bind that nobody had saved yet.
             assert installed == {
-                **checkpoint,
+                **{key: value for key, value in checkpoint.items() if key != "unsaved_bind"},
                 marker_key: checkpoint_mutation["operations"][0]["value"],
             }
+            assert "unsaved_bind" in checkpoint
             assert updated.run_epoch == before.run_epoch
             with pytest.raises(SessionRuntimePublicationConflict):
                 await original(

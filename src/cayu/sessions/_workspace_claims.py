@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from cayu.sessions._completion_finalization import (
+    COPY_BACK_ENDED_KEY,
+    lost_run_owes_files,
+    pending_completion_finalization_from_checkpoint,
+    unsaved_bind_from_checkpoint,
+)
 from cayu.sessions._process_liveness import ProcessIdentity
+from cayu.sessions.records import SessionStatus
+
+
+def session_owes_files(status: SessionStatus, checkpoint: dict[str, Any] | None) -> bool:
+    """Whether the files of a session's own bind may still have to be copied back.
+
+    The stores ask the same in the write that releases a claim (``storage/_workspace_claims``).
+    A marker says so, unless it is only kept to fail a task. Without one, so does the record of
+    a bind that nobody has saved: while its run may go on, and after a run that didn't complete
+    if somebody can still save its files. A completed run has saved them.
+    """
+
+    marker = pending_completion_finalization_from_checkpoint(checkpoint)
+    if marker is not None and COPY_BACK_ENDED_KEY not in marker:
+        return True
+    if status in (SessionStatus.FAILED, SessionStatus.INTERRUPTED):
+        return lost_run_owes_files(status, checkpoint)
+    return (
+        status is not SessionStatus.COMPLETED
+        and unsaved_bind_from_checkpoint(checkpoint) is not None
+    )
 
 
 class WorkspaceClaim(BaseModel):

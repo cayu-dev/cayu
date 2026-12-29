@@ -6,6 +6,7 @@ Its files are copied back and its environment is let go by whoever finds the fai
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -25,12 +26,14 @@ from cayu.environments import (
 from cayu.evals import ScriptedModelProvider
 from cayu.observability.events import EventSink
 from cayu.providers import ModelStreamEvent
-from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.runtime import ExecutionProfileBehaviorIdentity, _sandbox_discard
+from cayu.runtime._failed_session_debts import FAILED_SESSION_RULES
 from cayu.runtime._session_outcome_publication import SessionOutcomePublication
 from cayu.sessions import (
     EventQuery,
     InterruptSessionRequest,
     SessionExecutionConfig,
+    SessionQuery,
     SessionStatus,
 )
 from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
@@ -171,6 +174,13 @@ async def _settled(app: CayuApp) -> None:
         assert (await app.task_store.load_task("task")).status is TaskStatus.FAILED
 
 
+async def _said_to_be_lost(app: CayuApp) -> int:
+    said = await app.session_store.query_events(
+        EventQuery(session_id=SESSION, event_types=(EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED,))
+    )
+    return sum("may be lost" in record.event.payload["error"] for record in said)
+
+
 def _lose(root: Path, kind: str, point: str) -> None:
     script = (
         "import asyncio,sys; from pathlib import Path; "
@@ -200,10 +210,43 @@ def test_a_lost_failed_run_ends_when_nothing_can_reattach(tmp_path, kind, point)
         for _ in range(2):
             await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
             await _settled(app)
+        # The history says it once, for whoever reads it.
+        assert await _said_to_be_lost(app) == 1
         await app.session_store.close()
 
     asyncio.run(recover())
     assert (tmp_path / "source" / "result.txt").read_bytes() == b"original"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX SIGKILL")
+def test_a_later_sweep_says_what_a_lost_recovery_could_not(tmp_path, monkeypatch) -> None:
+    kind, point = NOT_REATTACHED[0]
+    _lose(tmp_path, kind, point)
+
+    async def lost(*_):
+        raise RuntimeError("lost before it said so")
+
+    async def recover() -> None:
+        app = _app(tmp_path, kind, _At(None, _die), [])
+        await asyncio.sleep(2.2)
+        with monkeypatch.context() as patch, contextlib.suppress(RuntimeError):
+            patch.setattr(_sandbox_discard, "with_files_out_of_reach", lost)
+            await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        await _settled(app)
+        assert await _said_to_be_lost(app) == 0
+
+        [said] = await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        assert "may be lost" in said.message
+        assert await app.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+        assert await _said_to_be_lost(app) == 1
+        # Nothing is left to look at.
+        page = await app.session_store._look_at_failed_sessions(
+            SessionQuery(status=SessionStatus.FAILED), rules=FAILED_SESSION_RULES
+        )
+        assert page is not None and not page.sessions
+        await app.session_store.close()
+
+    asyncio.run(recover())
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX SIGKILL")
@@ -218,6 +261,7 @@ def test_a_run_lost_after_its_copy_back_ends_once(tmp_path, kind, point) -> None
         for _ in range(2):
             await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
             await _settled(app)
+        assert await _said_to_be_lost(app) == 0
         await app.session_store.close()
 
     asyncio.run(recover())

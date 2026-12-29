@@ -37,7 +37,10 @@ from cayu.runtime._execution_profile_continuation import _execution_profile_deci
 from cayu.runtime._session_checkpoint_admission import _reject_unresumable_session_checkpoint
 from cayu.runtime._session_run.profile_replay import _validate_replayed_profile_decision
 from cayu.runtime.execution_profiles import ExecutionProfilePolicy
-from cayu.sessions._completion_finalization import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+from cayu.sessions._completion_finalization import (
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    lost_run_owes_files,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     execution_profile_from_session_metadata,
@@ -341,6 +344,7 @@ class _StandingDeployment(ExecutionProfilePolicy):
                 )
             )
             or unsettled_owed_decision(checkpoint) is not None
+            or lost_run_owes_files(session.status, checkpoint)
             or any(
                 key in (checkpoint or {})
                 for key in (

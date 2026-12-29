@@ -4,7 +4,7 @@ import asyncio
 import logging
 
 import pytest
-from tests.core.late_copy_back_support import MARKER, Gate
+from tests.core.late_copy_back_support import MARKER, Gate, forget_the_bind
 from tests.core.test_late_copy_back import (
     _after_a_failed_recovery,
     _edit,
@@ -34,11 +34,13 @@ async def _waits_for_staging(worker, task):
         await asyncio.sleep(0.01)
 
 
-async def _lose_run_before_a_marker(workers):
+async def _lose_run_before_a_marker(workers, *, bind_recorded=False):
     """The first worker loses its lease while the model runs, and another one recovers."""
     first, held = workers(), Gate()
     run = asyncio.create_task(first.run(while_model_runs=held))
     await asyncio.wait_for(held.reached.wait(), 30)
+    if not bind_recorded:
+        await forget_the_bind(first.store, first.session_id)
     renew = first.store._renew_session_execution
     await first.lose_lease()
     second = workers()
@@ -170,6 +172,27 @@ def test_unsaved_files_are_let_go_after_a_turn_on_another_worker(workers, caplog
         assert "went on without" in caplog.text
         assert (await first.close()).settled
         await second.close()
+
+    asyncio.run(scenario())
+
+
+@backends
+@pytest.mark.parametrize("next_turn_on", ["the first worker", "another worker", None])
+def test_files_that_a_recovery_saved_are_not_copied_again(workers, next_turn_on):
+    """The same loss, when the bind was recorded. The first worker's copy is older by then."""
+
+    async def scenario():
+        first, second = await _lose_run_before_a_marker(workers, bind_recorded=True)
+        assert _files(second) == SAVED
+        _edit(second)
+        if next_turn_on == "another worker":
+            assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert await first.app.drain_environment_cleanups(timeout_s=20)
+        if next_turn_on == "the first worker":
+            assert (await first.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == (EDITED if next_turn_on is None else NEXT)
+        assert (await first.close()).settled
+        assert (await second.close()).settled
 
     asyncio.run(scenario())
 

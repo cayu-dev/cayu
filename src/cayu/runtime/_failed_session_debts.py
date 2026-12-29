@@ -12,7 +12,11 @@ from typing import Any
 from cayu.runtime._held_tool_call_stop import TAKEN_CHECKPOINT_KEY
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
 from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
-from cayu.sessions._completion_finalization import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+from cayu.sessions._completion_finalization import (
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    files_out_of_reach,
+    lost_run_owes_files,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_is_released,
@@ -27,7 +31,7 @@ from cayu.sessions.store import SessionStore
 
 #: The number of these rules. Raise it with every new kind of debt and every key that moves to
 #: ``DEBT_CHECKPOINT_KEYS``: the sweeps then look once more at each failed session.
-FAILED_SESSION_RULES = 2
+FAILED_SESSION_RULES = 3
 
 # Every key the runtime keeps in a session's checkpoint is in one of the next two sets.
 # What a sweep over failed sessions finishes, or reads to tell whether there is something.
@@ -41,6 +45,7 @@ DEBT_CHECKPOINT_KEYS = frozenset(
         "invocation_terminal_decision",
         "pending_completion_finalization",
         "settled_invocation_terminal_decision",
+        "unsaved_bind",
     }
 )
 # What no sweep over failed sessions acts on. Another sweep, a person or the session's next
@@ -130,6 +135,8 @@ def owes_by_checkpoint(session: Session, checkpoint: dict[str, Any] | None) -> b
         or _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY in checkpoint
         # Somebody may still be asked about them, whether the session was closed or failed.
         or TAKEN_CHECKPOINT_KEY in checkpoint
+        # Its files are still in a sandbox that may not be registered here.
+        or lost_run_owes_files(session.status, checkpoint)
     ):
         return True
     profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
@@ -138,7 +145,11 @@ def owes_by_checkpoint(session: Session, checkpoint: dict[str, Any] | None) -> b
     ):
         # Its run still ends, or was lost before it let go of the session.
         return True
-    if ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint:
+    if (
+        ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint
+        # Nothing can save them, but its history may not say so yet.
+        or files_out_of_reach(session.status, checkpoint) is not None
+    ):
         return None
     settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
     # The failure of a linked task can leave its environment to clean up.

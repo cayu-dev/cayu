@@ -18,6 +18,7 @@ from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
 from cayu.runners import LocalRunner
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.sessions.checkpoints import UNSAVED_BIND_CHECKPOINT_KEY
 from cayu.sessions.execution import SessionExecutionConfig
 from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest
 from cayu.storage.sqlite import SQLiteSessionStore
@@ -33,6 +34,16 @@ def open_store(location):
     from cayu.storage.migrations import SchemaMode
 
     return PostgresSessionStore(location, schema_mode=SchemaMode.MIGRATE)
+
+
+async def forget_the_bind(store, session_id):
+    """Leave the session as a release does that doesn't record its binds."""
+
+    def forget(_session, checkpoint):
+        assert UNSAVED_BIND_CHECKPOINT_KEY in checkpoint
+        return {k: v for k, v in checkpoint.items() if k != UNSAVED_BIND_CHECKPOINT_KEY}
+
+    await store.transform_checkpoint(session_id, forget)
 
 
 class Gate:

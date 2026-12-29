@@ -63,6 +63,8 @@ class CopyBackClaim:
 
     # Whether a marker was stored for this copy-back, which removed any record before it.
     recorded: bool = False
+    # The bind that the checkpoint names until then, so that a lost worker's files are found.
+    unsaved_bind: str | None = None
     # It was made or given up by somebody else, so nothing of it is left to record or clear.
     settled: bool = False
     # The last attempt was refused because nothing showed whether it is still owed.

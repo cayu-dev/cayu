@@ -156,6 +156,7 @@ from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
 from cayu.sessions._completion_finalization import (
     keeps_next_turn_waiting,
+    lost_run_owes_files,
     pending_completion_finalization_from_checkpoint,
 )
 from cayu.sessions._execution_profile_checkpoint import (
@@ -176,6 +177,7 @@ from cayu.sessions._fork_simulation import (
     fork_stand_in_tools,
 )
 from cayu.sessions._model_failover import ModelFailoverPolicy, ModelTarget
+from cayu.sessions._paired_writes import OWED_OUTCOME_STATUSES
 from cayu.sessions._run_identity import (
     RUN_LINEAGE_METADATA_KEY,
     run_lineage_for_creation,
@@ -345,8 +347,12 @@ def _validate_fork_source_checkpoint_state(
         )
     require_no_pending_wake(source_checkpoint)
     # A cursor fork is the way to go on beside a session that owes files. It takes none of them.
-    if not cursor_fork and keeps_next_turn_waiting(
-        pending_completion_finalization_from_checkpoint(source_checkpoint)
+    if not cursor_fork and (
+        keeps_next_turn_waiting(pending_completion_finalization_from_checkpoint(source_checkpoint))
+        or (
+            current_source.status in OWED_OUTCOME_STATUSES
+            and lost_run_owes_files(current_source.status, source_checkpoint)
+        )
     ):
         raise _fork_refused(
             ForkRefusalReason.SOURCE_NEEDS_RECOVERY,

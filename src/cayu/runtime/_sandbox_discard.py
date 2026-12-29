@@ -52,14 +52,17 @@ from cayu.runtime._environment_allocation import (
 from cayu.runtime._environment_allocation_records import load_allocation_event
 from cayu.runtime._failure_ownership import live_failure_owner, recovering_now
 from cayu.runtime._owed_copy_back import still_has_files_to_copy
-from cayu.runtime._stopped_turn_copy_back import latest_binding_event
+from cayu.runtime._stopped_turn_copy_back import copy_back_is_done, latest_binding_event
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
     DISCARD_KEY,
     DISCARDED_TURN_KEY,
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    files_out_of_reach,
+    lost_run_owes_files,
     marker_bind_id,
     pending_completion_finalization_from_checkpoint,
+    unsaved_bind_from_checkpoint,
 )
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
@@ -78,10 +81,12 @@ if TYPE_CHECKING:
     from cayu.runtime._invocation_lifecycle import InvocationContext
     from cayu.runtime._session_recovery import SessionRecovery
     from cayu.sessions.records import CheckpointTransform
+    from cayu.sessions.store import SessionStore
 
 logger = logging.getLogger(__name__)
 
 _DISCARDED = "SandboxDiscarded"
+_OUT_OF_REACH = "WorkspaceOutOfReach"
 
 
 @dataclass
@@ -233,6 +238,19 @@ async def require_something_to_discard(
             None if active is None else active.interaction_id,
             marker.get("bind_id"),
         )
+    unsaved = unsaved_bind_from_checkpoint(checkpoint)
+    if (
+        marker is None
+        and unsaved is not None
+        and lost_run_owes_files(session.status, checkpoint)
+        and session.status in (SessionStatus.INTERRUPTED, SessionStatus.FAILED)
+    ):
+        active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        return OwedFiles(
+            unsaved["binding_generation_id"],
+            None if active is None else active.interaction_id,
+            unsaved["bind_id"],
+        )
     if marker is not None:
         raise SessionStatusConflict(
             "The session's files are settled, and only the cleanup of its last turn is left; "
@@ -287,10 +305,13 @@ async def left_behind(
     )
     if (
         latest is None
-        or latest.type
-        not in (
-            EventType.ENVIRONMENT_BINDING_COMPLETED,
-            EventType.ENVIRONMENT_BINDING_FINALIZE_STARTED,
+        or (
+            latest.type
+            not in (
+                EventType.ENVIRONMENT_BINDING_COMPLETED,
+                EventType.ENVIRONMENT_BINDING_FINALIZE_STARTED,
+            )
+            and latest.payload.get("error_type") != _OUT_OF_REACH
         )
         or "factory_allocation_action" in latest.payload
     ):
@@ -346,6 +367,99 @@ async def with_left_behind(
             )
         }
     )
+
+
+async def _released_by_its_finalization(
+    store: SessionStore, session_id: str, unsaved: dict[str, Any]
+) -> bool:
+    """Whether the lost run finalized its binding, and only the record of that is missing.
+
+    A binding is released right after its files were copied back, and before that is recorded.
+    """
+
+    latest = await store.query_events(
+        EventQuery(
+            session_id=session_id,
+            environment_name=unsaved["environment_name"],
+            event_types=(EventType.ENVIRONMENT_LIFECYCLE_TRANSITION,),
+            order_by=EventOrder.SEQUENCE_DESC,
+            limit=1,
+        )
+    )
+    if not latest:
+        return False
+    payload = latest[0].event.payload
+    return (
+        payload.get("binding_generation_id") == unsaved["binding_generation_id"]
+        and payload.get("ownership") == "binding"
+        and payload.get("outcome") == "released"
+    )
+
+
+async def with_files_out_of_reach(
+    lifecycle: EnvironmentLifecycle,
+    writer: RuntimeEventWriter,
+    result: IncompleteSessionRecoveryResult,
+) -> IncompleteSessionRecoveryResult:
+    """``result``, and once an event, saying that a failed run's files may be lost.
+
+    Its bind recorded that only its own process could reach them, so nothing is owed that
+    somebody could settle.
+    """
+
+    if result.status is not SessionStatus.FAILED:
+        return result
+    store = lifecycle._session_store
+    session = await store.load(result.session_id)
+    if session is None or session.status is not SessionStatus.FAILED:
+        return result
+    checkpoint = await store.load_checkpoint(session.id)
+    unsaved = files_out_of_reach(session.status, checkpoint)
+    active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if (
+        unsaved is None
+        or active is None
+        or pending_completion_finalization_from_checkpoint(checkpoint) is not None
+        or await live_failure_owner(
+            store, session, environment_lifecycle=lifecycle, exclude_current_control_task=True
+        )
+        or await copy_back_is_done(store, session.id, unsaved)
+        or await _released_by_its_finalization(store, session.id, unsaved)
+    ):
+        return result
+    name, generation = unsaved["environment_name"], unsaved["binding_generation_id"]
+    said = (
+        "Nothing shows that the files of the lost run were copied back, and only its own "
+        f"process could reach them in environment {name!r}. What it changed may be lost."
+    )
+    identity = f"cayu:files-out-of-reach\0{session.instance_id}\0{unsaved['bind_id']}"
+    event = event_with_runtime_payload_authority(
+        event_with_execution_profile_authority(
+            event_with_runtime_generated_id(
+                Event(
+                    id=str(uuid5(NAMESPACE_URL, identity)),
+                    type=EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED,
+                    session_id=session.id,
+                    agent_name=session.agent_name,
+                    environment_name=name,
+                    payload={
+                        "binding_generation_id": generation,
+                        "outcome": "failed",
+                        "error_type": _OUT_OF_REACH,
+                        "error": said,
+                    },
+                )
+            ),
+            active.profile,
+        ),
+        "binding_generation_id",
+    )
+    if not await writer.is_persisted(event):
+        logger.warning("Session %s: %s", session.id, said)
+        event = await writer.persist(event)
+        await writer.fan_out_persisted([event])
+        result = result.model_copy(update={"events": (*result.events, event)})
+    return result.model_copy(update={"message": f"{result.message} {said}"})
 
 
 async def left_behind_marker(
@@ -466,7 +580,9 @@ async def settled_by_recovery(
         return with_way_on(result, checkpoint, recovered_first=True)
     if discard_is_unfinished(checkpoint):
         answer = f"{_GIVEN_UP_ALREADY} The next recovery removes the sandbox."
-    elif pending_completion_finalization_from_checkpoint(checkpoint) is not None:
+    elif pending_completion_finalization_from_checkpoint(
+        checkpoint
+    ) is not None or lost_run_owes_files(session.status, checkpoint):
         answer = (
             "Nothing was given up: recovery didn't get to try to copy the files back. Ask "
             f"again. {_WITHOUT_ANOTHER_TRY}"

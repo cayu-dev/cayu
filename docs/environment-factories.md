@@ -2451,7 +2451,8 @@ The contract:
 - **Crash leftovers.** `recover_incomplete_session` calls
   `EnvironmentFactory.release_deferred_materialization(request)` with the
   session's allocation reconnect metadata, unless completion finalization is
-  pending (that resource still holds output to publish). The factory removes a
+  pending (that resource still holds output to publish), which it also is after a
+  crash of a run whose binding copies back. The factory removes a
   resource a crashed run created for that allocation, and the recovery result
   reports `reaped_allocation`. The session keeps its allocation and materializes a
   fresh resource on its next use. Validate only the metadata's shape and the
@@ -2573,8 +2574,10 @@ session that can still be resumed or recovered holds that session's workspace:
 - A durable store keeps the records, and its sessions may still be resumed. A
   container whose session is terminal but whose release is still pending is
   released by `CayuApp.recover_incomplete_sessions` (or `cayu recovery`)
-  through those records; a container whose session is still recoverable (for
-  example one killed mid-tool, with an effect to reconcile) is kept.
+  through those records; a container whose session is still recoverable is kept
+  until recovery has copied its workspace back, also when a lost tool call has
+  still to be reconciled. What was in it outside the workspace goes with it:
+  installed packages, `/tmp` and running processes.
 - A killed process runs no exit hook. For a process-local store, every
   factory request, creation and reconnect alike, carries
   `EnvironmentFactoryRequest.process_local_owner`, a token naming the kernel
@@ -3037,10 +3040,25 @@ What becomes of kept files depends on whether the session still records that a c
   session's next turn in this process, once it may start, copies them back before it binds, and
   after the process has ended `CayuApp.recover_incomplete_session(...)` copies them back, as long as the sandbox still
   exists.
-- It doesn't, because the worker lost the session before its run had ended. Cayu won't copy these
-  files back, in this process or a later one. To keep them, copy them out by hand (`cp`, or
-  `docker cp` from the container) before the session goes on. To drop them, do nothing. Once the
+- It doesn't, because another worker has settled it, or because nothing was recorded. Cayu won't
+  copy these files back, in this process or a later one. To keep them, copy them out by hand (`cp`,
+  or `docker cp` from the container) before the session goes on. To drop them, do nothing. Once the
   session has had another turn, the worker lets go of them, with a warning that says so.
+
+A binding that copies back is recorded in the session's checkpoint as soon as it is bound, so the
+files of a worker that is killed in the middle of its run aren't lost with it. Recovery ends such a
+run and then copies its files back, also when the run was waiting for an approval, an answer or a
+wake. If that recovery is itself lost before it has copied them, `reconcile_orphaned_sessions` copies
+them back. A run that recovery completes from its records goes on in the sandbox it had. What applies to
+each binding:
+
+| Binding | Files of a run whose worker was killed |
+| --- | --- |
+| `SyncBinding` with a fixed target, `sync_back="always"` | Recovery copies them back. |
+| Docker coding, also with deferred materialization | Recovery reconnects to the container and copies them back. Then it removes the container, as at the end of any run. |
+| A factory without reconnect metadata, or a brokered sandbox | Recovery can't reach them. An interrupted run owes them until a person copies them out and gives them up with `discard-sandbox`. A failed run ends, and an `environment.binding.finalize_failed` event with `error_type: "WorkspaceOutOfReach"` says that they may be lost. |
+| `sync_back="on_success"` | Not copied back, as for any run that didn't complete. |
+| `sync_back="never"`, native, Git worktree and shared bindings | Nothing is copied back, so nothing is recorded. |
 
 Letting go doesn't delete files by itself. A target directory keeps them until a session uses it
 again, and a binding with a fixed target can be used again right away. A Docker coding container

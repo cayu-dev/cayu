@@ -414,8 +414,8 @@ The first attempt has the id you gave, the next ones `ID~attempt-2`,
 - It was rolled over (`cayu guide long-running`): it is returned, and the work goes on in the
   successor. A session that another attempt followed can't be rolled over.
 - An environment factory made a sandbox for it and nothing records that the sandbox was
-  removed: it is returned, not tried again, because the sandbox could be left behind. An
-  interrupted run keeps its Docker container for a resume, for example. Cayu has no such
+  removed: it is returned, not tried again, because the sandbox could be left behind. A
+  run whose files can't be copied back keeps its Docker container, for example. Cayu has no such
   record for a sandbox that several sessions share, a brokered one, or one from a factory
   without recoverable allocation, so those attempts are always returned, also when that
   factory failed: it may have made one first. A factory that implements `allocation_scope`

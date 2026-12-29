@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.core.late_copy_back_support import MARKER, Gate, Worker
+from tests.core.late_copy_back_support import MARKER, Gate, Worker, forget_the_bind
 
 import cayu.environments.bindings as bindings
 from cayu import EventType, Message, RunRequest, SessionStatus
@@ -160,9 +160,10 @@ def test_files_nobody_saved_are_kept_and_reported_at_shutdown(workers, caplog):
         first, held = workers(), Gate()
         run = asyncio.create_task(first.run(while_model_runs=held))
         await asyncio.wait_for(held.reached.wait(), 30)
+        # Nothing says that a copy-back is owed, so the recovery saves nothing.
+        await forget_the_bind(first.store, first.session_id)
         await first.lose_lease()
         second = workers()
-        # No copy-back was owed yet, so this recovery saves nothing.
         recovered = await _recover(second, lease_lost=True)
         assert recovered.status is SessionStatus.INTERRUPTED
         _edit(second)

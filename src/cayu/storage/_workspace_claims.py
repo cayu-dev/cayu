@@ -10,7 +10,7 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
-from cayu.sessions._workspace_claims import WorkspaceClaim
+from cayu.sessions._workspace_claims import WorkspaceClaim, session_owes_files
 
 WORKSPACE_CLAIMS_REVISION = 190
 
@@ -38,16 +38,28 @@ CREATE TABLE IF NOT EXISTS cayu_workspace_claim_places (
 POSTGRES_WORKSPACE_CLAIMS_DDL = _TABLES
 SQLITE_WORKSPACE_CLAIMS_DDL = ";\n".join(_TABLES) + ";\n"
 
-# A marker says that files are still owed, unless it is only kept to fail a task.
+# ``session_owes_files``, for the write that releases a claim.
 _SQLITE_OWES_FILES = (
-    "EXISTS (SELECT 1 FROM cayu_checkpoints c WHERE c.session_id = cayu_workspace_claims.session_id "
-    "AND json_extract(c.state_json, '$.pending_completion_finalization') IS NOT NULL "
-    "AND json_extract(c.state_json, '$.pending_completion_finalization.copy_back_ended') IS NULL)"
+    "EXISTS (SELECT 1 FROM cayu_checkpoints c JOIN cayu_sessions s ON s.id = c.session_id "
+    "WHERE c.session_id = cayu_workspace_claims.session_id AND ("
+    "(json_extract(c.state_json, '$.pending_completion_finalization') IS NOT NULL "
+    "AND json_extract(c.state_json, '$.pending_completion_finalization.copy_back_ended') IS NULL) "
+    "OR (json_extract(c.state_json, '$.unsaved_bind') IS NOT NULL AND s.status <> 'completed' "
+    "AND (s.status NOT IN ('failed', 'interrupted') "
+    "OR (json_extract(c.state_json, '$.unsaved_bind.owed_after_stop') "
+    "AND (s.status = 'interrupted' "
+    "OR COALESCE(json_extract(c.state_json, '$.unsaved_bind.reattaches'), 1)))))))"
 )
 _POSTGRES_OWES_FILES = (
-    "EXISTS (SELECT 1 FROM cayu_checkpoints c WHERE c.session_id = cayu_workspace_claims.session_id "
-    "AND c.state->'pending_completion_finalization' IS NOT NULL "
-    "AND c.state->'pending_completion_finalization'->'copy_back_ended' IS NULL)"
+    "EXISTS (SELECT 1 FROM cayu_checkpoints c JOIN cayu_sessions s ON s.id = c.session_id "
+    "WHERE c.session_id = cayu_workspace_claims.session_id AND ("
+    "(c.state->'pending_completion_finalization' IS NOT NULL "
+    "AND c.state->'pending_completion_finalization'->'copy_back_ended' IS NULL) "
+    "OR (c.state->'unsaved_bind' IS NOT NULL AND s.status <> 'completed' "
+    "AND (s.status NOT IN ('failed', 'interrupted') "
+    "OR ((c.state->'unsaved_bind'->>'owed_after_stop')::boolean "
+    "AND (s.status = 'interrupted' "
+    "OR COALESCE((c.state->'unsaved_bind'->>'reattaches')::boolean, true)))))))"
 )
 
 
@@ -118,12 +130,11 @@ class MemoryWorkspaceClaimsMixin:
                 if claim is None or claim.taking != ended.taking:
                     released.add(ended.claim_id)
                     continue
-                if unless_files_are_owed:
-                    marker = (self._checkpoints.get(claim.session_id) or {}).get(
-                        "pending_completion_finalization"
-                    )
-                    if marker is not None and marker.get("copy_back_ended") is None:
-                        continue
+                if unless_files_are_owed and session_owes_files(
+                    self._sessions[claim.session_id].status,
+                    self._checkpoints.get(claim.session_id),
+                ):
+                    continue
                 del self._workspace_claims[claim.claim_id]
                 released.add(claim.claim_id)
             return frozenset(released)

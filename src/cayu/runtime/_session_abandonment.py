@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5
 
@@ -52,6 +53,10 @@ from cayu.sessions._abandonment_checkpoint import (
 )
 from cayu.sessions._completion_finalization import (
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    files_out_of_reach,
+    lost_run_owes_files,
+    out_of_reach,
+    unsaved_bind_from_checkpoint,
 )
 from cayu.sessions._decided_approvals import DecidedApproval, decided_approval
 from cayu.sessions._execution_profile_checkpoint import (
@@ -611,10 +616,17 @@ def _submissions_are_settled(value: Any) -> bool:
     )
 
 
+def _saves_nothing_after_a_stop(value: Any) -> bool:
+    """Whether a lost run's binding copies nothing back for a run that didn't complete."""
+
+    return type(value) is dict and value.get("owed_after_stop") is False
+
+
 # At rest or not by what the record says.
 _AT_REST_WHEN: dict[str, Callable[[Any], bool]] = {
     "durable_subagent_submissions": _submissions_are_settled,
     "session_operations": _no_operation_is_active,
+    "unsaved_bind": _saves_nothing_after_a_stop,
     "workspace_checkpoints": _workspace_revisions_are_durable,
 }
 # Work: somebody may still answer, stop, publish, settle or continue something. ``held_work``
@@ -1243,7 +1255,7 @@ class SessionAbandonment:
         unknown_model = [] if record is None else _unknown_model_calls(record)
         call = None if record is None else record.get("model_call")
         outcome = None if call is None else _model_call_outcome(call)
-        return IncompleteSessionRecoveryResult(
+        ended = IncompleteSessionRecoveryResult(
             session_id=session.id,
             previous_status=session.status,
             status=abandoned.status,
@@ -1296,6 +1308,7 @@ class SessionAbandonment:
                 )
             ),
         )
+        return await self._incomplete_recovery.with_files_out_of_reach(ended)
 
     async def close(
         self,
@@ -2274,7 +2287,8 @@ class SessionAbandonment:
         before it published what their decision owes (``recover_committed_outcomes``).
         Interrupted sessions from the last seven days with a validated pending
         interruption marker also finish through the existing recovery owner, and so do
-        interrupted or failed ones whose sandbox a person had begun to discard.
+        interrupted or failed ones whose sandbox a person had begun to discard, or whose
+        files a recovery had still to copy back when it was lost itself.
         One session's failure is reported, not raised, so it can't hold up the rest.
         A lost run whose execution profile changed with at least one changed
         component stored as opaque (``PROCESS_LOCAL``) is abandoned and finished
@@ -2328,6 +2342,7 @@ class SessionAbandonment:
                             session,
                             inactive_for_seconds=0 if fast_only else inactive_for_seconds,
                             fast_only=fast_only,
+                            unsaved_for_seconds=inactive_for_seconds,
                         )
                         if result is not None:
                             attempted.add(identity)
@@ -2345,7 +2360,9 @@ class SessionAbandonment:
                     cursor = page.next_cursor
         # A committed abandonment is already terminal; publishing its missing
         # evidence cannot take over a conversation and must not wait for grace.
-        results.extend(await self._finish_unfinished_failures())
+        results.extend(
+            await self._finish_unfinished_failures(unsaved_for_seconds=inactive_for_seconds)
+        )
         results.extend(
             await self._incomplete_recovery.recover_committed_outcomes(
                 inactive_for_seconds=inactive_for_seconds,
@@ -2530,7 +2547,9 @@ class SessionAbandonment:
                     continue
             return read
 
-    async def _finish_unfinished_failures(self) -> list[IncompleteSessionRecoveryResult]:
+    async def _finish_unfinished_failures(
+        self, *, unsaved_for_seconds: int
+    ) -> list[IncompleteSessionRecoveryResult]:
         """Finish exact failed outcomes whose process stopped before final release.
 
         An abandonment commits ``failed`` before it publishes ``session.failed`` and
@@ -2545,12 +2564,12 @@ class SessionAbandonment:
 
         return await self._sweep_failed(
             SessionQuery(inactive_for_seconds=0, order_by=SessionOrder.UPDATED_AT_DESC),
-            self._finish_unfinished_failure,
+            partial(self._finish_unfinished_failure, unsaved_for_seconds=unsaved_for_seconds),
             ended_since=datetime.now(UTC) - _UNFINISHED_TERMINAL_LOOKBACK,
         )
 
     async def _finish_unfinished_failure(
-        self, session: Session
+        self, session: Session, *, unsaved_for_seconds: int = 0
     ) -> IncompleteSessionRecoveryResult | None:
         """``_finish_unfinished_failures`` for one failed session; ``None`` when it owes nothing."""
 
@@ -2575,7 +2594,19 @@ class SessionAbandonment:
                 )
             record = await self._unfinished_abandonment(session)
             if record is None:
-                return None
+                if files_out_of_reach(session.status, checkpoint) is not None:
+                    # The recovery that ended it may have been lost before it said so.
+                    said = await self._incomplete_recovery.with_files_out_of_reach(
+                        _unresumed_close(
+                            session.id,
+                            IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
+                            "The session's failed run has ended.",
+                        )
+                    )
+                    return said if said.events else None
+                return await self._save_files_left_by_a_recovery(
+                    session, checkpoint, inactive_for_seconds=unsaved_for_seconds
+                )
             return await self._finish(session, metadata=record["metadata"], passes=[])
         except Exception as exc:
             logger.warning(
@@ -2587,6 +2618,38 @@ class SessionAbandonment:
                 session.id,
                 IncompleteSessionRecoveryAction.FAILED,
                 f"Finishing the session's failed outcome failed: {type(exc).__name__}.",
+            )
+
+    async def _save_files_left_by_a_recovery(
+        self, session: Session, checkpoint: dict[str, Any] | None, *, inactive_for_seconds: int
+    ) -> IncompleteSessionRecoveryResult | None:
+        """Copy back what a recovery had still to save when it was lost itself.
+
+        This recovery puts the marker in the key's place before it copies, so no later pass
+        tries again. Whatever goes on from the session does, and says what failed.
+        """
+
+        unsaved = unsaved_bind_from_checkpoint(checkpoint)
+        if (
+            unsaved is None
+            or out_of_reach(unsaved)
+            or not lost_run_owes_files(session.status, checkpoint)
+            or PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in (checkpoint or {})
+            or not self._incomplete_recovery.session_is_inactive(
+                session, inactive_for_seconds=inactive_for_seconds
+            )
+            or await self._incomplete_recovery.execution_owner(session) == "live"
+            or await self._environment_unregistered(session.id)
+        ):
+            return None
+        # A turn that goes on in the meantime saves them itself.
+        with _sandbox_discard.only_this_run(session):
+            return await self._session_recovery.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(
+                    session_id=session.id,
+                    inactive_for_seconds=0,
+                    reason=ORPHANED_SESSION_RECONCILED_REASON,
+                )
             )
 
     async def _finish_discard(self, session: Session) -> IncompleteSessionRecoveryResult | None:
@@ -2692,7 +2755,12 @@ class SessionAbandonment:
         return await self._incomplete_recovery.execution_owner(session) == "lost"
 
     async def _reconcile_orphaned_isolated(
-        self, session: Session, *, inactive_for_seconds: int, fast_only: bool = False
+        self,
+        session: Session,
+        *,
+        inactive_for_seconds: int,
+        fast_only: bool = False,
+        unsaved_for_seconds: int = 0,
     ) -> IncompleteSessionRecoveryResult | None:
         try:
             if session.runtime_name == "external_agent" or not self._agent_registered(
@@ -2709,7 +2777,10 @@ class SessionAbandonment:
                 if _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY not in (checkpoint or {}):
                     if (decided := decided_approval(session, checkpoint)) is not None:
                         self.decided_approvals.append(decided)
-                    return None
+                        return None
+                    return await self._save_files_left_by_a_recovery(
+                        session, checkpoint, inactive_for_seconds=unsaved_for_seconds
+                    )
                 if owed_decision_of_status(checkpoint, session.status) is not None:
                     # An owed decision takes the terminal-decision recovery, which
                     # also finalizes a saved environment binding before releasing.
@@ -3050,9 +3121,12 @@ class SessionAbandonment:
                 superseded=self.superseded,
             ):
                 return True
-            if checkpoint.get("environment_factory_reconnect") and not (
+            lost_files = lost_run_owes_files(session.status, checkpoint)
+            if (lost_files or checkpoint.get("environment_factory_reconnect")) and not (
                 await self._environment_unregistered(session.id)
             ):
+                if lost_files:
+                    return True
                 # Where the environment isn't registered, nothing here can release the
                 # binding; recovery where it is does.
                 active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)

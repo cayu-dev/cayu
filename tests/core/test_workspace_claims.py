@@ -15,6 +15,7 @@ import pytest
 from tests.core import test_deferred_environments as deferred
 from tests.core.late_copy_back_support import MARKER, Worker, open_store
 from tests.core.session_retention_conformance import RetentionHarness, create_retention_session
+from tests.core.test_owed_files_before_next_turn import Source
 from tests.environments import test_durable_shared_allocations as shared
 
 import cayu.runtime._workspace_claims as workspace_claims
@@ -30,8 +31,9 @@ from cayu.runtime._shared_allocation_records import (
 from cayu.runtime._workspace_claims import allocation_is_over, workspace_place
 from cayu.runtime.local_execution_attempts import _UNAVAILABLE_LOCAL_EXECUTION_HOST_IDENTITY
 from cayu.sessions import InMemorySessionStore, SessionIdentity
-from cayu.sessions._workspace_claims import WorkspaceClaim
+from cayu.sessions._workspace_claims import WorkspaceClaim, session_owes_files
 from cayu.sessions.bulk_deletion import delete_sessions
+from cayu.sessions.checkpoints import UNSAVED_BIND_CHECKPOINT_KEY
 from cayu.sessions.queries import SessionQuery
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction, IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import InterruptSessionRequest
@@ -261,6 +263,116 @@ def test_a_killed_process_keeps_its_workspace_until_its_session_is_recovered(pla
         if stop_at == "owed":
             assert (place.root / "source" / "answer.txt").read_text() == "saved answer"
         assert not await _is_refused(place)
+
+    asyncio.run(scenario())
+
+
+def test_the_files_of_a_lost_run_keep_its_workspace_until_they_are_saved(place, monkeypatch):
+    """A killed worker stored no marker. The record of its bind says as much."""
+
+    source = Source(monkeypatch)
+
+    async def scenario():
+        async with place.other("model") as other:
+            await other.kill()
+            (place.root / "target" / "draft.txt").write_text("of the lost run")
+            source.away = True
+            (claim,) = await _recover(place, other.session_id)
+            worker = place.worker()
+            session = await worker.store.load(other.session_id)
+            assert session.status in (SessionStatus.FAILED, SessionStatus.INTERRUPTED)
+            checkpoint = await worker.store.load_checkpoint(other.session_id)
+            if MARKER not in checkpoint:
+                assert checkpoint[UNSAVED_BIND_CHECKPOINT_KEY]["bind_id"] == claim.bind_id
+            await worker.close()
+            assert await _is_refused(place)
+            source.away = False
+            assert await _recover(place, other.session_id) == ()
+        assert (place.root / "source" / "draft.txt").read_text() == "of the lost run"
+        assert not await _is_refused(place)
+
+    asyncio.run(scenario())
+
+
+def test_a_bind_that_nobody_has_saved_keeps_its_claim(store):
+    """By the session's status, whether its binding copies back then, and who can reach it."""
+
+    keeps = {
+        (SessionStatus.RUNNING, True, True): True,
+        # Recovery may still go on with the run in the sandbox that it had.
+        (SessionStatus.RUNNING, False, True): True,
+        (SessionStatus.RUNNING, True, False): True,
+        (SessionStatus.INTERRUPTED, True, True): True,
+        (SessionStatus.INTERRUPTED, True, None): True,
+        (SessionStatus.INTERRUPTED, False, True): False,
+        # A person has to give the files up.
+        (SessionStatus.INTERRUPTED, True, False): True,
+        (SessionStatus.FAILED, True, True): True,
+        (SessionStatus.FAILED, True, None): True,
+        (SessionStatus.FAILED, False, True): False,
+        # Nobody can save them.
+        (SessionStatus.FAILED, True, False): False,
+        # It has saved them. Nobody would ever settle the record.
+        (SessionStatus.COMPLETED, True, True): False,
+        (SessionStatus.COMPLETED, False, True): False,
+    }
+
+    async def scenario():
+        found = {}
+        for status, owed_after_stop, reattaches in keeps:
+            session_id = f"{status.value}-{owed_after_stop}-{reattaches}"
+            session = await store.create(
+                RunRequest(
+                    agent_name="agent", session_id=session_id, messages=[Message.text("user", "go")]
+                ),
+                identity=SessionIdentity(provider_name="fake", model="fake"),
+            )
+            claim = WorkspaceClaim(
+                claim_id=session_id,
+                session_id=session_id,
+                session_instance_id=session.instance_id,
+                run_epoch=session.run_epoch,
+                places=(("source", session_id),),
+            )
+            assert await store._take_workspace_claim(claim) == ()
+            await store.update_status(session_id, status)
+
+            async def names(record, session_id=session_id):
+                await store.transform_checkpoint(
+                    session_id,
+                    lambda _session, checkpoint: {
+                        **{
+                            key: value
+                            for key, value in (checkpoint or {}).items()
+                            if key != UNSAVED_BIND_CHECKPOINT_KEY
+                        },
+                        **record,
+                    },
+                )
+
+            async def release(session_id=session_id, claim=claim):
+                await store._release_workspace_claims([claim], unless_files_are_owed=True)
+                return await store._load_workspace_claims(session_id) == ()
+
+            unsaved = {
+                "version": 1,
+                "environment_name": "sandbox",
+                "binding_generation_id": "generation",
+                "bind_id": "bind",
+                "operation_key": "operation",
+                "owed_after_stop": owed_after_stop,
+                **({} if reattaches is None else {"reattaches": reattaches}),
+            }
+            await names({UNSAVED_BIND_CHECKPOINT_KEY: unsaved})
+            found[status, owed_after_stop, reattaches] = not await release()
+            assert found[status, owed_after_stop, reattaches] == session_owes_files(
+                status, await store.load_checkpoint(session_id)
+            )
+            await names({})
+            assert await release()
+        assert found == keeps
+        if not isinstance(store, InMemorySessionStore):
+            await store.close()
 
     asyncio.run(scenario())
 

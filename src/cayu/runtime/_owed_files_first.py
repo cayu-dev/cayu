@@ -15,6 +15,8 @@ from cayu.runtime._abandoned_session_recovery import require_recovered_run, savi
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions._completion_finalization import (
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    UNSAVED_BIND_CHECKPOINT_KEY,
+    lost_run_owes_files,
     owed_marker,
     pending_completion_finalization_from_checkpoint,
 )
@@ -113,9 +115,13 @@ async def save_owed_files(
     # recovery would hold the session until a sandbox that hangs answers.
     failure = await settle_kept_here()
     fields = await store.load_checkpoint_fields(
-        [session.id], [PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY]
+        [session.id],
+        [PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY, UNSAVED_BIND_CHECKPOINT_KEY],
     )
-    if pending_completion_finalization_from_checkpoint(fields.get(session.id)) is None:
+    checkpoint = fields.get(session.id)
+    if pending_completion_finalization_from_checkpoint(
+        checkpoint
+    ) is None and not lost_run_owes_files(session.status, checkpoint):
         current = await require_recovered_run(store, session, session.run_epoch)
         if retain_recovery_run_epoch is not None:
             retain_recovery_run_epoch(current.run_epoch)

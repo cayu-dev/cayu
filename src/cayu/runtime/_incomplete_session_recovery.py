@@ -82,7 +82,12 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, resource_recovery
 from cayu.runtime import _approval_support as approval_support
-from cayu.runtime import _closed_subagent_calls, _owed_copy_back, _sandbox_discard
+from cayu.runtime import (
+    _closed_subagent_calls,
+    _owed_copy_back,
+    _sandbox_discard,
+    _unsaved_bind,
+)
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
@@ -1677,7 +1682,7 @@ class IncompleteSessionRecovery:
                 # hides execution presence. Native reservation still
                 # refuses a live publisher or recovery claim.
                 inactive_for_seconds = 0
-        return await self._recover_incomplete_session_fault_isolated(
+        ended = await self._recover_incomplete_session_fault_isolated(
             session=session,
             request=IncompleteSessionsRecoveryRequest(
                 statuses={session.status},
@@ -1689,6 +1694,16 @@ class IncompleteSessionRecovery:
             after_recovery=None,
             reconcile_result=None,
             recover_abandoned_model=None,
+        )
+        return await self.with_files_out_of_reach(ended)
+
+    async def with_files_out_of_reach(
+        self, ended: IncompleteSessionRecoveryResult
+    ) -> IncompleteSessionRecoveryResult:
+        """``ended``, saying when a failed run's files may be lost."""
+
+        return await _sandbox_discard.with_files_out_of_reach(
+            self._environment_lifecycle, self._event_writer, ended
         )
 
     async def _recover_incomplete_session_fault_isolated(
@@ -2020,6 +2035,94 @@ class IncompleteSessionRecovery:
                     "events": tuple(events.values()),
                 }
             )
+
+    async def save_files_of_lost_run(
+        self,
+        ended: IncompleteSessionRecoveryResult,
+        *,
+        reason: str,
+        metadata: dict[str, Any],
+        before_mutation: RecoveryMutationHook | None,
+    ) -> IncompleteSessionRecoveryResult:
+        """Copy back what a lost run left, once recovery has ended it and settled its turn.
+
+        If that fails, the session has still ended and keeps what it waits for. It owes the
+        files then, and nothing goes on from it before they are saved or given up.
+        """
+
+        from cayu.runtime._abandoned_session_recovery import abandoned_execution_takeover
+
+        ended = await self.with_files_out_of_reach(ended)
+        if (
+            ended.previous_status in _RECOVERY_RESUMABLE_SESSION_STATUSES
+            or ended.status not in _RECOVERY_RESUMABLE_SESSION_STATUSES
+        ):
+            return ended
+        session = await self._recovery_ownership.require_session(ended.session_id)
+        if (
+            session.status is not ended.status
+            # The continuation that takes it over saves its files itself, after this.
+            or abandoned_execution_takeover(session)
+            or not completion_finalization.lost_run_owes_files(
+                session.status, await self._session_store.load_checkpoint(session.id)
+            )
+        ):
+            return ended
+        try:
+            environment = self._resolve_registered_environment(session.environment_name)
+            agent = self._resolve_registered_agent(session.agent_name)
+        except KeyError:
+            return ended  # A recovery where it is registered saves them.
+        if (
+            environment is not None
+            and _sandbox_discard.requested_discard(session) is None
+            and await self._pending_tool_round_recovery.recoverable_allocation_is_disposed(
+                session=session, registered_agent=agent, registered_environment=environment
+            )
+        ):
+            gone = "The sandbox of its lost run is gone, and the files in it are lost."
+            return ended.model_copy(
+                update={"message": f"{ended.message} {gone} {_owed_copy_back.GO_ON_WITHOUT_FILES}"}
+            )
+        try:
+            # The row that was just checked: a turn that began since is not this one's to end.
+            saved = await self.recover_incomplete_session_scoped(
+                session=session,
+                inactive_for_seconds=0,
+                reason=reason,
+                metadata=metadata,
+                before_mutation=before_mutation,
+            )
+        except Exception as error:
+            diagnostic = exception_diagnostic(error, redactor=self._secret_redactor)
+            way_on = await _owed_copy_back.way_on_after_failed_recovery(
+                self._session_store, session.id
+            )
+            logger.warning(
+                "Session %s: the files of its lost run could not be saved (%s).",
+                session.id,
+                diagnostic.error_type,
+            )
+            return ended.model_copy(
+                update={
+                    "actions": (*ended.actions, IncompleteSessionRecoveryAction.FAILED),
+                    "message": bound_diagnostic_text(
+                        f"{ended.message} The files of its lost run could not be saved. "
+                        f"{way_on} {diagnostic.error_type}: {diagnostic.message}"
+                    ),
+                }
+            )
+        skipped = IncompleteSessionRecoveryAction.SKIPPED_TERMINAL
+        actions = (*ended.actions, *(action for action in saved.actions if action is not skipped))
+        events = {event.id: event for event in (*ended.events, *saved.events)}
+        return ended.model_copy(
+            update={
+                "status": saved.status,
+                "actions": tuple(dict.fromkeys(actions)),
+                "events": tuple(events.values()),
+                "message": f"{ended.message} {saved.message}",
+            }
+        )
 
     async def has_unfinished_linked_failure_binding(
         self,
@@ -2579,6 +2682,8 @@ class IncompleteSessionRecovery:
         owed_approval_hooks: _OwedApprovalHooks | None = None
         terminal_binding_finalization = None
         left_behind_marker: dict[str, Any] | None = None
+        # What a run that was lost before its end left without a marker.
+        lost_marker: dict[str, Any] | None = None
         if session.status in _RECOVERY_RESUMABLE_SESSION_STATUSES:
             terminal_repair = await self.terminal_finalization.repair_required(
                 session=session,
@@ -2661,11 +2766,15 @@ class IncompleteSessionRecovery:
                     pending_completion_finalization = terminal_binding_finalization.marker()
                     has_pending_work = True
             if pending_completion_finalization is None:
-                left_behind_marker = await _sandbox_discard.left_behind_marker(
-                    self._environment_lifecycle, session, checkpoint
+                lost_marker = await _unsaved_bind.lost_run_marker(
+                    self._session_store, session, checkpoint
                 )
-                if left_behind_marker is not None:
-                    pending_completion_finalization = left_behind_marker
+                if lost_marker is None:
+                    left_behind_marker = await _sandbox_discard.left_behind_marker(
+                        self._environment_lifecycle, session, checkpoint
+                    )
+                if lost_marker is not None or left_behind_marker is not None:
+                    pending_completion_finalization = lost_marker or left_behind_marker
                     has_pending_work = True
             if (
                 owed_terminal_decision is not None
@@ -3588,6 +3697,16 @@ class IncompleteSessionRecovery:
                         session=claim.session,
                         invocation_context=invocation_context,
                         expected=terminal_binding_finalization,
+                    )
+                if lost_marker is not None:
+                    owed = lost_marker
+                    await self._replace_owed_marker(
+                        session=claim.session,
+                        claim_id=claim.claim_id,
+                        marker=None,
+                        replace=lambda current: (
+                            completion_finalization.checkpoint_with_owed_copy_back(current, owed)
+                        ),
                     )
                 if left_behind_marker is not None:
                     given_up = await _sandbox_discard.decide_left_behind(

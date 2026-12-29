@@ -192,7 +192,7 @@ def test_every_checkpoint_key_is_decided_for_the_sweeps_of_failed_sessions(keys)
     # A sweep never reads again what it settled by the same rules. So a key that is new here
     # needs the next number too, or the sessions that were settled before it are missed.
     assert (FAILED_SESSION_RULES, sorted(DEBT_CHECKPOINT_KEYS)) == (
-        2,
+        3,
         [
             "abandoned_session",
             "active_invocation_execution_profile",
@@ -202,6 +202,7 @@ def test_every_checkpoint_key_is_decided_for_the_sweeps_of_failed_sessions(keys)
             "invocation_terminal_decision",
             "pending_completion_finalization",
             "settled_invocation_terminal_decision",
+            "unsaved_bind",
         ],
     )
 

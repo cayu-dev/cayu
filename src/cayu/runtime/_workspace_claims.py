@@ -50,12 +50,8 @@ from cayu.runtime.local_execution_attempts import (
     local_execution_boot_id,
     local_execution_host_identity,
 )
-from cayu.sessions._completion_finalization import (
-    COPY_BACK_ENDED_KEY,
-    pending_completion_finalization_from_checkpoint,
-)
 from cayu.sessions._process_liveness import current_process_identity, process_liveness
-from cayu.sessions._workspace_claims import WorkspaceClaim
+from cayu.sessions._workspace_claims import WorkspaceClaim, session_owes_files
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
 
@@ -438,7 +434,7 @@ class WorkspaceClaims:
                 writer="dead" if here else process_liveness(claim.process),
                 now=datetime.now(UTC),
             )
-        if await self._owes_files(claim.session_id):
+        if session_owes_files(session.status, await self._store.load_checkpoint(claim.session_id)):
             return False
         if here:
             return True
@@ -456,12 +452,6 @@ class WorkspaceClaims:
             self._store, claim.session_id, claim.environment_name, *ends
         )
         return latest is not None and latest.type in ends
-
-    async def _owes_files(self, session_id: str) -> bool:
-        marker = pending_completion_finalization_from_checkpoint(
-            await self._store.load_checkpoint(session_id)
-        )
-        return marker is not None and COPY_BACK_ENDED_KEY not in marker
 
     async def let_go(
         self, session_id: str, *, owner: Any = None, allocation_session_id: str | None = None

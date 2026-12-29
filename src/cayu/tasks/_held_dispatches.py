@@ -38,6 +38,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_is_released,
 )
 from cayu.sessions._page_reads import MAX_PAGE_READ_SESSIONS
+from cayu.sessions._paired_writes import OWED_OUTCOME_STATUSES
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import SessionStatus
 from cayu.tasks.index import MAX_TASK_BATCH
@@ -413,7 +414,9 @@ class HeldDispatches:
             if not busy.moved(session):
                 return busy
             # Each attempt to save the files is a run too, whoever makes it.
-            if await owed_marker(app._runtime_session_store, session.id) is None:
+            if session.status not in OWED_OUTCOME_STATUSES or (
+                await owed_marker(app._runtime_session_store, session.id) is None
+            ):
                 return None
             return replace(busy, status=session.status, run_epoch=session.run_epoch)
         if busy.moved(session):

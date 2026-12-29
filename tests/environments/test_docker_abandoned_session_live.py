@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.core.late_copy_back_support import forget_the_bind
 from tests.docker_toolchain import docker_toolchain_profile
 from tests.environments.test_docker_coding_live import _configuration_or_skip
 
@@ -125,9 +126,11 @@ async def _crash_child(root: Path, docker_path: str, image: str, image_id: str, 
     raise AssertionError("The tool did not stop the process.")
 
 
-@pytest.mark.parametrize("cleanup_interrupted", [False, True])
+@pytest.mark.parametrize(
+    ("cleanup_interrupted", "bind_recorded"), [(False, False), (True, False), (False, True)]
+)
 def test_abandon_session_removes_the_container_of_a_lost_tool_call(
-    tmp_path: Path, cleanup_interrupted: bool
+    tmp_path: Path, cleanup_interrupted: bool, bind_recorded: bool
 ) -> None:
     docker_path, image, image_id = _configuration_or_skip()
     architecture = subprocess.check_output(
@@ -174,10 +177,21 @@ def test_abandon_session_removes_the_container_of_a_lost_tool_call(
         try:
             checkpoint = await runtime_checkpoint_session_store(store).load_checkpoint("abandoned")
             container_id = checkpoint["environment_factory_reconnect"]["coding"]["container_id"]
+            # A release that doesn't record its binds leaves files that no recovery knows of,
+            # so the container stays until the session is abandoned.
+            if not bind_recorded:
+                await forget_the_bind(store, "abandoned")
             await asyncio.sleep(1.2)
             [swept] = await app.recover_abandoned_sessions(inactive_for_seconds=0)
             assert IncompleteSessionRecoveryAction.PENDING_TOOL_EFFECT in swept.actions
-            assert present(container_id), "The interrupted session still holds its container."
+            if bind_recorded:
+                # Its files are saved, so the container goes as it does after any stop.
+                assert swept.status is SessionStatus.INTERRUPTED
+                assert (
+                    IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION in swept.actions
+                )
+            assert present(container_id) is not bind_recorded
+            saved = sorted(path.name for path in (tmp_path / "source").iterdir())
 
             if cleanup_interrupted:
                 # Stop after the first pass, as a crash before the cleanup pass
@@ -210,6 +224,8 @@ def test_abandon_session_removes_the_container_of_a_lost_tool_call(
                 assert IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT in result.actions
             assert result.status is SessionStatus.FAILED, result
             assert not present(container_id)
+            if bind_recorded:
+                assert sorted(path.name for path in (tmp_path / "source").iterdir()) == saved
             events = await store.load_events("abandoned")
             assert any(
                 event.type is EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED for event in events

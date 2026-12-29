@@ -508,6 +508,11 @@ def test_a_stored_decision_asks_once_for_files_that_cannot_be_saved(monkeypatch,
             await meet(4)
             unreadable[0] = True
             await meet(4)
+            # As long as it fails, each offer asks once and none starts another.
+            failures = len(caplog.records)
+            for _ in range(3):
+                await meet(4)
+            assert len(caplog.records) == failures + 3
             assert tried == ["paused"]
             assert "ConnectionError" in caplog.text
             unreadable[0] = owed[0] = False

@@ -21,6 +21,8 @@ INVOCATION_CONFIGURATION_CHECKPOINT_KEY = "invocation_configuration"
 ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY = "active_invocation_execution_profile"
 INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY = "invocation_lifecycle_receipt"
 PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY = "pending_completion_finalization"
+#: Names the bind whose files nobody has saved yet, while its run has stored no marker.
+UNSAVED_BIND_CHECKPOINT_KEY = "unsaved_bind"
 INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY = "invocation_terminal_decision"
 SETTLED_INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY = "settled_invocation_terminal_decision"
 INVOCATION_LIFECYCLE_RECEIPT_LEDGER_RECORD_TYPE = "cayu.invocation-lifecycle-command-receipt-ledger"
@@ -552,7 +554,11 @@ def decode_runtime_checkpoint(
 # for an older schema, on its own. So they decode from a read of just themselves
 # and the schema version exactly as they do inside the whole checkpoint.
 _SELF_CONTAINED_ROOT_FIELDS = frozenset(
-    {BROWSER_CONTROLS_CHECKPOINT_KEY, PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY}
+    {
+        BROWSER_CONTROLS_CHECKPOINT_KEY,
+        PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+        UNSAVED_BIND_CHECKPOINT_KEY,
+    }
 )
 
 

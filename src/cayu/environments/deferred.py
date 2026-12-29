@@ -69,7 +69,13 @@ it and create a fresh one instead of adopting it.
 """
 
 MaterializationEventKind = Literal[
-    "started", "completed", "failed", "binding_started", "binding_completed", "binding_failed"
+    "started",
+    "completed",
+    "failed",
+    "binding_started",
+    "binding_completed",
+    "binding_failed",
+    "bound",
 ]
 MaterializationObserver = Callable[
     [MaterializationEventKind, dict[str, Any], "BoundWorkspace | None"], Awaitable[None]
@@ -198,6 +204,8 @@ class DeferredMaterialization:
         self._state: _Materialized | None = None
         # Created for an admission collection, not yet admitted or bound.
         self._created: _Materialized | None = None
+        # Bound, but not ready for its first use: that is still being recorded.
+        self._recording: _Materialized | None = None
         self._created_started = 0.0
         # Runners that must never be used again but whose close has not yet
         # succeeded; finalization and the wrapper's close retry them.
@@ -358,16 +366,24 @@ class DeferredMaterialization:
                                 )
                         finally:
                             workspace_claimer.reset(claiming)
+                        self._recording = _Materialized(runner=runner, binding=binding, bound=bound)
                         timings = bind_timer.payload(include_unfinished=False)
                         bind_timer = None
                         await self._notify("binding_completed", {"phase_timings": timings}, bound)
+                        # What is needed to find its files again. Nobody uses it before that.
+                        await self._notify("bound", {}, bound)
                     self._state = _Materialized(runner=runner, binding=binding, bound=bound)
-                    self._created = None
+                    self._created = self._recording = None
                 else:
                     # Created for an admission collection: the materialization
                     # completes when the first use after admission binds it.
                     return runner
             except BaseException as error:
+                recording, self._recording = self._recording, None
+                if recording is not None and not self._finalized:
+                    assert recording.binding is not None and recording.bound is not None
+                    # Nobody used it. Kept, it would hold the workspace against every later bind.
+                    recording.binding.abandon(recording.bound)
                 if runner is not None and self._state is None:
                     # Never reuse it, but keep it until its close succeeds.
                     self._created = None
@@ -819,7 +835,7 @@ class DeferredWorkspaceBinding(WorkspaceBinding):
         return self._deferred
 
     def _materialized(self) -> _Materialized | None:
-        return self._deferred._state
+        return self._deferred._state or self._deferred._recording
 
     async def bind(
         self,

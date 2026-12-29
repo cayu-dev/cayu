@@ -92,10 +92,7 @@ from cayu.environments.deferred import (
     DeferredWorkspaceBinding,
     current_materialization_trigger,
 )
-from cayu.environments.docker_coding import (
-    DockerCodingEnvironmentFactory,
-    DockerCodingWorkspaceBinding,
-)
+from cayu.environments.docker_coding import DockerCodingEnvironmentFactory
 from cayu.environments.factory import (
     EnvironmentAllocationScope,
     EnvironmentAllocationState,
@@ -288,6 +285,12 @@ from cayu.runtime._shared_environment_allocations import SharedEnvironmentAlloca
 from cayu.runtime._tool_execution_requirements import (
     cleanup_execution_requirements,
     effective_execution_requirements,
+)
+from cayu.runtime._unsaved_bind import (
+    lost_bind_operation,
+    record_bind,
+    settle_unsaved_bind,
+    still_to_be_tried,
 )
 from cayu.runtime._workspace_claims import WorkspaceClaims, name_bind
 from cayu.runtime._workspace_observation_keyring import (
@@ -630,6 +633,7 @@ class _CommandBindingRecoveryAuthority:
     binding: object = field(repr=False)
     profile: ExecutionProfileIdentity = field(repr=False)
     record_bytes: bytes = field(repr=False)
+    operation_key: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -1024,14 +1028,14 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         session: Session,
         invocation_context: InvocationContext,
         source_run_epoch: int,
+        operation_key: str | None = None,
     ) -> _CommandBindingRecoveryAuthority:
         """Restore saved binding ownership, never repeat its initial source copy."""
         environment = invocation_context.registered_environment
         if environment is None or invocation_context.recovery_claim_id is None:
             raise SessionRunFenced("Command binding recovery requires its claimed invocation.")
-        record = await self._session_store.load_session_operation(
-            session.id, _command_binding_key(environment.spec.name)
-        )
+        operation_key = operation_key or _command_binding_key(environment.spec.name)
+        record = await self._session_store.load_session_operation(session.id, operation_key)
         if record is None or record.get("source_run_epoch") != source_run_epoch:
             raise RuntimeError("Command binding recovery has no matching source generation.")
         authority = _CommandBindingRecoveryAuthority(
@@ -1039,11 +1043,32 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             binding=invocation_context.binding,
             profile=invocation_context.profile,
             record_bytes=canonical_durable_json_bytes(record, "command binding state"),
+            operation_key=operation_key,
         )
         await self._validate_command_binding_recovery(
             authority, session=session, invocation_context=invocation_context
         )
         return authority
+
+    async def _lost_bind(
+        self,
+        session: Session,
+        invocation_context: InvocationContext | None,
+        environment: runtime_records.RegisteredEnvironment | None,
+    ) -> _CommandBindingRecoveryAuthority | None:
+        """The bind of the lost run that this recovery goes on with, if it left one."""
+
+        operation = await lost_bind_operation(
+            self._session_store, session, invocation_context, environment
+        )
+        if operation is None or invocation_context is None:
+            return None
+        return await self.authorize_command_binding_recovery(
+            session=session,
+            invocation_context=invocation_context,
+            source_run_epoch=operation["source_run_epoch"],
+            operation_key=operation["operation_key"],
+        )
 
     async def prepare_terminal_binding_finalization(
         self,
@@ -1270,11 +1295,13 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         environment = invocation_context.registered_environment
         record = json.loads(authority.record_bytes)
         persisted = await self._session_store.load_session_operation(
-            session.id, _command_binding_key(environment.spec.name)
+            session.id, authority.operation_key
         )
-        allocation = await self.durable_live_allocation_fingerprint(
-            session_id=session.id, environment_name=environment.spec.name
-        )
+        allocation = None
+        if environment.factory_backed:
+            allocation = await self.durable_live_allocation_fingerprint(
+                session_id=session.id, environment_name=environment.spec.name
+            )
         if (
             persisted != record
             or record.get("record_type") != "cayu.command_binding.v1"
@@ -2019,10 +2046,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             return False
         name = registered_environment.spec.name
         checkpoint = await self._session_store.load_checkpoint(session.id)
-        if (
-            completion_finalization.pending_completion_finalization_from_checkpoint(checkpoint)
-            is not None
-        ):
+        if completion_finalization.has_unsettled_copy_back(session.status, checkpoint):
             return False
         reconnect, owner = _factory_reconnect_state_from_checkpoint(
             checkpoint, environment_name=name
@@ -3278,6 +3302,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         command_recovery: _CommandBindingRecoveryAuthority | None = None,
     ) -> EnvironmentFactoryResolutionResult:
         recovered_binding_generation = recovered_bind_id = None
+        if command_recovery is None and completion_recovery is None:
+            command_recovery = await self._lost_bind(
+                session, invocation_context, registered_environment
+            )
         if command_recovery is not None:
             if completion_recovery is not None or (
                 operation is not EnvironmentFactoryOperation.RECONNECT
@@ -4188,8 +4216,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 is not None
                 or (current or {}).get(_PENDING_ALLOCATION_DISPOSAL_KEY, {}).get(environment_name)
                 is not None
-                or completion_finalization.pending_completion_finalization_from_checkpoint(current)
-                is not None
+                or completion_finalization.has_unsettled_copy_back(session.status, current)
             ):
                 raise RuntimeError("Terminal allocation has unsettled lifecycle authority.")
             receipt = self._allocation_coordinator.receipt_from_checkpoint(
@@ -4934,6 +4961,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         checkpoint = await self._session_store.load_checkpoint(session_id)
         marker = completion_finalization.pending_completion_finalization_from_checkpoint(checkpoint)
         owner = self._active_environment_setups.get(session_id)
+        await settle_unsaved_bind(self, session_id, owner)
         if marker is not None and (owner is None or own_marker(marker, owner) is not None):
             await settle_ended_marker(self, session_id, marker, saved=False)
 
@@ -5035,6 +5063,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             ENVIRONMENT_FACTORY_ALLOCATION_IDENTITY_CHECKPOINT_KEY,
             ENVIRONMENT_FACTORY_ALLOCATION_IDENTITY_BINDING_CHECKPOINT_KEY,
             completion_finalization.PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+            completion_finalization.UNSAVED_BIND_CHECKPOINT_KEY,
         )
 
         def transform(session: Session, current: dict[str, Any] | None) -> dict[str, Any]:
@@ -5663,6 +5692,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         completion_recovery: _CompletionRecoveryAuthority | None = None,
         command_recovery: _CommandBindingRecoveryAuthority | None = None,
     ) -> EnvironmentBindingResult:
+        if command_recovery is None and completion_recovery is None:
+            command_recovery = await self._lost_bind(
+                session, invocation_context, registered_environment
+            )
         if command_recovery is not None:
             if completion_recovery is not None:
                 raise RuntimeError("Binding recovery cannot combine distinct authorities.")
@@ -6326,55 +6359,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         # leave cleanup using the stale pre-bound value.
         setup_owner.release_failed_binding_reservations = None
         _advance_cleanup_environment(setup_owner, bound_registered_environment)
-        # Capture the initial source baseline before tools can mutate the guest.
-        # This is private recovery state, not a completion or publication receipt.
-        if (
-            type(binding) is DockerCodingWorkspaceBinding
-            and command_recovery is None
-            and completion_recovery is None
-            and execution_profile is not None
-            and registered_environment.factory_backed
-        ):
-            key = _command_binding_key(registered_environment.spec.name)
-            record = {
-                "record_type": "cayu.command_binding.v1",
-                "session_instance_id": session.instance_id,
-                "source_run_epoch": session.run_epoch,
-                "binding_generation_id": registered_environment.binding_generation_id,
-                "bind_id": bind_id,
-                "execution_profile": execution_profile.fingerprint,
-                "environment": registered_environment.spec.name,
-                "allocation": registered_environment.live_allocation_fingerprint,
-                "binding_state": binding._completion_finalization_recovery_state(bound),
-            }
-
-            def publish_binding(current, checkpoint, previous):
-                if (
-                    current.instance_id != session.instance_id
-                    or current.run_epoch != session.run_epoch
-                ):
-                    raise SessionRunFenced("Command binding publication lost its invocation.")
-                if (
-                    previous is not None
-                    and previous != record
-                    and (
-                        type(previous.get("source_run_epoch")) is not int
-                        or previous["source_run_epoch"] >= session.run_epoch
-                    )
-                ):
-                    raise RuntimeError("Command binding source generation conflicts.")
-                return SessionOperationPublication(
-                    checkpoint=checkpoint or {}, operation_records={key: record}
-                )
-
-            await self._session_store.publish_session_operation(
-                session.id,
-                idempotency_key=key,
-                operation_transform=publish_binding,
-                events=[],
-                expected_statuses={session.status},
-                expected_run_epoch=session.run_epoch,
-            )
+        if command_recovery is not None:
+            setup_owner.copy_back_claim.unsaved_bind = bound_registered_environment.bind_id
+        elif completion_recovery is None:
+            await record_bind(self, session, bound_registered_environment, execution_profile)
         await _report_environment_lifecycle(
             progress_reporter,
             EnvironmentLifecyclePhase.EXECUTION_READY_PUBLICATION,
@@ -6530,6 +6518,9 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             )
 
         async def observe(kind: str, payload: dict[str, Any], bound: BoundWorkspace | None) -> None:
+            if kind == "bound":
+                await record_bind(self, session, registered_environment, execution_profile)
+                return
             if kind == "binding_failed":
                 publish(
                     await self._event_writer.emit(
@@ -6925,13 +6916,16 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         owns_prebind_tombstone = setup_owner is not None and setup_owner.prebind_release_tombstone
         try:
             try:
-                return await self._finalize_terminal_event_once(
+                finalized = await self._finalize_terminal_event_once(
                     event=event,
                     session=session,
                     registered_environment=registered_environment,
                     execution_profile=execution_profile,
                     invocation_context=invocation_context,
                 )
+                if owns_cleanup and not still_to_be_tried(setup_owner):
+                    await settle_unsaved_bind(self, session.id, setup_owner)
+                return finalized
             finally:
                 # Diagnostics can be interrupted after the session detached.
                 # End its scope even then; remaining attachments defer release.
@@ -8032,6 +8026,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                     await stopped_turn.record_retried_copy_back(
                         self, session_id, setup_owner, invocation_context, required
                     )
+                    await settle_unsaved_bind(self, session_id, setup_owner)
                     marker = setup_owner.pending_completion_marker_clear
                     if marker is not None:
                         await settle_ended_marker(self, session_id, marker, saved=True)
@@ -8283,6 +8278,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             setup_owner.cleanup_requires_finalize_retry = True
             setup_owner.cleanup_settlement_started = False
             return
+        await settle_unsaved_bind(self, session_id, setup_owner)
         # This non-terminal abort has no surviving public retry handle. Once
         # the finalize attempt is quiescent, exact-owner abandonment is the
         # authoritative retirement path even when that attempt failed.

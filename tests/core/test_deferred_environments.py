@@ -349,6 +349,61 @@ def test_parallel_first_uses_share_one_materialization(tmp_path: Path) -> None:
     assert len({id(runner) for runner in runners}) == 1
 
 
+@pytest.mark.parametrize("fails_at", ["binding_completed", "bound"])
+@pytest.mark.parametrize("failure", [ConnectionError, asyncio.CancelledError])
+def test_a_bind_that_could_not_be_recorded_lets_go_of_the_workspace(
+    tmp_path: Path, fails_at, failure
+) -> None:
+    """Nobody gets the runner before that, and a later bind may use the same source."""
+
+    for name in ("source", "target"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "source" / "given.txt").write_text("given")
+    source = LocalWorkspace(tmp_path / "source", workspace_id="recorded-source")
+    target = LocalWorkspace(tmp_path / "target", workspace_id="recorded-target")
+
+    async def materialize(mode):
+        return LocalRunner(tmp_path / "target"), SyncBinding(target_workspace=target)
+
+    async def scenario():
+        def deferred():
+            return DeferredMaterialization(materialize, default_cwd=str(tmp_path / "target"))
+
+        async def bind(state):
+            return await state.binding.bind(source, state.runner, session_id="recorded")
+
+        reached, go_on = asyncio.Event(), asyncio.Event()
+
+        async def observe(kind, _payload, _bound):
+            if kind == fails_at and not go_on.is_set():
+                reached.set()
+                await go_on.wait()
+                raise failure("The store is away.")
+
+        state = deferred()
+        await bind(state)
+        state.attach_observer(observe)
+        first = asyncio.create_task(state.materialize())
+        await asyncio.wait_for(reached.wait(), 10)
+        second = asyncio.create_task(state.materialize())
+        await asyncio.sleep(0.05)
+        assert not second.done() and not state.is_materialized
+        go_on.set()
+        [failed] = await asyncio.gather(first, return_exceptions=True)
+        assert isinstance(failed, (EnvironmentMaterializationError, asyncio.CancelledError))
+        # The one that waited binds afresh, and so does another session after it.
+        runner = await asyncio.wait_for(second, 10)
+        assert state.materialized_runner is runner
+        await state.binding.finalize(await bind(state), outcome="completed")
+        other = deferred()
+        bound = await bind(other)
+        await other.materialize()
+        await other.binding.finalize(bound, outcome="completed")
+        assert (tmp_path / "source" / "given.txt").read_text() == "given"
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
 def test_deferred_workspace_discovers_and_transfers_binary_streams(tmp_path: Path) -> None:
     created = 0
     content = b"binary\x00payload\xff\n"

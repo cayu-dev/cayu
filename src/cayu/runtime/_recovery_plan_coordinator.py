@@ -73,6 +73,7 @@ from cayu.sessions._model_stage import (
     ModelCompletionManualRecoveryRequest,
     ModelCompletionManualRecoveryResult,
 )
+from cayu.sessions._paired_writes import OWED_OUTCOME_STATUSES
 from cayu.sessions._terminal_evidence import _session_run_operation_from_checkpoint
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.pending_action_contracts import (
@@ -1068,7 +1069,7 @@ class RecoveryPlanCoordinator:
                 blockers.append(RecoveryPlanBlocker(code=RecoveryBlockerCode.ACTIVE_RECOVERY_CLAIM))
 
         try:
-            environment_recovery = self._environment_recovery_evidence(checkpoint)
+            environment_recovery = self._environment_recovery_evidence(session, checkpoint)
         except (TypeError, ValueError):
             environment_recovery = RecoveryEnvironmentEvidence()
             blockers.append(RecoveryPlanBlocker(code=RecoveryBlockerCode.INVALID_DURABLE_STATE))
@@ -1625,6 +1626,7 @@ class RecoveryPlanCoordinator:
 
     @staticmethod
     def _environment_recovery_evidence(
+        session: Session,
         checkpoint: Mapping[str, object] | None,
     ) -> RecoveryEnvironmentEvidence:
         if checkpoint is None:
@@ -1643,7 +1645,12 @@ class RecoveryPlanCoordinator:
         )
         return RecoveryEnvironmentEvidence(
             allocation_states=tuple(sorted(allocation_states, key=lambda state: state.value)),
-            completion_finalization_pending=finalization is not None,
+            completion_finalization_pending=finalization is not None
+            # While a run may still go on, its files aren't owed by anybody else.
+            or (
+                session.status in OWED_OUTCOME_STATUSES
+                and completion_finalization.lost_run_owes_files(session.status, dict(checkpoint))
+            ),
             finalization_outcome=None if finalization is None else finalization["outcome"],
         )
 

@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import shutil
 import subprocess
+from datetime import timedelta
 
 import pytest
 from tests.core.late_copy_back_support import MARKER, Gate, ScriptedModelProvider, Worker
@@ -23,7 +24,12 @@ from cayu.environments import DockerCodingEnvironmentFactory, EnvironmentSpec
 from cayu.providers import ModelStreamEvent
 from cayu.runners import DockerImageIdentity
 from cayu.runners.docker import DockerRunner
-from cayu.runtime import _sandbox_discard, _session_outcome_publication
+from cayu.runtime import (
+    _environment_lifecycle,
+    _recovery_ownership,
+    _sandbox_discard,
+    _session_outcome_publication,
+)
 from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
 from cayu.sessions.records import SessionStatusConflict
 from cayu.sessions.recovery import (
@@ -571,10 +577,34 @@ async def _recover_after_the_lease(worker):
         await asyncio.sleep(0.1)
 
 
-def test_a_failed_turn_of_a_lost_worker_is_saved(workers, containers):
+def _defer(containers):
+    """Let each container start with its first use."""
+
+    create = containers.factory
+
+    def deferred(source, capacity):
+        factory = create(source, capacity)
+        factory.deferred = True
+        return factory
+
+    containers.factory = deferred
+
+
+@pytest.mark.parametrize(
+    ("containers", "deferred"),
+    [
+        ("directories", False),
+        pytest.param("docker", False, marks=pytest.mark.process),
+        pytest.param("docker", True, marks=pytest.mark.process),
+    ],
+    indirect=["containers"],
+)
+def test_a_failed_turn_of_a_lost_worker_is_saved(workers, containers, deferred):
     """The binding stored what it owes when it began, so nothing is left behind."""
 
     async def scenario():
+        if deferred:
+            _defer(containers)
         first = workers()
         async with _lost_after_its_failure(first):
             second = workers()
@@ -622,17 +652,15 @@ def test_files_that_cannot_be_saved_after_all_are_given_up(workers, containers):
 def test_a_deferred_container_of_a_lost_worker_is_reported_and_discarded(
     workers, containers, monkeypatch, wakes_up
 ):
-    """One that starts with its first use has no such record. Only a person has it removed."""
+    """A worker of an earlier version left no record of it. Only a person has it removed."""
 
     async def scenario():
-        create = containers.factory
+        _defer(containers)
 
-        def deferred(source, capacity):
-            factory = create(source, capacity)
-            factory.deferred = True
-            return factory
+        async def record_nothing(*_args):
+            return None
 
-        containers.factory = deferred
+        monkeypatch.setattr(_environment_lifecycle, "record_bind", record_nothing)
         first = workers()
         async with _lost_after_its_failure(first, wakes_up=bool(wakes_up)) as let_go_on:
             second = workers()
@@ -669,6 +697,104 @@ def test_a_deferred_container_of_a_lost_worker_is_reported_and_discarded(
             assert first.app._environment_lifecycle._active_environment_setups == {}
         assert _files(second) == {"kept.txt": "kept"}
         assert "discard" not in (await _recover_after_the_lease(second)).message
+        await second.close()
+
+    asyncio.run(scenario())
+
+
+async def _lost_while_it_ran(workers):
+    """A worker writes a file and loses its session in the middle of the turn."""
+
+    first, running = workers(), Gate()
+    turn = asyncio.create_task(first.run(while_model_runs=running))
+    await asyncio.wait({turn, asyncio.create_task(running.reached.wait())}, return_when=FIRST)
+    assert running.reached.is_set(), turn
+    await first.write("second.txt", "saved too")
+    await first.lose_lease()
+
+    async def end():
+        running.opened.set()
+        await asyncio.gather(turn, return_exceptions=True)
+        await first.app.drain_environment_cleanups(timeout_s=20)
+        await first.close()
+
+    return workers(), end
+
+
+@pytest.mark.parametrize("step", ["the copy fails", "part of the copy fails", "lost in the copy"])
+def test_the_container_of_a_lost_run_stays_until_its_files_are_saved(workers, containers, step):
+    async def scenario():
+        second, end = await _lost_while_it_ran(workers)
+        begun, never, lost = [], Gate(), None
+
+        def stopping(method):
+            original = getattr(LocalWorkspace, method)
+
+            async def stops(workspace, path, *args, **kwargs):
+                begun.append(path)
+                if step != "part of the copy fails" or len(set(begun)) > 1:
+                    if step == "lost in the copy":
+                        await never()
+                    raise OSError("disk full")
+                return await original(workspace, path, *args, **kwargs)
+
+            return stops
+
+        with pytest.MonkeyPatch.context() as fault:
+            for method in ("create_bytes", "create_bytes_with_git_mode"):
+                fault.setattr(LocalWorkspace, method, stopping(method))
+            if step == "lost in the copy":
+                fault.setattr(
+                    _recovery_ownership, "_INCOMPLETE_RECOVERY_CLAIM_LEASE", timedelta(seconds=20)
+                )
+                # A frozen process: it does nothing more, and its lease lapses.
+                lost = asyncio.create_task(_recover(second, lease_lost=True))
+                await asyncio.wait_for(never.reached.wait(), 60)
+                await second.lose_lease()
+            else:
+                result = await _recover(second, lease_lost=True)
+                assert IncompleteSessionRecoveryAction.FAILED in result.actions
+        assert begun and len(containers.left()) == 1
+        assert MARKER in await second.store.load_checkpoint(second.session_id)
+        saved = {**SAVED, "second.txt": "saved too"}
+        assert _files(second) != saved
+        third = workers()
+        async with asyncio.timeout(120):
+            while True:
+                result = await _recover(third, lease_lost=True)
+                # The claim of the frozen recovery has to lapse as well.
+                if IncompleteSessionRecoveryAction.SKIPPED_ACTIVE not in result.actions:
+                    break
+                await asyncio.sleep(0.2)
+        assert _files(third) == saved
+        assert containers.left() == []
+        await end()
+        if lost is not None:
+            never.opened.set()
+            await asyncio.gather(lost, return_exceptions=True)
+        await second.close()
+        assert _files(third) == saved
+        await third.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_lost_run_whose_container_is_gone_ends_and_says_so(workers, containers):
+    async def scenario():
+        second, end = await _lost_while_it_ran(workers)
+        [name] = containers.created
+        containers.remove(name)
+        result = await _recover(second, lease_lost=True)
+        assert result.status is SessionStatus.INTERRUPTED
+        assert IncompleteSessionRecoveryAction.FAILED not in result.actions
+        assert "is gone, and the files in it are lost" in result.message
+        assert "discard_session_sandbox" in result.message
+        with pytest.raises(SessionOwesFiles):
+            await second.resume()
+        await second.app.discard_session_sandbox(second.session_id, reason="It is gone.")
+        assert (await second.resume())[-1].type is EventType.SESSION_COMPLETED
+        assert _files(second) == {"kept.txt": "kept", "next.txt": "next turn"}
+        await end()
         await second.close()
 
     asyncio.run(scenario())

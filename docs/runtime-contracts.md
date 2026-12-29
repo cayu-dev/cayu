@@ -3345,6 +3345,17 @@ dispatch, an approval, a denial, an answer, a due wake and `recover_tool_round`.
 the same recovery as `recover_incomplete_session(...)`, and it also works beside an open tool
 round, which stays open for a person.
 
+This also holds for a process that was killed in the middle of its run, before the run ended or
+paused. A binding that copies back is recorded in the write that follows its bind, before the first
+tool can change a file, and the record goes once the run has saved its files. A recovery that ends
+such a run copies the files back. A recovery that completes the run from its records goes on in the
+sandbox the run had. [Environment factories](environment-factories.md) says for each binding which
+files can be saved.
+
+A process killed while it was stopping a run leaves the session `interrupting`. Settle the model
+call that was open with `recover_model_completion_stage(...)` and recover the session, which saves
+its files. Then send the stop again; until then `resume` is refused.
+
 If the files can't be saved, the call is refused with `SessionOwesFiles`, a
 `SessionStatusConflict` whose cause is the failure. Nothing was decided: the approval,
 question, wake or round is still open. Waiting doesn't help here. The same call is accepted
