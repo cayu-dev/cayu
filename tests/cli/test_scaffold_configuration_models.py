@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
+from cayu.approvals import ResolutionActor
 from cayu.budgets import RunLimits
 from cayu.cli.scaffold_check import (
     _CAYU_CONFIGURATION_MODELS,
     _check_import_inertness,
 )
 from cayu.providers import RetryErrorCode, RetryPolicy
-from cayu.tasks import TaskRetryBudget, TaskRetryPolicy
+from cayu.tasks import TaskRetryBudget, TaskRetryPolicy, TaskTypeSpec
 
 
 def _findings(root: Path, source: str) -> list[tuple[str, str, str]]:
@@ -131,7 +132,16 @@ def test_computed_nested_error_code_stays_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "model", [RetryErrorCode, RetryPolicy, TaskRetryBudget, TaskRetryPolicy, RunLimits]
+    "model",
+    [
+        RetryErrorCode,
+        RetryPolicy,
+        TaskRetryBudget,
+        TaskRetryPolicy,
+        TaskTypeSpec,
+        ResolutionActor,
+        RunLimits,
+    ],
 )
 def test_reviewed_fields_match_each_configuration_model(model):
     # A new field must be reviewed in the check before literal construction admits it.

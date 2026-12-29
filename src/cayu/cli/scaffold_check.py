@@ -1382,7 +1382,6 @@ def _demonstrated_effect(node: ast.expr | ast.stmt) -> bool:
     return parts[-1] in _EFFECT_METHODS
 
 
-_DECLARATION_CONSTRUCTORS = frozenset({"ExecutionProfileBehaviorIdentity", "ToolSpec"})
 # The root export and the owning package name the same class.
 _TOOL_SPEC_IMPORTS = frozenset({("cayu", "ToolSpec"), ("cayu.tools", "ToolSpec")})
 _TOOL_EFFECT_IMPORTS = frozenset({("cayu", "ToolEffect"), ("cayu.tools", "ToolEffect")})
@@ -1392,25 +1391,6 @@ _EXECUTION_PROFILE_IDENTITY_IMPORTS = frozenset(
         ("cayu.runtime.execution_identity", "ExecutionProfileBehaviorIdentity"),
     }
 )
-
-
-def _narrowed_unsafe_node(node: ast.expr | ast.stmt) -> ast.expr | ast.stmt:
-    """Point at the argument that made a reviewed declaration unprovable."""
-
-    if not (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in _DECLARATION_CONSTRUCTORS
-    ):
-        return node
-    for value in (*node.args, *(keyword.value for keyword in node.keywords)):
-        for child in ast.walk(value):
-            if isinstance(child, ast.Call) and not (
-                isinstance(child.func, ast.Name)
-                and child.func.id in {*_DECLARATION_CONSTRUCTORS, "list"}
-            ):
-                return child
-    return node
 
 
 class _ImportFindingContext:
@@ -1622,8 +1602,6 @@ def _import_side_effect_diagnostic(
         unsafe_node is base for base, _scope in _import_time_class_base_uses(statement)
     )
     in_annotation = _is_annotation_part(statement, unsafe_node)
-    if not unproven_base:
-        unsafe_node = _narrowed_unsafe_node(unsafe_node)
     construct = _construct_name(unsafe_node)
     helper = (
         context.helper_obstacle(path, statement, unsafe_node)
@@ -2456,6 +2434,7 @@ class _DeclarativeBinding:
         "annotation",
         "function",
         "pattern",
+        "path",
         "module",
     ] = "class"
     enum_members: frozenset[str] | None = None
@@ -2988,6 +2967,17 @@ _RUN_LIMITS_FIELDS = frozenset(
         "finish_reserve_seconds",
     }
 )
+_TASK_TYPE_SPEC_FIELDS = frozenset(
+    {"name", "description", "agent_name", "input_schema", "creation"}
+)
+_RESOLUTION_ACTOR_FIELDS = frozenset({"subject", "tenant", "source", "claims"})
+_RESOLUTION_ACTOR_SOURCE_IMPORTS = frozenset(
+    {
+        ("cayu.approvals", "ResolutionActorSource"),
+        ("cayu.approvals.actors", "ResolutionActorSource"),
+    }
+)
+_RESOLUTION_ACTOR_SOURCE_MEMBERS = frozenset({"HTTP_AUTH", "REQUEST", "SYSTEM"})
 _TASK_RETRY_BUDGET_IMPORTS = frozenset(
     {("cayu.tasks", "TaskRetryBudget"), ("cayu.tasks.retry_budgets", "TaskRetryBudget")}
 )
@@ -3008,18 +2998,248 @@ _CAYU_CONFIGURATION_MODELS: Mapping[tuple[str, str | None], frozenset[str]] = {
     **dict.fromkeys(_TASK_RETRY_BUDGET_IMPORTS, _TASK_RETRY_BUDGET_FIELDS),
     ("cayu.tasks", "TaskRetryPolicy"): _TASK_RETRY_POLICY_FIELDS,
     ("cayu.tasks.records", "TaskRetryPolicy"): _TASK_RETRY_POLICY_FIELDS,
+    ("cayu.tasks", "TaskTypeSpec"): _TASK_TYPE_SPEC_FIELDS,
+    ("cayu.tasks.types", "TaskTypeSpec"): _TASK_TYPE_SPEC_FIELDS,
+    ("cayu.approvals", "ResolutionActor"): _RESOLUTION_ACTOR_FIELDS,
+    ("cayu.approvals.actors", "ResolutionActor"): _RESOLUTION_ACTOR_FIELDS,
     ("cayu.budgets", "RunLimits"): _RUN_LIMITS_FIELDS,
     ("cayu.budgets.run_limits", "RunLimits"): _RUN_LIMITS_FIELDS,
 }
 
+# Pure pathlib classes, path-computing methods, and data-only properties.
+_PATH_CONSTRUCTORS = frozenset(
+    {
+        ("pathlib", "Path"),
+        ("pathlib", "PurePath"),
+        ("pathlib", "PurePosixPath"),
+        ("pathlib", "PureWindowsPath"),
+    }
+)
+_PATH_SINGLE_DATA_ARG_METHODS = frozenset({"with_name", "with_suffix", "with_stem"})
+_PATH_COMPUTING_METHODS = _PATH_SINGLE_DATA_ARG_METHODS | frozenset(
+    {"joinpath", "relative_to", "resolve"}
+)
+_PATH_DATA_ATTRIBUTES = frozenset(
+    {"anchor", "drive", "name", "parts", "root", "stem", "suffix", "suffixes"}
+)
+_MODULE_DATA_ATTRIBUTES = frozenset({"__doc__", "__file__", "__name__", "__package__"})
 
-def _stdlib_value_is_inert(
+# Proves whether an expression computes plain data in the current scope.
+_DataExpr = Callable[[ast.expr], bool]
+
+
+def _default_data_expr(
+    expression: ast.expr,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    proofs: Mapping[str, _DeclarativeBinding],
+) -> bool:
+    return _declaration_value_is_inert(expression, proofs) or (
+        isinstance(expression, ast.Name)
+        and expression.id in _MODULE_DATA_ATTRIBUTES
+        and expression.id not in rebound
+        and expression.id not in imports
+    )
+
+
+def _path_expression_is_inert(
+    expression: ast.expr,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding] = {},
+    data_expr: _DataExpr | None = None,
+) -> bool:
+    """Whether *expression* computes a ``pathlib.Path`` without reading or writing files."""
+
+    def is_data(item: ast.expr) -> bool:
+        return (data_expr is not None and data_expr(item)) or _default_data_expr(
+            item, imports, rebound, proofs
+        )
+
+    def is_path(item: ast.expr) -> bool:
+        return _path_expression_is_inert(item, imports, rebound, root, proofs, data_expr)
+
+    def is_part(item: ast.expr) -> bool:
+        return is_data(item) or _path_derived_value_is_inert(
+            item, imports, rebound, root, proofs, data_expr
+        )
+
+    if isinstance(expression, ast.Name):
+        proof = proofs.get(expression.id)
+        return proof is not None and proof.kind == "path" and proof.line < expression.lineno
+    if (
+        isinstance(expression, ast.Call)
+        and _trusted_symbol(expression.func, imports, rebound, root) in _PATH_CONSTRUCTORS
+    ):
+        return (
+            not expression.keywords
+            and not any(isinstance(arg, ast.Starred) for arg in expression.args)
+            and all(is_part(arg) for arg in expression.args)
+        )
+    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Div):
+        left_path = is_path(expression.left)
+        right_path = is_path(expression.right)
+        return (left_path and is_part(expression.right)) or (
+            right_path and is_part(expression.left)
+        )
+    if isinstance(expression, ast.Attribute) and expression.attr == "parent":
+        return is_path(expression.value)
+    if (
+        isinstance(expression, ast.Subscript)
+        and isinstance(expression.value, ast.Attribute)
+        and expression.value.attr == "parents"
+        and is_path(expression.value.value)
+    ):
+        return not isinstance(expression.slice, ast.Slice) and is_data(expression.slice)
+    if (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Attribute)
+        and expression.func.attr in _PATH_COMPUTING_METHODS
+        and is_path(expression.func.value)
+    ):
+        if any(isinstance(arg, ast.Starred) for arg in expression.args) or any(
+            keyword.arg is None for keyword in expression.keywords
+        ):
+            return False
+        method = expression.func.attr
+        if method == "resolve":
+            return (
+                len(expression.args) + len(expression.keywords) <= 1
+                and all(is_data(arg) for arg in expression.args)
+                and all(
+                    keyword.arg == "strict" and is_data(keyword.value)
+                    for keyword in expression.keywords
+                )
+            )
+        if method in _PATH_SINGLE_DATA_ARG_METHODS:
+            expected_kw = method.removeprefix("with_")
+            return (
+                len(expression.args) + len(expression.keywords) == 1
+                and all(is_part(arg) for arg in expression.args)
+                and all(
+                    keyword.arg == expected_kw and is_part(keyword.value)
+                    for keyword in expression.keywords
+                )
+            )
+        if method == "joinpath":
+            return not expression.keywords and all(is_part(arg) for arg in expression.args)
+        if method == "relative_to":
+            return (
+                len(expression.args) >= 1
+                and all(is_part(arg) for arg in expression.args)
+                and all(
+                    keyword.arg == "walk_up" and is_data(keyword.value)
+                    for keyword in expression.keywords
+                )
+            )
+    return False
+
+
+def _unsafe_path_call_argument(
     call: ast.Call,
     imports: Mapping[str, tuple[str, str | None]],
     rebound: frozenset[str],
     root: Path,
+    proofs: Mapping[str, _DeclarativeBinding],
+    data_expr: _DataExpr | None,
+) -> ast.expr | None:
+    """Return the failing argument of a trusted ``Path(...)`` call, or None."""
+    if _trusted_symbol(call.func, imports, rebound, root) not in _PATH_CONSTRUCTORS:
+        return None
+    for keyword in call.keywords:
+        return keyword.value if keyword.arg is None else call
+
+    def is_part(item: ast.expr) -> bool:
+        return (
+            (data_expr is not None and data_expr(item))
+            or _default_data_expr(item, imports, rebound, proofs)
+            or _path_derived_value_is_inert(item, imports, rebound, root, proofs, data_expr)
+        )
+
+    for arg in call.args:
+        if isinstance(arg, ast.Starred):
+            return arg.value
+        if not is_part(arg):
+            return _narrow_unproven_data(arg, is_part)
+    return None
+
+
+def _slice_is_data(node: ast.expr, is_data: _DataExpr) -> bool:
+    if isinstance(node, ast.Slice):
+        return all(part is None or is_data(part) for part in (node.lower, node.upper, node.step))
+    return is_data(node)
+
+
+def _path_derived_value_is_inert(
+    expression: ast.expr,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding] = {},
+    data_expr: _DataExpr | None = None,
 ) -> bool:
-    """Admit a standard-library value built from literals; it has no descriptor hooks."""
+    """Whether *expression* is a pure ``Path`` or a read-only property derived from one."""
+    if _path_expression_is_inert(expression, imports, rebound, root, proofs, data_expr):
+        return True
+
+    def is_data(item: ast.expr) -> bool:
+        return (data_expr is not None and data_expr(item)) or _default_data_expr(
+            item, imports, rebound, proofs
+        )
+
+    if (
+        isinstance(expression, ast.Attribute)
+        and expression.attr in (_PATH_DATA_ATTRIBUTES | {"parents"})
+        and _path_expression_is_inert(expression.value, imports, rebound, root, proofs, data_expr)
+    ):
+        return True
+    if (
+        isinstance(expression, ast.Subscript)
+        and isinstance(expression.value, ast.Attribute)
+        and expression.value.attr == "parents"
+        and _path_expression_is_inert(
+            expression.value.value, imports, rebound, root, proofs, data_expr
+        )
+    ):
+        return _slice_is_data(expression.slice, is_data)
+    if (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Name)
+        and expression.func.id == "str"
+        and "str" not in imports
+        and "str" not in rebound
+        and len(expression.args) == 1
+        and not expression.keywords
+        and _path_expression_is_inert(expression.args[0], imports, rebound, root, proofs, data_expr)
+    ):
+        return True
+    return (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Attribute)
+        and expression.func.attr == "as_posix"
+        and not expression.args
+        and not expression.keywords
+        and _path_expression_is_inert(
+            expression.func.value, imports, rebound, root, proofs, data_expr
+        )
+    )
+
+
+def _stdlib_value_is_inert(
+    expression: ast.expr,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding] = {},
+    data_expr: _DataExpr | None = None,
+) -> bool:
+    """Admit a standard-library value built from literals or pure paths; no descriptor hooks."""
+    if _path_derived_value_is_inert(expression, imports, rebound, root, proofs, data_expr):
+        return True
+    if not isinstance(expression, ast.Call):
+        return False
+    call = expression
     binding = _trusted_symbol(call.func, imports, rebound, root)
     if binding in {("datetime", "datetime"), ("datetime", "date")}:
         # A fixed instant such as datetime(1970, 1, 1, tzinfo=UTC).
@@ -3078,12 +3298,144 @@ def _stdlib_value_is_inert(
     return False
 
 
+def _narrow_unproven_data(
+    value: ast.expr,
+    is_inert: _DataExpr,
+) -> ast.expr:
+    """Return the innermost sub-expression of *value* that *is_inert* refuses."""
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        for item in value.elts:
+            target = item.value if isinstance(item, ast.Starred) else item
+            if not is_inert(target):
+                return _narrow_unproven_data(target, is_inert)
+        return value
+    if isinstance(value, ast.Dict):
+        for key, item in zip(value.keys, value.values, strict=True):
+            if key is None:
+                return _narrow_unproven_data(item, is_inert) if not is_inert(item) else item
+            if not is_inert(key):
+                return _narrow_unproven_data(key, is_inert)
+            if not is_inert(item):
+                return _narrow_unproven_data(item, is_inert)
+        return value
+    if isinstance(value, ast.JoinedStr):
+        for part in value.values:
+            if isinstance(part, ast.FormattedValue):
+                if not is_inert(part.value):
+                    return _narrow_unproven_data(part.value, is_inert)
+                if part.format_spec is not None and not (
+                    isinstance(part.format_spec, ast.JoinedStr)
+                    and all(isinstance(item, ast.Constant) for item in part.format_spec.values)
+                ):
+                    return part.format_spec
+        return value
+    if isinstance(value, ast.BinOp):
+        if not is_inert(value.left):
+            return _narrow_unproven_data(value.left, is_inert)
+        if not is_inert(value.right):
+            return _narrow_unproven_data(value.right, is_inert)
+        return value
+    if isinstance(value, ast.UnaryOp):
+        if not is_inert(value.operand):
+            return _narrow_unproven_data(value.operand, is_inert)
+        return value
+    if isinstance(value, ast.Subscript):
+        if _is_environment_read(value):
+            return value
+        if isinstance(value.value, (ast.Call, ast.Subscript)) and not is_inert(value.value):
+            bad = _narrow_unproven_data(value.value, is_inert)
+            if isinstance(bad, ast.Call):
+                return bad
+        slice_parts = (
+            [part for part in (value.slice.lower, value.slice.upper, value.slice.step) if part]
+            if isinstance(value.slice, ast.Slice)
+            else [value.slice]
+        )
+        for part in slice_parts:
+            if not is_inert(part):
+                bad = _narrow_unproven_data(part, is_inert)
+                if isinstance(bad, ast.Call):
+                    return bad
+        return value
+    return value
+
+
+def _unsafe_cayu_configuration_model(
+    call: ast.Call,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding],
+    data_expr: _DataExpr | None = None,
+) -> ast.expr | None:
+    """Return the argument that makes a reviewed Cayu configuration model unprovable, else None."""
+    binding = _trusted_symbol(call.func, imports, rebound, root)
+    fields = _CAYU_CONFIGURATION_MODELS.get(binding) if binding is not None else None
+    if fields is None:
+        return call
+    if call.args:
+        return call
+
+    def keyword_data_inert(item: ast.expr) -> bool:
+        return (
+            _literal_collection_is_data_only(item)
+            or _declaration_value_is_inert(item, proofs)
+            or (data_expr is not None and data_expr(item))
+        )
+
+    for keyword in call.keywords:
+        if keyword.arg is None or keyword.arg not in fields:
+            return call
+        value = keyword.value
+        if keyword_data_inert(value):
+            continue
+        if (
+            isinstance(value, ast.Call)
+            and _trusted_symbol(value.func, imports, rebound, root) == ("decimal", "Decimal")
+            and _stdlib_value_is_inert(value, imports, rebound, root, proofs, data_expr)
+        ):
+            continue
+        if (
+            # A tuple of nested models: RetryPolicy(retry_on_error_codes=(...)).
+            keyword.arg == "retry_on_error_codes" and isinstance(value, ast.Tuple)
+        ):
+            nested_bad: ast.expr | None = None
+            for item in value.elts:
+                if (
+                    isinstance(item, ast.Call)
+                    and _CAYU_CONFIGURATION_MODELS.get(
+                        _trusted_symbol(item.func, imports, rebound, root) or ("", None)
+                    )
+                    is _RETRY_ERROR_CODE_FIELDS
+                ):
+                    nested_bad = _unsafe_cayu_configuration_model(
+                        item, imports, rebound, root, proofs, data_expr
+                    )
+                else:
+                    nested_bad = item
+                if nested_bad is not None:
+                    return nested_bad
+            continue
+        if (
+            fields is _RESOLUTION_ACTOR_FIELDS
+            and keyword.arg == "source"
+            and isinstance(value, ast.Attribute)
+            and _trusted_symbol(value.value, imports, rebound, root)
+            in _RESOLUTION_ACTOR_SOURCE_IMPORTS
+            and value.attr in _RESOLUTION_ACTOR_SOURCE_MEMBERS
+        ):
+            continue
+        return _narrow_unproven_data(value, keyword_data_inert)
+    return None
+
+
 def _stdlib_declaration_is_inert(
     call: ast.Call,
     imports: Mapping[str, tuple[str, str | None]],
     rebound: frozenset[str],
     root: Path,
     proofs: Mapping[str, _DeclarativeBinding],
+    data_expr: _DataExpr | None = None,
 ) -> bool:
     """Admit identity declarations with literal data, never arbitrary factories."""
     binding = _trusted_symbol(call.func, imports, rebound, root)
@@ -3108,35 +3460,14 @@ def _stdlib_declaration_is_inert(
             and proof.enum_members is not None
             and proof.line < call.lineno
         )
+    if _path_derived_value_is_inert(call, imports, rebound, root, proofs, data_expr):
+        return True
     if binding in _STDLIB_VALUE_CONSTRUCTORS:
-        return _stdlib_value_is_inert(call, imports, rebound, root)
-    if binding is not None and (fields := _CAYU_CONFIGURATION_MODELS.get(binding)) is not None:
-        return not call.args and all(
-            keyword.arg in fields
-            and (
-                _literal_collection_is_data_only(keyword.value)
-                or (
-                    isinstance(keyword.value, ast.Call)
-                    and _trusted_symbol(keyword.value.func, imports, rebound, root)
-                    == ("decimal", "Decimal")
-                    and _stdlib_value_is_inert(keyword.value, imports, rebound, root)
-                )
-                or (
-                    # A tuple of nested models: RetryPolicy(retry_on_error_codes=(...)).
-                    keyword.arg == "retry_on_error_codes"
-                    and isinstance(keyword.value, ast.Tuple)
-                    and all(
-                        isinstance(item, ast.Call)
-                        and _CAYU_CONFIGURATION_MODELS.get(
-                            _trusted_symbol(item.func, imports, rebound, root) or ("", None)
-                        )
-                        is _RETRY_ERROR_CODE_FIELDS
-                        and _stdlib_declaration_is_inert(item, imports, rebound, root, proofs)
-                        for item in keyword.value.elts
-                    )
-                )
-            )
-            for keyword in call.keywords
+        return _stdlib_value_is_inert(call, imports, rebound, root, proofs, data_expr)
+    if binding is not None and binding in _CAYU_CONFIGURATION_MODELS:
+        return (
+            _unsafe_cayu_configuration_model(call, imports, rebound, root, proofs, data_expr)
+            is None
         )
     if (
         isinstance(call.func, ast.Attribute)
@@ -3277,7 +3608,13 @@ def _declaration_value_is_inert(
             isinstance(item, ast.Constant)
             or (
                 isinstance(item, ast.FormattedValue)
-                and item.format_spec is None
+                and (
+                    item.format_spec is None
+                    or (
+                        isinstance(item.format_spec, ast.JoinedStr)
+                        and all(isinstance(part, ast.Constant) for part in item.format_spec.values)
+                    )
+                )
                 and _declaration_value_is_inert(item.value, proofs)
             )
             for item in expression.values
@@ -3368,11 +3705,14 @@ def _unsafe_import_time_expression(
     project_root: Path,
     declarative_bases: Mapping[str, _DeclarativeBinding],
     helper_calls: _HelperCalls | None = None,
+    data_expressions: _DataExpressions | None = None,
 ) -> ast.expr | ast.stmt | None:
     """Return the first construct of *node* that cannot be proven inert at import.
 
     *helper_calls* proves module-level calls to application functions; without
-    it every such call is unproven.
+    it every such call is unproven. *data_expressions* proves plain data
+    expressions (read-only string methods, f-strings, comprehensions over plain
+    data) under the helper-body rules.
     """
     if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
         return (
@@ -3384,6 +3724,20 @@ def _unsafe_import_time_expression(
             else node.value
         )
     declarative_values: set[ast.expr] = set()
+
+    def make_data_expr(
+        enclosing: ast.expr,
+        shadowed: frozenset[str],
+        *,
+        allow_mutable_constants: bool | None = None,
+        allow_helpers: bool = False,
+    ) -> _DataExpr | None:
+        if data_expressions is None:
+            return None
+        return lambda item: data_expressions(
+            item, enclosing, shadowed, allow_mutable_constants, allow_helpers
+        )
+
     for decorator, class_rebound_names in _import_time_decorator_uses(node):
         decorator_rebound_names = rebound_names | class_rebound_names
         if _trusted_symbol(decorator, import_bindings, decorator_rebound_names, project_root) in {
@@ -3544,11 +3898,13 @@ def _unsafe_import_time_expression(
                     and statement.value is not None
                     and (
                         _declaration_value_is_inert(statement.value, class_proofs)
-                        or (
-                            isinstance(statement.value, ast.Call)
-                            and _stdlib_value_is_inert(
-                                statement.value, import_bindings, class_scope, project_root
-                            )
+                        or _stdlib_value_is_inert(
+                            statement.value,
+                            import_bindings,
+                            class_scope,
+                            project_root,
+                            class_proofs,
+                            make_data_expr(statement.value, class_bindings),
                         )
                     )
                 ):
@@ -3648,49 +4004,87 @@ def _unsafe_import_time_expression(
     # subclasses. Every newly admitted namespace needs the same value proof.
     for definition in _import_time_class_nodes(node):
         class_bindings = _scope_rebound_names(definition.body, include_imports=True)
+        class_scope = rebound_names | class_bindings
         class_proofs = {
             name: proof for name, proof in declarative_bases.items() if name not in class_bindings
         }
-        values = declarative_values | {
-            statement.value
-            for statement in definition.body
-            if isinstance(statement, (ast.Assign, ast.AnnAssign))
-            and statement.value is not None
-            and (
-                _declaration_value_is_inert(statement.value, class_proofs)
+        class_identities = declarative_identities - class_bindings
+        values = set(declarative_values)
+        for statement in definition.body:
+            if not (
+                isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None
+            ):
+                continue
+            stmt_value = statement.value
+            class_data_expr = make_data_expr(stmt_value, class_bindings)
+            class_path_data_expr = make_data_expr(stmt_value, class_bindings, allow_helpers=True)
+            toolspec_data_expr = make_data_expr(
+                stmt_value, class_bindings, allow_mutable_constants=False
+            )
+            if (
+                _declaration_value_is_inert(stmt_value, class_proofs)
                 or _runtime_namespace_value_is_inert(
-                    statement.value,
+                    stmt_value,
                     import_bindings,
-                    rebound_names | class_bindings,
+                    class_scope,
                     project_root,
                     class_proofs,
-                    declarative_identities - class_bindings,
+                    class_identities,
+                    toolspec_data_expr,
                 )
                 # dataclasses.Field.__set_name__ only forwards to a literal default.
                 or (
-                    isinstance(statement.value, ast.Call)
+                    isinstance(stmt_value, ast.Call)
                     and _dataclass_field_is_declarative(
-                        statement.value,
+                        stmt_value,
                         import_bindings=import_bindings,
-                        rebound_names=rebound_names | class_bindings,
+                        rebound_names=class_scope,
                     )
                 )
-                or _empty_immutable_collection(
-                    statement.value, import_bindings, rebound_names | class_bindings
+                or _empty_immutable_collection(stmt_value, import_bindings, class_scope)
+                or _stdlib_value_is_inert(
+                    stmt_value,
+                    import_bindings,
+                    class_scope,
+                    project_root,
+                    class_proofs,
+                    class_path_data_expr,
                 )
                 or (
-                    isinstance(statement.value, ast.Call)
-                    and _stdlib_value_is_inert(
-                        statement.value,
+                    isinstance(stmt_value, ast.Call)
+                    and _trusted_symbol(stmt_value.func, import_bindings, class_scope, project_root)
+                    in _CAYU_CONFIGURATION_MODELS
+                    and _unsafe_cayu_configuration_model(
+                        stmt_value,
                         import_bindings,
-                        rebound_names | class_bindings,
+                        class_scope,
                         project_root,
+                        class_proofs,
+                        class_data_expr,
                     )
+                    is None
                 )
-            )
-        }
+                or (class_data_expr is not None and class_data_expr(stmt_value))
+            ):
+                values.add(stmt_value)
         unsafe_namespace = _unsafe_class_namespace(definition, declarative_values=values)
         if unsafe_namespace is not None:
+            if isinstance(unsafe_namespace, ast.Call):
+                return _unsafe_declaration_argument(
+                    unsafe_namespace,
+                    imports=import_bindings,
+                    rebound=class_scope,
+                    root=project_root,
+                    proofs=class_proofs,
+                    identities=class_identities,
+                    data_expr=make_data_expr(unsafe_namespace, class_bindings),
+                    toolspec_data_expr=make_data_expr(
+                        unsafe_namespace, class_bindings, allow_mutable_constants=False
+                    ),
+                    path_data_expr=make_data_expr(
+                        unsafe_namespace, class_bindings, allow_helpers=True
+                    ),
+                )
             return unsafe_namespace
     for expression, class_rebound_names in _import_time_expression_uses(node):
         expression_rebound_names = rebound_names | class_rebound_names
@@ -3699,6 +4093,12 @@ def _unsafe_import_time_expression(
             for name, proof in declarative_bases.items()
             if name not in class_rebound_names
         }
+        expression_identities = declarative_identities - class_rebound_names
+        expr_data_expr = make_data_expr(expression, class_rebound_names)
+        path_data_expr = make_data_expr(expression, class_rebound_names, allow_helpers=True)
+        toolspec_data_expr = make_data_expr(
+            expression, class_rebound_names, allow_mutable_constants=False
+        )
         if _pydantic_annotation_is_declarative(
             expression,
             import_bindings=import_bindings,
@@ -3712,10 +4112,48 @@ def _unsafe_import_time_expression(
                 mutation_target.ctx, (ast.Store, ast.Del)
             ):
                 return mutation_target
+        evaluated_calls = _evaluated_calls(expression)
+        proven_calls: set[ast.Call] = set()
+        proven_call_funcs: set[ast.AST] = set()
+        for call in evaluated_calls:
+            if _stdlib_value_is_inert(
+                call,
+                import_bindings,
+                expression_rebound_names,
+                project_root,
+                expression_proofs,
+                path_data_expr,
+            ) or (expr_data_expr is not None and expr_data_expr(call)):
+                proven_calls.add(call)
+                proven_call_funcs.add(call.func)
+            elif isinstance(call.func, ast.Attribute) and _path_expression_is_inert(
+                call.func.value,
+                import_bindings,
+                expression_rebound_names,
+                project_root,
+                expression_proofs,
+                path_data_expr,
+            ):
+                # Let the call check report an unproven Path method (e.g. write_text)
+                # as a call so effect classification runs on it.
+                proven_call_funcs.add(call.func)
         for attribute in _evaluated_attributes(expression):
-            if _enum_value_is_declarative(
-                attribute, expression_proofs
-            ) or _module_attribute_is_declarative(attribute, expression_proofs):
+            if (
+                _enum_value_is_declarative(attribute, expression_proofs)
+                or _module_attribute_is_declarative(attribute, expression_proofs)
+                or attribute in proven_call_funcs
+                or (
+                    attribute.attr in (_PATH_DATA_ATTRIBUTES | {"parent", "parents"})
+                    and _path_expression_is_inert(
+                        attribute.value,
+                        import_bindings,
+                        expression_rebound_names,
+                        project_root,
+                        expression_proofs,
+                        path_data_expr,
+                    )
+                )
+            ):
                 continue
             root_name = _expression_root_name(attribute)
             if root_name in expression_rebound_names and root_name not in declarative_identities:
@@ -3742,6 +4180,15 @@ def _unsafe_import_time_expression(
                 project_root=project_root,
             ):
                 continue
+            if _path_derived_value_is_inert(
+                subscript,
+                import_bindings,
+                expression_rebound_names,
+                project_root,
+                expression_proofs,
+                path_data_expr,
+            ) or (expr_data_expr is not None and expr_data_expr(subscript)):
+                continue
             root_name = _expression_root_name(subscript.value)
             binding = import_bindings.get(root_name) if root_name is not None else None
             if root_name is not None and (
@@ -3755,24 +4202,91 @@ def _unsafe_import_time_expression(
                 )
             ):
                 return subscript
-        for call in _evaluated_calls(expression):
-            if (
-                _trusted_symbol(call.func, import_bindings, expression_rebound_names, project_root)
-                in _TOOL_SPEC_IMPORTS
-            ):
-                if not _runtime_namespace_value_is_inert(
+        for call in evaluated_calls:
+            trusted = _trusted_symbol(
+                call.func, import_bindings, expression_rebound_names, project_root
+            )
+            if trusted in _TOOL_SPEC_IMPORTS:
+                unsafe_arg = _unsafe_toolspec_call(
                     call,
                     import_bindings,
                     expression_rebound_names,
                     project_root,
                     expression_proofs,
-                    declarative_identities - class_rebound_names,
-                ):
-                    return call
+                    expression_identities,
+                    toolspec_data_expr,
+                )
+                if unsafe_arg is not None:
+                    return unsafe_arg
                 continue
-            if call in declarative_values or _stdlib_declaration_is_inert(
-                call, import_bindings, expression_rebound_names, project_root, expression_proofs
+            if trusted in _EXECUTION_PROFILE_IDENTITY_IMPORTS:
+                # Module-level identity calls accept helper-built or imported
+                # constants; unpacking is refused because iterating an unproven
+                # object can run hooks before the constructor is called. Nested
+                # calls, attributes and subscripts are still checked individually.
+                for arg in call.args:
+                    if isinstance(arg, ast.Starred):
+                        return arg.value
+                for keyword in call.keywords:
+                    if keyword.arg is None:
+                        return keyword.value
+                continue
+            if trusted is not None and trusted in _CAYU_CONFIGURATION_MODELS:
+                unsafe_arg = _unsafe_cayu_configuration_model(
+                    call,
+                    import_bindings,
+                    expression_rebound_names,
+                    project_root,
+                    expression_proofs,
+                    expr_data_expr,
+                )
+                if unsafe_arg is not None:
+                    return unsafe_arg
+                continue
+            if (
+                call in declarative_values
+                or call in proven_calls
+                or _stdlib_declaration_is_inert(
+                    call,
+                    import_bindings,
+                    expression_rebound_names,
+                    project_root,
+                    expression_proofs,
+                    path_data_expr,
+                )
             ):
+                continue
+            if trusted in _PATH_CONSTRUCTORS:
+                for keyword in call.keywords:
+                    return keyword.value if keyword.arg is None else call
+                for arg in call.args:
+                    if isinstance(arg, ast.Starred) and not (
+                        _declaration_value_is_inert(arg.value, expression_proofs)
+                        or (path_data_expr is not None and path_data_expr(arg.value))
+                    ):
+                        return arg.value
+                # Non-call arguments (such as imported constants or stdlib
+                # attributes) fall through to the attribute, subscript and call
+                # checks above and in subsequent iterations of this loop.
+                continue
+            if (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr == "resolve"
+                and isinstance(call.func.value, ast.Call)
+                and _trusted_symbol(
+                    call.func.value.func,
+                    import_bindings,
+                    expression_rebound_names,
+                    project_root,
+                )
+                in _PATH_CONSTRUCTORS
+            ):
+                for arg in call.args:
+                    if isinstance(arg, ast.Starred):
+                        return arg.value
+                for keyword in call.keywords:
+                    if keyword.arg is None:
+                        return keyword.value
                 continue
             if _import_call_is_declarative(
                 call,
@@ -4257,23 +4771,55 @@ def _metadata_shape(
     return None
 
 
+def _unsafe_identity_call(
+    call: ast.Call,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding] = {},
+    data_expr: _DataExpr | None = None,
+) -> ast.expr | None:
+    """Return the argument that makes a Runtime behavior identity unprovable, else None."""
+
+    if (
+        _trusted_symbol(call.func, imports, rebound, root)
+        not in _EXECUTION_PROFILE_IDENTITY_IMPORTS
+    ):
+        return call
+
+    def arg_inert(item: ast.expr) -> bool:
+        return (
+            _literal_collection_is_data_only(item)
+            or _declaration_value_is_inert(item, proofs)
+            or (data_expr is not None and data_expr(item))
+        )
+
+    for arg in call.args:
+        if isinstance(arg, ast.Starred):
+            return arg.value
+        if not arg_inert(arg):
+            return _narrow_unproven_data(arg, arg_inert)
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            return keyword.value
+        if not arg_inert(keyword.value):
+            return _narrow_unproven_data(keyword.value, arg_inert)
+    return None
+
+
 def _identity_call_is_inert(
     value: ast.expr,
     imports: Mapping[str, tuple[str, str | None]],
     rebound: frozenset[str],
     root: Path,
+    proofs: Mapping[str, _DeclarativeBinding] = {},
+    data_expr: _DataExpr | None = None,
 ) -> bool:
-    """A Runtime behavior identity built only from literal data."""
+    """A Runtime behavior identity built only from literal or inert data."""
 
     return (
         isinstance(value, ast.Call)
-        and _trusted_symbol(value.func, imports, rebound, root)
-        in _EXECUTION_PROFILE_IDENTITY_IMPORTS
-        and all(_literal_collection_is_data_only(arg) for arg in value.args)
-        and all(
-            keyword.arg is not None and _literal_collection_is_data_only(keyword.value)
-            for keyword in value.keywords
-        )
+        and _unsafe_identity_call(value, imports, rebound, root, proofs, data_expr) is None
     )
 
 
@@ -4311,56 +4857,130 @@ def _names_largest_terminal_payload(
     return binding == ("cayu.tools", None) and not _import_binding_is_project_local(root, binding)
 
 
-def _toolspec_metadata_is_inert(
+def _unsafe_toolspec_metadata(
     value: ast.expr,
     imports: Mapping[str, tuple[str, str | None]],
     rebound: frozenset[str],
     root: Path,
     proofs: Mapping[str, _DeclarativeBinding],
     identities: frozenset[str] = frozenset(),
-) -> bool:
-    """Prove metadata without evaluating application objects or their hooks.
+    data_expr: _DataExpr | None = None,
+) -> ast.expr | None:
+    """Return the sub-expression that makes ToolSpec metadata unprovable, else None.
 
-    A nested literal ``ExecutionProfileBehaviorIdentity(...)``, or a module-level
-    constant holding one, is the documented way to version a tool's behavior.
+    A nested literal ``ExecutionProfileBehaviorIdentity(...)``, a module-level
+    constant holding one, a pure ``Path`` expression, or a plain data expression
+    (f-strings, read-only string methods, comprehensions over plain data) are
+    all proven inert.
     """
 
-    def safe(item: ast.expr) -> bool:
-        return _toolspec_metadata_is_inert(item, imports, rebound, root, proofs, identities)
+    def unsafe(item: ast.expr) -> ast.expr | None:
+        return _unsafe_toolspec_metadata(
+            item, imports, rebound, root, proofs, identities, data_expr
+        )
 
     if isinstance(value, ast.Constant):
-        return True
+        return None
     if _names_largest_terminal_payload(value, imports, rebound, root):
-        return True
+        return None
     if isinstance(value, ast.Name):
         if value.id in identities:
-            return True
+            return None
         proof = proofs.get(value.id)
-        return proof is not None and proof.kind == "literal" and proof.line < value.lineno
+        if proof is not None and proof.kind == "literal" and proof.line < value.lineno:
+            return None
+        if data_expr is not None and data_expr(value):
+            return None
+        return value
+    if _stdlib_value_is_inert(value, imports, rebound, root, proofs, data_expr):
+        return None
+    if data_expr is not None and data_expr(value):
+        return None
     if isinstance(value, ast.Attribute):
         if value.attr == "pattern" and isinstance(value.value, ast.Name):
             # A compiled pattern constant's source string.
             proof = proofs.get(value.value.id)
-            return proof is not None and proof.kind == "pattern" and proof.line < value.lineno
-        return _trusted_symbol(
+            if proof is not None and proof.kind == "pattern" and proof.line < value.lineno:
+                return None
+        if _trusted_symbol(
             value.value, imports, rebound, root
-        ) in _TOOL_EFFECT_IMPORTS and value.attr in {"NONE", "IDEMPOTENT", "EXTERNAL"}
+        ) in _TOOL_EFFECT_IMPORTS and value.attr in {"NONE", "IDEMPOTENT", "EXTERNAL"}:
+            return None
+        return value
     if isinstance(value, ast.UnaryOp):
-        return _declaration_value_is_inert(value, proofs)
+        if _declaration_value_is_inert(value, proofs):
+            return None
+        return unsafe(value.operand) or value
     if isinstance(value, ast.BinOp):
         # Bounded arithmetic on numbers only; no operators on application objects.
-        return _bounded_number(value, proofs) is not None or _metadata_shape(value, proofs) == "str"
+        if _bounded_number(value, proofs) is not None or _metadata_shape(value, proofs) == "str":
+            return None
+        if (bad := unsafe(value.left)) is not None:
+            return bad
+        if (bad := unsafe(value.right)) is not None:
+            return bad
+        return value
+    if isinstance(value, ast.JoinedStr):
+        for part in value.values:
+            if isinstance(part, ast.Constant):
+                continue
+            if not isinstance(part, ast.FormattedValue):
+                return part
+            if part.format_spec is not None and not (
+                isinstance(part.format_spec, ast.JoinedStr)
+                and all(isinstance(item, ast.Constant) for item in part.format_spec.values)
+            ):
+                return part.format_spec
+            if not (
+                _declaration_value_is_inert(part.value, proofs)
+                or (data_expr is not None and data_expr(part.value))
+                or _names_largest_terminal_payload(part.value, imports, rebound, root)
+                or _stdlib_value_is_inert(part.value, imports, rebound, root, proofs, data_expr)
+            ):
+                return unsafe(part.value) or part.value
+        return None
     if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-        return all(safe(item) for item in value.elts)
+        for item in value.elts:
+            target = item.value if isinstance(item, ast.Starred) else item
+            if (bad := unsafe(target)) is not None:
+                return bad
+            if isinstance(item, ast.Starred):
+                return target
+        return None
     if isinstance(value, ast.Dict):
-        return all(
-            key is not None and safe(key) and safe(item)
-            for key, item in zip(value.keys, value.values, strict=True)
+        for key, item in zip(value.keys, value.values, strict=True):
+            if key is None:
+                return unsafe(item) or item
+            if (bad := unsafe(key)) is not None:
+                return bad
+            if (bad := unsafe(item)) is not None:
+                return bad
+        return None
+    if isinstance(value, ast.Subscript):
+        if _is_environment_read(value):
+            return value
+        if (
+            isinstance(value.value, (ast.Call, ast.Subscript))
+            and (bad := unsafe(value.value)) is not None
+            and isinstance(bad, ast.Call)
+        ):
+            return bad
+        slice_parts = (
+            [part for part in (value.slice.lower, value.slice.upper, value.slice.step) if part]
+            if isinstance(value.slice, ast.Slice)
+            else [value.slice]
         )
-    if _identity_call_is_inert(value, imports, rebound, root):
-        return True
+        for part in slice_parts:
+            if (bad := unsafe(part)) is not None and isinstance(bad, ast.Call):
+                return bad
+        return value
     if isinstance(value, ast.Call):
-        return (
+        if (
+            _trusted_symbol(value.func, imports, rebound, root)
+            in _EXECUTION_PROFILE_IDENTITY_IMPORTS
+        ):
+            return _unsafe_identity_call(value, imports, rebound, root, proofs, data_expr)
+        if (
             isinstance(value.func, ast.Name)
             and value.func.id == "list"
             and "list" not in imports
@@ -4368,9 +4988,86 @@ def _toolspec_metadata_is_inert(
             and len(value.args) == 1
             and not value.keywords
             and _metadata_shape(value.args[0], proofs) == "tuple"
-            and safe(value.args[0])
+            and unsafe(value.args[0]) is None
+        ):
+            return None
+        if (
+            isinstance(value.func, ast.Attribute)
+            and not _demonstrated_effect(value)
+            and isinstance(value.func.value, (ast.Call, ast.Subscript))
+            and (bad := unsafe(value.func.value)) is not None
+            and isinstance(bad, ast.Call)
+        ):
+            return bad
+    return value
+
+
+def _unsafe_toolspec_call(
+    call: ast.Call,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding],
+    identities: frozenset[str] = frozenset(),
+    data_expr: _DataExpr | None = None,
+) -> ast.expr | None:
+    """Return the unprovable argument expression of a trusted ``ToolSpec(...)``, else None."""
+    if _trusted_symbol(call.func, imports, rebound, root) not in _TOOL_SPEC_IMPORTS:
+        return call
+    for arg in call.args:
+        if isinstance(arg, ast.Starred):
+            return arg.value
+        if (
+            bad := _unsafe_toolspec_metadata(
+                arg, imports, rebound, root, proofs, identities, data_expr
+            )
+        ) is not None:
+            return bad
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            return keyword.value
+        if (
+            bad := _unsafe_toolspec_metadata(
+                keyword.value, imports, rebound, root, proofs, identities, data_expr
+            )
+        ) is not None:
+            return bad
+    return None
+
+
+def _unsafe_declaration_argument(
+    call: ast.Call,
+    *,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+    proofs: Mapping[str, _DeclarativeBinding],
+    identities: frozenset[str],
+    data_expr: _DataExpr | None,
+    toolspec_data_expr: _DataExpr | None,
+    path_data_expr: _DataExpr | None = None,
+) -> ast.expr:
+    """Point at the unprovable argument of a refused trusted declaration, or *call* itself."""
+    trusted = _trusted_symbol(call.func, imports, rebound, root)
+    if trusted in _TOOL_SPEC_IMPORTS:
+        return (
+            _unsafe_toolspec_call(
+                call, imports, rebound, root, proofs, identities, toolspec_data_expr
+            )
+            or call
         )
-    return False
+    if trusted in _EXECUTION_PROFILE_IDENTITY_IMPORTS:
+        return _unsafe_identity_call(call, imports, rebound, root, proofs, data_expr) or call
+    if trusted is not None and trusted in _CAYU_CONFIGURATION_MODELS:
+        return (
+            _unsafe_cayu_configuration_model(call, imports, rebound, root, proofs, data_expr)
+            or call
+        )
+    if trusted in _PATH_CONSTRUCTORS:
+        return (
+            _unsafe_path_call_argument(call, imports, rebound, root, proofs, path_data_expr) or call
+        )
+    return call
 
 
 def _runtime_namespace_value_is_inert(
@@ -4380,6 +5077,7 @@ def _runtime_namespace_value_is_inert(
     root: Path,
     proofs: Mapping[str, _DeclarativeBinding],
     identities: frozenset[str] = frozenset(),
+    data_expr: _DataExpr | None = None,
 ) -> bool:
     """Reviewed immutable Runtime metadata cannot supply descriptor hooks."""
     if isinstance(value, ast.Attribute):
@@ -4391,17 +5089,11 @@ def _runtime_namespace_value_is_inert(
         isinstance(value, ast.Call)
         and _trusted_symbol(value.func, imports, rebound, root) in _TOOL_SPEC_IMPORTS
     ):
-        return all(
-            _toolspec_metadata_is_inert(arg, imports, rebound, root, proofs, identities)
-            for arg in value.args
-        ) and all(
-            keyword.arg is not None
-            and _toolspec_metadata_is_inert(
-                keyword.value, imports, rebound, root, proofs, identities
-            )
-            for keyword in value.keywords
+        return (
+            _unsafe_toolspec_call(value, imports, rebound, root, proofs, identities, data_expr)
+            is None
         )
-    return _identity_call_is_inert(value, imports, rebound, root)
+    return _identity_call_is_inert(value, imports, rebound, root, proofs, data_expr)
 
 
 def _unsafe_class_namespace(
@@ -4650,6 +5342,25 @@ def _finalize_declaration_proofs(
                 found_augment = True
                 break
     mutable_constants_are_data = not found_augment
+    prover = _helper_call_prover(root, mutable_constants_are_data=mutable_constants_are_data)
+
+    def helper_calls_for(path: Path) -> _HelperCalls:
+        return lambda call, enclosing, shadowed: (
+            prover.check(path, call, enclosing, shadowed).proven
+            or prover.check_builtin(path, call, enclosing, shadowed)
+        )
+
+    def data_expressions_for(path: Path) -> _DataExpressions:
+        return lambda expr, enclosing, shadowed, allow_mutable, allow_helpers: (
+            prover.check_data_expression(
+                path,
+                expr,
+                enclosing,
+                shadowed,
+                allow_mutable_constants=allow_mutable,
+                allow_helpers=allow_helpers,
+            )
+        )
 
     def prove(
         assumed: Mapping[Path, frozenset[ast.stmt]] | None = None,
@@ -4735,9 +5446,24 @@ def _finalize_declaration_proofs(
                             and node.value is not None
                         ):
                             value = node.value
+
+                            def path_data_expr(
+                                item: ast.expr,
+                                enclosing: ast.expr = value,
+                                module_path: Path = path,
+                            ) -> bool:
+                                return prover.check_data_expression(
+                                    module_path,
+                                    item,
+                                    enclosing,
+                                    frozenset(),
+                                    allow_helpers=True,
+                                )
+
                             # Mutable collections are never exported as trusted constants.
                             if isinstance(
-                                value, (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp)
+                                value,
+                                (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp, ast.JoinedStr),
                             ) and _declaration_value_is_inert(value, proven):
                                 if not any(
                                     isinstance(item, (ast.List, ast.Dict, ast.Set))
@@ -4760,6 +5486,15 @@ def _finalize_declaration_proofs(
                                 value, imports[path], rebounds[path]
                             ):
                                 proven[target.id] = _DeclarativeBinding(node.lineno, kind="pattern")
+                            elif _path_expression_is_inert(
+                                value,
+                                imports[path],
+                                rebounds[path],
+                                root,
+                                proven,
+                                path_data_expr,
+                            ):
+                                proven[target.id] = _DeclarativeBinding(node.lineno, kind="path")
                             elif isinstance(
                                 value, (ast.Subscript, ast.BinOp)
                             ) and _pydantic_annotation_is_declarative(
@@ -4786,13 +5521,21 @@ def _finalize_declaration_proofs(
                                 declarative_subscriptions=frozenset(),
                                 project_root=root,
                                 declarative_bases=proven,
+                                helper_calls=helper_calls_for(path),
+                                data_expressions=data_expressions_for(path),
                             )
                             is None
                         ):
                             proven[node.name] = _DeclarativeBinding(node.lineno, kind="function")
                     elif isinstance(node, ast.ClassDef) and node.name in unique[path]:
                         proof = _class_declaration_proof(
-                            root, node, imports[path], rebounds[path], proven
+                            root,
+                            node,
+                            imports[path],
+                            rebounds[path],
+                            proven,
+                            helper_calls=helper_calls_for(path),
+                            data_expressions=data_expressions_for(path),
                         )
                         if proof is not None:
                             proven[node.name] = proof
@@ -4812,7 +5555,6 @@ def _finalize_declaration_proofs(
         return proofs
 
     proofs = prove()
-    prover = _helper_call_prover(root, mutable_constants_are_data=mutable_constants_are_data)
     unproven: dict[Path, tuple[tuple[ast.stmt, ast.expr | ast.stmt], ...]] = {}
     for path, tree in trees.items():
         active[0] = (path, None)
@@ -4950,6 +5692,9 @@ def _class_declaration_proof(
     imports: Mapping[str, tuple[str, str | None]],
     rebound: frozenset[str],
     proven: Mapping[str, _DeclarativeBinding],
+    *,
+    helper_calls: _HelperCalls | None = None,
+    data_expressions: _DataExpressions | None = None,
 ) -> _DeclarativeBinding | None:
     if _class_base_obstacle(root, node, imports, rebound, proven) is not None:
         return None
@@ -4962,6 +5707,8 @@ def _class_declaration_proof(
             declarative_subscriptions=frozenset(),
             project_root=root,
             declarative_bases=proven,
+            helper_calls=helper_calls,
+            data_expressions=data_expressions,
         )
         is not None
     ):
@@ -5174,6 +5921,22 @@ def _module_declaration_failures(
             or prover.check_builtin(path, call, enclosing, shadowed)
         )
 
+    def proven_data_expression(
+        expression: ast.expr,
+        enclosing: ast.expr,
+        shadowed: frozenset[str],
+        allow_mutable_constants: bool | None,
+        allow_helpers: bool,
+    ) -> bool:
+        return prover is not None and prover.check_data_expression(
+            path,
+            expression,
+            enclosing,
+            shadowed,
+            allow_mutable_constants=allow_mutable_constants,
+            allow_helpers=allow_helpers,
+        )
+
     failures: list[tuple[ast.stmt, ast.expr | ast.stmt]] = []
     for statement in tree.body:
         if statements is not None and statement not in statements:
@@ -5212,6 +5975,7 @@ def _module_declaration_failures(
                     else bases
                 ),
                 helper_calls=proven_helper_call,
+                data_expressions=proven_data_expression if prover is not None else None,
             )
         if unsafe is not None:
             failures.append((statement, unsafe))
@@ -6347,6 +7111,9 @@ def _memoizing_decorator_call_is_declarative(
 # Proves a module-level application function call: (call, enclosing expression,
 # class-body names visible at the call).
 _HelperCalls = Callable[[ast.Call, ast.expr, frozenset[str]], bool]
+# Proves an inert plain-data expression: (expression, enclosing expression,
+# class-body names visible at the expression, allow_mutable_constants, allow_helpers).
+_DataExpressions = Callable[[ast.expr, ast.expr, frozenset[str], bool | None, bool], bool]
 
 
 def _helper_call_prover(root: Path, *, mutable_constants_are_data: bool) -> HelperCallProver:
@@ -6368,6 +7135,17 @@ def _helper_call_prover(root: Path, *, mutable_constants_are_data: bool) -> Help
         if namespace is None:
             return False
         import_bindings, rebound_names = namespace
+        trusted = _trusted_symbol(call.func, import_bindings, rebound_names, root)
+        if trusted in _PATH_CONSTRUCTORS or trusted in _EXECUTION_PROFILE_IDENTITY_IMPORTS:
+            return True
+        if (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr in _PATH_COMPUTING_METHODS
+            and isinstance(call.func.value, ast.Call)
+            and _trusted_symbol(call.func.value.func, import_bindings, rebound_names, root)
+            in _PATH_CONSTRUCTORS
+        ):
+            return True
         return _import_call_is_declarative(
             call,
             import_bindings=import_bindings,
@@ -6406,11 +7184,8 @@ def _import_call_is_declarative(
             return False
         if name in {"frozenset", "list", "tuple"}:
             return name not in import_bindings
-        if name == "ExecutionProfileBehaviorIdentity":
-            return import_bindings.get(name) in _EXECUTION_PROFILE_IDENTITY_IMPORTS
         expected_imports = {
             "AgentSpec": ("cayu", "AgentSpec"),
-            "Path": ("pathlib", "Path"),
             "dataclass": ("dataclasses", "dataclass"),
         }
         if name in expected_imports:
@@ -6429,14 +7204,6 @@ def _import_call_is_declarative(
         and call.func.value.id == "re"
     ):
         return import_bindings.get("re") == ("re", None) and "re" not in rebound_names
-    if call.func.attr == "resolve" and isinstance(call.func.value, ast.Call):
-        constructor = call.func.value.func
-        return (
-            isinstance(constructor, ast.Name)
-            and constructor.id == "Path"
-            and import_bindings.get("Path") == ("pathlib", "Path")
-            and "Path" not in rebound_names
-        )
     if call.func.attr == "join":
         return isinstance(call.func.value, ast.Constant) and isinstance(call.func.value.value, str)
     if (

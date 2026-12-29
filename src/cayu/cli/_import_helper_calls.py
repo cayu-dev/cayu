@@ -180,6 +180,50 @@ _DATA_METHODS = frozenset(
         "union",
     }
 )
+# Methods in `_DATA_METHODS` whose return value is always an immutable scalar
+# (str, bytes, int, bool), or a sequence of immutable strings/bytes.
+_SCALAR_DATA_METHODS = frozenset(
+    {
+        "capitalize",
+        "casefold",
+        "count",
+        "endswith",
+        "find",
+        "index",
+        "isalnum",
+        "isalpha",
+        "isascii",
+        "isdecimal",
+        "isdigit",
+        "isdisjoint",
+        "isidentifier",
+        "islower",
+        "isnumeric",
+        "isprintable",
+        "isspace",
+        "issubset",
+        "issuperset",
+        "istitle",
+        "isupper",
+        "join",
+        "lower",
+        "lstrip",
+        "removeprefix",
+        "removesuffix",
+        "replace",
+        "rfind",
+        "rindex",
+        "rstrip",
+        "startswith",
+        "strip",
+        "swapcase",
+        "title",
+        "upper",
+    }
+)
+_STRING_SEQUENCE_DATA_METHODS = frozenset(
+    {"partition", "rpartition", "rsplit", "split", "splitlines"}
+)
 # Builtins and methods that iterate a generator argument before they return,
 # so a generator expression passed straight to one is evaluated where it stands.
 _CONSUMING_BUILTINS = frozenset(
@@ -260,6 +304,7 @@ class _Module:
     functions: dict[str, ast.FunctionDef]
     constants: dict[str, ast.expr | None]
     imports: dict[str, ast.ImportFrom | ast.Import]
+    binding_lines: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -304,6 +349,11 @@ class _Frame:
     local_names: frozenset[str]
     env: dict[str, _Kind] = field(default_factory=dict)
     returns: list[_Kind] = field(default_factory=list)
+    shadowed: frozenset[str] = frozenset()
+    allow_env: bool = True
+    allow_helpers: bool = True
+    allow_mutable_constants: bool | None = None
+    before_line: int | None = None
 
 
 class HelperCallProver:
@@ -330,8 +380,8 @@ class HelperCallProver:
         self._mutable_constants_are_data = mutable_constants_are_data
         self._appendable_collections = appendable_collections
         self._modules: dict[Path, _Module | None] = {}
-        self._constants: dict[tuple[Path, str], _Kind] = {}
-        self._constants_in_progress: set[tuple[Path, str]] = set()
+        self._constants: dict[tuple[Path, str, bool, bool], _Kind] = {}
+        self._constants_in_progress: set[tuple[Path, str, bool, bool]] = set()
         self._frozen_constants: dict[tuple[Path, str], bool] = {}
         self._defaults: dict[tuple[Path, int, int], _Kind] = {}
         self._steps = 0
@@ -361,9 +411,9 @@ class HelperCallProver:
         if not isinstance(callee, _Function):
             return HelperCallVerdict(None)
         self._steps = 0
-        frame = _Frame(module, local_names=frozenset())
+        frame = _Frame(module, local_names=frozenset(), shadowed=shadowed)
         try:
-            env = self._comprehension_env(frame, enclosing, call, shadowed)
+            env = self._comprehension_env(frame, enclosing, call)
             arguments = self._call_site_arguments(frame, call, env, shadowed)
             self._call_function(callee, call, arguments, path, stack=(), depth=1)
         except _Unproven as exc:
@@ -413,11 +463,65 @@ class HelperCallProver:
             # A class-body name hides the module global the proof would read.
             return False
         self._steps = 0
-        frame = _Frame(module, local_names=frozenset())
+        before_line = getattr(call, "lineno", None)
+        frame = _Frame(
+            module,
+            local_names=frozenset(),
+            shadowed=shadowed,
+            allow_env=False,
+            before_line=before_line,
+        )
         try:
-            frame.env = self._comprehension_env(frame, enclosing, call, shadowed)
+            frame.env = self._comprehension_env(frame, enclosing, call)
             frame.local_names = frozenset(frame.env)
             return self._call(frame, call, stack=(), depth=0) == _DATA
+        except (_Unproven, _ProofLimit, RecursionError):
+            return False
+
+    def check_data_expression(
+        self,
+        path: Path,
+        expression: ast.expr,
+        enclosing: ast.expr,
+        shadowed: frozenset[str] = frozenset(),
+        *,
+        allow_mutable_constants: bool | None = None,
+        allow_helpers: bool = False,
+    ) -> bool:
+        """Whether *expression* inside *enclosing* computes only plain data.
+
+        Applies the helper-body rules (literals, f-strings, read-only data
+        methods, comprehensions over plain data, data builtins) without reading
+        the environment at the expression itself. When *allow_helpers* is true,
+        calls to proven application helpers that return plain data are also
+        followed.
+        """
+        module = self._module(path)
+        if module is None:
+            return False
+        if expression is not enclosing:
+            try:
+                in_enclosing = any(item is expression for item in ast.walk(enclosing))
+            except RecursionError:
+                return False
+            if not in_enclosing:
+                return False
+        self._steps = 0
+        before_line = getattr(expression, "lineno", None)
+        frame = _Frame(
+            module,
+            local_names=frozenset(),
+            shadowed=shadowed,
+            allow_env=False,
+            allow_helpers=allow_helpers,
+            allow_mutable_constants=allow_mutable_constants,
+            before_line=before_line,
+        )
+        try:
+            if expression is not enclosing:
+                frame.env = self._comprehension_env(frame, enclosing, expression)
+                frame.local_names = frozenset(frame.env)
+            return self._expression(frame, expression, stack=(), depth=0) == _DATA
         except (_Unproven, _ProofLimit, RecursionError):
             return False
 
@@ -478,6 +582,8 @@ class HelperCallProver:
             return _Opaque()
         count = module.binding_counts.get(name, 0)
         if count == 0:
+            if reexports == 0 and name in _MODULE_ATTRIBUTES:
+                return _Builtin(name)
             # A name a re-exporting module does not bind is a submodule or an
             # ImportError, never the builtin. Binding __builtins__ replaces them.
             if (
@@ -528,8 +634,15 @@ class HelperCallProver:
         local, _target = self._resolve_import(path, module, level)
         return local
 
-    def _constant_kind(self, constant: _Constant) -> _Kind:
-        key = (constant.module.path, constant.name)
+    def _constant_kind(
+        self,
+        constant: _Constant,
+        *,
+        allow_mutable: bool | None = None,
+        allow_helpers: bool = True,
+    ) -> _Kind:
+        use_mutable = self._mutable_constants_are_data and allow_mutable is not False
+        key = (constant.module.path, constant.name, use_mutable, allow_helpers)
         if key in self._constants:
             return self._constants[key]
         if key in self._constants_in_progress:
@@ -542,13 +655,16 @@ class HelperCallProver:
             # A constant holds whatever its own statement produced at import, so
             # it is evaluated in module scope with a fresh call stack. Whether
             # that statement was safe to run is the import check's own concern.
-            kind = self._module_value_kind(constant.module, value)
+            kind = self._module_value_kind(
+                constant.module,
+                value,
+                allow_mutable_constants=allow_mutable,
+                allow_helpers=allow_helpers,
+                before_line=constant.module.binding_lines.get(constant.name),
+            )
             if (
                 kind == _DATA
-                and not (
-                    self._mutable_constants_are_data
-                    and constant.name not in self._appendable_collections
-                )
+                and not (use_mutable and constant.name not in self._appendable_collections)
                 and not self._frozen(constant.module, value, {})
             ):
                 kind = _OPAQUE
@@ -625,6 +741,10 @@ class HelperCallProver:
                     return self._frozen(module, expression.args[0], scope, elements=True)
                 return resolved.name in _SCALAR_BUILTINS
             return False
+        if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute):
+            return expression.func.attr in _SCALAR_DATA_METHODS or (
+                elements and expression.func.attr in _STRING_SEQUENCE_DATA_METHODS
+            )
         if isinstance(expression, (ast.Compare, ast.UnaryOp)):
             return True
         if isinstance(expression, ast.BinOp):
@@ -655,8 +775,22 @@ class HelperCallProver:
         module: _Module,
         value: ast.expr,
         env: dict[str, _Kind] | None = None,
+        *,
+        allow_mutable_constants: bool | None = None,
+        allow_helpers: bool = True,
+        before_line: int | None = None,
+        shadowed: frozenset[str] = frozenset(),
     ) -> _Kind:
-        frame = _Frame(module, local_names=frozenset(env or ()), env=dict(env or {}))
+        frame = _Frame(
+            module,
+            local_names=frozenset(env or ()),
+            env=dict(env or {}),
+            shadowed=shadowed,
+            allow_env=False,
+            allow_helpers=allow_helpers,
+            allow_mutable_constants=allow_mutable_constants,
+            before_line=before_line,
+        )
         try:
             return self._expression(frame, value, stack=(), depth=0)
         except _Unproven:
@@ -668,17 +802,20 @@ class HelperCallProver:
         self,
         frame: _Frame,
         enclosing: ast.expr,
-        call: ast.Call,
-        shadowed: frozenset[str],
+        target: ast.AST,
     ) -> dict[str, _Kind]:
-        """Kinds of the comprehension variables visible at a module-level call."""
+        """Kinds of the comprehension variables visible at a module-level expression."""
         env: dict[str, _Kind] = {}
-        for _comprehension, generators in _comprehensions_around(enclosing, call):
+        for _comprehension, generators in _comprehensions_around(enclosing, target):
             for generator in generators:
-                kind = (
-                    _OPAQUE
-                    if _names(generator.iter) & shadowed
-                    else self._module_value_kind(frame.module, generator.iter, env)
+                kind = self._module_value_kind(
+                    frame.module,
+                    generator.iter,
+                    env,
+                    allow_mutable_constants=frame.allow_mutable_constants,
+                    allow_helpers=frame.allow_helpers,
+                    before_line=frame.before_line,
+                    shadowed=frame.shadowed,
                 )
                 for name in _target_names(generator.target):
                     env[name] = kind
@@ -1013,7 +1150,7 @@ class HelperCallProver:
         if isinstance(expression, _COMPREHENSIONS):
             return self._comprehension(frame, expression, stack=stack, depth=depth)
         if isinstance(expression, ast.Subscript) and isinstance(expression.ctx, ast.Load):
-            if not self._is_environ(frame, expression.value):
+            if not (frame.allow_env and self._is_environ(frame, expression.value)):
                 data(expression.value)
             data(expression.slice)
             return _DATA
@@ -1053,9 +1190,21 @@ class HelperCallProver:
         if name.id in frame.local_names:
             # Read before any assignment on this path.
             raise _Unproven(name, frame.module.path)
+        if name.id in frame.shadowed:
+            return _OPAQUE
+        if (
+            frame.before_line is not None
+            and (bound_line := frame.module.binding_lines.get(name.id)) is not None
+            and bound_line >= frame.before_line
+        ):
+            return _OPAQUE
         resolved = self._resolve_global(frame.module, name.id)
         if isinstance(resolved, _Constant):
-            return self._constant_kind(resolved)
+            return self._constant_kind(
+                resolved,
+                allow_mutable=frame.allow_mutable_constants,
+                allow_helpers=frame.allow_helpers,
+            )
         if isinstance(resolved, _Builtin) and resolved.name in _MODULE_ATTRIBUTES:
             return _DATA
         # Reading a global runs no code; what it holds is unknown.
@@ -1075,6 +1224,11 @@ class HelperCallProver:
             frame.local_names | _comprehension_names(expression),
             dict(frame.env),
             frame.returns,
+            shadowed=frame.shadowed,
+            allow_env=frame.allow_env,
+            allow_helpers=frame.allow_helpers,
+            allow_mutable_constants=frame.allow_mutable_constants,
+            before_line=frame.before_line,
         )
         for generator in expression.generators:
             if generator.is_async:
@@ -1138,7 +1292,7 @@ class HelperCallProver:
         ):
             raise _Unproven(call, path)
         function = call.func
-        if self._is_getenv(frame, function):
+        if frame.allow_env and self._is_getenv(frame, function):
             if call.keywords or not 1 <= len(call.args) <= 2:
                 raise _Unproven(call, path)
             for argument in call.args:
@@ -1153,10 +1307,13 @@ class HelperCallProver:
                     else:
                         self._data(frame, argument, stack=stack, depth=depth, at=call)
                 return _DATA
+            if not frame.allow_helpers:
+                raise _Unproven(call, path)
             receiver = _expression_root(function)
             if (
                 receiver is None
                 or receiver.id in frame.local_names
+                or receiver.id in frame.shadowed
                 or not self._reviewed_call(path, call)
             ):
                 raise _Unproven(call, path)
@@ -1166,7 +1323,11 @@ class HelperCallProver:
             for argument in (*call.args, *(keyword.value for keyword in call.keywords)):
                 self._data(frame, argument, stack=stack, depth=depth, at=call)
             return _OPAQUE
-        if not isinstance(function, ast.Name) or function.id in frame.local_names:
+        if (
+            not isinstance(function, ast.Name)
+            or function.id in frame.local_names
+            or function.id in frame.shadowed
+        ):
             raise _Unproven(call, path)
         resolved = self._resolve_global(frame.module, function.id)
         if isinstance(resolved, _Builtin) and resolved.name == "range":
@@ -1185,6 +1346,8 @@ class HelperCallProver:
                 else:
                     self._data(frame, argument, stack=stack, depth=depth, at=call)
             return _DATA
+        if not frame.allow_helpers:
+            raise _Unproven(call, path)
         if isinstance(resolved, _Function):
             arguments = (
                 [
@@ -1250,6 +1413,7 @@ def _read_module(path: Path, tree: ast.Module) -> _Module:
     functions: dict[str, ast.FunctionDef] = {}
     constants: dict[str, ast.expr | None] = {}
     imports: dict[str, ast.ImportFrom | ast.Import] = {}
+    binding_lines: dict[str, int] = {}
 
     def bind(name: str) -> None:
         counts[name] = counts.get(name, 0) + 1
@@ -1269,16 +1433,22 @@ def _read_module(path: Path, tree: ast.Module) -> _Module:
         elif isinstance(statement, ast.Assign):
             if len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
                 constants[statement.targets[0].id] = statement.value
+                binding_lines[statement.targets[0].id] = statement.lineno
         elif isinstance(statement, ast.AnnAssign):
             if isinstance(statement.target, ast.Name):
                 constants[statement.target.id] = statement.value
+                binding_lines[statement.target.id] = statement.lineno
         elif isinstance(statement, ast.Import):
             for alias in statement.names:
-                imports[alias.asname or alias.name.partition(".")[0]] = statement
+                bound = alias.asname or alias.name.partition(".")[0]
+                imports[bound] = statement
+                binding_lines[bound] = statement.lineno
         elif isinstance(statement, ast.ImportFrom):
             for alias in statement.names:
-                imports[alias.asname or alias.name] = statement
-    return _Module(path, counts, star_import, functions, constants, imports)
+                bound = alias.asname or alias.name
+                imports[bound] = statement
+                binding_lines[bound] = statement.lineno
+    return _Module(path, counts, star_import, functions, constants, imports, binding_lines)
 
 
 def _module_scope_bindings(tree: ast.Module) -> Iterator[str]:
@@ -1398,21 +1568,21 @@ def _comprehension_names(
 
 
 def _comprehensions_around(
-    enclosing: ast.expr, call: ast.Call
+    enclosing: ast.expr, target: ast.AST
 ) -> list[tuple[ast.expr, list[ast.comprehension]]]:
-    """The comprehensions whose variables are visible at *call*, outermost first.
+    """The comprehensions whose variables are visible at *target*, outermost first.
 
-    For each, the generators bound before the call is evaluated: a call in a
+    For each, the generators bound before *target* is evaluated: an expression in a
     generator's iterable sees only the generators before it.
     """
 
     found: list[tuple[ast.expr, list[ast.comprehension]]] = []
 
     def contains(node: ast.AST) -> bool:
-        return any(item is call for item in ast.walk(node))
+        return any(item is target for item in ast.walk(node))
 
     def visit(node: ast.AST) -> bool:
-        if node is call:
+        if node is target:
             return True
         if isinstance(node, _COMPREHENSIONS):
             for index, generator in enumerate(node.generators):
@@ -1435,13 +1605,13 @@ def _comprehensions_around(
     return found
 
 
-def _enclosing_comprehension_names(enclosing: ast.expr, call: ast.Call) -> frozenset[str] | None:
-    """Names comprehensions bind around *call*, or None if *call* is not in *enclosing*."""
-    if not any(item is call for item in ast.walk(enclosing)):
+def _enclosing_comprehension_names(enclosing: ast.expr, target: ast.AST) -> frozenset[str] | None:
+    """Names comprehensions bind around *target*, or None if *target* is not in *enclosing*."""
+    if not any(item is target for item in ast.walk(enclosing)):
         return None
     return frozenset(
         name
-        for _comprehension, generators in _comprehensions_around(enclosing, call)
+        for _comprehension, generators in _comprehensions_around(enclosing, target)
         for generator in generators
         for name in _target_names(generator.target)
     )
