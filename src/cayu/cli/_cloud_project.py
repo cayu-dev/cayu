@@ -42,6 +42,7 @@ from cayu.cli._cloud_session_replacement import (
     session_replacement,
     validate_session_replacement,
 )
+from cayu.cli._git_location import GIT_LOCATION_VARIABLES
 from cayu.cli._serve_readiness import ServeSetupPlan, plan_serve_setup
 from cayu.cli.scaffold_app_database import APP_DATABASE
 
@@ -78,10 +79,6 @@ _SAFE_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"}
 # docs/cayu-cloud.md#what-a-deploy-uploads states it, the exclusions above and how a folder
 # outside Git is read (`_gitignored_folder_files`).
 SOURCE_BUNDLE_MAX_BYTES = 250 * 1024 * 1024
-# Variables that would point the throwaway repository's Git at another repository's files.
-_GIT_LOCATION_VARIABLES = frozenset(
-    {"GIT_COMMON_DIR", "GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_WORK_TREE"}
-)
 # Cayu Cloud's limit on the schedules one Agent declares; keep it identical to Cloud.
 SCHEDULES_LIMIT = 100
 
@@ -2236,11 +2233,7 @@ def _gitignored_folder_files(root: Path) -> tuple[Path, ...] | None:
     every file is a candidate.
     """
 
-    environment = {
-        key: value
-        for key, value in _source_command_environment().items()
-        if key not in _GIT_LOCATION_VARIABLES
-    }
+    environment = _source_command_environment()
     try:
         with tempfile.TemporaryDirectory(prefix="cayu-deploy-source-") as scratch:
             git_dir = os.path.join(scratch, "repository")
@@ -2427,7 +2420,9 @@ def _github_authentication_available(environment: dict[str, str]) -> bool:
 
 def _source_command_environment() -> dict[str, str]:
     environment = {
-        key: value for key, value in os.environ.items() if not key.startswith("CAYU_CLOUD_")
+        key: value
+        for key, value in os.environ.items()
+        if key not in GIT_LOCATION_VARIABLES and not key.startswith("CAYU_CLOUD_")
     }
     environment.update(
         {

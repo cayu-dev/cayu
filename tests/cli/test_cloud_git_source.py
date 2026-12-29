@@ -18,6 +18,7 @@ from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_evidence import EvidenceRecorder
 from cayu.cli._cloud_git_source import public_remote_url
 from cayu.cli._cloud_releases import release_summary, render_application
+from cayu.cli._git_location import GIT_LOCATION_VARIABLES
 
 # Built from labels, so nothing here reads as a real credential.
 _SECRET = "-".join(("not", "a", "real", "secret"))
@@ -73,6 +74,45 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _git(root, "commit", "--quiet", "-m", "Start")
     _git(root, "remote", "add", "origin", "https://github.com/example/app.git")
     return root
+
+
+def test_deploy_uses_the_selected_checkout_even_from_a_git_hook(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other"
+    _git(tmp_path, "init", "--quiet", str(other))
+    (other / "data").mkdir()
+    (other / "data" / "local.txt").write_text("tracked elsewhere")
+    _git(other, "add", ".")
+    _git(
+        other,
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=example@example.com",
+        "commit",
+        "--quiet",
+        "-m",
+        "Other",
+    )
+    (checkout / "data").mkdir()
+    (checkout / "data" / "local.txt").write_text("ignored here")
+    expected = _resolve(checkout)
+    assert expected.bundle and expected.git_source
+    git_dir = other / ".git"
+    paths = {
+        "GIT_WORK_TREE": other,
+        "GIT_INDEX_FILE": git_dir / "index",
+        "GIT_OBJECT_DIRECTORY": git_dir / "objects",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": git_dir / "objects",
+    }
+    for key in GIT_LOCATION_VARIABLES:
+        with monkeypatch.context() as env:
+            env.setenv(key, str(paths.get(key, git_dir)))
+            assert key not in cloud_project.source_command_environment()
+            actual = _resolve(checkout)
+            assert actual.bundle == expected.bundle, key
+            assert actual.git_source == expected.git_source, key
 
 
 def test_outside_a_checkout_nothing_is_stated(tmp_path: Path) -> None:

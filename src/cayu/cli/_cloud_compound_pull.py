@@ -73,6 +73,7 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_gateway import _route_missing
+from cayu.cli._git_location import GIT_LOCATION_VARIABLES
 from cayu.cli._output import terminal_safe
 
 #: The review states a change is pulled in; `rejected` is refused.
@@ -90,18 +91,6 @@ _GIT_TIMEOUT_SECONDS = 120
 # The attributes that make git store a file differently from how it is checked out.
 _CONVERTING_ATTRIBUTES = ("filter", "ident", "working-tree-encoding", "text", "eol", "crlf")
 _TRUE = frozenset({"true", "yes", "on", "1"})
-# Variables that would point git at another repository, index or object store than the
-# checkout this command was given.
-_GIT_LOCATION_VARIABLES = (
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_WORK_TREE",
-)
 # Settings every git command here runs with: no hook (`update-ref` would run
 # reference-transaction, and anything writing an index post-index-change), no file system
 # monitor program, and no automatic maintenance.
@@ -1042,7 +1031,7 @@ def _run_git(
     """Run one git command, the only way this module runs git: with `_GIT_SETTINGS`, and no
     terminal, pager or editor."""
 
-    env = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_VARIABLES}
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARIABLES}
     env.update({**_GIT_ENVIRONMENT, **(environment or {})})
     settings = [part for name in _GIT_SETTINGS for part in ("-c", name)]
     data = input.encode() if isinstance(input, str) else input

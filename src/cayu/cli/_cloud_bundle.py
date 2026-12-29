@@ -35,7 +35,6 @@ from pathlib import Path
 from typing import Any
 
 from cayu.cli._cloud_api import CloudApiError
-from cayu.cli._cloud_compound_pull import _GIT_LOCATION_VARIABLES
 from cayu.cli._cloud_data import _publish_new
 from cayu.cli._cloud_project import (
     ResolvedCloudProject,
@@ -44,6 +43,7 @@ from cayu.cli._cloud_project import (
     source_path_uploaded,
 )
 from cayu.cli._cloud_release_sbom import _exists, _refuse_existing, _unwritable
+from cayu.cli._git_location import GIT_LOCATION_VARIABLES
 from cayu.cli._guarded_tree_publication import _is_unsafe_windows_component
 
 _TEMPORARY_PREFIX = ".cayu-bundle-"
@@ -236,7 +236,7 @@ def _without_git_location() -> Iterator[None]:
     """Without the variables that would point Git, here or in the shared packing code, at another
     repository than the one that holds the source folder."""
 
-    kept = {name: os.environ.pop(name) for name in _GIT_LOCATION_VARIABLES if name in os.environ}
+    kept = {name: os.environ.pop(name) for name in GIT_LOCATION_VARIABLES if name in os.environ}
     try:
         yield
     finally:
