@@ -13,6 +13,7 @@ from cayu.egress.transitions import (
     SessionCheckpointEgressAuthorityTransitionStore,
 )
 from cayu.runtime import _prompt_transition, _session_operation_state
+from cayu.runtime._failure_ownership import live_run_holds
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
 )
@@ -44,6 +45,7 @@ from cayu.sessions.records import (
     SessionToolEffectPending,
     SessionWakeCheckpointPending,
 )
+from cayu.sessions.recovery import SessionRunEnding
 from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
@@ -90,6 +92,30 @@ def _require_released_predecessor(session: Session, checkpoint: dict[str, Any] |
             "The session's files were given up, and its sandbox is still to be removed. "
             "Recover it first: recover_incomplete_session, or `cayu session discard-sandbox`."
         )
+
+
+async def _require_predecessor_let_go(
+    engine: SessionEngine,
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    *,
+    expected_run_epoch: int | None,
+) -> None:
+    """``_require_released_predecessor``, and say so if waiting is all a failed turn takes."""
+    try:
+        _require_released_predecessor(session, checkpoint)
+    except _PredecessorNotReleased as unreleased:
+        # Without a live owner it isn't released by waiting, so then the fence stands. It also
+        # stands for a caller that names the run epoch, since letting go moves the epoch.
+        if (
+            session.status is SessionStatus.FAILED
+            and expected_run_epoch is None
+            and await live_run_holds(
+                engine.session_store, session, environment_lifecycle=engine._environment_lifecycle
+            )
+        ):
+            raise SessionRunEnding(session.id, session.status) from unreleased
+        raise
 
 
 def _newer_resume_profile(

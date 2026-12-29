@@ -51,6 +51,7 @@ from cayu.runtime._event_writer import (
     RuntimeEventWriter,
     _reconcile_exact_persisted_event,
 )
+from cayu.runtime._failure_ownership import live_owner
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -113,6 +114,8 @@ from cayu.sessions.recovery import (
     _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY,
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryResult,
+    SessionExecutionInProgress,
+    SessionRunEnding,
     _incomplete_recovery_claim_from_checkpoint,
 )
 from cayu.sessions.store import SessionStore
@@ -189,10 +192,6 @@ _RECOVERY_RESUMABLE_SESSION_STATUSES = {
     SessionStatus.FAILED,
     SessionStatus.INTERRUPTED,
 }
-
-
-class _ActiveTerminalWork(RuntimeError):
-    """Terminal inspection encountered active work."""
 
 
 class _TerminalRepairFenced(SessionRunFenced):
@@ -1312,7 +1311,8 @@ class TerminalEvidenceFinalization:
         another caller after the inspection fences the continuation.
 
         Raises ``SessionRunEnding`` while a live owner is still finishing that run: its
-        evidence isn't lost, and its workspace may not be copied back yet.
+        evidence isn't lost, and its workspace may not be copied back yet. Without a recorded
+        owner, work here on the session raises ``SessionExecutionInProgress``.
         """
         if session.status not in _RECOVERY_RESUMABLE_SESSION_STATUSES:
             if _session_run_operation_from_checkpoint(checkpoint) is None:
@@ -1331,9 +1331,10 @@ class TerminalEvidenceFinalization:
         ):
             return session, checkpoint
         if self._session_control.has_active_tasks(session.id, exclude_current_control_task=True):
-            raise _ActiveTerminalWork(
-                f"Session has active work while terminal evidence is incomplete: {session.id}"
-            )
+            # Its run is still ending here, or another call is taking the session.
+            ending = await live_owner(self._session_store, session) is not None
+            error = SessionRunEnding if ending else SessionExecutionInProgress
+            raise error(session.id, session.status)
         repair_result = await self.repair_owned(
             session=session,
             inactive_for_seconds=None,

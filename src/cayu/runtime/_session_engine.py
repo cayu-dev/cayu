@@ -165,7 +165,6 @@ from cayu.runtime._terminal_event_publication import (
 )
 from cayu.runtime._terminal_evidence_finalization import (
     TerminalEvidenceFinalization,
-    _ActiveTerminalWork,
     _TerminalRepairFenced,
 )
 from cayu.runtime._transcript_view import (
@@ -177,7 +176,7 @@ from cayu.runtime._transcript_view import (
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
-from cayu.sessions.recovery import SessionRunEnding
+from cayu.sessions.recovery import SessionExecutionInProgress
 
 if TYPE_CHECKING:
     from cayu.runtime._producer_completion_replay import _ProducerCompletionReplay
@@ -4035,8 +4034,6 @@ class SessionEngine(BeforeStopPolicies):
             raise preparation.stale_deadline_fence
         if loaded_session.status not in _session_checkpoint_admission._RESUMABLE_SESSION_STATUSES:
             if loaded_session.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
-                from cayu.sessions.recovery import SessionExecutionInProgress
-
                 raise SessionExecutionInProgress(loaded_session.id, loaded_session.status)
             raise SessionStatusConflict(
                 "Session status transition not allowed: "
@@ -4298,9 +4295,8 @@ class SessionEngine(BeforeStopPolicies):
                 return await op
             except (
                 _FutureModelStage,
-                _ActiveTerminalWork,
                 _TerminalRepairFenced,
-                SessionRunEnding,
+                SessionExecutionInProgress,
             ) as error:
                 repair_fence = error if isinstance(error, _TerminalRepairFenced) else None
                 if repair_fence is not None and request.profile_adoption is None:
@@ -4390,7 +4386,9 @@ class SessionEngine(BeforeStopPolicies):
             return
         checkpoint = await reconcile_prompts(checkpoint, persist=False)
         validate_resumable_checkpoint(loaded_session, checkpoint)
-        _session_checkpoint_admission._require_released_predecessor(loaded_session, checkpoint)
+        await _session_checkpoint_admission._require_predecessor_let_go(
+            self, loaded_session, checkpoint, expected_run_epoch=request.expected_run_epoch
+        )
         if required_foreground_continuation is None:
             await _session_checkpoint_admission._refuse_message_behind_unknown_effect(
                 self.session_store, loaded_session, checkpoint, registered_agent

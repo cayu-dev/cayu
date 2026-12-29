@@ -1026,18 +1026,57 @@ class SessionExecutionInProgress(SessionStatusConflict):
 class SessionRunEnding(SessionExecutionInProgress):
     """The run that paused or ended the session has not let go of it yet.
 
-    Nothing was changed. The same call is accepted once that run has let go.
+    Nothing was changed. The text says what to do, and that depends on ``status``, which is
+    ``running`` for a decision that came before the run had stored its pause, and on
+    ``task``, the session's running task:
+
+    - ``None``: it has none. The same call is accepted once that run has let go.
+    - ``"run"``: the run has it, without a worker. The same call is accepted then too.
+    - ``"worker"``: a worker has it. Once the run has let go, that worker hands the task off
+      or keeps it, which nothing stored says yet. The decision then needs the authority of a
+      claim of the continuation, or that worker's own.
     """
 
-    def __init__(self, session_id: str, status: SessionStatus) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        *,
+        task: Literal["run", "worker"] | None = None,
+    ) -> None:
         self.session_id = session_id
         self.status = status
+        self.task = task
+        still = (
+            f"Session {session_id!r} waits for this decision, but the run that asked for it is "
+            "still pausing."
+            if status is SessionStatus.RUNNING
+            else f"Session {session_id!r} is {status.value}, but its last run is still "
+            "finishing, for example copying its workspace back."
+        )
+        again = (
+            "then look at the session's task, which a worker has. If that worker has handed it "
+            "off, as run_task_worker does, claim the continuation and send the decision with "
+            "that claim's task_worker_id and task_handoff_id. If it keeps the task, send the "
+            "decision with that worker's own, while its lease lasts."
+            if task == "worker"
+            else "or send the same call again shortly."
+        )
+        lost = (
+            "the call is accepted once the run's execution lease has expired."
+            if task is None and status is SessionStatus.RUNNING
+            else "recover_incomplete_session(...) finishes the run once its execution lease has "
+            "expired; call it first."
+        )
+        if task == "worker":
+            lost += (
+                " A task worker that recovers interrupted handoffs then hands the task off, "
+                "once the task's lease has expired."
+            )
         SessionStatusConflict.__init__(
             self,
-            f"Session {session_id!r} is {status.value}, but its last run is still finishing, "
-            "for example copying its workspace back. Finish reading that run's stream, or send "
-            "the same call again shortly. If the run's process is gone, the call is accepted "
-            "once the run's execution lease has expired.",
+            f"{still} Finish reading that run's stream, {again} If the run's process is gone, "
+            f"{lost}",
         )
 
 

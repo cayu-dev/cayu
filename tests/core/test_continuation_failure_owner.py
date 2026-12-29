@@ -27,6 +27,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
     SessionExecutionInProgress,
+    SessionRunEnding,
 )
 from cayu.tasks import DispatchRequest, TaskCreate
 from cayu.tasks.records import TaskStatus
@@ -119,7 +120,7 @@ def test_nobody_takes_over_a_failure_that_its_owner_still_publishes(
                     skipped = IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER
                 assert outcome.actions == (skipped,)
             else:
-                assert isinstance(outcome, SessionRunFenced)
+                assert isinstance(outcome, SessionRunEnding)
             assert (await sessions.load(session_id)).status is SessionStatus.FAILED
             if task:
                 assert (await tasks.load_task(task_id)).status is TaskStatus.FAILED
@@ -381,6 +382,8 @@ def test_nobody_takes_an_open_round_from_a_failure_that_is_still_published(
             [outcome] = taken
             if taken_by == "recovery":
                 assert outcome.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+            elif taken_by == "resume":
+                assert isinstance(outcome, SessionRunEnding)
             else:
                 assert isinstance(outcome, SessionRunFenced)
             await _goes_on(other, session_id, task=task)

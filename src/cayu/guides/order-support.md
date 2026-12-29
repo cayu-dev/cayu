@@ -215,7 +215,9 @@ separate validated output contract.
 - Process died during a tool: ordinary resume automatically recovers an executor
   proved dead on the same host, or one whose execution lease has expired.
   `SessionExecutionInProgress` means the executor may still be running; retry
-  after it finishes or its lease expires (60 seconds by default). For an older
+  after it finishes or its lease expires (60 seconds by default). Its subclass
+  `SessionRunEnding` means that a decision was refused because the asking run hadn't let go:
+  read that run's stream to its end, or send the same call again shortly. For an older
   session without a recorded owner, first establish that its executor stopped,
   then call `app.recover_incomplete_session(IncompleteSessionRecoveryRequest(...))`
   and inspect the result before resuming. The `recover` command demonstrates

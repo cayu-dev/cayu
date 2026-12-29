@@ -927,6 +927,10 @@ cannot renew its lease, for example because it lost the store or blocks its
 event loop longer than the lease, loses ownership and is fenced, so keep
 blocking work off the event loop.
 
+`SessionRunEnding`, a subclass, means that the run which paused or ended the session has
+not let go of it yet, for example because an approval was decided as soon as its event
+appeared. Read that run's stream to its end, or send the same call again shortly.
+
 Sessions created by older writers without an execution owner need explicit
 operator recovery. First stop or otherwise prove the old executor has stopped,
 then call

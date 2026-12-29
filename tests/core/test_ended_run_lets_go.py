@@ -30,7 +30,6 @@ from cayu.sessions._ending_run import LeavesEndingRuns, leaving_ending_runs
 from cayu.sessions.authority import SessionRunFenced
 from cayu.tasks import (
     InMemoryTaskStore,
-    TaskClaimLost,
     TaskCreate,
     TaskHandlerOutcome,
     TaskQuery,
@@ -217,7 +216,9 @@ def test_a_tasks_decision_is_refused_until_the_files_are_back(workers, monkeypat
         before = await stored(first), await owned()
         # The task itself is still the first run's, and says so before the session does.
         assert not claimed or (await go_on()).task is None
-        with pytest.raises(TaskClaimLost):
+        # Waiting alone isn't enough for a worker's task, and the error says so.
+        needed = "claim the continuation" if claimed else "send the same call again shortly"
+        with pytest.raises(SessionRunEnding, match=needed):
             await decide(second, "approve")
         assert (await stored(first), await owned()) == before
 
@@ -342,7 +343,7 @@ def test_the_next_turn_waits_for_the_files_of_a_failed_one(workers, monkeypatch,
         assert before[0] is SessionStatus.FAILED
         if way == "resume":
             # Its evidence is complete, so the admission itself refuses it.
-            with pytest.raises(SessionRunFenced, match="still owns"):
+            with pytest.raises(SessionRunEnding, match="shortly"):
                 await second.resume()
         else:
             refusals = []

@@ -1,4 +1,4 @@
-"""An answer that arrives while the asking run still finishes is a 409 that says to retry."""
+"""An answer that arrives while the asking run still pauses is a 409 that says to retry."""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ pytest.importorskip("sse_starlette")
 from fastapi.testclient import TestClient
 from tests.core._run_once_process import identity
 from tests.server.test_provider_setup_errors import _app
-from tests.server.test_server_inbox import _authenticate, _items, _respond, _settle
+from tests.server.test_server_inbox import _as, _authenticate, _items, _respond, _settle
 
-from cayu import Message, RunRequest
+from cayu import Message, RunRequest, SessionStatus
 from cayu.evals import ScriptedModelProvider
 from cayu.server import ServerConfig, create_server
+from cayu.sessions import PendingActionQuery
 from cayu.sessions.memory import InMemorySessionStore
 
 
@@ -57,6 +58,18 @@ def test_an_answer_to_a_run_that_still_ends_is_a_409_and_then_accepted() -> None
         assert refused.status_code == 409, refused.text
         assert "send the same call again shortly" in str(refused.json()["detail"])
         assert [found["id"] for found in _items(client, "signer")] == [item["id"]]
+        # The same through the route that takes the answer to a question by its id.
+        paused = store._sessions["asked"]
+        [question] = asyncio.run(
+            store.query_pending_actions(PendingActionQuery(session_id="asked"))
+        ).actions
+        early = {"session_id": "asked", "input_id": question.input_id, "answer": "staging"}
+        for status in (SessionStatus.RUNNING, SessionStatus.INTERRUPTED):
+            store._sessions["asked"] = paused.model_copy(update={"status": status})
+            refused = client.post("/api/user-input/resolve", json=early, headers=_as("signer"))
+            assert refused.status_code == 409, refused.text
+            assert "send the same call again shortly" in str(refused.json()["detail"])
+        store._sessions["asked"] = paused
 
         store._execution_owners["asked"] = let_go
         accepted = _settle(client, item["id"], "signer", decision="answer", answer="staging")

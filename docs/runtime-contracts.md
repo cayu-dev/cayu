@@ -3220,6 +3220,39 @@ copy-back failed: the application then still owes it, and the run has let go onc
 Between two tries of such a copy-back nothing runs, and the session is kept all the same,
 from other applications in the process as well as from other processes.
 
+An application can read the approval or the question as soon as it is stored, for example
+from `tool.call.approval_requested`, and that is before its run has paused. A decision sent
+before the run has let go is accepted if the run lets go while the call is being admitted.
+Otherwise it is refused with the same `SessionRunEnding`, also when a task owns the session,
+and the refusal it stands for is its `__cause__`. If the session is being stopped meanwhile,
+or somebody else has decided, the decision keeps the original error: waiting doesn't help
+there. So decide after the run's stream has ended, or, without that
+stream, send the same call again until it is accepted. Deciding inside the loop that reads the
+stream can't work, because the run goes on only when the loop does. An
+approval that isn't pending, and a new message to a session that waits for a decision, keep
+their own errors: waiting doesn't help there. The server's routes answer with a 409 and the
+error's text.
+
+When a worker has the session's task, what the decision needs once the run has let go depends
+on that worker, and nothing stored says it before. `run_task_worker` hands the task off: claim
+its continuation and send the decision with that claim's `task_worker_id` and
+`task_handoff_id`, also as the worker that ran the task, since the handoff gets a new ID. An
+application that claimed the task itself may keep it: then send the decision with that
+worker's own `task_worker_id`, and its `task_handoff_id` if it has one, while its lease lasts.
+The error names both, and its `task` is `"worker"`. The inbox with `task_continuation="claim"`
+(`cayu inbox approve --claim-task`) keeps its own `TaskClaimLost` until a handoff is there.
+
+If the asking process is gone, `recover_incomplete_session(...)` finishes the lost run once its
+execution lease has expired; call it before you send the decision again. Only a session that is
+still `running` and has no task doesn't need it. A worker's task is then handed off by a worker
+that recovers interrupted handoffs, once the task's lease has expired.
+
+`resume()` after a turn that failed gets `SessionRunEnding` too while that turn's run is still
+finishing. If its process is gone, waiting isn't enough: `resume()` raises `SessionRunFenced`
+until `recover_incomplete_session(...)` has finished the run. A `resume()` with
+`expected_run_epoch` gets `SessionRunFenced` from the start, because the epoch it names is
+over once the run has let go: load the session again.
+
 What Cayu does by itself comes back later instead of failing: a queued dispatch returns to
 its queue, a due wake gets its next attempt, a subagent's end stays owed to the parent that
 waits for it, and a recovery that nobody asked for skips the session. Only

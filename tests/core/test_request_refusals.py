@@ -54,6 +54,7 @@ WALKED = {
     ),
     "runtime/_session_checkpoint_admission.py": (
         "_check_resume_owner",
+        "_require_predecessor_let_go",
         "_refuse_message_behind_unknown_effect",
         "_reject_pending_provider_operation_disposition",
         "_replay_after_conflict",
@@ -167,6 +168,7 @@ KNOWN_TYPES = {
     ),
     "waits for the session": (
         "SessionExecutionInProgress",
+        "SessionRunEnding",
         "SessionRunFenced",
         "SessionStatusConflict",
         "_PredecessorNotReleased",

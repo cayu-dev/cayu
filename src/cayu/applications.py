@@ -412,6 +412,7 @@ from cayu.runtime._durable_subagents import (
     DurableSubagentSubmissionIntent,
 )
 from cayu.runtime._durable_tool_round import DeferredInteractionInput
+from cayu.runtime._early_decision import says_early
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
     render_initial_system_prompt,
@@ -9052,6 +9053,7 @@ class CayuApp(
                 yield await self._project_emitted_event_for_public_api(event)
 
     @says_closed
+    @says_early
     async def _resolve_user_input_private(
         self,
         response: UserInputResponse,
@@ -9409,6 +9411,7 @@ class CayuApp(
         )
 
     @says_closed
+    @says_early
     async def _resolve_tool_approval_private(
         self,
         request: ToolApprovalRequest,
