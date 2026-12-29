@@ -128,6 +128,16 @@ def _actor(value: object) -> ResolutionActor | None:
         return None
 
 
+def _call_decision(event: Event) -> ApprovalDecision:
+    """The decision one of ``_DECISION_EVENTS`` records, with or without an ``approval_id``."""
+
+    if event.type == EventType.TOOL_CALL_APPROVED:
+        return "approved"
+    if event.type == EventType.TOOL_CALL_APPROVAL_EXPIRED or event.payload.get("expired") is True:
+        return "expired"
+    return "denied"
+
+
 def _decision_reason(event: Event) -> str | None:
     """The reason a person gave with the decision. An expiry's reason is Cayu's own."""
 
@@ -170,14 +180,18 @@ class ToolCallProposalOutcome(BaseModel):
     ``reason`` carries a block or denial reason when the event recorded one,
     or the error the session failed with before the call settled.
 
+    ``decision`` is what was decided on the approval (``approved``, ``denied`` or
+    ``expired``), from the moment it is stored, and stays set whatever became of the
+    call; it is ``None`` while nobody has answered and for a call that never asked anyone.
+
     ``decided_by`` and ``decided_at`` say who answered the approval and when, on an
     approved call too, whatever became of it. An expiry is decided by a ``SYSTEM``
     actor. ``decided_by`` is ``None`` when the decision named nobody, and all of them are
     when a denial ended the session and its own event isn't stored. ``decision_reason``
     is the reason a person gave with the approval or denial, when the event has it; it stays
     beside the ``reason`` of a call that was approved and then failed. An ``unsettled``
-    call with ``decided_at`` was answered, and stopped before the answer was carried out
-    or before the tool's result was recorded.
+    call with ``decision`` or ``decided_at`` was answered, and is still being carried out
+    or stopped before the answer was carried out or before the tool's result was recorded.
 
     ``closed_by`` and ``closed_at`` are set when ``close_session`` ended the session
     before the call settled, with that close's ``reason``. The status is ``closed``
@@ -218,6 +232,7 @@ class ToolCallProposalOutcome(BaseModel):
     approval_id: str | None = None
     result: ToolResult | None = None
     reason: str | None = None
+    decision: ApprovalDecision | None = None
     decided_by: ResolutionActor | None = None
     decided_at: datetime | None = None
     decision_reason: str | None = None
@@ -258,12 +273,14 @@ class ToolCallProposalOutcome(BaseModel):
                     # A failed (for example closed) session no longer waits
                     # for anyone, so nobody can answer its approval.
                     # A close says below what was decided before it.
-                    status = (
-                        ToolCallProposalStatus.UNSETTLED
-                        if approval_ended_with_session(event) is not None
-                        or recorded_approval_decision(event) is None
-                        else ToolCallProposalStatus.DENIED
-                    )
+                    if (
+                        approval_ended_with_session(event) is None
+                        and (failed_decision := recorded_approval_decision(event)) is not None
+                    ):
+                        status = ToolCallProposalStatus.DENIED
+                        decided = failed_decision
+                    else:
+                        status = ToolCallProposalStatus.UNSETTLED
                 ending = {"abandoned": payload.get("abandoned") is True}
                 if status in _NOT_SETTLED and _is_deliberate_close(payload):
                     metadata = payload.get("metadata")
@@ -291,7 +308,11 @@ class ToolCallProposalOutcome(BaseModel):
                 # Someone stopped the session, which ended the approval with it.
                 status = ToolCallProposalStatus.UNSETTLED
                 continue
-            decision = recorded_approval_decision(event)
+            decision = (
+                _call_decision(event)
+                if event.type in _DECISION_EVENTS
+                else recorded_approval_decision(event)
+            )
             if waits and decision is not None and event.type == EventType.SESSION_RESUMED:
                 # The call's own events follow; a run limit can stop them from coming.
                 status = ToolCallProposalStatus.UNSETTLED
@@ -324,6 +345,7 @@ class ToolCallProposalOutcome(BaseModel):
             session_error = None
             ending = {}
             if event.type in _DECISION_EVENTS:
+                decided = decision
                 fields.update(_decision(event))
             if event.tool_name is not None:
                 fields["tool_name"] = event.tool_name
@@ -337,7 +359,7 @@ class ToolCallProposalOutcome(BaseModel):
             # An unsettled call stays unsettled: a session that failed after the tool
             # started may have had its effect. The error says why it stopped.
             fields["reason"] = session_error
-        return cls(session_id=session_id, status=status, **fields, **ending)
+        return cls(session_id=session_id, status=status, decision=decided, **fields, **ending)
 
 
 class ToolCallPreview(BaseModel):

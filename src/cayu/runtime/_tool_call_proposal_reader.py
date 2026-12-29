@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
 from cayu.resource_access import _runtime_owned_store_access
 from cayu.runtime._approval_refusal import approval_refusal
-from cayu.runtime._approval_support import pending_approval_expired
+from cayu.runtime._approval_support import claimed_approval_decision
 from cayu.runtime._session_abandonment import (
     abandoned_session_from_checkpoint,
     with_recorded_ending,
@@ -84,12 +84,12 @@ async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
         async with _runtime_owned_store_access():
             refusal = await approval_refusal(app, session)
     checkpoint = await app.session_store.load_checkpoint(session_id) or {}
-    decision = None
+    intent = None
     if PENDING_TOOL_APPROVAL_CHECKPOINT_KEY in checkpoint:
         # The approval stays there while its decision is carried out, the tool's run included,
         # and after a stop that leaves the decision to be carried out again.
-        decision = approval_resolution_intent_from_checkpoint(checkpoint)
-        if pending and decision is None:
+        intent = approval_resolution_intent_from_checkpoint(checkpoint)
+        if pending and intent is None:
             return outcome.model_copy(update={"approval_refusal": refusal})
     record = abandoned_session_from_checkpoint(checkpoint)
     if record is not None:
@@ -109,22 +109,30 @@ async def _read(app: CayuApp, session: Session) -> ToolCallProposalOutcome:
         outcome = outcome.model_copy(update={"status": ToolCallProposalStatus.UNSETTLED})
     if (
         outcome.status is ToolCallProposalStatus.UNSETTLED
+        and outcome.decision is None
         and outcome.decided_at is None
-        and decision is not None
+        and intent is not None
     ):
-        # The checkpoint keeps when it was decided. Who did comes with the event.
-        return outcome.model_copy(update={"decided_at": _decided_at(checkpoint, decision)})
+        # The checkpoint keeps what was decided and when. Who did comes with the event.
+        return outcome.model_copy(update=_claimed_decision(checkpoint, intent, app._clock()))
     return outcome
 
 
-def _decided_at(checkpoint: dict[str, Any], decision: ApprovalResolutionIntent) -> datetime | None:
-    """When a person decided, or ``None`` when the approval had expired by then."""
+def _claimed_decision(
+    checkpoint: dict[str, Any], intent: ApprovalResolutionIntent, now: datetime
+) -> dict[str, Any]:
+    """What the stored decision says before any event does.
+
+    An approval that had expired by the time it was answered is ``expired`` with no
+    ``decided_at`` yet, because an expiry is nobody's decision until its event says so.
+    """
 
     approval = pending_approval_from_checkpoint(checkpoint)
-    decided_at = decision.pause_resolved_at
-    if approval is None or decided_at is None or pending_approval_expired(approval, decided_at):
-        return None
-    return decided_at
+    if approval is None:
+        return {}
+    decision = claimed_approval_decision(approval, intent, now)
+    decided_at = None if decision == "expired" else intent.pause_resolved_at
+    return {"decision": decision, "decided_at": decided_at}
 
 
 __all__ = ["read_tool_call_proposal"]

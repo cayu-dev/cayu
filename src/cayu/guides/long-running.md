@@ -233,7 +233,7 @@ A worker that may restart calls `app.run_tool_call_once(...)` with a `session_id
 it proposes the call once, reads it back after that, and finishes one whose worker died
 (`cayu guide lost-worker#send-something-once-from-a-worker`).
 
-The outcome names who answered (`decided_by`, `decided_at`), so you can read the
+The outcome names what was decided (`decision`) and who answered (`decided_by`, `decided_at`), so you can read the
 decision back with only the `session_id`. It leaves out the arguments: once the tool
 ran, `requested_arguments` and `effective_arguments` in
 `RunOutcome.from_events(...).tool_calls` have what was proposed and what ran, with
@@ -352,7 +352,7 @@ async def save_outcome(app, session_id):
     kept = KEPT.get(invoice)
     if kept is None or kept["asked_at"] <= session.created_at:  # Never an older one over a newer.
         KEPT[invoice] = {"asked_at": session.created_at, **outcome.model_dump(mode="json", include={
-            "status", "result", "reason", "decided_by", "decided_at", "decision_reason"})}
+            "status", "decision", "result", "reason", "decided_by", "decided_at", "decision_reason"})}
 
 
 def outcome_keeper(app):

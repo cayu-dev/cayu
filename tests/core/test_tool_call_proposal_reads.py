@@ -34,7 +34,7 @@ from cayu.approvals import (
 )
 from cayu.budgets import RunLimits
 from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded, task_event_deadline_scope
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.observability import EventWatcher, run_event_watchers_until_idle
 from cayu.observability.hooks import BeforeToolCallDecision, RuntimeHook
 from cayu.runtime import ExecutionProfileBehaviorIdentity, _tool_call_proposal_reader
@@ -184,12 +184,13 @@ def test_approval_stopped_by_a_run_limit_names_who_approved() -> None:
     assert not any(event.type is EventType.TOOL_CALL_APPROVED for event in events)
     [resumed] = [event for event in events if event.type is EventType.SESSION_RESUMED]
     assert outcome.status is ToolCallProposalStatus.FAILED and tool.runs == 0
+    assert outcome.decision == "approved"
     assert (outcome.decided_by, outcome.decided_at) == (ADA, resumed.timestamp)
     assert outcome.decision_reason == "Checked." != outcome.reason
 
 
-@pytest.mark.parametrize("decision", ["approve", "deny"])
-def test_decision_cut_off_before_the_calls_events_no_longer_waits(decision) -> None:
+@pytest.mark.parametrize(("decision", "expected"), [("approve", "approved"), ("deny", "denied")])
+def test_decision_cut_off_before_the_calls_events_no_longer_waits(decision, expected) -> None:
     async def scenario():
         app = _app(InMemorySessionStore())
         await _decide(app, await _ask(app), decision)
@@ -199,15 +200,17 @@ def test_decision_cut_off_before_the_calls_events_no_longer_waits(decision) -> N
 
     events = asyncio.run(scenario())
     [cut] = [i for i, event in enumerate(events) if event.type is EventType.SESSION_RESUMED]
-    assert ToolCallProposalOutcome.from_events(events[:cut]).status is PENDING
+    pending = ToolCallProposalOutcome.from_events(events[:cut])
+    assert pending.status is PENDING and pending.decision is None
     outcome = ToolCallProposalOutcome.from_events(events[: cut + 1])
-    assert outcome.status is UNSETTLED
+    assert outcome.status is UNSETTLED and outcome.decision == expected
     assert (outcome.decided_by, outcome.decided_at) == (ADA, events[cut].timestamp)
     # The call's own decision event is the one that counts once it is there.
     [own] = [
         e for e in events if e.type.value in ("tool.call.approved", "tool.call.approval_denied")
     ]
-    assert ToolCallProposalOutcome.from_events(events).decided_at == own.timestamp
+    settled = ToolCallProposalOutcome.from_events(events)
+    assert settled.decision == expected and settled.decided_at == own.timestamp
 
 
 def test_expiry_cut_off_before_the_calls_events_is_no_ones_decision() -> None:
@@ -223,10 +226,10 @@ def test_expiry_cut_off_before_the_calls_events_is_no_ones_decision() -> None:
     events = asyncio.run(scenario())
     [cut] = [i for i, event in enumerate(events) if event.type is EventType.SESSION_RESUMED]
     outcome = ToolCallProposalOutcome.from_events(events[: cut + 1])
-    assert outcome.status is UNSETTLED
+    assert outcome.status is UNSETTLED and outcome.decision == "expired"
     assert outcome.decided_by is None and outcome.decided_at is None
     expired = ToolCallProposalOutcome.from_events(events)
-    assert expired.status is ToolCallProposalStatus.EXPIRED
+    assert expired.status is ToolCallProposalStatus.EXPIRED and expired.decision == "expired"
     assert outcome.decision_reason is None and expired.decision_reason is None
 
 
@@ -250,7 +253,7 @@ def test_stopped_while_it_waited_reads_unsettled() -> None:
     assert meanwhile
     for outcome in (*meanwhile, after, events):
         assert outcome.status is UNSETTLED and outcome.approval_id
-        assert outcome.decided_at is None and not outcome.abandoned
+        assert outcome.decision is None and outcome.decided_at is None and not outcome.abandoned
 
 
 def test_deadline_that_passed_while_it_waited_refuses_the_approval() -> None:
@@ -439,9 +442,9 @@ def test_an_approval_made_during_the_read_is_read_while_its_tool_runs(
     assert during.decided_at == after.decided_at is not None
 
 
-@pytest.mark.parametrize("decision", ["approve", "deny"])
+@pytest.mark.parametrize(("decision", "expected"), [("approve", "approved"), ("deny", "denied")])
 @pytest.mark.parametrize("expired", [False, True], ids=["in_time", "expired"])
-def test_a_stored_decision_is_read_before_any_event_says_so(decision, expired) -> None:
+def test_a_stored_decision_is_read_before_any_event_says_so(decision, expected, expired) -> None:
     async def scenario():
         app = _app(InMemorySessionStore(), expires_in_seconds=0.05 if expired else 3600)
         asked = await _ask(app)
@@ -450,18 +453,21 @@ def test_a_stored_decision_is_read_before_any_event_says_so(decision, expired) -
         before = datetime.now(UTC)
         meanwhile = _read_between_writes(app, app)
         await _decide(app, asked, decision)
+        after = await _read(app)
         events = await app.session_store.load_events("invoice-7")
         await app.aclose()
-        return before, meanwhile[0], events
+        return before, meanwhile[0], after, events
 
-    before, claimed, events = asyncio.run(scenario())
+    before, claimed, after, events = asyncio.run(scenario())
     [resumed] = [event for event in events if event.type is EventType.SESSION_RESUMED]
     assert claimed.status is UNSETTLED and not claimed.abandoned
     # Who decided isn't in the checkpoint. An expiry is nobody's decision.
     assert claimed.decided_by is None and claimed.approval_refusal is None
     if expired:
+        assert claimed.decision == "expired" and after.decision == "expired"
         assert claimed.decided_at is None
     else:
+        assert claimed.decision == expected and after.decision == expected
         assert before <= claimed.decided_at <= resumed.timestamp
 
 
@@ -494,7 +500,8 @@ def test_a_stored_decision_keeps_its_time_after_a_stop_that_no_event_explains(
     before, outcome, events = asyncio.run(scenario())
     assert not any(event.type is EventType.SESSION_RESUMED for event in events)
     assert events[-1].payload["interruption_type"] == "operator_requested"
-    assert outcome.status is UNSETTLED and outcome.decided_by is None
+    assert outcome.status is UNSETTLED and outcome.decision == "approved"
+    assert outcome.decided_by is None
     assert outcome.decided_at is not None and before <= outcome.decided_at <= events[-1].timestamp
 
 
@@ -609,6 +616,9 @@ def test_an_ending_reads_the_same_whichever_of_its_events_are_there(
     assert (whole.decided_by, whole.closed_by) == (
         ADA if end is _deny or before is _started else None,
         ADA if end is _close else None,
+    )
+    assert whole.decision == (
+        "denied" if end is _deny else "approved" if before is _started else None
     )
     for there, outcome in read:
         assert _said(outcome) == _said(whole), there
@@ -761,6 +771,12 @@ def test_the_guides_keeper_tells_what_became_of_each_call_after_the_deletion(
         "8": "denied",
         "9": "blocked",
         "10": "failed",
+    }
+    assert {invoice: row["decision"] for invoice, row in kept.items()} == {
+        "7": "approved",
+        "8": "denied",
+        "9": "approved",
+        "10": "approved",
     }
     assert [row["decision_reason"] for row in kept.values()] == [
         "Because approve.",
@@ -921,3 +937,51 @@ def test_a_proposal_deleted_between_two_reads_is_never_an_error(
         await _close_store(store)
 
     asyncio.run(scenario())
+
+
+def test_a_call_that_never_asked_anyone_has_no_decision() -> None:
+    async def scenario():
+        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+        app.register_agent(AgentSpec(name="payer", model="unused"), tools=[Pay()])
+        proposed = await app.propose_tool_call("payer", "pay", {"invoice": "7"}, session_id="allow")
+        read = await app.read_tool_call_proposal("allow")
+        await app.aclose()
+        return proposed, read
+
+    proposed, read = asyncio.run(scenario())
+    assert proposed.status is ToolCallProposalStatus.COMPLETED and proposed.decision is None
+    assert read is not None and read.status is ToolCallProposalStatus.COMPLETED
+    assert read.decision is None
+
+
+def test_call_events_set_decision_and_a_new_request_clears_it() -> None:
+    approved = Event(
+        type=EventType.TOOL_CALL_APPROVED,
+        session_id="invoice-7",
+        tool_name="pay",
+        payload={"approval_id": "a1", "resolved_by": ADA.model_dump(mode="json")},
+    )
+    denied = Event(
+        type=EventType.TOOL_CALL_APPROVAL_DENIED,
+        session_id="invoice-7",
+        tool_name="pay",
+        payload={"approval_id": "a1", "resolved_by": ADA.model_dump(mode="json")},
+    )
+    expired = Event(
+        type=EventType.TOOL_CALL_APPROVAL_EXPIRED,
+        session_id="invoice-7",
+        tool_name="pay",
+        payload={"approval_id": "a1"},
+    )
+    asked_again = Event(
+        type=EventType.TOOL_CALL_APPROVAL_REQUESTED,
+        session_id="invoice-7",
+        tool_name="pay",
+        payload={"approval_id": "a2"},
+    )
+    assert ToolCallProposalOutcome.from_events([approved]).decision == "approved"
+    assert ToolCallProposalOutcome.from_events([denied]).decision == "denied"
+    assert ToolCallProposalOutcome.from_events([expired]).decision == "expired"
+    reasked = ToolCallProposalOutcome.from_events([approved, asked_again])
+    assert reasked.status is PENDING and reasked.decision is None
+    assert reasked.decided_by is None and reasked.decided_at is None
