@@ -871,6 +871,8 @@ Before each item, the handler reads `current_task_cancellation().requested` and
 returns when it is true, so no new item starts. A post already under way is
 awaited; the worker gives it `execution_grace_s` before it cancels the handler,
 then settles the task as cancelled.
+To cancel a whole job while replies and deliveries are still arriving, see
+`cayu guide long-running#cancel-a-whole-job`.
 
 Cayu owns the task, the saved steps and the agent sessions; the application
 keeps only the event ids, the jobs and their items. When an item needs to wait

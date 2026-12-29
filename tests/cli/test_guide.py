@@ -2337,70 +2337,421 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
 
     # One limit across retries, and cancelling a job: both find their work by a label.
     async def items_of_one_job() -> None:
-        from cayu.evals.testing import ScriptedModelProvider
-        from cayu.sessions import SessionIdentity, SessionQuery, SessionStatus
-        from cayu.sessions.memory import InMemorySessionStore
-        from cayu.tasks import InMemoryTaskStore, TaskStatus
+        from contextlib import suppress
+        from unittest.mock import patch
 
-        pay = ModelStreamEvent.tool_call(name="pay_invoice", arguments={"invoice_id": "INV-12"})
-        app = namespace["build_app"](
+        from cayu.evals.testing import ScriptedModelProvider
+        from cayu.sessions import SessionIdentity, SessionQuery, SessionRunFenced, SessionStatus
+        from cayu.sessions.memory import InMemorySessionStore
+        from cayu.tasks import (
+            InMemoryTaskStore,
+            TaskCreate,
+            TaskQuery,
+            TaskStatus,
+            current_task_cancellation,
+            run_task_worker,
+        )
+
+        # Active time limit across retries.
+        limit_app = namespace["build_app"](
             provider=ScriptedModelProvider(
-                [
-                    [ModelStreamEvent.text_delta("Done."), ModelStreamEvent.completed()],
-                    [pay, ModelStreamEvent.completed()],
-                ]
+                [[ModelStreamEvent.text_delta("Done."), ModelStreamEvent.completed()]]
             ),
             session_store=InMemorySessionStore(),
             task_store=InMemoryTaskStore(),
         )
-        first = await namespace["attempt_item"](app, "INV-12", "Check INV-12.")
-        session = await app.session_store.load(first.session_id)
-        assert first.ok and session.execution_deadline.source == "active_time_limit"
-        namespace["ITEM_LIMIT_S"] = 1e-9
-        assert await namespace["attempt_item"](app, "INV-12", "Check INV-12.") is None
+        try:
+            first = await namespace["attempt_item"](limit_app, "INV-12", "Check INV-12.")
+            session = await limit_app.session_store.load(first.session_id)
+            assert first.ok and session.execution_deadline.source == "active_time_limit"
+            namespace["ITEM_LIMIT_S"] = 1e-9
+            assert await namespace["attempt_item"](limit_app, "INV-12", "Check INV-12.") is None
+        finally:
+            await limit_app.aclose()
 
-        paused = await namespace["run_to_completion"](
-            app,
-            RunRequest(
-                agent_name="invoices",
-                messages=[Message.text("user", "Pay INV-12.")],
-                labels={"job": "close"},
-            ),
-        )
-        assert paused.status is SessionStatus.INTERRUPTED
-        for job, item in (("close", "1"), ("close", "2"), ("open", "1")):
-            await namespace["submit_item"](app, job, item, "Pay it.")
-        # One that can't be closed doesn't stop the others.
-        close, refusals = app.close_session, ["Session is asleep until its wake."]
+        # Whole-job cancellation with a post under way, an in-flight reply, a reply
+        # arriving during cancellation, a pending session, an unclosable session and
+        # an application rebuilt on the same stores.
+        namespace["JOBS"].clear()
+        session_store = InMemorySessionStore()
+        task_store = InMemoryTaskStore()
+        reply_running = asyncio.Event()
+        ask_event = ModelStreamEvent.tool_call(name="ask_user", arguments={"question": "Approve?"})
 
-        async def close_or_refuse(session_id: str, **fields: Any) -> Any:
-            if session_id == "asleep" and refusals:
-                raise namespace["SessionStatusConflict"](refusals.pop())
-            return await close(session_id, **fields)
+        class BlockingReplyProvider(ScriptedModelProvider):
+            def __init__(self, turns: list[list[ModelStreamEvent]], block_turn: int | None) -> None:
+                super().__init__(turns)
+                self._block_turn = block_turn
 
-        app.close_session = close_or_refuse
-        await app.session_store.create(
-            RunRequest(
-                agent_name="invoices",
-                session_id="asleep",
-                messages=[Message.text("user", "Wait.")],
-                labels={"job": "close"},
-            ),
-            identity=SessionIdentity(provider_name="fake", model="m"),
+            async def stream(self, request: Any):
+                turn_index = len(self.requests)
+                if self._block_turn is not None and turn_index == self._block_turn:
+                    self.requests.append(request)
+                    reply_running.set()
+                    await asyncio.Event().wait()
+                async for event in super().stream(request):
+                    yield event
+
+        def make_job_app(
+            turns: list[list[ModelStreamEvent]], *, block_turn: int | None = None
+        ) -> tuple[Any, BlockingReplyProvider]:
+            provider = BlockingReplyProvider(turns, block_turn=block_turn)
+            built = namespace["build_app"](
+                provider=provider,
+                session_store=session_store,
+                task_store=task_store,
+            )
+            return built, provider
+
+        app, provider = make_job_app(
+            [
+                [ask_event, ModelStreamEvent.completed()],
+                [ask_event, ModelStreamEvent.completed()],
+                [ModelStreamEvent.text_delta("Done 1."), ModelStreamEvent.completed()],
+                [ModelStreamEvent.text_delta("Unused."), ModelStreamEvent.completed()],
+            ],
+            block_turn=3,
         )
-        await app.session_store.update_status("asleep", SessionStatus.INTERRUPTED)
-        result, still_open = await namespace["cancel_job"](app, "close", "No longer needed.")
-        assert still_open == {"asleep": "Session is asleep until its wake."}
-        assert result.done and result.settled == ("close-1", "close-2")
-        other = await app.task_store.load_task("open-1")
-        assert other.status is TaskStatus.PENDING
-        left = await app.session_store.list_sessions(
-            SessionQuery(labels={"job": "close"}, status=SessionStatus.INTERRUPTED)
-        )
-        assert [session.id for session in left.sessions] == ["asleep"]
-        await app.aclose()
+        post_entered = asyncio.Event()
+        allow_post = asyncio.Event()
+        posted: list[tuple[str, str]] = []
+        post_signals: list[Any] = []
+
+        async def blocking_post(task_id: str, text: str) -> None:
+            post_signals.append(current_task_cancellation())
+            post_entered.set()
+            await allow_post.wait()
+            posted.append((task_id, text))
+
+        async def handle_item(worker_app: Any, task: Any, worker_id: str) -> None:
+            await namespace["handle_job_item"](worker_app, task, worker_id, blocking_post)
+
+        rebuilt = None
+        worker_stop = asyncio.Event()
+        worker: asyncio.Task[Any] | None = None
+        in_flight_reply: asyncio.Task[Any] | None = None
+        try:
+            paused = await namespace["run_to_completion"](
+                app,
+                RunRequest(
+                    agent_name="invoices",
+                    messages=[Message.text("user", "Ask about INV-12.")],
+                    labels={"job": "close"},
+                ),
+            )
+            assert paused.status is SessionStatus.INTERRUPTED
+            paused_for_live_reply = await namespace["run_to_completion"](
+                app,
+                RunRequest(
+                    agent_name="invoices",
+                    messages=[Message.text("user", "Ask about INV-13.")],
+                    labels={"job": "close"},
+                ),
+            )
+            assert paused_for_live_reply.status is SessionStatus.INTERRUPTED
+
+            # A pending session and an unclosable interrupted session on the same job.
+            await app.session_store.create(
+                RunRequest(
+                    agent_name="invoices",
+                    session_id="pending-item",
+                    messages=[Message.text("user", "Queued.")],
+                    labels={"job": "close"},
+                ),
+                identity=SessionIdentity(provider_name="fake", model="m"),
+            )
+            await app.session_store.create(
+                RunRequest(
+                    agent_name="invoices",
+                    session_id="asleep",
+                    messages=[Message.text("user", "Wait.")],
+                    labels={"job": "close"},
+                ),
+                identity=SessionIdentity(provider_name="fake", model="m"),
+            )
+            await app.session_store.update_status("asleep", SessionStatus.INTERRUPTED)
+
+            assert await namespace["submit_item"](app, "close", "1", "Pay it.") is not None
+
+            # Start the worker so close-1 runs its model turn and blocks inside its post.
+            # Use a lease with headroom for busy CI event loops and interrupt_on_cancel=False
+            # so the in-flight post stays active until the test releases it.
+            worker = asyncio.create_task(
+                run_task_worker(
+                    app,
+                    app.task_store,
+                    handle_item,
+                    worker_id="cancel-worker",
+                    query=TaskQuery(type="invoice-job"),
+                    lease_seconds=9,
+                    poll_interval_s=0.02,
+                    interrupt_on_cancel=False,
+                    max_tasks=1,
+                    stop=worker_stop,
+                )
+            )
+            await asyncio.wait_for(post_entered.wait(), 10)
+
+            for job, item in (("close", "2"), ("open", "1")):
+                assert await namespace["submit_item"](app, job, item, "Pay it.") is not None
+
+            # Start an in-flight reply (session RUNNING outside any task) before cancelling.
+            in_flight_reply = asyncio.create_task(
+                namespace["accept_reply"](app, "close", paused_for_live_reply.session_id, "Yes.")
+            )
+            await asyncio.wait_for(reply_running.wait(), 10)
+
+            # Keep "asleep" unclosable on app so cancel_job returns it instead of looping.
+            real_close = app.close_session
+
+            async def close_or_refuse(session_id: str, **fields: Any) -> Any:
+                if session_id == "asleep":
+                    raise namespace["SessionStatusConflict"]("Session is asleep until its wake.")
+                return await real_close(session_id, **fields)
+
+            app.close_session = close_or_refuse
+
+            # Cancel while close-1's post is under way: close-2 settles, paused & pending
+            # sessions close, running reply waits until tasks finish, job stays "cancelling".
+            result, still_open = await namespace["cancel_job"](
+                app, "close", "No longer needed.", wait_seconds=0
+            )
+            assert namespace["JOBS"]["close"] == "cancelling"
+            assert not result.done
+            assert result.settled == ("close-2",)
+            assert result.stopping == ("close-1",)
+            assert still_open == {
+                "asleep": "Session is asleep until its wake.",
+                paused_for_live_reply.session_id: "running",
+            }
+            assert (await app.session_store.load(paused.session_id)).status is SessionStatus.FAILED
+            assert (await app.session_store.load("pending-item")).status is SessionStatus.FAILED
+            assert (await app.task_store.load_task("open-1")).status is TaskStatus.PENDING
+
+            # A reply and a new submission arriving during cancellation do not start work.
+            assert (
+                await namespace["accept_reply"](app, "close", paused.session_id, "$125.00") is False
+            )
+            assert await namespace["submit_item"](app, "close", "3", "Pay it.") is None
+            assert await app.task_store.load_task("close-3") is None
+
+            # A task created in the race window before commit finds the job cancelling and skips.
+            race_task = await app.create_task(
+                TaskCreate(
+                    task_id="close-race",
+                    type="race-item",
+                    input={"job_id": "close", "request": "Late item."},
+                    labels={"job": "close"},
+                )
+            )
+            requests_before_race = len(provider.requests)
+            await asyncio.wait_for(
+                run_task_worker(
+                    app,
+                    app.task_store,
+                    handle_item,
+                    worker_id="race-worker",
+                    query=TaskQuery(type="race-item"),
+                    poll_interval_s=0.02,
+                    max_tasks=1,
+                ),
+                10,
+            )
+            assert len(provider.requests) == requests_before_race
+            race_done = await app.task_store.load_task(race_task.id)
+            assert race_done is not None and race_done.result == {"skipped": "cancelled"}
+
+            # Rebuilding the app on the same stores while the post is still under way keeps
+            # the job "cancelling" on startup resume.
+            rebuilt, _ = make_job_app([])
+            rebuilt_real_close = rebuilt.close_session
+
+            async def rebuilt_close_or_refuse(session_id: str, **fields: Any) -> Any:
+                if session_id == "asleep":
+                    raise namespace["SessionStatusConflict"]("Session is asleep until its wake.")
+                return await rebuilt_real_close(session_id, **fields)
+
+            rebuilt.close_session = rebuilt_close_or_refuse
+            rebuilt_pending = await namespace["resume_cancelling_jobs"](
+                rebuilt, reason="No longer needed.", wait_seconds=0
+            )
+            assert namespace["JOBS"]["close"] == "cancelling"
+            assert rebuilt_pending["close"][0].stopping == ("close-1",)
+
+            # Let the worker deliver the cancellation signal, then let the post finish.
+            assert len(post_signals) == 1 and post_signals[0] is not None
+            await asyncio.wait_for(post_signals[0].wait(), 20)
+            allow_post.set()
+            async with asyncio.timeout(10):
+                while (
+                    await app.task_store.load_task("close-1")
+                ).status is not TaskStatus.CANCELLED:
+                    await asyncio.sleep(0.02)
+            worker_stop.set()
+            await asyncio.wait_for(worker, 10)
+            worker = None
+            assert posted == [("close-1", "Done 1.")]
+
+            # Once no task is left running, cancel_job interrupts the running reply session
+            # and closes it on the next pass, returning the still-unclosable session.
+            result2, still_open2 = await namespace["cancel_job"](
+                app, "close", "No longer needed.", wait_seconds=0
+            )
+            with suppress(SessionRunFenced):
+                await asyncio.wait_for(in_flight_reply, 10)
+            in_flight_reply = None
+            assert result2.done
+            assert still_open2 == {"asleep": "Session is asleep until its wake."}
+            assert namespace["JOBS"]["close"] == "cancelling"
+            assert (
+                await app.session_store.load(paused_for_live_reply.session_id)
+            ).status is SessionStatus.FAILED
+
+            # Rebuild on the same stores once nothing blocks closure: startup resume
+            # closes what remains and marks the job "cancelled".
+            await app.aclose()
+            app = None
+            await rebuilt.aclose()
+            rebuilt, _ = make_job_app([])
+            final_pending = await namespace["resume_cancelling_jobs"](
+                rebuilt, reason="No longer needed.", wait_seconds=0
+            )
+            final_result, final_open = final_pending["close"]
+            assert final_result.done and final_open == {}
+            assert namespace["JOBS"]["close"] == "cancelled"
+            assert (await rebuilt.task_store.load_task("open-1")).status is TaskStatus.PENDING
+            for status in (
+                SessionStatus.INTERRUPTED,
+                SessionStatus.PENDING,
+                SessionStatus.RUNNING,
+                SessionStatus.INTERRUPTING,
+            ):
+                left = await rebuilt.session_store.list_sessions(
+                    SessionQuery(labels={"job": "close"}, status=status)
+                )
+                assert left.sessions == []
+
+            # A session transitioning RUNNING -> INTERRUPTED during the scan cannot slip
+            # between per-status queries because _open_job_sessions uses one unfiltered pass.
+            await rebuilt.aclose()
+            flip_running = asyncio.Event()
+            allow_flip_pause = asyncio.Event()
+
+            class PausingReplyProvider(ScriptedModelProvider):
+                async def stream(self, request: Any):
+                    if len(self.requests) == 1:
+                        flip_running.set()
+                        await allow_flip_pause.wait()
+                    async for event in super().stream(request):
+                        yield event
+
+            rebuilt = namespace["build_app"](
+                provider=PausingReplyProvider(
+                    [
+                        [ask_event, ModelStreamEvent.completed()],
+                        [ask_event, ModelStreamEvent.completed()],
+                    ]
+                ),
+                session_store=session_store,
+                task_store=task_store,
+            )
+            flipping = await namespace["run_to_completion"](
+                rebuilt,
+                RunRequest(
+                    agent_name="invoices",
+                    messages=[Message.text("user", "Ask on flip.")],
+                    labels={"job": "flip"},
+                ),
+            )
+            assert flipping.status is SessionStatus.INTERRUPTED
+            flip_reply = asyncio.create_task(
+                namespace["accept_reply"](rebuilt, "flip", flipping.session_id, "First answer.")
+            )
+            try:
+                await asyncio.wait_for(flip_running.wait(), 10)
+
+                seen_queries: list[SessionQuery] = []
+                flipped = False
+                real_list_sessions = session_store.list_sessions
+
+                async def list_sessions_and_flip(query: SessionQuery | None = None) -> Any:
+                    nonlocal flipped
+                    assert query is not None
+                    seen_queries.append(query)
+                    page = await real_list_sessions(query)
+                    if not flipped and query.labels == {"job": "flip"}:
+                        flipped = True
+                        allow_flip_pause.set()
+                        await asyncio.wait_for(flip_reply, 10)
+                    return page
+
+                with patch.object(
+                    session_store, "list_sessions", side_effect=list_sessions_and_flip
+                ):
+                    flip_result, flip_open = await asyncio.wait_for(
+                        namespace["cancel_job"](
+                            rebuilt, "flip", "No longer needed.", wait_seconds=0
+                        ),
+                        10,
+                    )
+            finally:
+                allow_flip_pause.set()
+                if not flip_reply.done():
+                    flip_reply.cancel()
+                    await asyncio.gather(flip_reply, return_exceptions=True)
+            assert flipped is True
+            assert seen_queries and all(q.status is None for q in seen_queries)
+            assert flip_result.done and flip_open == {}
+            assert namespace["JOBS"]["flip"] == "cancelled"
+            assert (await session_store.load(flipping.session_id)).status is SessionStatus.FAILED
+
+            # An invalid reason (such as trailing whitespace rejected by InterruptSessionRequest)
+            # records the running session as a blocker instead of looping forever.
+            await session_store.create(
+                RunRequest(
+                    agent_name="invoices",
+                    session_id="bad-reason-session",
+                    messages=[Message.text("user", "Running.")],
+                    labels={"job": "bad-reason"},
+                ),
+                identity=SessionIdentity(provider_name="fake", model="m"),
+            )
+            await session_store.update_status("bad-reason-session", SessionStatus.RUNNING)
+            bad_result, bad_open = await asyncio.wait_for(
+                namespace["cancel_job"](rebuilt, "bad-reason", "Cancelled ", wait_seconds=0),
+                5,
+            )
+            assert bad_result.done
+            assert "bad-reason-session" in bad_open
+            assert namespace["JOBS"]["bad-reason"] == "cancelling"
+            assert (await session_store.load("bad-reason-session")).status is SessionStatus.RUNNING
+        finally:
+            allow_post.set()
+            worker_stop.set()
+            if worker is not None:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            if in_flight_reply is not None:
+                in_flight_reply.cancel()
+                await asyncio.gather(in_flight_reply, return_exceptions=True)
+            if app is not None:
+                await app.aclose()
+            if rebuilt is not None:
+                await rebuilt.aclose()
 
     asyncio.run(items_of_one_job())
+
+    assert main(["guide", "long-running#cancel-a-whole-job"]) == 0
+    cancel_section = " ".join(capsys.readouterr().out.split())
+    for phrase in (
+        "current_task_cancellation().requested",
+        "execution_grace_s",
+        "interrupt_on_cancel=False",
+        "no further model call starts",
+        "next heartbeat",
+        "cayu guide lost-worker#from-a-webhook-to-a-posted-result",
+    ):
+        assert phrase in cancel_section, phrase
 
     # Reuse: rerunning the batch makes no model call for sessions that finished.
     async def rerun_reuses_finished_sessions() -> None:
@@ -3585,11 +3936,14 @@ def test_lost_worker_webhook_job_guide_example_handles_duplicates_loss_and_cance
         "current_task_cancellation().requested",
         "execution_grace_s",
         "cayu guide long-running#waiting-for-an-outside-reply",
+        "cayu guide long-running#cancel-a-whole-job",
     ):
         assert expected in section, expected
     assert "run_tool_call_once" not in section
     assert main(["guide", "long-running#waiting-for-an-outside-reply"]) == 0
     assert capsys.readouterr().out.startswith("## Waiting for an outside reply\n")
+    assert main(["guide", "long-running#cancel-a-whole-job"]) == 0
+    assert capsys.readouterr().out.startswith("## Cancel a whole job\n")
 
     snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
     assert len(snippets) == 1

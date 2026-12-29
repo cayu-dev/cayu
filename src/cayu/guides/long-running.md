@@ -1701,50 +1701,249 @@ session counts. Unpriced models are refused unless the limit sets
 
 ## Cancel a whole job
 
-Give every task and session of one job the same label, then cancel by it:
+Give every task and session of one job the same label. `cancel_tasks` reads the
+matching unfinished tasks and cancels those, so a task created after that read
+is not cancelled and nothing in Cayu remembers that the whole job was stopped.
+A reply arriving for a paused question can also resume a session or queue more
+work, and a reply already being answered runs outside any task. Cancel a whole
+job in four steps:
+
+1. Commit `"cancelling"` on the application's own job row. Every route or
+   handler that submits items, accepts replies or queues a continuation checks
+   that status before adding work. A handler also checks it when starting an
+   item, so a task created between the check and the commit finds the job
+   cancelled and does nothing.
+2. Run one pass: call `cancel_tasks` for the job's label, then inspect open
+   sessions with that label. Close `interrupted` and `pending` sessions with
+   `app.close_session(...)`. Once no task is left running, call
+   `app.interrupt_session(InterruptSessionRequest(...))` for each `running`
+   session so the next pass can close it. Count `running` and `interrupting`
+   sessions as still open.
+3. If the pass settled a task or closed or interrupted a session, run another
+   pass. If a pass finds no unfinished task and no open session, mark the job
+   `"cancelled"`. If something remains that a pass can't end (a task still
+   stopping, one in `result.refused`, or a session that can't be closed or is
+   still `interrupting`), return it instead of looping until it is gone: the
+   job stays `"cancelling"`, and the application calls `cancel_job` again later
+   or shows the person what is in the way.
+4. On application startup, call the same function for each job still marked
+   `"cancelling"`.
 
 ```python
-from cayu.sessions import SessionQuery, SessionStatus, SessionStatusConflict
-from cayu.tasks import TaskCreate, TaskQuery
+from cayu import Message, RunRequest, run_to_completion
+from cayu.approvals import UserInputResponse
+from cayu.sessions import (
+    InterruptSessionRequest,
+    PendingActionKind,
+    PendingActionQuery,
+    SessionOrder,
+    SessionQuery,
+    SessionStatus,
+    SessionStatusConflict,
+)
+from cayu.tasks import (
+    TaskCreate,
+    TaskQuery,
+    complete_managed_task,
+    current_task_cancellation,
+)
 from cayu.tasks.bulk_cancellation import cancel_tasks
+
+JOBS = {}  # Stands in for your jobs table (job_id -> "active" | "cancelling" | "cancelled").
+
+
+def job_cancelling(job_id):
+    return JOBS.get(job_id) in {"cancelling", "cancelled"}
 
 
 async def submit_item(app, job_id, item_id, request):
-    await app.create_task(TaskCreate(task_id=f"{job_id}-{item_id}", type="invoice-job",
-                                     input={"request": request}, labels={"job": job_id}))
+    if job_cancelling(job_id):
+        return None
+    JOBS.setdefault(job_id, "active")
+    return await app.create_task(
+        TaskCreate(
+            task_id=f"{job_id}-{item_id}",
+            type="invoice-job",
+            input={"job_id": job_id, "request": request},
+            labels={"job": job_id},
+        )
+    )
 
 
-async def cancel_job(app, job_id, reason):  # Stop submitting items first.
-    job = {"job": job_id}
-    result = await cancel_tasks(app.task_store, TaskQuery(labels=job), wait_seconds=30)
-    # An item that paused for a person has finished its task; end its session. Runs
-    # carry the label too: RunRequest(..., labels=job).
-    query = SessionQuery(labels=job, status=SessionStatus.INTERRUPTED)
-    still_open = {}
+async def accept_reply(app, job_id, session_id, reply_text):
+    if job_cancelling(job_id):
+        return False
+    page = await app.session_store.query_pending_actions(
+        PendingActionQuery(session_id=session_id, kind=PendingActionKind.USER_INPUT)
+    )
+    if not page.actions:
+        return False
+    reply = UserInputResponse(
+        session_id=session_id,
+        input_id=page.actions[0].input_id,
+        answer=reply_text,
+    )
+    async for _ in app.resolve_user_input(reply):
+        pass
+    return True
+
+
+async def handle_job_item(app, task, worker_id, post_result):
+    job_id = task.input["job_id"]
+    cancel = current_task_cancellation()
+    if cancel is not None and cancel.requested:
+        return
+    if job_cancelling(job_id):
+        await complete_managed_task(app.task_store, task, worker_id, {"skipped": "cancelled"})
+        return
+    outcome = await run_to_completion(
+        app,
+        RunRequest(
+            agent_name="invoices",
+            messages=[Message.text("user", task.input["request"])],
+            labels={"job": job_id},
+        ),
+    )
+    if cancel is not None and cancel.requested:
+        return
+    if outcome.status is SessionStatus.INTERRUPTED:
+        await complete_managed_task(
+            app.task_store, task, worker_id, {"paused_session": outcome.session_id}
+        )
+        return
+    if not outcome.ok:
+        raise RuntimeError(f"Item {task.id} ended {outcome.status}: {outcome.error}")
+    if job_cancelling(job_id):
+        await complete_managed_task(app.task_store, task, worker_id, {"skipped": "cancelled"})
+        return
+    await post_result(task.id, outcome.final_text)  # Finish a post under way before returning.
+    if cancel is not None and cancel.requested:
+        return
+    await complete_managed_task(app.task_store, task, worker_id, {"session": outcome.session_id})
+
+
+_OPEN_SESSION_STATUSES = frozenset(
+    {
+        SessionStatus.INTERRUPTED,
+        SessionStatus.PENDING,
+        SessionStatus.RUNNING,
+        SessionStatus.INTERRUPTING,
+    }
+)
+
+
+async def _open_job_sessions(app, job):
+    # Page once without a status filter so a session changing status during the scan
+    # (for example RUNNING -> INTERRUPTED) cannot be missed between per-status queries.
+    query = SessionQuery(labels=job, order_by=SessionOrder.CREATED_AT_ASC)
+    open_sessions = {}
     while True:
         page = await app.session_store.list_sessions(query)
         for session in page.sessions:
-            if session.parent_session_id is not None:
-                continue  # Closing its parent closes a waiting subagent.
-            try:
-                await app.close_session(session.id, reason=reason)
-            except SessionStatusConflict as conflict:
-                still_open[session.id] = str(conflict)
+            if session.status in _OPEN_SESSION_STATUSES:
+                open_sessions[session.id] = session
         if page.next_cursor is None:
-            return result, still_open  # result.done: every matching task has finished.
+            return open_sessions
         query = query.model_copy(update={"cursor": page.next_cursor})
+
+
+async def cancel_job(app, job_id, reason, *, wait_seconds=30):
+    if JOBS.get(job_id) != "cancelled":
+        JOBS[job_id] = "cancelling"  # Commit this before cancelling tasks or sessions.
+    job = {"job": job_id}
+    settled = []
+    while True:
+        result = await cancel_tasks(
+            app.task_store,
+            TaskQuery(labels=job),
+            error={"code": "job_cancelled", "message": reason},
+            wait_seconds=wait_seconds,
+        )
+        settled.extend(result.settled)
+        progressed = bool(result.settled)
+
+        open_sessions = await _open_job_sessions(app, job)
+        still_open = {}
+        for session in open_sessions.values():
+            if session.status in {SessionStatus.INTERRUPTED, SessionStatus.PENDING}:
+                if session.parent_session_id in open_sessions:
+                    continue  # Closing its parent closes a waiting subagent.
+                try:
+                    await app.close_session(session.id, reason=reason)
+                except KeyError:
+                    progressed = True
+                except SessionStatusConflict as conflict:
+                    still_open[session.id] = str(conflict)
+                else:
+                    progressed = True
+            elif session.status is SessionStatus.RUNNING:
+                if result.stopping or result.has_more:
+                    still_open[session.id] = "running"
+                    continue
+                parent = open_sessions.get(session.parent_session_id)
+                if parent is not None and parent.status is SessionStatus.RUNNING:
+                    still_open[session.id] = "running"
+                    continue  # Interrupting its parent cascades to the child.
+                try:
+                    async for _ in app.interrupt_session(
+                        InterruptSessionRequest(session_id=session.id, reason=reason)
+                    ):
+                        pass
+                except TimeoutError:
+                    still_open[session.id] = "interrupting"
+                except KeyError:
+                    progressed = True
+                except ValueError as conflict:
+                    current = await app.session_store.load(session.id)
+                    if current is None or current.status is not SessionStatus.RUNNING:
+                        progressed = True
+                    else:
+                        still_open[session.id] = str(conflict)
+                else:
+                    progressed = True
+                    still_open[session.id] = "interrupted"
+            else:  # SessionStatus.INTERRUPTING
+                still_open[session.id] = "interrupting"
+
+        if progressed:
+            continue
+        if result.done and not still_open:
+            JOBS[job_id] = "cancelled"
+        return result.model_copy(update={"settled": tuple(dict.fromkeys(settled))}), still_open
+
+
+async def resume_cancelling_jobs(app, reason="Job cancelled.", *, wait_seconds=30):
+    pending = {}
+    for job_id, status in list(JOBS.items()):
+        if status == "cancelling":
+            pending[job_id] = await cancel_job(app, job_id, reason, wait_seconds=wait_seconds)
+    return pending
 ```
+
+To let a delivery that is already under way finish, the handler reads
+`current_task_cancellation().requested`, starts nothing new, and awaits the
+post before it returns. Once a task's cancellation is stored, no further model
+call starts inside its handler; other code in a running handler hears of the
+cancellation at the worker's next heartbeat. The worker gives the handler its
+grace period (`execution_grace_s`) and then cancels it. For a post that may
+take longer than any grace period, run the worker with
+`run_task_worker(..., interrupt_on_cancel=False)` so it only signals the
+handler and waits for it to return.
 
 Queued items are cancelled at once. A running one is asked to stop, as `cayu task cancel`
 does, and is in `result.stopping` if its worker hadn't stopped it when the wait ended: call
 again until `result.done`. `result.refused` says why a task can't be cancelled here (one
 with a managed schedule, for instance), and `has_more` that over 1,000 matched, so call
-again. `still_open` has the sessions that couldn't be closed and why: one asleep on
-`sleep_until`, for instance, has to be interrupted first. An item that finished first keeps
-its result. `cayu task cancel --label job=JOB_ID
---wait 30` cancels the tasks from a terminal, but leaves paused sessions. A task's labels
+again. `still_open` has the sessions that couldn't be closed or are still stopping and why:
+one asleep on `sleep_until`, for instance, has to be interrupted first, and one running in
+another process stays `interrupting` until that process stops it. Returning what is left
+keeps `cancel_job` from looping forever when a session or managed schedule needs another step.
+An item that finished first keeps its result. `cayu task cancel --label job=JOB_ID
+--wait 30` cancels the tasks from a terminal, but leaves paused and running sessions. A task's labels
 also decide which scoped members see it and which knowledge it reads, so check your access
-rules before you add one.
+rules before you add one. For a full webhook-driven worker that combines an outbox, `run_once`,
+`task_steps` and in-flight cancellation, see
+`cayu guide lost-worker#from-a-webhook-to-a-posted-result`.
 
 ## Reuse finished sessions on a rerun
 
