@@ -35,6 +35,7 @@ from cayu.cli.scaffold_plan import (
     UNKNOWN_NAME_CODES,
     ApplicationPlan,
     ScaffoldPlanError,
+    capability_spec,
     declared_plan,
     newer_cayu_may_own,
     newer_cayu_may_read,
@@ -335,11 +336,19 @@ def check_scaffold_capabilities(
         runtime_only = _runtime_only_capabilities(contract, plan)
     except ScaffoldPlanError as exc:
         return (_invalid_scaffold_contract(exc, root, document),)
+    declared_extensions = frozenset(cast("list[str]", contract.get("extensions", [])))
     selected = frozenset(plan.capabilities)
     diagnostics: list[ProjectDiagnostic] = []
 
     def compare(
-        capability: str, surface: str, observed: bool, *, model_facing: bool = False
+        capability: str,
+        surface: str,
+        observed: bool,
+        *,
+        model_facing: bool = False,
+        missing_tools: tuple[str, ...] = (),
+        present_tools: tuple[str, ...] = (),
+        family_size: int = 0,
     ) -> None:
         expected = capability in selected
         if observed == expected:
@@ -347,16 +356,24 @@ def check_scaffold_capabilities(
         # A runtime-only capability may leave its model-facing part out, or keep it.
         if model_facing and capability in runtime_only:
             return
+        message, hint = _capability_drift_detail(
+            contract=contract,
+            plan=plan,
+            declared_extensions=declared_extensions,
+            capability=capability,
+            surface=surface,
+            expected=expected,
+            model_facing=model_facing,
+            missing_tools=missing_tools,
+            present_tools=present_tools,
+            family_size=family_size,
+        )
         diagnostics.append(
             _diagnostic(
                 code="SCAFFOLD_CAPABILITY_DRIFT",
                 path=surface,
-                message=f"Declared {capability} capability disagrees with the constructed application.",
-                hint=(
-                    "Update the owning constructors and scaffold declaration together; "
-                    "explicit service extensions belong in [tool.cayu.scaffold].extensions. "
-                    "See `cayu guide applications#explicit-service-extensions`."
-                ),
+                message=message,
+                hint=hint,
                 parameters={"capability": capability, "expected": expected, "observed": observed},
                 severity=DiagnosticSeverity.ERROR,
             )
@@ -396,13 +413,211 @@ def check_scaffold_capabilities(
     for capability, names in families.items():
         # A selected family must be usable by one agent; unrelated sibling
         # registrations cannot collectively satisfy its construction contract.
-        observed = (
-            any(names <= inventory for inventory in inventories)
-            if capability in selected
-            else any(names & inventory for inventory in inventories)
-        )
-        compare(capability, "agents.tools." + capability, observed, model_facing=True)
+        if capability in selected:
+            observed = any(names <= inventory for inventory in inventories)
+            missing = (
+                ()
+                if observed
+                else tuple(
+                    min(
+                        (sorted(names - inventory) for inventory in inventories),
+                        key=lambda items: (len(items), items),
+                        default=sorted(names),
+                    )
+                )
+            )
+            compare(
+                capability,
+                "agents.tools." + capability,
+                observed,
+                model_facing=True,
+                missing_tools=missing,
+                family_size=len(names),
+            )
+        else:
+            present = tuple(
+                sorted({tool for inventory in inventories for tool in (names & inventory)})
+            )
+            compare(
+                capability,
+                "agents.tools." + capability,
+                bool(present),
+                model_facing=True,
+                present_tools=present,
+                family_size=len(names),
+            )
     return tuple(diagnostics)
+
+
+_CAPABILITY_SURFACES: dict[str, tuple[str, str]] = {
+    "stores.task": ("the task store", "the task store"),
+    "stores.knowledge": ("the knowledge store", "the knowledge store"),
+    "environments.artifact_store": (
+        "an environment artifact store",
+        "an artifact store on an environment",
+    ),
+    "environments.knowledge_store": (
+        "an environment knowledge store",
+        "a knowledge store on an environment",
+    ),
+    "runtime.event_sinks": (
+        "a runtime event sink",
+        "a non-OTLP runtime event sink",
+    ),
+}
+
+
+def _can_remove_capability(
+    contract: Mapping[str, object],
+    capability: str,
+    *,
+    plan_field: Literal["capabilities", "extensions"],
+) -> bool:
+    """Whether removing *capability* alone from *plan_field* leaves a valid scaffold contract."""
+
+    items = contract.get(plan_field, [])
+    if not isinstance(items, list) or capability not in items:
+        return False
+    updated = dict(contract)
+    updated[plan_field] = [item for item in items if item != capability]
+    try:
+        updated_plan = _normalized_declared_plan(updated)
+        _runtime_only_capabilities(updated, updated_plan)
+    except ScaffoldPlanError:
+        return False
+    return True
+
+
+def _capabilities_to_add(
+    contract: Mapping[str, object],
+    plan: ApplicationPlan,
+    capability: str,
+) -> tuple[str, ...] | None:
+    """Return sorted capabilities (including implied dependencies) that can be added to the plan."""
+
+    needed: set[str] = set()
+    pending = [capability]
+    while pending:
+        current = pending.pop()
+        if current in plan.capabilities or current in needed:
+            continue
+        needed.add(current)
+        pending.extend(capability_spec(current).implied)
+    to_add = tuple(sorted(needed))
+    declared_caps = contract.get("capabilities")
+    if not to_add or not isinstance(declared_caps, list):
+        return None
+    updated = dict(contract)
+    updated["capabilities"] = sorted({*cast("list[str]", declared_caps), *to_add})
+    try:
+        _normalized_declared_plan(updated)
+    except ScaffoldPlanError:
+        return None
+    return to_add
+
+
+def _join_quoted(items: tuple[str, ...]) -> str:
+    quoted = [f'"{item}"' for item in items]
+    if len(quoted) == 1:
+        return quoted[0]
+    if len(quoted) == 2:
+        return f"{quoted[0]} and {quoted[1]}"
+    return ", ".join(quoted[:-1]) + f", and {quoted[-1]}"
+
+
+def _capability_drift_detail(
+    *,
+    contract: Mapping[str, object],
+    plan: ApplicationPlan,
+    declared_extensions: frozenset[str],
+    capability: str,
+    surface: str,
+    expected: bool,
+    model_facing: bool,
+    missing_tools: tuple[str, ...],
+    present_tools: tuple[str, ...],
+    family_size: int,
+) -> tuple[str, str]:
+    if expected:
+        if model_facing:
+            if surface == "agents.context_policy":
+                return (
+                    f"No agent uses AutomaticRecallContextPolicy for the declared "
+                    f"{capability} capability.",
+                    (
+                        f"If only the application uses {capability}, add it to `runtime_only` "
+                        "in `[tool.cayu.scaffold]`; otherwise register "
+                        "AutomaticRecallContextPolicy on an agent. "
+                        "See `cayu guide applications#use-a-capability-without-its-model-facing-part`."
+                    ),
+                )
+            noun = "tool" if family_size == 1 else "tools"
+            missing_list = ", ".join(missing_tools)
+            subject = (
+                f"the {capability} tool" if family_size == 1 else f"all of the {capability} tools"
+            )
+            return (
+                f"No agent registers {subject}; missing: {missing_list}.",
+                (
+                    f"If only the application uses {capability}, add it to `runtime_only` "
+                    f"in `[tool.cayu.scaffold]`; otherwise register the {noun}. "
+                    "See `cayu guide applications#use-a-capability-without-its-model-facing-part`."
+                ),
+            )
+        surface_label, construct_target = _CAPABILITY_SURFACES[surface]
+        plan_field: Literal["capabilities", "extensions"] = (
+            "extensions" if capability in declared_extensions else "capabilities"
+        )
+        if _can_remove_capability(contract, capability, plan_field=plan_field):
+            hint = (
+                f'Construct {construct_target}, or remove "{capability}" from '
+                f"[tool.cayu.scaffold].{plan_field}."
+            )
+        else:
+            hint = f"Construct {construct_target}."
+        return (
+            f"Declared {capability} capability requires {surface_label} ({surface}), "
+            "which is not constructed.",
+            hint,
+        )
+
+    if surface == "agents.context_policy":
+        message = (
+            "An agent uses AutomaticRecallContextPolicy, "
+            f"but {capability} is not selected in [tool.cayu.scaffold]."
+        )
+    elif present_tools:
+        noun = "tool" if len(present_tools) == 1 else "tools"
+        message = (
+            f"The application registers {capability} {noun} ({', '.join(present_tools)}), "
+            f"but {capability} is not selected in [tool.cayu.scaffold]."
+        )
+    else:
+        surface_label, _ = _CAPABILITY_SURFACES[surface]
+        message = (
+            f"The application constructs {surface_label} ({surface}), "
+            f"but {capability} is not selected in [tool.cayu.scaffold]."
+        )
+
+    spec = capability_spec(capability)
+    if plan.preset in spec.extension_presets:
+        hint = (
+            f'Declare "{capability}" in [tool.cayu.scaffold].extensions '
+            "(keeping capabilities unchanged), or remove the wiring. "
+            "See `cayu guide applications#explicit-service-extensions`."
+        )
+    elif (to_add := _capabilities_to_add(contract, plan, capability)) is not None:
+        hint = (
+            f"Add {_join_quoted(to_add)} to `capabilities` in `[tool.cayu.scaffold]` "
+            "(in sorted order), or remove the wiring."
+        )
+    else:
+        hint = (
+            f'Preset "{plan.preset}" does not support "{capability}" in '
+            "`capabilities` in `[tool.cayu.scaffold]`; remove the wiring or switch "
+            "to a preset that supports it."
+        )
+    return message, hint
 
 
 # Capabilities with a part only the model uses: their tools, or automatic recall.
@@ -549,6 +764,16 @@ def _source_diagnostics(
     return tuple(diagnostics), True
 
 
+_RUNTIME_ONLY_ERROR_CODES = frozenset(
+    {
+        "invalid_runtime_only",
+        "unsupported_runtime_only",
+        "runtime_only_not_selected",
+        "runtime_only_not_normalized",
+    }
+)
+
+
 def _invalid_scaffold_contract(
     exc: ScaffoldPlanError, root: Path, document: Mapping[str, object]
 ) -> ProjectDiagnostic:
@@ -568,12 +793,19 @@ def _invalid_scaffold_contract(
         )
     code = "SCAFFOLD_CONTRACT_INVALID"
     message = f"The declared scaffold plan is invalid ({exc.code})."
-    hint = (
-        "Restore generated capabilities from `cayu new --dry-run --json`; "
-        "declare supported owning-module extensions separately in "
-        "[tool.cayu.scaffold].extensions. "
-        "See `cayu guide applications#explicit-service-extensions`."
-    )
+    if exc.code in _RUNTIME_ONLY_ERROR_CODES:
+        hint = (
+            "List only selected capabilities or extensions with a model-facing part in "
+            "[tool.cayu.scaffold].runtime_only (sorted and unique). "
+            "See `cayu guide applications#use-a-capability-without-its-model-facing-part`."
+        )
+    else:
+        hint = (
+            "Restore generated capabilities from `cayu new --dry-run --json`; "
+            "declare supported owning-module extensions separately in "
+            "[tool.cayu.scaffold].extensions. "
+            "See `cayu guide applications#explicit-service-extensions`."
+        )
     if exc.code in UNKNOWN_NAME_CODES:
         message = (
             f"The declared scaffold plan names something cayu {installed_release()} doesn't "

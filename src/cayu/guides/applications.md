@@ -795,6 +795,19 @@ a tool family is incomplete. Source ownership, import safety, and maintained
 service/authentication checks still run. Metadata neither changes runtime objects
 nor grants model exposure, execution authority, or provider access.
 
+For `cayu cloud deploy`, run `uv lock` in the selected project root and include both
+`pyproject.toml` and `uv.lock` in the uploaded source. Preflight checks the actual bundle,
+including Git ignore rules; a local wheel build alone does not establish Cloud build
+readiness. The deploy command does not generate locks or modify the source for you.
+
+For a public service with a `[web]` process, `cayu cloud deploy` also runs the same
+deploy check in-process before uploading and refuses (`deploy_check_failed`) when it
+reports a `PUBLIC_SERVICE_*` finding, because `cayu serve` would refuse to start the
+release. The check sees only the local environment, so set the service's authentication
+configuration for the deploy as for `cayu check`, or pass `--skip-deploy-check` on purpose.
+
+## Use a capability without its model-facing part
+
 A project can use a capability's runtime parts without its model-facing part:
 the knowledge or artifact store without the knowledge or artifact tools, the
 pause-for-input machinery without `ask_user`, child sessions without the
@@ -815,17 +828,6 @@ such a part. Each entry must be a selected capability or extension, and the list
 must be sorted and unique; anything else is `SCAFFOLD_CONTRACT_INVALID`. So an
 agent that should never see those tools has no reason to register and hide
 them.
-
-For `cayu cloud deploy`, run `uv lock` in the selected project root and include both
-`pyproject.toml` and `uv.lock` in the uploaded source. Preflight checks the actual bundle,
-including Git ignore rules; a local wheel build alone does not establish Cloud build
-readiness. The deploy command does not generate locks or modify the source for you.
-
-For a public service with a `[web]` process, `cayu cloud deploy` also runs the same
-deploy check in-process before uploading and refuses (`deploy_check_failed`) when it
-reports a `PUBLIC_SERVICE_*` finding, because `cayu serve` would refuse to start the
-release. The check sees only the local environment, so set the service's authentication
-configuration for the deploy as for `cayu check`, or pass `--skip-deploy-check` on purpose.
 
 ## Cloud build diagnostics
 

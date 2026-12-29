@@ -966,9 +966,16 @@ def test_scaffold_guide_references_resolve(capsys) -> None:
     }
 
     assert "providers#openai-subscription" in references
+    assert "applications#use-a-capability-without-its-model-facing-part" in references
     for reference in sorted(references):
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()
+
+    assert main(["guide", "applications#use-a-capability-without-its-model-facing-part"]) == 0
+    runtime_only = capsys.readouterr().out
+    assert runtime_only.startswith("## Use a capability without its model-facing part")
+    assert "runtime_only" in runtime_only
+    assert "cayu cloud deploy" not in runtime_only
 
 
 def test_human_attention_guide_discovery_and_public_contracts(capsys) -> None:

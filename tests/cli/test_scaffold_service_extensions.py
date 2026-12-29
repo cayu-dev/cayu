@@ -177,6 +177,16 @@ def test_explicit_service_extension_strict_cli(tmp_path, monkeypatch, capsys, ca
         item["parameters"] == {"capability": capability, "expected": True, "observed": False}
         for item in report["diagnostics"]
     )
+    for item in report["diagnostics"]:
+        if item["path"].startswith("agents.tools."):
+            assert "runtime_only" in item["hint"]
+            assert (
+                "cayu guide applications#use-a-capability-without-its-model-facing-part"
+                in item["hint"]
+            )
+        else:
+            assert "[tool.cayu.scaffold].extensions" in item["hint"]
+            assert "runtime_only" not in item["hint"]
     config.write_text(baseline)
     _wire_extension(project, capability)
     report = _check(capsys, 1)
@@ -185,6 +195,9 @@ def test_explicit_service_extension_strict_cli(tmp_path, monkeypatch, capsys, ca
         item["parameters"] == {"capability": capability, "expected": False, "observed": True}
         for item in report["diagnostics"]
     )
+    for item in report["diagnostics"]:
+        assert "[tool.cayu.scaffold].extensions" in item["hint"]
+        assert "cayu guide applications#explicit-service-extensions" in item["hint"]
     config.write_text(baseline.replace("extensions = []", declaration))
     _check(capsys, 0)
     assert main(["inspect", "--json"]) == 0
@@ -305,3 +318,32 @@ def test_service_extension_declarations_do_not_enable_other_presets(
         and item["parameters"]["reason"] == "unsupported_extension"
         for item in report["diagnostics"]
     )
+
+
+def test_following_drift_hint_for_knowledge_wired_into_service_passes_check(
+    tmp_path, monkeypatch, capsys
+):
+    assert main(["new", "profile", "--preset", "service", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "profile"
+    _wire_extension(project, "knowledge")
+
+    monkeypatch.chdir(project)
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    drift = [
+        item
+        for item in json.loads(capsys.readouterr().out)["diagnostics"]
+        if item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
+    ]
+    assert {item["path"] for item in drift} == {
+        "stores.knowledge",
+        "environments.knowledge_store",
+        "agents.tools.knowledge",
+    }
+    for item in drift:
+        assert "[tool.cayu.scaffold].extensions" in item["hint"]
+        assert "cayu guide applications#explicit-service-extensions" in item["hint"]
+
+    _edit(project, "pyproject.toml", "extensions = []", 'extensions = ["knowledge"]')
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    capsys.readouterr()

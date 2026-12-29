@@ -779,7 +779,357 @@ def test_invalid_runtime_only_declarations(tmp_path, capsys, monkeypatch, value,
     )
     monkeypatch.chdir(project)
     assert main(["check", "--json"]) == 1
-    assert any(
-        item["code"] == "SCAFFOLD_CONTRACT_INVALID" and item["parameters"]["reason"] == reason
+    [finding] = [
+        item
         for item in json.loads(capsys.readouterr().out)["diagnostics"]
+        if item["code"] == "SCAFFOLD_CONTRACT_INVALID" and item["parameters"]["reason"] == reason
+    ]
+    assert "[tool.cayu.scaffold].runtime_only" in finding["hint"]
+    assert (
+        "cayu guide applications#use-a-capability-without-its-model-facing-part" in finding["hint"]
     )
+    assert "explicit-service-extensions" not in finding["hint"]
+
+
+def test_capability_drift_messages_and_hints_name_the_specific_fix(tmp_path, capsys, monkeypatch):
+    assert main(["new", "demoapp", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "demoapp"
+
+    # Drop two of the four knowledge tools and automatic recall; keep the stores.
+    tools = project / "tools/registration.py"
+    tools.write_text(
+        tools.read_text().replace(
+            "    return tuple(tools)\n",
+            '    return tuple(t for t in tools if t.name not in {"list_knowledge", "remember_knowledge"})\n',
+            1,
+        )
+    )
+    context = project / "memory/context.py"
+    source = context.read_text()
+    marker = '    policies/context.py); the recalled knowledge is added to it.\n    """\n'
+    assert marker in source
+    context.write_text(source.replace(marker, marker + "    return None\n", 1))
+    # Also omit the task store so a missing-store finding is checked alongside model-facing ones.
+    storage = project / "configuration/storage.py"
+    storage_source = storage.read_text()
+    assert "build_tasks = task_store is None\n" in storage_source
+    storage.write_text(
+        storage_source.replace("build_tasks = task_store is None\n", "build_tasks = False\n", 1)
+    )
+
+    monkeypatch.chdir(project)
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    diagnostics = {
+        item["path"]: item
+        for item in json.loads(capsys.readouterr().out)["diagnostics"]
+        if item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
+    }
+
+    knowledge = diagnostics["agents.tools.knowledge"]
+    assert knowledge["parameters"] == {
+        "capability": "knowledge",
+        "expected": True,
+        "observed": False,
+    }
+    assert (
+        knowledge["message"]
+        == "No agent registers all of the knowledge tools; missing: list_knowledge, remember_knowledge."
+    )
+    assert "runtime_only" in knowledge["hint"]
+    assert "[tool.cayu.scaffold]" in knowledge["hint"]
+    assert (
+        "cayu guide applications#use-a-capability-without-its-model-facing-part"
+        in knowledge["hint"]
+    )
+    assert "extensions" not in knowledge["hint"]
+
+    memory = diagnostics["agents.context_policy"]
+    assert memory["parameters"] == {
+        "capability": "memory",
+        "expected": True,
+        "observed": False,
+    }
+    assert "AutomaticRecallContextPolicy" in memory["message"]
+    assert "runtime_only" in memory["hint"]
+    assert "AutomaticRecallContextPolicy" in memory["hint"]
+    assert (
+        "cayu guide applications#use-a-capability-without-its-model-facing-part" in memory["hint"]
+    )
+    assert "extensions" not in memory["hint"]
+
+    tasks = diagnostics["stores.task"]
+    assert tasks["parameters"] == {
+        "capability": "tasks",
+        "expected": True,
+        "observed": False,
+    }
+    assert "task store" in tasks["message"]
+    assert "stores.task" in tasks["message"]
+    assert "Construct the task store" in tasks["hint"]
+    assert "[tool.cayu.scaffold].capabilities" in tasks["hint"]
+    assert "runtime_only" not in tasks["hint"]
+    assert "extensions" not in tasks["hint"]
+
+
+def test_missing_tools_report_uses_the_agent_with_most_of_the_family(tmp_path, capsys):
+    assert main(["new", "profile", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "profile"
+    with project_context(project):
+        manifest = importlib.import_module("app").build_app().describe(project_root=project)
+        full_agent = manifest.agents[0]
+        partial = full_agent.model_copy(
+            update={
+                "name": "partial",
+                "tools": tuple(
+                    t
+                    for t in full_agent.tools
+                    if t.name not in {"list_knowledge", "remember_knowledge"}
+                ),
+            }
+        )
+        empty = full_agent.model_copy(update={"name": "empty", "tools": ()})
+
+        multi = manifest.model_copy(update={"agents": (empty, partial)})
+        [knowledge] = [
+            item
+            for item in check_scaffold_capabilities(project, multi)
+            if item.path == "agents.tools.knowledge"
+        ]
+        assert (
+            knowledge.message
+            == "No agent registers all of the knowledge tools; missing: list_knowledge, remember_knowledge."
+        )
+
+        no_agents = manifest.model_copy(update={"agents": ()})
+        [knowledge_empty] = [
+            item
+            for item in check_scaffold_capabilities(project, no_agents)
+            if item.path == "agents.tools.knowledge"
+        ]
+        assert (
+            knowledge_empty.message == "No agent registers all of the knowledge tools; missing: "
+            "list_knowledge, read_knowledge, remember_knowledge, search_knowledge."
+        )
+
+
+def test_following_drift_hint_for_missing_knowledge_tools_passes_check(
+    tmp_path, capsys, monkeypatch
+):
+    assert main(["new", "demoapp", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "demoapp"
+    tools = project / "tools/registration.py"
+    source = tools.read_text()
+    start = source.index("    tools.extend(\n        (\n            ListKnowledgeTool(),")
+    end = source.index("    tools.append(UserInputTool())\n")
+    tools.write_text(source[:start] + source[end:])
+
+    monkeypatch.chdir(project)
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    [finding] = [
+        item
+        for item in json.loads(capsys.readouterr().out)["diagnostics"]
+        if item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
+    ]
+    assert finding["path"] == "agents.tools.knowledge"
+    assert (
+        finding["message"] == "No agent registers all of the knowledge tools; missing: "
+        "list_knowledge, read_knowledge, remember_knowledge, search_knowledge."
+    )
+    assert "runtime_only" in finding["hint"]
+    assert (
+        "cayu guide applications#use-a-capability-without-its-model-facing-part" in finding["hint"]
+    )
+    assert "extensions" not in finding["hint"]
+
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            "extensions = []\n",
+            'extensions = []\nruntime_only = ["knowledge"]\n',
+            1,
+        )
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    capsys.readouterr()
+
+
+def test_following_drift_hint_for_unselected_ask_user_on_agent_passes_check(
+    tmp_path, capsys, monkeypatch
+):
+    assert main(["new", "demoapp", "--without", "human-input", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "demoapp"
+    tools = project / "tools/registration.py"
+    source = tools.read_text().replace(
+        '"""\n\n', '"""\n\nfrom cayu.tools import UserInputTool\n', 1
+    )
+    tools.write_text(
+        source.replace(
+            "    return tuple(tools)\n",
+            "    tools.append(UserInputTool())\n    return tuple(tools)\n",
+            1,
+        )
+    )
+
+    monkeypatch.chdir(project)
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    [finding] = [
+        item
+        for item in json.loads(capsys.readouterr().out)["diagnostics"]
+        if item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
+    ]
+    assert finding["path"] == "agents.tools.human-input"
+    assert finding["parameters"] == {
+        "capability": "human-input",
+        "expected": False,
+        "observed": True,
+    }
+    assert "ask_user" in finding["message"]
+    assert "capabilities" in finding["hint"]
+    assert "extensions" not in finding["hint"]
+
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            '"evals", "knowledge"',
+            '"evals", "human-input", "knowledge"',
+            1,
+        )
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    capsys.readouterr()
+
+
+def test_unselected_unsupported_capability_on_agent_does_not_point_at_extensions(tmp_path, capsys):
+    assert main(["new", "profile", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "profile"
+    with project_context(project):
+        manifest = importlib.import_module("app").build_app().describe(project_root=project)
+        agent = manifest.agents[0]
+        extra = agent.tools[0].model_copy(update={"name": "subagent"})
+        mutated = manifest.model_copy(
+            update={"agents": (agent.model_copy(update={"tools": (*agent.tools, extra)}),)}
+        )
+        [finding] = [
+            item
+            for item in check_scaffold_capabilities(project, mutated)
+            if item.path == "agents.tools.delegation"
+        ]
+        assert finding.parameters == {
+            "capability": "delegation",
+            "expected": False,
+            "observed": True,
+        }
+        assert finding.message.startswith("The application registers delegation tool (subagent)")
+        assert finding.hint is not None
+        assert "capabilities" in finding.hint
+        assert "does not support" in finding.hint
+        assert "extensions" not in finding.hint
+
+
+def test_missing_store_hint_omits_removal_when_capability_cannot_be_dropped(tmp_path, capsys):
+    # 1. Preset-required capability: `tasks` on `service` cannot be removed from the plan.
+    service_dir = tmp_path / "svc"
+    service_dir.mkdir()
+    assert main(["new", "profile", "--preset", "service", "--dir", str(service_dir)]) == 0
+    capsys.readouterr()
+    service_project = service_dir / "profile"
+    with project_context(service_project):
+        manifest = importlib.import_module("app").build_app().describe(project_root=service_project)
+        missing_task = manifest.model_copy(
+            update={"stores": manifest.stores.model_copy(update={"task": None})}
+        )
+        [task_finding] = [
+            item
+            for item in check_scaffold_capabilities(service_project, missing_task)
+            if item.path == "stores.task"
+        ]
+        assert task_finding.hint == "Construct the task store."
+
+    # 2. Depended-on capability: `knowledge` on default `agent` is required by `memory`.
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    assert main(["new", "profile", "--dir", str(agent_dir)]) == 0
+    capsys.readouterr()
+    agent_project = agent_dir / "profile"
+    with project_context(agent_project):
+        manifest = importlib.import_module("app").build_app().describe(project_root=agent_project)
+        missing_knowledge = manifest.model_copy(
+            update={"stores": manifest.stores.model_copy(update={"knowledge": None})}
+        )
+        [knowledge_finding] = [
+            item
+            for item in check_scaffold_capabilities(agent_project, missing_knowledge)
+            if item.path == "stores.knowledge"
+        ]
+        assert knowledge_finding.hint == "Construct the knowledge store."
+
+    # 3. `knowledge` listed in `runtime_only` (without `memory`) cannot be removed alone either,
+    #    while once removed from `runtime_only` it is optional and offers removal.
+    opt_dir = tmp_path / "opt"
+    opt_dir.mkdir()
+    assert main(["new", "profile", "--without", "memory", "--dir", str(opt_dir)]) == 0
+    capsys.readouterr()
+    opt_project = opt_dir / "profile"
+    pyproject = opt_project / "pyproject.toml"
+    baseline = pyproject.read_text()
+    pyproject.write_text(
+        baseline.replace("extensions = []\n", 'extensions = []\nruntime_only = ["knowledge"]\n', 1)
+    )
+    with project_context(opt_project):
+        manifest = importlib.import_module("app").build_app().describe(project_root=opt_project)
+        missing_knowledge = manifest.model_copy(
+            update={"stores": manifest.stores.model_copy(update={"knowledge": None})}
+        )
+        [with_ro] = [
+            item
+            for item in check_scaffold_capabilities(opt_project, missing_knowledge)
+            if item.path == "stores.knowledge"
+        ]
+        assert with_ro.hint == "Construct the knowledge store."
+
+        pyproject.write_text(baseline)
+        [without_ro] = [
+            item
+            for item in check_scaffold_capabilities(opt_project, missing_knowledge)
+            if item.path == "stores.knowledge"
+        ]
+        assert (
+            without_ro.hint == 'Construct the knowledge store, or remove "knowledge" from '
+            "[tool.cayu.scaffold].capabilities."
+        )
+
+
+def test_unselected_memory_without_knowledge_hint_includes_required_dependency(
+    tmp_path, capsys, monkeypatch
+):
+    assert main(["new", "demoapp", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "demoapp"
+    pyproject = project / "pyproject.toml"
+    baseline = pyproject.read_text()
+    assert '"knowledge", "memory", ' in baseline
+    pyproject.write_text(baseline.replace('"knowledge", "memory", ', "", 1))
+
+    monkeypatch.chdir(project)
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    diagnostics = {
+        item["path"]: item
+        for item in json.loads(capsys.readouterr().out)["diagnostics"]
+        if item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
+    }
+    memory = diagnostics["agents.context_policy"]
+    assert memory["parameters"] == {"capability": "memory", "expected": False, "observed": True}
+    assert (
+        'Add "knowledge" and "memory" to `capabilities` in `[tool.cayu.scaffold]`' in memory["hint"]
+    )
+    assert "extensions" not in memory["hint"]
+
+    # Following the hint (adding both "knowledge" and "memory" in sorted order) passes check.
+    pyproject.write_text(baseline)
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    capsys.readouterr()
