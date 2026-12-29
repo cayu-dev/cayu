@@ -13,7 +13,7 @@ from cayu.runtime.session_closure import (
 )
 from cayu.server import ServerConfig, create_server
 from cayu.sessions.memory import InMemorySessionStore
-from cayu.sessions.records import SessionIdentity
+from cayu.sessions.records import SessionIdentity, SessionStatus
 
 
 def test_http_delete_retries_dependent_failure_before_native_deletion():
@@ -154,3 +154,27 @@ def test_http_delete_answers_conflict_for_an_unsupported_closure(monkeypatch):
     response = client.delete("/api/sessions/unsupported-http")
     assert response.status_code == 409
     assert response.json() == {"detail": "Closure is unsupported by this store."}
+
+
+def test_http_delete_reports_actionable_conflict_for_running_session():
+    store = InMemorySessionStore()
+    app = CayuApp(session_store=store, enable_logging=False)
+
+    async def prepare():
+        await store.create(
+            RunRequest(session_id="running-http", agent_name="worker", messages=[]),
+            identity=SessionIdentity(provider_name="scripted", model="test"),
+        )
+        await store.update_status("running-http", SessionStatus.RUNNING)
+
+    asyncio.run(prepare())
+    client = TestClient(create_server(app, config=ServerConfig.local_development()))
+    response = client.delete("/api/sessions/running-http")
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "running" in detail
+    assert "interrupt_session" in detail
+    assert "close_session" in detail
+    assert "finished_only" not in detail
+    assert "running-http" not in detail
+    assert asyncio.run(store.load("running-http")) is not None

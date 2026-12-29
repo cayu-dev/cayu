@@ -363,7 +363,11 @@ def test_a_session_that_turns_active_before_the_claim_is_refused_alone(
             result = await delete_sessions(app, RESET)
             assert sorted(result.deleted) == ["leaf-0", "leaf-2"]
             assert [item.session_id for item in result.refused] == ["leaf-1"]
-            assert "terminal" in result.refused[0].reason
+            reason = result.refused[0].reason
+            assert "running" in reason
+            assert "interrupt_session" in reason
+            assert "close_session" in reason
+            assert "finished_only" not in reason
             running = await store.load("leaf-1")
             assert running is not None and running.status is SessionStatus.RUNNING
             # No claim of the set is left on it: it keeps working.

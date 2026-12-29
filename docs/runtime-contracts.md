@@ -24114,7 +24114,11 @@ deletion keeps its claim, as after any other stop: repeat the same call to finis
 give it up with `release_session_closure()`. Meanwhile no new context-view pin can be
 taken on a claimed session. By default it refuses
 any session that is not `completed` or `failed`; `finished_only=False` admits
-every status the closure itself admits. A session with child sessions is refused unless
+every status the closure itself admits (adding `pending` and `interrupted`). `running` and
+`interrupting` sessions are always refused with `ValueError`: stop a live run with
+`interrupt_session()`, or end one whose worker is gone with `close_session(session_id, reason=...)`
+(or `reconcile_orphaned_sessions()` for all orphaned sessions), then delete it.
+A session with child sessions is refused unless
 `child_policy=SessionClosureChildPolicy.RECURSIVE` (or `DETACH`) says what the closure does
 with them; `RECURSIVE` deletes them first under the closure's own bounds and checks.
 `cayu.sessions.bulk_deletion.delete_sessions(app, SessionQuery(labels={"person": "ana"}),

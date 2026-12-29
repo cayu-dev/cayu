@@ -14,12 +14,14 @@ from cayu.runtime._session_closure_projection import (
     project_closure_report,
 )
 from cayu.runtime.session_closure import (
+    _ACTIVE_SESSION_STATUSES,
     BeforeErase,
     SessionClosureChildPolicy,
     SessionClosureExport,
     SessionClosureExportIncomplete,
     SessionClosurePolicy,
     SessionClosureReport,
+    _active_session_deletion_error,
 )
 from cayu.sessions.records import SessionStatus
 
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
     from cayu.applications import CayuApp
 
 _DELETABLE_FINISHED_SESSION_STATUSES = frozenset({SessionStatus.COMPLETED, SessionStatus.FAILED})
+_DELETABLE_UNFINISHED_SESSION_STATUSES = frozenset(
+    {SessionStatus.PENDING, SessionStatus.INTERRUPTED}
+)
 
 
 async def delete_app_session(
@@ -40,10 +45,17 @@ async def delete_app_session(
     session = await self.session_store.load(session_id)
     if session is None:
         return None
+    if session.status.value in _ACTIVE_SESSION_STATUSES:
+        raise ValueError(_active_session_deletion_error(session.status.value))
     if finished_only and session.status not in _DELETABLE_FINISHED_SESSION_STATUSES:
+        if session.status in _DELETABLE_UNFINISHED_SESSION_STATUSES:
+            raise ValueError(
+                f"Only completed or failed sessions can be deleted; this session is "
+                f"{session.status.value}. Pass finished_only=False to delete it anyway."
+            )
         raise ValueError(
             f"Only completed or failed sessions can be deleted; this session is "
-            f"{session.status.value}. Pass finished_only=False to delete it anyway."
+            f"{session.status.value}."
         )
     if (
         finished_only

@@ -114,7 +114,7 @@ def test_delete_session_refuses_sessions_that_can_still_run():
             await app.delete_session("pending")
         assert await store.load("pending") is not None
         await store.update_status("pending", SessionStatus.RUNNING)
-        with pytest.raises(ValueError, match="terminal sessions"):
+        with pytest.raises(ValueError, match="Cannot delete a session while it is running"):
             await app.delete_session("pending", finished_only=False)
         assert await store.load("pending") is not None
         await _create(store, "never-ran")

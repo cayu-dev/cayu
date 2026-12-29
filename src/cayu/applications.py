@@ -4892,8 +4892,11 @@ class CayuApp(
     ) -> SessionClosureReport | None:
         """Delete a session through dependent-first closure.
 
-        By default only completed or failed sessions qualify. Running sessions or
-        incomplete cleanup raise ValueError. Missing sessions return None.
+        By default only completed or failed sessions qualify; ``finished_only=False`` adds
+        ``pending`` and ``interrupted``. ``running`` and ``interrupting`` sessions always raise
+        ``ValueError`` (stop a live run with ``interrupt_session``, or end one whose worker is
+        gone with ``close_session`` or ``reconcile_orphaned_sessions``), as does incomplete
+        cleanup. Missing sessions return None.
         With an egress adoption handler, each call first retries a failed cleanup of the
         sessions it would delete once, and discards their parked sandboxes. If a discard
         fails, nothing is erased, but the deletion keeps its claim: repeat the same call

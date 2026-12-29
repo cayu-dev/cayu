@@ -7,7 +7,7 @@ import pytest
 from tests.core.session_closure_conformance import create_closure_session
 from tests.core.test_tool_effect_store_conformance import _stores
 
-from cayu import CayuApp, RunRequest
+from cayu import AgentSpec, CayuApp, EventType, RunRequest
 from cayu.artifacts import ArtifactListResult
 from cayu.events import Event
 from cayu.runtime.session_closure import (
@@ -19,7 +19,9 @@ from cayu.runtime.session_closure import (
 )
 from cayu.sessions._closure_records import session_closure_target_plan_id
 from cayu.sessions.forks import fork_session_invocation
-from cayu.sessions.records import SessionIdentity
+from cayu.sessions.memory import InMemorySessionStore
+from cayu.sessions.records import SessionIdentity, SessionStatus
+from cayu.storage import SQLiteSessionStore
 
 
 class RecordingDependent:
@@ -530,5 +532,152 @@ def test_release_session_closure_keeps_a_closure_that_erased_descendants(
             report = await app.erase_session_closure(root, policy=policy)
             assert report.complete
             assert await store.load(root) is None
+
+    asyncio.run(scenario())
+
+
+def _assert_active_session_deletion_error(message: str, status: SessionStatus) -> None:
+    assert status.value in message
+    assert "interrupt_session" in message
+    assert "close_session" in message
+    assert "reconcile_orphaned_sessions" in message
+    assert "interrupted" in message
+    assert message.index("close_session") < message.index("reconcile_orphaned_sessions")
+    assert "finished_only" not in message
+
+
+@pytest.mark.parametrize("status", [SessionStatus.RUNNING, SessionStatus.INTERRUPTING])
+def test_delete_session_refuses_active_sessions_without_suggesting_finished_only(
+    status: SessionStatus,
+) -> None:
+    async def scenario() -> None:
+        store = InMemorySessionStore()
+        session_id = uuid4().hex
+        await store.create(
+            RunRequest(agent_name="closure", messages=[], session_id=session_id),
+            identity=SessionIdentity(provider_name="test", model="test"),
+        )
+        await store.update_status(session_id, status)
+        app = CayuApp(enable_logging=False, session_store=store)
+
+        with pytest.raises(ValueError) as default_exc:
+            await app.delete_session(session_id)
+        with pytest.raises(ValueError) as flag_exc:
+            await app.delete_session(session_id, finished_only=False)
+        with pytest.raises(ValueError) as closure_exc:
+            await app.erase_session_closure(session_id)
+        with pytest.raises(ValueError) as validate_exc:
+            await app.validate_session_closure(session_id)
+
+        messages = [str(exc.value) for exc in (default_exc, flag_exc, closure_exc, validate_exc)]
+        for message in messages:
+            _assert_active_session_deletion_error(message, status)
+        assert len(set(messages)) == 1
+        assert await store.load(session_id) is not None
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [SessionStatus.PENDING, SessionStatus.INTERRUPTED])
+def test_delete_session_suggests_finished_only_false_for_quiescent_unfinished_sessions(
+    status: SessionStatus,
+) -> None:
+    async def scenario() -> None:
+        store = InMemorySessionStore()
+        session_id = uuid4().hex
+        await store.create(
+            RunRequest(agent_name="closure", messages=[], session_id=session_id),
+            identity=SessionIdentity(provider_name="test", model="test"),
+        )
+        if status is SessionStatus.INTERRUPTED:
+            await store.update_status(session_id, SessionStatus.RUNNING)
+            await store.update_status(session_id, SessionStatus.INTERRUPTED)
+            await store.append_event(
+                session_id,
+                Event(
+                    id=uuid4().hex,
+                    session_id=session_id,
+                    type=EventType.SESSION_INTERRUPTED,
+                    payload={},
+                ),
+            )
+        app = CayuApp(enable_logging=False, session_store=store)
+
+        with pytest.raises(ValueError) as refused:
+            await app.delete_session(session_id)
+        message = str(refused.value)
+        assert status.value in message
+        assert "finished_only=False" in message
+        assert await store.load(session_id) is not None
+
+        report = await app.delete_session(session_id, finished_only=False)
+        assert report is not None and report.complete
+        assert await store.load(session_id) is None
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_lost_worker_running_session_is_deleted_after_close_session(tmp_path) -> None:
+    from tests.lost_worker_lease import run_until_it_dies
+
+    db_path = tmp_path / "lost-worker-delete.db"
+    session_id = f"lost-{uuid4().hex}"
+    worker_code = (
+        "import asyncio, os, sys\n"
+        "from tests.runtime.runtime_provider_support import VersionedFakeProvider\n"
+        "from cayu import AgentSpec, CayuApp, Message, RunRequest\n"
+        "from cayu.storage import SQLiteSessionStore\n"
+        "class CrashingProvider(VersionedFakeProvider):\n"
+        "    async def stream(self, request):\n"
+        "        os._exit(137)\n"
+        "        yield\n"
+        "async def main():\n"
+        "    store = SQLiteSessionStore(sys.argv[1])\n"
+        "    app = CayuApp(session_store=store, enable_logging=False)\n"
+        "    app.register_provider(CrashingProvider([]), default=True)\n"
+        "    app.register_agent(AgentSpec(name='worker', model='fake-model'))\n"
+        "    async for _ in app.run(\n"
+        "        RunRequest(\n"
+        "            session_id=sys.argv[2],\n"
+        "            agent_name='worker',\n"
+        "            messages=[Message.text('user', 'go')],\n"
+        "        )\n"
+        "    ):\n"
+        "        pass\n"
+        "asyncio.run(main())\n"
+    )
+    run_until_it_dies(
+        worker_code,
+        str(db_path),
+        session_id,
+        awaiting="the worker died mid-model-call",
+    )
+
+    async def scenario() -> None:
+        store = SQLiteSessionStore(db_path)
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_agent(AgentSpec(name="worker", model="fake-model"))
+        try:
+            loaded = await store.load(session_id)
+            assert loaded is not None and loaded.status is SessionStatus.RUNNING
+
+            with pytest.raises(ValueError) as default_exc:
+                await app.delete_session(session_id)
+            with pytest.raises(ValueError) as flag_exc:
+                await app.delete_session(session_id, finished_only=False)
+            _assert_active_session_deletion_error(str(default_exc.value), SessionStatus.RUNNING)
+            assert str(default_exc.value) == str(flag_exc.value)
+
+            closed = await app.close_session(session_id, reason="Worker lost.")
+            assert closed.status is SessionStatus.FAILED
+
+            report = await app.delete_session(session_id)
+            assert report is not None and report.complete
+            assert await store.load(session_id) is None
+        finally:
+            await app.aclose()
+            await store.close()
 
     asyncio.run(scenario())

@@ -468,8 +468,12 @@ def test_closure_failure_is_partial_and_does_not_delete_session() -> None:
 
 def test_closure_rejects_nonterminal_sessions() -> None:
     async def run() -> None:
-        with pytest.raises(ValueError, match="terminal"):
+        with pytest.raises(ValueError, match="Cannot delete a session while it is running") as exc:
             await SessionClosureCoordinator(_SessionStore(status="running")).erase("session")
+        message = str(exc.value)
+        assert "interrupt_session" in message
+        assert "close_session" in message
+        assert "finished_only" not in message
 
     asyncio.run(run())
 
