@@ -324,6 +324,33 @@ def test_package_shipped_application_anatomy_guide_is_discoverable(capsys) -> No
         assert role in anatomy
 
 
+def test_application_anatomy_guide_names_task_series_and_links_recurring_section(capsys) -> None:
+    assert main(["guide", "anatomy#what-the-application-database-should-not-copy"]) == 0
+    section = capsys.readouterr().out
+
+    table_rows = [line for line in section.splitlines() if line.startswith("| ")]
+    series_rows = [row for row in table_rows if "TaskSeries" in row]
+    assert len(series_rows) == 1
+    assert "app.task_store.load_task_series(series_id)" in series_rows[0]
+    assert "`series`" in series_rows[0]
+    assert "`paused`" in series_rows[0]
+    assert "`next_task_id`" in series_rows[0]
+    assert "cayu task list --metadata cayu_series_id=SERIES_ID" in series_rows[0]
+
+    normalized = " ".join(section.split())
+    assert "transaction that ends an occurrence queues the next one" in normalized
+    target_match = re.search(r"cayu guide (long-running#[a-z0-9-]+)", section)
+    assert target_match is not None
+    target = target_match.group(1)
+    assert target == "long-running#recurring-work-on-a-schedule"
+
+    assert main(["guide", target]) == 0
+    linked = capsys.readouterr().out
+    assert linked.startswith("## Recurring work on a schedule\n")
+    assert "TaskSeries" in linked
+    assert "save_task_series" in linked
+
+
 def test_application_guide_json_is_versioned_and_offline_safe(capsys) -> None:
     assert main(["guide", "applications#convention", "--json"]) == 0
     guide = json.loads(capsys.readouterr().out)

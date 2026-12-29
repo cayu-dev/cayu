@@ -313,6 +313,11 @@ happened? When there is one, read it instead.
 | A knowledge entry's review status | the entry's `status` (`pending`, `active`, `archived`) from `store.get_entry(entry_id)` or `store.list_entries(KnowledgeListQuery(statuses=[...]))` |
 | Spend and token counts | `app.get_session_usage(session_id)`, `app.get_session_cost(session_id, pricing)` and `app.get_sessions_cost(query, pricing)` |
 | A table of a job's session ids | label each session with the job (`RunRequest(labels={"job": job_id})`), query with `app.session_store.list_sessions(SessionQuery(labels={"job": job_id}))`, and delete with `delete_sessions` (`cayu guide references#host-started-helpers`) |
+| A schedule's next run time, its last run, or its run history | `app.task_store.load_task_series(series_id)` of a `TaskSeries` for the timetable (`series`), whether it is `paused` and the occurrence queued next (`next_task_id`); and the occurrences' own tasks for what ran, listed with `cayu task list --metadata cayu_series_id=SERIES_ID` |
+
+For a recurring `TaskSeries`, the transaction that ends an occurrence queues
+the next one, so no loop or column has to keep the two in step; see
+`cayu guide long-running#recurring-work-on-a-schedule`.
 
 Keep in the application database what only the application knows: its own
 records (orders, customers, choices a person made) and the ids that link them
