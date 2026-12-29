@@ -575,6 +575,8 @@ def _rule_outcomes(
     outcomes = {
         ToolPolicyDecision.ALLOW: {_ALLOW},
         ToolPolicyDecision.REQUIRE_APPROVAL: {_asks_as(policy)},
+        # A held call asks a person too, beside the conversation.
+        ToolPolicyDecision.HOLD: {_asks_as(policy)},
     }
     if not isinstance(call, _AnyCall):
         if any(type(rule) not in PARAMETER_RULE_TYPES for rule in rules):
@@ -592,7 +594,7 @@ def _rule_outcomes(
 
         # What a required field finds missing is denied, never asked about.
         asks = asks or (
-            ToolPolicyDecision.REQUIRE_APPROVAL in decisions(call.lists[name])
+            policy.decision in decisions(call.lists[name])
             if name in call.lists
             else any(type(rule) is not RequiredFieldRule for rule in own)
         )

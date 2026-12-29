@@ -364,3 +364,20 @@ def test_issuing_again_later_is_the_same_issue() -> None:
             await store.issue(_record(lifetime_seconds=120))
 
     asyncio.run(scenario())
+
+
+def test_a_call_authorized_beforehand_is_not_held() -> None:
+    class Hold(ToolPolicy):
+        async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
+            return ToolPolicyResult(decision=ToolPolicyDecision.HOLD)
+
+    async def scenario() -> None:
+        store = InMemoryToolCallPreauthorizationStore()
+        await store.issue(_record())
+        policy = _policy(store, then=Hold())
+        first = await policy.authorize(_request())
+        second = await policy.authorize(_request(call="call_2"))
+        assert first.decision is ToolPolicyDecision.ALLOW
+        assert second.decision is ToolPolicyDecision.HOLD
+
+    asyncio.run(scenario())

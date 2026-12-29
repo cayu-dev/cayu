@@ -76,6 +76,7 @@ from cayu.events import Event, EventType
 from cayu.messages import Message, ToolCallPart
 from cayu.runtime._memory_evidence import memory_evidence_key
 from cayu.tools.base import ToolResult
+from cayu.tools.outcomes import tool_call_held
 
 ASSERTION_EVIDENCE_SCHEMA_VERSION = 6
 ASSERTION_EVIDENCE_MAX_BYTES = 10 << 20
@@ -1387,6 +1388,9 @@ def _build_assertion_evidence_view(
         retained_process_events: list[EvalProcessEventKind] = []
         process_events_overflow = False
         for event in _workflow_evidence_events(trajectory):
+            if tool_call_held(event.payload):
+                # Nothing was refused, so a case that forbids blocked calls doesn't see one.
+                continue
             process_event = _PORTABLE_PROCESS_EVENT_KINDS.get(event.type)
             if process_event is None:
                 continue

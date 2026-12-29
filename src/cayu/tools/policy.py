@@ -35,6 +35,9 @@ class ToolPolicyDecision(StrEnum):
     # pause/resume human-in-the-loop approval. (Not the same as
     # CommandPolicyDecision.REQUIRE_COMMAND_APPROVAL, which only refuses a command inline without pausing.)
     REQUIRE_APPROVAL = "require_approval"
+    # Asks a person too, but in a session of its own: this call's result says that it waits,
+    # and the conversation goes on. ``cayu guide outside-text`` says what can't be held.
+    HOLD = "hold"
 
 
 ANY_TAINT_LABEL = "*"
@@ -121,10 +124,11 @@ class ToolPolicyResult(BaseModel):
     """Authorization decision for one tool call.
 
     ``approval_expires_in_seconds`` is honored only when ``decision`` is
-    ``REQUIRE_APPROVAL``: the runtime converts it to an absolute
+    ``REQUIRE_APPROVAL`` (or ``HOLD``, see below): the runtime converts it to an absolute
     ``expires_at`` on the pending approval checkpoint, after which resolution
     deterministically denies the round. ``None`` means the approval never
-    expires.
+    expires. A call decided as ``HOLD`` waits in a session of its own, where this policy is
+    asked again: what it returns there bounds that wait.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -752,8 +756,8 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
         decision = ToolPolicyDecision(decision)
         if decision == ToolPolicyDecision.ALLOW:
             raise ValueError("ParameterConstrainedToolPolicy decision cannot be ALLOW.")
-        if expires_in_seconds is not None and decision != ToolPolicyDecision.REQUIRE_APPROVAL:
-            raise ValueError("expires_in_seconds needs decision REQUIRE_APPROVAL.")
+        if expires_in_seconds is not None and decision == ToolPolicyDecision.DENY:
+            raise ValueError("expires_in_seconds needs decision REQUIRE_APPROVAL or HOLD.")
         self.decision = decision
         self.expires_in_seconds = ToolPolicyResult(
             decision=ToolPolicyDecision.REQUIRE_APPROVAL,
@@ -805,7 +809,7 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
             "decision": self.decision.value,
             "rules": rules,
         }
-        if self.decision == ToolPolicyDecision.REQUIRE_APPROVAL and any(self.rules.values()):
+        if self.decision != ToolPolicyDecision.DENY and any(self.rules.values()):
             result["validity_denials_version"] = 1
         # Omitted when unset so existing profiles keep their fingerprints.
         if self.approval_gate is not None:
@@ -844,7 +848,7 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
                 invalid = rule.is_validity_violation(arguments)
                 if (
                     not invalid
-                    and self.decision == ToolPolicyDecision.REQUIRE_APPROVAL
+                    and self.decision != ToolPolicyDecision.DENY
                     and self.approval_gate is not None
                 ):
                     metadata[APPROVAL_GATE_METADATA_KEY] = self.approval_gate
@@ -852,7 +856,7 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
                     decision=ToolPolicyDecision.DENY if invalid else self.decision,
                     reason=(
                         f"{violation} Correct the call; approval cannot repair invalid arguments."
-                        if invalid and self.decision == ToolPolicyDecision.REQUIRE_APPROVAL
+                        if invalid and self.decision != ToolPolicyDecision.DENY
                         else violation
                     ),
                     metadata=metadata,

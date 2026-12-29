@@ -401,6 +401,19 @@ _HANDLER_LIMIT_SESSION_IDS = 20
 _DEFAULT_HANDLER_GRACE_SECONDS = 30.0
 
 
+def leave_enclosing_deadlines() -> None:
+    """Drop every bound the calling task took over from the one that created it.
+
+    For a task whose work outlives what started it. It changes only that task's context.
+    """
+
+    for bound in (_CURRENT, _TASK_EVENT, _TASK_EVENT_BASE, _TASK_EVENT_ID, _TASK_EVENT_INNER):
+        bound.set(None)
+    for limit in (_DEFAULT_RUN, _ACTIVE_TIME_LIMIT, _HANDLER_LIMIT, _OWNER):
+        limit.set(None)
+    _TIMERS.set(())
+
+
 def require_handler_seconds(value: object, name: str) -> float:
     if (
         isinstance(value, bool)

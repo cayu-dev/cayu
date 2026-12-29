@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
+from types import MappingProxyType
 from typing import Any
 
 from cayu._validation import (
@@ -92,6 +93,8 @@ from cayu.runtime._fork_simulation import (
     simulated_refusal,
 )
 from cayu.runtime._fork_tool_call_limit import fork_tool_call_limit_applies
+from cayu.runtime._held_tool_call_stop import close_held_calls, held_calls_closed
+from cayu.runtime._held_tool_calls import HELD, is_held, runtime_hold_denial
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -126,6 +129,7 @@ from cayu.runtime._tool_effect_state import (
 from cayu.runtime._tool_execution_requirements import effective_execution_requirements
 from cayu.runtime._tool_invocation.admission import (
     ToolApprovalRequired,
+    policy_denial_payload_fields,
     stored_taint_labels,
 )
 from cayu.runtime._tool_invocation.invocation import ToolInvocation
@@ -391,6 +395,8 @@ class PendingToolRoundRecovery:
         expected_transcript_cursor = snapshot.expected_transcript_cursor
         # Settlement reloads the checkpoint; release the original snapshot holder.
         del snapshot
+        # Also when the round stays open below, for a call whose outcome is unknown.
+        await close_held_calls(self._session_store, request.session.id, pending_round)
         (
             source_checkpoint,
             pending_round,
@@ -509,6 +515,12 @@ class PendingToolRoundRecovery:
             registered_agent=request.registered_agent,
             registered_environment=request.registered_environment,
         )
+        held_answers = await self._held_answers(
+            session=request.session,
+            registered_agent=request.registered_agent,
+            pending_round=pending_round,
+            settled_ids={*recorded_outcomes, *started_ids},
+        )
         cancellation_artifacts = request.cancellation_artifacts
         child_artifacts = dict(request.cancellation_artifacts_by_id or {})
         if child_calls:
@@ -518,7 +530,11 @@ class PendingToolRoundRecovery:
                 child_artifacts[next(iter(child_calls))] = cancellation_artifacts
                 cancellation_artifacts = None
         interrupted_results = _interrupted_tool_round_results(
-            tool_calls=[call for call in pending_tool_calls if call.id not in child_calls],
+            tool_calls=[
+                call
+                for call in pending_tool_calls
+                if call.id not in child_calls and call.id not in held_answers
+            ],
             completed_outcomes=list(recorded_outcomes.values()),
             tool_round_identity=tool_round_identity,
             registered_agent=request.registered_agent,
@@ -548,6 +564,11 @@ class PendingToolRoundRecovery:
             for call in pending_tool_calls
             if call.id in child_calls
         )
+        interrupted_results.extend(
+            runtime_records.ToolCallOutcome(call=call, result=held_answers[call.id][0])
+            for call in pending_tool_calls
+            if call.id in held_answers
+        )
         cancellation_redactors = request.cancellation_redactors_by_id or {}
         interrupted_results = [
             tool_results.redact_runtime_owned_tool_call_outcomes(
@@ -574,6 +595,7 @@ class PendingToolRoundRecovery:
             confirmed_native_effect_records={
                 call_id: child_call.effect for call_id, child_call in child_calls.items()
             },
+            held_answers=held_answers,
             finished_call_ids=frozenset(
                 call_id for call_id, child_call in child_calls.items() if child_call.finished
             ),
@@ -1605,6 +1627,12 @@ class PendingToolRoundRecovery:
         simulated_terminals: dict[str, dict[str, Any]] = {}
         # Whether the plan's refusals at a fork's tool-call limit are honoured.
         limit_applies = fork_tool_call_limit_applies(pending_round, session)
+        held_answers = await self._held_answers(
+            session=session,
+            registered_agent=registered_agent,
+            pending_round=pending_round,
+            settled_ids={*recorded_outcomes, *effective_started_ids},
+        )
         synthesized_outcomes, confirmed_native_effect_records = await owner.recover_outcomes(
             registered_agent=registered_agent,
             pending_round=pending_round,
@@ -1626,6 +1654,7 @@ class PendingToolRoundRecovery:
             ),
             redactor=self._secret_redactor,
             limit_applies=limit_applies,
+            held_answers=held_answers,
         )
         async for event in self._publish_recovered_tool_outcomes(
             owner=owner,
@@ -1643,8 +1672,75 @@ class PendingToolRoundRecovery:
             confirmed_native_effect_records=confirmed_native_effect_records,
             simulated_terminals=simulated_terminals,
             limit_applies=limit_applies,
+            held_answers=held_answers,
         ):
             yield event
+
+    async def _held_answers(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        pending_round: pending_rounds.PendingToolRound,
+        settled_ids: Collection[str],
+    ) -> dict[str, tuple[ToolResult, dict[str, Any]]]:
+        """The result and event fields of each held call the round still has to answer.
+
+        The plan names the proposal, so this creates the one a lost process didn't, and
+        reads back any other. A round that a stop ended creates none: a call that nobody was
+        asked about is left out, and ends as every call does that the stop came before. What
+        is stored says whether a stop did, so that every way to close or recover the round
+        finds the same.
+        """
+
+        settled_ids = {
+            *settled_ids,
+            *(staged.tool_call_id for staged in pending_round.staged_terminals),
+        }
+
+        answers: dict[str, tuple[ToolResult, dict[str, Any]]] = {}
+        held = [
+            (call, planned)
+            for call in pending_round.tool_calls
+            if (planned := approval_support.policy_result_from_pending_tool_call(call)) is not None
+            and is_held(planned)
+            and call.tool_call_id not in settled_ids
+        ]
+        if not held:
+            return answers
+        checkpoint = await self._session_store.load_checkpoint(session.id)
+        stopped = held_calls_closed(
+            checkpoint, pending_round.tool_round_id
+        ) or await stop_ends_round(self._session_store, session, checkpoint)
+        if stopped:
+            await close_held_calls(self._session_store, session.id, pending_round)
+        taint_labels = stored_taint_labels(registered_agent, pending_round.tool_calls)
+        for call, planned in held:
+            if stopped:
+                settled = await self._tool_invocation.held_calls.settle_stopped(planned)
+                if settled is None:
+                    continue
+            else:
+                settled = await self._tool_invocation.held_calls.settle(
+                    session,
+                    registered_agent,
+                    approval_support.tool_call_request_from_pending(call),
+                    planned,
+                    taint_labels=taint_labels[call.tool_call_id],
+                    budget_limits=pending_round.budget_limits or (),
+                )
+            reason = tool_execution.policy_denial_reason(settled)
+            answers[call.tool_call_id] = (
+                tool_execution.blocked_tool_result(settled, reason=reason),
+                policy_denial_payload_fields(
+                    tool_name=call.tool_name,
+                    denied_by=runtime_hold_denial(settled) or HELD,
+                    decision=settled.decision.value,
+                    reason=reason,
+                    metadata=settled.metadata,
+                ),
+            )
+        return answers
 
     async def _recorded_tool_round_evidence(
         self,
@@ -2009,6 +2105,15 @@ class PendingToolRoundRecovery:
                 fields = simulated.fields(source)
             simulated_terminals[pending_tool_call.tool_call_id] = fields
             return simulated_result, None
+        if (
+            planned is not None
+            and is_held(planned)
+            and pending_tool_call.tool_call_id not in effective_started_ids
+        ):
+            # A stop came before anyone was asked. Its plan denies the call, so nothing ran.
+            return tool_round_recovery.unknown_recovered_tool_result(
+                pending_tool_call=pending_tool_call, pending_round=pending_round, started=False
+            ), None
         expected_idempotency_key = tool_execution.tool_idempotency_key(
             session_id=session.id,
             tool_round_id=pending_round.tool_round_id,
@@ -2309,6 +2414,7 @@ class PendingToolRoundRecovery:
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
         simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
         limit_applies: bool = False,
+        held_answers: Mapping[str, tuple[ToolResult, dict[str, Any]]] = MappingProxyType({}),
         finished_call_ids: frozenset[str] = frozenset(),
     ) -> AsyncGenerator[Event, None]:
         """Supply recovery collaborators to the durable round publication owner."""
@@ -2339,6 +2445,7 @@ class PendingToolRoundRecovery:
                 confirmed_native_effect_records=confirmed_native_effect_records,
                 simulated_terminals=simulated_terminals,
                 limit_applies=limit_applies,
+                held_answers=held_answers,
                 finished_call_ids=finished_call_ids,
             )
         ) as events:

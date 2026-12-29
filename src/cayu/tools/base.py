@@ -654,6 +654,8 @@ _TOOL_POLICY_DENIAL_SOURCE = "tool_policy"
 _COMMAND_POLICY_DENIAL_SOURCE = "command_policy"
 # A call refused because a controller's fork used its host-set tool-call limit.
 _FORK_TOOL_CALL_LIMIT_DENIAL_SOURCE = "fork_tool_call_limit"
+# A call its policy held: it waits for a person in a session of its own.
+_HELD_DENIAL_SOURCE = "held"
 _POLICY_DENIAL_TEXT_MAX_BYTES = 4 * 1024
 _POLICY_DENIAL_TRUNCATION_MARKER = "\n[policy denial reason truncated]"
 
@@ -1612,6 +1614,12 @@ class Tool(ABC):
     #: only through its arguments, ``ctx.workspace``, ``ctx.runner`` and the call's own
     #: stores, and keeps nothing about the session's own workspace between calls.
     runs_in_place: bool = False
+    #: Whether a call may wait in a session of its own while its conversation goes on
+    #: (``ToolPolicyDecision.HOLD``). True promises that the call means the same there: it works
+    #: only through its arguments, its connections and what the application gives every session
+    #: of the agent, and doesn't use the conversation's workspace, runner, artifacts, id or
+    #: metadata. A held call of any other tool asks for an approval in the conversation.
+    runs_in_any_session: bool = False
     #: How Cayu settles an ``EXTERNAL`` call of this tool whose outcome was left unknown
     #: (``cayu.runtime.ToolEffectReconciliationRegistration``). Registering the tool with an agent
     #: registers it, unless ``tool_effect_reconcilers`` names one for the tool; a connector

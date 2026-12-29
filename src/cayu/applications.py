@@ -446,6 +446,7 @@ from cayu.runtime._fork_source_capture import (
     _fork_source_snapshot_from_material,
 )
 from cayu.runtime._fork_workspaces import scoped_event_stream
+from cayu.runtime._held_tool_calls import HeldToolCalls
 from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
 from cayu.runtime._interruption_coordinator import (
     BackgroundInterruptionCoordinator,
@@ -1670,6 +1671,7 @@ class CayuApp(
             resources=tool_resources,
             secret_redactor=self._secret_redactor,
             tool_timeout_seconds=self._tool_timeout_seconds,
+            held_calls=HeldToolCalls(self),
             strict_common_budget_admission=(
                 self.enable_common_root_budget_binding and not self.allow_unaccounted_external_tools
             ),

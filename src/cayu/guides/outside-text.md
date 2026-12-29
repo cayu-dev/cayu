@@ -66,6 +66,8 @@ def build_app(*, provider, session_store, task_store):
   ([`UNTRUSTED_SOURCE_UNTAINTED`](diagnostics.md#untrusted-source-untainted)). It doesn't look
   at `IDEMPOTENT` ones like `change_account`, so check those yourself.
 - `decision=ToolPolicyDecision.DENY` refuses the call instead of asking.
+- `decision=ToolPolicyDecision.HOLD` asks a person without stopping the conversation: see
+  [when the user keeps talking](#when-the-user-keeps-talking).
 
 The policy looks at which tools ran, not at what the text says. To give other tools other
 rules, put it behind a `ToolPolicyRouter`; one agent can have one taint policy.
@@ -149,3 +151,54 @@ The message stays queued until the agent has finished what it was doing. Usually
 run that goes on after the decision. If another call has to wait first, the message waits too. It
 never changes the call that is being decided. Tell the user that a change waits; nothing else
 answers them until then.
+
+### Hold the call and let the conversation go on
+
+With `decision=ToolPolicyDecision.HOLD`, or a policy of your own that returns it, the call moves
+to a session of its own and waits there for a person. The model gets a result at once: the call
+waits, under this id, and must not be made again. It answers the user, and `app.resume(...)`
+takes the next message as usual.
+
+The call then runs in another session than its conversation, so the tool has to say that this is
+the same for it. Set `runs_in_any_session = True` on the tool class (`ChangeAccount` above can)
+when it works only through its arguments, its connections and what your application gives every
+session of the agent. Don't set it on a tool that uses the conversation's workspace, runner,
+artifacts, `ctx.session_id` or metadata. A held call of a tool that doesn't say so asks for an
+approval in the conversation instead, and the conversation waits. Cayu's Slack, GitHub and
+Snowflake tools and those of connector packages say so; its file, command and email tools don't.
+
+- The waiting call is on the Pending page and in `cayu inbox show` like any other. Approving it
+  runs that one call, once, without asking the model. The conversation isn't told, so read the
+  outcome with `app.read_tool_call_proposal(id)`; the id is `held_tool_call` in the `metadata`
+  of the `tool.call.blocked` event, whose `denied_by` is `"held"`.
+- If the model makes the same call again while one waits, it gets the same id and nobody is asked
+  twice. The same goes for one that was approved and hasn't finished. Once it ran, failed or was
+  denied, the same call asks again. A request whose time to answer is over, or that this build of
+  the application can't approve any more, such as after a deploy that changed the tool, is closed
+  first with that reason, so two requests for one call can never both run.
+  When the person changed the call's arguments, the model is told so instead of being told that
+  its own call ran. A call it then makes with the changed arguments is a new one, and asks.
+- The result has `is_error=True`, because the tool didn't run. Session reports, traces, evals and
+  `RequireFinalTool` don't count it as a failure or a refusal. When the step also waited for
+  something else, the held call may have been decided by the time the model reads its result.
+  The result says what became of it then, and a denied, expired or failed call counts as one.
+- The tool runs in a session with the conversation's agent, environment name, labels, origin and
+  resource access, and with the taint labels the call was held for. When Cayu's server verified
+  who started the conversation, that person's own connections work once that person approves.
+  What the call spends counts against the conversation's causal budget.
+- That session doesn't have the conversation's metadata, its deadline, or its limits for one run
+  or one session. The tool policy is asked again there, and may deny the call.
+- These calls ask in the conversation too, whatever the tool says: a tool with
+  `workspace_mutation` or execution requirements, one that pauses or starts a session, any call
+  in a fork, and one made with `call_tool`.
+- A grant or a preauthorization can answer a held call before anyone is asked, as it can a call
+  that needs an approval. Neither can when the policy marked the call as mandatory.
+- A tool that another tool runs can't be held either. Hold the outer tool's call, and allow
+  what it runs.
+- When another call of the step needs an approval, the session still pauses for that one.
+  Each has an item of its own, and a decision about one leaves the other alone.
+- A stop of the conversation doesn't end the wait of a held call either; deny it if it
+  shouldn't run any more. A held call that nobody was asked about yet when the stop came is
+  only interrupted, and nobody is asked then.
+  Nobody can approve it later either. The conversation and the inbox always agree: a call that
+  the conversation has as interrupted is not on the Pending page.

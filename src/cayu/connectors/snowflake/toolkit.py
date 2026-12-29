@@ -588,6 +588,7 @@ _CONTEXT_SCHEMA = {
 
 
 class _SnowflakeTool(Tool):
+    runs_in_any_session = True
     reads_only = False
 
     def __init__(self, settings: _Settings) -> None:

@@ -259,14 +259,14 @@ class ToolAuthorizationGrantPolicy(ToolPolicy):
         mandatory = is_mandatory_control(
             self._mandatory_controls, tool_name=request.tool_name, approval_gate=gate
         ) or (
-            base.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+            base.decision is not ToolPolicyDecision.ALLOW
             and base.metadata.get(TOOL_MANDATORY_APPROVAL_METADATA_KEY) is True
         )
         if mandatory:
             # A mandatory control always asks a person, whatever the downstream decided.
             required = (
                 base
-                if base.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+                if base.decision is not ToolPolicyDecision.ALLOW
                 else base.model_copy(
                     update={
                         "decision": ToolPolicyDecision.REQUIRE_APPROVAL,
@@ -277,7 +277,7 @@ class ToolAuthorizationGrantPolicy(ToolPolicy):
             return self._with_offer(
                 required, grantable=False, reason=MANDATORY_CONTROL_OFFER_REASON
             )
-        if base.decision is not ToolPolicyDecision.REQUIRE_APPROVAL:
+        if base.decision is ToolPolicyDecision.ALLOW:
             return base
         if request.metadata.get(APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY) is True:
             # A person already approved this call; re-checking their changed

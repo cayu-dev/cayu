@@ -125,6 +125,7 @@ def calls_app(
     *,
     policy: ToolPolicy | None = None,
     planning: bool = False,
+    extra: tuple[Tool, ...] = (),
     **options: Any,
 ) -> CayuApp:
     """An agent whose first step calls ``names`` together."""
@@ -157,6 +158,7 @@ def calls_app(
                 planning_tool() if planning and name == "ask_send" else _tool(name, ran)
                 for name in TOOLS
             ),
+            *extra,
         ],
         tool_policy=policy or (_Planning() if planning else ByName()),
     )
@@ -366,6 +368,57 @@ def test_a_question_lists_the_runs_that_a_call_of_its_step_plans() -> None:
         assert "private note" not in str(item)
         found = client.get("/api/inbox", params={"q": "run_in_copy"}, headers=_as("signer")).json()
         assert len(found["items"]) == 1
+
+
+class _Letter(Tool):
+    runs_in_any_session = True
+    spec = ToolSpec(
+        name="hold_letter",
+        input_schema={"type": "object"},
+        effect=ToolEffect.EXTERNAL,
+        execution_profile_identity=identity("calls-hold-letter"),
+    )
+
+    def __init__(self, ran: list[str]) -> None:
+        super().__init__()
+        self.ran = ran
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        self.ran.append("hold_letter")
+        return ToolResult(content="Sent.")
+
+
+class HoldsLetters(ByName):
+    execution_profile_identity = identity("calls-hold-policy")
+
+    async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
+        if request.tool_name == "hold_letter":
+            return ToolPolicyResult(decision=ToolPolicyDecision.HOLD, reason="Read it first.")
+        return await super().authorize(request)
+
+
+def test_a_call_held_beside_a_question_has_its_own_item_and_waits_on_after_the_answer() -> None:
+    ran: list[str] = []
+    names = ("hold_letter", "ask_user", "allow_read")
+    app = calls_app(names, ran, policy=HoldsLetters(), extra=(_Letter(ran),))
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _portal(client).call(pause, app)
+        items = {item["kind"]: item for item in _items(client, "signer")}
+        assert set(items) == {"question", "approval"}
+        assert [call["tool_name"] for call in items["question"]["question_calls"]] == [
+            "ask_user",
+            "allow_read",
+        ]
+        assert items["approval"]["tool_name"] == "hold_letter"
+
+        answered = _settle(
+            client, items["question"]["id"], "signer", decision="answer", answer="Oslo"
+        )
+        assert answered.status_code == 200, answered.text
+        _wait_for_status(client, app, "desk")
+        assert ran == ["allow_read"]
+        [waiting] = _items(client, "signer")
+        assert waiting["id"] == items["approval"]["id"]
 
 
 def test_a_questions_calls_that_cannot_be_read_are_absent(monkeypatch) -> None:

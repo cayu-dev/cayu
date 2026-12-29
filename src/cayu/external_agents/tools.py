@@ -174,6 +174,10 @@ class _ExternalToolPolicy(ToolPolicy):
                 }
             )
         result = await self.inner.authorize(request)
+        if result.decision is ToolPolicyDecision.HOLD:
+            # The external agent waits for this answer, and a call approved after it left
+            # doesn't run.
+            result = result.model_copy(update={"decision": ToolPolicyDecision.REQUIRE_APPROVAL})
         if result.decision is not ToolPolicyDecision.REQUIRE_APPROVAL:
             return result
         running = self.bridge.running_unwaited(request.tool_name, request.session.parent_session_id)

@@ -159,6 +159,8 @@ def _name(catalog: Catalog, name: str, slot: str) -> str:
 class ConnectorPackageTool(Tool):
     """One tool of a connector package, run by Cayu Cloud on the slot's binding. Provisional."""
 
+    runs_in_any_session = True
+
     def __init__(
         self,
         descriptor: ToolDescriptor,

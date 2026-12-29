@@ -43,6 +43,7 @@ def _identity(name: str) -> ExecutionProfileBehaviorIdentity:
 
 class SendMail(Tool):
     runs_in_place = True
+    runs_in_any_session = True
     spec = ToolSpec(
         name="send_mail",
         description="Send one email.",

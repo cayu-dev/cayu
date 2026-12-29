@@ -19,7 +19,7 @@ from cayu.budgets.aggregates import (
     UsageRollupStoreResult,
     _cooperate_with_in_memory_aggregate_cancellation,
 )
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.runtime._child_session_notifications import (
     ChildSessionLifecycleEntry,
     ChildSessionLifecyclePage,
@@ -104,6 +104,7 @@ from cayu.sessions.topology import (
     decode_session_topology_cursor,
 )
 from cayu.sessions.usage import UsageRollupQuery, copy_usage_rollup_query
+from cayu.tools.outcomes import tool_call_held
 
 if TYPE_CHECKING:
     from cayu.sessions._access_rules import SessionReadBounds
@@ -797,7 +798,7 @@ def _session_matches_debug_state(
 ) -> bool:
     if debug_state is None:
         return True
-    has_tool_debug_event = any(_is_tool_debug_event(record.event.type) for record in records)
+    has_tool_debug_event = any(_is_tool_debug_event(record.event) for record in records)
     has_session_failure = session.status == SessionStatus.FAILED
     has_interruption = session.status == SessionStatus.INTERRUPTED
     if debug_state == SessionDebugState.TOOL_ISSUE:
@@ -811,5 +812,7 @@ def _session_matches_debug_state(
     return False
 
 
-def _is_tool_debug_event(event_type: EventType | str) -> bool:
-    return event_type in {EventType.TOOL_CALL_FAILED, EventType.TOOL_CALL_BLOCKED}
+def _is_tool_debug_event(event: Event) -> bool:
+    return event.type == EventType.TOOL_CALL_FAILED or (
+        event.type == EventType.TOOL_CALL_BLOCKED and not tool_call_held(event.payload)
+    )

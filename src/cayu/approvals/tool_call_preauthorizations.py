@@ -511,7 +511,7 @@ class PreauthorizedToolCallPolicy(ToolPolicy):
                 del metadata[TOOL_CALL_PREAUTHORIZATION_METADATA_KEY]
                 base = base.model_copy(update={"metadata": metadata})
         if (
-            base.decision is not ToolPolicyDecision.REQUIRE_APPROVAL
+            base.decision not in {ToolPolicyDecision.REQUIRE_APPROVAL, ToolPolicyDecision.HOLD}
             or is_mandatory_approval(base.metadata)
             or request.tool_name not in self._tools
             or request.place is not None

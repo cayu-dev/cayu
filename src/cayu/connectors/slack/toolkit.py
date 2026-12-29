@@ -179,6 +179,7 @@ class _InvalidArguments(ValueError):
 
 
 class _SlackTool(Tool):
+    runs_in_any_session = True
     #: The bot scopes of the Slack methods the tool calls.
     SCOPES: tuple[str, ...] = ()
 

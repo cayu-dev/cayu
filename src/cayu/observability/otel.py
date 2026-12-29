@@ -15,6 +15,7 @@ from cayu.observability.timing import RuntimeTimingRecord, ToolRoundTiming
 from cayu.runtime._event_projection import project_runtime_event, public_event_sequence
 from cayu.runtime.stop_policy import StopLimit
 from cayu.tools.base import ToolEffect
+from cayu.tools.outcomes import tool_call_held
 from cayu.tools.policy import policy_name_from_metadata
 from cayu.tools.result_projection import (
     tool_result_projection_suppresses_result_content,
@@ -649,9 +650,8 @@ class OpenTelemetryEventSink(EventSink):
         elif event_type == EventType.TOOL_CALL_COMPLETED:
             applied = self._end_tool_span(event, correlation=correlation, error=None)
         elif event_type in _TOOL_CALL_ERROR_EVENTS:
-            applied = self._end_tool_span(
-                event, correlation=correlation, error=_tool_error_text(event)
-            )
+            error = None if tool_call_held(event.payload) else _tool_error_text(event)
+            applied = self._end_tool_span(event, correlation=correlation, error=error)
         if applied:
             self._remember_identity(identity, applied=True)
 
@@ -699,7 +699,9 @@ class OpenTelemetryEventSink(EventSink):
         effect = None
         if state is not None:
             effect = state.tool_effects.pop(correlation.private_tool_call_id or "", None)
-        if event_type == EventType.TOOL_CALL_BLOCKED:
+        if tool_call_held(payload):
+            outcome = "held"
+        elif event_type == EventType.TOOL_CALL_BLOCKED:
             denied_by = payload.get("denied_by")
             if type(denied_by) is str and denied_by:
                 metadata = payload.get("metadata")
@@ -1057,7 +1059,8 @@ class OpenTelemetryEventSink(EventSink):
             return False
         if event.type == EventType.TOOL_CALL_BLOCKED:
             _set_str(span, CAYU_TOOL_DENIED_BY, denied_by)
-            _set_str(span, CAYU_TOOL_POLICY_DECISION, event.payload.get("decision"))
+            decision = "hold" if tool_call_held(event.payload) else event.payload.get("decision")
+            _set_str(span, CAYU_TOOL_POLICY_DECISION, decision)
         _set_tool_result_projection_attributes(
             span,
             event.payload,

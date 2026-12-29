@@ -56,7 +56,7 @@ from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import EventRecord, Session, SessionStatus
 from cayu.tasks.topology import TaskTopologyQuery
 from cayu.tools.inference import validate_inference_purpose
-from cayu.tools.outcomes import _TOOL_CALL_TERMINAL_DISPOSITIONS
+from cayu.tools.outcomes import _TOOL_CALL_TERMINAL_DISPOSITIONS, tool_call_held
 from cayu.tools.policy import taint_labels_from_metadata
 from cayu.workspaces.observation_recovery import (
     WORKSPACE_OBSERVATION_TERMINAL_CONTROLS,
@@ -716,7 +716,7 @@ class RuntimeEvidencePolicyDecision(BaseModel):
 
     model_config = _MODEL_CONFIG
 
-    decision: Literal["allow", "deny", "require_approval", "ambiguous", "blocked"]
+    decision: Literal["allow", "deny", "require_approval", "hold", "ambiguous", "blocked"]
     tool_call_id: str | None = Field(default=None, max_length=_MAX_IDENTITY_CHARS)
     tool_name: str | None = Field(default=None, max_length=_MAX_IDENTITY_CHARS)
     matched_taint_labels: tuple[str, ...] = ()
@@ -2691,13 +2691,15 @@ def _project_policy_decisions(
     warnings: list[RuntimeEvidenceWarning],
 ) -> tuple[RuntimeEvidencePolicyDecision, ...]:
     projected: list[RuntimeEvidencePolicyDecision] = []
-    allowed = {"allow", "deny", "require_approval", "ambiguous", "blocked"}
+    allowed = {"allow", "deny", "require_approval", "hold", "ambiguous", "blocked"}
     for record in records:
         if record.event.type != EventType.TOOL_CALL_BLOCKED:
             continue
         raw_decision = record.event.payload.get("decision")
         if raw_decision is None and record.event.payload.get("denied_by") is not None:
             raw_decision = "deny"
+        if tool_call_held(record.event.payload):
+            raw_decision = "hold"
         if raw_decision not in allowed:
             warnings.append(
                 RuntimeEvidenceWarning(

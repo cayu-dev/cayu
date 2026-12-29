@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from cayu._event_schema import private_event_linkage_value
-from cayu._validation import copy_json_value
 from cayu.approvals._recorded_decision import (
     APPROVAL_DECISION_EVENT_TYPES,
     ApprovalDecision,
@@ -15,18 +14,17 @@ from cayu.approvals._recorded_decision import (
 from cayu.approvals.review import (
     DecidedApprovalUnavailable,
     DecidedApprovalView,
-    HumanReviewCall,
     HumanReviewContext,
-    HumanReviewPlannedRun,
     HumanReviewSource,
     build_review,
     require_review_authority,
 )
 from cayu.approvals.tools import (
+    PendingPlannedToolRun,
     PendingToolCallApproval,
 )
 from cayu.events import Event, EventType
-from cayu.runtime._approval_support import claimed_approval_decision
+from cayu.runtime._approval_support import claimed_approval_decision, reviewed_calls
 from cayu.runtime._event_projection import public_event_linkage_sequence
 from cayu.runtime._recovery_coordinator import _refuse_controller_fork
 from cayu.runtime._session_abandonment import stranded_approval_denial
@@ -116,23 +114,19 @@ async def _inspect(
     proposed = await _proposed_round(store, session_id, asked)
     if proposed is None:
         return unavailable("arguments_not_stored", decision=decision, changed_by_approver=changed)
-    shown = {call["tool_call_id"]: call for call in asked.payload["approval"]["tool_calls"]}
-    calls = tuple(
-        HumanReviewCall(
+    planned = {call["tool_call_id"]: call for call in asked.payload["approval"]["tool_calls"]}
+    reviewed = reviewed_calls(
+        PendingToolCallApproval(
             tool_call_id=call.tool_call_id,
             tool_name=call.tool_name,
-            on_grant=pending_approval_reader.call_on_grant(
-                PendingToolCallApproval(
-                    tool_call_id=call.tool_call_id,
-                    tool_name=call.tool_name,
-                    policy_evidence=shown[call.tool_call_id].get("policy_evidence"),
-                    policy_decision=shown[call.tool_call_id].get("policy_decision"),
-                )
-            ),
+            arguments=call.arguments,
+            policy_evidence=planned[call.tool_call_id].get("policy_evidence"),
+            policy_decision=planned[call.tool_call_id].get("policy_decision"),
+            metadata=planned[call.tool_call_id].get("metadata") or {},
             # The approval's event has them without their arguments, which nothing keeps.
             planned_runs=tuple(
-                HumanReviewPlannedRun(tool_name=run["tool_name"], place=run["place"])
-                for run in shown[call.tool_call_id].get("planned_runs", ())
+                PendingPlannedToolRun.model_validate({**run, "arguments": {}})
+                for run in planned[call.tool_call_id].get("planned_runs", ())
             ),
         )
         for call in proposed.tool_calls
@@ -149,11 +143,8 @@ async def _inspect(
             secret_resolution_scope=(
                 "unknown" if publication is None else publication.secret_resolution_scope
             ),
-            calls=calls,
-            arguments_by_call={
-                call.tool_call_id: copy_json_value(call.arguments, "review arguments")
-                for call in proposed.tool_calls
-            },
+            calls=reviewed.calls,
+            arguments_by_call=reviewed.arguments_by_call,
             decided=True,
         ),
         session_id=session.id,
@@ -163,6 +154,7 @@ async def _inspect(
         now=app._clock(),
     )
     policy.audit(action="inspect", status=view.status)
+    calls = reviewed.calls
     if view.status != "permitted":
         # A tool can name a place after an argument, so a plan is withheld with the arguments.
         calls = tuple(call.model_copy(update={"planned_runs": ()}) for call in calls)

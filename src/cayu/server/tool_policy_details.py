@@ -29,11 +29,10 @@ from cayu.tools.structured_commands import StructuredCommandToolPolicy
 
 
 def _violation_action(decision: ToolPolicyDecision) -> str:
-    return (
-        "requires approval"
-        if decision is ToolPolicyDecision.REQUIRE_APPROVAL
-        else "denies the call"
-    )
+    return {
+        ToolPolicyDecision.REQUIRE_APPROVAL: "requires approval",
+        ToolPolicyDecision.HOLD: "holds the call for approval",
+    }.get(decision, "denies the call")
 
 
 def _expiry_text(seconds: float) -> str:
@@ -44,6 +43,7 @@ def _decision_text(decision: ToolPolicyDecision) -> str:
     return {
         ToolPolicyDecision.ALLOW: "runs without approval",
         ToolPolicyDecision.REQUIRE_APPROVAL: "requires approval",
+        ToolPolicyDecision.HOLD: "waits for approval beside the conversation",
         ToolPolicyDecision.DENY: "is denied",
     }[decision]
 

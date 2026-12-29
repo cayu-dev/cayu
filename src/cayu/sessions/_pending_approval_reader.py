@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
@@ -23,6 +24,7 @@ from cayu.execution_units import ToolRoundIdentity
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions._checkpoint_secret_validation import durable_value_contains_secret
 from cayu.sessions.pending_action_contracts import PendingApprovalCall, PendingApprovalRun
+from cayu.tools.outcomes import HELD_TOOL_CALL_KEY
 from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
 from cayu.vaults.redaction import SecretRedactor
 
@@ -239,6 +241,31 @@ def call_on_grant(call: PendingToolCallApproval) -> Literal["eligible", "denied"
     return "withheld"
 
 
+def call_is_held(call: PendingToolCallApproval) -> bool:
+    """Whether ``call`` waits for an approval of its own.
+
+    It is planned as a denial, but nobody refused it.
+    """
+
+    return (
+        call.policy_decision == ToolPolicyDecision.DENY.value
+        and type(call.metadata.get(HELD_TOOL_CALL_KEY)) is str
+    )
+
+
+def settled_calls(
+    round_calls: Iterable[PendingToolCallApproval],
+) -> tuple[PendingToolCallApproval, ...]:
+    """The calls of a round that an approval, a denial or an answer in it settles.
+
+    That is all but the held ones, which a decision about the round leaves alone. Whatever a
+    person is shown of a round, its names, arguments, reasons or counts, is read from these.
+    What binds, carries out or recovers a round reads every call.
+    """
+
+    return tuple(call for call in round_calls if not call_is_held(call))
+
+
 def _planned_runs(
     call: PendingToolCallApproval,
     on_grant: Literal["eligible", "denied", "withheld"],
@@ -267,7 +294,7 @@ def approval_calls(approval: PendingToolApproval) -> tuple[PendingApprovalCall, 
 
     calls = []
     public = approval.publish_arguments is True and approval.secret_resolution_scope == "static"
-    for call in approval.tool_calls:
+    for call in settled_calls(approval.tool_calls):
         on_grant = call_on_grant(call)
         withheld = on_grant == "withheld"
         calls.append(
@@ -291,7 +318,7 @@ def question_calls(question: PendingUserInput) -> tuple[PendingApprovalCall, ...
     """
 
     calls = []
-    for call in question.tool_calls:
+    for call in settled_calls(question.tool_calls):
         on_grant = call_on_grant(call)
         name = None if on_grant == "withheld" else call.tool_name
         runs = _planned_runs(call, on_grant, reasons=False)

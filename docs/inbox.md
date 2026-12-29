@@ -286,6 +286,9 @@ content came before it:
   call, and denying runs none. `on_grant` says what approving does with each: `eligible`
   runs, `denied` was refused by the policy, and `withheld` can't run because nothing
   allows it. A withheld call has no `tool_name`, since the model may have made it up.
+  A call that the policy
+  [held](../src/cayu/guides/outside-text.md#hold-the-call-and-let-the-conversation-go-on) isn't
+  listed: it has an item of its own, and this decision leaves it alone.
   `reason` is the policy's, public under the same rule as the item's `detail`. Arguments
   and the other calls' effects aren't here; a human review shows the arguments its policy
   selects. The field is absent when the calls can't be read: tell the person that the list
@@ -330,6 +333,10 @@ question, and the answer lets them go on. A `question` item lists every call of 
 `eligible` runs once the question is answered, `denied` was refused by the policy, and
 `withheld` can't run and has no name. The call that asks is one of them, so a list of one
 means that nothing else goes on. `reason` is always `null` here, also in `planned_runs`.
+
+A call that the policy
+[held](../src/cayu/guides/outside-text.md#hold-the-call-and-let-the-conversation-go-on) isn't
+listed: it has an item of its own, and the answer leaves it alone.
 
 None of these calls needs a person's approval: when one does, the step waits for that
 approval and not for the question. The field is absent for other kinds, and when the calls

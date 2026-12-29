@@ -307,6 +307,11 @@ class DeliveryReview(HumanReviewPolicy):
         )
 ```
 
+`source.calls` and `source.arguments_by_call` have the same calls: those that this decision
+settles. A call that the tool policy
+[held](../src/cayu/guides/outside-text.md#hold-the-call-and-let-the-conversation-go-on) isn't
+among them. It waits in a session of its own, with a review of its own.
+
 For an input view, show the permitted field and call
 `app.resolve_user_input(UserInputResponse(session_id=view.session_id,
 input_id=view.interaction_id, answer="morning", review_reference=view.reference))`.

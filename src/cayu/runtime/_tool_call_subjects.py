@@ -247,7 +247,9 @@ async def _end(
     return outcome, bool(ask_again(outcome))
 
 
-async def _close(app: CayuApp, session_id: str, reason: str) -> ToolCallProposalOutcome:
+async def _close(
+    app: CayuApp, session_id: str, reason: str, *, closed_by: ResolutionActor = _CLOSER
+) -> ToolCallProposalOutcome:
     """Close the proposal unless a person or another process got there first, and read it."""
 
     # The session comes first: a decision made after it moves the epoch or is held.
@@ -258,7 +260,7 @@ async def _close(app: CayuApp, session_id: str, reason: str) -> ToolCallProposal
             await app._session_abandonment.close_unanswered(
                 session,
                 reason=reason,
-                closed_by=_CLOSER,
+                closed_by=closed_by,
                 waiting_on=current.approval_id
                 if current.status is ToolCallProposalStatus.PENDING_APPROVAL
                 else None,

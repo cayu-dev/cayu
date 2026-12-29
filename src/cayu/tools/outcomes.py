@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from cayu._validation import copy_durable_json_object
 from cayu.events import EventType
-from cayu.tools.base import ToolResult
+from cayu.tools.base import _HELD_DENIAL_SOURCE, ToolResult
 
 _TOOL_CALL_TERMINAL_DISPOSITIONS: dict[EventType, Literal["completed", "failed", "blocked"]] = {
     EventType.TOOL_CALL_COMPLETED: "completed",
@@ -17,6 +18,49 @@ _TOOL_CALL_TERMINAL_DISPOSITIONS: dict[EventType, Literal["completed", "failed",
     EventType.TOOL_CALL_APPROVAL_DENIED: "blocked",
     EventType.TOOL_CALL_APPROVAL_EXPIRED: "blocked",
 }
+
+#: In a held call's policy metadata: the session it waits in, and what became of it when the
+#: model was told, as a ``ToolCallProposalStatus`` value, ``"deleted"`` or ``"unknown"``.
+HELD_TOOL_CALL_KEY = "held_tool_call"
+HELD_TOOL_CALL_STATUS_KEY = "held_tool_call_status"
+_COMPLETED = "completed"
+# It waits, a person approved it and it is being carried out, or it ran. In any other the call
+# was refused or it failed, and is counted as that.
+STATUSES_STILL_HELD = frozenset({"pending_approval", "unsettled", _COMPLETED})
+
+
+def tool_call_held(payload: Mapping[str, Any]) -> bool:
+    """Whether a tool terminal's payload says that the call was held for a person.
+
+    Nothing failed then and nobody refused the call, although its result is an error for the
+    model: whoever counts errors or refusals counts neither.
+    """
+
+    return payload.get("denied_by") == _HELD_DENIAL_SOURCE
+
+
+def tool_result_held(structured: Mapping[str, Any] | None) -> bool:
+    """``tool_call_held`` for a reader that has only the result's ``structured`` part."""
+
+    if structured is None or structured.get("decision") != "deny":
+        return False
+    metadata = structured.get("metadata")
+    return (
+        type(metadata) is dict
+        and type(metadata.get(HELD_TOOL_CALL_KEY)) is str
+        and metadata.get(HELD_TOOL_CALL_STATUS_KEY) in STATUSES_STILL_HELD
+    )
+
+
+def held_tool_call_ran(payload: Mapping[str, Any]) -> bool:
+    """Whether a held call had been approved and had run before the model was told of it."""
+
+    metadata = payload.get("metadata")
+    return (
+        tool_call_held(payload)
+        and type(metadata) is dict
+        and metadata.get(HELD_TOOL_CALL_STATUS_KEY) == _COMPLETED
+    )
 
 
 class ToolCallSummary(BaseModel):

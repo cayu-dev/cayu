@@ -26,6 +26,7 @@ from cayu.messages import (
 )
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.plans import UPDATE_PLAN_TOOL_NAME, Plan, current_plan, render_plan_as_data
+from cayu.tools.outcomes import tool_result_held
 from cayu.vaults import contains_redacted_secret
 
 if TYPE_CHECKING:
@@ -435,10 +436,11 @@ class RequireFinalTool(LoopPolicy):
                 if (
                     type(part) is ToolResultPart
                     and part.tool_name in self._tool_names
-                    and not part.is_error
+                    and (not part.is_error or tool_result_held(part.structured))
                 ):
                     return BeforeStopDecision.complete(
-                        "final tool returned", tool_name=part.tool_name
+                        "final tool held for a person" if part.is_error else "final tool returned",
+                        tool_name=part.tool_name,
                     )
             if message.role != MessageRole.USER or any(
                 type(part) is ToolResultPart for part in message.content

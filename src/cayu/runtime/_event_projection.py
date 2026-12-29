@@ -76,6 +76,7 @@ from cayu.tools._web_access_results import (
 from cayu.tools.base import (
     _COMMAND_POLICY_DENIAL_SOURCE,
     _FORK_TOOL_CALL_LIMIT_DENIAL_SOURCE,
+    _HELD_DENIAL_SOURCE,
     _POLICY_DENIAL_TRUNCATION_MARKER,
     _TOOL_POLICY_DENIAL_SOURCE,
     ToolEffect,
@@ -167,6 +168,7 @@ _INTERACTION_TERMINAL_EVENT_TYPE_VALUES = frozenset(
 _POLICY_DENIAL_DECISIONS = {
     _TOOL_POLICY_DENIAL_SOURCE: frozenset({"deny"}),
     _FORK_TOOL_CALL_LIMIT_DENIAL_SOURCE: frozenset({"deny"}),
+    _HELD_DENIAL_SOURCE: frozenset({"deny"}),
     _COMMAND_POLICY_DENIAL_SOURCE: frozenset(
         {
             "deny",

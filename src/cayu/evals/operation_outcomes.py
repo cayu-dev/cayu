@@ -23,6 +23,7 @@ from pydantic import (
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, MAX_SESSION_ID_BYTES
 from cayu.events import Event, EventType
+from cayu.tools.outcomes import tool_call_held
 from cayu.tools.web_access import WebAccessEvidence
 
 if TYPE_CHECKING:
@@ -281,6 +282,9 @@ def summarize_operation_outcomes(
         state = terminal_types.get(event.type, "not_reported")
         if event.payload.get("interrupted") is True:
             state = "cancelled"
+        if tool_call_held(event.payload):
+            # It waits for a person, so it has no outcome yet.
+            state = "not_reported"
         retain(
             OperationOutcomeEvidence(
                 session_id=_reference(event.session_id),

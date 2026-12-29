@@ -2,8 +2,8 @@
 
 ``Tool.planned_runs`` names them before the call starts. Each is asked about as the run itself
 will be, and the call gets the strongest answer: one denied run denies the call, one that needs
-a person makes the whole call wait. The plan is stored with the waiting call, so the person
-sees it and only those runs are covered by the answer.
+a person makes the whole call wait, held or for an approval. The plan is stored with the waiting
+call, so the person sees it and only those runs are covered by the answer.
 """
 
 from __future__ import annotations
@@ -28,6 +28,19 @@ AskAboutRun = Callable[
     [runtime_records.RegisteredTool, runtime_records.ToolCallRequest, str, frozenset[str]],
     Awaitable[ToolPolicyResult],
 ]
+
+
+def decision_strength(result: ToolPolicyResult) -> int:
+    """Of the results for a call, its parts and its planned runs, the greatest decides.
+
+    None of them is a denial: that ends the question before.
+    """
+
+    return (
+        ToolPolicyDecision.ALLOW,
+        ToolPolicyDecision.HOLD,
+        ToolPolicyDecision.REQUIRE_APPROVAL,
+    ).index(result.decision)
 
 
 class PlanRefused(Exception):
@@ -140,7 +153,7 @@ async def decide_with_plan(
     planned: list[PendingPlannedToolRun] = []
     first: ToolPolicyResult | None = None
     windows = []
-    if decided.decision is ToolPolicyDecision.REQUIRE_APPROVAL:
+    if decided.decision is not ToolPolicyDecision.ALLOW:
         windows.append(decided.approval_expires_in_seconds)
     for run in runs:
         inner = inner_tools[run.tool_name]
@@ -181,10 +194,11 @@ async def decide_with_plan(
                 )
             except Exception as error:
                 return _denied(f"approval_reason of {where} raised {type(error).__name__}")
-        asks = answer.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+        # Required or held, a person decides about the run with the call.
+        asks = answer.decision is not ToolPolicyDecision.ALLOW
         if asks:
             windows.append(answer.approval_expires_in_seconds)
-            if first is None:
+            if first is None or decision_strength(answer) > decision_strength(first):
                 text = f"It runs {where}"
                 first = answer.model_copy(
                     update={"reason": f"{text}: {answer.reason}" if answer.reason else f"{text}."}
@@ -201,7 +215,7 @@ async def decide_with_plan(
             )
         )
         labels |= labels_from(run.tool_name)
-    if first is not None and decided.decision is ToolPolicyDecision.ALLOW:
+    if first is not None and decision_strength(first) > decision_strength(decided):
         decided = first
     bounded = [window for window in windows if window is not None]
     decided = decided.model_copy(

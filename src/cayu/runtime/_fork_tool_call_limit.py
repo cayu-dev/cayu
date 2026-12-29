@@ -144,7 +144,8 @@ def planned_denial_publication(
 ) -> tuple[ToolPolicyResult, str]:
     """How a planned denial is published, and its ``denied_by``, on every path.
 
-    A refusal at the limit is the runtime's own text and is published as is.
+    A refusal at the limit is the runtime's own text and is published as is, and so is
+    what a held call is answered with once it was settled.
     Any other denial is published as production publishes it, without the
     runtime's not-started mark. Without ``limit_applies`` this is exactly the
     ordinary denial. A call planned as invalid is validated again from its
@@ -153,10 +154,13 @@ def planned_denial_publication(
     """
 
     from cayu.runtime import _approval_support as approval_support
+    from cayu.runtime._held_tool_calls import runtime_hold_denial
     from cayu.runtime._tool_invocation.admission import _registered_tool_argument_error
 
     if limit_applies and is_fork_tool_call_limit_result(result):
         return result, FORK_TOOL_CALL_LIMIT
+    if (denied_by := runtime_hold_denial(result)) is not None:
+        return result, denied_by
     if result.metadata.get("reason") == "invalid_arguments":
         error = _registered_tool_argument_error(registered_tool, arguments)
         if error is not None:

@@ -6,6 +6,7 @@ from typing import Any
 from cayu.events import Event, EventType
 from cayu.observability.events import EventSink
 from cayu.observability.timing import RuntimeTimingRecord
+from cayu.tools.outcomes import tool_call_held
 from cayu.tools.result_projection import (
     tool_result_projection_suppresses_result_content,
 )
@@ -114,6 +115,8 @@ class LoggingEventSink(EventSink):
         if type(event) is not Event:
             raise TypeError("LoggingEventSink requires Event instances.")
         level = _level_for(event.type)
+        if event.type == EventType.TOOL_CALL_BLOCKED and tool_call_held(event.payload):
+            level = logging.INFO
         if event.type == EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED:
             # Settlement is accounting evidence, not necessarily successful inference.
             level = (
@@ -437,7 +440,7 @@ def _append_policy_denial(
     redactor: SecretRedactor,
 ) -> None:
     denied_by = payload.get("denied_by")
-    decision = payload.get("decision")
+    decision = "hold" if tool_call_held(payload) else payload.get("decision")
     reason = payload.get("reason")
     _append(parts, "denied_by", denied_by, redactor=redactor)
     _append(parts, "decision", decision, redactor=redactor)

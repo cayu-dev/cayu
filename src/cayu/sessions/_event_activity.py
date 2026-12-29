@@ -22,6 +22,7 @@ from cayu.sessions.event_queries import EventOrder, EventQuery, EventQueryResult
 from cayu.sessions.records import EventRecord
 from cayu.sessions.store import SessionStore
 from cayu.tools._failure_owners import ToolFailureOwner
+from cayu.tools.outcomes import tool_call_held
 
 #: The most a store lets one byte-bounded read ask for.
 _PAGE_BYTES = 8 * 1024 * 1024
@@ -80,6 +81,7 @@ def event_activity(record: EventRecord) -> EventActivity:
         exit_code=_exit_code(event),
         failure_owner=tool_failure_owner(event)
         if event.type in (EventType.TOOL_CALL_FAILED, EventType.TOOL_CALL_BLOCKED)
+        and not tool_call_held(event.payload)
         else None,
     )
 

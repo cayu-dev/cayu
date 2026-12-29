@@ -71,6 +71,12 @@ from cayu.runtime._fork_refusals import (
     FORK_ORPHANED_CALL_REFUSAL,
     fork_allowance_refusal,
 )
+from cayu.runtime._held_tool_call_stop import (
+    ASKED_CHECKPOINT_KEY,
+    still_asked_for,
+    withdrawn,
+)
+from cayu.runtime._held_tool_calls import without_hold_marks
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -90,6 +96,7 @@ from cayu.runtime._tool_invocation.hooks import (
 from cayu.runtime._tool_invocation.planned_runs import (
     approved_plan_refusal,
     decide_with_plan,
+    decision_strength,
     plans_runs,
 )
 from cayu.runtime._tool_round_staging import (
@@ -104,7 +111,10 @@ from cayu.sessions._checkpoint_mutations import runtime_publication_checkpoint_v
 from cayu.sessions._checkpoint_secret_validation import (
     require_secret_free_durable_object as _require_secret_free_durable_object,
 )
-from cayu.sessions._tool_call_proposal_record import session_held_tool_call
+from cayu.sessions._tool_call_proposal_record import (
+    session_held_tool_call,
+    session_tool_call_proposal,
+)
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.fork_overlays import carries_fork_overlay
 from cayu.sessions.records import Session, SessionStatus
@@ -266,6 +276,20 @@ def _taint_policy(policy: ToolPolicy) -> TaintAwareToolPolicy | None:
     return found[0] if len(found) == 1 else None
 
 
+def _policys_own(result: Any) -> ToolPolicyResult:
+    """A policy's result, checked, without the marks only the runtime writes."""
+
+    return without_hold_marks(tool_execution.validate_tool_policy_result(result))
+
+
+def _ask_instead_of_holding(decided: ToolPolicyResult) -> ToolPolicyResult:
+    """Require an approval where a call can't be held: a person decides either way."""
+
+    if decided.decision is not ToolPolicyDecision.HOLD:
+        return decided
+    return decided.model_copy(update={"decision": ToolPolicyDecision.REQUIRE_APPROVAL})
+
+
 def _ask_when_held(session: Session, decided: ToolPolicyResult) -> ToolPolicyResult:
     """Require an approval where the policy allows a call that another session held.
 
@@ -282,6 +306,11 @@ def _ask_when_held(session: Session, decided: ToolPolicyResult) -> ToolPolicyRes
             "reason": decided.reason or "The call was held until a person approves it.",
         }
     )
+
+
+_STOPPED_BEFORE_ASKED = (
+    "Not run: the conversation that made this call was stopped before a person was asked."
+)
 
 
 # These built-ins own content-free command validation before effects.
@@ -1200,13 +1229,19 @@ class ToolInvocationAdmission:
         inner_tool: runtime_records.RegisteredTool | None = None,
         place: ToolPlace | None = None,
         with_plan: bool = True,
+        may_hold: bool = False,
     ) -> ToolPolicyResult:
         """Authorize one call, and with it the runs its tool plans (``Tool.planned_runs``).
 
         The arguments are ``_authorize_one``'s. A planned run is asked about like the run
         itself, marked as a dry run: a policy that counts calls counts the run when it is made.
-        ``with_plan=False`` asks about the call alone.
+        ``with_plan=False`` asks about the call alone. A run the policy would hold holds the call.
         """
+
+        # A proposal's session asks its person there, for the call and for its runs.
+        may_hold = may_hold and (
+            inner_tool is not None or session_tool_call_proposal(session.metadata) is None
+        )
 
         async def one(
             call: runtime_records.ToolCallRequest,
@@ -1229,6 +1264,7 @@ class ToolInvocationAdmission:
                 approved_arguments=approved_arguments,
                 inner_tool=inner,
                 place=at,
+                may_hold=may_hold,
             )
 
         decided = await one(tool_call, taint_labels, inner_tool, place, dry_run)
@@ -1286,6 +1322,7 @@ class ToolInvocationAdmission:
         approved_arguments: bool,
         inner_tool: runtime_records.RegisteredTool | None,
         place: ToolPlace | str | None,
+        may_hold: bool,
     ) -> ToolPolicyResult:
         """Authorize one call; ``recorded_scope`` replays a pause's own environment scope.
 
@@ -1296,6 +1333,8 @@ class ToolInvocationAdmission:
         arguments a person approved) both re-check markers; request metadata can't.
         ``inner_tool`` is a tool another tool runs in ``place``, not the one the agent
         registered under that name. Of a planned run's place only the name exists yet.
+        Only a caller that says ``may_hold`` gets ``HOLD`` back. For any other, a call the
+        policy would hold requires an approval, and so does one that a proposal's session makes.
         """
 
         registered_tool = (
@@ -1372,18 +1411,17 @@ class ToolInvocationAdmission:
         if len(argument_sets) == 1:
             if argument_sets[0] is not request.arguments:
                 request.arguments = copy_durable_json_value(argument_sets[0], "policy arguments")
-            decided = tool_execution.validate_tool_policy_result(
-                await registered_agent.tool_policy.authorize(request)
-            )
+            decided = _policys_own(await registered_agent.tool_policy.authorize(request))
+            if not may_hold:
+                decided = _ask_instead_of_holding(decided)
             return _ask_when_held(session, decided) if may_wait else decided
         selected: ToolPolicyResult | None = None
         metadata: dict[str, Any] = {}
+        windows: list[float] = []
         for arguments in argument_sets:
             projected = request.model_copy(deep=True)
             projected.arguments = copy_durable_json_value(arguments, "policy arguments")
-            result = tool_execution.validate_tool_policy_result(
-                await registered_agent.tool_policy.authorize(projected)
-            )
+            result = _policys_own(await registered_agent.tool_policy.authorize(projected))
             if result.decision is ToolPolicyDecision.DENY:
                 return result
             # One batch has one approval/evidence record. Distinct gates or
@@ -1396,24 +1434,36 @@ class ToolInvocationAdmission:
                     reason="Batch targets require different policy evidence; call them separately.",
                 )
             metadata.update(result.metadata)
-            if selected is None:
+            # One person answers for every part, so the shortest window of any is the call's,
+            # whichever decision is taken for it.
+            if (
+                result.decision is not ToolPolicyDecision.ALLOW
+                and result.approval_expires_in_seconds is not None
+            ):
+                windows.append(result.approval_expires_in_seconds)
+            if selected is None or decision_strength(result) > decision_strength(selected):
                 selected = result
-            elif result.decision is ToolPolicyDecision.REQUIRE_APPROVAL:
-                if selected.decision is ToolPolicyDecision.REQUIRE_APPROVAL:
-                    expiries = [
-                        value
-                        for value in (
-                            selected.approval_expires_in_seconds,
-                            result.approval_expires_in_seconds,
-                        )
-                        if value is not None
-                    ]
-                    selected.approval_expires_in_seconds = min(expiries) if expiries else None
-                else:
-                    selected = result
         assert selected is not None
-        selected = selected.model_copy(update={"metadata": metadata})
+        selected = selected.model_copy(
+            update={
+                "metadata": metadata,
+                "approval_expires_in_seconds": min(windows, default=None),
+            }
+        )
+        if not may_hold:
+            selected = _ask_instead_of_holding(selected)
         return _ask_when_held(session, selected) if may_wait else selected
+
+    async def refuse_after_stop(
+        self, session: Session, decided: ToolPolicyResult
+    ) -> ToolPolicyResult:
+        """Deny a call that is about to wait when the conversation that held it was stopped."""
+
+        if decided.decision is not ToolPolicyDecision.REQUIRE_APPROVAL or await still_asked_for(
+            self._session_store, session
+        ):
+            return decided
+        return ToolPolicyResult(decision=ToolPolicyDecision.DENY, reason=_STOPPED_BEFORE_ASKED)
 
     async def prior_taint_labels(
         self,
@@ -1628,6 +1678,12 @@ class ToolInvocationAdmission:
                 if current_checkpoint is None
                 else copy_durable_record(current_checkpoint, "checkpoint")
             )
+            if session_held_tool_call(session) is not None:
+                if withdrawn(current):
+                    raise RuntimeError(_STOPPED_BEFORE_ASKED)
+                # The store compares each key that this changes: a stop that withdraws the
+                # proposal from here on makes the publication fail.
+                current[ASKED_CHECKPOINT_KEY] = True
             if (
                 current.get(pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY)
                 != source_round_payload
@@ -2008,6 +2064,25 @@ class ToolInvocationAdmission:
             ]
             return runtime_records.ToolRoundPolicyPlan(
                 outcomes=policy_outcomes,
+                pending_approval=None,
+                active_taint_labels=active_taint_labels,
+            )
+        if (
+            authoritative_approval_tool_call or ambiguous_tool_call
+        ) is not None and not await still_asked_for(self._session_store, session):
+            # A held call has its session to itself, so the refusal is about that one call.
+            refusal = ToolPolicyResult(
+                decision=ToolPolicyDecision.DENY, reason=_STOPPED_BEFORE_ASKED
+            )
+            return runtime_records.ToolRoundPolicyPlan(
+                outcomes=[
+                    runtime_records.ToolCallPolicyOutcome(
+                        call=outcome.call,
+                        result=refusal,
+                        evidence=ToolPolicyEvidence.AUTHORITATIVE,
+                    )
+                    for outcome in policy_outcomes
+                ],
                 pending_approval=None,
                 active_taint_labels=active_taint_labels,
             )

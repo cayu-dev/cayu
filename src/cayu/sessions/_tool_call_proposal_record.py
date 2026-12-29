@@ -9,13 +9,14 @@ whoever can start a run. Proposal-only tools are admitted only through it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from cayu._validation import canonical_durable_json_bytes
+from cayu.sessions.invocation import InvocationOrigin, InvocationOriginTrust
 from cayu.sessions.queries import HELD_TOOL_PROPOSAL_PROVIDER_NAME
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ _CALL_KEYS = frozenset({"version", "tool_name", "tool_call_id", "arguments_sha25
 _HELD_KEY = "held_taint_labels"
 _RECORD_VERSION = 1
 _RUNTIME_TOOL_CALL_PROPOSAL_TOKEN = object()
+_RUNTIME_HELD_ORIGIN_TOKEN = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,11 +49,37 @@ class HeldToolCall:
     """
 
     taint_labels: frozenset[str] = frozenset()
+    # The person whom Cayu's server verified started the conversation, with a token that only
+    # ``held_in`` adds: a caller of the public methods can claim an origin, never a verified
+    # one. The proposal's session keeps it as its own origin, so it isn't in the record.
+    _origin: tuple[object, InvocationOrigin] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         labels = self.taint_labels
         if type(labels) is not frozenset or not all(type(x) is str and x for x in labels):
             raise TypeError("taint_labels must be a frozenset of non-empty strings.")
+        if self._origin is not None and (
+            type(self._origin) is not tuple or self._origin[0] is not _RUNTIME_HELD_ORIGIN_TOKEN
+        ):
+            raise TypeError("A verified origin comes from only the runtime.")
+
+    @property
+    def verified_origin(self) -> InvocationOrigin | None:
+        return None if self._origin is None else self._origin[1]
+
+
+def held_in(conversation: Session, taint_labels: Iterable[str]) -> HeldToolCall:
+    """A call the runtime holds in ``conversation``, with the origin its server verified."""
+
+    origin = conversation.invocation.origin
+    return HeldToolCall(
+        taint_labels=frozenset(taint_labels),
+        _origin=(
+            (_RUNTIME_HELD_ORIGIN_TOKEN, origin)
+            if origin.trust is InvocationOriginTrust.SERVER_VERIFIED
+            else None
+        ),
+    )
 
 
 def proposal_arguments_sha256(arguments: Mapping[str, Any]) -> str:

@@ -129,6 +129,7 @@ from cayu.runtime._fork_tool_call_limit import (
     not_started_denial,
     without_limit_marks,
 )
+from cayu.runtime._held_tool_calls import can_be_held, is_held
 from cayu.runtime._interruption_coordinator import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -552,8 +553,18 @@ class ToolRoundExecutor:
                     request_metadata=request_metadata,
                     taint_labels=taint_labels,
                     tool_round_id=tool_round_id,
+                    may_hold=can_be_held(session, registered_agent, tool_call),
                 )
             )
+            policy_result = await self.invocation.admission.refuse_after_stop(
+                session, policy_result
+            )
+            if policy_result.decision is ToolPolicyDecision.HOLD:
+                # From here on a denial that names the session it waits in, so it takes no
+                # room, brings no taint and never starts.
+                policy_result = await self.invocation.held_calls.plan(
+                    session, registered_agent, tool_call, policy_result
+                )
             if in_fork_lineage and simulated is None:
                 # The limit's marks are the runtime's alone: a policy in any
                 # fork lineage, limited or not, can't write them.
@@ -1762,6 +1773,8 @@ class ToolRoundRun:
                 except (RuntimeError, ValueError):
                     await executor._session_control.raise_if_interrupted(session.id)
                     raise
+                # Before anyone sees the pause: whoever reads these events may leave at one.
+                await self._ask_for_held_calls(policy_plan)
                 for approval_event in approval_events:
                     yield approval_event
             except (SessionInterruptedByRequest, asyncio.CancelledError) as exc:
@@ -1821,6 +1834,7 @@ class ToolRoundRun:
                 # the original publication failure authoritative.
                 await executor._session_control.raise_if_interrupted(session.id)
                 raise
+            await self._ask_for_held_calls(policy_plan)
             for pause_event in pause_events:
                 yield pause_event
             if pending_input.wake is not None:
@@ -2320,6 +2334,33 @@ class ToolRoundRun:
         finally:
             await _close_async_iterator(stream)
         self.closed_for_finish = True
+
+    async def _ask_for_held_calls(self, plan: runtime_records.ToolRoundPolicyPlan) -> None:
+        """Show a person the calls held beside a pause, instead of only after it.
+
+        The continuation settles each of them again and writes its result, so one that can't
+        be created now is created then.
+        """
+
+        for outcome in plan.outcomes:
+            if outcome.result is None or not is_held(outcome.result):
+                continue
+            try:
+                await self._executor.invocation.held_calls.settle(
+                    self._session,
+                    self._registered_agent,
+                    outcome.call,
+                    outcome.result,
+                    taint_labels=plan.active_taint_labels[outcome.call.id],
+                    budget_limits=self._budget_limits,
+                )
+            except Exception:
+                _logger.warning(
+                    "Session %s is paused, but the approval of a call held beside that wasn't "
+                    "asked for; continuing the session asks for it.",
+                    self._session.id,
+                    exc_info=True,
+                )
 
     async def close_after_interrupt(
         self,

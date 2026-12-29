@@ -72,6 +72,8 @@ NOT_CHECKPOINT_KEYS = frozenset(
         "cayu:taint_labels",
         "cayu:tool_policy_reauthorization",
         "cayu_scrub",
+        # A held call's plan, inside ``pending_tool_round``: as long as it is there, that is work.
+        "held_tool_call_replaces",
         "runtime_task_failure",
     }
 )

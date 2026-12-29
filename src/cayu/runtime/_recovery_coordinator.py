@@ -40,12 +40,10 @@ from cayu._validation import (
 )
 from cayu.approvals.actors import resolution_decision_fields
 from cayu.approvals.review import (
-    HumanReviewCall,
     HumanReviewConflict,
     HumanReviewContext,
     HumanReviewDenied,
     HumanReviewLongFieldView,
-    HumanReviewPlannedRun,
     HumanReviewPolicy,
     HumanReviewReference,
     HumanReviewSource,
@@ -209,6 +207,7 @@ from cayu.runtime._fork_tool_call_limit import (
     planned_denial_publication,
 )
 from cayu.runtime._fork_workspaces import scoped_event_stream
+from cayu.runtime._held_tool_calls import is_held
 from cayu.runtime._incomplete_session_recovery import (
     IncompleteSessionRecovery,
 )
@@ -727,20 +726,9 @@ class RecoveryCoordinator:
             # was accepted. Bind a fresh recovery view to that exact progress
             # and claim; it must never become a new grant to execute the round.
             content = [content, resolution_intent.model_dump(mode="json")]
-        if len(pending.tool_calls) > 128:
+        reviewed = approval_support.reviewed_calls(pending.tool_calls)
+        if len(reviewed.calls) > 128:
             raise HumanReviewConflict()
-        calls = tuple(
-            HumanReviewCall(
-                tool_call_id=call.tool_call_id,
-                tool_name=call.tool_name,
-                on_grant=pending_approval_reader.call_on_grant(call),
-                planned_runs=tuple(
-                    HumanReviewPlannedRun(tool_name=run.tool_name, place=run.place)
-                    for run in call.planned_runs
-                ),
-            )
-            for call in pending.tool_calls
-        )
         executable = resolution_intent is None and all(
             pending_approval_reader.effective_tool_policy_evidence(call)
             is not ToolPolicyEvidence.AMBIGUOUS
@@ -752,18 +740,9 @@ class RecoveryCoordinator:
             tool_round_id=pending.tool_round_id,
             tool_call_id=pending.tool_call_id,
             secret_resolution_scope=scope,
-            calls=calls,
-            arguments_by_call={
-                call.tool_call_id: copy_json_value(call.arguments, "review arguments")
-                for call in pending.tool_calls
-            },
-            planned_arguments_by_call={
-                call.tool_call_id: tuple(
-                    copy_json_value(run.arguments, "review arguments") for run in call.planned_runs
-                )
-                for call in pending.tool_calls
-                if call.planned_runs
-            },
+            calls=reviewed.calls,
+            arguments_by_call=reviewed.arguments_by_call,
+            planned_arguments_by_call=reviewed.planned_arguments_by_call,
             question=question,
             options=options,
             expires_at=expires_at,
@@ -4521,6 +4500,15 @@ class RecoveryCoordinator:
                     and simulated_call(session, registered_agent, tool_call) is None
                 ):
                     await round_owner.record_continuation_scope(tool_call.id)
+                    if is_held(policy_result):
+                        policy_result = await self._tool_invocation.held_calls.settle(
+                            session,
+                            registered_agent,
+                            tool_call,
+                            policy_result,
+                            taint_labels=call_taint_labels,
+                            budget_limits=effective_budget_limits,
+                        )
                     # Published as the live path publishes it: a refusal at a
                     # fork's tool-call limit keeps its own ``denied_by``.
                     public_policy_result, denied_by = planned_denial_publication(
@@ -5598,6 +5586,15 @@ class RecoveryCoordinator:
                     and simulated_call(session, registered_agent, tool_call) is None
                 ):
                     await round_owner.record_continuation_scope(tool_call.id)
+                    if is_held(policy_result):
+                        policy_result = await self._tool_invocation.held_calls.settle(
+                            session,
+                            registered_agent,
+                            tool_call,
+                            policy_result,
+                            taint_labels=call_taint_labels,
+                            budget_limits=effective_budget_limits,
+                        )
                     # Published as the live path publishes it: a refusal at a
                     # fork's tool-call limit keeps its own ``denied_by``.
                     public_policy_result, denied_by = planned_denial_publication(

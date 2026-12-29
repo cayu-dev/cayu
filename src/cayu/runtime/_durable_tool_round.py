@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from functools import partial
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar
 
 from cayu._exception_groups import add_exception_note_safely
@@ -1252,6 +1253,7 @@ class DurableToolRound:
         reconcile_call: ToolCallRecoveryResolver,
         redactor: SecretRedactor,
         limit_applies: bool = False,
+        held_answers: Mapping[str, tuple[ToolResult, dict[str, Any]]] = MappingProxyType({}),
     ) -> tuple[list[runtime_records.ToolCallOutcome], dict[str, ToolEffectRecord]]:
         """Select missing round results after specialized reconciliation proves them safe.
 
@@ -1303,7 +1305,7 @@ class DurableToolRound:
                     )
                 )
                 continue
-            limit_refusal = (
+            limit_refusal = held_answers.get(pending_tool_call.tool_call_id) or (
                 recovered_limit_refusal(pending_tool_call)
                 if limit_applies and pending_tool_call.tool_call_id not in effective_started_ids
                 else None
@@ -1381,12 +1383,14 @@ class DurableToolRound:
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
         simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
         limit_applies: bool = False,
+        held_answers: Mapping[str, tuple[ToolResult, dict[str, Any]]] = MappingProxyType({}),
         finished_call_ids: frozenset[str] = frozenset(),
     ) -> AsyncGenerator[Event, None]:
         """Publish safe staged outcomes and synthesized results without replaying tools.
 
         ``limit_applies`` says the session's fork has a tool-call limit now, so
         the plan's refusals at it are answered as the live path answers them.
+        ``held_answers`` has the same, by call ID, for each call the plan held.
         ``finished_call_ids`` names calls of an interrupted round that end with a
         finished subagent's own result.
         """
@@ -1484,7 +1488,7 @@ class DurableToolRound:
             outcome = synthesized_by_id.get(pending_call.tool_call_id)
             if outcome is None:
                 raise RuntimeError("Recovery lost terminal evidence for a pending tool call.")
-            if interrupted:
+            if interrupted and pending_call.tool_call_id not in held_answers:
                 # A simulated call cancelled before its answer stays marked, and
                 # runs no hook, like every terminal of a simulated call.
                 simulated = (
@@ -1541,8 +1545,8 @@ class DurableToolRound:
                 if is_unexposed or is_fork_refused or simulated_terminals is None
                 else simulated_terminals.get(outcome.call.id)
             )
-            # Refused at the fork's tool-call limit when planned: blocked, as live.
-            limit_refusal = (
+            # Refused at the fork's tool-call limit when planned, or held: blocked, as live.
+            limit_refusal = held_answers.get(pending_call.tool_call_id) or (
                 recovered_limit_refusal(pending_call)
                 if limit_applies
                 and not is_unexposed

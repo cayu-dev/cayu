@@ -136,6 +136,7 @@ from cayu.runtime._execution_profile_continuation import ExecutionProfileContinu
 from cayu.runtime._failure_ownership import live_failure_owner, recovering_now
 from cayu.runtime._foreground_child_stop import round_outlived_interaction
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
+from cayu.runtime._held_tool_call_stop import TakenRounds
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
@@ -6921,10 +6922,15 @@ class IncompleteSessionRecovery:
                     continue
                 return
 
+        taken = TakenRounds()
+        if checkpoint_transform is not None:
+            checkpoint_transform = taken.of(checkpoint_transform)
+        if store_time_checkpoint_transform is not None:
+            store_time_checkpoint_transform = taken.of(store_time_checkpoint_transform)
         try:
             await claim_abandonment_task_fence(tasks, session, task_id=task_id)
             with abandonment_checkpoint_publication():
-                return await self._session_store.transition_status_and_checkpoint(
+                failed = await self._session_store.transition_status_and_checkpoint(
                     session.id,
                     from_statuses=from_statuses,
                     to_status=SessionStatus.FAILED,
@@ -6937,6 +6943,8 @@ class IncompleteSessionRecovery:
                 steps=(("release_uncommitted_abandonment", release_uncommitted_abandonment),),
             )
             raise
+        await taken.withdraw(self._session_store)
+        return failed
 
     @staticmethod
     def _require_no_owed_copy_back(checkpoint: dict[str, Any] | None) -> None:

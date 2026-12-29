@@ -459,6 +459,7 @@ class PlaceToolRuns:
             reauthorization=again,
             inner_tool=inner,
             place=place,
+            may_hold=True,
         )
         asks = inner.tool.approval_reason
         if decided.decision is ToolPolicyDecision.ALLOW and asks is None:
@@ -484,6 +485,16 @@ class PlaceToolRuns:
             and self._taint_labels() <= set(approved.taint_labels)
         ):
             return None
+        if decided.decision is ToolPolicyDecision.HOLD:
+            outer = self._call.registered_tool.name
+            return self._refusal(
+                inner.name,
+                place,
+                "a person has to approve it first, and a tool run by another tool can't wait for "
+                f"that. Make the tool policy hold the call of {outer} instead, and allow "
+                f"{inner.name} when {outer} runs it. Or let {outer} name this run in planned_runs.",
+                decision=ToolPolicyDecision.REQUIRE_APPROVAL,
+            )
         return self._refusal(
             inner.name,
             place,

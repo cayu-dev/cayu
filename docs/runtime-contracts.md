@@ -2095,7 +2095,8 @@ doesn't exist yet), the taint labels of the runs before it, and
 `metadata["cayu:dry_run"]`, so a policy that counts calls can count the run when
 it is made. The call gets the strongest of the answers: a denied run refuses the
 call and nobody is asked; one that needs a person makes the whole call wait, for
-the shortest of the time limits.
+the shortest of the time limits. One that the policy would hold holds the whole
+call, or requires an approval where the call can't be held.
 
 - The plan is stored with the waiting call, so it is part of what
   `reviewed_approval_digest` covers. Pending actions, the inbox, `cayu inbox show`

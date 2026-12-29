@@ -51,8 +51,13 @@ from cayu.runtime._tool_call_proposals import (
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH
 from cayu.sessions._model_failover import ModelTarget
 from cayu.sessions._tool_call_proposal_record import HeldToolCall, tool_call_proposal_record
+from cayu.sessions.invocation import SessionExecutionSource
 from cayu.sessions.queries import HELD_TOOL_PROPOSAL_PROVIDER_NAME
-from cayu.sessions.requests import RunRequest, bind_runtime_tool_call_proposal
+from cayu.sessions.requests import (
+    RunRequest,
+    bind_runtime_tool_call_proposal,
+    run_request_with_runtime_invocation,
+)
 from cayu.tools.base import ToolResult
 from cayu.tools.policy import ToolPolicyDecision
 from cayu.vaults.redaction import SecretRedactor
@@ -497,6 +502,8 @@ def tool_call_proposal_request(
         raise ValueError(f"A tool call proposal owns these RunRequest fields: {', '.join(owned)}.")
     if arguments is not None and not isinstance(arguments, Mapping):
         raise TypeError("arguments must be a mapping.")
+    if _held is not None and type(_held) is not HeldToolCall:
+        raise TypeError("_held must be a HeldToolCall.")
     call_id = tool_call_id or f"proposal-{uuid4().hex}"
     copied_arguments = copy_durable_json_object(dict(arguments or {}), "arguments")
     message = proposal_message(
@@ -519,6 +526,13 @@ def tool_call_proposal_request(
         max_steps=_PROPOSAL_MAX_STEPS,
         **request_fields,
     )
+    if _held is not None and (origin := _held.verified_origin) is not None:
+        request = run_request_with_runtime_invocation(
+            # The boundary that verified this origin, wherever the conversation went from there.
+            request,
+            source=SessionExecutionSource.HTTP_RUN,
+            verified_origin=origin,
+        )
     # The runtime-owned record is what admits a proposal-only tool: the
     # transcript text alone never does, because any caller that can start a
     # run can write a proposal envelope.

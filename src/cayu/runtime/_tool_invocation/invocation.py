@@ -103,6 +103,7 @@ from cayu.runtime._fork_tool_call_limit import (
     limit_marks_apply,
     planned_denial_publication,
 )
+from cayu.runtime._held_tool_calls import HeldToolCalls, is_held
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._run_limits import (
@@ -286,6 +287,7 @@ class ToolInvocation:
         resources: ToolInvocationResources,
         secret_redactor: SecretRedactor,
         tool_timeout_seconds: float | None,
+        held_calls: HeldToolCalls,
         strict_common_budget_admission: bool = False,
         fork_lineage_tool_allowed: (
             Callable[[Session, runtime_records.RegisteredAgentState, str], Awaitable[bool]] | None
@@ -306,6 +308,8 @@ class ToolInvocation:
         self._knowledge_flags = knowledge_flags
         # The application's checks, run on what knowledge tools show (``cayu.knowledge.checks``).
         self._knowledge_checks = knowledge_checks
+        # Where a call its policy holds waits for a person (``_held_tool_calls``).
+        self.held_calls = held_calls
         self._session_store = session_store
         self._event_writer = event_writer
         self._auxiliary_inference = auxiliary_inference
@@ -817,7 +821,13 @@ class ToolInvocation:
             simulated is None and check_policy and limit_marks_apply(policy_result, session)
         )
         limit_refused = limit_applies and is_fork_tool_call_limit_result(policy_result)
-        if emit_started and argument_error is None and not limit_applies:
+        # A held call never starts either: it runs, if it does, in the session it waits in.
+        if (
+            emit_started
+            and argument_error is None
+            and not limit_applies
+            and not (check_policy and is_held(policy_result))
+        ):
             payload: dict[str, Any] = {
                 "tool_call_id": tool_call.id,
                 "idempotency_key": idempotency_key,
@@ -1156,6 +1166,15 @@ class ToolInvocation:
                         _TOOL_POLICY_DENIAL_SOURCE,
                     )
                 else:
+                    if is_held(resolved_policy_result):
+                        resolved_policy_result = await self.held_calls.settle(
+                            session,
+                            registered_agent,
+                            tool_call,
+                            resolved_policy_result,
+                            taint_labels=taint_labels,
+                            budget_limits=budget_limits,
+                        )
                     public_policy_result, denied_by = planned_denial_publication(
                         resolved_policy_result,
                         limit_applies=limit_applies,

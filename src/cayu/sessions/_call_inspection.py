@@ -55,6 +55,7 @@ from cayu.providers.request_controls import (
 )
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import EventRecord
+from cayu.tools.outcomes import tool_call_held
 from cayu.tools.policy import ToolPolicyDecision
 from cayu.vaults._credential_shapes import mask_credential_shapes
 
@@ -1317,7 +1318,7 @@ def _tool_status(
     if terminal.event.type == EventType.TOOL_CALL_COMPLETED:
         return "success"
     if terminal.event.type == EventType.TOOL_CALL_BLOCKED:
-        return "blocked"
+        return "held" if tool_call_held(terminal.event.payload) else "blocked"
     return "error"
 
 

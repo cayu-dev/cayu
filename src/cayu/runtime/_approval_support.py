@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
@@ -11,10 +11,12 @@ from cayu._validation import (
     copy_durable_json_value,
     copy_durable_metadata,
     copy_durable_record,
+    copy_json_value,
 )
 from cayu.approvals._recorded_decision import ApprovalDecision
 from cayu.approvals.actors import expiry_resolution_actor, recovery_resolution_actor
 from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_METADATA_KEY
+from cayu.approvals.review import HumanReviewCall, HumanReviewPlannedRun
 from cayu.approvals.revisions import (
     APPROVAL_REVISION_METADATA_KEY,
     validate_approval_revision_metadata,
@@ -54,6 +56,7 @@ from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools.base import ToolResult
+from cayu.tools.outcomes import HELD_TOOL_CALL_KEY
 from cayu.tools.policy import (
     POLICY_NAME_METADATA_KEY,
     ToolPolicyDecision,
@@ -518,6 +521,10 @@ def bounded_pending_approval_event_payload(
         if not publish_policy_output:
             raw_call.pop("reason", None)
             raw_call.pop("metadata", None)
+            if pending_approval_reader.call_is_held(pending_call):
+                # The runtime's own mark, which the call's own terminal publishes too.
+                held_in = pending_call.metadata[HELD_TOOL_CALL_KEY]
+                raw_call["metadata"] = {HELD_TOOL_CALL_KEY: held_in}
             continue
         call_metadata = bounded_resolution_metadata_payload(
             pending_call.metadata,
@@ -1551,6 +1558,45 @@ def pending_tool_call_approvals(
             )
         )
     return pending_approvals
+
+
+class ReviewedCalls(NamedTuple):
+    """The calls of a round that a human review is about, and the arguments of exactly these."""
+
+    calls: tuple[HumanReviewCall, ...]
+    arguments_by_call: dict[str, dict[str, Any]]
+    planned_arguments_by_call: dict[str, tuple[dict[str, Any], ...]]
+
+
+def reviewed_calls(round_calls: Iterable[PendingToolCallApproval]) -> ReviewedCalls:
+    """What a review of a round shows its policy, while it waits and once it was decided."""
+
+    settled = pending_approval_reader.settled_calls(round_calls)
+    return ReviewedCalls(
+        tuple(
+            HumanReviewCall(
+                tool_call_id=call.tool_call_id,
+                tool_name=call.tool_name,
+                on_grant=pending_approval_reader.call_on_grant(call),
+                planned_runs=tuple(
+                    HumanReviewPlannedRun(tool_name=run.tool_name, place=run.place)
+                    for run in call.planned_runs
+                ),
+            )
+            for call in settled
+        ),
+        {
+            call.tool_call_id: copy_json_value(call.arguments, "review arguments")
+            for call in settled
+        },
+        {
+            call.tool_call_id: tuple(
+                copy_json_value(run.arguments, "review arguments") for run in call.planned_runs
+            )
+            for call in settled
+            if call.planned_runs
+        },
+    )
 
 
 def pending_round_tool_calls(

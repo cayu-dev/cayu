@@ -27,6 +27,7 @@ from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime._durable_tool_round import _environment_name as _environment_name
 from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._held_tool_call_stop import TakenRounds
 from cayu.runtime._interruption_coordinator import (
     _INTERRUPTIBLE_SESSION_STATUSES,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -263,6 +264,7 @@ class SessionInterruption:
             # caller reads. The interruption itself supersedes the sleeping round
             # atomically; an attempt that runs anyway finds it closed.
             await self._stop_parked_waits(loaded_session.id)
+        interrupted_checkpoint = None
         interrupted_pending_user_input = None
         interrupted_ambiguous_user_input = None
         interrupted_foreground_wait = None
@@ -730,6 +732,7 @@ class SessionInterruption:
         interrupt_latest_interaction_event_id: str | None = None
         cascade_suppressed = interruption_cascade_suppressed()
         finalization.begin_request(interruption_request_id)
+        taken = TakenRounds()
 
         async def clear_locally_claimed_adopted_interrupt(
             event: Event,
@@ -779,22 +782,24 @@ class SessionInterruption:
                                 from_statuses=interruptible_statuses,
                                 to_status=SessionStatus.INTERRUPTING,
                                 store_time_checkpoint_transform=(
-                                    _store_time_checkpoint_with_claimed_pending_session_interrupt(
-                                        interrupt_payload,
-                                        claim_id=finalization.claim_id,
-                                        claim_lease=self._recovery_ownership.claim_lease_duration,
-                                        include_interruption_cascade=not cascade_suppressed,
-                                        cascade_created_at=self._clock(),
-                                        expected_interrupted_user_input=(
-                                            interrupted_pending_user_input
-                                        ),
-                                        expected_ambiguous_user_input=(
-                                            interrupted_ambiguous_user_input
-                                        ),
-                                        terminal_decision=interrupt_terminal_decision,
-                                        expected_foreground_child_wait=interrupted_foreground_wait,
-                                        expected_interrupted_approval=interrupted_pending_approval,
-                                        redactor=self._secret_redactor,
+                                    taken.of(
+                                        _store_time_checkpoint_with_claimed_pending_session_interrupt(
+                                            interrupt_payload,
+                                            claim_id=finalization.claim_id,
+                                            claim_lease=self._recovery_ownership.claim_lease_duration,
+                                            include_interruption_cascade=not cascade_suppressed,
+                                            cascade_created_at=self._clock(),
+                                            expected_interrupted_user_input=(
+                                                interrupted_pending_user_input
+                                            ),
+                                            expected_ambiguous_user_input=(
+                                                interrupted_ambiguous_user_input
+                                            ),
+                                            terminal_decision=interrupt_terminal_decision,
+                                            expected_foreground_child_wait=interrupted_foreground_wait,
+                                            expected_interrupted_approval=interrupted_pending_approval,
+                                            redactor=self._secret_redactor,
+                                        )
                                     )
                                 ),
                                 **transition_kwargs,
@@ -814,24 +819,28 @@ class SessionInterruption:
                                     from_statuses=interruptible_statuses,
                                     to_status=SessionStatus.INTERRUPTING,
                                     store_time_checkpoint_transform=(
-                                        _store_time_checkpoint_with_claimed_pending_session_interrupt(
-                                            interrupt_payload,
-                                            claim_id=finalization.claim_id,
-                                            claim_lease=self._recovery_ownership.claim_lease_duration,
-                                            include_interruption_cascade=(not cascade_suppressed),
-                                            cascade_created_at=self._clock(),
-                                            expected_interrupted_user_input=(
-                                                interrupted_pending_user_input
-                                            ),
-                                            expected_ambiguous_user_input=(
-                                                interrupted_ambiguous_user_input
-                                            ),
-                                            terminal_decision=None,
-                                            expected_foreground_child_wait=(
-                                                interrupted_foreground_wait
-                                            ),
-                                            expected_interrupted_approval=interrupted_pending_approval,
-                                            redactor=self._secret_redactor,
+                                        taken.of(
+                                            _store_time_checkpoint_with_claimed_pending_session_interrupt(
+                                                interrupt_payload,
+                                                claim_id=finalization.claim_id,
+                                                claim_lease=self._recovery_ownership.claim_lease_duration,
+                                                include_interruption_cascade=(
+                                                    not cascade_suppressed
+                                                ),
+                                                cascade_created_at=self._clock(),
+                                                expected_interrupted_user_input=(
+                                                    interrupted_pending_user_input
+                                                ),
+                                                expected_ambiguous_user_input=(
+                                                    interrupted_ambiguous_user_input
+                                                ),
+                                                terminal_decision=None,
+                                                expected_foreground_child_wait=(
+                                                    interrupted_foreground_wait
+                                                ),
+                                                expected_interrupted_approval=interrupted_pending_approval,
+                                                redactor=self._secret_redactor,
+                                            )
                                         )
                                     ),
                                     expected_latest_interaction_event_id=(
@@ -888,6 +897,8 @@ class SessionInterruption:
                         )
                     yield repaired_event
                     return
+            # A pause took its round with it.
+            await taken.withdraw(self.session_store)
             # The stop is stored. Until the run is cancelled below, a call can still finish.
             self._session_control.hold_events_until_stopped(
                 session.id, run_identity=(session.instance_id, session.run_epoch)

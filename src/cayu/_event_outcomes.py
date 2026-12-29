@@ -8,7 +8,11 @@ from __future__ import annotations
 from typing import Literal
 
 from cayu.events import Event, EventType
-from cayu.tools.outcomes import _TOOL_CALL_TERMINAL_DISPOSITIONS
+from cayu.tools.outcomes import (
+    _TOOL_CALL_TERMINAL_DISPOSITIONS,
+    held_tool_call_ran,
+    tool_call_held,
+)
 
 EventOutcome = Literal[
     "started",
@@ -238,6 +242,8 @@ def event_outcome(event: Event) -> EventOutcome:
     payload = event.payload
     if event.type in _TOOL_CALL_TERMINAL_DISPOSITIONS and payload.get("interrupted") is True:
         return "interrupted"
+    if event.type == EventType.TOOL_CALL_BLOCKED and tool_call_held(payload):
+        return "completed" if held_tool_call_ran(payload) else "waiting"
     if event.type == EventType.TURN_COMPLETED:
         status = payload.get("status")
         return _TURN_STATUSES.get(status, "unknown") if type(status) is str else "unknown"

@@ -265,6 +265,7 @@ class _Failed(Exception):
 
 
 class _GitHubTool(Tool):
+    runs_in_any_session = True
     NAME: ClassVar[str]
     DESCRIPTION: ClassVar[str]
     PROPERTIES: ClassVar[dict[str, Any]]
