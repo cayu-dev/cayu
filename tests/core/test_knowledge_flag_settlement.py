@@ -286,17 +286,25 @@ async def test_an_edit_without_text_keeps_every_chunk_of_a_document_longer_than_
     any_store,
 ):
     from cayu.knowledge.search import KnowledgeQuery
-    from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
+    from cayu.storage.knowledge_indexer import (
+        MIN_KNOWLEDGE_TEXT_BYTES,
+        KnowledgeIndexer,
+        KnowledgeIndexRequest,
+    )
 
-    # Over the indexer's default entry text bound (1 MiB): the stored text is a prefix, the
-    # chunks hold the whole document, and they add up to more than one edit could read.
+    # The chunks hold the whole document and add up to more than one edit could read. The
+    # stored text is a short prefix: the search index repeats it beside every chunk, so the
+    # default bound (1 MiB) would write gigabytes to the disk the live Docker tests use, and
+    # Docker writes out everything unwritten there before it removes a container.
     paragraphs = [
         f"Paragraph {index} describes shipping rule {index} in some detail here."
         for index in range(17_000)
     ]
     document = "\n\n".join([*paragraphs, "The closing paragraph names zanzibarquill."])
     indexed = await KnowledgeIndexer(any_store, access_scope=SCOPE).index_text(
-        KnowledgeIndexRequest(text=document, entry_id="manual")
+        KnowledgeIndexRequest(
+            text=document, entry_id="manual", entry_text_max_bytes=MIN_KNOWLEDGE_TEXT_BYTES
+        )
     )
     assert indexed.entry_text_truncated
     assert sum(len(chunk.text.encode("utf-8")) for chunk in indexed.chunks) > 2**20

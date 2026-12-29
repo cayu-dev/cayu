@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from tests.bulk_stores import bulk_store_folder
 
 from cayu import (
     AgentSpec,
@@ -205,11 +206,12 @@ def _fill(path, end: datetime) -> None:
 
 @pytest.fixture(scope="module")
 def review_scale_store(tmp_path_factory):
-    path = tmp_path_factory.mktemp("review-scale") / "sessions.sqlite"
-    end = datetime.now(UTC).replace(microsecond=0)
-    asyncio.run(_template(path))
-    _fill(path, end)
-    return path, end
+    with bulk_store_folder(tmp_path_factory, "review-scale") as folder:
+        path = folder / "sessions.sqlite"
+        end = datetime.now(UTC).replace(microsecond=0)
+        asyncio.run(_template(path))
+        _fill(path, end)
+        yield path, end
 
 
 class _ColumnReads:

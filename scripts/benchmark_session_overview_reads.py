@@ -247,6 +247,9 @@ def _clone(path: Path, *, sessions: int, templates: int, days: int, now: datetim
         step = timedelta(days=days) / sessions
         connection.execute("PRAGMA journal_mode = OFF")
         connection.execute("PRAGMA synchronous = OFF")
+        # Copying a table into itself goes through a temporary table as large as the copy,
+        # which SQLite otherwise writes to the disk's temporary folder.
+        connection.execute("PRAGMA temp_store = MEMORY")
         connection.execute(
             "CREATE TEMP TABLE bench_copies (source_id TEXT, source_instance TEXT, "
             "target_id TEXT, target_instance TEXT, seconds REAL, copy INTEGER, suffix TEXT)"
