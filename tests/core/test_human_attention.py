@@ -541,3 +541,55 @@ def test_attention_expiry_is_confirmed_by_runtime_closure():
         assert result.state == "expired"
 
     asyncio.run(run())
+
+
+def test_recorded_user_input_decision_classifies_answer_expiry_and_ignores_wakes():
+    from cayu.approvals.wakes import WAKE_SCHEDULED_INTERRUPTION_TYPE
+    from cayu.events import Event, EventType
+    from cayu.runtime.human_attention import recorded_user_input_decision
+
+    def resumed(payload: dict) -> Event:
+        return Event(type=EventType.SESSION_RESUMED, session_id="s", payload=payload)
+
+    assert (
+        recorded_user_input_decision(
+            resumed({"input_id": "q-1", "interruption_type": "user_input_required"}), "q-1"
+        )
+        == "answered"
+    )
+    assert recorded_user_input_decision(resumed({"input_id": "q-1"}), "q-1") == "answered"
+    assert (
+        recorded_user_input_decision(
+            resumed(
+                {"input_id": "q-1", "interruption_type": "user_input_required", "expired": True}
+            ),
+            "q-1",
+        )
+        == "expired"
+    )
+    assert (
+        recorded_user_input_decision(
+            resumed({"input_id": "q-1", "interruption_type": WAKE_SCHEDULED_INTERRUPTION_TYPE}),
+            "q-1",
+        )
+        is None
+    )
+    assert (
+        recorded_user_input_decision(
+            resumed({"input_id": "q-other", "interruption_type": "user_input_required"}), "q-1"
+        )
+        is None
+    )
+    assert (
+        recorded_user_input_decision(
+            resumed({"input_id": "q-1", "interruption_type": ["unhashable"]}), "q-1"
+        )
+        is None
+    )
+    assert (
+        recorded_user_input_decision(
+            Event(type=EventType.SESSION_FAILED, session_id="s", payload={"input_id": "q-1"}),
+            "q-1",
+        )
+        is None
+    )

@@ -104,9 +104,12 @@ from cayu.runtime.human_attention import (
     AttentionKind,
     HumanAttentionReference,
     HumanAttentionRequest,
+    UserInputDecision,
     approval_decision_record,
     manual_recovery_settlement,
     observe_human_attention,
+    recorded_user_input_decision,
+    user_input_decision_record,
 )
 from cayu.runtime.tool_effects import (
     ToolEffectConflict,
@@ -177,7 +180,6 @@ from cayu.sessions._pending_approval_reader import (
 )
 from cayu.sessions._pending_tool_round_reader import pending_tool_round_from_checkpoint
 from cayu.sessions._staged_tool_terminal_reader import staged_terminal_events
-from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_USER_INPUT_REQUIRED
 from cayu.sessions.checkpoints import CheckpointCompatibilityError
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.fork_overlays import carries_fork_overlay
@@ -248,6 +250,10 @@ _RESOLVED_DECISIONS: dict[str, InboxSettledDecision] = {
 _APPROVAL_DECISIONS: dict[ApprovalDecision, InboxSettledDecision] = {
     "approved": "approve",
     "denied": "deny",
+    "expired": "expire",
+}
+_QUESTION_DECISIONS: dict[UserInputDecision, InboxSettledDecision] = {
+    "answered": "answer",
     "expired": "expire",
 }
 # A pause is resolved once, so the resumption that claimed it is the first
@@ -626,7 +632,7 @@ def _require_review_recipient(body: InboxSettleRequest, auth_context: AuthContex
 
 def _state_conflict(state: InboxItemState) -> HTTPException:
     if state.settlement is not None and state.settlement.decision == "expire":
-        if state.kind == "notice":
+        if state.kind in ("notice", "question"):
             return _conflict("expired", "The question expired before anyone answered it.", state)
         return _conflict("expired", "The approval expired before anyone decided it.", state)
     if state.settlement is not None:
@@ -1407,14 +1413,26 @@ def inbox_operations(
                         if earlier is not None:
                             return earlier[0], _APPROVAL_DECISIONS[earlier[1]]
                         decision = "dismiss"
+                elif item.kind == "question":
+                    recorded_question = recorded_user_input_decision(
+                        record.event, reference.action_id
+                    )
+                    if recorded_question is not None:
+                        decision = _QUESTION_DECISIONS[recorded_question]
+                    elif record.event.type == EventType.SESSION_FAILED and abandonment_settles(
+                        payload, reference
+                    ):
+                        # The request may have paused again after its answer or expiry.
+                        earlier = await user_input_decision_record(
+                            session_store, reference, after=None, before=reference.source_sequence
+                        )
+                        if earlier is not None:
+                            return earlier[0], _QUESTION_DECISIONS[earlier[1]]
+                        decision = "dismiss"
                 elif record.event.type is EventType.SESSION_FAILED:
                     if abandonment_settles(payload, reference):
                         decision = "dismiss"
                 elif (
-                    item.kind == "question"
-                    and payload.get("input_id") == reference.action_id
-                    and payload.get("interruption_type") == _INTERRUPTION_TYPE_USER_INPUT_REQUIRED
-                ) or (
                     item.kind == "recovery"
                     and payload.get("tool_round_id") == reference.round_id
                     and payload.get("tool_call_id") == reference.tool_call_id
@@ -1426,6 +1444,20 @@ def inbox_operations(
             if len(records) < _CLAIM_SCAN_PAGE:
                 break
             after = records[-1].sequence
+        if item.kind == "question":
+            receipt = await session_store.load_runtime_publication_receipt(
+                item.session.id, f"user-input-close:{reference.action_id}"
+            )
+            if (
+                receipt is not None
+                and receipt.kind == "user-input-close"
+                and receipt.intent.get("input_id") == reference.action_id
+            ):
+                earlier = await user_input_decision_record(
+                    session_store, reference, after=None, before=reference.source_sequence
+                )
+                if earlier is not None:
+                    return earlier[0], _QUESTION_DECISIONS[earlier[1]]
         return None
 
     async def claimed_settlement(item: _SessionItem) -> InboxSettlement | None:
@@ -2319,7 +2351,7 @@ def inbox_operations(
         state = await session_item_state(replace(item, pending=None))
         settled = state.settlement
         if settled is None or settled.decision != "dismiss":
-            if item.pending is None:
+            if item.pending is None or settled is not None:
                 raise _state_conflict(state)
             current = await resolve_session_item(
                 _SessionLocator(

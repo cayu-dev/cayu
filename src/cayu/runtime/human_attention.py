@@ -27,6 +27,7 @@ from cayu.approvals.user_input import (
     UserInputSupersessionIntent,
 )
 from cayu.events import Event
+from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_USER_INPUT_REQUIRED
 from cayu.sessions.event_queries import EventQuery, EventRecord
 from cayu.sessions.pending_action_contracts import PendingActionQuery, PendingActionRecord
 from cayu.sessions.records import PendingActionKind
@@ -35,10 +36,15 @@ from cayu.tools.base import ToolResult
 
 AttentionKind = Literal["user_input", "tool_approval", "manual_recovery"]
 AttentionState = Literal["active", "resolved", "cancelled", "superseded", "expired", "unavailable"]
+UserInputDecision = Literal["answered", "expired"]
 
 _DECIDED: dict[ApprovalDecision, AttentionState] = {
     "approved": "resolved",
     "denied": "cancelled",
+    "expired": "expired",
+}
+_USER_INPUT_STATES: dict[UserInputDecision, AttentionState] = {
+    "answered": "resolved",
     "expired": "expired",
 }
 
@@ -199,7 +205,15 @@ async def _terminal_state(
             and receipt.kind == "user-input-close"
             and receipt.intent.get("input_id") == ref.action_id
         ):
-            return "resolved", "durable_closure"
+            decided = await user_input_decision_record(
+                store, ref, after=ref.source_sequence, before=None
+            ) or await user_input_decision_record(
+                store, ref, after=None, before=ref.source_sequence
+            )
+            state: AttentionState = (
+                "resolved" if decided is None else _USER_INPUT_STATES[decided[1]]
+            )
+            return state, "durable_closure"
         events = await store.load_user_input_supersession_events(ref.session_id, ref.action_id)
         if len(events) == 1:
             intent = UserInputSupersessionIntent.model_validate(
@@ -301,6 +315,33 @@ async def approval_decision_record(
     return None
 
 
+def recorded_user_input_decision(event: Event, input_id: str) -> UserInputDecision | None:
+    """The decision ``event`` records about ``input_id``'s question, or ``None``."""
+
+    if event.type != EventType.SESSION_RESUMED:
+        return None
+    payload = event.payload
+    if payload.get("input_id") != input_id:
+        return None
+    if payload.get("interruption_type") not in (None, _INTERRUPTION_TYPE_USER_INPUT_REQUIRED):
+        return None
+    return "expired" if payload.get("expired") is True else "answered"
+
+
+async def user_input_decision_record(
+    store: SessionStore, ref: HumanAttentionReference, *, after: int | None, before: int | None
+) -> tuple[EventRecord, UserInputDecision] | None:
+    """The first event between ``after`` and ``before`` that decides ``ref``'s question."""
+
+    async for row in _events(
+        store, ref.session_id, (EventType.SESSION_RESUMED,), after=after, before=before
+    ):
+        decision = recorded_user_input_decision(row.event, ref.action_id)
+        if decision is not None:
+            return row, decision
+    return None
+
+
 async def _events(
     store: SessionStore,
     session_id: str,
@@ -375,14 +416,10 @@ async def _answered_before(
 
     if ref.kind != "user_input":
         return None
-    async for row in _events(
-        store, ref.session_id, (EventType.SESSION_RESUMED,), after=None, before=close_sequence
-    ):
-        event = row.event
-        if event.payload.get("input_id") == ref.action_id:
-            expired = event.payload.get("expired") is True
-            return "expired" if expired else "resolved", "durable_closure"
-    return None
+    decided = await user_input_decision_record(store, ref, after=None, before=close_sequence)
+    if decided is None:
+        return None
+    return _USER_INPUT_STATES[decided[1]], "durable_closure"
 
 
 def manual_recovery_settlement(event: Event) -> Literal["resolved", "cancelled"] | None:
