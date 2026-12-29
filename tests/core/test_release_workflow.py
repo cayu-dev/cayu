@@ -557,14 +557,40 @@ def test_main_pushes_run_all_retained_gates() -> None:
     assert "main_push=" not in scope
 
 
+def test_only_the_first_attempt_on_main_may_reuse_a_pull_request_result() -> None:
+    workflow = _CI_WORKFLOW.read_text()
+    scope = _job_block(workflow, "verification-scope")
+    record, find = scope.split("id: same-tree\n")
+    assert (
+        "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        " && github.run_attempt == 1\n"
+    ) in find
+    assert "ci_same_tree.py find" in find and "ci_same_tree.py find" not in record
+    # A pull request run must not fail, and main must not skip, when the record is missing.
+    assert scope.count("continue-on-error: true") == 4
+    assert "same_tree: ${{ steps.same-tree.outputs.same_tree }}" in scope
+    # The jobs whose pull request run is narrower than main's never use it.
+    assert workflow.count("needs.verification-scope.outputs.same_tree") == 1
+    assert "outputs.same_tree" in _job_block(workflow, "python-tests")
+
+
 def test_draft_prs_skip_every_independent_worker_before_allocation() -> None:
     workflow = _CI_WORKFLOW.read_text()
     draft_guard = "    if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
-    for name in ("verification-scope", "static", "python-tests", "package-build"):
+    tests_guard = (
+        "    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
+        " && needs.verification-scope.outputs.same_tree != 'true'"
+    )
+    for name, guard in (
+        ("verification-scope", draft_guard),
+        ("static", draft_guard),
+        ("python-tests", tests_guard),
+        ("package-build", draft_guard),
+    ):
         block = _job_block(workflow, name)
-        assert draft_guard in block
+        assert f"{guard}\n" in block
         start = block.index("runs-on:") if "runs-on:" in block else block.index("uses:")
-        assert block.index(draft_guard) < start
+        assert block.index(guard) < start
     for name in ("sqlite-cancellation", "fault-injection", "docker-coding", "dashboard"):
         assert "needs: verification-scope" in _job_block(workflow, name)
     assert "needs: [verification-scope, package-build]" in _job_block(workflow, "package")

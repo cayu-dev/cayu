@@ -43,6 +43,10 @@ SQLite store set, and the path selector compares the commits the push added. A r
 in progress finishes when a newer push arrives, and only the newest waiting push runs
 after it, so a burst of merges is verified on its first commit and on its newest one.
 Main shards use dedicated workers, never the shared PR workers.
+When a pull request run already passed on exactly the files a merge brings to `main`, the
+first run of that push skips the Python test jobs and still runs every other gate. A run
+that cannot prove it, and "Re-run all jobs", test everything
+(`scripts/ci_same_tree.py`).
 Maintainers can run `ci.yml` manually against a selected branch or tag from the Actions UI or
 with `gh workflow run ci.yml --ref <branch-or-tag>`. Manual runs validate without
 publishing. `v*` tag pushes retain release validation and gated publishing.

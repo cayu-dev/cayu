@@ -32,7 +32,12 @@ jobs:
     name: Verification scope
     runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
     timeout-minutes: 2
+    permissions:
+      contents: read
+      # Reads the pull request run that tested the files a push to main brings.
+      actions: read
     outputs:
+      same_tree: ${{ steps.same-tree.outputs.same_tree }}
       release_candidate: ${{ steps.scope.outputs.release_candidate }}
       dashboard: ${{ steps.scope.outputs.dashboard }}
       release_artifacts: ${{ steps.scope.outputs.release_artifacts }}
@@ -50,6 +55,38 @@ jobs:
           # every test job waits for it.
           filter: blob:none
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # scripts/ci_same_tree.py says what these prove. If one of them fails, main
+      # finds no record and runs every test.
+      - name: Name the tree this pull request run tests
+        id: tested-tree
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_same_tree.py record --file "$RUNNER_TEMP/tested-tree"
+      - name: Record the tested tree
+        if: steps.tested-tree.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.tested-tree.outputs.artifact }}
+          path: ${{ runner.temp }}/tested-tree
+          overwrite: true
+          retention-days: 14
+      - name: Check out the tree lookup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          sparse-checkout: scripts
+      # Rerunning all jobs of a main run tests everything.
+      - name: Look for a pull request run that tested these files
+        id: same-tree
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_same_tree.py find
       - name: Select retained high-value verification
         id: scope
         env:
@@ -58,7 +95,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          # Every main push verifies all gates, including the pushes whose
+          # Every main push selects all gates, including the pushes whose
           # waiting runs this one replaced. This also covers rewritten history.
           echo "release_candidate=$PRIVATE_RELEASE_PR" >> "$GITHUB_OUTPUT"
           if test "$EVENT_NAME" != "pull_request" || test "$PRIVATE_RELEASE_PR" = "true"; then
@@ -89,7 +126,8 @@ jobs:
 
   python-tests:
     needs: verification-scope
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # On main, skipped when a pull request run already passed them on the same files.
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.verification-scope.outputs.same_tree != 'true'
     name: Python tests
     uses: ./.github/workflows/python-tests.yml
     with:
