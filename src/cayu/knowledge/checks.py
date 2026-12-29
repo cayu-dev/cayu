@@ -3369,7 +3369,7 @@ async def _correction_route(
     if reviewed or repeats_own_correction(entry, check.id, correction):
         return "propose", None
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
-    proposed = await knowledge_correction_proposed(knowledge, ref, verdict.reason)
+    proposed = await knowledge_correction_proposed(knowledge, entry, verdict.reason)
     if proposed is not False:
         # A person has it or decided it, or that can't be told: writing nothing more leaves
         # it with them, and a proposal that exists isn't written twice.

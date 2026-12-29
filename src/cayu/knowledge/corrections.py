@@ -11,7 +11,9 @@ A proposal is one entry per flagged revision and reason: its id comes from the e
 the revision and the reason (:func:`knowledge_correction_id`), so the same finding again,
 at use, on the next pass or in another session, finds it there and writes nothing. That
 holds whatever became of it: a dropped proposal is archived under the same id, so the
-same correction is never proposed again for that revision and reason. Its metadata
+same correction is never proposed again for that revision and reason. An entry created
+again under the ID of one that was deleted for good is asked about on its own
+(:func:`find_knowledge_correction`). Its metadata
 (:data:`KNOWLEDGE_CORRECTION_METADATA_KEY`) says which revision it corrects, for which
 reason, which check proposed it and the check's evidence.
 
@@ -49,7 +51,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -171,9 +173,89 @@ def _proposal_id(kind: str, ref: KnowledgeRevisionRef, what: str) -> str:
 
 def knowledge_correction_id(ref: KnowledgeRevisionRef, reason: str) -> str:
     """The id of the correction proposed for ``ref`` for ``reason``: one per revision and
-    reason, whoever finds it. The hash is cut as the store's other derived entry ids are."""
+    reason, whoever finds it. The hash is cut as the store's other derived entry ids are.
+
+    An entry created again under the ID of one that was deleted for good has the same
+    revisions. When this id holds a proposal for the earlier entry, the new one's is written
+    under an id of its own, so look a proposal up with :func:`find_knowledge_correction`."""
 
     return _proposal_id("correction", ref, reason)
+
+
+def _recreated_correction_id(ref: KnowledgeRevisionRef, reason: str, revision_sha256: str) -> str:
+    """The id of the same correction where the usual one holds an earlier entry's."""
+
+    material = json.dumps([reason, revision_sha256], ensure_ascii=False, separators=(",", ":"))
+    return _proposal_id("correction of an entry created again", ref, material)
+
+
+def recreated_correction_id(entry: KnowledgeEntry, reason: str) -> str:
+    """The other id that a correction of ``entry``'s revision may have
+    (:func:`find_knowledge_correction`)."""
+
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    return _recreated_correction_id(ref, reason, knowledge_revision_sha256(entry))
+
+
+def _made_for(proposal: object, entry: KnowledgeEntry) -> bool | None:
+    """Whether ``proposal`` was made for ``entry``'s very revision; ``False`` for one of
+    another entry that had its ID and revision number before, and for no proposal of it.
+    ``None`` for one without the digest, which doesn't tell."""
+
+    target = knowledge_correction_target(proposal) if isinstance(proposal, KnowledgeEntry) else None
+    if target is None or target[0] != KnowledgeRevisionRef(
+        entry_id=entry.id, revision=entry.revision
+    ):
+        return False
+    assert isinstance(proposal, KnowledgeEntry)
+    digest = proposed_revision_sha256(proposal)
+    return None if digest is None else digest == knowledge_revision_sha256(entry)
+
+
+def correction_among(
+    entries: Mapping[str, KnowledgeEntry | None], ref: KnowledgeRevisionRef, reason: str
+) -> tuple[KnowledgeEntry | None, str | None]:
+    """The correction of ``ref`` for ``reason`` in ``entries``, read before and by ID, and
+    the id still to be read before that is settled, if there is one. Where they don't have
+    ``ref``'s own entry, nothing tells a correction of an earlier one from its own."""
+
+    usual, entry = entries.get(knowledge_correction_id(ref, reason)), entries.get(ref.entry_id)
+    if entry is None or entry.revision != ref.revision:
+        return usual, None
+    made = _made_for(usual, entry)
+    if made:
+        return usual, None
+    own_id = recreated_correction_id(entry, reason)
+    own = entries.get(own_id)
+    if own is None and made is None:
+        own = usual
+    return own, None if own_id in entries else own_id
+
+
+async def find_knowledge_correction(
+    read: Callable[[str], Awaitable[Any]], entry: KnowledgeEntry, reason: str
+) -> tuple[str, KnowledgeEntry | None]:
+    """The correction proposed for ``entry``'s revision for ``reason``, as ``read`` finds it,
+    and its id; without one, the id to propose it under.
+
+    It is under the usual id (:func:`knowledge_correction_id`), or, if that one held a
+    proposal of an earlier entry with the same ID when it was written, under one that also
+    names the entry's digest. Both are looked at, whatever became of the earlier entry's
+    proposal since: a second read, unless the usual id holds ``entry``'s own."""
+
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    usual_id = knowledge_correction_id(ref, reason)
+    usual = await read(usual_id)
+    made = _made_for(usual, entry)
+    if made:
+        return usual_id, usual
+    own_id = recreated_correction_id(entry, reason)
+    own = await read(own_id)
+    if isinstance(own, KnowledgeEntry):
+        return own_id, own
+    if made is None:
+        return usual_id, usual
+    return (own_id if isinstance(usual, KnowledgeEntry) else usual_id), None
 
 
 def proposed_edit_id(ref: KnowledgeRevisionRef, edit_sha256: str) -> str:
@@ -220,10 +302,14 @@ def knowledge_correction_target(entry: KnowledgeEntry) -> tuple[KnowledgeRevisio
     except ValueError:
         return None
     if recorded.get("proposed_by") == "application":
-        expected = proposed_edit_id(ref, str(recorded.get("edit_sha256")))
+        expected = {proposed_edit_id(ref, str(recorded.get("edit_sha256")))}
     else:
-        expected = knowledge_correction_id(ref, reason)
-    if expected != entry.id:
+        digest = str(recorded.get(_REVISION_SHA256))
+        expected = {
+            knowledge_correction_id(ref, reason),
+            _recreated_correction_id(ref, reason, digest),
+        }
+    if entry.id not in expected:
         return None
     return ref, reason
 
@@ -327,6 +413,7 @@ def _build(
     audience: str | None = None,
     change: str | None = None,
     support: ChangeEvidence | None = None,
+    proposal_id: str | None = None,
 ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
     from cayu.knowledge._change_evidence import with_rating
 
@@ -334,7 +421,7 @@ def _build(
     proposal, chunks = build_revision_proposal(
         entry,
         correction,
-        proposal_id=knowledge_correction_id(ref, reason),
+        proposal_id=proposal_id or knowledge_correction_id(ref, reason),
         created_by=f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
         created_by_type=author.actor_type,
         reason=reason,
@@ -659,7 +746,7 @@ async def _propose(
     change: str | None = None,
     support: ChangeEvidence | None = None,
 ) -> bool:
-    try:
+    async def write(proposal_id: str) -> bool:
         proposal, chunks = _build(
             entry,
             correction,
@@ -671,12 +758,31 @@ async def _propose(
             audience=audience,
             change=change,
             support=support,
+            proposal_id=proposal_id,
         )
-        # Written now, or proposed before for this revision and reason: one waits, or was
-        # kept or dropped.
-        await write_revision_proposal(
+        return await write_revision_proposal(
             knowledge, entry, proposal, chunks, () if support is None else support.rows
         )
+
+    async def look() -> tuple[str, KnowledgeEntry | None]:
+        ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+        if (read := _reviewer_read(knowledge)) is not None:
+            try:
+                return await find_knowledge_correction(read, entry, reason)
+            except Exception as error:
+                _unknown_proposal(ref, error)
+        return knowledge_correction_id(ref, reason), None
+
+    try:
+        # Looked up first: an archived proposal is out of the finder's own scope, which
+        # refuses a write over it without saying whose it is.
+        proposal_id, found = await look()
+        if found is None and not await write(proposal_id):
+            # Another finder wrote there meanwhile: this very correction, or an earlier
+            # entry's, and then this one goes elsewhere.
+            other_id, found = await look()
+            if found is None and other_id != proposal_id:
+                await write(other_id)
     except Exception as error:
         # Out of the finder's scope (one that admits no pending entries), a store that
         # requires a basis the correction and the revision lack, a text too long for an
@@ -1145,25 +1251,32 @@ async def applied_knowledge_correction(
 
 
 async def knowledge_correction_proposed(
-    knowledge: Any, ref: KnowledgeRevisionRef, reason: str
+    knowledge: Any, entry: KnowledgeEntry, reason: str
 ) -> bool | None:
-    """Whether a correction was proposed for ``ref`` and ``reason``, whatever became of it
-    (waiting, kept or dropped), read as a reviewer of the finder's scope reads it: that
-    scope plus its archived entries (``knowledge_review_scope``), so a person's drop is
-    seen by a finder whose own scope admits no archived entries.
+    """Whether a correction of ``entry``'s revision was proposed for ``reason``, whatever
+    became of it (waiting, kept or dropped), read as a reviewer of the finder's scope reads
+    it: that scope plus its archived entries (``knowledge_review_scope``), so a person's
+    drop is seen by a finder whose own scope admits no archived entries.
 
     ``None`` when that can't be told: ``knowledge`` has no review read, the review scope
     admits no pending entries (a waiting proposal would be out of sight), or the read
     failed. A caller then treats the correction as one a person may have.
     """
 
-    return await revision_proposed(knowledge, knowledge_correction_id(ref, reason), ref)
+    read = _reviewer_read(knowledge)
+    if read is None:
+        return None
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    try:
+        _, found = await find_knowledge_correction(read, entry, reason)
+    except Exception as error:
+        return _unknown_proposal(ref, error)
+    return _proposes(found, ref)
 
 
-async def revision_proposed(
-    knowledge: Any, proposal_id: str, ref: KnowledgeRevisionRef
-) -> bool | None:
-    """:func:`knowledge_correction_proposed` for the proposal ``proposal_id`` of ``ref``."""
+def _reviewer_read(knowledge: Any) -> Callable[[str], Awaitable[Any]] | None:
+    """How a reviewer of ``knowledge``'s scope reads an entry, archived ones too; ``None``
+    when it has no such read or the scope admits no pending entries."""
 
     from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_review_scope
 
@@ -1174,28 +1287,56 @@ async def revision_proposed(
         return None
     if KnowledgeStatus.PENDING not in knowledge_review_scope(scope).allowed_statuses:
         return None
-    try:
-        found = await read(proposal_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception as error:
-        _LOG.info(
-            "What was proposed for %s@%d couldn't be read: %s",
-            ref.entry_id,
-            ref.revision,
-            type(error).__name__,
-        )
-        return None
+    return read
+
+
+def _unknown_proposal(ref: KnowledgeRevisionRef, error: Exception) -> None:
+    _LOG.info(
+        "What was proposed for %s@%d couldn't be read: %s",
+        ref.entry_id,
+        ref.revision,
+        type(error).__name__,
+    )
+
+
+def _proposes(found: Any, ref: KnowledgeRevisionRef) -> bool:
     target = knowledge_correction_target(found) if isinstance(found, KnowledgeEntry) else None
     return target is not None and target[0] == ref
+
+
+async def revision_proposed(
+    knowledge: Any, proposal_id: str, ref: KnowledgeRevisionRef
+) -> bool | None:
+    """:func:`knowledge_correction_proposed` for the edit ``proposal_id`` of ``ref``."""
+
+    read = _reviewer_read(knowledge)
+    if read is None:
+        return None
+    try:
+        return _proposes(await read(proposal_id), ref)
+    except Exception as error:
+        return _unknown_proposal(ref, error)
+
+
+async def reviewed_entry(knowledge: Any, entry_id: str) -> KnowledgeEntry | None:
+    """``entry_id`` as a reviewer of this scope reads it, archived too, or ``None`` when it
+    can't be read. Then a change is only proposed: ``settle_model_knowledge_correction``
+    makes none at once unless it can tell that nobody decided on it before."""
+
+    try:
+        found = await knowledge.get_review_entry(entry_id)
+    except Exception as error:
+        _LOG.info("%r couldn't be read as its reviewer: %s", entry_id, type(error).__name__)
+        return None
+    return found if isinstance(found, KnowledgeEntry) else None
 
 
 def pending_knowledge_correction(
     found: Any, ref: KnowledgeRevisionRef, reason: str
 ) -> KnowledgeEntry | None:
-    """``found``, what the reader's scope has under ``knowledge_correction_id(ref, reason)``,
-    if it is that correction and waits for review; ``None`` when there is none, it was kept
-    or dropped, or the reader can't see it."""
+    """``found``, the correction the reader's scope has (:func:`correction_among`), if it
+    waits for review; ``None`` when there is none, it was kept or dropped, or the reader
+    can't see it."""
 
     if not isinstance(found, KnowledgeEntry) or found.status is not KnowledgeStatus.PENDING:
         return None
@@ -1250,9 +1391,8 @@ async def settle_model_knowledge_correction(
         raise ValueError("A model's correction needs a model's author.")
     if correction.text == entry.text and correction.title in (None, entry.title):
         return "unchanged"
-    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     found: dict[str, Any] = {"reason": reason, "check_id": tool, "evidence": evidence, "at": at}
-    proposed = await knowledge_correction_proposed(knowledge, ref, reason)
+    proposed = await knowledge_correction_proposed(knowledge, entry, reason)
     if proposed is True:
         # One was proposed for this revision before: it waits, or a person decided it.
         return "already_proposed"
@@ -1316,6 +1456,7 @@ __all__ = [
     "apply_knowledge_correction",
     "build_knowledge_correction",
     "decide_knowledge_correction",
+    "find_knowledge_correction",
     "knowledge_correction_applied",
     "knowledge_correction_audience",
     "knowledge_correction_id",

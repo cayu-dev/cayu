@@ -37,7 +37,7 @@ from cayu.knowledge.corrections import (
     knowledge_correction_proposed,
 )
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeEvidence, KnowledgeRevisionRef
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeEvidence
 
 if TYPE_CHECKING:
     from cayu.knowledge.activation_contracts import KnowledgeGovernanceConfig
@@ -71,8 +71,7 @@ async def settle_model_knowledge_retirement(
     from cayu.knowledge.checks import KnowledgeCorrection
 
     author = _require_author(author)
-    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
-    proposed = await knowledge_correction_proposed(knowledge, ref, KNOWLEDGE_RETIREMENT)
+    proposed = await knowledge_correction_proposed(knowledge, entry, KNOWLEDGE_RETIREMENT)
     if proposed is True:
         # One was proposed for this revision before: it waits, or a person decided it.
         return "already_proposed"

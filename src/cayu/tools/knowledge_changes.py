@@ -21,7 +21,6 @@ changes nothing more and answers the same.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -55,10 +54,11 @@ from cayu.knowledge.corrections import (
     KNOWLEDGE_RETIREMENT,
     KNOWLEDGE_REVISION,
     ModelCorrectionOutcome,
+    find_knowledge_correction,
     knowledge_correction_applied,
-    knowledge_correction_id,
     model_correction_author,
     rests_on_what_was_given,
+    reviewed_entry,
     settle_model_knowledge_correction,
 )
 from cayu.knowledge.evidence_confidence import (
@@ -78,6 +78,7 @@ from cayu.knowledge.records import (
     KnowledgeEntry,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    knowledge_revision_sha256,
 )
 from cayu.tools._cited_evidence import (
     CITED_SOURCE_SCHEMA,
@@ -161,21 +162,6 @@ _ENTRY_PROPERTIES: dict[str, Any] = {
         ),
     },
 }
-
-
-async def _reviewed(store: Any, entry_id: str) -> KnowledgeEntry | None:
-    """``entry_id`` as a reviewer of this scope reads it, archived too, or ``None`` when it
-    can't be read. Then a change is only proposed: ``settle_model_knowledge_correction``
-    makes none at once unless it can tell that nobody decided on it before."""
-
-    try:
-        found = await store.get_review_entry(entry_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception as error:
-        _LOG.info("%r couldn't be read as its reviewer: %s", entry_id, type(error).__name__)
-        return None
-    return found if isinstance(found, KnowledgeEntry) else None
 
 
 class _ChangeKnowledgeTool(Tool):
@@ -328,7 +314,9 @@ class _ChangeKnowledgeTool(Tool):
             basis=basis,
             session_id=ctx.session_id,
         )
-        proposal_id = knowledge_correction_id(ref, self._change)
+        proposal_id, before = await find_knowledge_correction(
+            lambda entry_id: reviewed_entry(store, entry_id), entry, self._change
+        )
         binding = current_knowledge_checks()
         flags = (
             []
@@ -343,7 +331,7 @@ class _ChangeKnowledgeTool(Tool):
                 store, entry, cited_evidence(cited, dated), carry=self._carries
             )
             earlier = await self._proposed_before(
-                store, proposal_id, correction, entry, support, requested
+                store, before, correction, entry, support, requested
             )
             if earlier is None:
                 support = await self._rated(store, entry, support, cited, requested)
@@ -433,7 +421,7 @@ class _ChangeKnowledgeTool(Tool):
     async def _proposed_before(
         self,
         store: Any,
-        proposal_id: str,
+        found: KnowledgeEntry | None,
         correction: KnowledgeCorrection,
         entry: KnowledgeEntry,
         support: ChangeEvidence,
@@ -442,7 +430,6 @@ class _ChangeKnowledgeTool(Tool):
         """What this revision's earlier proposal by this tool means for this call: the same
         one still waiting (``proposed``), another, or one a person turned down."""
 
-        found = await _reviewed(store, proposal_id)
         if found is None:
             return None
         if found.status is KnowledgeStatus.ARCHIVED:
@@ -845,7 +832,7 @@ class RetireKnowledgeTool(_ChangeKnowledgeTool):
     ) -> bool:
         from cayu.storage._knowledge_rejection import ARCHIVE_METADATA_KEY
 
-        found = await _reviewed(store, ref.entry_id)
+        found = await reviewed_entry(store, ref.entry_id)
         if (
             found is None
             or found.status is not KnowledgeStatus.ARCHIVED
@@ -897,11 +884,14 @@ class RetireKnowledgeTool(_ChangeKnowledgeTool):
         from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
         raw, scope = store.knowledge_check_identity()
-        material = json.dumps([entry.id, entry.revision], ensure_ascii=False)
+        # The digest too: an entry created again under this ID is retired on its own.
+        digest = knowledge_revision_sha256(entry)
+        material = json.dumps([entry.id, entry.revision, digest], ensure_ascii=False)
         try:
             await KnowledgeReviewWorkflow(raw, access_scope=scope).archive_reviewed(
                 entry.id,
                 expected_revision=entry.revision,
+                expected_sha256=digest,
                 operation_id="retire_knowledge_"
                 + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32],
                 reviewer_identity=ctx.agent_name or self._policy.default_created_by,

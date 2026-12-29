@@ -78,12 +78,12 @@ from cayu.knowledge.checks import (
     current_knowledge_checks,
 )
 from cayu.knowledge.corrections import (
+    correction_among,
     knowledge_correction_applied,
     knowledge_correction_audience,
     knowledge_correction_id,
-    knowledge_correction_target,
     pending_knowledge_correction,
-    proposed_revision_sha256,
+    recreated_correction_id,
 )
 from cayu.knowledge.flags import (
     KnowledgeFlag,
@@ -97,7 +97,6 @@ from cayu.knowledge.records import (
     KnowledgeEntry,
     KnowledgeRevisionRef,
     KnowledgeStatus,
-    knowledge_revision_sha256,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import NoticeStore
@@ -719,7 +718,9 @@ async def _last_look(
     When the use waited for nothing (:func:`_look_again`), what the checks read is the last
     look: only entries they didn't read, and flagged ones with their corrections, since the
     two are compared, are read now. Otherwise all of it is read again, the flags first, so
-    an entry is never older than its flag. The entries are one ``get_entries`` either way.
+    an entry is never older than its flag. The entries are one ``get_entries`` either way,
+    with both ids a correction can have; one more only where the entry that names the
+    second wasn't read before, or is another one by now.
     """
 
     until = asyncio.get_running_loop().time() + timeout_seconds
@@ -735,10 +736,20 @@ async def _last_look(
         for ref in wanted
         if again or wrong.get(ref) or ref.entry_id not in facts.entries
     ]
-    ids += [knowledge_correction_id(ref, reason) for ref in wrong for reason in wrong[ref]]
+    corrected = [(ref, reason) for ref in wrong for reason in wrong[ref]]
+    ids += [knowledge_correction_id(ref, reason) for ref, reason in corrected]
+    ids += [
+        recreated_correction_id(entry, reason)
+        for ref, reason in corrected
+        if (entry := facts.entries.get(ref.entry_id)) is not None and entry.revision == ref.revision
+    ]
     if ids:
         async with _on_its_own("entries", until), facts.reading(ids) as found:
             found.update(await current_knowledge_entries(knowledge, ids))
+    unread = {correction_among(facts.entries, ref, reason)[1] for ref, reason in corrected}
+    if more := sorted(entry_id for entry_id in unread if entry_id and entry_id not in ids):
+        async with _on_its_own("corrections", until), facts.reading(more) as found:
+            found.update(await current_knowledge_entries(knowledge, more))
 
 
 @contextlib.asynccontextmanager
@@ -848,7 +859,7 @@ def _stand_in(
     (``wrong="withhold"``) every such revision is withheld; otherwise only one with a
     correction waiting for review, the correction shown in its place. A correction of an
     entry that was deleted for good and created again under its ID says nothing of the new
-    one, whose text is shown.
+    one, which has its own correction or shows its text.
     """
 
     current = entries.get(ref.entry_id)
@@ -872,9 +883,9 @@ def _stand_in(
         return None
     for reason in sorted(flags):
         proposal = pending_knowledge_correction(
-            entries.get(knowledge_correction_id(ref, reason)), ref, reason
+            correction_among(entries, ref, reason)[0], ref, reason
         )
-        if proposal is not None and not _of_an_earlier_entry(proposal, current):
+        if proposal is not None:
             return KnowledgeWrongNote(
                 title=flags[reason].title,
                 correction=proposal.text,
@@ -882,19 +893,6 @@ def _stand_in(
                 proposal_revision=proposal.revision,
             ), proposal
     return None
-
-
-def _of_an_earlier_entry(proposal: KnowledgeEntry, current: KnowledgeEntry | None) -> bool:
-    """Whether ``proposal`` was made for another entry than ``current``, one that had its ID
-    and the revision it corrects before."""
-
-    target = knowledge_correction_target(proposal)
-    return (
-        current is not None
-        and target is not None
-        and current.revision == target[0].revision
-        and proposed_revision_sha256(proposal) not in (None, knowledge_revision_sha256(current))
-    )
 
 
 async def _for_audience(

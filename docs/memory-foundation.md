@@ -2208,7 +2208,11 @@ published with the reviewer's notes is refused before the decision is recorded.
 
 One proposal per revision and reason: its id comes from the entry, the revision and the
 flag's reason (`knowledge_correction_id`), so finding the same thing again, at use, on the
-next pass, in another session or in two at once, writes nothing more. A recheck after a
+next pass, in another session or in two at once, writes nothing more. An entry created again
+under the ID of one that was deleted for good has the same revision numbers. When that id
+already holds a proposal for the earlier entry, the new one's proposal gets an id of its own,
+and the earlier one can only be dropped. `find_knowledge_correction` looks at both ids and
+returns the proposal made for the very entry you pass, also after the earlier one is gone. A recheck after a
 change (`recheck_knowledge_on_change`) proposes the same way as the scheduled pass. A person's "still
 correct" on the flag stands: nothing is proposed against it.
 
@@ -3694,7 +3698,7 @@ personal details out of the reason. The tool then:
   counts calls of the tool's own name, so a second instance registered under another name
   has its own count; and it is per session, so many sessions together can raise more;
 - proposes `corrected_text` as [a check's correction](#checking-knowledge-against-what-it-rests-on)
-  is proposed: a pending entry with the id `knowledge_correction_id(ref, reason)`, linked to
+  is proposed: a pending entry, usually with the id `knowledge_correction_id(ref, reason)`, linked to
   the flagged revision, kept with `cayu knowledge keep` as an edit of the entry. The model
   wrote it, so it is created by a model (`created_by_type` `model`) under the name
   `knowledge-check:flag_knowledge`, and records `proposed_by: model`, the session and the

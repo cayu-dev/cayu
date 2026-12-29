@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
+    find_knowledge_correction,
     knowledge_correction_applied,
     knowledge_correction_id,
     knowledge_correction_target,
@@ -401,18 +402,29 @@ def _correction_state(proposal: KnowledgeEntry) -> str | None:
     return "kept" if applied else "dropped"
 
 
-async def _proposed_correction(load: EntryLoader, flag: KnowledgeFlag) -> dict[str, Any] | None:
+async def _proposed_correction(
+    load: EntryLoader, flag: KnowledgeFlag, flagged: KnowledgeEntry | None
+) -> dict[str, Any] | None:
     """The correction a check proposed for the flagged revision, if the reader can see one:
     its entry id, to review it by, and whether it waits (``pending``), was ``kept`` or was
     ``dropped``. A correction a check published without review is ``applied``, with the
-    revision it became and the check that wrote it."""
+    revision it became and the check that wrote it. ``flagged`` is the flagged revision when
+    it was read: then a correction of an earlier entry with its ID isn't taken for its own.
+    Without it, what the next revision says of itself comes before a proposal."""
 
-    entry_id = knowledge_correction_id(flag.ref, flag.reason)
-    try:
-        proposal = await load(entry_id, None)
-    except PermissionError:
-        # Hidden or none: a loader may say either way.
-        proposal = None
+    async def read(entry_id: str) -> KnowledgeEntry | None:
+        try:
+            return await load(entry_id, None)
+        except PermissionError:
+            # Hidden or none: a loader may say either way.
+            return None
+
+    if flagged is None:
+        if (applied := await _applied_correction(load, flag)) is not None:
+            return applied
+        proposal = await read(knowledge_correction_id(flag.ref, flag.reason))
+    else:
+        _, proposal = await find_knowledge_correction(read, flagged, flag.reason)
     if proposal is None:
         return await _applied_correction(load, flag)
     if knowledge_correction_target(proposal) != (flag.ref, flag.reason):
@@ -478,6 +490,7 @@ async def knowledge_flag_detail(
         | (set() if current_revision is None else {current_revision})
     )
     views = []
+    read = {} if current is None else {current.revision: current}
     for number in revisions:
         if number == current_revision:
             views.append(_revision_view(number, current, current_revision, redact))
@@ -489,11 +502,13 @@ async def knowledge_flag_detail(
             found = await load(entry_id, number)
         except PermissionError:
             found = None
+        if found is not None:
+            read[number] = found
         views.append(_revision_view(number, found, current_revision, redact))
     rows = [
         {
             **knowledge_flag_row(flag, current, redact=redact, checks=checks),
-            "correction": await _proposed_correction(load, flag),
+            "correction": await _proposed_correction(load, flag, read.get(flag.ref.revision)),
         }
         for flag in flags
     ]

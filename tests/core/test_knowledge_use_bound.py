@@ -214,7 +214,8 @@ async def test_a_later_revision_of_any_kind_beats_a_proposal() -> None:
     assert ref not in after.wrong and after.flags_for(ref)
 
 
-async def test_all_is_read_at_once_however_many_there_are() -> None:
+@pytest.mark.parametrize("every", [_KINDS, ["waiting"]], ids=["of every kind", "waiting"])
+async def test_all_is_read_at_once_however_many_there_are(every) -> None:
     class Counting(InMemoryKnowledgeStore):
         reads: ClassVar[list[str]] = []
 
@@ -226,12 +227,18 @@ async def test_all_is_read_at_once_however_many_there_are() -> None:
             self.reads.append("all")
             return await super().get_entries(*args, **kwargs)
 
-    kinds = [_KINDS[place % len(_KINDS)] for place in range(2 * _BOUND)]
+    kinds = [every[place % len(every)] for place in range(2 * _BOUND)]
     store, notices, refs = await _recalled(kinds, store=Counting())
     Counting.reads.clear()
     notes = await _notes(store, notices, refs, at_use=False)
-    assert len(notes.wrong) == _BOUND
-    assert Counting.reads == ["all"]
+    if every is _KINDS:
+        assert len(notes.wrong) == _BOUND
+        # A flagged entry without a correction under the usual id can have one under the id
+        # that its digest names, and no check read the entry before. One read for all of them.
+        assert Counting.reads == ["all", "all"]
+    else:
+        assert len(notes.wrong) == len(kinds)
+        assert Counting.reads == ["all"]
 
 
 # What another process does to an entry after the checks looked at it, and before what is

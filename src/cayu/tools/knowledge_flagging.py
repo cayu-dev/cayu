@@ -32,9 +32,10 @@ from cayu.knowledge.access import knowledge_not_admitted
 from cayu.knowledge.checks import KnowledgeCorrection, current_knowledge_checks
 from cayu.knowledge.corrections import (
     ModelCorrectionOutcome,
-    knowledge_correction_id,
+    find_knowledge_correction,
     knowledge_correction_target,
     model_correction_author,
+    reviewed_entry,
     settle_model_knowledge_correction,
 )
 from cayu.knowledge.flags import (
@@ -395,6 +396,11 @@ class FlagKnowledgeTool(Tool):
                 author=model_correction_author(ctx.agent_name or "model"),
                 title=_FLAG_TITLES[source],
             )
+        proposal_id = None
+        if outcome in ("proposed", "already_proposed"):
+            proposal_id, _ = await find_knowledge_correction(
+                lambda entry_id: reviewed_entry(store, entry_id), entry, self._reason
+            )
         return _result(
             ref,
             self._reason,
@@ -403,7 +409,7 @@ class FlagKnowledgeTool(Tool):
             reason_text=reason,
             at=_now(ctx),
             person_confirmed=person_confirmed,
-            proposal_id=knowledge_correction_id(ref, self._reason),
+            proposal_id=proposal_id,
         )
 
 
@@ -453,7 +459,7 @@ def _result(
     flag: FlagState,
     correction: ModelCorrectionOutcome | None,
     *,
-    proposal_id: str,
+    proposal_id: str | None,
     reason_text: str,
     at: datetime,
     person_confirmed: bool,
@@ -477,7 +483,7 @@ def _result(
         "flag": flag,
         "person_confirmed": person_confirmed,
         "correction": correction,
-        "proposal_id": proposal_id if correction in ("proposed", "already_proposed") else None,
+        "proposal_id": proposal_id,
     }
     return ToolResult(content="\n".join(lines), structured=structured)
 
