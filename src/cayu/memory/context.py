@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
+from cayu._runtime_notes import begins_with_runtime_note
 from cayu._validation import (
     canonical_durable_json_bytes,
     copy_durable_record,
@@ -2897,11 +2898,14 @@ def _latest_user_message(messages: list[Message]) -> tuple[int, str, str, str | 
 
 
 def _message_text(message: Message, *, ignored_manifest: str | None = None) -> str:
-    return "\n".join(
-        part.text
+    texts = [
+        part
         for part in message.content
-        if type(part) is TextPart and part.text != ignored_manifest
-    ).strip()
+        if not (type(part) is TextPart and part.text == ignored_manifest)
+    ]
+    # A note of the runtime isn't what the user asks about.
+    said = texts[1:] if begins_with_runtime_note(texts) else texts
+    return "\n".join(part.text for part in said if type(part) is TextPart).strip()
 
 
 def _message_digest(message: Message, *, ignored_manifest: str | None = None) -> str:

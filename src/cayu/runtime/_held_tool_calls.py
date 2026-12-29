@@ -30,12 +30,13 @@ limits, and the taint labels the call was held for.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from enum import StrEnum
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from cayu._runtime_notes import with_runtime_note
 from cayu._validation import canonical_durable_json_bytes
 from cayu.approvals._recorded_decision import closed_approval_decision
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
@@ -44,7 +45,9 @@ from cayu.approvals.tools import ToolApprovalDecision
 from cayu.budgets.base import BudgetLimit, inherited_causal_budget_limits
 from cayu.deadlines import leave_enclosing_deadlines
 from cayu.events import Event, EventType
+from cayu.messages import Message, MessageRole
 from cayu.runtime._approval_support import pending_approval_expired
+from cayu.runtime._held_tool_call_outcomes import remember_told, tell_outcomes
 from cayu.runtime._held_tool_call_stop import (
     HELD_IN_KEY,
     REPLACES_KEY,
@@ -434,10 +437,55 @@ class HeldToolCalls:
     ) -> ToolPolicyResult:
         """What the model is told of a held call, once its proposal exists and was read.
 
+        This and ``settle_stopped`` are the only ways to a held call's answer. Both remember what
+        it leaves open before anyone can store it, so a later turn tells how the call ended.
+
         Safe to repeat: the ID is in the plan. An error of the store passes, so that the round
         can be continued; a proposal that can't be created makes the call an ordinary denial.
         """
 
+        told = await self._ask(
+            session,
+            registered_agent,
+            tool_call,
+            planned,
+            taint_labels=taint_labels,
+            budget_limits=budget_limits,
+        )
+        await remember_told(self._app.session_store, session.id, tool_call.name, told)
+        return told
+
+    async def ask(
+        self,
+        session: Session,
+        registered_agent: RegisteredAgentState,
+        tool_call: ToolCallRequest,
+        planned: ToolPolicyResult,
+        *,
+        taint_labels: Iterable[str],
+        budget_limits: Iterable[BudgetLimit],
+    ) -> None:
+        """Ask a person about a held call whose round stays open. ``settle`` answers it later."""
+
+        await self._ask(
+            session,
+            registered_agent,
+            tool_call,
+            planned,
+            taint_labels=taint_labels,
+            budget_limits=budget_limits,
+        )
+
+    async def _ask(
+        self,
+        session: Session,
+        registered_agent: RegisteredAgentState,
+        tool_call: ToolCallRequest,
+        planned: ToolPolicyResult,
+        *,
+        taint_labels: Iterable[str],
+        budget_limits: Iterable[BudgetLimit],
+    ) -> ToolPolicyResult:
         session_id = planned.metadata[HELD_TOOL_CALL_KEY]
         task = self._settling.get(session_id)
         if task is None:
@@ -462,12 +510,20 @@ class HeldToolCalls:
             task.add_done_callback(lambda done: self._settled(session_id, done))
         return await asyncio.shield(task)
 
-    async def settle_stopped(self, planned: ToolPolicyResult) -> ToolPolicyResult | None:
+    async def settle_stopped(
+        self, session: Session, tool_name: str, planned: ToolPolicyResult
+    ) -> ToolPolicyResult | None:
         """What became of a held call whose round a stop closed, or None: nobody was asked.
 
         After None nobody is asked later either. The round must be marked as closed before.
         """
 
+        told = await self._stopped_answer(planned)
+        if told is not None:
+            await remember_told(self._app.session_store, session.id, tool_name, told)
+        return told
+
+    async def _stopped_answer(self, planned: ToolPolicyResult) -> ToolPolicyResult | None:
         planned_id = planned.metadata[HELD_TOOL_CALL_KEY]
         call = await self._read_stopped(planned_id)
         if call is not None:
@@ -485,6 +541,40 @@ class HeldToolCalls:
         ):
             return None
         return _told(call)
+
+    async def tell(self, checkpoint: dict[str, Any], messages: list[Message]) -> dict[str, Any]:
+        """Begin the turn's last message of the user with how held calls ended.
+
+        Returns the checkpoint that admits the turn, without the calls that the note tells.
+        """
+
+        users = [index for index, each in enumerate(messages) if each.role is MessageRole.USER]
+        if not users:
+            return checkpoint
+        note, checkpoint = await tell_outcomes(checkpoint, self.outcomes)
+        if note is not None:
+            messages[users[-1]] = with_runtime_note(messages[users[-1]], note)
+        return checkpoint
+
+    async def outcomes(self, untold: Mapping[str, str]) -> dict[str, str]:
+        """How each of these ended, in the words of its result, by the proposal's ID.
+
+        A call that can still run, or be asked about again, isn't in it.
+        """
+
+        ended: dict[str, str] = {}
+        for session_id in untold:
+            call = await read_held_call(self._app, session_id)
+            if call is None:
+                ended[session_id] = (
+                    f"The request to approve this call, {session_id}, was deleted, so whether it "
+                    "ran isn't known."
+                )
+            elif call.standing in {HeldCallStanding.SETTLED, HeldCallStanding.LAPSED}:
+                told = _told(call).reason
+                assert told is not None
+                ended[session_id] = told
+        return ended
 
     async def _read_stopped(self, session_id: str) -> HeldCall | None:
         call = await read_held_call(self._app, session_id)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
 
+from cayu._runtime_notes import without_runtime_note
 from cayu._task_wait import ConsumedCancellationScope
 from cayu.messages import Message
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
@@ -37,7 +38,7 @@ def _matches_delivery_source(
     if message != original:
         return False
     expected = redact_messages([original], redactor=app._secret_redactor, field_name="messages")
-    return [m.model_dump(mode="json") for m in source] == [
+    return [without_runtime_note(m).model_dump(mode="json") for m in source] == [
         m.model_dump(mode="json") for m in expected
     ]
 

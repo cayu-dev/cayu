@@ -5188,6 +5188,10 @@ class SessionEngine(BeforeStopPolicies):
                 claimed_checkpoint = remap_model_positions_in_checkpoint(
                     claimed_checkpoint, position_map=recall_anchor_index_map
                 )
+            if request.messages and not continuing_recovery_boundary:
+                claimed_checkpoint = await self._tool_round_executor.invocation.held_calls.tell(
+                    claimed_checkpoint, interaction_source_messages
+                )
             if (
                 required_foreground_terminal is not None
                 and required_foreground_continuation is None

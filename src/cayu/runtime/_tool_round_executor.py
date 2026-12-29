@@ -2346,7 +2346,7 @@ class ToolRoundRun:
             if outcome.result is None or not is_held(outcome.result):
                 continue
             try:
-                await self._executor.invocation.held_calls.settle(
+                await self._executor.invocation.held_calls.ask(
                     self._session,
                     self._registered_agent,
                     outcome.call,

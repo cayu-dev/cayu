@@ -1717,7 +1717,9 @@ class PendingToolRoundRecovery:
         taint_labels = stored_taint_labels(registered_agent, pending_round.tool_calls)
         for call, planned in held:
             if stopped:
-                settled = await self._tool_invocation.held_calls.settle_stopped(planned)
+                settled = await self._tool_invocation.held_calls.settle_stopped(
+                    session, call.tool_name, planned
+                )
                 if settled is None:
                     continue
             else:

@@ -41,6 +41,7 @@ from cayu.approvals import ToolCallProposalStatus
 from cayu.context import CheckpointCompactionContextPolicy
 from cayu.events import EventType
 from cayu.runtime import _approval_publication, _held_tool_calls, _pending_tool_round_recovery
+from cayu.runtime._held_tool_call_outcomes import UNTOLD_CHECKPOINT_KEY
 from cayu.runtime._held_tool_calls import HeldToolCalls
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
@@ -286,6 +287,8 @@ async def _assert_they_agree(run, *, held: int) -> dict[str, str]:
         if "waits for" in part.content
     }
     assert waits == offered, [part.content for part in told]
+    # The next turn tells the outcome of exactly these.
+    assert checkpoint.get(UNTOLD_CHECKPOINT_KEY, {}).keys() == offered
     assert all(
         "waits for" in part.content
         or "nterrupted" in part.content

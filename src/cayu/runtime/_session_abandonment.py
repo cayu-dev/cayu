@@ -551,6 +551,7 @@ _AT_REST_CHECKPOINT_KEYS = frozenset(
         "runtime_authored_user_message",  # Which message the runtime wrote, not a person.
         "held_tool_call_asked",  # In a held call's own session: whether it came to ask a person.
         "held_tool_calls_closed",  # The last round whose held calls nobody is asked about.
+        "held_tool_calls_untold",  # Held calls whose outcome the next turn may tell.
         "usage_triggered_context",  # Up to where usage was already acted on.
         # What one approval rests on and what its decision covered. Each names its approval,
         # so readers ignore it once that is gone. Beside a waiting or claimed approval, the
