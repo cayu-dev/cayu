@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
+from typing import TypeGuard
 
+from cayu.providers._credential_boundary import (
+    has_provider_cancellation_handoff,
+    merge_provider_cancellations,
+)
 from cayu.providers.base import ModelStreamEvent, ModelStreamEventType, copy_model_stream_event
+from cayu.runtime._session_control import SessionInterruptedByRequest
 
 _MAX_DELTA_CHARS = 4096
 _MAX_DELTA_DELAY_SECONDS = 1.0
@@ -19,6 +26,17 @@ class BufferedModelCompletion:
 
     delta: ModelStreamEvent
     completion: ModelStreamEvent
+
+
+def _is_genuine_caller_cancellation(failure: BaseException) -> TypeGuard[asyncio.CancelledError]:
+    """Identify caller-owned cancellation without accepting provider self-cancellation."""
+
+    if type(failure) is not asyncio.CancelledError:
+        return False
+    task = asyncio.current_task()
+    return (task is not None and task.cancelling() > 0) or has_provider_cancellation_handoff(
+        failure
+    )
 
 
 def _is_plain_delta(event: object) -> bool:
@@ -128,6 +146,15 @@ async def coalesce_model_stream_deltas(
                 or primary_failure is cleanup_failure
             ):
                 raise
+            if _is_genuine_caller_cancellation(cleanup_failure):
+                if type(primary_failure) is asyncio.CancelledError:
+                    raise merge_provider_cancellations(
+                        primary_failure,
+                        cleanup_failure,
+                        preserve_plain_primary=True,
+                    ) from None
+                if isinstance(primary_failure, SessionInterruptedByRequest):
+                    raise
             raise BaseExceptionGroup(
                 "Model stream buffering and cleanup both failed.",
                 [primary_failure, cleanup_failure],

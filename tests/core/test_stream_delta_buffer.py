@@ -4,24 +4,37 @@ import asyncio
 
 import pytest
 
-from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
+from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
 from cayu.context.thinking import ThinkingConfig
+from cayu.deadlines import ExecutionDeadline
+from cayu.environments import Environment, EnvironmentSpec, SyncBinding
 from cayu.messages import TextPart, ThinkingPart
 from cayu.observability.events import EventSink
 from cayu.providers import ModelProvider, ModelStreamEvent
 from cayu.providers._credential_boundary import (
     credential_safe_provider_cancellation,
+    merge_provider_cancellations,
+    provider_cancellation_admission_deadline,
     provider_cancellation_failures,
+    stream_cleanup_cancelled_after_provider_failure,
 )
 from cayu.providers.chat_completions import ChatCompletionsProvider
 from cayu.providers.deadlines import ProviderStreamDeadlineController
 from cayu.providers.operations import ProviderOperationRecoveryMetadata
 from cayu.runtime import _stream_delta_buffer as buffering
 from cayu.runtime._event_writer import RuntimeEventWriter
-from cayu.runtime._provider_stream import _owned_model_provider_events
-from cayu.runtime._session_control import SessionInterruptedByRequest, StreamInterruptPoll
-from cayu.sessions import InMemorySessionStore, InterruptSessionRequest
+from cayu.runtime._provider_stream import (
+    _owned_model_provider_events,
+    _ProviderStreamSelfCancellation,
+)
+from cayu.runtime._session_control import (
+    SessionControl,
+    SessionInterruptedByRequest,
+    StreamInterruptPoll,
+)
+from cayu.sessions import InMemorySessionStore, InterruptSessionRequest, SessionStatus
 from cayu.storage import SQLiteSessionStore
+from cayu.workspaces import LocalWorkspace
 
 
 class ReasoningTransport:
@@ -631,5 +644,554 @@ def test_invalid_provider_delta_is_not_hidden_by_coalescing(text):
         assert (await anext(stream)).delta == "accepted"
         with pytest.raises(ValueError):
             await anext(stream)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("entrypoint", ["run", "resume"])
+def test_stop_between_model_deltas_ends_interrupted_and_copies_files_back(
+    entrypoint, tmp_path, monkeypatch
+):
+    async def scenario():
+        source = tmp_path / "source"
+        target = tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+
+        store = InMemorySessionStore()
+        original_load_state = store.load_state
+        original_poll = StreamInterruptPoll.raise_if_interrupted
+        hold_status_read = False
+        poll_task: asyncio.Task[object] | None = None
+        status_read_open = asyncio.Event()
+        release_status_read = asyncio.Event()
+        poll_count = 0
+        in_stopped_turn = entrypoint == "run"
+
+        async def load_state(session_id: str):
+            nonlocal hold_status_read
+            if hold_status_read and asyncio.current_task() is poll_task:
+                hold_status_read = False
+                status_read_open.set()
+                await release_status_read.wait()
+            return await original_load_state(session_id)
+
+        async def poll(self):
+            nonlocal poll_count, hold_status_read, poll_task
+            if in_stopped_turn:
+                poll_count += 1
+                if poll_count == 2:
+                    self._last_poll = 0.0
+                    poll_task = asyncio.current_task()
+                    hold_status_read = True
+            return await original_poll(self)
+
+        monkeypatch.setattr(store, "load_state", load_state)
+        monkeypatch.setattr(StreamInterruptPoll, "raise_if_interrupted", poll)
+
+        class Provider(ModelProvider):
+            name = "delta-stop"
+
+            async def stream(self, request):
+                if not in_stopped_turn:
+                    yield ModelStreamEvent.text_delta("turn one")
+                    yield ModelStreamEvent.completed()
+                    return
+                (target / "work.txt").write_text(f"saved during {entrypoint}")
+                yield ModelStreamEvent.text_delta("first")
+                yield ModelStreamEvent.text_delta("second")
+                yield ModelStreamEvent.completed()
+
+        environment = Environment(
+            EnvironmentSpec(name="local"),
+            workspace=LocalWorkspace(source, workspace_id="source"),
+            binding=SyncBinding(target_workspace=LocalWorkspace(target, workspace_id="target")),
+        )
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_environment(environment, default=True)
+        app.register_provider(Provider(), default=True)
+        app.register_agent(AgentSpec(name="test", model="test"))
+
+        session_id = f"delta-stop-{entrypoint}"
+        if entrypoint == "resume":
+            first_turn = [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        session_id=session_id,
+                        agent_name="test",
+                        messages=[Message.text("user", "first")],
+                    )
+                )
+            ]
+            assert first_turn[-1].type is EventType.SESSION_COMPLETED
+            in_stopped_turn = True
+
+        async def drive():
+            stream = (
+                app.run(
+                    RunRequest(
+                        session_id=session_id,
+                        agent_name="test",
+                        messages=[Message.text("user", "run")],
+                    )
+                )
+                if entrypoint == "run"
+                else app.resume(
+                    ResumeRequest(
+                        session_id=session_id,
+                        messages=[Message.text("user", "continue")],
+                    )
+                )
+            )
+            return [event async for event in stream]
+
+        run_task = asyncio.create_task(drive())
+        try:
+            await asyncio.wait_for(status_read_open.wait(), 10)
+            receipt = [
+                event
+                async for event in app.interrupt_session(
+                    InterruptSessionRequest(session_id=session_id, reason="stop")
+                )
+            ]
+            stream_events = await asyncio.wait_for(run_task, 10)
+        finally:
+            release_status_read.set()
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+        assert receipt[-1].type is EventType.SESSION_INTERRUPTED
+        assert any(event.type is EventType.SESSION_INTERRUPTED for event in stream_events)
+        persisted = await store.load(session_id)
+        assert persisted is not None
+        assert persisted.status is SessionStatus.INTERRUPTED
+        assert (source / "work.txt").read_text() == f"saved during {entrypoint}"
+
+    asyncio.run(scenario())
+
+
+def test_stop_between_deltas_with_cooperative_interrupt_and_cancelled_close(tmp_path, monkeypatch):
+    async def scenario():
+        source = tmp_path / "source"
+        target = tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+
+        store = InMemorySessionStore()
+        original_poll = StreamInterruptPoll.raise_if_interrupted
+        original_cancel_for_stop = SessionControl.cancel_for_stop
+        poll_count = 0
+        at_second_delta = asyncio.Event()
+        interrupt_persisted = asyncio.Event()
+        closing_started = asyncio.Event()
+        release_close = asyncio.Event()
+        close_finished = asyncio.Event()
+        cancel_delivered = asyncio.Event()
+        cancel_tasks: list[asyncio.Task[None]] = []
+
+        async def deliver_cancel(
+            control: SessionControl[object], session_id: str, request_id: str
+        ) -> None:
+            await closing_started.wait()
+            # Run the real stop-cancellation path from outside the run task so
+            # cancellation lands during source.aclose() right after
+            # before_accept() raised SessionInterruptedByRequest.
+            assert original_cancel_for_stop(control, session_id, request_id)
+            cancel_delivered.set()
+            await asyncio.sleep(0)
+            release_close.set()
+
+        def defer_cancel_for_stop(self, session_id: str, request_id: str) -> bool:
+            if not cancel_tasks:
+                cancel_tasks.append(
+                    asyncio.create_task(deliver_cancel(self, session_id, request_id))
+                )
+            interrupt_persisted.set()
+            return True
+
+        async def poll(self):
+            nonlocal poll_count
+            poll_count += 1
+            if poll_count == 2:
+                at_second_delta.set()
+                await interrupt_persisted.wait()
+                self._last_poll = 0.0
+            return await original_poll(self)
+
+        monkeypatch.setattr(SessionControl, "cancel_for_stop", defer_cancel_for_stop)
+        monkeypatch.setattr(StreamInterruptPoll, "raise_if_interrupted", poll)
+
+        class Provider(ModelProvider):
+            name = "cooperative-plus-cancel"
+
+            async def stream(self, request):
+                try:
+                    (target / "work.txt").write_text("saved on cooperative stop")
+                    yield ModelStreamEvent.text_delta("first")
+                    yield ModelStreamEvent.text_delta("second")
+                    yield ModelStreamEvent.completed()
+                finally:
+                    closing_started.set()
+                    await release_close.wait()
+                    close_finished.set()
+
+        environment = Environment(
+            EnvironmentSpec(name="local"),
+            workspace=LocalWorkspace(source, workspace_id="source"),
+            binding=SyncBinding(target_workspace=LocalWorkspace(target, workspace_id="target")),
+        )
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_environment(environment, default=True)
+        app.register_provider(Provider(), default=True)
+        app.register_agent(AgentSpec(name="test", model="test"))
+
+        async def drive():
+            return [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        session_id="coop-cancel",
+                        agent_name="test",
+                        messages=[Message.text("user", "run")],
+                    )
+                )
+            ]
+
+        task = asyncio.create_task(drive())
+        try:
+            await asyncio.wait_for(at_second_delta.wait(), 10)
+            receipt = [
+                event
+                async for event in app.interrupt_session(
+                    InterruptSessionRequest(session_id="coop-cancel", reason="stop")
+                )
+            ]
+            stream_events = await asyncio.wait_for(task, 10)
+            await asyncio.wait_for(close_finished.wait(), 5)
+            await asyncio.gather(*cancel_tasks)
+        finally:
+            interrupt_persisted.set()
+            closing_started.set()
+            release_close.set()
+            for cancel_task in cancel_tasks:
+                cancel_task.cancel()
+            task.cancel()
+            await asyncio.gather(task, *cancel_tasks, return_exceptions=True)
+
+        assert cancel_delivered.is_set()
+        assert receipt[-1].type is EventType.SESSION_INTERRUPTED
+        assert any(event.type is EventType.SESSION_INTERRUPTED for event in stream_events)
+        persisted = await store.load("coop-cancel")
+        assert persisted is not None
+        assert persisted.status is SessionStatus.INTERRUPTED
+        events = await store.load_events("coop-cancel")
+        interrupted = next(event for event in events if event.type is EventType.SESSION_INTERRUPTED)
+        (failure,) = interrupted.payload["provider_cancellation_failures"]
+        assert failure["phase"] == "provider_stream_cleanup"
+        assert (source / "work.txt").read_text() == "saved on cooperative stop"
+
+    asyncio.run(scenario())
+
+
+def test_stop_between_deltas_retains_provider_close_failure_diagnostics(monkeypatch):
+    async def scenario():
+        store = InMemorySessionStore()
+        original_load_state = store.load_state
+        original_poll = StreamInterruptPoll.raise_if_interrupted
+        hold_status_read = False
+        poll_task: asyncio.Task[object] | None = None
+        status_read_open = asyncio.Event()
+        release_status_read = asyncio.Event()
+        poll_count = 0
+
+        async def load_state(session_id: str):
+            nonlocal hold_status_read
+            if hold_status_read and asyncio.current_task() is poll_task:
+                hold_status_read = False
+                status_read_open.set()
+                await release_status_read.wait()
+            return await original_load_state(session_id)
+
+        async def poll(self):
+            nonlocal poll_count, hold_status_read, poll_task
+            poll_count += 1
+            if poll_count == 2:
+                self._last_poll = 0.0
+                poll_task = asyncio.current_task()
+                hold_status_read = True
+            return await original_poll(self)
+
+        monkeypatch.setattr(store, "load_state", load_state)
+        monkeypatch.setattr(StreamInterruptPoll, "raise_if_interrupted", poll)
+
+        class Provider(ModelProvider):
+            name = "delta-stop-close-failure"
+
+            async def stream(self, request):
+                try:
+                    yield ModelStreamEvent.text_delta("first")
+                    yield ModelStreamEvent.text_delta("second")
+                    yield ModelStreamEvent.completed()
+                finally:
+                    raise RuntimeError("private provider close failure")
+
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(Provider(), default=True)
+        app.register_agent(AgentSpec(name="test", model="test"))
+
+        async def drive():
+            return [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        session_id="delta-stop-close-fail",
+                        agent_name="test",
+                        messages=[Message.text("user", "run")],
+                    )
+                )
+            ]
+
+        run_task = asyncio.create_task(drive())
+        try:
+            await asyncio.wait_for(status_read_open.wait(), 10)
+            receipt = [
+                event
+                async for event in app.interrupt_session(
+                    InterruptSessionRequest(session_id="delta-stop-close-fail", reason="stop")
+                )
+            ]
+            await asyncio.wait_for(run_task, 10)
+        finally:
+            release_status_read.set()
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+        assert receipt[-1].type is EventType.SESSION_INTERRUPTED
+        persisted = await store.load("delta-stop-close-fail")
+        assert persisted is not None
+        assert persisted.status is SessionStatus.INTERRUPTED
+        events = await store.load_events("delta-stop-close-fail")
+        interrupted = next(event for event in events if event.type is EventType.SESSION_INTERRUPTED)
+        (failure,) = interrupted.payload["provider_cancellation_failures"]
+        assert failure["phase"] == "provider_stream_cleanup"
+        assert failure["error_type"] == "ProviderStreamCleanupError"
+        assert "private provider" not in str(interrupted.payload)
+
+    asyncio.run(scenario())
+
+
+def test_coalescing_keeps_exception_group_on_non_cancellation_close_failure():
+    async def scenario():
+        ready = asyncio.Event()
+
+        async def source():
+            try:
+                yield ModelStreamEvent.text_delta("first")
+                yield ModelStreamEvent.text_delta("second")
+            finally:
+                raise RuntimeError("close failed")
+
+        async def before_accept():
+            if not ready.is_set():
+                return
+            await asyncio.Event().wait()
+
+        async def consume():
+            stream = buffering.coalesce_model_stream_deltas(source(), before_accept=before_accept)
+            assert (await anext(stream)).delta == "first"
+            ready.set()
+            await anext(stream)
+
+        task = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(ready.wait(), 10)
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(BaseExceptionGroup) as exc_info:
+                await asyncio.wait_for(task, 10)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert exc_info.value.message == "Model stream buffering and cleanup both failed."
+        assert len(exc_info.value.exceptions) == 2
+        assert isinstance(exc_info.value.exceptions[0], asyncio.CancelledError)
+        assert isinstance(exc_info.value.exceptions[1], RuntimeError)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case", ["primary_cancelled", "primary_interrupt", "primary_self", "unowned"]
+)
+def test_coalescing_does_not_merge_provider_self_cancellation(case):
+    async def scenario():
+        ready = asyncio.Event()
+
+        async def source():
+            try:
+                yield ModelStreamEvent.text_delta("first")
+                yield ModelStreamEvent.text_delta("second")
+            finally:
+                if case in {"primary_cancelled", "primary_interrupt"}:
+                    raise _ProviderStreamSelfCancellation()
+                if case == "primary_self":
+                    raise credential_safe_provider_cancellation(
+                        "Provider operation cancelled",
+                        preserve_empty_artifacts=False,
+                    )
+                raise asyncio.CancelledError("unowned close cancel")
+
+        async def before_accept():
+            if not ready.is_set():
+                return
+            if case == "primary_cancelled":
+                await asyncio.Event().wait()
+            elif case == "primary_interrupt":
+                raise SessionInterruptedByRequest("self-cancel")
+            elif case == "primary_self":
+                raise _ProviderStreamSelfCancellation()
+            elif case == "unowned":
+                raise asyncio.CancelledError("unowned primary cancel")
+
+        async def consume():
+            stream = buffering.coalesce_model_stream_deltas(source(), before_accept=before_accept)
+            assert (await anext(stream)).delta == "first"
+            ready.set()
+            await anext(stream)
+
+        task = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(ready.wait(), 10)
+            if case == "primary_cancelled":
+                await asyncio.sleep(0)
+                task.cancel()
+            with pytest.raises(BaseExceptionGroup) as exc_info:
+                await asyncio.wait_for(task, 10)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert exc_info.value.message == "Model stream buffering and cleanup both failed."
+        assert len(exc_info.value.exceptions) == 2
+
+    asyncio.run(scenario())
+
+
+def test_merge_provider_cancellations_preserves_authenticated_diagnostics():
+    deadline = ExecutionDeadline()
+    primary = credential_safe_provider_cancellation(
+        "Provider operation cancelled",
+        preserve_empty_artifacts=False,
+        stream_cleanup_cancelled_after_failure=True,
+        provider_cancellation_failures=(
+            {
+                "phase": "model_stream",
+                "error": "Model provider stream failed before cancellation.",
+                "error_type": "ModelProviderStreamError",
+            },
+        ),
+    )
+    cleanup = credential_safe_provider_cancellation(
+        "Provider stream cleanup cancelled",
+        preserve_empty_artifacts=False,
+        native_admission_deadline=deadline,
+        provider_cancellation_failures=(
+            {
+                "phase": "provider_stream_cleanup",
+                "error": "Provider stream cleanup did not complete normally.",
+                "error_type": "ProviderStreamCleanupError",
+            },
+        ),
+    )
+    merged = merge_provider_cancellations(primary, cleanup)
+    assert type(merged) is asyncio.CancelledError
+    assert stream_cleanup_cancelled_after_provider_failure(merged) is True
+    assert provider_cancellation_admission_deadline(merged) is deadline
+    assert [entry["phase"] for entry in provider_cancellation_failures(merged)] == [
+        "model_stream",
+        "provider_stream_cleanup",
+    ]
+
+
+def test_stop_on_third_delta_flushes_buffered_tail_without_exception_group(monkeypatch):
+    async def scenario():
+        store = InMemorySessionStore()
+        original_load_state = store.load_state
+        original_poll = StreamInterruptPoll.raise_if_interrupted
+        hold_status_read = False
+        poll_task: asyncio.Task[object] | None = None
+        status_read_open = asyncio.Event()
+        release_status_read = asyncio.Event()
+        poll_count = 0
+
+        async def load_state(session_id: str):
+            nonlocal hold_status_read
+            if hold_status_read and asyncio.current_task() is poll_task:
+                hold_status_read = False
+                status_read_open.set()
+                await release_status_read.wait()
+            return await original_load_state(session_id)
+
+        async def poll(self):
+            nonlocal poll_count, hold_status_read, poll_task
+            poll_count += 1
+            if poll_count == 3:
+                self._last_poll = 0.0
+                poll_task = asyncio.current_task()
+                hold_status_read = True
+            return await original_poll(self)
+
+        monkeypatch.setattr(store, "load_state", load_state)
+        monkeypatch.setattr(StreamInterruptPoll, "raise_if_interrupted", poll)
+
+        class Provider(ModelProvider):
+            name = "buffered-tail-stop"
+
+            async def stream(self, request):
+                yield ModelStreamEvent.text_delta("first")
+                yield ModelStreamEvent.text_delta("second")
+                yield ModelStreamEvent.text_delta("third")
+                yield ModelStreamEvent.completed()
+
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(Provider(), default=True)
+        app.register_agent(AgentSpec(name="test", model="test"))
+
+        async def drive():
+            return [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        session_id="buffered-tail-stop",
+                        agent_name="test",
+                        messages=[Message.text("user", "run")],
+                    )
+                )
+            ]
+
+        run_task = asyncio.create_task(drive())
+        try:
+            await asyncio.wait_for(status_read_open.wait(), 10)
+            receipt = [
+                event
+                async for event in app.interrupt_session(
+                    InterruptSessionRequest(session_id="buffered-tail-stop", reason="stop")
+                )
+            ]
+            stream_events = await asyncio.wait_for(run_task, 10)
+        finally:
+            release_status_read.set()
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+        assert receipt[-1].type is EventType.SESSION_INTERRUPTED
+        assert any(event.type is EventType.SESSION_INTERRUPTED for event in stream_events)
+        events = await store.load_events("buffered-tail-stop")
+        emitted_text = "".join(
+            event.payload["delta"] for event in events if event.type is EventType.MODEL_TEXT_DELTA
+        )
+        assert emitted_text == "firstsecond"
 
     asyncio.run(scenario())

@@ -385,6 +385,56 @@ def provider_cancellation_admission_deadline(
     return None if handoff is None else handoff.native_admission_deadline
 
 
+def has_provider_cancellation_handoff(failure: asyncio.CancelledError) -> bool:
+    """Return whether ``failure`` carries an authenticated provider cancellation handoff."""
+
+    return _credential_safe_cancellation_handoff(failure) is not None
+
+
+def merge_provider_cancellations(
+    primary: asyncio.CancelledError,
+    cleanup: asyncio.CancelledError,
+    *,
+    preserve_plain_primary: bool = False,
+) -> asyncio.CancelledError:
+    """Combine two caller cancellations while keeping authenticated diagnostics."""
+
+    primary_handoff = _credential_safe_cancellation_handoff(primary)
+    cleanup_handoff = _credential_safe_cancellation_handoff(cleanup)
+    cleanup_cancelled_after_failure = (
+        stream_cleanup_cancelled_after_provider_failure(primary)
+        or stream_cleanup_cancelled_after_provider_failure(cleanup)
+        or (primary_handoff is not None and primary_handoff.stream_cleanup_cancelled_after_failure)
+        or (cleanup_handoff is not None and cleanup_handoff.stream_cleanup_cancelled_after_failure)
+    )
+    admission_deadline = provider_cancellation_admission_deadline(
+        primary
+    ) or provider_cancellation_admission_deadline(cleanup)
+    failures = _merge_provider_cancellation_failures(
+        provider_cancellation_failures(primary),
+        provider_cancellation_failures(cleanup),
+    )
+    if (
+        preserve_plain_primary
+        and primary_handoff is None
+        and cleanup_handoff is None
+        and not cleanup_cancelled_after_failure
+        and admission_deadline is None
+        and not failures
+    ):
+        return primary
+    merged = credential_safe_provider_cancellation(
+        "Provider operation cancelled",
+        preserve_empty_artifacts=False,
+        stream_cleanup_cancelled_after_failure=cleanup_cancelled_after_failure,
+        native_admission_deadline=admission_deadline,
+        provider_cancellation_failures=failures,
+    )
+    if cleanup_cancelled_after_failure:
+        _mark_stream_cleanup_cancellation(merged)
+    return merged
+
+
 def detach_credential_safe_provider_cancellation(
     failure: asyncio.CancelledError,
 ) -> asyncio.CancelledError | None:
@@ -1133,7 +1183,9 @@ __all__ = [
     "detach_credential_safe_provider_cancellation",
     "detach_provider_call_traceback",
     "detach_provider_stream_traceback",
+    "has_provider_cancellation_handoff",
     "is_cleanup_only_provider_stream_error",
+    "merge_provider_cancellations",
     "preserve_cleanup_only_provider_stream_error",
     "provider_cancellation_failures",
     "release_provider_stream_cleanup",

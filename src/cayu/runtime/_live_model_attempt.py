@@ -50,11 +50,11 @@ from cayu.execution_units import ModelAttemptIdentity, copy_model_attempt_identi
 from cayu.memory.evidence import ContextExposureEvidenceKind, ContextExposureState
 from cayu.messages import ProviderStatePart
 from cayu.providers._credential_boundary import (
-    _merge_provider_cancellation_failures,
     aclosing_provider_stream,
     credential_safe_provider_cancellation,
     detach_credential_safe_provider_cancellation,
     is_cleanup_only_provider_stream_error,
+    merge_provider_cancellations,
     provider_cancellation_admission_deadline,
     provider_cancellation_failures,
     stream_cleanup_cancelled_after_provider_failure,
@@ -2071,29 +2071,15 @@ class LiveModelAttempt:
                         )
                         if primary_failure is None or primary_failure is cleanup_failure:
                             combined_failure = cleanup_failure
-                        elif isinstance(primary_failure, asyncio.CancelledError) and isinstance(
-                            cleanup_failure, asyncio.CancelledError
+                        elif (
+                            type(primary_failure) is asyncio.CancelledError
+                            and type(cleanup_failure) is asyncio.CancelledError
                         ):
                             # Keep cancellation pending through bounded provider
                             # cleanup, then retain one caller cancellation carrying
                             # the authenticated diagnostics from both owners.
-                            combined_failure = credential_safe_provider_cancellation(
-                                "Provider operation cancelled",
-                                preserve_empty_artifacts=False,
-                                stream_cleanup_cancelled_after_failure=(
-                                    stream_cleanup_cancelled_after_provider_failure(primary_failure)
-                                    or stream_cleanup_cancelled_after_provider_failure(
-                                        cleanup_failure
-                                    )
-                                ),
-                                native_admission_deadline=(
-                                    provider_cancellation_admission_deadline(primary_failure)
-                                    or provider_cancellation_admission_deadline(cleanup_failure)
-                                ),
-                                provider_cancellation_failures=_merge_provider_cancellation_failures(
-                                    provider_cancellation_failures(primary_failure),
-                                    provider_cancellation_failures(cleanup_failure),
-                                ),
+                            combined_failure = merge_provider_cancellations(
+                                primary_failure, cleanup_failure
                             )
                         else:
                             combined_failure = _combine_post_completion_failures(
