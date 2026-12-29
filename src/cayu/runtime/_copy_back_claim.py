@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import contextvars
 import logging
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Coroutine, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -109,6 +109,22 @@ def next_turn_runs(owner: Any, session: Session) -> bool:
 
     next_run = None if owner is None else owner.copy_back_claim.next_run
     return next_run is not None and session.run_epoch == next_run.run_epoch
+
+
+def owes_copy_back(lifecycles: Iterable[EnvironmentLifecycle], session_id: str) -> bool:
+    """Whether one of ``lifecycles`` keeps a failed copy-back of the session to try it again.
+
+    It is owed from the first try until one succeeds or somebody else settles it, so also
+    between two tries, when nothing runs.
+    """
+
+    owners = [lifecycle._active_environment_setups.get(session_id) for lifecycle in lifecycles]
+    return any(
+        owner is not None
+        and owner.cleanup_requires_finalize_retry
+        and not owner.copy_back_claim.settled
+        for owner in owners
+    )
 
 
 def had_marker(owner: Any) -> bool:

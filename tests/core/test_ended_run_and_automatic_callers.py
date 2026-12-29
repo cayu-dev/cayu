@@ -93,6 +93,11 @@ def test_a_copy_back_that_is_tried_again_keeps_the_session(workers):
         # Its stream has ended, and only the application still owes the files.
         await pause(first)
         assert "draft.txt" not in _files(first)
+        # Between two tries nothing runs, and the files are owed all the same.
+        between = await stored(first)
+        with pytest.raises(SessionRunEnding):
+            await decide(second, "approve")
+        assert await stored(first) == between
         trying = asyncio.create_task(first.app.drain_environment_cleanups(timeout_s=60))
         await held.reached.wait()
         before = await stored(first)
@@ -105,6 +110,57 @@ def test_a_copy_back_that_is_tried_again_keeps_the_session(workers):
         assert (await decide(second, "approve"))[-1] is EventType.SESSION_COMPLETED
         assert _files(second) == {**PAUSED, "answer.txt": "after of the paused turn"}
         await _close(first, second)
+
+    asyncio.run(asyncio.wait_for(scenario(), 240))
+
+
+@backends
+@pytest.mark.parametrize("other_process", [False, True], ids=["other-app", "other-process"])
+@pytest.mark.parametrize("cut", ["cancelled", "closed"])
+def test_a_copy_back_that_was_cut_keeps_the_session(workers, monkeypatch, cut, other_process):
+    async def scenario():
+        first, second = workers(), workers()
+        for worker in (first, second):
+            add_agent(worker.app, "approve")
+        copying = Gate()
+
+        async def fail(*_args, **_kwargs):
+            if cut == "cancelled":
+                await copying()
+            raise OSError("The disk is full.")
+
+        finalize = first.lifecycle._finalize_binding_with_disposal_checkpoint
+        first.lifecycle._finalize_binding_with_disposal_checkpoint = fail
+        pausing = asyncio.create_task(pause(first))
+        if cut == "cancelled":
+            await copying.reached.wait()
+            pausing.cancel()
+        await asyncio.gather(pausing, return_exceptions=True)
+        if cut == "closed":
+            # It tried once more on its way out, and still owes the files.
+            assert not (await first.app.aclose(timeout_s=5)).settled
+        before = await stored(first)
+        with monkeypatch.context() as elsewhere:
+            if other_process:
+                from_another_process(elsewhere)
+            with pytest.raises(SessionRunEnding):
+                await decide(second, "approve")
+        assert await stored(first) == before
+        assert "draft.txt" not in _files(second)
+
+        if cut == "cancelled":
+            first.lifecycle._finalize_binding_with_disposal_checkpoint = finalize
+            assert await first.app.drain_environment_cleanups(timeout_s=60)
+        else:
+            # A person says that the run is lost, and the recovery makes its copy-back.
+            await second.app.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id=second.session_id)
+            )
+        assert _files(second) == PAUSED
+        assert (await decide(second, "approve"))[-1] is EventType.SESSION_COMPLETED
+        assert _files(second) == {**PAUSED, "answer.txt": "after of the paused turn"}
+        await second.close()
+        await first.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 240))
 

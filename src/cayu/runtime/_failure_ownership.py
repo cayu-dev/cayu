@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from cayu.runtime._copy_back_claim import owes_copy_back
 from cayu.runtime._environment_lifecycle import (
+    _PROCESS_ENVIRONMENT_LIFECYCLES,
     EnvironmentLifecycle,
     process_retains_environment_cleanup,
 )
@@ -72,18 +74,25 @@ def leaves_ending_runs_to_their_owner(
     """What a write that takes ``session_id`` leaves alone, for ``leaving_ending_runs``.
 
     An owner in this process is live only while an application here still runs the session
-    or owns its environment cleanup, a copy-back that is tried again included: presence
-    outlasts a run that ended unreleased. ``environment_lifecycle`` is the asking
-    application's own, which it coordinates itself. The control stream that asks doesn't
+    or owns its environment cleanup, a copy-back that failed and is tried again included,
+    also between two tries: presence outlasts a run that ended unreleased.
+    ``environment_lifecycle`` is the asking application's own, which it coordinates itself. The control stream that asks doesn't
     count either, so call it there: in a task of its own the answer is to leave the run
     alone. ``None`` when the caller says that the run is lost (``recovering_now``).
     """
 
     if _SAID_LOST.get() == session_id:
         return None
-    if process_has_active_session(
-        session_id, exclude_current_control_task=True
-    ) or process_retains_environment_cleanup(session_id, excluding=environment_lifecycle):
+    others = [
+        lifecycle
+        for lifecycle in tuple(_PROCESS_ENVIRONMENT_LIFECYCLES)
+        if lifecycle is not environment_lifecycle
+    ]
+    if (
+        process_has_active_session(session_id, exclude_current_control_task=True)
+        or process_retains_environment_cleanup(session_id, excluding=environment_lifecycle)
+        or owes_copy_back(others, session_id)
+    ):
         return LeavesEndingRuns()
     return LeavesEndingRuns(finished_owner_id=process_owner_id())
 

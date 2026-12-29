@@ -3212,6 +3212,8 @@ Nothing is claimed, no workspace is bound, and the same call is accepted once th
 let go. A caller that reads the run's stream to its end has waited long enough, unless the
 copy-back failed: the application then still owes it, and the run has let go once
 `drain_environment_cleanups()` has finished it.
+Between two tries of such a copy-back nothing runs, and the session is kept all the same,
+from other applications in the process as well as from other processes.
 
 What Cayu does by itself comes back later instead of failing: a queued dispatch returns to
 its queue, a due wake gets its next attempt, a subagent's end stays owed to the parent that
