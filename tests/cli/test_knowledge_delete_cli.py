@@ -353,6 +353,7 @@ def test_an_erasure_cut_short_says_that_old_copies_can_remain(
     result = json.loads(out)["result"]
     assert code == 1 and _entry(database, "returns")[0] is None
     assert (result["entry_erased"], result["flags_erased"]) == (True, 0)
+    assert result["deliveries_erased"] == 0
     assert (result["old_copies_may_remain"], result["unfinished"]) == (True, "database is locked")
     # The same command finishes it.
     code, out, _ = _delete(capsys, *target)
@@ -407,6 +408,9 @@ def test_it_erases_on_a_running_agent(capsys, monkeypatch) -> None:
             await app.knowledge_store.create_entry(
                 KnowledgeEntry(id="returns", namespace="support", text="Returns within 30 days.")
             )
+            await app.knowledge_store.create_entry(
+                KnowledgeEntry(id="team/fees", namespace="support", text="Fees are waived.")
+            )
             await raise_knowledge_flag(notices, _ref("returns"), "old", "Look")
 
         asyncio.run(seed())
@@ -422,6 +426,8 @@ def test_it_erases_on_a_running_agent(capsys, monkeypatch) -> None:
             "Knowledge entry returns and 1 flag(s) are erased from the store.\n",
         )
         assert asyncio.run(app.knowledge_store.read_removals("returns"))[-1].erased_by
+        code, out, _ = _delete(capsys, "team/fees", "--hard", "--yes")
+        assert code == 0 and "Knowledge entry team/fees" in out
         code, _, err = _delete(capsys, "gone", "--hard", "--yes")
         assert code == 1 and "Knowledge entry not found." in err
 

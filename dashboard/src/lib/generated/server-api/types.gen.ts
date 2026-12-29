@@ -8511,6 +8511,10 @@ export type EnvironmentsResponse = {
  */
 export type EraseKnowledgeRequest = {
     /**
+     * Entry Id
+     */
+    entry_id: string;
+    /**
      * Expected Revision
      */
     expected_revision: number;
@@ -8522,6 +8526,18 @@ export type EraseKnowledgeRequest = {
      * Reason
      */
     reason?: string | null;
+};
+
+/**
+ * EraseNoticesRequest
+ *
+ * What the keys of the notices to erase start with.
+ */
+export type EraseNoticesRequest = {
+    /**
+     * Prefix
+     */
+    prefix: string;
 };
 
 /**
@@ -34348,6 +34364,73 @@ export type KnowledgeSourceChangedApiKnowledgeChangedPostResponses = {
 
 export type KnowledgeSourceChangedApiKnowledgeChangedPostResponse = KnowledgeSourceChangedApiKnowledgeChangedPostResponses[keyof KnowledgeSourceChangedApiKnowledgeChangedPostResponses];
 
+export type EraseApiKnowledgeErasePostData = {
+    body: EraseKnowledgeRequest;
+    path?: never;
+    query?: never;
+    url: '/api/knowledge/erase';
+};
+
+export type EraseApiKnowledgeErasePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type EraseApiKnowledgeErasePostError = EraseApiKnowledgeErasePostErrors[keyof EraseApiKnowledgeErasePostErrors];
+
+export type EraseApiKnowledgeErasePostResponses = {
+    /**
+     * Response Erase Api Knowledge Erase Post
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type EraseApiKnowledgeErasePostResponse = EraseApiKnowledgeErasePostResponses[keyof EraseApiKnowledgeErasePostResponses];
+
+export type PreviewErasureApiKnowledgeErasureGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+        /**
+         * Sessions After
+         */
+        sessions_after?: string | null;
+    };
+    url: '/api/knowledge/erasure';
+};
+
+export type PreviewErasureApiKnowledgeErasureGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewErasureApiKnowledgeErasureGetError = PreviewErasureApiKnowledgeErasureGetErrors[keyof PreviewErasureApiKnowledgeErasureGetErrors];
+
+export type PreviewErasureApiKnowledgeErasureGetResponses = {
+    /**
+     * Response Preview Erasure Api Knowledge Erasure Get
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type PreviewErasureApiKnowledgeErasureGetResponse = PreviewErasureApiKnowledgeErasureGetResponses[keyof PreviewErasureApiKnowledgeErasureGetResponses];
+
 export type ListKnowledgeFlagsRouteApiKnowledgeFlagsGetData = {
     body?: never;
     path?: never;
@@ -34731,79 +34814,6 @@ export type ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostResponses = {
     200: unknown;
 };
 
-export type EraseApiKnowledgeEntryIdErasePostData = {
-    body: EraseKnowledgeRequest;
-    path: {
-        /**
-         * Entry Id
-         */
-        entry_id: string;
-    };
-    query?: never;
-    url: '/api/knowledge/{entry_id}/erase';
-};
-
-export type EraseApiKnowledgeEntryIdErasePostErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type EraseApiKnowledgeEntryIdErasePostError = EraseApiKnowledgeEntryIdErasePostErrors[keyof EraseApiKnowledgeEntryIdErasePostErrors];
-
-export type EraseApiKnowledgeEntryIdErasePostResponses = {
-    /**
-     * Response Erase Api Knowledge  Entry Id  Erase Post
-     *
-     * Successful Response
-     */
-    200: {
-        [key: string]: unknown;
-    };
-};
-
-export type EraseApiKnowledgeEntryIdErasePostResponse = EraseApiKnowledgeEntryIdErasePostResponses[keyof EraseApiKnowledgeEntryIdErasePostResponses];
-
-export type PreviewErasureApiKnowledgeEntryIdErasureGetData = {
-    body?: never;
-    path: {
-        /**
-         * Entry Id
-         */
-        entry_id: string;
-    };
-    query?: {
-        /**
-         * Sessions After
-         */
-        sessions_after?: string | null;
-    };
-    url: '/api/knowledge/{entry_id}/erasure';
-};
-
-export type PreviewErasureApiKnowledgeEntryIdErasureGetErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type PreviewErasureApiKnowledgeEntryIdErasureGetError = PreviewErasureApiKnowledgeEntryIdErasureGetErrors[keyof PreviewErasureApiKnowledgeEntryIdErasureGetErrors];
-
-export type PreviewErasureApiKnowledgeEntryIdErasureGetResponses = {
-    /**
-     * Response Preview Erasure Api Knowledge  Entry Id  Erasure Get
-     *
-     * Successful Response
-     */
-    200: {
-        [key: string]: unknown;
-    };
-};
-
-export type PreviewErasureApiKnowledgeEntryIdErasureGetResponse = PreviewErasureApiKnowledgeEntryIdErasureGetResponses[keyof PreviewErasureApiKnowledgeEntryIdErasureGetResponses];
-
 export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetData = {
     body?: never;
     path: {
@@ -34976,6 +34986,73 @@ export type ReviseKnowledgeApiKnowledgeEntryIdRevisePostResponses = {
      */
     200: unknown;
 };
+
+export type EraseNoticesApiNoticesErasePostData = {
+    body: EraseNoticesRequest;
+    path?: never;
+    query?: never;
+    url: '/api/notices/erase';
+};
+
+export type EraseNoticesApiNoticesErasePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type EraseNoticesApiNoticesErasePostError = EraseNoticesApiNoticesErasePostErrors[keyof EraseNoticesApiNoticesErasePostErrors];
+
+export type EraseNoticesApiNoticesErasePostResponses = {
+    /**
+     * Response Erase Notices Api Notices Erase Post
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type EraseNoticesApiNoticesErasePostResponse = EraseNoticesApiNoticesErasePostResponses[keyof EraseNoticesApiNoticesErasePostResponses];
+
+export type PreviewNoticeErasureApiNoticesErasureGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Prefix
+         */
+        prefix: string;
+        /**
+         * After
+         */
+        after?: string | null;
+    };
+    url: '/api/notices/erasure';
+};
+
+export type PreviewNoticeErasureApiNoticesErasureGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewNoticeErasureApiNoticesErasureGetError = PreviewNoticeErasureApiNoticesErasureGetErrors[keyof PreviewNoticeErasureApiNoticesErasureGetErrors];
+
+export type PreviewNoticeErasureApiNoticesErasureGetResponses = {
+    /**
+     * Response Preview Notice Erasure Api Notices Erasure Get
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type PreviewNoticeErasureApiNoticesErasureGetResponse = PreviewNoticeErasureApiNoticesErasureGetResponses[keyof PreviewNoticeErasureApiNoticesErasureGetResponses];
 
 export type GetOperationalSnapshotApiOperationsSnapshotPostData = {
     body: OperationalSnapshotRequest;

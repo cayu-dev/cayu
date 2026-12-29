@@ -353,6 +353,10 @@ def add_inbox_parser(subparsers: Any) -> None:
     _add_target_options(acknowledge)
     add_acting_agent_argument(acknowledge)
 
+    from cayu.cli._notice_erasure import add_notice_delete_parser
+
+    add_notice_delete_parser(commands)
+
     decisions = commands.add_parser(
         "decisions",
         help="List the decisions Cayu Cloud carried to an Agent and what it answered.",
@@ -601,6 +605,10 @@ def _add_target_options(parser: argparse.ArgumentParser) -> None:
 
 
 def run_inbox(args: argparse.Namespace) -> int:
+    if args.inbox_command == "delete-notices":
+        from cayu.cli._notice_erasure import run_notice_delete
+
+        return run_notice_delete(args)
     try:
         with output_destination(args.output):
             return asyncio.run(_run(args))

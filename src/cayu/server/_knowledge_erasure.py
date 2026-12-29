@@ -1,7 +1,7 @@
 """Erasing a knowledge entry for good: what it would do, and doing it.
 
-``GET /knowledge/{entry_id}/erasure`` says what would go and what stays;
-``POST /knowledge/{entry_id}/erase`` erases the entry at the revision the caller saw, with
+``GET /knowledge/erasure?entry_id=`` says what would go and what stays;
+``POST /knowledge/erase`` erases the entry at the revision the caller saw, with
 the flags about it and the recall staged with it (``cayu.knowledge.erasure``). They reach every
 entry in the knowledge review workflow's namespace, labels and access scope,
 whatever its status, since an archived or dropped entry keeps its text too. Both need full access.
@@ -41,6 +41,8 @@ class EraseKnowledgeRequest(_KnowledgeReviewReason):
     The reason is kept with the record of the erasure, so it must not repeat what is erased.
     """
 
+    # Not in the path, which can't carry every id: one may hold a slash.
+    entry_id: _NonBlank
     expected_revision: StrictInt = Field(ge=1, le=MAX_KNOWLEDGE_REVISION)
     expected_sha256: str = Field(pattern=r"^([0-9a-f]{64}|gone-[1-9][0-9]*)$")
 
@@ -85,9 +87,9 @@ def register_knowledge_erasure(
             # The same answer for an entry that isn't there and one this server can't show.
             raise HTTPException(404, "Knowledge entry not found.") from None
 
-    @router.get("/knowledge/{entry_id}/erasure", dependencies=protected)
+    @router.get("/knowledge/erasure", dependencies=protected)
     async def preview_erasure(
-        entry_id: _NonBlank,
+        entry_id: Annotated[_NonBlank, Query()],
         sessions_after: Annotated[str | None, Query(max_length=MAX_SESSION_ID_BYTES)] = None,
         auth_context: AuthContext | None = auth_default,
     ) -> dict[str, Any]:
@@ -97,9 +99,8 @@ def register_knowledge_erasure(
 
         return await view(workflow(), entry_id, auth_context, sessions_after)
 
-    @router.post("/knowledge/{entry_id}/erase", dependencies=protected)
+    @router.post("/knowledge/erase", dependencies=protected)
     async def erase(
-        entry_id: _NonBlank,
         body: EraseKnowledgeRequest,
         auth_context: AuthContext | None = auth_default,
     ) -> dict[str, Any]:
@@ -109,12 +110,12 @@ def register_knowledge_erasure(
         from cayu.server.routes import _knowledge_reviewer_attribution
 
         owner = workflow()
-        await view(owner, entry_id, auth_context, None)
+        await view(owner, body.entry_id, auth_context, None)
         identity, _ = _knowledge_reviewer_attribution(auth_context)
         try:
             result = await erase_knowledge_entry(
                 cast("KnowledgeStore", owner.store),
-                entry_id,
+                body.entry_id,
                 expected_revision=body.expected_revision,
                 expected_sha256=body.expected_sha256,
                 notices=app.notice_store,

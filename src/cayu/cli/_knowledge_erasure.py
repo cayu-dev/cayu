@@ -8,13 +8,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
-import sys
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import quote
 
-from cayu.cli._output import OutputIsDatabase, output_destination, terminal_safe
+from cayu.cli._erasure_command import (
+    AGENT_OLD_COPIES,
+    add_erasure_options,
+    confirm_erasure,
+    local_old_copies,
+    open_erasure_target,
+    print_erasure,
+    run_erasure,
+    said_of_old_copies,
+    vacuum_local_file,
+    with_vacuum,
+)
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_agent_api import CayuApi
@@ -25,8 +32,6 @@ _OLDER_CAYU = "runs a Cayu that can't erase knowledge; deploy it with a newer Ca
 
 
 def add_knowledge_delete_parser(commands: Any) -> None:
-    from cayu.cli._control_plane_actions import add_action_target_options
-    from cayu.cli._knowledge_flags import _add_local_store_options
     from cayu.cli.knowledge import _revision
 
     delete = commands.add_parser(
@@ -34,8 +39,9 @@ def add_knowledge_delete_parser(commands: Any) -> None:
         help="Erase a knowledge entry for good, with --hard.",
         description=(
             "Erase a knowledge entry for good: every revision, its chunks, evidence and "
-            "relations, every flag about it, and recall staged for an agent that repeats it. It says first what goes and what stays (the "
-            "sessions that hold the text, entries and proposals that may quote it) and asks "
+            "relations, every flag about it, and recall staged for an agent that repeats it. "
+            "It says first what goes and what stays (the sessions that hold the text, entries "
+            "and proposals that may quote it) and asks "
             "for the entry's id. It works for an entry of any status and needs full access. To "
             "only take an entry out of use, `cayu knowledge archive` it. If a run is cut "
             "short, run it again: it finishes what is left."
@@ -68,31 +74,13 @@ def add_knowledge_delete_parser(commands: Any) -> None:
             "erasing here."
         ),
     )
-    delete.add_argument(
-        "--vacuum",
-        action="store_true",
-        help=(
-            "With --sqlite: rewrite the database's file afterwards, so that no old copy of the "
-            "text stays in it. Writers wait while it runs, and it needs free space for a copy "
-            "of the data. For an entry that is already erased it only does this."
-        ),
-    )
-    mode = delete.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--dry-run", action="store_true", help="Show what would go and stay; change nothing."
-    )
-    mode.add_argument("--yes", action="store_true", help="Don't ask for the entry's id.")
-    add_action_target_options(delete)
-    _add_local_store_options(delete)
+    add_erasure_options(delete, what="the entry's id")
 
 
 class _Api:
     """Erases through a Cayu server's routes."""
 
-    old_copies = (
-        "Old copies may still be in the agent's database files until the database is "
-        "rewritten (SQLite's VACUUM, PostgreSQL's VACUUM FULL), and in its logs and backups."
-    )
+    old_copies = AGENT_OLD_COPIES
 
     def __init__(self, api: CayuApi) -> None:
         self._api = api
@@ -115,8 +103,11 @@ class _Api:
                 # doesn't serve the next, and that must not send the erasure elsewhere.
                 self._api.get("/app", resource="agent")
             view = self._api.get(
-                f"/knowledge/{quote(entry_id, safe='')}/erasure",
-                query=None if after is None else {"sessions_after": after},
+                "/knowledge/erasure",
+                query={
+                    "entry_id": entry_id,
+                    **({} if after is None else {"sessions_after": after}),
+                },
                 resource="knowledge",
             )
         except CayuApiError as exc:
@@ -137,16 +128,14 @@ class _Api:
         return view
 
     def erase(self, view: dict[str, Any], reason: str | None) -> dict[str, Any]:
-        entry_id = view["entry_id"]
         body: dict[str, Any] = {
+            "entry_id": view["entry_id"],
             "expected_revision": view["revision"],
             "expected_sha256": view["sha256"],
         }
         if reason is not None:
             body["reason"] = reason
-        result = self._api.mutate(
-            f"/knowledge/{quote(entry_id, safe='')}/erase", body, resource="knowledge"
-        )
+        result = self._api.mutate("/knowledge/erase", body, resource="knowledge")
         if not isinstance(result, dict) or type(result.get("old_copies_may_remain")) is not bool:
             from cayu.cli._cloud_agent_api import CayuApiError
 
@@ -162,13 +151,7 @@ class _LocalStore:
 
     def __init__(self, target: SessionStoreTarget) -> None:
         self._target = target
-        self.old_copies = (
-            "Old copies may still be in the database's file; run this again with --vacuum to "
-            "rewrite it. Its backups keep theirs."
-            if target.postgres_dsn is None
-            else "Old copies may still be in the database's files until its tables are "
-            "rewritten (VACUUM FULL), and in its write-ahead log, replicas and backups."
-        )
+        self.old_copies = local_old_copies(target)
 
     def preview(self, entry_id: str) -> dict[str, Any]:
         from cayu.cli._knowledge_flags import _open_local_stores
@@ -262,10 +245,20 @@ class _LocalStore:
         except Exception:
             now = None
         if now is not None and now["erased"]:
+            before, left = (
+                None if one is None else one["acknowledged"] + one["waiting"]
+                for one in (
+                    view["removes"]["recall_deliveries"],
+                    now["removes"]["recall_deliveries"],
+                )
+            )
             return {
                 "entry_id": view["entry_id"],
                 "entry_erased": not view["erased"],
                 "flags_erased": max(0, view["removes"]["flags"] - now["removes"]["flags"]),
+                "deliveries_erased": (
+                    None if before is None or left is None else max(0, before - left)
+                ),
                 "proposals": now["erased_proposals"],
                 "old_copies_may_remain": True,
                 "unfinished": _safe_error(str(exc), self._target.postgres_dsn),
@@ -297,18 +290,7 @@ class _LocalStore:
         asyncio.run(merge())
 
     def vacuum(self, *, merge_index: bool) -> dict[str, Any]:
-        """Rewrite the SQLite file. An ``error`` or ``note`` says that old copies can remain."""
-
-        from cayu.cli.storage import _vacuum_after_prune
-
-        path = str(self._target.sqlite_path)
-        try:
-            if merge_index:
-                self._merge_index()
-            return _vacuum_after_prune(path)
-        except Exception as exc:
-            # Whatever fails here, the entry is erased already, so its result is still due.
-            return {"path": path, "error": str(exc)}
+        return vacuum_local_file(self._target, first=self._merge_index if merge_index else None)
 
     def close(self) -> None:
         pass
@@ -335,23 +317,10 @@ def _work_contexts(target: SessionStoreTarget, *, read_only: bool) -> Any:
 
 
 def _open(args: argparse.Namespace) -> _Api | _LocalStore:
-    from cayu.cli._control_plane_actions import open_action_api
-    from cayu.cli.store_targets import resolve_session_store_target
+    from cayu.cli.store_targets import SessionStoreTarget
 
-    if args.vacuum and args.sqlite is None:
-        raise ValueError(
-            "--vacuum rewrites a local SQLite file, so it needs --sqlite. Nothing was erased."
-        )
-    if args.vacuum and args.dry_run:
-        raise ValueError("--vacuum rewrites the file, which --dry-run can't show.")
-    if args.sqlite is None and args.postgres is None:
-        return _Api(open_action_api(args))
-    if args.server_url is not None or args.application is not None:
-        raise ValueError(
-            "--sqlite and --postgres name a local store; they can't be combined with "
-            "--server-url or --application."
-        )
-    return _LocalStore(resolve_session_store_target(sqlite=args.sqlite, postgres=args.postgres))
+    target = open_erasure_target(args)
+    return _LocalStore(target) if isinstance(target, SessionStoreTarget) else _Api(target)
 
 
 def _goes(view: dict[str, Any]) -> list[str]:
@@ -481,17 +450,6 @@ def _described(view: dict[str, Any]) -> list[str]:
     ]
 
 
-def _confirmed(entry_id: str) -> None:
-    if not sys.stdin.isatty():
-        raise ValueError(
-            "There is no terminal to ask on; nothing was erased. Read what goes with --dry-run, "
-            "then pass --yes."
-        )
-    print("Type the entry's id to erase it: ", end="", file=sys.stderr, flush=True)
-    if sys.stdin.readline().strip() != entry_id:
-        raise ValueError("That isn't the entry's id; nothing was erased.")
-
-
 def _outcome(result: dict[str, Any], old_copies: str, removes: dict[str, Any]) -> str:
     entry_id = result["entry_id"]
     if "unfinished" in result:
@@ -515,18 +473,7 @@ def _outcome(result: dict[str, Any], old_copies: str, removes: dict[str, Any]) -
         said = f"Knowledge entry {entry_id} was already gone; {_joined(rest)} are erased now."
     else:
         said = f"Knowledge entry {entry_id} was already erased from the store; nothing was left."
-    vacuum = result.get("vacuum")
-    if vacuum is None:
-        return f"{said} {old_copies}" if result["old_copies_may_remain"] else said
-    trouble = vacuum.get("error") or vacuum.get("note")
-    if trouble is None:
-        return (
-            f"{said} The database's file is rewritten without old copies; its backups keep theirs."
-        )
-    return (
-        f"{said} Old copies may still be in the database's file, which could not be fully "
-        f"rewritten: {trouble}. Stop what has the database open and run this again with --vacuum."
-    )
+    return said_of_old_copies(said, result, old_copies)
 
 
 def _joined(parts: list[str]) -> str:
@@ -534,17 +481,6 @@ def _joined(parts: list[str]) -> str:
 
 
 def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> int:
-    def show(text: str, stream: Any) -> None:
-        print(terminal_safe(text), file=stream)
-
-    def finish(key: str, value: dict[str, Any], lines: Callable[[], list[str]]) -> None:
-        if args.output_format == "json":
-            payload = {"schema_version": SCHEMA_VERSION, key: value}
-            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-        else:
-            for line in lines():
-                show(line, sys.stdout)
-
     view = target.preview(args.entry_id)
     if args.revision is not None and args.revision != view["revision"]:
         raise ValueError(
@@ -559,7 +495,7 @@ def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> int:
             "was created under its id. Nothing was erased."
         )
     if args.dry_run:
-        finish("preview", view, lambda: _described(view))
+        print_erasure(args, SCHEMA_VERSION, "preview", view, lambda: _described(view))
         return 0
     nothing_left = _nothing_left(view)
     if nothing_left:
@@ -572,74 +508,32 @@ def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> int:
             "old_copies_may_remain": view["old_copies_may_remain"],
         }
     else:
-        for line in _described(view):
-            show(line, sys.stderr)
-        if not args.yes:
-            _confirmed(args.entry_id)
+        confirm_erasure(args, _described(view), args.entry_id, what="the entry's id")
         result = target.erase({**view, "sha256": args.sha256 or view["sha256"]}, args.reason)
     unfinished = "unfinished" in result
     if args.vacuum and isinstance(target, _LocalStore) and not unfinished:
         # An erasure merges the index itself.
-        vacuum = target.vacuum(merge_index=nothing_left)
-        remains = "error" in vacuum or "note" in vacuum
-        result = {**result, "vacuum": vacuum, "old_copies_may_remain": remains}
-    finish("result", result, lambda: [_outcome(result, target.old_copies, view["removes"])])
+        result = with_vacuum(result, target.vacuum(merge_index=nothing_left))
+    print_erasure(
+        args,
+        SCHEMA_VERSION,
+        "result",
+        result,
+        lambda: [_outcome(result, target.old_copies, view["removes"])],
+    )
     # The entry is erased, but not all that was asked for.
     return 1 if unfinished or (args.vacuum and result["old_copies_may_remain"]) else 0
 
 
 def run_knowledge_delete(args: argparse.Namespace) -> int:
-    from cayu.cli._cloud_agent_api import CayuApiError
-    from cayu.cli._control_plane_actions import _output_aliases_input
-    from cayu.cli.session import _safe_error
-
-    target = None
-    try:
-        if _output_aliases_input(args):
-            print("error: output must not refer to an input file.", file=sys.stderr)
-            return 1
-        with output_destination(args.output, database=args.sqlite):
-            try:
-                target = _open(args)
-                return _run(args, target)
-            except OSError:
-                raise
-            except Exception as exc:
-                # Drivers and SQLite raise types of their own.
-                error: dict[str, Any] = {}
-                message = _safe_error(str(exc), args.postgres)
-                if isinstance(exc, CayuApiError):
-                    error = {"category": exc.category}
-                    if exc.category == "outcome_unknown":
-                        message = (
-                            "Whether the entry was erased is unknown. Run the command again: it "
-                            "finishes what is left, or says that the entry is already erased."
-                        )
-                    elif exc.detail:
-                        message = exc.detail
-                if args.output_format == "json":
-                    print(
-                        json.dumps(
-                            {
-                                "schema_version": SCHEMA_VERSION,
-                                "error": {"message": message, **error},
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                else:
-                    print(f"error: {terminal_safe(message)}", file=sys.stderr)
-                return 1
-    except OutputIsDatabase as exc:
-        print(f"error: {terminal_safe(str(exc))}; nothing was erased.", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(
-            f"error: {terminal_safe(str(exc))}; run the command again to finish or to see that "
-            "the entry is erased.",
-            file=sys.stderr,
-        )
-        return 1
-    finally:
-        if target is not None:
-            target.close()
+    return run_erasure(
+        args,
+        open_target=lambda: _open(args),
+        run=lambda target: _run(args, target),
+        schema_version=SCHEMA_VERSION,
+        unknown=(
+            "Whether the entry was erased is unknown. Run the command again: it "
+            "finishes what is left, or says that the entry is already erased."
+        ),
+        again="run the command again to finish or to see that the entry is erased",
+    )

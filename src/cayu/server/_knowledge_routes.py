@@ -10,6 +10,7 @@ from cayu.server._knowledge_changes import register_knowledge_changes
 from cayu.server._knowledge_erasure import register_knowledge_erasure
 from cayu.server._knowledge_flags import register_knowledge_flags
 from cayu.server._knowledge_outcomes import register_knowledge_outcomes
+from cayu.server._notice_erasure import register_notice_erasure
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
@@ -53,6 +54,15 @@ def register_knowledge_routes(
         app=app,
         protected=protected,
         workflow=workflow,
+        gate=gate,
+        optional_auth_context=optional_auth_context,
+        control_plane_roles=control_plane_roles,
+    )
+    # Flags about knowledge are notices, erased by key like any other.
+    register_notice_erasure(
+        router,
+        app=app,
+        protected=protected,
         gate=gate,
         optional_auth_context=optional_auth_context,
         control_plane_roles=control_plane_roles,

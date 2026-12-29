@@ -17055,6 +17055,11 @@
         "additionalProperties": false,
         "description": "Which revision of which entry to erase, both as the preview named them (``revision``\nand ``sha256``), and optionally why.\n\nThe reason is kept with the record of the erasure, so it must not repeat what is erased.",
         "properties": {
+          "entry_id": {
+            "minLength": 1,
+            "title": "Entry Id",
+            "type": "string"
+          },
           "expected_revision": {
             "maximum": 2147483647.0,
             "minimum": 1.0,
@@ -17080,10 +17085,28 @@
           }
         },
         "required": [
+          "entry_id",
           "expected_revision",
           "expected_sha256"
         ],
         "title": "EraseKnowledgeRequest",
+        "type": "object"
+      },
+      "EraseNoticesRequest": {
+        "additionalProperties": false,
+        "description": "What the keys of the notices to erase start with.",
+        "properties": {
+          "prefix": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefix"
+        ],
+        "title": "EraseNoticesRequest",
         "type": "object"
       },
       "EvalAdditionCommitRequest": {
@@ -65364,6 +65387,107 @@
         "summary": "Knowledge Source Changed"
       }
     },
+    "/api/knowledge/erase": {
+      "post": {
+        "description": "Erase the entry, every revision of it and every flag about it, for good. Repeating\nit finishes one that was cut short, and otherwise changes nothing.",
+        "operationId": "erase_api_knowledge_erase_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EraseKnowledgeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Erase Api Knowledge Erase Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Erase"
+      }
+    },
+    "/api/knowledge/erasure": {
+      "get": {
+        "description": "What erasing the entry for good would remove and what it would leave. Changes\nnothing. ``sessions_after`` pages through the sessions that were shown it\n(``next_reader_session``).",
+        "operationId": "preview_erasure_api_knowledge_erasure_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sessions_after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sessions After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Erasure Api Knowledge Erasure Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Erasure"
+      }
+    },
     "/api/knowledge/flags": {
       "get": {
         "description": "Flags that still need a person, oldest first, each beside its entry's current\nrevision; ``include_confirmed`` and ``include_settled`` add the answered ones.",
@@ -66151,119 +66275,6 @@
         "summary": "Confirm Knowledge"
       }
     },
-    "/api/knowledge/{entry_id}/erase": {
-      "post": {
-        "description": "Erase the entry, every revision of it and every flag about it, for good. Repeating\nit finishes one that was cut short, and otherwise changes nothing.",
-        "operationId": "erase_api_knowledge__entry_id__erase_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "entry_id",
-            "required": true,
-            "schema": {
-              "minLength": 1,
-              "title": "Entry Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EraseKnowledgeRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Erase Api Knowledge  Entry Id  Erase Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Erase"
-      }
-    },
-    "/api/knowledge/{entry_id}/erasure": {
-      "get": {
-        "description": "What erasing the entry for good would remove and what it would leave. Changes\nnothing. ``sessions_after`` pages through the sessions that were shown it\n(``next_reader_session``).",
-        "operationId": "preview_erasure_api_knowledge__entry_id__erasure_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "entry_id",
-            "required": true,
-            "schema": {
-              "minLength": 1,
-              "title": "Entry Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "sessions_after",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 2048,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Sessions After"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Preview Erasure Api Knowledge  Entry Id  Erasure Get",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Preview Erasure"
-      }
-    },
     "/api/knowledge/{entry_id}/flags": {
       "get": {
         "description": "Every flag on one entry with the flagged revisions' text beside the current one.",
@@ -66588,6 +66599,109 @@
           }
         },
         "summary": "Revise Knowledge"
+      }
+    },
+    "/api/notices/erase": {
+      "post": {
+        "description": "Erase every notice whose key starts with ``prefix`` for good, open questions and\nearlier occurrences included. Repeating it finishes one that was cut short.",
+        "operationId": "erase_notices_api_notices_erase_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EraseNoticesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Erase Notices Api Notices Erase Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Erase Notices"
+      }
+    },
+    "/api/notices/erasure": {
+      "get": {
+        "description": "The notices whose key starts with ``prefix``, settled or open, without their text.\nChanges nothing. Pass ``next_notice`` as ``after`` until it is null.",
+        "operationId": "preview_notice_erasure_api_notices_erasure_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "prefix",
+            "required": true,
+            "schema": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "title": "Prefix",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Notice Erasure Api Notices Erasure Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Notice Erasure"
       }
     },
     "/api/operations/snapshot": {

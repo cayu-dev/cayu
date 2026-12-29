@@ -542,6 +542,15 @@ erases a customer or a project. End the prefix where the name ends: `"customer-7
 the keys of customer 70. An empty prefix is refused. Stop raising notices under the prefix
 first, and make the call again if it was cut short.
 
+From a terminal, `cayu inbox delete-notices customer-7:` lists the notices that would go, asks
+for the prefix and erases them, on a running agent or, with `--sqlite` or `--postgres`, in a
+local database. `--dry-run` only lists them. With `--sqlite`, `--vacuum` also rewrites the file
+so that no old copy of the text stays in it. When a deletion in a local database fails after
+some notices went, the result says why (`unfinished` with `--json`) and the command exits with
+1. Over HTTP, `GET /api/notices/erasure?prefix=...` lists them a page at a time (pass
+`next_notice` as `after` until it is null) and `POST /api/notices/erase` with `{"prefix":
+"..."}` erases them; both need full access. The keys are shown, the text isn't.
+
 Copies of the text can outlive the deletion outside the table. On SQLite the store overwrites
 what it deletes, but the write-ahead log holds old pages until it is checkpointed and written
 over, text that an older Cayu version changed can stay in the file until `VACUUM` rewrites

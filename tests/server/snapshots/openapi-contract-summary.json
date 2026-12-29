@@ -10383,6 +10383,182 @@
         }
       }
     },
+    "/api/knowledge/erasure": {
+      "get": {
+        "operation_id": "preview_erasure_api_knowledge_erasure_get",
+        "parameters": [
+          {
+            "name": "entry_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          },
+          {
+            "name": "sessions_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sessions After"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "additionalProperties": true,
+                "title": "Response Preview Erasure Api Knowledge Erasure Get",
+                "type": "object"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/erase": {
+      "post": {
+        "operation_id": "erase_api_knowledge_erase_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/EraseKnowledgeRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "additionalProperties": true,
+                "title": "Response Erase Api Knowledge Erase Post",
+                "type": "object"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/notices/erasure": {
+      "get": {
+        "operation_id": "preview_notice_erasure_api_notices_erasure_get",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "title": "Prefix",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "additionalProperties": true,
+                "title": "Response Preview Notice Erasure Api Notices Erasure Get",
+                "type": "object"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/notices/erase": {
+      "post": {
+        "operation_id": "erase_notices_api_notices_erase_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/EraseNoticesRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "additionalProperties": true,
+                "title": "Response Erase Notices Api Notices Erase Post",
+                "type": "object"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/inbox/{item_id}/settle": {
       "post": {
         "operation_id": "settle_inbox_item_api_inbox__item_id__settle_post",
@@ -11563,104 +11739,6 @@
           "200": {
             "content": {
               "application/json": {}
-            }
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "$ref": "#/components/schemas/HTTPValidationError"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/knowledge/{entry_id}/erase": {
-      "post": {
-        "operation_id": "erase_api_knowledge__entry_id__erase_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "entry_id",
-            "required": true,
-            "schema": {
-              "minLength": 1,
-              "title": "Entry Id",
-              "type": "string"
-            }
-          }
-        ],
-        "request_body": {
-          "content": {
-            "application/json": {
-              "$ref": "#/components/schemas/EraseKnowledgeRequest"
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "additionalProperties": true,
-                "title": "Response Erase Api Knowledge  Entry Id  Erase Post",
-                "type": "object"
-              }
-            }
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "$ref": "#/components/schemas/HTTPValidationError"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/knowledge/{entry_id}/erasure": {
-      "get": {
-        "operation_id": "preview_erasure_api_knowledge__entry_id__erasure_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "entry_id",
-            "required": true,
-            "schema": {
-              "minLength": 1,
-              "title": "Entry Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "sessions_after",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 2048,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Sessions After"
-            }
-          }
-        ],
-        "request_body": {
-          "content": {}
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "additionalProperties": true,
-                "title": "Response Preview Erasure Api Knowledge  Entry Id  Erasure Get",
-                "type": "object"
-              }
             }
           },
           "422": {
@@ -25450,6 +25528,11 @@
       "additionalProperties": false,
       "description": "Which revision of which entry to erase, both as the preview named them (``revision``\nand ``sha256``), and optionally why.\n\nThe reason is kept with the record of the erasure, so it must not repeat what is erased.",
       "properties": {
+        "entry_id": {
+          "minLength": 1,
+          "title": "Entry Id",
+          "type": "string"
+        },
         "expected_revision": {
           "maximum": 2147483647.0,
           "minimum": 1.0,
@@ -25475,10 +25558,28 @@
         }
       },
       "required": [
+        "entry_id",
         "expected_revision",
         "expected_sha256"
       ],
       "title": "EraseKnowledgeRequest",
+      "type": "object"
+    },
+    "EraseNoticesRequest": {
+      "additionalProperties": false,
+      "description": "What the keys of the notices to erase start with.",
+      "properties": {
+        "prefix": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "title": "Prefix",
+          "type": "string"
+        }
+      },
+      "required": [
+        "prefix"
+      ],
+      "title": "EraseNoticesRequest",
       "type": "object"
     },
     "EvalAssertionPresentationV1": {

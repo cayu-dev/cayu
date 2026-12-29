@@ -73,7 +73,7 @@ def test_an_approved_entry_is_shown_and_erased_with_its_flags_and_recall() -> No
                 "Look",
             )
         )
-        shown = client.get("/api/knowledge/note/erasure").json()
+        shown = client.get("/api/knowledge/erasure", params={"entry_id": "note"}).json()
         assert (shown["revision"], shown["erased"]) == (2, False)
         assert (shown["removes"]["revisions"], shown["removes"]["flags"]) == (2, 1)
         assert shown["removes"]["recall_deliveries"] == {
@@ -83,19 +83,23 @@ def test_an_approved_entry_is_shown_and_erased_with_its_flags_and_recall() -> No
         }
         assert "secret" not in str(shown)
 
-        digest = {"expected_sha256": shown["sha256"]}
-        old = client.post("/api/knowledge/note/erase", json={"expected_revision": 1, **digest})
+        digest = {"entry_id": "note", "expected_sha256": shown["sha256"]}
+        old = client.post(
+            "/api/knowledge/erase", json={"entry_id": "note", "expected_revision": 1, **digest}
+        )
         assert old.status_code == 409 and "nothing was erased" in old.json()["detail"]
-        assert client.post("/api/knowledge/note/erase", json={}).status_code == 422
+        assert client.post("/api/knowledge/erase", json={"entry_id": "note"}).status_code == 422
         # Without the digest it could be another entry under the same id.
         assert (
-            client.post("/api/knowledge/note/erase", json={"expected_revision": 2}).status_code
+            client.post(
+                "/api/knowledge/erase", json={"entry_id": "note", "expected_revision": 2}
+            ).status_code
             == 422
         )
-        other = {"expected_revision": 2, "expected_sha256": "0" * 64}
-        assert client.post("/api/knowledge/note/erase", json=other).status_code == 409
+        other = {"entry_id": "note", "expected_revision": 2, "expected_sha256": "0" * 64}
+        assert client.post("/api/knowledge/erase", json=other).status_code == 409
         body = {"expected_revision": 2, "reason": "They asked", **digest}
-        erased = client.post("/api/knowledge/note/erase", json=body).json()
+        erased = client.post("/api/knowledge/erase", json=body).json()
         assert erased == {
             "entry_id": "note",
             "entry_erased": True,
@@ -104,12 +108,23 @@ def test_an_approved_entry_is_shown_and_erased_with_its_flags_and_recall() -> No
             "proposals": [],
             "old_copies_may_remain": False,
         }
-        again = client.post("/api/knowledge/note/erase", json=body)
+        again = client.post("/api/knowledge/erase", json=body)
         assert again.status_code == 200 and again.json()["entry_erased"] is False
-        after = client.get("/api/knowledge/note/erasure").json()
+        after = client.get("/api/knowledge/erasure", params={"entry_id": "note"}).json()
         assert after["erased"] and after["entry"] is None
         assert after["removals"][-1]["reason"] == "They asked"
         assert after["removals"][-1]["erased_by"] == "cayu:trusted-local-development"
+
+
+@pytest.mark.parametrize("entry_id", ["team/fees", "kept", "a/../b", "50% off? #1"])
+def test_every_id_can_be_erased(entry_id: str) -> None:
+    store = InMemoryKnowledgeStore([KnowledgeEntry(id=entry_id, text="A fact.")], access_scope=_ALL)
+    with _client(store) as client:
+        shown = client.get("/api/knowledge/erasure", params={"entry_id": entry_id}).json()
+        assert shown["entry_id"] == entry_id
+        body = {"entry_id": entry_id, "expected_revision": 1, "expected_sha256": shown["sha256"]}
+        assert client.post("/api/knowledge/erase", json=body).json()["entry_erased"] is True
+    assert asyncio.run(store.get_entry(entry_id)) is None
 
 
 def test_an_entry_outside_what_is_reviewed_reads_like_one_that_is_not_there() -> None:
@@ -137,15 +152,15 @@ def test_an_entry_outside_what_is_reviewed_reads_like_one_that_is_not_there() ->
             (response.status_code, response.json())
             for entry_id in ("theirs", "gone", "other-team", "other-team-gone", "missing")
             for response in (
-                client.get(f"/api/knowledge/{entry_id}/erasure"),
-                client.post(f"/api/knowledge/{entry_id}/erase", json=_GONE),
+                client.get("/api/knowledge/erasure", params={"entry_id": entry_id}),
+                client.post("/api/knowledge/erase", json={"entry_id": entry_id, **_GONE}),
             )
         ]
         assert answers == [(404, {"detail": "Knowledge entry not found."})] * 10
         for _ in range(2):
-            shown = client.get("/api/knowledge/mine/erasure").json()
-            body = {"expected_revision": 1, "expected_sha256": shown["sha256"]}
-            mine = client.post("/api/knowledge/mine/erase", json=body)
+            shown = client.get("/api/knowledge/erasure", params={"entry_id": "mine"}).json()
+            body = {"entry_id": "mine", "expected_revision": 1, "expected_sha256": shown["sha256"]}
+            mine = client.post("/api/knowledge/erase", json=body)
             assert mine.status_code == 200
     assert asyncio.run(store.get_entry("theirs")) is not None
 
@@ -162,10 +177,14 @@ def test_the_deletion_itself_is_held_to_what_is_reviewed(monkeypatch) -> None:
         return {}
 
     monkeypatch.setattr("cayu.server._knowledge_erasure.knowledge_erasure_view", looked)
-    body = {"expected_revision": 1, "expected_sha256": knowledge_revision_sha256(theirs)}
+    body = {
+        "entry_id": "note",
+        "expected_revision": 1,
+        "expected_sha256": knowledge_revision_sha256(theirs),
+    }
     for limit in ({"knowledge_review_namespace": "ours"}, {"knowledge_review_labels": {"a": "b"}}):
         with _client(store, **limit) as client:
-            assert client.post("/api/knowledge/note/erase", json=body).status_code == 404
+            assert client.post("/api/knowledge/erase", json=body).status_code == 404
     assert asyncio.run(store.get_entry("note")) is not None
 
 
@@ -179,10 +198,10 @@ def test_a_proposal_goes_with_its_replacement() -> None:
     proposal = asyncio.run(publish())
     entry_id = proposal.replacement.entry_id
     with _client(store) as client:
-        shown = client.get(f"/api/knowledge/{entry_id}/erasure").json()
-        body = {"expected_revision": 1, "expected_sha256": shown["sha256"]}
-        erased = client.post(f"/api/knowledge/{entry_id}/erase", json=body)
-        again = client.get(f"/api/knowledge/{entry_id}/erasure").json()
+        shown = client.get("/api/knowledge/erasure", params={"entry_id": entry_id}).json()
+        body = {"entry_id": entry_id, "expected_revision": 1, "expected_sha256": shown["sha256"]}
+        erased = client.post("/api/knowledge/erase", json=body)
+        again = client.get("/api/knowledge/erasure", params={"entry_id": entry_id}).json()
     sources = sorted(source.entry_id for source in proposal.sources)
     assert shown["removes"]["maintenance_proposals"] == [proposal.id]
     assert (shown["leaves"]["replaced_entries"], shown["erased_proposals"]) == (sources, [])
@@ -205,8 +224,8 @@ def test_a_caller_whose_view_is_limited_is_refused() -> None:
     config = ServerConfig.protected(person)
     with _client(store, config=config, inbox_access=everything) as client:
         for response in (
-            client.get("/api/knowledge/note/erasure"),
-            client.post("/api/knowledge/note/erase", json=_GONE),
+            client.get("/api/knowledge/erasure", params={"entry_id": "note"}),
+            client.post("/api/knowledge/erase", json={"entry_id": "note", **_GONE}),
         ):
             assert response.status_code == 403
     assert asyncio.run(store.get_entry("note", access_scope=_ALL)) is not None

@@ -60,6 +60,12 @@ _NOT_PRINTED = frozenset(
         "--answer",
         "--idempotency-key",
         "--actor-type",
+        "--server-url",
+        "--authorization-env",
+        "--wake-timeout-seconds",
+        "--sqlite",
+        "--postgres",
+        "prefix",
     ]
 )
 
