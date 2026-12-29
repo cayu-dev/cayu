@@ -1491,7 +1491,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     async def refresh_task_retry_key(self, retry_key: str) -> TaskRetryKeyState | None:
         retry_key = await unscoped_task_retry_key(retry_key)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+        async with self._connection() as conn, conn.cursor() as cur:
             # Read the winner after the key lock, even under a stronger session default.
             await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             await self._lock_verified_work_identity(cur, "retry-key", retry_key)
@@ -3299,7 +3299,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     ) -> Task:
         request, request_sha256 = prepare_task_terminalization(request)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     if deferred:
@@ -3489,7 +3489,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             "session_instance_id",
         )
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     task = await self._load_task_locked(cur, request.task_id)
@@ -3670,7 +3670,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     ) -> TaskInterruptedHandoffReceipt:
         request, request_sha256 = prepare_interrupted_task_handoff(request)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -4278,7 +4278,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         from cayu.storage._postgres_task_graphs import lock_task_graphs
 
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     if observed is not None:
@@ -4477,7 +4477,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._ensure_ready()
         notification_sender_pid: int | None = None
         notification_sender_connection: Any | None = None
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     task = await self._load_task_locked(cur, request.task_id)
@@ -4672,7 +4672,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
 
         await self._ensure_ready()
         notification_sender_pid: int | None = None
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await lock_task_graphs(cur, (request.task_id,))
@@ -4905,7 +4905,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         from cayu.storage._postgres_task_graphs import lock_task_graphs
 
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await lock_task_graphs(cur, (task_id,))
@@ -5013,7 +5013,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         )
         claim_generation = validate_claim_generation(claim_generation)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -5301,7 +5301,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     async def resume_task(self, task_id: str) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 prior = await self._load_task_locked(cur, task_id)
                 await cur.execute(
@@ -5952,7 +5952,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         extend_seconds = _validate_task_positive_int(extend_seconds, "extend_seconds")
 
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 await self._lock_concurrency_key_for_renewal(cur, task_id)
                 task = await self._load_task_locked(cur, task_id)
@@ -6038,7 +6038,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         )
         claim_generation = validate_claim_generation(claim_generation)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 task = await self._load_task_locked(cur, task_id)
                 await cur.execute(
@@ -6072,7 +6072,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
 
         request = copy_abandoned_task_restart_request(request)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 task = await self._load_task_locked(cur, request.task_id)
@@ -6115,7 +6115,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         claim_generation = validate_claim_generation(claim_generation)
 
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 if defer_seconds is not None:
                     # Reads after waiting for attempt and event locks need fresh snapshots.
@@ -6233,7 +6233,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         claim_generation = validate_claim_generation(claim_generation)
 
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 task = await self._load_task_locked(cur, task_id)
                 now = await self._database_now(cur)
@@ -6469,7 +6469,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         reason = _copy_optional_status_reason(reason)
         payload = _copy_optional_status_payload(payload)
         await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn:
+        async with self._connection() as conn:
             async with conn.cursor() as cur:
                 prior = await self._load_task_locked(cur, task_id)
                 await cur.execute(
