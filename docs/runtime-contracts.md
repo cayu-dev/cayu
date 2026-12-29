@@ -11672,6 +11672,12 @@ two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
   released when the next attempt reserves its own. A budget without a `reservation` counts
   only calls that reported their usage. `limits` and a default `causal_budget_id` belong
   to one attempt; a `causal_budget_id` set on the request spans them all.
+- When an attempt that the current call ran ended with `outcome.limit_reached == "estimated_cost"`
+  and no `model.started` event in its stored events (a budget cap or an unpriced model refused
+  it before any model call), `run_once` returns that outcome without closing it or starting
+  another attempt in the same call. The refused attempt counts as used; a later call closes
+  it and starts the next attempt if attempts remain. A budget reached after a `model.started`
+  event, or any other pre-model failure, still starts the next attempt in the same call.
 - An attempt without a settled outcome is first settled by the steps of
   `CayuApp.reconcile_orphaned_sessions`, without its inactivity window: only
   when the store attests that its execution owner is lost, or when its committed

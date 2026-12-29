@@ -389,6 +389,12 @@ The first attempt has the id you gave, the next ones `ID~attempt-2`,
 - It ended by itself and received nothing but this request: its run failed, or was
   interrupted by a limit, a cancelled task or a worker's shutdown. It is closed for good,
   and the next one starts. You can read or fork it, not resume it.
+- A budget or missing model price refused it before any model call
+  (`outcome.limit_reached == "estimated_cost"` with no `model.started` event): if this
+  call ran that attempt, it is returned and no further attempt starts in this call, so a
+  refusal uses at most one attempt per call. A later call finds it, closes it and starts
+  the next one. A budget reached after a model call still starts the next attempt in the
+  same call.
 - Its worker is gone: Cayu has proof when the worker's lease on the session has
   lapsed or its process has died. `run_once` settles that session, so the old
   worker can't write to it any more, and starts the next one. If it had completed

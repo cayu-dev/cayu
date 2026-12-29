@@ -8,6 +8,7 @@ never finished.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 from cayu.events import Event, EventType, event_with_durable_sequence
@@ -182,6 +183,11 @@ async def run_once(app: CayuApp, request: RunRequest, *, attempts: int = 1) -> R
       the call and use no attempt.
     - No further attempt starts once ``request.execution_deadline`` has passed; it
       covers all attempts, while ``request.limits`` apply to each.
+    - When an attempt that this call ran is refused by a budget or missing model price
+      before any model call (``outcome.limit_reached == "estimated_cost"`` with no
+      ``model.started`` event), that outcome is returned and no further attempt starts in
+      this call; it counts as used, and a later call still closes it and starts the next
+      attempt. A budget reached after a model call keeps starting the next attempt.
     - The last attempt that left a trace answers, also when earlier ones are gone or
       ``attempts`` is lower than before. If it was deleted, :class:`RunOnceSessionDeleted` is
       raised. Retention leaves no trace: an attempt it removed runs again unless a later one
@@ -274,6 +280,7 @@ async def _run_attempts(
                     outcome.ok
                     or used >= attempts
                     or request.execution_deadline.expired
+                    or (used == started and _refused_by_budget_before_model(outcome, events))
                     or not await ended_by_itself(app, newest, events, next_name)
                 ):
                     return outcome
@@ -290,6 +297,17 @@ async def _run_attempts(
         started = following
         if ran.ok:
             return ran
+
+
+def _refused_by_budget_before_model(outcome: RunOutcome, events: Sequence[Event]) -> bool:
+    """Whether a budget or missing price refused this attempt before any model call.
+
+    Another attempt in the same call would hit the same cap or price book, so this call
+    stops and returns the refused attempt; a later call still starts the next one.
+    """
+    return outcome.limit_reached == "estimated_cost" and not any(
+        event.type == EventType.MODEL_STARTED for event in events
+    )
 
 
 async def _last_attempt(app: CayuApp, session_id: str) -> tuple[int, bool] | None:

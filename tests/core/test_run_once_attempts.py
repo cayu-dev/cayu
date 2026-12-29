@@ -3,15 +3,34 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 
 import pytest
 from tests.core.test_run_once import _app, _BlockingProvider, _request, _spec, _text_turn
 
-from cayu import AgentSpec, Message, ResumeRequest, RunRequest, SessionStatus, run_to_completion
+from cayu import (
+    AgentSpec,
+    CayuApp,
+    Message,
+    ResumeRequest,
+    RunRequest,
+    SessionStatus,
+    run_to_completion,
+)
+from cayu.budgets import (
+    BudgetLimit,
+    BudgetPolicy,
+    BudgetReservation,
+    InMemoryBudgetLedger,
+    ModelPrice,
+    PriceBook,
+)
 from cayu.deadlines import ExecutionDeadline
 from cayu.evals import ScriptedModelProvider, scripted_structured_output
+from cayu.events import EventType
 from cayu.providers import ModelStreamEvent
 from cayu.sessions import (
+    EventQuery,
     InMemorySessionStore,
     RunOnceMismatch,
     RunOnceSessionNotFinished,
@@ -291,3 +310,160 @@ def test_attempt_ids_and_refused_arguments() -> None:
         asyncio.run(_ask(app, 2, session_id=long_id))
     assert RunRequest(agent_name="a", session_id=long_id, messages=[]).session_id == long_id
     assert asyncio.run(_statuses(app)) == [None, None, None]
+
+
+def _price_book(*, model: str = "scripted-model") -> PriceBook:
+    return PriceBook(
+        price_book_version="test",
+        prices=(
+            ModelPrice.fixed(
+                provider_name="scripted",
+                model=model,
+                match="exact",
+                input_per_million=Decimal(1),
+                output_per_million=Decimal(1),
+            ),
+        ),
+    )
+
+
+def _metered(
+    turn: tuple[ModelStreamEvent, ...] | list[ModelStreamEvent],
+    *,
+    input_tokens: int = 100,
+    output_tokens: int = 50,
+) -> list[ModelStreamEvent]:
+    usage = {"input_tokens": input_tokens, "output_tokens": output_tokens}
+    return [
+        ModelStreamEvent.completed({**event.payload, "usage": usage})
+        if event.type == "completed"
+        else event
+        for event in turn
+    ]
+
+
+def _budgeted_app(
+    provider: ScriptedModelProvider,
+    budget: BudgetLimit,
+    *,
+    store: InMemorySessionStore | None = None,
+    ledger: InMemoryBudgetLedger | None = None,
+) -> CayuApp:
+    app = CayuApp(
+        session_store=store,
+        budget_policy=BudgetPolicy(limits=(budget,)),
+        budget_ledger=ledger or InMemoryBudgetLedger(),
+    )
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="verifier", model="scripted-model"))
+    return app
+
+
+def test_app_budget_refusal_uses_one_attempt_and_later_call_completes() -> None:
+    prices = _price_book()
+    step = BudgetReservation(max_input_tokens=1_000_000, max_output_tokens=0)
+    store = InMemorySessionStore()
+    ledger = InMemoryBudgetLedger()
+    provider = ScriptedModelProvider([_metered(GOOD)])
+    refusing = BudgetLimit.usd("0.50", scope="app", pricing=prices, reservation=step)
+    allowing = BudgetLimit.usd("5", scope="app", pricing=prices, reservation=step)
+    app = _budgeted_app(provider, refusing, store=store, ledger=ledger)
+
+    async def scenario():
+        first = await run_once(app, _request(), attempts=3)
+        after_first = await _statuses(app)
+        assert len(provider.requests) == 0
+
+        raised = _budgeted_app(provider, allowing, store=store, ledger=ledger)
+        second = await run_once(raised, _request(), attempts=3)
+        return first, after_first, second, await _statuses(raised)
+
+    first, after_first, second, after_second = asyncio.run(scenario())
+    assert first.status is SessionStatus.INTERRUPTED
+    assert first.limit_reached == "estimated_cost"
+    assert first.session_id == BASE
+    assert after_first == [SessionStatus.INTERRUPTED, None, None]
+    assert second.ok and second.session_id == SECOND
+    assert second.structured_output is not None
+    assert second.structured_output.output == {"verdict": "real"}
+    assert len(provider.requests) == 1
+    assert after_second == [SessionStatus.INTERRUPTED, SessionStatus.COMPLETED, None]
+
+
+def test_unpriced_model_refusal_uses_one_attempt_per_call() -> None:
+    store = InMemorySessionStore()
+    ledger = InMemoryBudgetLedger()
+    provider = ScriptedModelProvider([_metered(GOOD)])
+    unpriced = BudgetLimit.usd("5", scope="app", pricing=_price_book(model="other-model"))
+    priced = BudgetLimit.usd("5", scope="app", pricing=_price_book(model="scripted-model"))
+    app = _budgeted_app(provider, unpriced, store=store, ledger=ledger)
+
+    async def scenario():
+        first = await run_once(app, _request(), attempts=3)
+        after_first = await _statuses(app)
+        # A second call while the model is still unpriced uses at most one more attempt.
+        second = await run_once(app, _request(), attempts=3)
+        after_second = await _statuses(app)
+        assert len(provider.requests) == 0
+
+        allowed = _budgeted_app(provider, priced, store=store, ledger=ledger)
+        third = await run_once(allowed, _request(), attempts=3)
+        return first, after_first, second, after_second, third, await _statuses(allowed)
+
+    first, after_first, second, after_second, third, after_third = asyncio.run(scenario())
+    assert first.status is SessionStatus.INTERRUPTED
+    assert first.limit_reached == "estimated_cost"
+    assert first.session_id == BASE
+    assert after_first == [SessionStatus.INTERRUPTED, None, None]
+    assert second.status is SessionStatus.INTERRUPTED
+    assert second.limit_reached == "estimated_cost"
+    assert second.session_id == SECOND
+    assert after_second == [SessionStatus.INTERRUPTED, SessionStatus.INTERRUPTED, None]
+    assert third.ok and third.session_id == THIRD
+    assert len(provider.requests) == 1
+    assert after_third == [
+        SessionStatus.INTERRUPTED,
+        SessionStatus.INTERRUPTED,
+        SessionStatus.COMPLETED,
+    ]
+
+
+def test_budget_reached_after_model_call_starts_next_attempt_in_same_call() -> None:
+    prices = _price_book()
+    provider = ScriptedModelProvider(
+        [_metered(BAD, input_tokens=1_000_000, output_tokens=0), _metered(GOOD)]
+    )
+    budget = BudgetLimit.usd("0.50", scope="session", pricing=prices)
+    app = _app(provider)
+
+    async def scenario():
+        outcome = await run_once(app, _request(budget_limits=(budget,)), attempts=3)
+        first_events = await app.session_store.query_events(EventQuery(session_id=BASE))
+        return outcome, first_events, await _statuses(app)
+
+    outcome, first_events, statuses = asyncio.run(scenario())
+    assert outcome.ok and outcome.session_id == SECOND
+    assert len(provider.requests) == 2
+    assert statuses == [SessionStatus.INTERRUPTED, SessionStatus.COMPLETED, None]
+    assert any(record.event.type is EventType.MODEL_STARTED for record in first_events)
+    assert any(
+        record.event.type is EventType.SESSION_INTERRUPTED
+        and record.event.payload.get("limit") == "estimated_cost"
+        for record in first_events
+    )
+
+
+def test_failure_after_model_call_starts_next_attempt_in_same_call() -> None:
+    prices = _price_book()
+    provider = ScriptedModelProvider([_metered(BAD), _metered(GOOD)])
+    budget = BudgetLimit.usd("5", scope="app", pricing=prices)
+    app = _budgeted_app(provider, budget)
+
+    async def scenario():
+        outcome = await _ask(app, 3)
+        return outcome, await _statuses(app)
+
+    outcome, statuses = asyncio.run(scenario())
+    assert outcome.ok and outcome.session_id == SECOND
+    assert len(provider.requests) == 2
+    assert statuses == [SessionStatus.FAILED, SessionStatus.COMPLETED, None]
