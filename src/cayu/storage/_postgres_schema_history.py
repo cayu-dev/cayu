@@ -63,6 +63,13 @@ from cayu.storage._external_content_schema import (
     POSTGRES_EXTERNAL_CONTENT_DDL,
 )
 from cayu.storage._external_wait_schema import POSTGRES_EXTERNAL_WAIT_DDL
+from cayu.storage._failed_session_look_schema import (
+    FAILED_SESSION_LOOK_INDEX,
+    FAILED_SESSION_LOOK_REVISION,
+    FAILED_STATUS_SQL,
+    POSTGRES_FAILED_SESSION_LOOK_DDL,
+    POSTGRES_FAILED_SESSION_LOOK_INDEX_DDL,
+)
 from cayu.storage._knowledge_erasure_schema import (
     KNOWLEDGE_ERASURE_REVISION,
     POSTGRES_KNOWLEDGE_ERASURE_DDL,
@@ -1211,6 +1218,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     CHARGE_BY_HAND_REVISION: POSTGRES_CHARGE_BY_HAND_DDL,
     # Which session has a workspace, for every process that shares the store.
     WORKSPACE_CLAIMS_REVISION: POSTGRES_WORKSPACE_CLAIMS_DDL,
+    # Which failed sessions owe nothing. The index is built concurrently, below.
+    FAILED_SESSION_LOOK_REVISION: POSTGRES_FAILED_SESSION_LOOK_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),
@@ -5194,6 +5203,17 @@ _CONCURRENT_INDEX_MIGRATIONS: dict[int, tuple[_ConcurrentIndexMigration, ...]] =
                 drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {name}",
             )
             for name, (table, columns) in RECALL_DELIVERY_REFERENCES.items()
+        ),
+    ),
+    # The sweeps list the failed sessions that they still have to look at from this index.
+    FAILED_SESSION_LOOK_REVISION: (
+        _ConcurrentIndexMigration(
+            index_name=FAILED_SESSION_LOOK_INDEX,
+            table_name="cayu_sessions",
+            key_definitions=("failure_look", "updated_at", "id"),
+            predicate_definition=FAILED_STATUS_SQL,
+            create_statement=POSTGRES_FAILED_SESSION_LOOK_INDEX_DDL,
+            drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {FAILED_SESSION_LOOK_INDEX}",
         ),
     ),
     # Recovery lists the sessions whose checkpoint holds an unsettled invocation

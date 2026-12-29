@@ -2780,6 +2780,23 @@ evidence was repaired. Fully published approval/input pauses are not selected by
 this repair. Stores without native execution keep the requested
 inactivity guard for committed-decision recovery.
 
+This sweep and `recover_abandoned_sessions` read a failed session once and then only after
+it changed. When a sweep finds that a failed session owes nothing, it stores that on the
+session's row, and the next sweeps don't list it. A write of its checkpoint, or a change of
+its status or run, removes the mark. SQLite and PostgreSQL do that with triggers, so it
+holds whichever version of Cayu writes. A session is read again in every sweep while it still
+owes something: a close that hasn't finished, a run that never let go of it, a recovery claim,
+an unfinished environment cleanup, a call whose subagent is still open, a held call that
+nobody has withdrawn yet. So is one whose
+environment isn't registered in the process that sweeps. After an upgrade that adds the mark,
+or that teaches the sweeps a new kind of debt, the first sweep reads every failed session
+once, however old. It stores what it found page by page, so a sweep that is stopped goes on
+where it was. This sweep finishes only what ended in the last seven days and otherwise just
+stores the mark. `recover_abandoned_sessions` has no such limit. On PostgreSQL a sweep leaves
+out a session whose row another transaction has locked, and the next sweep looks at it. If the
+lock is taken after the sweep read the page, finishing that session waits for it. A custom
+`SessionStore` keeps no marks, and its failed sessions are listed in every sweep.
+
 The sweep doesn't free an `interrupted` session whose stop is fully published but whose
 worker was lost before it released the session. Such a session refuses a new message and
 its deletion, until `recover_incomplete_session` releases it.

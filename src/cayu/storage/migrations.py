@@ -41,6 +41,7 @@ from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
+from cayu.storage._failed_session_look_schema import FAILED_SESSION_LOOK_REVISION
 from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION
 from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
@@ -1048,6 +1049,14 @@ REVISIONS: tuple[Revision, ...] = (
     # stays at revision 161's. Session stores require it.
     Revision(
         revision=WORKSPACE_CLAIMS_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_sessions.failure_look says which failed sessions a sweep found to owe nothing.
+    # Triggers clear it with every change, so the writes of older binaries, which never read
+    # it, clear it too. The floor stays at revision 161's. Session stores require it.
+    Revision(
+        revision=FAILED_SESSION_LOOK_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

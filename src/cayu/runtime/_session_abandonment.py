@@ -28,6 +28,11 @@ from cayu.runtime import _closed_subagent_calls, _sandbox_discard
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
+from cayu.runtime._failed_session_debts import (
+    FAILED_SESSION_RULES,
+    a_subagent_call_is_open,
+    owes_by_checkpoint,
+)
 from cayu.runtime._held_tool_call_stop import taken_calls
 from cayu.runtime._inline_dispatch import nothing_pruned_since
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
@@ -713,13 +718,19 @@ _CLOSE_BLOCKING_STATUSES = frozenset({SessionStatus.RUNNING, SessionStatus.INTER
 # How far back the reconciliation sweep looks for a committed abandonment or
 # interruption that stopped before publishing its terminal evidence.
 _UNFINISHED_TERMINAL_LOOKBACK = timedelta(days=7)
-_OPEN_STATUSES = (SessionStatus.PENDING, SessionStatus.INTERRUPTED)
 # What the reconciliation sweep's first step looks at.
 _ORPHAN_STATUSES = (
     SessionStatus.RUNNING,
     SessionStatus.INTERRUPTING,
     SessionStatus.INTERRUPTED,
 )
+
+
+def _surely_owes_nothing(session: Session, checkpoint: dict[str, Any] | None) -> bool:
+    try:
+        return owes_by_checkpoint(session, checkpoint) is False
+    except Exception:
+        return False  # Whoever finishes it says what is wrong with it.
 
 
 class InterruptionUnfinished(SessionStatusConflict):
@@ -2388,6 +2399,116 @@ class SessionAbandonment:
             )
         )
 
+    async def _owes_nothing(self, session: Session, checkpoint: dict[str, Any] | None) -> bool:
+        """Whether no sweep has anything to finish for a failed session until it changes.
+
+        Every kind of debt is decided here, whichever sweep finishes it. What only something
+        outside the session can settle, an environment that isn't registered here or a
+        subagent that is still open, counts as owed: nothing would say that it changed.
+        """
+
+        owes = owes_by_checkpoint(session, checkpoint)
+        if owes is not None:
+            return not owes
+        record = abandoned_session_from_checkpoint(checkpoint)
+        if (
+            (checkpoint or {}).get("environment_factory_reconnect")
+            or settled_invocation_terminal_decision_from_checkpoint(checkpoint) is not None
+        ) and await self._environment_unregistered(session.id):
+            return False
+        if record is not None and (
+            _owed_below(record)
+            or await a_subagent_call_is_open(self._session_store, session, record)
+            or await self._retained(session)
+            or await self._unfinished_abandonment(session) is not None
+        ):
+            return False
+        return not await self._incomplete_recovery.has_unfinished_linked_failure_binding(session)
+
+    async def _sweep_failed(
+        self,
+        query: SessionQuery,
+        finish: Callable[[Session], Awaitable[IncompleteSessionRecoveryResult | None]],
+        *,
+        ended_since: datetime | None = None,
+    ) -> list[IncompleteSessionRecoveryResult]:
+        """Run ``finish`` on each failed session of ``query`` that may owe something.
+
+        One that owes nothing is not read again until it changes. That is stored for each page
+        before the next one is read, so a sweep that is stopped goes on where it was. Only
+        those that ended since ``ended_since`` are finished. An older one is still looked at
+        once, and then left to the sweeps without that limit.
+
+        A store that can't keep this lists every failed session each time, as far back as
+        ``ended_since``.
+        """
+
+        results: list[IncompleteSessionRecoveryResult] = []
+        cursor: str | None = None
+        while True:
+            query = query.model_copy(update={"status": SessionStatus.FAILED, "cursor": cursor})
+            page = await self._session_store._look_at_failed_sessions(
+                query, rules=FAILED_SESSION_RULES, seen_since=ended_since
+            )
+            keeps_looks = page is not None
+            stamps = {} if page is None else page.stamps
+            if page is None:
+                page = await self._session_store.list_sessions(query)
+            checkpoints = await self._checkpoints_of(stamps)
+            settled: dict[str, int] = {}
+            for session in page.sessions:
+                recent = ended_since is None or session.updated_at >= ended_since
+                if not recent and not keeps_looks:
+                    return results
+                if keeps_looks and session.id not in stamps:
+                    # Somebody is changing it, and finishing it would wait for them. It isn't
+                    # settled, so the next sweep looks at it.
+                    continue
+                read = session.id in checkpoints
+                checkpoint = checkpoints.get(session.id)
+                if not (read and _surely_owes_nothing(session, checkpoint)):
+                    result = await finish(session) if recent else None
+                    if result is not None:
+                        results.append(result)
+                        continue
+                    try:
+                        if not read or not await self._owes_nothing(session, checkpoint):
+                            continue
+                    except Exception as exc:
+                        logger.info(
+                            "Failed session %s will be looked at again: error_type=%s",
+                            session.id,
+                            type(exc).__name__,
+                        )
+                        continue
+                settled[session.id] = stamps[session.id]
+            if settled:
+                await self._session_store._settle_failed_session_looks(
+                    settled, rules=FAILED_SESSION_RULES
+                )
+            if page.next_cursor is None or page.next_cursor == cursor:
+                return results
+            cursor = page.next_cursor
+
+    async def _checkpoints_of(self, session_ids: Iterable[str]) -> dict[str, dict[str, Any] | None]:
+        """The checkpoints of a page, without those that can't be read."""
+
+        ids = list(session_ids)
+        if not ids:
+            return {}
+        try:
+            found = await self._session_store.load_checkpoints(ids)
+            return {session_id: found.get(session_id) for session_id in ids}
+        except Exception:
+            # One that can't be decoded must not hide the others.
+            read: dict[str, dict[str, Any] | None] = {}
+            for session_id in ids:
+                try:
+                    read[session_id] = await self._session_store.load_checkpoint(session_id)
+                except Exception:
+                    continue
+            return read
+
     async def _finish_unfinished_failures(self) -> list[IncompleteSessionRecoveryResult]:
         """Finish exact failed outcomes whose process stopped before final release.
 
@@ -2401,28 +2522,11 @@ class SessionAbandonment:
         failure of a closed approval, which stores no decision.
         """
 
-        results: list[IncompleteSessionRecoveryResult] = []
-        cutoff = datetime.now(UTC) - _UNFINISHED_TERMINAL_LOOKBACK
-        cursor: str | None = None
-        while True:
-            page = await self._session_store.list_sessions(
-                SessionQuery(
-                    status=SessionStatus.FAILED,
-                    inactive_for_seconds=0,
-                    order_by=SessionOrder.UPDATED_AT_DESC,
-                    limit=1000,
-                    cursor=cursor,
-                )
-            )
-            for session in page.sessions:
-                if session.updated_at < cutoff:
-                    return results
-                result = await self._finish_unfinished_failure(session)
-                if result is not None:
-                    results.append(result)
-            if page.next_cursor is None or page.next_cursor == cursor:
-                return results
-            cursor = page.next_cursor
+        return await self._sweep_failed(
+            SessionQuery(inactive_for_seconds=0, order_by=SessionOrder.UPDATED_AT_DESC),
+            self._finish_unfinished_failure,
+            ended_since=datetime.now(UTC) - _UNFINISHED_TERMINAL_LOOKBACK,
+        )
 
     async def _finish_unfinished_failure(
         self, session: Session
@@ -2639,90 +2743,46 @@ class SessionAbandonment:
     async def resume_stopped_closes(
         self, *, inactive_for_seconds: int
     ) -> list[IncompleteSessionRecoveryResult]:
-        """Finish closes that failed a session but stopped before closing its children.
+        """Finish closes that failed a session but stopped before closing what is below it.
 
-        Open children discover interrupted cascades. Failed sessions also retain
-        discoverable cleanup work after the last child changes status. Completed
-        closes are skipped, and the root must satisfy the sweep's inactivity window.
+        The write that ended the session names what the close owes, so the session itself says
+        that it isn't finished, whatever became of the sessions below. Completed closes are
+        skipped, and the root must satisfy the sweep's inactivity window.
         """
 
-        results: list[IncompleteSessionRecoveryResult] = []
-        # The parents of open children this pass looked at, and the closes it went on with.
-        # A closed parent that owes its children nothing may still have its own cleanup left.
-        looked_at: set[str] = set()
         resumed: set[str] = set()
-        for status in (*_OPEN_STATUSES, SessionStatus.FAILED):
-            cursor: str | None = None
-            while True:
-                page = await self._session_store.list_sessions(
-                    SessionQuery(
-                        status=status,
-                        order_by=SessionOrder.CREATED_AT_ASC,
-                        limit=1000,
-                        cursor=cursor,
-                    )
-                )
-                for candidate in page.sessions:
-                    if candidate.status is not SessionStatus.FAILED and (
-                        candidate.parent_session_id is None
-                        or candidate.parent_session_id in looked_at
-                        or candidate.invocation.source is SessionExecutionSource.FORK
-                    ):
-                        continue
-                    if candidate.status is SessionStatus.FAILED and candidate.id in resumed:
-                        continue
-                    result = await self._resume_stopped_close(
-                        candidate,
-                        looked_at,
-                        resumed,
-                        inactive_for_seconds=inactive_for_seconds,
-                    )
-                    if result is not None:
-                        results.append(result)
-                if page.next_cursor is None or page.next_cursor == cursor:
-                    break
-                cursor = page.next_cursor
-        return results
+
+        async def finish(session: Session) -> IncompleteSessionRecoveryResult | None:
+            if session.id in resumed:
+                return None
+            return await self._resume_stopped_close(
+                session, resumed, inactive_for_seconds=inactive_for_seconds
+            )
+
+        return await self._sweep_failed(SessionQuery(order_by=SessionOrder.CREATED_AT_ASC), finish)
 
     async def _resume_stopped_close(
-        self,
-        child: Session,
-        looked_at: set[str],
-        resumed: set[str],
-        *,
-        inactive_for_seconds: int,
+        self, closed: Session, resumed: set[str], *, inactive_for_seconds: int
     ) -> IncompleteSessionRecoveryResult | None:
-        """Finish the close of ``child``'s closed parent; a failure is reported, not raised.
+        """Finish the close of ``closed``, or the one above it that owes it; report a failure.
 
-        ``looked_at`` and ``resumed`` collect what this pass needn't look at again.
+        ``resumed`` collects the closes that this pass went on with.
         """
 
-        failed_candidate = child.status is SessionStatus.FAILED
-        session_id = child.id if failed_candidate else child.parent_session_id
-        assert session_id is not None
+        session_id = closed.id
         try:
-            if failed_candidate:
-                own = _close_record(await self._session_store.load_checkpoint(child.id))
-                if own is None or not (own.get(OPEN_BELOW_FIELD) or await self._retained(child)):
-                    return None
-            root = await self._closed_ancestor(session_id, itself=failed_candidate)
-            if root is None:
-                # No close above it owes anything, so its other children needn't look again.
-                looked_at.add(session_id)
+            own = _close_record(await self._session_store.load_checkpoint(session_id))
+            if own is None or not (_owed_below(own) or await self._retained(closed)):
                 return None
-            current = await self._session_store.load(child.id)
+            root = await self._closed_ancestor(session_id)
+            current = await self._session_store.load(session_id)
             if (
-                current is None
-                or current.instance_id != child.instance_id
-                or (
-                    current.status is not SessionStatus.FAILED
-                    if failed_candidate
-                    else current.status not in _OPEN_STATUSES
-                )
+                root is None
+                or current is None
+                or current.instance_id != closed.instance_id
+                or current.status is not SessionStatus.FAILED
             ):
-                # Closed (or resumed) since it was listed; a sibling may still be open.
                 return None
-            looked_at.add(session_id)
             if root[0] in resumed:
                 return None
             session_id, record = root
@@ -2772,13 +2832,11 @@ class SessionAbandonment:
             }
         )
 
-    async def _closed_ancestor(
-        self, session_id: str, *, itself: bool
-    ) -> tuple[str, dict[str, Any]] | None:
+    async def _closed_ancestor(self, session_id: str) -> tuple[str, dict[str, Any]] | None:
         """The topmost session in the closed chain from ``session_id`` up whose close owes more.
 
-        Resuming there also finishes what is closed below it. ``itself`` says that
-        ``session_id`` has something left to finish, whatever its record names.
+        Resuming there also finishes what is closed below it. ``session_id`` itself has
+        something left to finish, whatever its record names.
         """
 
         found: tuple[str, dict[str, Any]] | None = None
@@ -2792,7 +2850,7 @@ class SessionAbandonment:
             record = _close_record(await self._session_store.load_checkpoint(current))
             if record is None:
                 return found
-            if _owed_below(record) or (itself and current == session_id):
+            if _owed_below(record) or current == session_id:
                 found = (current, record)
             if session.invocation.source is SessionExecutionSource.FORK:
                 return found
@@ -2868,41 +2926,41 @@ class SessionAbandonment:
         terminal evidence or environment cleanup did not finish.
         """
 
-        results: list[IncompleteSessionRecoveryResult] = []
-        for status in (SessionStatus.INTERRUPTED, SessionStatus.FAILED):
-            cursor: str | None = None
-            while True:
-                page = await self._session_store.list_sessions(
-                    SessionQuery(
-                        status=status,
-                        inactive_for_seconds=inactive_for_seconds,
-                        order_by=SessionOrder.CREATED_AT_ASC,
-                        limit=1000,
-                        cursor=cursor,
-                    )
+        async def finish(session: Session) -> IncompleteSessionRecoveryResult | None:
+            try:
+                if not await self._retained(session):
+                    return None
+            except Exception as exc:
+                logger.warning(
+                    "Abandonment inspection failed for session %s: error_type=%s",
+                    session.id,
+                    type(exc).__name__,
                 )
-                for session in page.sessions:
-                    try:
-                        retained = await self._retained(session)
-                    except Exception as exc:
-                        logger.warning(
-                            "Abandonment inspection failed for session %s: error_type=%s",
-                            session.id,
-                            type(exc).__name__,
-                        )
-                        continue
-                    if retained:
-                        results.append(
-                            await self._abandon_isolated(
-                                session.id,
-                                session.status,
-                                inactive_for_seconds=inactive_for_seconds,
-                            )
-                        )
-                if page.next_cursor is None or page.next_cursor == cursor:
-                    break
-                cursor = page.next_cursor
-        return results
+                return None
+            return await self._abandon_isolated(
+                session.id, session.status, inactive_for_seconds=inactive_for_seconds
+            )
+
+        query = SessionQuery(
+            status=SessionStatus.INTERRUPTED,
+            inactive_for_seconds=inactive_for_seconds,
+            order_by=SessionOrder.CREATED_AT_ASC,
+            limit=1000,
+        )
+        results: list[IncompleteSessionRecoveryResult] = []
+        cursor: str | None = None
+        while True:
+            page = await self._session_store.list_sessions(
+                query.model_copy(update={"cursor": cursor})
+            )
+            for session in page.sessions:
+                result = await finish(session)
+                if result is not None:
+                    results.append(result)
+            if page.next_cursor is None or page.next_cursor == cursor:
+                break
+            cursor = page.next_cursor
+        return results + await self._sweep_failed(query, finish)
 
     async def _retained(self, session: Session) -> bool:
         checkpoint = await self._session_store.load_checkpoint(session.id)

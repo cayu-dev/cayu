@@ -716,6 +716,7 @@ async def list_sessions(
     *,
     checkpoint_marker: str | None,
     access_bounds: SessionReadBounds | None = None,
+    only: Callable[[Session], bool] | None = None,
 ) -> SessionListResult:
     from cayu.sessions._access_rules import session_read_admitted
 
@@ -761,6 +762,7 @@ async def list_sessions(
                     or session_read_admitted(access_bounds, session, state.sessions.get)
                 )
                 and session_query_rules._session_matches(session, base_query)
+                and (only is None or only(session))
                 and _session_matches_debug_state(
                     session,
                     state.session_event_records.get(session.id, []),

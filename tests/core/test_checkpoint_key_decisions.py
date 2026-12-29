@@ -15,6 +15,11 @@ from pathlib import Path
 import pytest
 
 import cayu
+from cayu.runtime._failed_session_debts import (
+    DEBT_CHECKPOINT_KEYS,
+    FAILED_SESSION_RULES,
+    OTHER_CHECKPOINT_KEYS,
+)
 from cayu.runtime._session_abandonment import (
     _AT_REST_CHECKPOINT_KEYS,
     _AT_REST_WHEN,
@@ -175,6 +180,30 @@ def test_every_checkpoint_key_has_one_decision(keys) -> None:
     assert not decided - keys.keys(), "the runtime no longer uses these"
     assert not NOT_CHECKPOINT_KEYS - keys.keys(), "the scan no longer finds these"
     assert not NOT_CHECKPOINT_KEYS & decided
+
+
+def test_every_checkpoint_key_is_decided_for_the_sweeps_of_failed_sessions(keys) -> None:
+    decided = DEBT_CHECKPOINT_KEYS | OTHER_CHECKPOINT_KEYS
+    assert not DEBT_CHECKPOINT_KEYS & OTHER_CHECKPOINT_KEYS
+    assert decided == keys.keys() - NOT_CHECKPOINT_KEYS, (
+        "Decide in _failed_session_debts.py whether a sweep has something to finish for a "
+        "failed session that keeps the key (DEBT_CHECKPOINT_KEYS) or not (OTHER_CHECKPOINT_KEYS)."
+    )
+    # A sweep never reads again what it settled by the same rules. So a key that is new here
+    # needs the next number too, or the sessions that were settled before it are missed.
+    assert (FAILED_SESSION_RULES, sorted(DEBT_CHECKPOINT_KEYS)) == (
+        2,
+        [
+            "abandoned_session",
+            "active_invocation_execution_profile",
+            "environment_factory_reconnect",
+            "held_tool_calls_taken",
+            "incomplete_session_recovery_claim",
+            "invocation_terminal_decision",
+            "pending_completion_finalization",
+            "settled_invocation_terminal_decision",
+        ],
+    )
 
 
 @pytest.mark.parametrize(

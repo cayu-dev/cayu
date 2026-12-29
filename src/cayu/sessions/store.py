@@ -312,6 +312,7 @@ if TYPE_CHECKING:
     )
     from cayu.sessions.tool_usage import ToolCallHeads, ToolUsageTally
     from cayu.sessions.trace_events import TraceEvent, TranscriptToolCall
+    from cayu.storage._failed_session_looks import FailedSessionLooks
     from cayu.storage.retention import (
         RetentionAuditEntry,
         RetentionAuditRecord,
@@ -6115,6 +6116,24 @@ class SessionStore(ABC):
         raise NotImplementedError(
             "This SessionStore does not support unsettled terminal-decision discovery."
         )
+
+    async def _look_at_failed_sessions(
+        self, query: SessionQuery, *, rules: int, seen_since: datetime | None = None
+    ) -> FailedSessionLooks | None:
+        """The failed sessions of ``query`` that a sweep has to look at; ``None`` if unsupported.
+
+        That is each one that no look by ``rules`` or later ones has found to owe nothing
+        since its checkpoint, status or run epoch last changed. With ``seen_since``, one that
+        was updated before then is left out once it has been looked at, whatever came of it.
+        """
+
+        del query, rules, seen_since
+        return None
+
+    async def _settle_failed_session_looks(self, stamps: Mapping[str, int], *, rules: int) -> None:
+        """Keep that these sessions owe nothing, except those that changed since their stamp."""
+
+        raise NotImplementedError("This SessionStore does not keep looks at failed sessions.")
 
     async def list_decided_approvals(self) -> list[DecidedApproval]:
         """Every approval whose decision is stored and not carried out, the oldest first.

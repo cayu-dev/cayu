@@ -57,6 +57,11 @@ from cayu.storage._external_content_schema import (
     SQLITE_EXTERNAL_CONTENT_DDL,
 )
 from cayu.storage._external_wait_schema import SQLITE_EXTERNAL_WAIT_DDL
+from cayu.storage._failed_session_look_schema import (
+    FAILED_SESSION_LOOK_REVISION,
+    SQLITE_FAILED_SESSION_LOOK_ADDED_COLUMNS,
+    SQLITE_FAILED_SESSION_LOOK_DDL,
+)
 from cayu.storage._knowledge_erasure_schema import (
     KNOWLEDGE_ERASURE_REVISION,
     SQLITE_KNOWLEDGE_ERASURE_DDL,
@@ -989,6 +994,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     CHARGE_BY_HAND_REVISION: "",
     # Which session has a workspace, for every process that shares the store.
     WORKSPACE_CLAIMS_REVISION: SQLITE_WORKSPACE_CLAIMS_DDL,
+    # Which failed sessions owe nothing; the column is added by _MIGRATION_ADD_COLUMNS.
+    FAILED_SESSION_LOOK_REVISION: SQLITE_FAILED_SESSION_LOOK_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",
@@ -4690,6 +4697,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_side_effect_outstanding
 _MIGRATION_ADD_COLUMNS: dict[int, tuple[tuple[str, str, str], ...]] = {
     CHARGE_BY_HAND_REVISION: SQLITE_CHARGE_BY_HAND_ADDED_COLUMNS,
     EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
+    FAILED_SESSION_LOOK_REVISION: SQLITE_FAILED_SESSION_LOOK_ADDED_COLUMNS,
     EVENT_WATCHER_QUERY_REVISION: SQLITE_EVENT_WATCHER_QUERY_ADDED_COLUMNS,
     KNOWLEDGE_CONFIRMER_REVISION: SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS,
     TASK_PROGRESS_NOTE_REVISION: SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS,

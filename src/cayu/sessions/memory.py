@@ -295,6 +295,7 @@ from cayu.sessions.transcript_queries import (
 )
 from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._creation_fence import MemoryCreationFenceMixin
+from cayu.storage._failed_session_looks import MemoryFailedSessionLooksMixin
 from cayu.storage._session_execution import MemorySessionExecutionMixin
 from cayu.storage._workspace_claims import MemoryWorkspaceClaimsMixin
 from cayu.tools.exposure import ToolCapabilityCeiling
@@ -409,6 +410,7 @@ class InMemorySessionStore(
     MemoryExternalWaitMixin,
     MemorySessionExecutionMixin,
     MemoryWorkspaceClaimsMixin,
+    MemoryFailedSessionLooksMixin,
     MemoryCreationFenceMixin,
     SessionStore,
 ):
@@ -1038,6 +1040,7 @@ class InMemorySessionStore(
         self._transcript_search_postings: dict[tuple[str, MessageRole], dict[str, list[int]]] = {}
         self._deferred_interaction_inputs: dict[str, DeferredInteractionInput] = {}
         self._checkpoints: dict[str, dict[str, Any]] = {}
+        self._failure_looks = {}
         self._recall_receipts: dict[str, RecallReceipt] = {}
         self._recall_receipt_ids_by_session: dict[str, set[str]] = {}
         self._recall_receipt_page_keys_by_session: dict[str, list[tuple[datetime, str]]] = {}
@@ -2738,6 +2741,7 @@ class InMemorySessionStore(
             self._deferred_interaction_inputs.pop(session_id, None)
             self._refresh_queued_dispatch_terminal_receipts_unlocked(session_id, None)
             self._checkpoints.pop(session_id, None)
+            self._failure_looks.pop(session_id, None)
             receipt_ids = self._recall_receipt_ids_by_session.pop(session_id, set())
             exposure_ids = self._context_exposure_ids_by_session.pop(session_id, set())
             self._recall_receipt_page_keys_by_session.pop(session_id, None)

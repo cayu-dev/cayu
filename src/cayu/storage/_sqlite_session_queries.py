@@ -1855,10 +1855,12 @@ async def list_sessions(
     checkpoint_marker: str | None,
     access_bounds: SessionReadBounds | None = None,
     extra_clause: session_store_sql.SqlClause | None = None,
+    index: str | None = None,
     ownership_clock: Callable[[], datetime],
 ) -> SessionListResult:
     if checkpoint_marker is None:
-        session_source_sql = "cayu_sessions"
+        # Without statistics SQLite prefers the index that saves the sort, and reads every row.
+        session_source_sql = "cayu_sessions" + ("" if index is None else f" INDEXED BY {index}")
     elif checkpoint_marker in _CHECKPOINT_MARKER_SESSION_SOURCES:
         session_source_sql = _CHECKPOINT_MARKER_SESSION_SOURCES[checkpoint_marker]
     else:
