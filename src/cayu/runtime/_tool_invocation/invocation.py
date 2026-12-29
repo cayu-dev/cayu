@@ -34,6 +34,7 @@ from cayu.approvals.tools import (
 from cayu.budgets.base import (
     BudgetLimit,
 )
+from cayu.environments._workspace_claiming import WorkspaceInUse
 from cayu.events import (
     Event,
     EventType,
@@ -106,6 +107,7 @@ from cayu.runtime._fork_tool_call_limit import (
 )
 from cayu.runtime._held_tool_calls import HeldToolCalls, is_held
 from cayu.runtime._invocation_lifecycle import InvocationContext
+from cayu.runtime._native_workspace_writes import WorkspaceWritesRefused
 from cayu.runtime._never_ran_terminals import OPERATOR_STOP_BLOCKED_BY
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._run_limits import (
@@ -184,6 +186,7 @@ from cayu.runtime._tool_round_staging import (
     _prepare_tool_result_event,
     _redactor_for_tool_calls,
 )
+from cayu.runtime._workspace_claims import WorkspaceClaims
 from cayu.runtime._workspace_observation_keyring import (
     WORKSPACE_OBSERVATION_KEYRING_UNAVAILABLE,
     workspace_observation_keyring_message,
@@ -300,7 +303,9 @@ class ToolInvocation:
         trusted_stand_ins: Callable[[str], frozenset[str]] = lambda _controller: frozenset(),
         fork_tool_call_limit: Callable[[Session], Awaitable[int | None]] | None = None,
         approved_call_check: ApprovedCallCheckRunner | None = None,
+        workspace_claims: WorkspaceClaims,
     ) -> None:
+        self._workspace_claims = workspace_claims
         # Checks an approved call's knowledge right before it runs (``ToolInvocationDispatch``).
         self._approved_call_check = approved_call_check
         # The stand-in tools each enrolled controller trusts now, read at call time.
@@ -1498,6 +1503,40 @@ class ToolInvocation:
                     yield event
                 return
 
+        if registered_tool.workspace_mutation:
+            try:
+                await self._workspace_claims.claim_writes(session, registered_environment)
+            except (WorkspaceInUse, WorkspaceWritesRefused) as refused:
+                reason = f"Nothing was run. {refused}"
+                async for event in self.terminals.emit_result(
+                    approved_arguments_notice=approved_arguments is not None,
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    tool_call=effective_tool_call,
+                    event_type=EventType.TOOL_CALL_BLOCKED,
+                    result=ToolResult(content=reason, is_error=True),
+                    extra_payload={
+                        "reason": reason,
+                        "blocked_by": "workspace_in_use",
+                        "idempotency_key": idempotency_key,
+                        **effective_arguments_payload,
+                    },
+                    task_id=task_id,
+                    execution_profile=execution_profile,
+                    invocation_context=invocation_context,
+                    tool_round_identity=tool_round_identity,
+                    approval_id=approval_id,
+                    input_id=input_id,
+                    allow_modification=False,
+                    redactor=invocation_redactor,
+                    output_redactor=provisional_output_redactor,
+                    deferred_terminal_stager=deferred_terminal_stager,
+                    publication_snapshot=await publication.static_scope(),
+                ):
+                    yield event
+                return
+
         invocation_secret_scope = invocation_secrets.InvocationSecretTracker(invocation_redactor)
         proxy_authorizations: list[invocation_secrets.ProxyAuthorizationRecord] = []
         ctx_metadata = tool_execution.context_metadata(
@@ -2356,6 +2395,7 @@ class ToolInvocation:
                 knowledge_reader_scope(
                     knowledge_reader_for(invocation_call.session, invocation_call.budget_limits)
                 ),
+                self._workspace_claims.noting_commands(session, registered_environment),
             ):
                 execution_outcome = await dispatch.run()
             dispatch_completed = True

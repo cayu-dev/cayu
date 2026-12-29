@@ -118,15 +118,13 @@ async def _erase_app_session(
     finished_only: bool,
 ) -> SessionClosureReport:
     descendants: tuple[str, ...] | None = ()
-    if (
-        self._egress_authority_adoption_handler is not None
-        and policy is not None
-        and policy.child_policy is SessionClosureChildPolicy.RECURSIVE
-    ):
+    if policy is not None and policy.child_policy is SessionClosureChildPolicy.RECURSIVE:
         # None is a tree that this walk couldn't prove. Then no descendant gets a retry
         # here. Validation walks again, and refuses the tree or an unsettled session in it.
         descendants = await self.session_descendant_ids(session_id)
     await _settle_egress_parking(self, (session_id, *(descendants or ())))
+    for claimant in (session_id, *(descendants or ())):
+        await self._environment_lifecycle.workspace_claims.after_writes(claimant)
     inspection = await self.validate_session_closure(session_id, policy=policy)
     if not inspection.complete:
         raise ValueError(

@@ -23,7 +23,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -41,6 +43,17 @@ from cayu.environments._workspace_claiming import (
 from cayu.environments.bindings import SyncBinding, sync_generation_is_held
 from cayu.events import EventType
 from cayu.runtime._fork_workspaces import isolated_lineage
+from cayu.runtime._native_workspace_writes import (
+    WorkspaceWritesRefused,
+    active_hold,
+    forget_notes,
+    holds_of,
+    keep,
+    native_claim_is_over,
+    noting_commands,
+    open_hold,
+    wants_exclusive_writes,
+)
 from cayu.runtime._shared_allocation_records import (
     SharedAllocationRecords,
     SharedAllocationSnapshot,
@@ -53,7 +66,7 @@ from cayu.runtime.local_execution_attempts import (
 )
 from cayu.sessions._process_liveness import current_process_identity, process_liveness
 from cayu.sessions._workspace_claims import WorkspaceClaim, session_owes_files
-from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.store import SessionStore
 
 if TYPE_CHECKING:
@@ -72,6 +85,20 @@ _HINT = (
 _SHARED_HINT = (
     " A sandbox that a workflow run or a session shares has it. If that run is lost, resume it "
     "or call release_shared_allocation. The log of this application names the session."
+)
+_NATIVE_HINT = (
+    " Its turn may still go on, or its worker was lost and Cayu can't tell that its commands have "
+    "stopped, which is usual after a restart of the container or the machine. Then a person makes "
+    "sure that nothing of it runs any more, and frees the workspace with `cayu session "
+    "free-workspace SESSION_ID --reason ...` or app.free_session_workspace(session_id, "
+    "reason=...). The log of this application names the session."
+)
+_OWN_NATIVE_HINT = (
+    " It is this session itself: something of an earlier turn may still write there. If a command "
+    "of it is only ending, try again. After its worker was lost Cayu may never be able to tell. "
+    "Then a person makes sure that nothing of the session runs any more, and frees the workspace "
+    "with `cayu session free-workspace SESSION_ID --reason ...` or "
+    "app.free_session_workspace(session_id, reason=...)."
 )
 
 
@@ -451,8 +478,148 @@ class WorkspaceClaims:
             workspace_id,
             holder.session_id,
         )
-        hint = _HINT if holder.allocation_session_id is None else _SHARED_HINT
-        return WorkspaceInUse(role, workspace_id, holder.session_id, hint=hint)
+        if holder.notes is not None:
+            own = holder.session_id == claim.session_id
+            hint = _OWN_NATIVE_HINT if own else _NATIVE_HINT
+        else:
+            hint = _HINT if holder.allocation_session_id is None else _SHARED_HINT
+        return WorkspaceInUse(
+            role,
+            workspace_id,
+            holder.session_id,
+            hint=hint,
+            binding="SyncBinding" if claim.notes is None else "NativeBinding",
+        )
+
+    async def claim_writes(
+        self, session: Session, registered_environment: RegisteredEnvironment | None
+    ) -> None:
+        """Claim a native workspace for a call that may write to it, if its binding asks for that.
+
+        Later calls of the turn have it already. Raises ``WorkspaceInUse``, or
+        ``WorkspaceWritesRefused`` if it can't be claimed here.
+        """
+
+        if not wants_exclusive_writes(registered_environment):
+            return
+        assert registered_environment is not None
+        name = registered_environment.spec.name
+        lineage = isolated_lineage(session)
+        if lineage is not None and lineage[2] == name:
+            return  # It works in a branch of its own.
+        if active_hold(self._store, session.id, name) is not None:
+            return
+        if not self._store.supports_workspace_claims:
+            raise WorkspaceWritesRefused(
+                "NativeBinding(exclusive_writes=True) needs a session store that keeps claims."
+            )
+        hold, workspace, runs_in = await open_hold(self._store, session, registered_environment)
+        try:
+            place = await asyncio.to_thread(workspace_place, workspace)
+            if runs_in is not None:
+                also = await asyncio.to_thread(_host_folder, runs_in)
+                at = place.at | also.at
+                place = Place(
+                    at,
+                    (place.inside | also.inside) - at,
+                    place.unavailable or also.unavailable,
+                )
+            if place.unavailable is not None:
+                raise WorkspaceWritesRefused(
+                    f"The workspace can't be told apart from others: {place.unavailable}."
+                )
+        except BaseException:
+            os.close(hold.descriptor)
+            forget_notes(hold.claim)
+            raise
+        keep(
+            hold,
+            hold.claim.model_copy(
+                update={
+                    "places": tuple(("source", digest) for digest in sorted(place.at)),
+                    "inside": tuple(("source", digest) for digest in sorted(place.inside)),
+                }
+            ),
+        )
+        try:
+            holder = await self._take_or_find_holder(hold.claim)
+        except BaseException:
+            # It may be stored all the same. The end of the turn releases it.
+            hold.active = False
+            raise
+        if holder is not None:
+            forget_notes(hold.claim)
+            raise self._in_use(hold.claim, holder, [("source", workspace, place)])
+
+    def noting_commands(
+        self, session: Session, registered_environment: RegisteredEnvironment | None
+    ) -> AbstractContextManager[None]:
+        return noting_commands(self._store, session, registered_environment)
+
+    async def _end_writes(self, session_id: str) -> None:
+        """Release a native workspace at the end of the turn that wrote to it.
+
+        If a command or a cancelled write may still go on, the claim stays, and whoever wants
+        the workspace next asks again.
+        """
+
+        holds = holds_of(self._store, session_id)
+        for hold in holds:
+            hold.active = False
+        if holds:
+            await self.after_writes(session_id)
+
+    async def after_writes(self, session_id: str) -> None:
+        """Release each native workspace of ``session_id`` whose commands have all stopped."""
+
+        if not self._store.supports_workspace_claims:
+            return
+        try:
+            await self._remove(
+                [
+                    claim
+                    for claim in await self._store._load_workspace_claims(session_id)
+                    if claim.notes is not None and await native_claim_is_over(claim)
+                ]
+            )
+        except Exception as error:
+            _warn(session_id, error)
+
+    async def _remove(self, claims: Sequence[WorkspaceClaim]) -> None:
+        if claims:
+            await self._store._release_workspace_claims(claims, unless_files_are_owed=False)
+        for claim in claims:
+            forget_notes(claim)
+
+    async def free_writes(self, session_id: str, *, reason: str) -> int:
+        """Release the native workspaces of a session because a person says that nothing runs."""
+
+        # In this order: a turn that begins in between has a claim that isn't among these, and
+        # one that is among these shows in the session.
+        claims = [
+            claim
+            for claim in await self._store._load_workspace_claims(session_id)
+            if claim.notes is not None
+        ]
+        session = await self._store.load(session_id)
+        if session is None:
+            raise KeyError(f"Session not found: {session_id}")
+        if not claims:
+            raise SessionStatusConflict(f"Session {session.id} has no native workspace claimed.")
+        if session.status not in _ENDED and any(
+            process_liveness(claim.process) == "alive" for claim in claims
+        ):
+            raise SessionStatusConflict(
+                f"Session {session.id} still runs in a live process. Interrupt it first."
+            )
+        await self._remove(claims)
+        logger.warning(
+            "The workspace that session %s had was freed by hand (%s claims): %s",
+            session.id,
+            len(claims),
+            reason,
+        )
+        return len(claims)
 
     async def _take_or_find_holder(self, claim: WorkspaceClaim) -> WorkspaceClaim | None:
         lost: list[WorkspaceClaim] = []
@@ -470,8 +637,7 @@ class WorkspaceClaims:
                     lost.append(holder)
                 else:
                     return holder
-            if over:
-                await self._store._release_workspace_claims(over, unless_files_are_owed=False)
+            await self._remove(over)
         return None
 
     @staticmethod
@@ -492,6 +658,8 @@ class WorkspaceClaims:
     async def _is_over(self, claim: WorkspaceClaim) -> bool:
         """Whether nothing of ``claim``'s bind can still be copied back, by its own records."""
 
+        if claim.notes is not None:
+            return await native_claim_is_over(claim)
         here = claim.process is not None and claim.process == current_process_identity()
         if here and sync_generation_is_held(claim.claim_id):
             return False
@@ -539,6 +707,8 @@ class WorkspaceClaims:
         only leaves the question to whoever wants the workspace next.
         """
 
+        if allocation_session_id is None:
+            await self._end_writes(session_id)
         if owner is not None and owner.copy_back_claim.recorded:
             return
         ended = [
@@ -560,10 +730,14 @@ class WorkspaceClaims:
         if not self._store.supports_workspace_claims:
             return
         try:
+            stored = await self._store._load_workspace_claims(session_id)
+            if any(claim.notes is not None for claim in stored):
+                await self.after_writes(session_id)
             claims = [
                 claim
-                for claim in await self._store._load_workspace_claims(session_id)
-                if claim.allocation_session_id is None
+                for claim in stored
+                if claim.notes is None
+                and claim.allocation_session_id is None
                 and not sync_generation_is_held(claim.claim_id)
             ]
             if not claims:

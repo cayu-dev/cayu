@@ -155,6 +155,7 @@ PUBLISHED: dict[tuple[str, str, EventType], list[tuple[dict, str | None]]] = {
         (_held("pending_approval", "held"), "held"),
         ({"blocked_by": "before_tool_call_hook"}, "not_run"),
         ({**BY_POLICY, "blocked_by": "tool_policy_reauthorization"}, "denied"),
+        ({"blocked_by": "workspace_in_use"}, "not_run"),
         ({"denied_by": "command_policy"}, "denied"),
     ],
     ("_tool_invocation/invocation", "execute", FAILED): [

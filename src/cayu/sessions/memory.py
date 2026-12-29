@@ -2524,6 +2524,7 @@ class InMemorySessionStore(
         from cayu.runtime._shared_allocation_records import require_no_release
 
         require_no_release(session_id, checkpoint, now=deletion_now)
+        self._require_no_native_claim_unlocked(session_id)
         active_operation_id = operation_record_rules._active_unexpired_session_operation_id(
             checkpoint,
             now=deletion_now,

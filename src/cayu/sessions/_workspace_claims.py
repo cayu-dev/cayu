@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -37,6 +38,30 @@ def session_owes_files(status: SessionStatus, checkpoint: dict[str, Any] | None)
     )
 
 
+class CommandNotesFile(BaseModel):
+    """The file, on the worker's host, that says which commands started and which stopped."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    path: str
+    inode: str
+
+
+def require_no_native_claim(session_id: str, claims: Iterable[WorkspaceClaim]) -> None:
+    """Refuse to delete a session that may still write to a workspace it edits in place.
+
+    The claim would go with the session, and the next one would write there at the same time.
+    """
+
+    if any(claim.notes is not None for claim in claims):
+        raise ValueError(
+            "Cannot delete a session while commands of it may still write to its workspace. Make "
+            "sure that nothing of it runs any more, then free the workspace first, with "
+            "`cayu session free-workspace SESSION_ID --reason ...` or "
+            f"app.free_session_workspace(session_id, reason=...): {session_id}"
+        )
+
+
 class WorkspaceClaim(BaseModel):
     """What one bind of one session has until its copy-back is finished or given up.
 
@@ -68,6 +93,10 @@ class WorkspaceClaim(BaseModel):
     source_passed_on: bool = False
     # Its copy-back would write over a source that changed meanwhile without noticing.
     overwrites_source: bool = False
+    # Only for a workspace that is edited in place: the claims of one group share it, and the
+    # notes say when nothing can write for this one any more.
+    group: str | None = None
+    notes: CommandNotesFile | None = None
 
     @property
     def at(self) -> tuple[str, ...]:
@@ -80,6 +109,15 @@ class WorkspaceClaim(BaseModel):
         return tuple(sorted({digest for _role, digest in self.inside} - set(self.at)))
 
     def overlaps(self, other: WorkspaceClaim) -> bool:
+        if self.group is not None and self.group == other.group:
+            # The sessions of a task write side by side on purpose. A turn of a session never
+            # means to write beside what an earlier turn of it left running.
+            earlier_turn = other.session_id == self.session_id and (
+                other.session_instance_id != self.session_instance_id
+                or other.run_epoch != self.run_epoch
+            )
+            if not earlier_turn:
+                return False
         ours, theirs = set(self.at), set(other.at)
         return bool(ours & theirs or ours & set(other.around) or theirs & set(self.around))
 
@@ -109,6 +147,9 @@ class WorkspaceClaim(BaseModel):
 
         if self.would_overwrite(other):
             return False
+        if self.notes is not None or other.notes is not None:
+            # What a lost worker of the same session started may still write.
+            return other.claim_id == self.claim_id
         return other.claim_id == self.claim_id or (
             other.session_id == self.session_id
             and other.allocation_session_id == self.allocation_session_id

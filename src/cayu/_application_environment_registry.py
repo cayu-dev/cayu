@@ -17,7 +17,7 @@ from cayu._request_refusals import missing_here
 from cayu._validation import copy_json_value, require_clean_nonblank, require_unicode_scalar_text
 from cayu.artifacts import ArtifactStore
 from cayu.environments.base import Environment, EnvironmentSpec, copy_environment
-from cayu.environments.bindings import copy_bound_workspace
+from cayu.environments.bindings import NativeBinding, copy_bound_workspace
 from cayu.environments.factory import EnvironmentFactory
 from cayu.environments.rebuild import (
     EnvironmentRebuilder,
@@ -164,6 +164,10 @@ class ApplicationEnvironmentRegistry:
         )
         if stored_spec.name in self._environments:
             raise ValueError(f"Environment already registered: {stored_spec.name}")
+        if isinstance(stored_environment.binding, NativeBinding):
+            stored_environment.binding._require_exclusive_writes_possible(
+                stored_environment.workspace, stored_environment.runner
+            )
         artifact_store = stored_environment.artifact_store
         artifact_store_registration = self._validate_artifact_store_registration(artifact_store)
 

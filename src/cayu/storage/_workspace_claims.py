@@ -10,7 +10,11 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
-from cayu.sessions._workspace_claims import WorkspaceClaim, session_owes_files
+from cayu.sessions._workspace_claims import (
+    WorkspaceClaim,
+    require_no_native_claim,
+    session_owes_files,
+)
 
 WORKSPACE_CLAIMS_REVISION = 190
 
@@ -161,6 +165,11 @@ class MemoryWorkspaceClaimsMixin:
         async with self._lock:
             return tuple(c for c in self._workspace_claims.values() if c.session_id == session_id)
 
+    def _require_no_native_claim_unlocked(self, session_id: str) -> None:
+        require_no_native_claim(
+            session_id, (c for c in self._workspace_claims.values() if c.session_id == session_id)
+        )
+
     def _forget_workspace_claims_unlocked(self, session_id: str) -> None:
         for claim in tuple(self._workspace_claims.values()):
             if claim.session_id == session_id:
@@ -168,6 +177,7 @@ class MemoryWorkspaceClaimsMixin:
 
 
 class SQLiteWorkspaceClaimsMixin:
+    _connection: Any
     _run_read: Any
     _run_write: Any
     supports_workspace_claims = True
@@ -263,6 +273,14 @@ class SQLiteWorkspaceClaimsMixin:
         )
         return tuple(WorkspaceClaim.model_validate_json(row[0]) for row in rows)
 
+    def _require_no_native_claim_unlocked(self, session_id: str) -> None:
+        rows = self._connection.execute(
+            "SELECT claim_json FROM cayu_workspace_claims WHERE session_id = ?", (session_id,)
+        )
+        require_no_native_claim(
+            session_id, [WorkspaceClaim.model_validate_json(row[0]) for row in rows]
+        )
+
 
 class PostgresWorkspaceClaimsMixin:
     _ensure_ready: Any
@@ -350,3 +368,16 @@ class PostgresWorkspaceClaimsMixin:
                 "SELECT claim_json FROM cayu_workspace_claims WHERE session_id = %s", (session_id,)
             )
             return tuple(WorkspaceClaim.model_validate_json(row[0]) for row in await cur.fetchall())
+
+    async def _workspace_claims_of(
+        self, cur: Any, session_ids: list[str]
+    ) -> dict[str, list[WorkspaceClaim]]:
+        await cur.execute(
+            "SELECT claim_json FROM cayu_workspace_claims WHERE session_id = ANY(%s)",
+            (session_ids,),
+        )
+        claims: dict[str, list[WorkspaceClaim]] = {}
+        for (stored,) in await cur.fetchall():
+            claim = WorkspaceClaim.model_validate_json(stored)
+            claims.setdefault(claim.session_id, []).append(claim)
+        return claims

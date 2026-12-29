@@ -1680,6 +1680,7 @@ class CayuApp(
             trusted_stand_ins=self._trusted_stand_ins,
             fork_tool_call_limit=self._run_limit_controller.fork_tool_call_limit,
             approved_call_check=partial(check_approved_call, self),
+            workspace_claims=self._environment_lifecycle.workspace_claims,
         )
 
         self._terminal_finalization = TerminalEvidenceFinalization(

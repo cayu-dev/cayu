@@ -18,6 +18,7 @@ from tests.core.session_retention_conformance import RetentionHarness, create_re
 from tests.core.test_owed_files_before_next_turn import Source
 from tests.environments import test_durable_shared_allocations as shared
 
+import cayu.runtime._native_workspace_writes as native
 import cayu.runtime._workspace_claims as workspace_claims
 from cayu import CayuApp, EventType, Message, RunRequest, SessionStatus, run_to_completion
 from cayu.environments import EnvironmentSpec, WorkspaceChangedSinceLoss, WorkspaceInUse
@@ -31,7 +32,11 @@ from cayu.runtime._shared_allocation_records import (
 from cayu.runtime._workspace_claims import allocation_is_over, workspace_place
 from cayu.runtime.local_execution_attempts import _UNAVAILABLE_LOCAL_EXECUTION_HOST_IDENTITY
 from cayu.sessions import InMemorySessionStore, SessionIdentity
-from cayu.sessions._workspace_claims import WorkspaceClaim, session_owes_files
+from cayu.sessions._workspace_claims import (
+    CommandNotesFile,
+    WorkspaceClaim,
+    session_owes_files,
+)
 from cayu.sessions.bulk_deletion import delete_sessions
 from cayu.sessions.checkpoints import UNSAVED_BIND_CHECKPOINT_KEY
 from cayu.sessions.queries import SessionQuery
@@ -1075,6 +1080,43 @@ def test_a_run_is_not_deleted_while_its_sandbox_is_released(store, lease):
         else:
             await app.delete_session(run_id)
         assert (await store.load(run_id) is None) == (lease == "lapsed")
+
+    asyncio.run(scenario())
+
+
+def test_a_session_that_may_still_write_is_not_deleted(store, tmp_path, monkeypatch):
+    session_id = f"writes-{uuid.uuid4().hex}"
+    notes = tmp_path / "notes"
+    notes.write_bytes(b"+1\n")
+    monkeypatch.setattr(native, "process_liveness", lambda _process: "dead")
+
+    async def scenario():
+        await create_retention_session(RetentionHarness(store), session_id)
+        session = await store.load(session_id)
+        claim = WorkspaceClaim(
+            claim_id=f"native-{session_id}",
+            session_id=session_id,
+            session_instance_id=session.instance_id,
+            run_epoch=session.run_epoch,
+            places=(("source", session_id),),
+            group=session_id,
+            notes=CommandNotesFile(path=str(notes), inode=str(notes.stat().st_ino)),
+        )
+        assert await store._take_workspace_claim(claim) == ()
+        app = CayuApp(session_store=store)
+        with pytest.raises(ValueError, match="free the workspace first"):
+            await store.delete_session(session_id)
+        with pytest.raises(ValueError, match="free the workspace first"):
+            await app.delete_session(session_id)
+        result = await delete_sessions(app, SessionQuery(root_session_id=session_id))
+        assert result.deleted == ()
+        assert "free the workspace first" in result.refused[0].reason
+        assert await store._load_workspace_claims(session_id) == (claim,)
+
+        # Its last command has stopped, so nobody has to free it.
+        notes.write_bytes(b"+1\n-1\n")
+        await app.delete_session(session_id)
+        assert await store.load(session_id) is None
 
     asyncio.run(scenario())
 

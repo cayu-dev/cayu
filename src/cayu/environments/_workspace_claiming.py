@@ -26,10 +26,16 @@ class WorkspaceInUse(ValueError):
     """
 
     def __init__(
-        self, role: str, workspace_id: str, holder_session_id: str | None = None, *, hint: str = ""
+        self,
+        role: str,
+        workspace_id: str,
+        holder_session_id: str | None = None,
+        *,
+        hint: str = "",
+        binding: str = "SyncBinding",
     ) -> None:
         super().__init__(
-            f"SyncBinding {role} workspace {workspace_id!r} is already bound by an active "
+            f"{binding} {role} workspace {workspace_id!r} is already bound by an active "
             f"session.{hint}"
         )
         self.role = role

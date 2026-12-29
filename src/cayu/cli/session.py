@@ -618,6 +618,10 @@ def add_session_parser(subparsers: Any) -> None:
 
     add_discard_sandbox_parser(commands)
 
+    from cayu.cli._session_free_workspace import add_free_workspace_parser
+
+    add_free_workspace_parser(commands)
+
     rollover_parser = commands.add_parser(
         "rollover",
         help="Continue a long-lived session that has ended in a fresh successor.",
@@ -844,6 +848,12 @@ def _run_session(args: argparse.Namespace) -> int:
         except (ValueError, OSError, RuntimeError) as exc:
             _render_session_error(str(exc), args.output_format, code="SESSION_DISCARD_FAILED")
             return 1
+    if args.session_command == "free-workspace":
+        try:
+            return _free_session_workspace(args)
+        except (ValueError, OSError, RuntimeError) as exc:
+            _render_session_error(str(exc), args.output_format, code="SESSION_FREE_FAILED")
+            return 1
     if args.session_command == "rollover":
         try:
             return _roll_over_session(args)
@@ -937,6 +947,17 @@ def _discard_session_sandbox(args: argparse.Namespace) -> int:
     else:
         print(terminal_safe(answer["message"]))
     return 0 if answer["discarded"] or answer["saved"] else 1
+
+
+def _free_session_workspace(args: argparse.Namespace) -> int:
+    from cayu.cli._session_free_workspace import run_free_workspace
+
+    answer = run_free_workspace(args)
+    if args.output_format == "json":
+        _render_detail("json", {"schema_version": CLI_SCHEMA_VERSION, **answer})
+    else:
+        print(f"Freed the workspace of session {terminal_safe(answer['session_id'])}.")
+    return 0
 
 
 def _roll_over_session(args: argparse.Namespace) -> int:

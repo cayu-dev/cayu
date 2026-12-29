@@ -989,15 +989,41 @@ class NativeBinding(WorkspaceBinding):
     The configured workspace and runner are passed through unchanged. Runner-
     specific bindings can later expose richer mount/copy behavior without
     changing the environment contract.
+
+    With ``exclusive_writes`` only one session, with its subagents, writes to the workspace at a
+    time, across every process on the session store. The first tool call that may write claims
+    it until the turn ends, and is refused with the reason if it can't have it. It needs a
+    ``LocalWorkspace``, a ``LocalRunner`` and Linux, and ends whatever a command leaves running
+    together with the command.
     """
 
-    def __init__(self, *, default_path: str | None = None) -> None:
+    # A subclass may have a constructor of its own.
+    exclusive_writes: bool = False
+
+    def __init__(self, *, default_path: str | None = None, exclusive_writes: bool = False) -> None:
+        if type(exclusive_writes) is not bool:
+            raise TypeError("NativeBinding exclusive_writes must be a boolean.")
+        self.exclusive_writes = exclusive_writes
         if default_path is not None:
             if type(default_path) is not str:
                 raise TypeError("NativeBinding default_path must be a string or None.")
             if not default_path.strip():
                 raise ValueError("NativeBinding default_path cannot be blank.")
         self._default_path = default_path
+
+    def _require_exclusive_writes_possible(
+        self, workspace: Workspace | None, runner: Runner | None
+    ) -> None:
+        """Refuse ``exclusive_writes`` where Cayu couldn't say who writes, or to what."""
+
+        if self.exclusive_writes and not (
+            isinstance(workspace, LocalWorkspace)
+            and (runner is None or type(runner) is LocalRunner)
+        ):
+            raise ValueError(
+                "NativeBinding(exclusive_writes=True) needs a LocalWorkspace, and a LocalRunner if "
+                "it has a runner."
+            )
 
     async def bind(
         self,
@@ -1017,6 +1043,7 @@ class NativeBinding(WorkspaceBinding):
             environment_name=environment_name,
             metadata=metadata,
         )
+        self._require_exclusive_writes_possible(workspace, runner)
 
         return BoundWorkspace(
             workspace=workspace,

@@ -139,6 +139,7 @@ _NEVER_RAN_BLOCKED_BY = frozenset(
         "loop_policy",
         "policy_evaluation_ambiguous",
         "tool_exposure",
+        "workspace_in_use",
         "tool_policy_failed",
     }
 )

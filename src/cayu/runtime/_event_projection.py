@@ -3615,6 +3615,8 @@ def _recognize_policy_block_controls(
         "fork_controller_allowance",
         # A loop policy that closed the round before any of its calls ran.
         "loop_policy",
+        # A workspace with one writer at a time that this call couldn't have.
+        "workspace_in_use",
         # A tool policy that failed while evaluating the round before any call started.
         "tool_policy_failed",
     }:

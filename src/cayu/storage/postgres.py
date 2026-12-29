@@ -61,6 +61,7 @@ from cayu.sessions._external_content import (
     closure_row,
     require_content_read,
 )
+from cayu.sessions._workspace_claims import require_no_native_claim
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
     PersistedEventSideEffectPage,
@@ -2648,6 +2649,7 @@ class PostgresSessionStore(
             (ids,),
         )
         unsettled_budgets = {row[0] for row in await cur.fetchall()}
+        claims = await self._workspace_claims_of(cur, ids)
 
         def check(session: Session) -> None:
             session_id = session.id
@@ -2702,6 +2704,7 @@ class PostgresSessionStore(
             from cayu.runtime._shared_allocation_records import require_no_release
 
             require_no_release(session_id, checkpoint, now=deletion_now)
+            require_no_native_claim(session_id, claims.get(session_id, ()))
             active_operation_id = _active_unexpired_session_operation_id(
                 checkpoint,
                 now=deletion_now,

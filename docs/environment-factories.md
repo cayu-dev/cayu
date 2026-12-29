@@ -1388,7 +1388,83 @@ Only sessions inside one process are kept apart when:
   identity (set `CAYU_LOCAL_EXECUTION_NODE_ID` to give it one). The bind goes on,
   and its metadata says why in `unclaimed_workspace`.
 
-A native workspace, which sessions edit in place, is not claimed.
+A native workspace, which sessions edit in place, is only claimed if its binding asks for it, as
+below.
+
+### One writer for a workspace that is edited in place
+
+With `NativeBinding(exclusive_writes=True)`, one session at a time writes to a local folder, across
+every process on the same session store:
+
+```python
+Environment(
+    EnvironmentSpec(name="checkout"),
+    workspace=LocalWorkspace(root),
+    runner=LocalRunner(root),
+    binding=NativeBinding(exclusive_writes=True),
+)
+```
+
+The first tool call of a turn that may change the workspace claims the folder until the turn ends.
+Reading needs no claim, and a turn that waits for a person has none. Another session's call that
+may change the folder isn't run. It ends as `tool.call.blocked` with
+`blocked_by="workspace_in_use"`, and the model is told why. Sessions of one task share the
+workspace: a parent and its subagents write side by side, as without the option. A fork is a task
+of its own. A call that a person approved is refused in the same way if another
+session is writing just then, and its approval is used up.
+
+A call made without a model turn, with `propose_tool_call` or `run_tool_call_once`, needs the claim
+as well. If it is refused, its outcome is `blocked` and stays so for its session id: make the call
+again under a new one.
+
+A later turn of a session doesn't share with an earlier one: while a command that the earlier turn
+started may still run, for example after its worker was lost, the session's own calls are refused
+too. That settles itself as for any other session, once the command has provably ended. A parent
+and its subagents do share then, since they write side by side anyway.
+
+An environment without a `LocalWorkspace`, or with a runner that isn't a `LocalRunner`, is refused
+when you register it, and one that a factory makes when a turn binds it.
+
+Nothing runs without the claim. A call is also refused, with the reason, if the claim can't be
+had: the option needs Linux (on macOS every such call is refused), a `LocalWorkspace`, a `LocalRunner` if there is a runner, and one of
+Cayu's own session stores.
+
+A command must have ended before another session may write, and so must everything that it
+started. So with the option each command runs under a small supervisor process, which costs about
+a tenth of a second per command. **When a command ends, times out or is cancelled, whatever it
+left running in the background is ended too**, also a process that left its session. A dev server
+must be started some other way.
+
+If the worker is lost, its commands are ended, and the next session that wants the folder gets it.
+Cayu needs proof that they have ended. Where there is none, the folder stays claimed until a
+person frees it, also if the session itself went on and finished since:
+
+- The container was restarted. This is the usual case: its worker's processes can't be looked up
+  any more. The same goes for a restarted machine, and for a worker on another host.
+- A command's supervisor was killed, or its notes are gone. They are in
+  `$XDG_STATE_HOME/cayu/workspace-writes` (`~/.local/state` if that isn't set).
+
+Make sure that nothing of the lost session still runs, then free it. Cayu doesn't check that: if
+something does run, two sessions write to the folder at once, and one can overwrite the other's
+work. Freeing doesn't touch the files:
+
+```console
+cayu session free-workspace SESSION_ID --reason "The container was restarted."
+```
+
+`app.free_session_workspace(session_id, reason=...)` does the same. The refusal in the log names the
+session. Until then the session can't be deleted, since its claim would go with it.
+
+The claim covers what Cayu runs. It doesn't stop, or notice, a writer that Cayu doesn't start as a
+command of that session:
+
+- a custom tool that doesn't declare `workspace_mutation`, or that starts a process by itself
+  instead of with the environment's runner;
+- an MCP server;
+- work that a command hands to a service, such as the Docker daemon, systemd or cron, or a process
+  that gets away from the supervisor on purpose;
+- a session on another host that has the same folder over the network: a claim is for one host;
+- anything else that uses the folder, such as your editor.
 
 ### Per-agent default environment
 
@@ -2871,7 +2947,7 @@ The built-in bindings live in `src/cayu/environments/bindings.py`:
 
 | Binding | What it does | Pairs well with |
 |---|---|---|
-| `NativeBinding` | Pass-through — workspace and runner already share a filesystem; revision observation is explicitly unsupported. | `LocalRunner` + `LocalWorkspace`; a Docker bind-mount. |
+| `NativeBinding` | Pass-through — workspace and runner already share a filesystem; revision observation is explicitly unsupported. `exclusive_writes=True` allows one writer at a time. | `LocalRunner` + `LocalWorkspace`; a Docker bind-mount. |
 | `DeterministicWorkspaceBinding` | Native pass-through plus bounded backend-neutral workspace revision observation. | Tests, conformance adapters, and simple workspaces whose public list/read APIs are authoritative. |
 | `NoWorkspaceBinding` | Exposes no workspace to the runner (compute-only runs). | Any runner when the agent needs no files. |
 | `SyncBinding` | Copy-in on bind, conditional copy-out on finalize. | An ephemeral/remote runner + a `RunnerWorkspace` (Docker, E2B, microVM). |

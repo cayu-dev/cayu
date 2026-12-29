@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from cayu._application_fork_workspaces import discard_unused_fork_branches
 from cayu.approvals.actors import ResolutionActor, resolution_actor_payload
 from cayu.runtime import _sandbox_discard
-from cayu.runtime.application_lifecycle import _admitted_entrance
+from cayu.runtime.application_lifecycle import _admitted_entrance, _tracked_entrance
 from cayu.sessions.execution import execution_owned_by
 from cayu.sessions.records import SessionStatusConflict
 from cayu.sessions.recovery import (
@@ -211,6 +211,30 @@ class SessionAbandonmentEntrances:
         )
         await _discard_ended_fork_workspace(self, result)
         return await self._project_incomplete_recovery_result_for_public_api(result)
+
+    @_tracked_entrance
+    async def free_session_workspace(self: CayuApp, session_id: str, *, reason: str) -> int:
+        """Free the workspace that a lost worker of a session had for itself.
+
+        For ``NativeBinding(exclusive_writes=True)``. It frees itself once Cayu can tell that
+        every command of the worker has stopped. That can't be told after a restart of the
+        container or the machine, from another host, or if a command's supervisor was killed.
+        **Make sure first that nothing of the session still runs:** Cayu can't check it, and
+        another session may write to the workspace right after this.
+
+        Returns how many claims were freed. The application's log keeps the reason. Raises
+        ``SessionStatusConflict`` if there is none, or while the session runs in a live process.
+        """
+
+        if type(reason) is not str or not reason.strip():
+            raise ValueError("A reason is required to free a session's workspace.")
+        internal_id = await self._resolve_public_session_id(session_id)
+        try:
+            return await self._environment_lifecycle.workspace_claims.free_writes(
+                internal_id, reason=reason
+            )
+        except KeyError:
+            raise KeyError(f"Session not found: {session_id}") from None
 
     @_admitted_entrance
     @execution_owned_by("recovery")
