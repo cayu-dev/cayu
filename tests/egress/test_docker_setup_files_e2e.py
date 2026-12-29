@@ -15,7 +15,6 @@ import io
 import os
 import shutil
 import subprocess
-import time
 import zipfile
 from pathlib import Path
 
@@ -32,7 +31,7 @@ from cayu.runners.base import ExecCommand
 
 pytest.importorskip("cryptography")
 
-from cayu.egress.docker_adapter import DEFAULT_SIDECAR_IMAGE, DockerEgressAdapter
+from cayu.egress.docker_adapter import DockerEgressAdapter
 
 CONTAINER_IMAGE = "python:3.12-slim"
 
@@ -52,34 +51,13 @@ if os.environ.get("CAYU_REQUIRE_DOCKER_EGRESS") == "1" and not _DOCKER_AVAILABLE
     raise RuntimeError("CAYU_REQUIRE_DOCKER_EGRESS=1 but the Docker daemon is unavailable.")
 
 pytestmark = [
+    pytest.mark.usefixtures("docker_egress_images"),
     pytest.mark.process,
     pytest.mark.skipif(
         not _DOCKER_AVAILABLE,
         reason="Docker daemon not available for virtual-egress setup_files E2E.",
     ),
 ]
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _images_pulled() -> None:
-    for image in (DEFAULT_SIDECAR_IMAGE, CONTAINER_IMAGE):
-        present = subprocess.run(
-            ["docker", "image", "inspect", image], capture_output=True, timeout=30
-        )
-        if present.returncode == 0:
-            continue
-        for attempt in range(1, 5):
-            pulled = subprocess.run(
-                ["docker", "pull", "--quiet", image],
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            if pulled.returncode == 0:
-                break
-            if attempt == 4:
-                pytest.fail(f"docker pull {image} failed: {pulled.stderr[-2000:]}")
-            time.sleep(5 * attempt)
 
 
 def _build_demo_wheel() -> tuple[str, bytes, str]:

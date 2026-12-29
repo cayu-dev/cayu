@@ -53,7 +53,7 @@ from cayu.vaults import SecretRef, StaticVault
 
 pytest.importorskip("cryptography")
 
-_IMAGE = "python:3.12-slim"
+CONTAINER_IMAGE = "python:3.12-slim"
 _OLD_HOST = "old.example.com"
 _NEW_HOST = "new.example.com"
 
@@ -77,6 +77,7 @@ if os.environ.get("CAYU_REQUIRE_DOCKER_EGRESS") == "1" and not _DOCKER_AVAILABLE
     raise RuntimeError("CAYU_REQUIRE_DOCKER_EGRESS=1 but the Docker daemon is unavailable.")
 
 pytestmark = [
+    pytest.mark.usefixtures("docker_egress_images"),
     pytest.mark.process,
     pytest.mark.skipif(
         not _DOCKER_AVAILABLE,
@@ -218,7 +219,7 @@ async def _drive_real_docker_cutover() -> dict[str, object]:
             ),
         ),
         runner_kind="docker",
-        image=_IMAGE,
+        image=CONTAINER_IMAGE,
         upstream=backend,
         egress_authority_generation=1,
         egress_authority_source="trusted-docker-e2e",
@@ -236,7 +237,7 @@ async def _drive_real_docker_cutover() -> dict[str, object]:
             ),
         ),
         runner_kind="docker",
-        image=_IMAGE,
+        image=CONTAINER_IMAGE,
         upstream=backend,
         egress_authority_generation=2,
         egress_authority_source="trusted-docker-e2e",
@@ -462,7 +463,7 @@ def test_public_resume_rotates_the_runtime_retained_docker_allocation() -> None:
                 ),
             ),
             runner_kind="docker",
-            image=_IMAGE,
+            image=CONTAINER_IMAGE,
             upstream=backend,
             egress_authority_generation=1,
             egress_authority_source="trusted-docker-public-e2e",
@@ -480,7 +481,7 @@ def test_public_resume_rotates_the_runtime_retained_docker_allocation() -> None:
                 ),
             ),
             runner_kind="docker",
-            image=_IMAGE,
+            image=CONTAINER_IMAGE,
             upstream=backend,
             egress_authority_generation=2,
             egress_authority_source="trusted-docker-public-e2e",
