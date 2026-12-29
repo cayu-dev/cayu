@@ -277,6 +277,55 @@ class StoredApproval:
                 "which still carries out what was decided in time.",
             )
 
+    async def _require_unstarted(
+        self, app: CayuApp, session: Session, checkpoint: dict[str, Any] | None
+    ) -> None:
+        store = app._runtime_session_store
+        pending_round = pending_round_reader.pending_tool_round_from_checkpoint(
+            checkpoint, redactor=app._secret_redactor, runtime_session=session
+        )
+        staged = [] if pending_round is None else pending_round.staged_terminals
+        effects = ToolEffectStateOwner(store)
+        started: str | None = None
+        external = False
+        try:
+            outcomes = approval_support.recorded_tool_outcomes(
+                events=await store.load_events(session.id),
+                approval=self._approval,
+                staged_terminals=staged,
+            )
+        except approval_support.ToolApprovalManualRecoveryRequired as unsettled:
+            started = unsettled.tool_name
+            external = (
+                await effects.resolve_call(
+                    session,
+                    tool_round_id=self._approval.tool_round_id,
+                    tool_call_id=unsettled.tool_call_id,
+                )
+                is not None
+            )
+        else:
+            settled = {*outcomes, *(terminal.tool_call_id for terminal in staged)}
+            for call in approval_support.pending_round_tool_calls(self._approval):
+                if call.tool_call_id not in settled and await effects.resolve_call(
+                    session,
+                    tool_round_id=self._approval.tool_round_id,
+                    tool_call_id=call.tool_call_id,
+                ):
+                    started = call.tool_name
+                    external = True
+                    break
+        if started is not None:
+            action = (
+                "Reconcile its external effect with reconcile_tool_effect."
+                if external
+                else "Record what became of it with recover_tool_approval."
+            )
+            raise ToolApprovalFinishRefused(
+                ToolApprovalFinishRefusal.ALREADY_STARTED,
+                f"A call of {started!r} may have had its effect, so it isn't run again. {action}",
+            )
+
     async def require_finishable(self, app: CayuApp) -> None:
         """Refuse unless recovery stopped the round and what is left never started."""
 
@@ -288,6 +337,9 @@ class StoredApproval:
         self._require_current(checkpoint, app._secret_redactor)
         if session.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}:
             raise SessionExecutionInProgress(session.id, session.status)
+        if not self.automatic:
+            # A started call decides what a person can do next, whatever stopped the session.
+            await self._require_unstarted(app, session, checkpoint)
         stop = await recorded_stop(app, session)
         # Recovery names the approval that the round still waits behind.
         recovered = (
@@ -309,36 +361,9 @@ class StoredApproval:
                 f"a limit, an error or its caller stopped it. {_REPEAT}",
             )
         self._require_unexpired(app._recovery_coordinator._clock())
-        pending_round = pending_round_reader.pending_tool_round_from_checkpoint(
-            checkpoint, redactor=app._secret_redactor, runtime_session=session
-        )
-        staged = [] if pending_round is None else pending_round.staged_terminals
-        started: str | None = None
-        try:
-            outcomes = approval_support.recorded_tool_outcomes(
-                events=await store.load_events(session.id),
-                approval=self._approval,
-                staged_terminals=staged,
-            )
-        except approval_support.ToolApprovalManualRecoveryRequired as unsettled:
-            started = unsettled.tool_name
-        else:
-            settled = {*outcomes, *(terminal.tool_call_id for terminal in staged)}
-            effects = ToolEffectStateOwner(store)
-            for call in approval_support.pending_round_tool_calls(self._approval):
-                if call.tool_call_id not in settled and await effects.resolve_call(
-                    session,
-                    tool_round_id=self._approval.tool_round_id,
-                    tool_call_id=call.tool_call_id,
-                ):
-                    started = call.tool_name
-                    break
-        if started is not None:
-            raise ToolApprovalFinishRefused(
-                ToolApprovalFinishRefusal.ALREADY_STARTED,
-                f"A call of {started!r} may have had its effect, so it isn't run again. Record "
-                "what became of it with recover_tool_approval, or reconcile its external effect.",
-            )
+        if self.automatic:
+            # Starting processes check the cheap stop and expiry guards before reading history.
+            await self._require_unstarted(app, session, checkpoint)
         self._run = (session.instance_id, session.run_epoch)
 
     def _require_current(self, checkpoint: dict[str, Any] | None, redactor: SecretRedactor) -> None:

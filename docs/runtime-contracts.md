@@ -2401,8 +2401,8 @@ It acts only on positive evidence and otherwise raises `ToolApprovalFinishRefuse
 
 | `refusal` | Meaning | What the application can do |
 | --- | --- | --- |
-| `not_stopped_by_recovery` | A person, a limit, an error or the caller closing the stream stopped the session, not a lost process or a closing application. A person's stop is never undone. | Send an equal request, or `close_session`. |
-| `already_started` | A call of the round has a started event or an effect record and no recorded outcome. | `recover_tool_approval`, or reconcile the external effect. |
+| `already_started` | A call of the round has a started event or an effect record and no recorded outcome. Checked first when called explicitly, whatever stopped the session or whether the approval has expired since. | `reconcile_tool_effect` for an external call with an effect record; `recover_tool_approval` otherwise. |
+| `not_stopped_by_recovery` | A person, a limit, an error or the caller closing the stream stopped the session, not a lost process or a closing application. No started call is missing an outcome. A person's stop is never undone. | Send an equal request to reuse recorded outcomes and finish remaining work, or `close_session`. |
 | `expired` | The approval has expired by now. The call doesn't run, although the person approved in time. A denial stored in time is finished and stays the person's, and an approval that came too late is finished as the expiry's denial. | `close_session`, or an equal request, which still carries out what was decided in time. |
 | `request_held_secret` | The request held a secret in its metadata or settings, which isn't stored, so tools or later turns would get something else than was sent. A denial is refused too, since later turns get its metadata. | Send an equal request. |
 | `loop_policies_required` | The request had loop policies, which are live objects. | Pass the same ones as `loop_policies`. |

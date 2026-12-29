@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import multiprocessing
 import os
 import sqlite3
@@ -945,5 +946,128 @@ def test_an_approval_that_came_with_a_grant_is_finished_without_a_new_one(
             assert settled.expires_at == staged.expires_at
         usable = await service.list_applicable(session_id=SESSION)
         assert bool(usable) is (grant == "kept" and minutes == 1)
+
+    asyncio.run(scenario())
+
+
+async def _run_failing_external_call(host: _Host) -> tuple[ToolApprovalRequest, list[dict]]:
+    ran: list[dict] = []
+    tool = host.app._agent_registry.registrations["payer"].tools["pay"].tool
+
+    async def fail(_self, _ctx, args):
+        ran.append(dict(args))
+        raise ConnectionError("the bank closed the connection")
+
+    tool.run = fail.__get__(tool)
+    await host.ask()
+    request = await host.request()
+    async for _ in host.app.resolve_tool_approval(request):
+        pass
+    return request, ran
+
+
+def test_an_external_call_that_raised_in_a_live_process_refuses_as_already_started(
+    sqlite_case,
+) -> None:
+    async def scenario():
+        host = _Host(await _open_store(sqlite_case), effect=ToolEffect.EXTERNAL)
+        request, ran = await _run_failing_external_call(host)
+        assert ran == [{"amount": 1}]
+        assert (await host.store.load(SESSION)).status is SessionStatus.INTERRUPTED
+        before = await host.store.load_checkpoint(SESSION)
+        with pytest.raises(ToolApprovalFinishRefused) as refused:
+            await host.finish(request)
+        assert refused.value.refusal is Refusal.ALREADY_STARTED
+        assert "reconcile_tool_effect" in str(refused.value)
+        assert "recover_tool_approval" not in str(refused.value)
+        assert ran == [{"amount": 1}] and await host.store.load_checkpoint(SESSION) == before
+        await host.app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("effect", [ToolEffect.IDEMPOTENT, ToolEffect.EXTERNAL])
+def test_a_started_call_past_expiry_refuses_as_already_started(sqlite_case, effect) -> None:
+    async def scenario():
+        if effect is ToolEffect.EXTERNAL:
+            host = _Host(await _open_store(sqlite_case), effect=effect, expires=60)
+            request, ran = await _run_failing_external_call(host)
+            assert ran == [{"amount": 1}]
+            host.now = NOW + timedelta(minutes=2)
+        else:
+            request = await _decided_then_died(
+                sqlite_case, EventType.TOOL_CALL_STARTED, effect=effect, expires=60
+            )
+            host = _another(sqlite_case, effect=effect, expires=60, now=NOW + timedelta(minutes=2))
+            await host.recover()
+        before = await host.store.load_checkpoint(SESSION)
+        with pytest.raises(ToolApprovalFinishRefused) as refused:
+            await host.finish(request)
+        assert refused.value.refusal is Refusal.ALREADY_STARTED
+        expected = (
+            "reconcile_tool_effect" if effect is ToolEffect.EXTERNAL else "recover_tool_approval"
+        )
+        other = (
+            "recover_tool_approval" if effect is ToolEffect.EXTERNAL else "reconcile_tool_effect"
+        )
+        assert expected in str(refused.value) and other not in str(refused.value)
+        assert host.paid == [] and await host.store.load_checkpoint(SESSION) == before
+        await host.app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["stopped_by_person", "external_raised", "expired"])
+def test_automatic_finishing_keeps_stop_and_expiry_checks_before_history(
+    sqlite_case, reason, caplog
+) -> None:
+    caplog.set_level(logging.INFO, logger="cayu.runtime._stored_approval_finisher")
+
+    async def scenario():
+        if reason == "stopped_by_person":
+            await _decided_then_died(sqlite_case, "claimed")
+            host = _another(sqlite_case)
+            stop = InterruptSessionRequest(session_id=SESSION, reason="Wrong supplier.")
+            with pytest.raises(TimeoutError):
+                async for _ in host.app.interrupt_session(stop):
+                    pass
+            await host.recover()
+        elif reason == "external_raised":
+            host = _Host(await _open_store(sqlite_case), effect=ToolEffect.EXTERNAL)
+            await _run_failing_external_call(host)
+        else:
+            await _decided_then_died(
+                sqlite_case,
+                EventType.TOOL_CALL_STARTED,
+                effect=ToolEffect.IDEMPOTENT,
+                expires=60,
+            )
+            host = _another(
+                sqlite_case,
+                effect=ToolEffect.IDEMPOTENT,
+                expires=60,
+                now=NOW + timedelta(minutes=2),
+            )
+            await host.recover()
+
+        before = await host.store.load_checkpoint(SESSION)
+        event_reads: list[str] = []
+        load_events = host.app._runtime_session_store.load_events
+
+        async def record_load_events(session_id: str, *args, **kwargs):
+            event_reads.append(session_id)
+            return await load_events(session_id, *args, **kwargs)
+
+        host.app._runtime_session_store.load_events = record_load_events
+        await host.app.finish_stored_approvals()
+        expected = (
+            "expired before its call was finished"
+            if reason == "expired"
+            else "not stopped because its process was lost or shut down"
+        )
+        assert expected in caplog.text
+        assert event_reads == []
+        assert host.paid == [] and await host.store.load_checkpoint(SESSION) == before
+        await host.app.aclose()
 
     asyncio.run(scenario())
