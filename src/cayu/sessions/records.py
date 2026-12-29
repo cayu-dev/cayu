@@ -43,6 +43,7 @@ from cayu.execution_profiles import ExecutionProfileIdentity
 from cayu.messages import Message, copy_message
 from cayu.sessions._execution_profile_checkpoint import (
     EXECUTION_PROFILE_METADATA_KEY,
+    _ImmutableJsonModelCache,
     execution_profile_from_session_metadata,
 )
 from cayu.sessions.invocation import (
@@ -162,7 +163,7 @@ class Session(BaseModel):
         profile = execution_profile_from_session_metadata(self.metadata)
         if profile.schema_version >= 6 and (
             profile.runtime_build_provenance
-            != runtime_build_provenance_identity(self.runtime_build_provenance)
+            != _runtime_build_provenance_identity_from_session_metadata(self.metadata)
         ):
             raise ValueError(
                 "Session runtime build provenance conflicts with its execution profile."
@@ -388,6 +389,37 @@ def copy_session(session: Session) -> Session:
     )
 
 
+_RUNTIME_BUILD_PROVENANCE_CACHE: _ImmutableJsonModelCache[
+    tuple[RuntimeBuildProvenance, RuntimeBuildProvenance]
+] = _ImmutableJsonModelCache()
+
+
+def _validated_runtime_build_provenance_pair(
+    raw: Any,
+) -> tuple[RuntimeBuildProvenance, RuntimeBuildProvenance]:
+    def validate(value: Any) -> tuple[RuntimeBuildProvenance, RuntimeBuildProvenance]:
+        provenance = RuntimeBuildProvenance.model_validate(
+            copy_durable_json_value(value, "runtime_build_provenance")
+        )
+        return provenance, runtime_build_provenance_identity(provenance)
+
+    return _RUNTIME_BUILD_PROVENANCE_CACHE.get_or_validate(raw, validate)
+
+
+def _runtime_build_provenance_identity_from_session_metadata(
+    metadata: Mapping[str, Any],
+) -> RuntimeBuildProvenance:
+    if not isinstance(metadata, Mapping):
+        raise TypeError("Session metadata must be an object.")
+    raw = metadata.get(RUNTIME_BUILD_PROVENANCE_METADATA_KEY)
+    if raw is None:
+        return runtime_build_provenance_identity(legacy_runtime_build_provenance())
+    try:
+        return _validated_runtime_build_provenance_pair(raw)[1]
+    except Exception as exc:
+        raise ValueError("Session runtime build-provenance metadata is malformed.") from exc
+
+
 def runtime_build_provenance_from_session_metadata(
     metadata: Mapping[str, Any],
 ) -> RuntimeBuildProvenance:
@@ -399,9 +431,7 @@ def runtime_build_provenance_from_session_metadata(
     if raw is None:
         return legacy_runtime_build_provenance()
     try:
-        return RuntimeBuildProvenance.model_validate(
-            copy_durable_json_value(raw, "runtime_build_provenance")
-        )
+        return _validated_runtime_build_provenance_pair(raw)[0]
     except Exception as exc:
         raise ValueError("Session runtime build-provenance metadata is malformed.") from exc
 

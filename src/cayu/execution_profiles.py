@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from enum import StrEnum
 from functools import lru_cache
@@ -48,6 +49,7 @@ EXECUTION_PROFILE_SCHEMA_VERSION = 6
 EXECUTION_PROFILE_FINGERPRINT_FIELD = "execution_profile_fingerprint"
 EXECUTION_PROFILE_ADOPTION_TEXT_MAX_CHARS = 4096
 EXECUTION_PROFILE_ADOPTION_ID_MAX_CHARS = 256
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 
 
 _PROCESS_LOCAL_COMPONENT_PREFIXES = (
@@ -485,7 +487,7 @@ class ExecutionProfileDecision(BaseModel):
     def validate_adoption_request_fingerprint(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if _SHA256_HEX_RE.fullmatch(value) is None:
             raise ValueError("adoption_request_fingerprint must be a lowercase SHA-256 digest.")
         return value
 
@@ -635,7 +637,7 @@ class ExecutionProfileComponentIdentity(BaseModel):
     def validate_fingerprint(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if _SHA256_HEX_RE.fullmatch(value) is None:
             raise ValueError("fingerprint must be a lowercase SHA-256 digest.")
         return value
 
@@ -804,7 +806,7 @@ class ExecutionProfileIdentity(BaseModel):
     @field_validator("fingerprint")
     @classmethod
     def validate_fingerprint(cls, value: str) -> str:
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if _SHA256_HEX_RE.fullmatch(value) is None:
             raise ValueError("fingerprint must be a lowercase SHA-256 digest.")
         return value
 
@@ -1691,7 +1693,7 @@ def execution_profile_with_durable_system_projection_digest(
 ) -> ExecutionProfileIdentity:
     """Bind a canonical durable-system message digest without raw prompt text."""
 
-    if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+    if type(digest) is not str or _SHA256_HEX_RE.fullmatch(digest) is None:
         raise ValueError("durable system projection digest must be a lowercase SHA-256 digest.")
     return execution_profile_with_component(
         profile,
@@ -1720,15 +1722,18 @@ def _available_component(
     )
 
 
+_NONE_EGRESS_AUTHORITY_COMPONENT = _available_component(
+    ExecutionProfileComponentClass.EGRESS_AUTHORITY,
+    ExecutionProfileIdentityStrength.STRUCTURAL,
+    {"kind": "none", "version": 1},
+)
+
+
 def _egress_authority_component(
     authority: EgressAuthorityIdentity | None,
 ) -> ExecutionProfileComponentIdentity:
     if authority is None:
-        return _available_component(
-            ExecutionProfileComponentClass.EGRESS_AUTHORITY,
-            ExecutionProfileIdentityStrength.STRUCTURAL,
-            {"kind": "none", "version": 1},
-        )
+        return _NONE_EGRESS_AUTHORITY_COMPONENT
     # Public-web policies have a canonical identity even though changed policies
     # cannot be ordered by finite permission-set comparison. Opaque extensions
     # still lack the authority contract needed for profile admission.

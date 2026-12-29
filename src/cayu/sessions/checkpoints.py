@@ -558,8 +558,40 @@ _SELF_CONTAINED_ROOT_FIELDS = frozenset(
         BROWSER_CONTROLS_CHECKPOINT_KEY,
         PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
         UNSAVED_BIND_CHECKPOINT_KEY,
+        ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY,
+        "pending_session_interrupt",
+        "pending_tool_approval",
+        "approval_resolution_intent",
+        "approval_resolution_request",
+        "approval_automatic_attempt",
+        "pending_tool_round",
+        "pending_tool_approval_knowledge",
+        "abandoned_session",
     }
 )
+
+
+def _decode_validated_runtime_checkpoint(
+    checkpoint: dict[str, Any] | None,
+    *,
+    session_id: str,
+) -> dict[str, Any] | None:
+    """Decode one freshly detached, already-validated built-in store checkpoint.
+
+    Skips the redundant durable-JSON deep copy only when the checkpoint is
+    already a plain dict stamped with ``CURRENT_CHECKPOINT_SCHEMA_VERSION``.
+    Older, versionless, newer, or invalid values fall through to the full
+    ``decode_runtime_checkpoint`` path.
+    """
+
+    session_id = require_clean_nonblank(session_id, "session_id")
+    if checkpoint is None:
+        return None
+    if type(checkpoint) is dict and CHECKPOINT_SCHEMA_VERSION_KEY in checkpoint:
+        raw_version = checkpoint[CHECKPOINT_SCHEMA_VERSION_KEY]
+        if type(raw_version) is int and raw_version == CURRENT_CHECKPOINT_SCHEMA_VERSION:
+            return checkpoint
+    return decode_runtime_checkpoint(checkpoint, session_id=session_id)
 
 
 def require_self_contained_checkpoint_fields(keys: tuple[str, ...]) -> None:
@@ -593,11 +625,22 @@ class _DecodedRuntimeCheckpoint:
 
     __slots__ = ("_checkpoint", "_session_id")
 
-    def __init__(self, checkpoint: dict[str, Any] | None, *, session_id: str) -> None:
+    def __init__(
+        self,
+        checkpoint: dict[str, Any] | None,
+        *,
+        session_id: str,
+        validated: bool = False,
+    ) -> None:
         self._session_id: str | None = session_id
         self._checkpoint: dict[str, Any] | None = None
         try:
-            self._checkpoint = decode_runtime_checkpoint(checkpoint, session_id=session_id)
+            if validated:
+                self._checkpoint = _decode_validated_runtime_checkpoint(
+                    checkpoint, session_id=session_id
+                )
+            else:
+                self._checkpoint = decode_runtime_checkpoint(checkpoint, session_id=session_id)
         finally:
             checkpoint = None
 

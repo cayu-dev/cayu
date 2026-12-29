@@ -7542,3 +7542,7 @@ class InMemorySessionStore(
                 else checkpoint["pending_interruption_cascade"]
             )
             return _project_interruption_cascade_marker(marker)
+
+
+_NATIVE_LOAD_CHECKPOINT = InMemorySessionStore.load_checkpoint
+_NATIVE_LOAD_CHECKPOINTS = InMemorySessionStore.load_checkpoints

@@ -1889,9 +1889,12 @@ class SessionFinalization:
             steering_receipt_from_record,
         )
         from cayu.runtime.session_steering import SessionSteeringConflict
+        from cayu.sessions.checkpoints import ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY
 
-        checkpoint = await self.session_store.load_checkpoint(session.id)
-        profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        fields = await self.session_store.load_checkpoint_fields(
+            [session.id], (ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY,)
+        )
+        profile = active_invocation_execution_profile_from_checkpoint(fields.get(session.id))
         if profile is None:
             return
         key = steering_operation_key(session.instance_id, profile.interaction_id)
@@ -1911,6 +1914,7 @@ class SessionFinalization:
             or profile.run_epoch != session.run_epoch
         ):
             raise SessionSteeringConflict()
+        checkpoint = await self.session_store.load_checkpoint(session.id)
         if _pending_interaction_action_kind(checkpoint, run_epoch=session.run_epoch) is not None:
             return
         if await self.session_store.load_active_model_completion_stage(session.id) is not None:

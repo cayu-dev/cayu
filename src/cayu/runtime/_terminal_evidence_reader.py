@@ -6,14 +6,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from cayu._validation import (
+    copy_durable_json_value,
     copy_json_value,
 )
 from cayu.approvals.user_input import (
     AMBIGUOUS_USER_INPUT_SUPERSESSION_INTENT_KEY,
     USER_INPUT_SUPERSESSION_INTENT_KEY,
     UserInputPauseState,
+    _user_input_lifecycle_authority_from_owned_checkpoint,
     pending_user_input_interruption_payload,
-    user_input_lifecycle_authority_from_checkpoint,
 )
 from cayu.events import (
     Event,
@@ -21,7 +22,9 @@ from cayu.events import (
 )
 from cayu.providers._credential_boundary import copy_provider_cancellation_failures
 from cayu.runtime import _approval_support as approval_support
-from cayu.runtime._approval_support import _pending_approval_and_round_for_atomic_claim
+from cayu.runtime._approval_support import (
+    _pending_approval_and_round_for_atomic_claim_from_owned,
+)
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -193,35 +196,58 @@ class TerminalEvidenceReader:
                 pending_interrupt_payload=pending_interrupt_payload,
             )
 
-        pending_approval = pending_approval_reader.pending_approval_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
+        copied_checkpoint = (
+            None if checkpoint is None else copy_durable_json_value(checkpoint, "checkpoint")
         )
-        pending_user_input, _resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            current_run_epoch=session.run_epoch,
-            runtime_session=session,
-        )
-        pending_tool_round = pending_round_reader.pending_tool_round_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            runtime_session=session,
-        )
-        approval_owns_tool_round = False
-        if pending_approval is not None and pending_tool_round is not None:
-            _pending_approval_and_round_for_atomic_claim(
-                checkpoint,
-                approval_id=pending_approval.approval_id,
-                tool_round_id=pending_approval.tool_round_id,
-                gating_tool_call_id=pending_approval.tool_call_id,
-                redactor=self._secret_redactor,
-                runtime_session=session,
+        try:
+            pending_approval = (
+                None
+                if copied_checkpoint is None
+                else pending_approval_reader._pending_approval_from_owned_checkpoint(
+                    checkpoint,
+                    copied_checkpoint,
+                    redactor=self._secret_redactor,
+                    consume_on_rejection=True,
+                )
             )
-            approval_owns_tool_round = True
+            pending_user_input, _resolution_intent = (
+                _user_input_lifecycle_authority_from_owned_checkpoint(
+                    checkpoint,
+                    copied_checkpoint,
+                    redactor=self._secret_redactor,
+                    consume_on_rejection=True,
+                    current_run_epoch=session.run_epoch,
+                    runtime_session=session,
+                )
+            )
+            pending_tool_round = (
+                None
+                if copied_checkpoint is None
+                else pending_round_reader._pending_tool_round_from_owned_checkpoint(
+                    checkpoint,
+                    copied_checkpoint,
+                    redactor=self._secret_redactor,
+                    consume_on_rejection=True,
+                    runtime_session=session,
+                )
+            )
+            approval_owns_tool_round = False
+            if (
+                pending_approval is not None
+                and pending_tool_round is not None
+                and copied_checkpoint is not None
+            ):
+                _pending_approval_and_round_for_atomic_claim_from_owned(
+                    copied_checkpoint,
+                    approval_id=pending_approval.approval_id,
+                    tool_round_id=pending_approval.tool_round_id,
+                    gating_tool_call_id=pending_approval.tool_call_id,
+                    redactor=self._secret_redactor,
+                    runtime_session=session,
+                )
+                approval_owns_tool_round = True
+        finally:
+            copied_checkpoint = None
         pending_actions = tuple(
             action
             for action in (

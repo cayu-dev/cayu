@@ -359,9 +359,9 @@ def test_runtime_checkpoint_fields_decode_as_their_whole_checkpoint():
             sid: {key: value[key] for key in keys if key in value} for sid, value in whole.items()
         }
         # Version 9 began owning browser controls; an older value is application data.
-        assert {sid for sid, value in fields.items() if value} == {
-            f"v{version}" for version in range(9, CURRENT_CHECKPOINT_SCHEMA_VERSION + 1)
-        }
+        assert {
+            sid for sid, value in fields.items() if BROWSER_CONTROLS_CHECKPOINT_KEY in value
+        } == {f"v{version}" for version in range(9, CURRENT_CHECKPOINT_SCHEMA_VERSION + 1)}
         # A field another field's migration can write needs its whole checkpoint.
         # The refusal holds whatever is stored, including no checkpoint at all.
         for refused_page in (page, (), ("missing",)):

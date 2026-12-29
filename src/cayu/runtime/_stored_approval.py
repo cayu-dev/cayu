@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict
 
+from cayu._validation import copy_durable_json_value
 from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_METADATA_KEY
 from cayu.approvals.tools import (
     PendingToolApproval,
@@ -31,18 +32,25 @@ from cayu.runtime._foreground_gate_continuation import (
     _key,
     validate_gate_restoration_request,
 )
+from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._session_drives import decision_under_way
 from cayu.runtime._tool_call_once import recorded_stop
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
 from cayu.runtime.loop_policies import LoopPolicy
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
-from cayu.sessions._abandonment_checkpoint import require_not_closed
+from cayu.sessions._abandonment_checkpoint import (
+    ABANDONED_SESSION_CHECKPOINT_KEY,
+    require_not_closed,
+)
 from cayu.sessions._checkpoint_secret_validation import durable_value_contains_secret
 from cayu.sessions._pending_approval_reader import (
     APPROVAL_AUTOMATIC_ATTEMPT_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
     APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY,
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
 )
+from cayu.sessions._pending_tool_round import PENDING_TOOL_ROUND_CHECKPOINT_KEY
 from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_TOOL_APPROVAL_REQUIRED,
     INTERRUPTION_REASON_APPLICATION_SHUTDOWN,
@@ -141,6 +149,30 @@ def failure_identity(
     )
 
 
+_FINISHABLE_CHECKPOINT_KEYS = (
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY,
+    PENDING_TOOL_ROUND_CHECKPOINT_KEY,
+    APPROVAL_AUTOMATIC_ATTEMPT_CHECKPOINT_KEY,
+    _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
+)
+_FINISH_OPEN_CHECKPOINT_KEYS = (
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY,
+    ABANDONED_SESSION_CHECKPOINT_KEY,
+)
+_DECIDED_GRANT_CHECKPOINT_KEYS = (
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY,
+)
+_CONTINUABLE_CHECKPOINT_KEYS = (
+    PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
+)
+
+
 class StoredApproval:
     """One accepted decision, read from its session's checkpoint."""
 
@@ -212,16 +244,19 @@ class StoredApproval:
     ) -> StoredApproval | None:
         """The decided approval, or None when it isn't decided or already closed."""
 
-        approval = pending_approval_reader.pending_approval_from_checkpoint(
-            checkpoint, redactor=redactor
+        if checkpoint is None:
+            return None
+        copied = copy_durable_json_value(checkpoint, "checkpoint")
+        approval = pending_approval_reader._pending_approval_from_owned_checkpoint(
+            None, copied, redactor=redactor
         )
-        intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
-            checkpoint, redactor=redactor
+        intent = pending_approval_reader._approval_resolution_intent_from_owned_checkpoint(
+            copied, redactor=redactor
         )
         if approval is None or approval.approval_id != approval_id or intent is None:
             return None
         approval_support.require_resolution_intent_matches_approval(intent, approval=approval)
-        value = (checkpoint or {}).get(APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY)
+        value = copied.get(APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY)
         record = None if value is None else _Record.model_validate(value)
         if (
             record is None
@@ -331,7 +366,8 @@ class StoredApproval:
 
         store = app._runtime_session_store
         session = await store.load(self._session_id)
-        checkpoint = await store.load_checkpoint(self._session_id)
+        fields = await store.load_checkpoint_fields([self._session_id], _FINISHABLE_CHECKPOINT_KEYS)
+        checkpoint = fields.get(self._session_id)
         if session is None:
             raise KeyError(f"Session not found: {self._session_id}")
         self._require_current(checkpoint, app._secret_redactor)
@@ -340,7 +376,7 @@ class StoredApproval:
         if not self.automatic:
             # A started call decides what a person can do next, whatever stopped the session.
             await self._require_unstarted(app, session, checkpoint)
-        stop = await recorded_stop(app, session)
+        stop = await recorded_stop(app, session, checkpoint=checkpoint)
         # Recovery names the approval that the round still waits behind.
         recovered = (
             stop.get("recovered") is True
@@ -435,7 +471,10 @@ async def as_decided(
     ):
         return request, None
     store = app._runtime_session_store
-    checkpoint = await store.load_checkpoint(request.session_id) or {}
+    fields = await store.load_checkpoint_fields(
+        [request.session_id], _DECIDED_GRANT_CHECKPOINT_KEYS
+    )
+    checkpoint = fields.get(request.session_id) or {}
     pending = checkpoint.get(pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY) or {}
     if pending.get("approval_id") == request.approval_id:
         value = checkpoint.get(APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY)
@@ -475,13 +514,17 @@ async def require_continuable(
     )
     if record is None:
         return
-    checkpoint, redactor = await store.load_checkpoint(request.session_id), app._secret_redactor
-    waiting = pending_approval_reader.pending_approval_from_checkpoint(
-        checkpoint, redactor=redactor
+    fields = await store.load_checkpoint_fields([request.session_id], _CONTINUABLE_CHECKPOINT_KEYS)
+    checkpoint, redactor = fields.get(request.session_id), app._secret_redactor
+    if checkpoint is None:
+        return
+    copied = copy_durable_json_value(checkpoint, "checkpoint")
+    waiting = pending_approval_reader._pending_approval_from_owned_checkpoint(
+        None, copied, redactor=redactor
     )
     if waiting is not None and waiting.approval_id == request.approval_id:
-        intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
-            checkpoint, redactor=redactor
+        intent = pending_approval_reader._approval_resolution_intent_from_owned_checkpoint(
+            copied, redactor=redactor
         )
         # The round kept what it carries out, which is the expiry's denial of a late one.
         accepted, _ = approval_support.accepted_resolution(request, waiting, intent, app._clock())
@@ -509,7 +552,10 @@ async def finish_tool_approval(
     if session is None:
         raise KeyError(f"Session not found: {session_id}")
     await app._require_participant_execution(session, context)
-    checkpoint = await app._runtime_session_store.load_checkpoint(session_id)
+    fields = await app._runtime_session_store.load_checkpoint_fields(
+        [session_id], _FINISH_OPEN_CHECKPOINT_KEYS
+    )
+    checkpoint = fields.get(session_id)
     stored = StoredApproval.read(
         checkpoint,
         session_id=session_id,

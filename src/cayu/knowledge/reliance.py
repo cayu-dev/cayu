@@ -340,12 +340,24 @@ async def knowledge_relied_on(
     process doesn't have, makes the answer incomplete, and says so.
     """
 
+    from cayu.sessions import _page_reads as page_reads
     from cayu.sessions._pending_approval_reader import (
         APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
         PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
     )
 
-    checkpoint = await app.session_store.load_checkpoint(session_id)
+    if await page_reads.page_reads_are_bounded():
+        checkpoint = await app.session_store.load_checkpoint(session_id)
+    else:
+        fields = await app.session_store.load_checkpoint_fields(
+            [session_id],
+            (
+                PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+                APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
+                KNOWLEDGE_RELIANCE_CHECKPOINT_KEY,
+            ),
+        )
+        checkpoint = fields.get(session_id)
     if checkpoint is None or APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY in checkpoint:
         return None
     pending = checkpoint.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)

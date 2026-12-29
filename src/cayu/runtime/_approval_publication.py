@@ -98,16 +98,8 @@ def prepare_pending_action_publication(
     ):
         if type(value) is not int or not 0 <= value <= MAX_DURABLE_JSON_INTEGER:
             raise ValueError(f"{field_name} must be a non-negative durable integer.")
-    copied_source = (
-        None
-        if source_checkpoint is None
-        else copy_durable_json_object(source_checkpoint, "source_checkpoint")
-    )
-    copied_target = (
-        None
-        if target_checkpoint is None
-        else copy_durable_json_object(target_checkpoint, "target_checkpoint")
-    )
+    if target_checkpoint is None and source_checkpoint is not None:
+        copy_durable_json_object(source_checkpoint, "source_checkpoint")
     attributed_events = tuple(attribute_events_to_current_interaction(list(events)))
     interaction_ids = {event.interaction_id for event in (*attributed_events, *referenced_events)}
     if len(interaction_ids) != 1 or None in interaction_ids:
@@ -118,7 +110,7 @@ def prepare_pending_action_publication(
         kind=kind,
         interaction_id=interaction_id,
         intent=intent,
-        mutation=runtime_publication_checkpoint_mutation(copied_source, copied_target),
+        mutation=runtime_publication_checkpoint_mutation(source_checkpoint, target_checkpoint),
         transcript_messages=tuple(transcript_messages),
         events=attributed_events,
         referenced_events=tuple(

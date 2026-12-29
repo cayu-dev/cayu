@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
+    MAX_DURABLE_JSON_NESTING,
+    MIN_DURABLE_JSON_INTEGER,
+    SESSION_METADATA_LIMITS,
     copy_durable_json_value,
     copy_session_metadata,
     require_durable_clean_nonblank,
@@ -33,6 +38,164 @@ _ACTIVE_INVOCATION_EXECUTION_PROFILE_SCHEMA_VERSION = 1
 EXECUTION_PROFILE_METADATA_KEY = "cayu:execution_profile"
 _EXECUTION_PROFILE_RECORD_TYPE = "cayu.execution-profile"
 _ACTIVE_INVOCATION_EXECUTION_PROFILE_RECORD_TYPE = "cayu.active-invocation-execution-profile"
+
+# Bounded by the same 512-entry budget as execution_profiles._cached_profile_fingerprint
+# and an 8x SESSION_METADATA_LIMITS.max_bytes (8 MiB) memory ceiling.
+_IMMUTABLE_MODEL_CACHE_MAX_ENTRIES = 512
+_IMMUTABLE_MODEL_CACHE_MAX_BYTES = 8 * SESSION_METADATA_LIMITS.max_bytes
+_ModelT = TypeVar("_ModelT")
+
+
+def _plain_json_cache_key(
+    value: Any,
+    *,
+    max_bytes: int = _IMMUTABLE_MODEL_CACHE_MAX_BYTES,
+    max_depth: int = MAX_DURABLE_JSON_NESTING,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> tuple[Any, int] | None:
+    """Build a content-addressed key for plain JSON trees, distinguishing bool from int.
+
+    Returns ``None`` for any non-plain type, float, subclass, out-of-range integer,
+    cycle, or oversized value so callers always fall back to full validation.
+    """
+
+    if _depth > max_depth:
+        return None
+    budget = [max_bytes] if _budget is None else _budget
+    value_type = type(value)
+    if value is None:
+        if budget[0] < 64:
+            return None
+        budget[0] -= 64
+        return (None,), 64
+    if value_type is str:
+        size = 64 + 4 * len(value)
+        if size > budget[0]:
+            return None
+        budget[0] -= size
+        return (str, value), size
+    if value_type is bool:
+        if budget[0] < 64:
+            return None
+        budget[0] -= 64
+        return (bool, value), 64
+    if value_type is int:
+        if not (MIN_DURABLE_JSON_INTEGER <= value <= MAX_DURABLE_JSON_INTEGER) or budget[0] < 64:
+            return None
+        budget[0] -= 64
+        return (int, value), 64
+    if value_type is dict:
+        if 64 + 128 * len(value) > budget[0]:
+            return None
+        budget[0] -= 64
+        for key in value:
+            if type(key) is not str:
+                return None
+        items: list[tuple[str, Any]] = []
+        total = 64
+        for key in sorted(value):
+            key_size = 64 + 4 * len(key)
+            if key_size > budget[0]:
+                return None
+            budget[0] -= key_size
+            total += key_size
+            child = _plain_json_cache_key(
+                value[key],
+                max_bytes=max_bytes,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+                _budget=budget,
+            )
+            if child is None:
+                return None
+            items.append((key, child[0]))
+            total += child[1]
+        return (dict, tuple(items)), total
+    if value_type is list:
+        if 64 + 64 * len(value) > budget[0]:
+            return None
+        budget[0] -= 64
+        items_list: list[Any] = []
+        total = 64
+        for item in value:
+            child = _plain_json_cache_key(
+                item,
+                max_bytes=max_bytes,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+                _budget=budget,
+            )
+            if child is None:
+                return None
+            items_list.append(child[0])
+            total += child[1]
+        return (list, tuple(items_list)), total
+    return None
+
+
+class _ImmutableJsonModelCache(Generic[_ModelT]):
+    """Thread-safe, content-addressed LRU cache for deeply frozen models parsed from JSON."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _IMMUTABLE_MODEL_CACHE_MAX_ENTRIES,
+        max_bytes: int = _IMMUTABLE_MODEL_CACHE_MAX_BYTES,
+    ) -> None:
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[Any, tuple[_ModelT, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = Lock()
+
+    def lookup(self, raw: Any) -> _ModelT | None:
+        keyed = _plain_json_cache_key(raw, max_bytes=self._max_bytes)
+        if keyed is None:
+            return None
+        key, _ = keyed
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                return cached[0]
+        return None
+
+    def get_or_validate(self, raw: Any, validate: Callable[[Any], _ModelT]) -> _ModelT:
+        keyed = _plain_json_cache_key(raw, max_bytes=self._max_bytes)
+        if keyed is None:
+            return validate(raw)
+        key, size = keyed
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                return cached[0]
+        result = validate(raw)
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._bytes -= previous[1]
+            self._entries[key] = (result, size)
+            self._bytes += size
+            while self._bytes > self._max_bytes or len(self._entries) > self._max_entries:
+                _, (_, evicted_size) = self._entries.popitem(last=False)
+                self._bytes -= evicted_size
+        return result
+
+
+_EXECUTION_PROFILE_CACHE: _ImmutableJsonModelCache[ExecutionProfileIdentity] = (
+    _ImmutableJsonModelCache()
+)
+
+
+def _validated_execution_profile(raw: Any, field_name: str) -> ExecutionProfileIdentity:
+    return _EXECUTION_PROFILE_CACHE.get_or_validate(
+        raw,
+        lambda value: ExecutionProfileIdentity.model_validate(
+            copy_durable_json_value(value, field_name)
+        ),
+    )
 
 
 class ActiveInvocationExecutionProfile(BaseModel):
@@ -59,6 +222,10 @@ class ActiveInvocationExecutionProfile(BaseModel):
     def copy_profile(cls, value: object) -> ExecutionProfileIdentity:
         if isinstance(value, ExecutionProfileIdentity):
             value = value.model_dump(mode="json")
+        if type(value) is dict:
+            cached = _EXECUTION_PROFILE_CACHE.lookup(value)
+            if cached is not None:
+                return cached
         return ExecutionProfileIdentity.model_validate(value)
 
 
@@ -111,12 +278,8 @@ def execution_profile_from_session_metadata(
     # Revalidate both identities after every backend round trip. The immutable
     # baseline is durable audit authority even though admission returns the
     # current expectation. No raw component material is stored in either value.
-    ExecutionProfileIdentity.model_validate(
-        copy_durable_json_value(raw["baseline"], "execution_profile.baseline")
-    )
-    return ExecutionProfileIdentity.model_validate(
-        copy_durable_json_value(raw["expected"], "execution_profile.expected")
-    )
+    _validated_execution_profile(raw["baseline"], "execution_profile.baseline")
+    return _validated_execution_profile(raw["expected"], "execution_profile.expected")
 
 
 def execution_profile_baseline_from_session_metadata(
@@ -136,12 +299,8 @@ def execution_profile_baseline_from_session_metadata(
         raise ValueError("Session execution-profile metadata version is unsupported.")
     # Validate the mutable expectation too. A malformed sibling field must not
     # be bypassed merely because a caller asks only for the immutable baseline.
-    ExecutionProfileIdentity.model_validate(
-        copy_durable_json_value(raw["expected"], "execution_profile.expected")
-    )
-    return ExecutionProfileIdentity.model_validate(
-        copy_durable_json_value(raw["baseline"], "execution_profile.baseline")
-    )
+    _validated_execution_profile(raw["expected"], "execution_profile.expected")
+    return _validated_execution_profile(raw["baseline"], "execution_profile.baseline")
 
 
 def active_invocation_execution_profile_from_checkpoint(
@@ -179,6 +338,10 @@ class SessionInvocationExecutionProfile(BaseModel):
     def copy_profile(cls, value: object) -> ExecutionProfileIdentity:
         if isinstance(value, ExecutionProfileIdentity):
             value = value.model_dump(mode="json")
+        if type(value) is dict:
+            cached = _EXECUTION_PROFILE_CACHE.lookup(value)
+            if cached is not None:
+                return cached
         return ExecutionProfileIdentity.model_validate(value)
 
 

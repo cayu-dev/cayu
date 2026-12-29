@@ -672,12 +672,13 @@ def _checkpoint_with_exact_pending_approval_round(
     runtime_session: Session | None = None,
 ) -> dict[str, Any]:
     copied = {} if checkpoint is None else copy_durable_json_value(checkpoint, "checkpoint")
-    current_approval = pending_approval_reader.pending_approval_from_checkpoint(
-        copied, redactor=redactor
+    current_approval = pending_approval_reader._pending_approval_from_owned_checkpoint(
+        None, copied, redactor=redactor
     )
     if current_approval != approval:
         raise RuntimeError("Pending tool approval changed before exact checkpoint clearing.")
-    current_round = pending_round_reader.pending_tool_round_from_checkpoint(
+    current_round = pending_round_reader._pending_tool_round_from_owned_checkpoint(
+        None,
         copied,
         redactor=redactor,
         runtime_session=runtime_session,
@@ -692,7 +693,7 @@ def _checkpoint_with_exact_pending_approval_round(
         != [call.model_dump(mode="json") for call in approval.tool_calls]
     ):
         raise RuntimeError("Pending tool approval round changed before exact checkpoint clearing.")
-    intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
+    intent = pending_approval_reader._approval_resolution_intent_from_owned_checkpoint(
         copied, redactor=redactor
     )
     if intent is not None:
@@ -1680,8 +1681,8 @@ def _checkpoint_with_legacy_approval_round(
     return copied
 
 
-def _pending_approval_and_round_for_atomic_claim(
-    checkpoint: dict[str, Any] | None,
+def _pending_approval_and_round_for_atomic_claim_from_owned(
+    copied: dict[str, Any],
     *,
     approval_id: str,
     tool_round_id: str,
@@ -1692,16 +1693,18 @@ def _pending_approval_and_round_for_atomic_claim(
 ) -> tuple[PendingToolApproval, pending_rounds.PendingToolRound]:
     if (gating_tool_call_id is None) == (recovery_tool_call_id is None):
         raise TypeError("Exactly one approval gating or recovery tool-call identity is required.")
-    approval = pending_approval_reader.pending_approval_from_checkpoint(
-        checkpoint,
+    approval = pending_approval_reader._pending_approval_from_owned_checkpoint(
+        None,
+        copied,
         redactor=redactor,
     )
     if approval is None:
         raise RuntimeError("Session has no pending tool approval.")
     if approval.approval_id != approval_id or approval.tool_round_id != tool_round_id:
         raise ValueError("Tool approval identity does not match the current pending approval.")
-    pending_round = pending_round_reader.pending_tool_round_from_checkpoint(
-        checkpoint,
+    pending_round = pending_round_reader._pending_tool_round_from_owned_checkpoint(
+        None,
+        copied,
         redactor=redactor,
         runtime_session=runtime_session,
     )
@@ -1748,8 +1751,8 @@ def _pending_approval_and_round_for_atomic_claim(
             "Pending approval call is neither authoritatively approval-gated "
             "nor explicitly ambiguous."
         )
-    resolution_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
-        checkpoint,
+    resolution_intent = pending_approval_reader._approval_resolution_intent_from_owned_checkpoint(
+        copied,
         redactor=redactor,
     )
     if resolution_intent is not None:
@@ -1764,6 +1767,32 @@ def _pending_approval_and_round_for_atomic_claim(
     ):
         raise ValueError("Recovery tool call is not part of the pending approval round.")
     return approval, pending_round
+
+
+def _pending_approval_and_round_for_atomic_claim(
+    checkpoint: dict[str, Any] | None,
+    *,
+    approval_id: str,
+    tool_round_id: str,
+    gating_tool_call_id: str | None = None,
+    recovery_tool_call_id: str | None = None,
+    redactor: SecretRedactor,
+    runtime_session: Session | None = None,
+) -> tuple[PendingToolApproval, pending_rounds.PendingToolRound]:
+    if (gating_tool_call_id is None) == (recovery_tool_call_id is None):
+        raise TypeError("Exactly one approval gating or recovery tool-call identity is required.")
+    if checkpoint is None:
+        raise RuntimeError("Session has no pending tool approval.")
+    copied = copy_durable_json_value(checkpoint, "checkpoint")
+    return _pending_approval_and_round_for_atomic_claim_from_owned(
+        copied,
+        approval_id=approval_id,
+        tool_round_id=tool_round_id,
+        gating_tool_call_id=gating_tool_call_id,
+        recovery_tool_call_id=recovery_tool_call_id,
+        redactor=redactor,
+        runtime_session=runtime_session,
+    )
 
 
 def _pending_approval_for_atomic_claim(

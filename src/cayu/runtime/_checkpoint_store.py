@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
@@ -49,6 +50,7 @@ from cayu.sessions._runtime_publication import (
 from cayu.sessions.authority import CheckpointRootFieldGuard
 from cayu.sessions.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION_KEY,
+    _decode_validated_runtime_checkpoint,
     _DecodedRuntimeCheckpoint,
     decode_runtime_checkpoint,
     decode_runtime_checkpoint_fields,
@@ -68,6 +70,44 @@ _ROOT_CHECKPOINT_GUARD = CheckpointRootFieldGuard(
     key=CHECKPOINT_SCHEMA_VERSION_KEY,
     validate=validate_runtime_checkpoint_root_projection,
 )
+
+_BUILTIN_CHECKPOINT_STORE_MODULES = (
+    ("cayu.storage.sqlite", "SQLiteSessionStore"),
+    ("cayu.storage.postgres", "PostgresSessionStore"),
+    ("cayu.sessions.memory", "InMemorySessionStore"),
+)
+
+
+def _builtin_checkpoint_store_module(store: SessionStore) -> Any | None:
+    store_type = type(store)
+    for module_name, class_name in _BUILTIN_CHECKPOINT_STORE_MODULES:
+        module = sys.modules.get(module_name)
+        if module is not None and getattr(module, class_name, None) is store_type:
+            return module
+    return None
+
+
+def _bound_native_method(store: SessionStore, attr: str, expected: Any) -> bool:
+    method = getattr(store, attr, None)
+    return (
+        getattr(method, "__self__", None) is store and getattr(method, "__func__", None) is expected
+    )
+
+
+def _store_returns_validated_checkpoint(store: SessionStore) -> bool:
+    module = _builtin_checkpoint_store_module(store)
+    if module is None:
+        return False
+    return _bound_native_method(store, "load_checkpoint", module._NATIVE_LOAD_CHECKPOINT)
+
+
+def _store_returns_validated_checkpoints(store: SessionStore) -> bool:
+    module = _builtin_checkpoint_store_module(store)
+    if module is None:
+        return False
+    return _bound_native_method(
+        store, "load_checkpoint", module._NATIVE_LOAD_CHECKPOINT
+    ) and _bound_native_method(store, "load_checkpoints", module._NATIVE_LOAD_CHECKPOINTS)
 
 
 class _RuntimeCheckpointSessionStore:
@@ -330,19 +370,27 @@ class _RuntimeCheckpointSessionStore:
         )
 
     async def load_checkpoint(self, session_id: str) -> dict[str, Any] | None:
+        validated = _store_returns_validated_checkpoint(self._store)
         checkpoint = await self._store.load_checkpoint(session_id)
         try:
+            if validated:
+                return _decode_validated_runtime_checkpoint(checkpoint, session_id=session_id)
             return decode_runtime_checkpoint(checkpoint, session_id=session_id)
         except BaseException:
             checkpoint = None
             raise
 
     async def load_checkpoints(self, session_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        validated = _store_returns_validated_checkpoints(self._store)
         checkpoints = await self._store.load_checkpoints(session_ids)
         decoded: dict[str, dict[str, Any]] = {}
         try:
             for session_id, checkpoint in checkpoints.items():
-                value = decode_runtime_checkpoint(checkpoint, session_id=session_id)
+                value = (
+                    _decode_validated_runtime_checkpoint(checkpoint, session_id=session_id)
+                    if validated
+                    else decode_runtime_checkpoint(checkpoint, session_id=session_id)
+                )
                 if value is not None:
                     decoded[session_id] = value
             return decoded
@@ -354,6 +402,15 @@ class _RuntimeCheckpointSessionStore:
     ) -> dict[str, dict[str, Any]]:
         selected = page_reads.checkpoint_field_keys(keys)
         require_self_contained_checkpoint_fields(selected)
+        if await page_reads.page_reads_are_bounded():
+            loaded: dict[str, dict[str, Any]] = {}
+            for session_id in page_reads.page_session_ids(session_ids):
+                checkpoint = await self.load_checkpoint(session_id)
+                if checkpoint is not None:
+                    loaded[session_id] = {
+                        key: checkpoint[key] for key in selected if key in checkpoint
+                    }
+            return loaded
         fields = await self._store.load_checkpoint_fields(
             session_ids, (*selected, CHECKPOINT_SCHEMA_VERSION_KEY)
         )
@@ -364,16 +421,18 @@ class _RuntimeCheckpointSessionStore:
 
     async def _load_decoded_runtime_checkpoint(self, session_id: str) -> _DecodedRuntimeCheckpoint:
         load_checkpoint = self.load_checkpoint
+        validated = False
         if (
             getattr(load_checkpoint, "__func__", None)
             is _RuntimeCheckpointSessionStore.load_checkpoint
         ):
             load_checkpoint = self._store.load_checkpoint
+            validated = _store_returns_validated_checkpoint(self._store)
         # An override can enforce its own read policy. Preserve it even when
         # that requires admitting its result again before transferring it.
         checkpoint = await load_checkpoint(session_id)
         try:
-            return _DecodedRuntimeCheckpoint(checkpoint, session_id=session_id)
+            return _DecodedRuntimeCheckpoint(checkpoint, session_id=session_id, validated=validated)
         finally:
             checkpoint = None
 

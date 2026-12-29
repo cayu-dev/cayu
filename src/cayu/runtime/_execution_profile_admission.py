@@ -14,10 +14,14 @@ from uuid import uuid4
 from weakref import ReferenceType, ref
 
 from cayu._request_refusals import missing_here, never_starts
-from cayu._validation import canonical_durable_json_bytes, revalidate_model_input
+from cayu._validation import (
+    canonical_durable_json_bytes,
+    copy_durable_json_value,
+    revalidate_model_input,
+)
 from cayu.approvals.user_input import (
+    _user_input_lifecycle_authority_from_owned_checkpoint,
     pause_belongs_to_invocation,
-    user_input_lifecycle_authority_from_checkpoint,
 )
 from cayu.artifacts._store_identity import local_artifact_store_profile_identity
 from cayu.artifacts.local import LocalArtifactStore
@@ -850,27 +854,48 @@ def prepare_execution_profile_continuation(
             "Active invocation execution profile does not match the session run epoch: "
             f"snapshot={snapshot.run_epoch}, session={session.run_epoch}."
         )
-    pending_user_input, _resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-        checkpoint,
-        redactor=redactor,
-        consume_on_rejection=True,
-        current_run_epoch=session.run_epoch,
-        runtime_session=session,
+    copied_checkpoint = (
+        None if checkpoint is None else copy_durable_json_value(checkpoint, "checkpoint")
     )
-    pending_profile_fingerprints = {
-        pending.execution_profile_fingerprint
-        for pending in (
-            pending_round_reader.pending_tool_round_from_checkpoint(
+    try:
+        pending_user_input, _resolution_intent = (
+            _user_input_lifecycle_authority_from_owned_checkpoint(
                 checkpoint,
+                copied_checkpoint,
+                redactor=redactor,
+                consume_on_rejection=True,
+                current_run_epoch=session.run_epoch,
+                runtime_session=session,
+            )
+        )
+        pending_round = (
+            None
+            if copied_checkpoint is None
+            else pending_round_reader._pending_tool_round_from_owned_checkpoint(
+                checkpoint,
+                copied_checkpoint,
                 redactor=redactor,
                 consume_on_rejection=True,
                 runtime_session=session,
-            ),
-            pending_approval_reader.pending_approval_from_checkpoint(
+            )
+        )
+        pending_approval = (
+            None
+            if copied_checkpoint is None
+            else pending_approval_reader._pending_approval_from_owned_checkpoint(
                 checkpoint,
+                copied_checkpoint,
                 redactor=redactor,
                 consume_on_rejection=True,
-            ),
+            )
+        )
+    finally:
+        copied_checkpoint = None
+    pending_profile_fingerprints = {
+        pending.execution_profile_fingerprint
+        for pending in (
+            pending_round,
+            pending_approval,
             # A question or wake keeps the profile it opened under when its
             # invocation adopts another; the approval and the round move with it.
             None

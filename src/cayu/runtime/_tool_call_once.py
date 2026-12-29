@@ -32,6 +32,7 @@ from cayu.runtime._abandoned_session_recovery import (
 from cayu.runtime._failure_ownership import recover_unattended
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._session_checkpoint_admission import _require_released_predecessor
+from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
 from cayu.sessions._tool_call_proposal_record import session_held_tool_call, session_proposes_call
@@ -215,14 +216,31 @@ async def recovery_stop_type(app: CayuApp, session: Session) -> str | None:
     return stop.get("interruption_type") if stop.get("recovered") is True else None
 
 
-async def recorded_stop(app: CayuApp, session: Session) -> dict[str, Any]:
+_UNREAD_CHECKPOINT: Any = object()
+
+
+async def recorded_stop(
+    app: CayuApp,
+    session: Session,
+    *,
+    checkpoint: dict[str, Any] | None = _UNREAD_CHECKPOINT,
+) -> dict[str, Any]:
     """What the session's latest stop recorded; empty when it isn't stopped."""
 
     if session.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}:
         return {}
     # The checkpoint holds the stop until its event is published.
-    checkpoint = await app.session_store.load_checkpoint(session.id) or {}
-    stop = checkpoint.get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
+    if checkpoint is _UNREAD_CHECKPOINT:
+        if await page_reads.page_reads_are_bounded():
+            loaded = await app.session_store.load_checkpoint(session.id) or {}
+        else:
+            fields = await app.session_store.load_checkpoint_fields(
+                [session.id], (_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,)
+            )
+            loaded = fields.get(session.id) or {}
+    else:
+        loaded = checkpoint or {}
+    stop = loaded.get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
     if stop is None and session.status is SessionStatus.INTERRUPTED:
         # Of a session the caller has read already.
         async with _runtime_owned_store_access():

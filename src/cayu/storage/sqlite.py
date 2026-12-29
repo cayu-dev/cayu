@@ -9740,3 +9740,7 @@ class SQLiteSessionStore(
         event_ids: list[str],
     ) -> str | None:
         return _first_existing_event_id(self._connection, session_id, event_ids)
+
+
+_NATIVE_LOAD_CHECKPOINT = SQLiteSessionStore.load_checkpoint
+_NATIVE_LOAD_CHECKPOINTS = SQLiteSessionStore.load_checkpoints

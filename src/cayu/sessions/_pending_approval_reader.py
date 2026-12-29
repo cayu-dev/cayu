@@ -464,7 +464,16 @@ def approval_resolution_intent_from_checkpoint(
     if checkpoint is None:
         return None
     copied = copy_durable_json_value(checkpoint, "checkpoint")
-    value = copied.get(APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY)
+    return _approval_resolution_intent_from_owned_checkpoint(copied, redactor=redactor)
+
+
+def _approval_resolution_intent_from_owned_checkpoint(
+    copied_checkpoint: dict[str, Any],
+    *,
+    redactor: SecretRedactor | None = None,
+) -> ApprovalResolutionIntent | None:
+    """Parse an immediately owned, validated snapshot; never retain or cache it."""
+    value = copied_checkpoint.get(APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY)
     if value is None:
         return None
     if redactor is not None and durable_value_contains_secret(

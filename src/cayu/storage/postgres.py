@@ -9215,6 +9215,10 @@ _TERMINAL_EVENT_TYPES = [
 ]
 
 
+_NATIVE_LOAD_CHECKPOINT = PostgresSessionStore.load_checkpoint
+_NATIVE_LOAD_CHECKPOINTS = PostgresSessionStore.load_checkpoints
+
+
 # Re-exported so callers can construct a pool explicitly when desired.
 __all__ = [
     "AsyncConnectionPool",
