@@ -419,3 +419,488 @@ def test_the_guide_shows_how_to_use_knowledge_use_notes_for_prompts(capsys) -> N
     assert "Check order 42." in unavailable_prompt
     for text in (approved_text, flagged_text, correction_text, unreadable_text):
         assert text not in unavailable_prompt
+
+
+def test_the_guide_shows_a_scheduled_page_scan_with_reviewed_knowledge(capsys) -> None:
+    import asyncio
+    from typing import Any
+
+    from cayu import AgentSpec
+    from cayu.evals.testing import ScriptedModelProvider
+    from cayu.knowledge.flags import list_knowledge_flags
+    from cayu.knowledge.records import KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.knowledge.search import KnowledgeListQuery
+    from cayu.messages import MessageRole, TextPart
+    from cayu.notices import InMemoryNoticeStore
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions.memory import InMemorySessionStore
+    from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+    guide = _guide(capsys)
+    heading = "## Check facts against pages a scan already read"
+    register_heading = "## Register a check"
+    assert heading in guide
+    assert guide.index(heading) < guide.index(register_heading)
+    section = guide.split(heading, 1)[1].split(register_heading, 1)[0]
+    words = " ".join(section.split())
+    for phrase in (
+        "Put the quote in `entry.text`, not in `entry.metadata`",
+        "never the network",
+        "A changed digest alone isn't a contradiction",
+        "`cannot_tell()`",
+        'shows as "Not checked" until a person or [an agent\'s recheck](#a-check-run-by-an-agent)',
+        "recheck_knowledge_on_change",
+        "rather than `maintenance.run()`",
+        "[When checks run](#when-checks-run)",
+        "KnowledgeStatus.ACTIVE",
+    ):
+        assert phrase in words
+
+    blocks = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(blocks) == 4
+    namespace: dict[str, Any] = {}
+    for index, block in enumerate(blocks):
+        exec(compile(block, f"knowledge-upkeep#scheduled-scan-{index}", "exec"), namespace)
+
+    draft_page_fact: Any = namespace["draft_page_fact"]
+    docs_page_check: Any = namespace["docs_page_check"]
+    scan_pages: Any = namespace["scan_pages"]
+    approved_facts_for_page: Any = namespace["approved_facts_for_page"]
+    compare_page: Any = namespace["compare_page"]
+
+    billing_url = "https://docs.example.test/billing"
+    support_url = "https://docs.example.test/support"
+    status_url = "https://docs.example.test/status"
+    terms_url = "https://docs.example.test/terms"
+    urls = [billing_url, support_url, status_url, terms_url]
+
+    live_pages = {
+        billing_url: "Billing policy\nRefund window: 30 days\nInvoices are due in 15 days.\n",
+        support_url: (
+            "Support guide\nSupport hours: 9 to 5\n"
+            "Support email: help@example.test\nLast updated: May.\n"
+        ),
+        status_url: "Service status\nUptime target: 99.9%\n",
+        terms_url: "Terms\nNotice period: 14 days\n",
+    }
+    fetch_counts = {url: 0 for url in urls}
+
+    async def fetch_page(url: str) -> str:
+        fetch_counts[url] += 1
+        return live_pages[url]
+
+    def _user_prompt(provider: ScriptedModelProvider, index: int) -> str:
+        return "\n".join(
+            part.text
+            for message in provider.requests[index].messages
+            if message.role == MessageRole.USER
+            for part in message.content
+            if isinstance(part, TextPart)
+        )
+
+    def _approved_section(prompt: str) -> str:
+        return prompt.split("Approved facts:\n", 1)[1].split("\n\nCurrent page text:", 1)[0]
+
+    async def run() -> None:
+        scope = KnowledgeAccessScope(
+            allowed_namespaces=["default"],
+            allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+        )
+        store = InMemoryKnowledgeStore(access_scope=scope)
+        notice_store = InMemoryNoticeStore()
+        workflow = KnowledgeReviewWorkflow(store, access_scope=scope)
+        provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("ok"),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ]
+                for _ in range(4)
+            ]
+        )
+        app = CayuApp(
+            session_store=InMemorySessionStore(),
+            knowledge_store=store,
+            knowledge_access_scope=scope,
+            notice_store=notice_store,
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="page-judge", model="scripted"))
+        pages: dict[str, Any] = {}
+        app.knowledge_checks.register(docs_page_check(pages))
+
+        try:
+            # Scan 1: fetches each page once and stores text + digest.
+            reports_1 = await scan_pages(
+                app, urls, fetch_page=fetch_page, pages=pages, deadline_seconds=10
+            )
+            assert reports_1 == {}
+            assert fetch_counts == {url: 1 for url in urls}
+
+            # Draft facts as pending entries; unapproved facts are not shown to the judge.
+            drafted = [
+                await draft_page_fact(
+                    app,
+                    entry_id="refund-window",
+                    url=billing_url,
+                    page=pages[billing_url],
+                    sentence="Refund window: 30 days",
+                ),
+                await draft_page_fact(
+                    app,
+                    entry_id="support-hours",
+                    url=support_url,
+                    page=pages[support_url],
+                    sentence="Support hours: 9 to 5",
+                ),
+                await draft_page_fact(
+                    app,
+                    entry_id="support-email",
+                    url=support_url,
+                    page=pages[support_url],
+                    sentence="Support email: help@example.test",
+                ),
+                await draft_page_fact(
+                    app,
+                    entry_id="uptime-target",
+                    url=status_url,
+                    page=pages[status_url],
+                    sentence="Uptime target: 99.9%",
+                ),
+                await draft_page_fact(
+                    app,
+                    entry_id="notice-period",
+                    url=terms_url,
+                    page=pages[terms_url],
+                    sentence="Notice period: 14 days",
+                ),
+            ]
+            assert all(entry.status is KnowledgeStatus.PENDING for entry in drafted)
+            assert await approved_facts_for_page(app, billing_url) == []
+
+            approved_revisions: dict[str, int] = {}
+            for entry in drafted:
+                approval = await workflow.approve(
+                    entry.id,
+                    operation_id=f"keep-{entry.id}",
+                    reviewer_identity="reviewer",
+                    reviewer_version="1",
+                )
+                approved_revisions[entry.id] = approval.entry.revision
+
+            assert await approved_facts_for_page(app, billing_url) == ["Refund window: 30 days"]
+            assert fetch_counts == {url: 1 for url in urls}
+
+            # Scan 2: billing fact changed, support changed elsewhere, status unchanged,
+            # terms rewritten so code cannot tell.
+            live_pages[billing_url] = (
+                "Billing policy\nRefund window: 14 days\nInvoices are due in 15 days.\n"
+            )
+            live_pages[support_url] = (
+                "Support guide\nSupport hours: 9 to 5\n"
+                "Support email: help@example.test\nLast updated: June.\n"
+            )
+            live_pages[terms_url] = "Terms\nContact legal for cancellation terms.\n"
+
+            reports_2 = await scan_pages(
+                app, urls, fetch_page=fetch_page, pages=pages, deadline_seconds=10
+            )
+            assert set(reports_2) == {billing_url, support_url, terms_url}
+            assert status_url not in reports_2
+            assert fetch_counts == {url: 2 for url in urls}
+
+            # Changed billing page flags the approved fact and queues one correction.
+            assert reports_2[billing_url].flagged == 1
+            open_flags = await list_knowledge_flags(notice_store, statuses=("open",))
+            assert [(flag.ref.entry_id, flag.ref.revision, flag.reason) for flag in open_flags] == [
+                ("refund-window", approved_revisions["refund-window"], "docs_page_changed")
+            ]
+            pending = await store.list_entries(
+                KnowledgeListQuery(statuses=[KnowledgeStatus.PENDING]),
+                access_scope=scope,
+            )
+            assert len(pending.entries) == 1
+            correction = pending.entries[0].entry
+            assert correction.text == "Refund window: 14 days"
+            assert len(correction.basis) == 1
+            assert correction.basis[0].kind == "docs_page"
+            assert correction.basis[0].reference == billing_url
+            assert correction.basis[0].fingerprint == pages[billing_url].digest
+
+            # Page that changed elsewhere leaves its facts confirmed with the new digest.
+            assert reports_2[support_url].confirmed == 2
+            assert reports_2[support_url].flagged == 0
+            for support_entry_id in ("support-hours", "support-email"):
+                confirmation = await store.read_confirmation(
+                    support_entry_id,
+                    revision=approved_revisions[support_entry_id],
+                    access_scope=scope,
+                )
+                assert confirmation is not None
+                assert any(
+                    item.kind == "docs_page"
+                    and item.reference == support_url
+                    and item.fingerprint == pages[support_url].digest
+                    for item in confirmation.basis
+                )
+
+            # Rewritten page returns cannot_tell and is withheld from the approved list.
+            assert reports_2[terms_url].cannot_tell == 1
+            assert reports_2[terms_url].flagged == 0
+
+            # Exercise cursor pagination across multiple pages of facts for one URL.
+            original_limit = namespace["MAX_KNOWLEDGE_CHECKS_PER_USE"]
+            namespace["MAX_KNOWLEDGE_CHECKS_PER_USE"] = 1
+            try:
+                paged_support = await approved_facts_for_page(app, support_url)
+            finally:
+                namespace["MAX_KNOWLEDGE_CHECKS_PER_USE"] = original_limit
+            assert set(paged_support) == {
+                "Support hours: 9 to 5",
+                "Support email: help@example.test",
+            }
+
+            # The judge is not given the flagged billing fact or the unchecked terms fact,
+            # and still receives the confirmed support facts.
+            outcome_billing = await compare_page(app, billing_url, pages[billing_url])
+            assert outcome_billing.ok
+            billing_approved = _approved_section(_user_prompt(provider, 0))
+            assert "Refund window: 30 days" not in billing_approved
+            assert "Refund window: 14 days" not in billing_approved
+            assert billing_approved == "(none)"
+
+            outcome_support = await compare_page(app, support_url, pages[support_url])
+            assert outcome_support.ok
+            assert set(_approved_section(_user_prompt(provider, 1)).splitlines()) == {
+                "- Support hours: 9 to 5",
+                "- Support email: help@example.test",
+            }
+
+            outcome_terms = await compare_page(app, terms_url, pages[terms_url])
+            assert outcome_terms.ok
+            assert _approved_section(_user_prompt(provider, 2)) == "(none)"
+
+            # Unreadable/missing page in storage returns cannot_tell without fetching.
+            saved_status_page = pages.pop(status_url)
+            assert await approved_facts_for_page(app, status_url) == []
+            pages[status_url] = saved_status_page
+
+            # Checks at use did not fetch any page.
+            assert fetch_counts == {url: 2 for url in urls}
+
+            # Keeping the correction publishes the entry's next revision,
+            # and the next comparison reads it.
+            await workflow.approve(
+                correction.id,
+                operation_id="keep-refund-correction",
+                reviewer_identity="reviewer",
+                reviewer_version="1",
+            )
+            updated = await store.get_entry("refund-window", access_scope=scope)
+            assert updated is not None
+            assert updated.revision == approved_revisions["refund-window"] + 1
+            assert updated.status is KnowledgeStatus.ACTIVE
+            assert updated.text == "Refund window: 14 days"
+            assert updated.basis[0].fingerprint == pages[billing_url].digest
+
+            still_pending = await store.list_entries(
+                KnowledgeListQuery(statuses=[KnowledgeStatus.PENDING]),
+                access_scope=scope,
+            )
+            assert still_pending.entries == []
+
+            outcome_next = await compare_page(app, billing_url, pages[billing_url])
+            assert outcome_next.ok
+            next_approved = _approved_section(_user_prompt(provider, 3))
+            assert next_approved == "- Refund window: 14 days"
+            assert "Refund window: 30 days" not in _user_prompt(provider, 3)
+
+            # Still exactly one fetch per page per scan, checks at use included.
+            assert fetch_counts == {url: 2 for url in urls}
+        finally:
+            await app.aclose()
+
+    asyncio.run(run())
+
+
+def test_scheduled_scan_guide_handles_ambiguous_labels_and_partial_fetch_failure(capsys) -> None:
+    import asyncio
+    from typing import Any
+
+    from cayu.knowledge.flags import list_knowledge_flags
+    from cayu.knowledge.records import KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.knowledge.search import KnowledgeListQuery
+    from cayu.notices import InMemoryNoticeStore
+    from cayu.sessions.memory import InMemorySessionStore
+    from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+    guide = _guide(capsys)
+    section = guide.split("## Check facts against pages a scan already read", 1)[1].split(
+        "## Register a check", 1
+    )[0]
+    blocks = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    namespace: dict[str, Any] = {}
+    for index, block in enumerate(blocks):
+        exec(compile(block, f"knowledge-upkeep#scheduled-scan-edge-{index}", "exec"), namespace)
+
+    draft_page_fact: Any = namespace["draft_page_fact"]
+    docs_page_check: Any = namespace["docs_page_check"]
+    scan_pages: Any = namespace["scan_pages"]
+    approved_facts_for_page: Any = namespace["approved_facts_for_page"]
+
+    async def run_ambiguous_label() -> None:
+        scope = KnowledgeAccessScope(
+            allowed_namespaces=["default"],
+            allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+        )
+        store = InMemoryKnowledgeStore(access_scope=scope)
+        notice_store = InMemoryNoticeStore()
+        workflow = KnowledgeReviewWorkflow(store, access_scope=scope)
+        app = CayuApp(
+            session_store=InMemorySessionStore(),
+            knowledge_store=store,
+            knowledge_access_scope=scope,
+            notice_store=notice_store,
+            enable_logging=False,
+        )
+        pages: dict[str, Any] = {}
+        app.knowledge_checks.register(docs_page_check(pages))
+
+        billing_url = "https://docs.example.test/billing"
+        live_pages = {billing_url: "Billing\nRefund window: 30 days\n"}
+
+        async def fetch_page(url: str) -> str:
+            return live_pages[url]
+
+        try:
+            await scan_pages(
+                app, [billing_url], fetch_page=fetch_page, pages=pages, deadline_seconds=10
+            )
+            drafted = await draft_page_fact(
+                app,
+                entry_id="refund-window",
+                url=billing_url,
+                page=pages[billing_url],
+                sentence="Refund window: 30 days",
+            )
+            await workflow.approve(
+                drafted.id,
+                operation_id="keep-refund",
+                reviewer_identity="reviewer",
+                reviewer_version="1",
+            )
+
+            # Page now carries both the old quote and a conflicting line for the same label.
+            live_pages[billing_url] = "Billing\nRefund window: 30 days\nRefund window: 14 days\n"
+            reports = await scan_pages(
+                app, [billing_url], fetch_page=fetch_page, pages=pages, deadline_seconds=10
+            )
+            assert reports[billing_url].cannot_tell == 1
+            assert reports[billing_url].confirmed == 0
+            assert reports[billing_url].flagged == 0
+            assert await approved_facts_for_page(app, billing_url) == []
+        finally:
+            await app.aclose()
+
+    async def run_partial_fetch_failure() -> None:
+        scope = KnowledgeAccessScope(
+            allowed_namespaces=["default"],
+            allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+        )
+        store = InMemoryKnowledgeStore(access_scope=scope)
+        notice_store = InMemoryNoticeStore()
+        workflow = KnowledgeReviewWorkflow(store, access_scope=scope)
+        app = CayuApp(
+            session_store=InMemorySessionStore(),
+            knowledge_store=store,
+            knowledge_access_scope=scope,
+            notice_store=notice_store,
+            enable_logging=False,
+        )
+        pages: dict[str, Any] = {}
+        app.knowledge_checks.register(docs_page_check(pages))
+
+        url_a = "https://docs.example.test/billing"
+        url_b = "https://docs.example.test/support"
+        live_pages = {
+            url_a: "Billing\nRefund window: 30 days\n",
+            url_b: "Support\nSupport hours: 9 to 5\n",
+        }
+        fail_b_once = False
+
+        async def fetch_page(url: str) -> str:
+            nonlocal fail_b_once
+            if url == url_b and fail_b_once:
+                fail_b_once = False
+                raise RuntimeError("timed out fetching support page")
+            return live_pages[url]
+
+        try:
+            await scan_pages(
+                app, [url_a, url_b], fetch_page=fetch_page, pages=pages, deadline_seconds=10
+            )
+            draft_a = await draft_page_fact(
+                app,
+                entry_id="refund-window",
+                url=url_a,
+                page=pages[url_a],
+                sentence="Refund window: 30 days",
+            )
+            draft_b = await draft_page_fact(
+                app,
+                entry_id="support-hours",
+                url=url_b,
+                page=pages[url_b],
+                sentence="Support hours: 9 to 5",
+            )
+            approved_a = await workflow.approve(
+                draft_a.id,
+                operation_id="keep-a",
+                reviewer_identity="reviewer",
+                reviewer_version="1",
+            )
+            await workflow.approve(
+                draft_b.id,
+                operation_id="keep-b",
+                reviewer_identity="reviewer",
+                reviewer_version="1",
+            )
+
+            # URL A changes and URL B raises during fetch.
+            live_pages[url_a] = "Billing\nRefund window: 14 days\n"
+            fail_b_once = True
+            with pytest.raises(RuntimeError, match="timed out fetching support page"):
+                await scan_pages(
+                    app, [url_a, url_b], fetch_page=fetch_page, pages=pages, deadline_seconds=10
+                )
+
+            # URL A was already rechecked before URL B failed, so its fact is flagged and
+            # waiting for review rather than silently skipped on retry.
+            open_flags = await list_knowledge_flags(notice_store, statuses=("open",))
+            assert [(flag.ref.entry_id, flag.ref.revision, flag.reason) for flag in open_flags] == [
+                ("refund-window", approved_a.entry.revision, "docs_page_changed")
+            ]
+            pending = await store.list_entries(
+                KnowledgeListQuery(statuses=[KnowledgeStatus.PENDING]),
+                access_scope=scope,
+            )
+            assert [item.entry.text for item in pending.entries] == ["Refund window: 14 days"]
+            assert await approved_facts_for_page(app, url_a) == []
+
+            # Retrying the scan completes cleanly and keeps URL A flagged and URL B approved.
+            retry_reports = await scan_pages(
+                app, [url_a, url_b], fetch_page=fetch_page, pages=pages, deadline_seconds=10
+            )
+            assert retry_reports == {}
+            assert await approved_facts_for_page(app, url_a) == []
+            assert await approved_facts_for_page(app, url_b) == ["Support hours: 9 to 5"]
+        finally:
+            await app.aclose()
+
+    asyncio.run(run_ambiguous_label())
+    asyncio.run(run_partial_fetch_failure())

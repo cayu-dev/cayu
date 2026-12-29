@@ -346,6 +346,285 @@ only. When a resolved flag is raised again, its earlier text and confirmation ar
 `last_confirmed_by`, who or what did: a person, or the registered checks with the ids of
 those that found it still correct. That is for people; the model sees only when.
 
+## Check facts against pages a scan already read
+
+When a scheduled job reads a set of web pages and compares them with facts a person approved,
+keep the pages' latest text and digests in your application's own storage and keep the facts in
+Cayu's knowledge store. The scan fetches each page once, the check reads only the stored text,
+never the network, and a judge reads only the active facts that have no open flag.
+
+Draft each candidate fact as a `pending` entry whose text is the sentence quoted from the page
+word for word, and whose basis names the page and its digest. Put the quote in `entry.text`,
+not in `entry.metadata`: keeping a check's correction replaces the entry's text and basis and
+leaves its metadata as it was, so a quote kept in metadata would stay on the old wording. A
+person then keeps or drops each pending fact (`cayu knowledge list --status pending`, then
+`cayu knowledge keep` or `cayu knowledge drop`, or `KnowledgeReviewWorkflow.approve`).
+
+```python
+import hashlib
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeEntry, KnowledgeStatus
+
+
+@dataclass(frozen=True)
+class StoredPage:
+    text: str
+    digest: str
+
+
+def page_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+async def draft_page_fact(
+    app,
+    *,
+    entry_id: str,
+    url: str,
+    page: StoredPage,
+    sentence: str,
+    namespace: str = "default",
+) -> KnowledgeEntry:
+    return await app.knowledge_store.create_entry(
+        KnowledgeEntry(
+            id=entry_id,
+            namespace=namespace,
+            status=KnowledgeStatus.PENDING,
+            text=sentence,
+            basis=[
+                KnowledgeBasisItem(
+                    kind="docs_page",
+                    reference=url,
+                    fingerprint=page.digest,
+                    observed_at=datetime.now(UTC),
+                )
+            ],
+        ),
+        access_scope=app.knowledge_access_scope,
+    )
+```
+
+Register a check with `basis_kinds={"docs_page"}` that reads only from your stored pages
+(shown here as a dictionary `pages` standing in for a table in your application's database).
+Checks also run when entries are shown to a model, so a check that fetched URLs itself would
+hit the network on every use.
+
+- Return `still_correct(refreshed=[...])` with the page's new digest when the quoted sentence
+  is still in the stored text. A changed digest alone isn't a contradiction: another part of
+  the page may have changed while the quoted fact still holds.
+- Return `wrong(...)` with a `KnowledgeCorrection` when the page has a sentence for the same
+  thing with another value. Facts here have the form `Refund window: 30 days`, so the check
+  looks for the single line with the same label and puts the page's new digest in the
+  correction's `basis`.
+- Return `cannot_tell()` when the page couldn't be read, or when it changed and code can't
+  tell whether the fact still holds (the line disappeared, changed shape, or matched more than
+  one line). Such a fact shows as "Not checked" until a person or [an agent's
+  recheck](#a-check-run-by-an-agent) looks.
+
+```python
+from cayu.knowledge.checks import (
+    KnowledgeBasisRefresh,
+    KnowledgeCheck,
+    KnowledgeCheckVerdict,
+    KnowledgeCorrection,
+)
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+
+def docs_page_check(pages: dict[str, StoredPage]) -> KnowledgeCheck:
+    async def check_docs_page(subject) -> KnowledgeCheckVerdict:
+        refreshed: list[KnowledgeBasisRefresh] = []
+        for item in subject.validity.basis:
+            if item.kind != "docs_page":
+                continue
+            page = pages.get(item.reference)
+            if page is None:
+                return KnowledgeCheckVerdict.cannot_tell()
+            lines = [line.strip() for line in page.text.splitlines() if line.strip()]
+            quote = subject.entry.text.strip()
+            label, sep, _ = quote.partition(":")
+            matches = (
+                [line for line in lines if line.startswith(f"{label.strip()}:")]
+                if sep and label.strip()
+                else []
+            )
+            if len(matches) > 1:
+                return KnowledgeCheckVerdict.cannot_tell()
+            if quote in lines:
+                refreshed.append(
+                    KnowledgeBasisRefresh(
+                        kind="docs_page",
+                        reference=item.reference,
+                        fingerprint=page.digest,
+                    )
+                )
+                continue
+            if len(matches) == 1:
+                updated_line = matches[0]
+                return KnowledgeCheckVerdict.wrong(
+                    "docs_page_changed",
+                    KnowledgeContradictionEvidence(
+                        source=item.reference,
+                        summary=f"Page now says: {updated_line}",
+                    ),
+                    title="Documentation page changed",
+                    correction=KnowledgeCorrection(
+                        text=updated_line,
+                        basis=(
+                            KnowledgeBasisRefresh(
+                                kind="docs_page",
+                                reference=item.reference,
+                                fingerprint=page.digest,
+                            ),
+                        ),
+                    ),
+                )
+            return KnowledgeCheckVerdict.cannot_tell()
+        return KnowledgeCheckVerdict.still_correct(refreshed=refreshed)
+
+    return KnowledgeCheck(
+        id="docs-pages",
+        reasons={"docs_page_changed"},
+        run=check_docs_page,
+        basis_kinds={"docs_page"},
+    )
+```
+
+As the scan fetches each page once and saves its text and digest, call
+`recheck_knowledge_on_change(...)` right away for each page whose digest changed, and for no
+other page. Rechecking each changed page before moving on (and restoring the previous stored
+page if the recheck raises) means a fetch error on a later page cannot leave an earlier page's
+new digest saved without its recheck having run. Use `recheck_knowledge_on_change` rather than
+`maintenance.run()` here: it checks only the entries resting on the pages that changed, and
+runs at once even on an entry confirmed within the last hour, whereas a scheduled maintenance
+pass skips entries confirmed within the last hour. If a page has many facts and
+`report.complete` is false, pass `report.resume_after` back as `after` to finish. Keep the
+maintenance pass (see **On a schedule** under [When checks run](#when-checks-run)) for entries
+whose pages the scan no longer reads.
+
+```python
+from collections.abc import Awaitable, Callable
+
+from cayu.knowledge.on_change import KnowledgeChangeRecheck, recheck_knowledge_on_change
+
+
+async def scan_pages(
+    app,
+    urls: list[str],
+    *,
+    fetch_page: Callable[[str], Awaitable[str]],
+    pages: dict[str, StoredPage],
+    deadline_seconds: float,
+) -> dict[str, KnowledgeChangeRecheck]:
+    reports: dict[str, KnowledgeChangeRecheck] = {}
+    for url in urls:
+        text = await fetch_page(url)
+        digest = page_digest(text)
+        previous = pages.get(url)
+        pages[url] = StoredPage(text=text, digest=digest)
+        if previous is not None and previous.digest != digest:
+            try:
+                reports[url] = await recheck_knowledge_on_change(
+                    app.knowledge_checks,
+                    app.knowledge_store,
+                    app,
+                    kind="docs_page",
+                    reference=url,
+                    fingerprint=digest,
+                    access_scope=app.knowledge_access_scope,
+                    deadline_seconds=deadline_seconds,
+                )
+            except BaseException:
+                pages[url] = previous
+                raise
+    return reports
+```
+
+To pass only the currently approved, unflagged facts for a page to a judge, read them with
+`list_entries(KnowledgeListQuery(statuses=[KnowledgeStatus.ACTIVE], basis_kind="docs_page",
+basis_reference=url, ...))` page by page and filter out revisions with an open flag or a
+non-`None` check state, as **Facts your own code puts in a prompt** under [When checks
+run](#when-checks-run) shows. Because the check reads `pages`, the checks at use make no
+network requests either. When a person keeps a waiting correction, Cayu publishes it as the
+entry's next revision with the new wording and digest, and the next comparison reads that
+revision.
+
+```python
+from cayu import Message, RunRequest, run_to_completion
+from cayu.knowledge.at_use import knowledge_use_notes
+from cayu.knowledge.checks import (
+    MAX_KNOWLEDGE_CHECKS_PER_USE,
+    KnowledgeCheckBinding,
+    scoped_knowledge_reader,
+)
+from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
+from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
+
+
+async def approved_facts_for_page(app, url: str) -> list[str]:
+    store, scope = app.knowledge_store, app.knowledge_access_scope
+    reader = scoped_knowledge_reader(store, scope)
+    checks = KnowledgeCheckBinding(
+        app.knowledge_checks, notices=app.notice_store, writer=app
+    )
+    query = KnowledgeListQuery(
+        statuses=[KnowledgeStatus.ACTIVE],
+        basis_kind="docs_page",
+        basis_reference=url,
+        limit=MAX_KNOWLEDGE_CHECKS_PER_USE,
+    )
+    approved: list[str] = []
+    seen: set[str] = set()
+    while True:
+        page = await store.list_entries(query, access_scope=scope)
+        entries = [item.entry for item in page.entries if item.entry.id not in seen]
+        if entries:
+            seen.update(entry.id for entry in entries)
+            refs = [
+                KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+                for entry in entries
+            ]
+            notes = await knowledge_use_notes(
+                refs,
+                flags=app.notice_store,
+                knowledge=reader,
+                checks=checks,
+                reader_scope=scope,
+            )
+            if notes.flags_unavailable:
+                return []
+            approved.extend(
+                entry.text
+                for entry, ref in zip(entries, refs, strict=True)
+                if not notes.flags_for(ref) and notes.check_state(ref) is None
+            )
+        if not (page.truncated and page.entries):
+            break
+        query = query.model_copy(
+            update={
+                "cursor": encode_knowledge_list_cursor(page.entries[-1].entry),
+                "count_total": False,
+            }
+        )
+    return approved
+
+
+async def compare_page(app, url: str, page: StoredPage):
+    facts = await approved_facts_for_page(app, url)
+    fact_lines = "\n".join(f"- {fact}" for fact in facts) or "(none)"
+    prompt = (
+        f"Page: {url}\n\n"
+        f"Approved facts:\n{fact_lines}\n\n"
+        f"Current page text:\n{page.text}"
+    )
+    return await run_to_completion(
+        app,
+        RunRequest(agent_name="page-judge", messages=[Message.text("user", prompt)]),
+    )
+```
+
 ## Register a check
 
 A check is an async function your application writes, since only it knows how to read its
