@@ -8,7 +8,6 @@ one replaceable tree.
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import hashlib
 import json
@@ -16,7 +15,6 @@ import os
 import re
 import secrets
 import stat
-import sys
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -38,11 +36,14 @@ from cayu.cli._guarded_tree_publication import (
     _Identity,
     _is_unsafe_windows_component,
     _is_windows_reparse_point,
+    _NoReplaceRegularFileFallback,
     _Parent,
     _pinned_parent,
     _PreparedStageDirectory,
     _PreparedStageFile,
+    _probe_hardlink_support,
     _remove_directory_contents_from_fd,
+    _rename_entries_no_replace,
     _restore_windows_directory_inheritance,
     _sync_windows_path,
     _windows_directory_namespace_fence,
@@ -963,9 +964,96 @@ def _promote_preparation(state: Path, transaction: _Transaction) -> _Transaction
     return transaction
 
 
+def _settle_edit_duplicate_links(
+    root: Path,
+    transaction: _Transaction,
+    *,
+    rolling_back: bool,
+) -> None:
+    """Remove leftover source hard links after a crash between link and unlink."""
+
+    for edit in transaction.edits:
+        if edit.created_root_index is not None:
+            continue
+        target = _target_path(root, edit.path)
+        stage = _edit_stage_path(transaction, edit)
+        backup = transaction.directory / "backup" / edit.backup_name
+        quarantine = transaction.directory / "quarantine" / edit.quarantine_name
+        target_snapshot = _snapshot_optional(target, label=edit.path)
+        stage_snapshot = _snapshot_optional(stage, label=f"staged {edit.path}")
+        backup_snapshot = _snapshot_optional(backup, label=f"backup {edit.path}")
+        quarantine_snapshot = _snapshot_optional(quarantine, label=f"rollback {edit.path}")
+        target_before = _snapshot_matches(target_snapshot, edit.before)
+        target_after = _snapshot_matches(target_snapshot, edit.after)
+        stage_after = _snapshot_matches(stage_snapshot, edit.after)
+        backup_before = _snapshot_matches(backup_snapshot, edit.before)
+        quarantine_after = _snapshot_matches(quarantine_snapshot, edit.after)
+        if (
+            edit.before is not None
+            and target_before
+            and backup_before
+            and stage_after
+            and quarantine_snapshot is None
+        ):
+            if rolling_back:
+                _unlink_owned_file(
+                    backup,
+                    expected=edit.before.identity,
+                    expected_parent=transaction.private_identities.backup,
+                    label="generator original backup",
+                )
+            else:
+                _unlink_owned_file(
+                    target,
+                    expected=edit.before.identity,
+                    expected_parent=edit.parent_identity,
+                    label="generator original",
+                )
+        elif (
+            target_after
+            and stage_after
+            and quarantine_snapshot is None
+            and (backup_before if edit.before is not None else backup_snapshot is None)
+        ):
+            _unlink_owned_file(
+                stage,
+                expected=edit.after.identity,
+                expected_parent=transaction.private_identities.new,
+                label="generator stage",
+            )
+        elif target_after and quarantine_after and stage_snapshot is None:
+            _unlink_owned_file(
+                target,
+                expected=edit.after.identity,
+                expected_parent=edit.parent_identity,
+                label="generator after-image",
+            )
+        elif (
+            edit.before is not None
+            and target_before
+            and backup_before
+            and stage_snapshot is None
+            and quarantine_after
+        ):
+            _unlink_owned_file(
+                backup,
+                expected=edit.before.identity,
+                expected_parent=transaction.private_identities.backup,
+                label="generator original backup",
+            )
+        elif quarantine_after and stage_after:
+            _unlink_owned_file(
+                quarantine,
+                expected=edit.after.identity,
+                expected_parent=transaction.private_identities.quarantine,
+                label="generator rollback stage",
+            )
+
+
 def _commit_transaction(root: Path, state: Path, transaction: _Transaction) -> None:
     del state
     _require_root(root, transaction.root_identity)
+    _settle_edit_duplicate_links(root, transaction, rolling_back=False)
     classifications = _classify_transaction(root, transaction)
     _require_commit_prefix(classifications)
     applied_paths: set[str] = {
@@ -1125,6 +1213,7 @@ def _rollback_transaction(root: Path, transaction: _Transaction) -> None:
         _fault(f"created_root_restored_before_record:{created_root.index}")
         _append_event(transaction, "created_root_restored", created_root.index)
         _fault(f"created_root_restored:{created_root.index}")
+    _settle_edit_duplicate_links(root, transaction, rolling_back=True)
     classifications = _classify_transaction(root, transaction)
     for edit, classification in reversed(
         tuple(zip(transaction.edits, classifications, strict=True))
@@ -1793,26 +1882,43 @@ def _publish_receipt(root: Path, state: Path, transaction: _Transaction) -> None
     current_receipt = _snapshot_optional(receipt, label="generator receipt")
     current_previous = _snapshot_optional(previous, label="previous generator receipt")
     current_next = _snapshot_optional(next_receipt, label="staged generator receipt")
-    if _snapshot_matches(current_receipt, transaction.receipt_after) and current_next is None:
-        return
+    if _snapshot_matches(current_receipt, transaction.receipt_after):
+        if current_next is None:
+            return
+        if _snapshot_matches(current_next, transaction.receipt_after):
+            _unlink_owned_file(
+                next_receipt,
+                expected=transaction.receipt_after.identity,
+                expected_parent=transaction.directory_identity,
+                label="staged generator receipt",
+            )
+            return
     if transaction.prior_receipt is None:
         if current_receipt is not None or current_previous is not None:
             raise _conflict("Generator receipt authority changed before publication.")
     elif _snapshot_matches(current_receipt, transaction.prior_receipt):
-        if current_previous is not None:
+        if _snapshot_matches(current_previous, transaction.prior_receipt):
+            _unlink_owned_file(
+                receipt,
+                expected=transaction.prior_receipt.identity,
+                expected_parent=transaction.private_identities.state,
+                label="generator previous receipt",
+            )
+        elif current_previous is not None:
             raise _conflict("Generator previous-receipt authority is ambiguous.")
-        _rename_no_replace(
-            receipt,
-            previous,
-            expected=transaction.prior_receipt.identity,
-            expected_source_parent=transaction.private_identities.state,
-            expected_destination_parent=transaction.directory_identity,
-            label="generator previous receipt",
-        )
-        _fault("previous_receipt_moved_before_sync")
-        _sync_directory(state)
-        _sync_directory(transaction.directory)
-        _fault("previous_receipt_moved")
+        else:
+            _rename_no_replace(
+                receipt,
+                previous,
+                expected=transaction.prior_receipt.identity,
+                expected_source_parent=transaction.private_identities.state,
+                expected_destination_parent=transaction.directory_identity,
+                label="generator previous receipt",
+            )
+            _fault("previous_receipt_moved_before_sync")
+            _sync_directory(state)
+            _sync_directory(transaction.directory)
+            _fault("previous_receipt_moved")
     elif current_receipt is None and _snapshot_matches(
         current_previous,
         transaction.prior_receipt,
@@ -2234,8 +2340,20 @@ def _publish_cleanup_owner(
     current_source = _snapshot_optional(source, label="generator preparation owner")
     current_published = _snapshot_optional(published, label="generator cleanup owner")
     if current_published is not None:
-        if current_source is not None or current_published != claim.preparation_owner:
+        if current_published != claim.preparation_owner:
             raise _conflict("Generator cleanup-owner authority is ambiguous.")
+        if current_source is not None:
+            if current_source != claim.preparation_owner:
+                raise _conflict("Generator cleanup-owner authority is ambiguous.")
+            _unlink_owned_file(
+                source,
+                expected=claim.preparation_owner.identity,
+                expected_parent=_capture_directory_identity(
+                    state,
+                    label="generator transaction state",
+                ),
+                label="generator preparation owner",
+            )
         return current_published
     if current_source != claim.preparation_owner:
         raise _conflict("Generator cleanup owner changed before publication.")
@@ -2286,11 +2404,25 @@ def _require_cleanup_owner(
             )
             _require_cleanup_claim_matches_preparation(claim, preparation)
         return _publish_cleanup_owner(state, directory, claim)
-    if (
-        _entry_exists(_preparation_owner_path(state, claim.token))
-        or published != claim.preparation_owner
-    ):
+    if published != claim.preparation_owner:
         raise _conflict("Generator cleanup-owner authority is ambiguous.")
+    preparation_owner_path = _preparation_owner_path(state, claim.token)
+    preparation_owner = _snapshot_optional(
+        preparation_owner_path,
+        label="generator preparation owner",
+    )
+    if preparation_owner is not None:
+        if preparation_owner != claim.preparation_owner:
+            raise _conflict("Generator cleanup-owner authority is ambiguous.")
+        _unlink_owned_file(
+            preparation_owner_path,
+            expected=claim.preparation_owner.identity,
+            expected_parent=_capture_directory_identity(
+                state,
+                label="generator transaction state",
+            ),
+            label="generator preparation owner",
+        )
     return published
 
 
@@ -2426,10 +2558,14 @@ def _publish_cleanup_claim(
     current_staged = _snapshot_optional(staged, label="staged generator cleanup claim")
     current_published = _snapshot_optional(published, label="generator cleanup claim")
     if current_published is not None:
-        if current_staged is not None:
-            raise _conflict("Generator cleanup-claim authority is ambiguous.")
         claim = _load_cleanup_claim(published)
         _require_cleanup_claim_matches_transaction(claim, transaction)
+        if current_staged is not None and not _unlink_staged_cleanup_claim_if_same(
+            transaction.directory,
+            published,
+            claim,
+        ):
+            raise _conflict("Generator cleanup-claim authority is ambiguous.")
         return claim
     if current_staged is None:
         entries = _capture_transaction_cleanup_authority(transaction)
@@ -2806,10 +2942,14 @@ def _publish_preparation_cleanup_claim(
     current_staged = _snapshot_optional(staged, label="staged generator cleanup claim")
     current_published = _snapshot_optional(published, label="generator cleanup claim")
     if current_published is not None:
-        if current_staged is not None:
-            raise _conflict("Generator cleanup-claim authority is ambiguous.")
         claim = _load_cleanup_claim(published)
         _require_cleanup_claim_matches_preparation(claim, preparation)
+        if current_staged is not None and not _unlink_staged_cleanup_claim_if_same(
+            directory,
+            published,
+            claim,
+        ):
+            raise _conflict("Generator cleanup-claim authority is ambiguous.")
         return claim
     if current_staged is None:
         try:
@@ -2930,6 +3070,36 @@ def _cleanup_transaction(state: Path, transaction: _Transaction) -> None:
     _fault("transaction_cleaned")
 
 
+def _unlink_staged_cleanup_claim_if_same(
+    directory: Path,
+    claim_path: Path,
+    claim: _CleanupClaim,
+) -> bool:
+    """Remove a staged cleanup-claim hard link left by a crash between link and unlink."""
+
+    staged = directory / _CLEANUP_CLAIM_FILE
+    staged_snapshot = _snapshot_optional(staged, label="staged generator cleanup claim")
+    if staged_snapshot is None:
+        return False
+    published_snapshot = _snapshot_regular(claim_path, label="generator cleanup claim")
+    if (
+        staged_snapshot != published_snapshot
+        or staged_snapshot.identity != claim.identity
+        or not os.path.samestat(
+            staged.stat(follow_symlinks=False),
+            claim_path.stat(follow_symlinks=False),
+        )
+    ):
+        return False
+    _unlink_owned_file(
+        staged,
+        expected=claim.identity,
+        expected_parent=claim.transaction_identity,
+        label="staged generator cleanup claim",
+    )
+    return True
+
+
 def _settle_cleanups(state: Path) -> None:
     directories = {
         cast("re.Match[str]", _CLEANUP_PATTERN.fullmatch(path.name)).group("token"): path
@@ -2984,6 +3154,7 @@ def _settle_cleanups(state: Path) -> None:
             )
         cleanup_owner = _require_cleanup_owner(state, directory, loaded_claim)
         if directory is not None:
+            _unlink_staged_cleanup_claim_if_same(directory, claim, loaded_claim)
             _remove_owned_directory(
                 directory,
                 expected=loaded_claim.transaction_identity,
@@ -4496,6 +4667,61 @@ def _sync_preserved_unexpected_rename(
         _raise_primary(error, settlement_errors)
 
 
+def _is_private_generator_tx_directory(path: Path) -> bool:
+    return (
+        path.parent.name == _STATE_DIRECTORY
+        and path.parent.parent.name == ".cayu"
+        and (
+            path.name == _ACTIVE_DIRECTORY
+            or _PREPARE_PATTERN.fullmatch(path.name) is not None
+            or _CLEANUP_PATTERN.fullmatch(path.name) is not None
+        )
+    )
+
+
+def _is_private_generator_state_directory(path: Path) -> bool:
+    if path.name == _STATE_DIRECTORY and path.parent.name == ".cayu":
+        return True
+    if _is_private_generator_tx_directory(path):
+        return True
+    return path.name in {"new", "backup", "quarantine", "trees"} and (
+        _is_private_generator_tx_directory(path.parent)
+    )
+
+
+def _require_generator_hardlink_support(tx_directory: Path, *, entry_name: str) -> None:
+    """Verify hard links work before moving a user file into private backup.
+
+    Probes using the already-authenticated ``new/<entry_name>`` staged file and
+    ``quarantine/<entry_name>`` slot inside the locked transaction directory so
+    no extra filenames are created, the user's file is never touched before
+    ``rename``, and an abrupt crash between ``link`` and ``unlink`` is cleaned
+    up by normal duplicate-link recovery.
+    """
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    new_fd = os.open(tx_directory / "new", flags)
+    try:
+        quarantine_fd = os.open(tx_directory / "quarantine", flags)
+        try:
+            _probe_hardlink_support(
+                source_parent_descriptor=new_fd,
+                source_name=entry_name,
+                destination_parent_descriptor=quarantine_fd,
+                destination_name=entry_name,
+                after_link_fault=lambda: _fault(f"hardlink_probe_linked:{entry_name}"),
+            )
+        finally:
+            _close_descriptor(quarantine_fd)
+    finally:
+        _close_descriptor(new_fd)
+
+
 def _rename_names_no_replace(
     *,
     source_parent_descriptor: int | None,
@@ -4505,52 +4731,41 @@ def _rename_names_no_replace(
     destination_parent_path: Path,
     destination_name: str,
 ) -> None:
-    if os.name == "nt":
-        os.rename(
-            source_parent_path / source_name,
-            destination_parent_path / destination_name,
-        )
-        return
-    if source_parent_descriptor is None or destination_parent_descriptor is None:
-        raise AssertionError("POSIX generator rename parents are not pinned")
-    if sys.platform.startswith("linux"):
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = getattr(libc, "renameat2", None)
-        if renameat2 is None:
-            raise GeneratorTransactionError(
-                "no_replace_unavailable",
-                "This platform lacks atomic no-replace generator publication.",
-            )
-        result = renameat2(
-            source_parent_descriptor,
-            os.fsencode(source_name),
-            destination_parent_descriptor,
-            os.fsencode(destination_name),
-            1,
-        )
-    elif sys.platform == "darwin":
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameatx_np = getattr(libc, "renameatx_np", None)
-        if renameatx_np is None:
-            raise GeneratorTransactionError(
-                "no_replace_unavailable",
-                "This platform lacks atomic no-replace generator publication.",
-            )
-        result = renameatx_np(
-            source_parent_descriptor,
-            os.fsencode(source_name),
-            destination_parent_descriptor,
-            os.fsencode(destination_name),
-            0x00000004,
-        )
+    source_is_private = _is_private_generator_state_directory(source_parent_path)
+    destination_is_private = _is_private_generator_state_directory(destination_parent_path)
+    before_locked_rename = None
+    if destination_is_private:
+        if source_is_private:
+            regular_file_fallback = _NoReplaceRegularFileFallback.LINK_OR_LOCKED_RENAME
+        else:
+            regular_file_fallback = _NoReplaceRegularFileFallback.LOCKED_RENAME
+            if destination_parent_path.name == "backup" and _is_private_generator_tx_directory(
+                destination_parent_path.parent
+            ):
+                tx_directory = destination_parent_path.parent
+
+                def before_locked_rename() -> None:
+                    _require_generator_hardlink_support(
+                        tx_directory,
+                        entry_name=destination_name,
+                    )
     else:
-        raise GeneratorTransactionError(
+        regular_file_fallback = _NoReplaceRegularFileFallback.LINK_ONLY
+    _rename_entries_no_replace(
+        source_parent_descriptor=source_parent_descriptor,
+        source_parent_path=source_parent_path,
+        source_name=source_name,
+        destination_parent_descriptor=destination_parent_descriptor,
+        destination_parent_path=destination_parent_path,
+        destination_name=destination_name,
+        regular_file_fallback=regular_file_fallback,
+        before_locked_rename=before_locked_rename,
+        after_link_fault=lambda: _fault(f"rename_linked:{destination_name}"),
+        unavailable_error=lambda: GeneratorTransactionError(
             "no_replace_unavailable",
             "This platform lacks atomic no-replace generator publication.",
-        )
-    if result != 0:
-        error_code = ctypes.get_errno()
-        raise OSError(error_code, os.strerror(error_code), destination_name)
+        ),
+    )
 
 
 def _unlink_owned_file(

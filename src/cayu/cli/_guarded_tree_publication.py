@@ -108,6 +108,40 @@ _PUBLICATION_METADATA_NAME_PATTERN = re.compile(
     r"(?P<canonical_key>[0-9a-f]{32})-(?P<raw_key>[0-9a-f]{32})"
     r"(?:\.jsonl(?:\.pending-[0-9a-f]{64})?|-receipt\.jsonl)\Z"
 )
+_CLEANUP_MANIFEST_METADATA_NAME_PATTERN = re.compile(
+    r"\A\.cayu-tree-authority-[0-9a-f]{32}\.json(?:\.pending-[0-9a-f]{64})?\Z"
+)
+_RENAME_NOREPLACE = 1
+_RENAME_EXCL = 0x00000004
+# renameat2 errors that mean the filesystem (or kernel) refuses RENAME_NOREPLACE.
+_NOREPLACE_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+# linkat errors that mean the filesystem refuses hard links.
+_HARDLINK_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}
+)
+_FILESYSTEM_OPERATION_ATTR = "_cayu_filesystem_operation"
+
+
+def _tag_filesystem_operation(error: OSError, operation: str) -> OSError:
+    if not hasattr(error, _FILESYSTEM_OPERATION_ATTR):
+        setattr(error, _FILESYSTEM_OPERATION_ATTR, operation)
+    return error
+
+
+def _fsync_descriptor(descriptor: int) -> None:
+    try:
+        os.fsync(descriptor)
+    except OSError as exc:
+        raise _tag_filesystem_operation(exc, "fsync") from None
+
+
+def filesystem_operation_name(error: OSError) -> str | None:
+    """Return the filesystem operation recorded on an OSError, if any."""
+
+    value = getattr(error, _FILESYSTEM_OPERATION_ATTR, None)
+    return value if isinstance(value, str) and value else None
 
 
 class _LinuxStatxTimestamp(ctypes.Structure):
@@ -1342,6 +1376,7 @@ class _Journal:
     record: _Record
     entry_sha256: str
     valid_bytes: int
+    initial_entry_content_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -1412,7 +1447,7 @@ class _Parent:
     def sync(self) -> None:
         self.assert_unchanged()
         if self.descriptor is not None:
-            os.fsync(self.descriptor)
+            _fsync_descriptor(self.descriptor)
             return
         _sync_windows_path(self.path, directory=True)
 
@@ -3449,7 +3484,7 @@ def _create_private_stage(stage: Path, *, token: str, parent: _Parent) -> None:
             descriptor = os.open(marker, flags, 0o600)
             try:
                 _write_all(descriptor, token.encode("ascii"))
-                os.fsync(descriptor)
+                _fsync_descriptor(descriptor)
             finally:
                 _close_descriptor(descriptor)
             _sync_windows_path(stage, directory=True)
@@ -3459,7 +3494,10 @@ def _create_private_stage(stage: Path, *, token: str, parent: _Parent) -> None:
     else:
         if parent.descriptor is None:
             raise AssertionError("POSIX publication parent has no descriptor")
-        os.mkdir(stage.name, mode=0o700, dir_fd=parent.descriptor)
+        try:
+            os.mkdir(stage.name, mode=0o700, dir_fd=parent.descriptor)
+        except OSError as exc:
+            raise _tag_filesystem_operation(exc, "mkdir") from None
         _publication_fault("stage_directory_created")
         identity = _require_directory_identity(
             parent,
@@ -3500,10 +3538,10 @@ def _create_private_stage(stage: Path, *, token: str, parent: _Parent) -> None:
             )
             try:
                 _write_all(marker_descriptor, token.encode("ascii"))
-                os.fsync(marker_descriptor)
+                _fsync_descriptor(marker_descriptor)
             finally:
                 _close_descriptor(marker_descriptor)
-            os.fsync(stage_descriptor)
+            _fsync_descriptor(stage_descriptor)
         finally:
             _close_descriptor(stage_descriptor)
     parent.sync()
@@ -3598,7 +3636,7 @@ def _remove_owner_marker(
                 "staging ownership marker was replaced",
             )
         os.unlink(_OWNER_MARKER, dir_fd=stage_descriptor)
-        os.fsync(stage_descriptor)
+        _fsync_descriptor(stage_descriptor)
     finally:
         _close_descriptor(stage_descriptor)
 
@@ -3934,7 +3972,7 @@ def _capture_tree_authority(
             require_cleanup_access=require_cleanup_access,
             ensure_fallback_token=ensure_fallback_token,
         )
-        os.fsync(descriptor)
+        _fsync_descriptor(descriptor)
         final_root = os.fstat(descriptor)
         if _capture_stable_identity(final_root, descriptor=descriptor) != expected:
             raise GuardedTreePublicationError("staging_changed", "staging root changed")
@@ -4046,7 +4084,7 @@ def _seal_directory_from_fd(
                     require_cleanup_access=require_cleanup_access,
                     ensure_fallback_token=ensure_fallback_token,
                 )
-                os.fsync(child)
+                _fsync_descriptor(child)
                 if not _Identity.capture(opened).matches(os.fstat(child)):
                     raise GuardedTreePublicationError(
                         "staging_changed",
@@ -4094,7 +4132,7 @@ def _seal_directory_from_fd(
             while chunk := os.read(child, 1024 * 1024):
                 content_size += len(chunk)
                 content_digest.update(chunk)
-            os.fsync(child)
+            _fsync_descriptor(child)
             after = os.fstat(child)
             if (
                 not _Identity.capture(opened).matches(after)
@@ -4468,6 +4506,7 @@ def _create_journal(path: Path, *, record: _Record, parent: _Parent) -> _Journal
         record=record,
         entry_sha256=entry_sha256,
         valid_bytes=len(entry),
+        initial_entry_content_sha256=hashlib.sha256(entry).hexdigest(),
     )
 
 
@@ -4601,10 +4640,13 @@ def _publish_new_regular_file(
     published = False
     operation_error: BaseException | None = None
     try:
-        if parent.descriptor is None:
-            descriptor = os.open(parent.path / temporary_name, flags, 0o600)
-        else:
-            descriptor = os.open(temporary_name, flags, 0o600, dir_fd=parent.descriptor)
+        try:
+            if parent.descriptor is None:
+                descriptor = os.open(parent.path / temporary_name, flags, 0o600)
+            else:
+                descriptor = os.open(temporary_name, flags, 0o600, dir_fd=parent.descriptor)
+        except OSError as exc:
+            raise _tag_filesystem_operation(exc, "open") from None
         temporary_value = os.fstat(descriptor)
         temporary_identity = _capture_stable_identity(
             temporary_value,
@@ -4613,10 +4655,13 @@ def _publish_new_regular_file(
         )
         if created_fault_phase is not None:
             _publication_fault(created_fault_phase)
-        _write_all(descriptor, content)
+        try:
+            _write_all(descriptor, content)
+        except OSError as exc:
+            raise _tag_filesystem_operation(exc, "write") from None
         if written_fault_phase is not None:
             _publication_fault(written_fault_phase)
-        os.fsync(descriptor)
+        _fsync_descriptor(descriptor)
         after = os.fstat(descriptor)
         if _capture_stable_identity(after, descriptor=descriptor) != temporary_identity:
             raise _invalid_journal("temporary metadata identity changed while it was written")
@@ -4688,9 +4733,12 @@ def _load_journal(path: Path, *, parent: _Parent) -> _Journal:
     offset = 0
     previous: str | None = None
     record: _Record | None = None
+    initial_entry_content_sha256 = ""
     for line in content.splitlines(keepends=True):
         if not line.endswith(b"\n"):
             break
+        if record is None:
+            initial_entry_content_sha256 = hashlib.sha256(line).hexdigest()
         record, entry_sha256 = _parse_journal_entry(
             line,
             previous_sha256=previous,
@@ -4710,6 +4758,7 @@ def _load_journal(path: Path, *, parent: _Parent) -> _Journal:
         record=record,
         entry_sha256=previous,
         valid_bytes=offset,
+        initial_entry_content_sha256=initial_entry_content_sha256,
     )
 
 
@@ -4735,7 +4784,7 @@ def _append_journal(journal: _Journal, record: _Record, *, parent: _Parent) -> N
         os.ftruncate(descriptor, journal.valid_bytes)
         os.lseek(descriptor, journal.valid_bytes, os.SEEK_SET)
         _write_all(descriptor, entry)
-        os.fsync(descriptor)
+        _fsync_descriptor(descriptor)
     finally:
         _close_descriptor(descriptor)
     current = parent.entry_stat(journal.path.name)
@@ -4784,6 +4833,24 @@ def _promote_terminal_receipt(
         raise _invalid_journal("active publication journal identity changed")
 
     if receipt is not None:
+        if (
+            os.path.samestat(active, receipt)
+            and stat.S_ISREG(receipt.st_mode)
+            and parent.entry_identity(receipt_path.name, value=receipt) == journal.identity
+        ):
+            _remove_journal(journal, parent=parent)
+            promoted = parent.entry_stat(receipt_path.name)
+            if (
+                promoted is None
+                or not stat.S_ISREG(promoted.st_mode)
+                or parent.entry_identity(receipt_path.name, value=promoted) != journal.identity
+            ):
+                raise _invalid_journal(
+                    "terminal publication receipt changed while duplicate active link was removed"
+                )
+            journal.path = receipt_path
+            parent.sync()
+            return
         previous = _load_journal(receipt_path, parent=parent)
         if (
             previous.record.phase is not _Phase.SETTLED
@@ -5433,11 +5500,25 @@ def _prepare_cleanup_manifest(
     manifest_entry = parent.entry_stat(manifest_name)
     pending_entry = parent.entry_stat(pending_name)
     if manifest_entry is not None and pending_entry is not None:
-        raise GuardedTreePublicationError(
-            "cleanup_conflict",
-            "active and pending cleanup manifests both exist",
-            paths=(manifest_name, pending_name),
-        )
+        if (
+            os.path.samestat(manifest_entry, pending_entry)
+            and stat.S_ISREG(manifest_entry.st_mode)
+            and stat.S_ISREG(pending_entry.st_mode)
+        ):
+            manifest_identity = parent.entry_identity(manifest_name, value=manifest_entry)
+            if parent.entry_identity(pending_name, value=pending_entry) == manifest_identity:
+                _remove_exact_pending_metadata(
+                    parent,
+                    pending_name,
+                    expected=manifest_identity,
+                )
+                pending_entry = None
+        if pending_entry is not None:
+            raise GuardedTreePublicationError(
+                "cleanup_conflict",
+                "active and pending cleanup manifests both exist",
+                paths=(manifest_name, pending_name),
+            )
     if manifest_entry is None:
         if pending_entry is not None:
             pending_identity, pending_content = _read_pending_metadata(
@@ -6140,50 +6221,340 @@ def _restore_unexpected_rename(
         error.__cause__ = restoration_error
 
 
+def _is_publisher_metadata_file_name(name: str) -> bool:
+    return (
+        _PUBLICATION_METADATA_NAME_PATTERN.fullmatch(name) is not None
+        or _CLEANUP_MANIFEST_METADATA_NAME_PATTERN.fullmatch(name) is not None
+    )
+
+
+def _after_link_fault_phase_for_rename(source: str, destination: str) -> str:
+    if ".jsonl.pending-" in source:
+        return "journal_temp_linked"
+    if destination.endswith("-receipt.jsonl"):
+        return "receipt_linked"
+    if ".json.pending-" in source:
+        return "cleanup_manifest_temp_linked"
+    return "rename_linked"
+
+
+def _call_linux_renameat2(
+    source_parent_descriptor: int,
+    source_name: str,
+    destination_parent_descriptor: int,
+    destination_name: str,
+) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise _tag_filesystem_operation(
+            OSError(errno.ENOSYS, os.strerror(errno.ENOSYS), destination_name),
+            "renameat2",
+        )
+    result = renameat2(
+        source_parent_descriptor,
+        os.fsencode(source_name),
+        destination_parent_descriptor,
+        os.fsencode(destination_name),
+        _RENAME_NOREPLACE,
+    )
+    if result != 0:
+        error_code = ctypes.get_errno()
+        raise _tag_filesystem_operation(
+            OSError(error_code, os.strerror(error_code), destination_name),
+            "renameat2",
+        )
+
+
+def _plain_rename_if_absent(
+    *,
+    source_parent_descriptor: int,
+    source_name: str,
+    destination_parent_descriptor: int,
+    destination_name: str,
+) -> None:
+    try:
+        os.stat(
+            destination_name,
+            dir_fd=destination_parent_descriptor,
+            follow_symlinks=False,
+        )
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise _tag_filesystem_operation(exc, "stat") from None
+    else:
+        raise _tag_filesystem_operation(
+            FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), destination_name),
+            "rename",
+        )
+    try:
+        os.rename(
+            source_name,
+            destination_name,
+            src_dir_fd=source_parent_descriptor,
+            dst_dir_fd=destination_parent_descriptor,
+        )
+    except OSError as exc:
+        raise _tag_filesystem_operation(exc, "rename") from None
+
+
+class _NoReplaceRegularFileFallback(StrEnum):
+    """Fallback policy for regular files when native RENAME_NOREPLACE is refused."""
+
+    LINK_ONLY = "link_only"
+    LINK_OR_LOCKED_RENAME = "link_or_locked_rename"
+    LOCKED_RENAME = "locked_rename"
+
+
+def _probe_hardlink_support(
+    *,
+    source_parent_descriptor: int,
+    source_name: str,
+    destination_parent_descriptor: int,
+    destination_name: str,
+    after_link_fault: Callable[[], None] | None = None,
+) -> None:
+    """Verify hard links are supported between two private locked descriptors."""
+
+    linked = False
+    probe_error: BaseException | None = None
+    try:
+        try:
+            os.link(
+                source_name,
+                destination_name,
+                src_dir_fd=source_parent_descriptor,
+                dst_dir_fd=destination_parent_descriptor,
+                follow_symlinks=False,
+            )
+            linked = True
+        except OSError as exc:
+            raise _tag_filesystem_operation(exc, "link") from None
+        if after_link_fault is not None:
+            after_link_fault()
+    except BaseException as exc:
+        probe_error = exc
+        raise
+    finally:
+        if linked:
+            try:
+                os.unlink(destination_name, dir_fd=destination_parent_descriptor)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                unlink_error = _tag_filesystem_operation(exc, "unlink")
+                if probe_error is None:
+                    raise unlink_error from None
+                if unlink_error.__cause__ is None and unlink_error.__context__ is probe_error:
+                    unlink_error.__context__ = None
+                _raise_primary_with_secondary_failure(
+                    probe_error,
+                    unlink_error,
+                    group_message="Hard-link support probe and cleanup failures.",
+                )
+
+
+def _publish_entries_without_native_noreplace(
+    *,
+    source_parent_descriptor: int,
+    source_name: str,
+    destination_parent_descriptor: int,
+    destination_name: str,
+    regular_file_fallback: _NoReplaceRegularFileFallback = _NoReplaceRegularFileFallback.LINK_ONLY,
+    before_locked_rename: Callable[[], None] | None = None,
+    after_link_fault: Callable[[], None] | None = None,
+) -> None:
+    """Publish without replacing a target where the filesystem refuses RENAME_NOREPLACE.
+
+    Regular files default to ``link`` followed by ``unlink`` so an existing
+    destination fails with EEXIST and is never replaced. ``LINK_OR_LOCKED_RENAME``
+    additionally permits an absence-checked plain ``rename`` when hard links are
+    unsupported, for locked publisher-owned metadata. ``LOCKED_RENAME`` uses
+    absence-checked plain ``rename`` directly when moving a user-writable source
+    into a private locked destination so ``unlink`` can never delete a concurrent
+    replacement at the source name.
+
+    Directories are published with an absence-checked plain ``rename``: POSIX
+    ``rename`` fails for an existing file or non-empty directory, so no content
+    can be replaced.
+    """
+
+    try:
+        source_stat = os.stat(
+            source_name,
+            dir_fd=source_parent_descriptor,
+            follow_symlinks=False,
+        )
+    except OSError as exc:
+        raise _tag_filesystem_operation(exc, "stat") from None
+
+    if stat.S_ISREG(source_stat.st_mode):
+        if regular_file_fallback is _NoReplaceRegularFileFallback.LOCKED_RENAME:
+            if before_locked_rename is not None:
+                before_locked_rename()
+            _plain_rename_if_absent(
+                source_parent_descriptor=source_parent_descriptor,
+                source_name=source_name,
+                destination_parent_descriptor=destination_parent_descriptor,
+                destination_name=destination_name,
+            )
+            return
+        try:
+            os.link(
+                source_name,
+                destination_name,
+                src_dir_fd=source_parent_descriptor,
+                dst_dir_fd=destination_parent_descriptor,
+                follow_symlinks=False,
+            )
+        except OSError as exc:
+            if (
+                regular_file_fallback is not _NoReplaceRegularFileFallback.LINK_OR_LOCKED_RENAME
+                or exc.errno not in _HARDLINK_UNSUPPORTED_ERRNOS
+            ):
+                raise _tag_filesystem_operation(exc, "link") from None
+            _plain_rename_if_absent(
+                source_parent_descriptor=source_parent_descriptor,
+                source_name=source_name,
+                destination_parent_descriptor=destination_parent_descriptor,
+                destination_name=destination_name,
+            )
+            return
+        if after_link_fault is not None:
+            after_link_fault()
+        try:
+            os.unlink(source_name, dir_fd=source_parent_descriptor)
+        except OSError as exc:
+            raise _tag_filesystem_operation(exc, "unlink") from None
+        return
+
+    if stat.S_ISDIR(source_stat.st_mode):
+        _plain_rename_if_absent(
+            source_parent_descriptor=source_parent_descriptor,
+            source_name=source_name,
+            destination_parent_descriptor=destination_parent_descriptor,
+            destination_name=destination_name,
+        )
+        return
+
+    raise _tag_filesystem_operation(
+        OSError(
+            errno.EINVAL,
+            "no-replace fallback supports only regular files and directories",
+            source_name,
+        ),
+        "rename",
+    )
+
+
+def _rename_entries_no_replace(
+    *,
+    source_parent_descriptor: int | None,
+    source_parent_path: Path,
+    source_name: str,
+    destination_parent_descriptor: int | None,
+    destination_parent_path: Path,
+    destination_name: str,
+    regular_file_fallback: _NoReplaceRegularFileFallback = _NoReplaceRegularFileFallback.LINK_ONLY,
+    before_locked_rename: Callable[[], None] | None = None,
+    after_link_fault: Callable[[], None] | None = None,
+    unavailable_error: Callable[[], Exception] | None = None,
+) -> None:
+    """Perform the platform no-replace rename between two pinned parents."""
+
+    if os.name == "nt":
+        try:
+            os.rename(
+                source_parent_path / source_name,
+                destination_parent_path / destination_name,
+            )
+        except OSError as exc:
+            raise _tag_filesystem_operation(exc, "rename") from None
+        return
+    if source_parent_descriptor is None or destination_parent_descriptor is None:
+        raise AssertionError("POSIX publication rename parents are not pinned")
+    if sys.platform.startswith("linux"):
+        fallback_needed = False
+        try:
+            _call_linux_renameat2(
+                source_parent_descriptor,
+                source_name,
+                destination_parent_descriptor,
+                destination_name,
+            )
+        except OSError as exc:
+            if exc.errno not in _NOREPLACE_UNSUPPORTED_ERRNOS:
+                raise _tag_filesystem_operation(exc, "renameat2") from None
+            fallback_needed = True
+        if fallback_needed:
+            _publish_entries_without_native_noreplace(
+                source_parent_descriptor=source_parent_descriptor,
+                source_name=source_name,
+                destination_parent_descriptor=destination_parent_descriptor,
+                destination_name=destination_name,
+                regular_file_fallback=regular_file_fallback,
+                before_locked_rename=before_locked_rename,
+                after_link_fault=after_link_fault,
+            )
+        return
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameatx_np = getattr(libc, "renameatx_np", None)
+        if renameatx_np is None:
+            if unavailable_error is not None:
+                raise unavailable_error()
+            raise GuardedTreePublicationError(
+                "no_replace_unavailable",
+                "this platform lacks atomic no-replace directory publication",
+            )
+        result = renameatx_np(
+            source_parent_descriptor,
+            os.fsencode(source_name),
+            destination_parent_descriptor,
+            os.fsencode(destination_name),
+            _RENAME_EXCL,
+        )
+        if result != 0:
+            error_code = ctypes.get_errno()
+            raise _tag_filesystem_operation(
+                OSError(error_code, os.strerror(error_code), destination_name),
+                "renameatx_np",
+            )
+        return
+    if unavailable_error is not None:
+        raise unavailable_error()
+    raise GuardedTreePublicationError(
+        "no_replace_unavailable",
+        "this platform lacks atomic no-replace directory publication",
+    )
+
+
 def _rename_name_no_replace(parent: _Parent, source: str, destination: str) -> None:
     """Perform only the platform namespace operation; callers own source authority."""
 
     parent.assert_unchanged()
     if parent.entry_stat(destination) is not None:
         raise FileExistsError(errno.EEXIST, "publication destination exists", destination)
-    if os.name == "nt":
-        os.rename(parent.path / source, parent.path / destination)
-        return
-    if parent.descriptor is None:
+    if parent.descriptor is None and os.name != "nt":
         raise AssertionError("POSIX publication parent has no descriptor")
-    if sys.platform.startswith("linux"):
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = getattr(libc, "renameat2", None)
-        if renameat2 is None:
-            raise GuardedTreePublicationError(
-                "no_replace_unavailable",
-                "this platform lacks atomic no-replace directory publication",
-            )
-        result = renameat2(
-            parent.descriptor,
-            os.fsencode(source),
-            parent.descriptor,
-            os.fsencode(destination),
-            1,
-        )
-    elif sys.platform == "darwin":
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameatx_np = libc.renameatx_np
-        result = renameatx_np(
-            parent.descriptor,
-            os.fsencode(source),
-            parent.descriptor,
-            os.fsencode(destination),
-            0x00000004,
-        )
-    else:
-        raise GuardedTreePublicationError(
-            "no_replace_unavailable",
-            "this platform lacks atomic no-replace directory publication",
-        )
-    if result != 0:
-        error_code = ctypes.get_errno()
-        raise OSError(error_code, os.strerror(error_code), destination)
+    regular_file_fallback = (
+        _NoReplaceRegularFileFallback.LINK_OR_LOCKED_RENAME
+        if _is_publisher_metadata_file_name(source)
+        and _is_publisher_metadata_file_name(destination)
+        else _NoReplaceRegularFileFallback.LINK_ONLY
+    )
+    fault_phase = _after_link_fault_phase_for_rename(source, destination)
+    _rename_entries_no_replace(
+        source_parent_descriptor=parent.descriptor,
+        source_parent_path=parent.path,
+        source_name=source,
+        destination_parent_descriptor=parent.descriptor,
+        destination_parent_path=parent.path,
+        destination_name=destination,
+        regular_file_fallback=regular_file_fallback,
+        after_link_fault=lambda: _publication_fault(fault_phase),
+    )
 
 
 def _directory_is_empty(parent: _Parent, name: str, *, expected: _Identity) -> bool:
@@ -7253,29 +7624,56 @@ def _metadata_candidate_destination_names(
     *,
     stem: str,
     metadata_names: tuple[str, ...],
-) -> set[str]:
+) -> tuple[set[str], list[tuple[str, _Identity]]]:
     durable_names: set[str] = set()
+    active_name = f".cayu-tree-publication-{stem}.jsonl"
+    active_stat: os.stat_result | None = None
+    active_journal: _Journal | None = None
+    pending_names: list[str] = []
     for metadata_name in metadata_names:
-        if parent.entry_stat(metadata_name) is None:
+        entry_stat = parent.entry_stat(metadata_name)
+        if entry_stat is None:
             continue
         if ".jsonl.pending-" in metadata_name:
-            raise _invalid_journal(
-                "pending publication journal lacks independently durable Cayu ownership evidence"
-            )
-        destination_name = _load_journal(
+            pending_names.append(metadata_name)
+            continue
+        loaded = _load_journal(
             parent.path / metadata_name,
             parent=parent,
-        ).record.destination_name
+        )
+        destination_name = loaded.record.destination_name
         if _publication_metadata_stem(_publication_metadata_keys(destination_name)) != stem:
             raise _invalid_journal(
                 "publication metadata filename does not match its destination authority"
             )
         durable_names.add(destination_name)
+        if metadata_name == active_name:
+            active_stat = entry_stat
+            active_journal = loaded
     if len(durable_names) > 1:
         raise _invalid_journal(
             "one publication metadata key contains conflicting destination authority"
         )
-    return durable_names
+    removable_pending: list[tuple[str, _Identity]] = []
+    for pending_name in pending_names:
+        pending_stat = parent.entry_stat(pending_name)
+        if pending_stat is None:
+            continue
+        if (
+            active_journal is None
+            or active_stat is None
+            or not active_journal.initial_entry_content_sha256
+            or pending_name
+            != f"{active_name}.pending-{active_journal.initial_entry_content_sha256}"
+            or not stat.S_ISREG(pending_stat.st_mode)
+            or not os.path.samestat(active_stat, pending_stat)
+            or parent.entry_identity(pending_name, value=pending_stat) != active_journal.identity
+        ):
+            raise _invalid_journal(
+                "pending publication journal lacks independently durable Cayu ownership evidence"
+            )
+        removable_pending.append((pending_name, active_journal.identity))
+    return durable_names, removable_pending
 
 
 def _resolve_destination_metadata_stem(parent: _Parent, value: str) -> str:
@@ -7284,12 +7682,13 @@ def _resolve_destination_metadata_stem(parent: _Parent, value: str) -> str:
     selected_keys = _publication_metadata_keys(value)
     selected_stem = _publication_metadata_stem(selected_keys)
     matching_existing_stems: list[str] = []
+    removable_pending: list[tuple[str, _Identity]] = []
     for stem, metadata_names in _publication_metadata_candidates(
         parent,
         keys=selected_keys,
         semantics=semantics,
     ).items():
-        durable_names = _metadata_candidate_destination_names(
+        durable_names, stem_pending = _metadata_candidate_destination_names(
             parent,
             stem=stem,
             metadata_names=metadata_names,
@@ -7303,10 +7702,19 @@ def _resolve_destination_metadata_stem(parent: _Parent, value: str) -> str:
             )
         if durable_names:
             matching_existing_stems.append(stem)
+            removable_pending.extend(stem_pending)
     if len(matching_existing_stems) > 1:
         raise _invalid_journal(
             "one publication destination has durable metadata under multiple owner keys"
         )
+    if removable_pending:
+        _require_parent_namespace_mutable(parent)
+        for pending_name, expected_identity in removable_pending:
+            _remove_exact_pending_metadata(
+                parent,
+                pending_name,
+                expected=expected_identity,
+            )
     if matching_existing_stems:
         return matching_existing_stems[0]
     return selected_stem

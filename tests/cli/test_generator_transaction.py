@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import json
 import os
 import stat
 import subprocess
@@ -1968,3 +1970,511 @@ def test_malformed_active_record_fails_closed_and_preserves_state(tmp_path: Path
 
     assert active.is_dir()
     assert (root / "package" / "existing.py").read_bytes() == before
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize(
+    "refused_errno",
+    (
+        pytest.param(errno.EINVAL, id="EINVAL"),
+        pytest.param(errno.ENOSYS, id="ENOSYS"),
+        pytest.param(errno.ENOTSUP, id="ENOTSUP"),
+        pytest.param(errno.EOPNOTSUPP, id="EOPNOTSUPP"),
+    ),
+)
+def test_cayu_generate_and_transaction_succeed_when_renameat2_is_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    refused_errno: int,
+) -> None:
+    from cayu.cli import _guarded_tree_publication as publication
+    from cayu.cli import main
+
+    calls: list[tuple[str, str]] = []
+
+    def refuse(
+        _source_fd: int,
+        source_name: str,
+        _destination_fd: int,
+        destination_name: str,
+    ) -> None:
+        calls.append((source_name, destination_name))
+        raise publication._tag_filesystem_operation(
+            OSError(refused_errno, os.strerror(refused_errno), destination_name),
+            "renameat2",
+        )
+
+    monkeypatch.setattr(publication, "_call_linux_renameat2", refuse)
+
+    assert main(["new", "demo", "--dir", str(tmp_path), "--json"]) == 0
+    capsys.readouterr()
+    project = tmp_path / "demo"
+    monkeypatch.chdir(project)
+
+    calls.clear()
+    exit_code = main(
+        ["generate", "slice", "review", "--tool", "review_doc", "--effect", "none", "--json"]
+    )
+
+    assert exit_code == 0, capsys.readouterr()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ready"
+    assert calls
+    assert (project / "agents" / "review.py").is_file()
+    assert (project / "tools" / "review_doc.py").is_file()
+
+    # Transaction with create, update_region, and a new nested subtree also succeeds.
+    root = tmp_path / "tx-root"
+    root.mkdir()
+    (root / "package").mkdir()
+    before = b"before\n"
+    (root / "package" / "existing.py").write_bytes(before)
+    request = _request(
+        edits=(
+            ("package/existing.py", "update_region", b"after\n", before),
+            ("package/created.py", "create", b"created\n", None),
+            ("nested/sub/new.py", "create", b"nested\n", None),
+        )
+    )
+    apply_generator_transaction(root, request)
+
+    assert (root / "package" / "existing.py").read_bytes() == b"after\n"
+    assert (root / "package" / "created.py").read_bytes() == b"created\n"
+    assert (root / "nested" / "sub" / "new.py").read_bytes() == b"nested\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize(
+    "link_fault",
+    ("hardlink_probe_linked:0000", "rename_linked:existing.py", "rename_linked:receipt.json"),
+)
+def test_generator_transaction_recovers_after_crash_between_link_and_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_fault: str,
+) -> None:
+    from cayu.cli import _guarded_tree_publication as publication
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "package").mkdir()
+    before = b"before\n"
+    (root / "package" / "existing.py").write_bytes(before)
+    request = _request(
+        edits=(
+            ("package/existing.py", "update_region", b"after\n", before),
+            ("package/added.py", "create", b"added\n", None),
+        )
+    )
+    payload = json.dumps(
+        {
+            "schema_version": request.schema_version,
+            "slice_name": request.slice_name,
+            "tool_name": request.tool_name,
+            "effect": request.effect,
+            "authoring_state": request.authoring_state,
+            "edits": [
+                {
+                    "path": edit.path,
+                    "operation": edit.operation,
+                    "content": edit.content.hex(),
+                    "content_sha256": edit.content_sha256,
+                    "preimage_sha256": edit.preimage_sha256,
+                }
+                for edit in request.edits
+            ],
+            "preconditions": [
+                {
+                    "path": precondition.path,
+                    "content_sha256": precondition.content_sha256,
+                }
+                for precondition in request.preconditions
+            ],
+            "verification_commands": list(request.verification_commands),
+        }
+    )
+    script = """
+import errno
+import json
+import os
+import sys
+from pathlib import Path
+
+from cayu.cli import _generator_transaction as owner
+from cayu.cli import _guarded_tree_publication as publication
+
+root = Path(sys.argv[1])
+phase = sys.argv[2]
+payload = json.loads(sys.argv[3])
+request = owner.GeneratorTransactionRequest(
+    schema_version=payload["schema_version"],
+    slice_name=payload["slice_name"],
+    tool_name=payload["tool_name"],
+    effect=payload["effect"],
+    authoring_state=payload["authoring_state"],
+    edits=tuple(
+        owner.GeneratorTransactionEdit(
+            path=item["path"],
+            operation=item["operation"],
+            content=bytes.fromhex(item["content"]),
+            content_sha256=item["content_sha256"],
+            preimage_sha256=item["preimage_sha256"],
+        )
+        for item in payload["edits"]
+    ),
+    preconditions=tuple(
+        owner.GeneratorTransactionPrecondition(**item)
+        for item in payload["preconditions"]
+    ),
+    verification_commands=tuple(payload["verification_commands"]),
+)
+
+def refuse(_src_fd, _src_name, _dst_fd, dst_name):
+    raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), dst_name)
+
+publication._call_linux_renameat2 = refuse
+
+def crash(observed):
+    if observed == phase:
+        os._exit(73)
+
+owner._fault = crash
+owner.apply_generator_transaction(root, request)
+"""
+    repository_root = Path(__file__).resolve().parents[2]
+    crashed = subprocess.run(
+        [sys.executable, "-c", script, str(root), link_fault, payload],
+        cwd=repository_root,
+        env={**os.environ, "PYTHONPATH": str(repository_root / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert crashed.returncode == 73, crashed.stderr
+
+    monkeypatch.setattr(
+        publication,
+        "_call_linux_renameat2",
+        lambda _sfd, _sn, _dfd, dn: (_ for _ in ()).throw(
+            OSError(errno.EINVAL, os.strerror(errno.EINVAL), dn)
+        ),
+    )
+
+    assert recover_generator_transaction(root) is True
+    assert (root / "package" / "existing.py").read_bytes() == b"after\n"
+    assert (root / "package" / "added.py").read_bytes() == b"added\n"
+    assert recover_generator_transaction(root) is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("cleanup_kind", ("transaction", "preparation"))
+def test_generator_transaction_recovers_after_crash_between_cleanup_claim_link_and_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup_kind: str,
+) -> None:
+    from cayu.cli import _guarded_tree_publication as publication
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "package").mkdir()
+    before = b"before\n"
+    (root / "package" / "existing.py").write_bytes(before)
+    request = _request(edits=(("package/existing.py", "update_region", b"after\n", before),))
+    payload = json.dumps(
+        {
+            "schema_version": request.schema_version,
+            "slice_name": request.slice_name,
+            "tool_name": request.tool_name,
+            "effect": request.effect,
+            "authoring_state": request.authoring_state,
+            "edits": [
+                {
+                    "path": edit.path,
+                    "operation": edit.operation,
+                    "content": edit.content.hex(),
+                    "content_sha256": edit.content_sha256,
+                    "preimage_sha256": edit.preimage_sha256,
+                }
+                for edit in request.edits
+            ],
+            "preconditions": [],
+            "verification_commands": list(request.verification_commands),
+        }
+    )
+    if cleanup_kind == "preparation":
+        prep_crash = _run_crashing_apply(root, request, phase="preparation_directory_created")
+        assert prep_crash.returncode == 73, prep_crash.stderr
+
+    script = """
+import errno
+import json
+import os
+import sys
+from pathlib import Path
+
+from cayu.cli import _generator_transaction as owner
+from cayu.cli import _guarded_tree_publication as publication
+
+root = Path(sys.argv[1])
+mode = sys.argv[2]
+payload = json.loads(sys.argv[3])
+request = owner.GeneratorTransactionRequest(
+    schema_version=payload["schema_version"],
+    slice_name=payload["slice_name"],
+    tool_name=payload["tool_name"],
+    effect=payload["effect"],
+    authoring_state=payload["authoring_state"],
+    edits=tuple(
+        owner.GeneratorTransactionEdit(
+            path=item["path"],
+            operation=item["operation"],
+            content=bytes.fromhex(item["content"]),
+            content_sha256=item["content_sha256"],
+            preimage_sha256=item["preimage_sha256"],
+        )
+        for item in payload["edits"]
+    ),
+    preconditions=tuple(
+        owner.GeneratorTransactionPrecondition(**item)
+        for item in payload["preconditions"]
+    ),
+    verification_commands=tuple(payload["verification_commands"]),
+)
+
+def refuse(_src_fd, _src_name, _dst_fd, dst_name):
+    raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), dst_name)
+
+publication._call_linux_renameat2 = refuse
+
+def crash(observed):
+    if observed.startswith("rename_linked:cleanup-") and observed.endswith(".claim.json"):
+        os._exit(73)
+
+owner._fault = crash
+if mode == "preparation":
+    owner.recover_generator_transaction(root)
+else:
+    owner.apply_generator_transaction(root, request)
+"""
+    repository_root = Path(__file__).resolve().parents[2]
+    crashed = subprocess.run(
+        [sys.executable, "-c", script, str(root), cleanup_kind, payload],
+        cwd=repository_root,
+        env={**os.environ, "PYTHONPATH": str(repository_root / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert crashed.returncode == 73, crashed.stderr
+
+    state = root / ".cayu" / "generator-transactions"
+    published_claims = list(state.glob("cleanup-*.claim.json"))
+    cleanup_dirs = [path for path in state.glob("cleanup-*") if path.is_dir()]
+    assert len(published_claims) == 1
+    assert len(cleanup_dirs) == 1
+    staged_claim = cleanup_dirs[0] / "cleanup-claim.json"
+    assert staged_claim.is_file()
+    assert os.path.samestat(
+        published_claims[0].stat(follow_symlinks=False),
+        staged_claim.stat(follow_symlinks=False),
+    )
+
+    monkeypatch.setattr(
+        publication,
+        "_call_linux_renameat2",
+        lambda _sfd, _sn, _dfd, dn: (_ for _ in ()).throw(
+            OSError(errno.EINVAL, os.strerror(errno.EINVAL), dn)
+        ),
+    )
+
+    assert recover_generator_transaction(root) is True
+    expected_content = b"before\n" if cleanup_kind == "preparation" else b"after\n"
+    assert (root / "package" / "existing.py").read_bytes() == expected_content
+    assert list(state.glob("cleanup-*")) == []
+    assert list(state.glob("prepare-*")) == []
+    assert recover_generator_transaction(root) is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize(
+    "link_errno",
+    (
+        pytest.param(errno.EPERM, id="EPERM"),
+        pytest.param(errno.EOPNOTSUPP, id="EOPNOTSUPP"),
+        pytest.param(errno.ENOSYS, id="ENOSYS"),
+    ),
+)
+def test_generator_transaction_metadata_succeeds_when_renameat2_and_link_are_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_errno: int,
+) -> None:
+    from cayu.cli import _guarded_tree_publication as publication
+
+    monkeypatch.setattr(
+        publication,
+        "_call_linux_renameat2",
+        lambda _sfd, _sn, _dfd, dn: (_ for _ in ()).throw(
+            OSError(errno.EINVAL, os.strerror(errno.EINVAL), dn)
+        ),
+    )
+    monkeypatch.setattr(
+        publication.os,
+        "link",
+        lambda _src, dst, **_kwargs: (_ for _ in ()).throw(
+            OSError(link_errno, os.strerror(link_errno), str(dst))
+        ),
+    )
+
+    # A transaction publishing only a new directory succeeds end-to-end including receipt & cleanup.
+    dir_root = tmp_path / "dir-only"
+    dir_root.mkdir()
+    dir_request = _request(edits=(("feature/sub/mod.py", "create", b"mod\n", None),))
+    apply_generator_transaction(dir_root, dir_request)
+
+    assert (dir_root / "feature" / "sub" / "mod.py").read_bytes() == b"mod\n"
+    assert (dir_root / ".cayu" / "generator-transactions" / "receipt.json").is_file()
+    assert recover_generator_transaction(dir_root) is False
+
+    # A regular-file create edit refuses plain rename on the user target and still completes
+    # rollback cleanup cleanly (including cleanup claim and owner metadata).
+    file_root = tmp_path / "file-create"
+    file_root.mkdir()
+    (file_root / "package").mkdir()
+    file_request = _request(edits=(("package/new.py", "create", b"new\n", None),))
+    with pytest.raises(OSError) as exc_info:
+        apply_generator_transaction(file_root, file_request)
+
+    assert exc_info.value.errno == link_errno
+    assert not (file_root / "package" / "new.py").exists()
+    assert recover_generator_transaction(file_root) is False
+
+    # An update_region edit fails before moving the user's original file into backup,
+    # leaving the original file untouched in place and completing cleanup cleanly.
+    update_root = tmp_path / "file-update"
+    update_root.mkdir()
+    (update_root / "package").mkdir()
+    existing = update_root / "package" / "existing.py"
+    existing.write_bytes(b"before\n")
+    update_request = _request(
+        edits=(("package/existing.py", "update_region", b"after\n", b"before\n"),)
+    )
+    with pytest.raises(OSError) as update_exc:
+        apply_generator_transaction(update_root, update_request)
+
+    assert update_exc.value.errno == link_errno
+    assert existing.read_bytes() == b"before\n"
+    assert recover_generator_transaction(update_root) is False
+    assert existing.read_bytes() == b"before\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("race_timing", ("before_backup_rename", "after_backup_rename"))
+def test_generator_backup_fallback_never_deletes_concurrent_editor_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    race_timing: str,
+) -> None:
+    from cayu.cli import _guarded_tree_publication as publication
+
+    root = tmp_path / "project"
+    root.mkdir()
+    package = root / "package"
+    package.mkdir()
+    before = b"before\n"
+    target = package / "existing.py"
+    target.write_bytes(before)
+    editor_tmp = package / ".existing.py.editor-save"
+    editor_tmp.write_bytes(b"editor changes\n")
+    request = _request(edits=(("package/existing.py", "update_region", b"after\n", before),))
+
+    monkeypatch.setattr(
+        publication,
+        "_call_linux_renameat2",
+        lambda _sfd, _sn, _dfd, dn: (_ for _ in ()).throw(
+            OSError(errno.EINVAL, os.strerror(errno.EINVAL), dn)
+        ),
+    )
+
+    real_link = publication.os.link
+    real_rename = publication.os.rename
+    linked_sources: list[object] = []
+    raced = False
+
+    def spy_link(src: object, dst: object, **kwargs: object) -> None:
+        linked_sources.append((src, dst))
+        real_link(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    def race_backup_rename(src: object, dst: object, **kwargs: object) -> None:
+        nonlocal raced
+        if not raced and src == target.name:
+            raced = True
+            if race_timing == "before_backup_rename":
+                os.replace(editor_tmp, target)
+                real_rename(src, dst, **kwargs)  # type: ignore[arg-type]
+            else:
+                real_rename(src, dst, **kwargs)  # type: ignore[arg-type]
+                os.replace(editor_tmp, target)
+            return
+        real_rename(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(publication.os, "link", spy_link)
+    monkeypatch.setattr(publication.os, "rename", race_backup_rename)
+
+    with pytest.raises(GeneratorTransactionError):
+        apply_generator_transaction(root, request)
+
+    assert raced
+    # Backup of the user file must never go through link+unlink.
+    assert not any(src == target.name for src, _dst in linked_sources)
+    assert target.read_bytes() == b"editor changes\n"
+    with pytest.raises(GeneratorTransactionError):
+        recover_generator_transaction(root)
+    assert target.read_bytes() == b"editor changes\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+def test_generator_hardlink_probe_unlink_failure_aborts_before_backup_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu.cli import _guarded_tree_publication as publication
+
+    root = tmp_path / "project"
+    root.mkdir()
+    package = root / "package"
+    package.mkdir()
+    target = package / "existing.py"
+    target.write_bytes(b"before\n")
+    request = _request(edits=(("package/existing.py", "update_region", b"after\n", b"before\n"),))
+
+    monkeypatch.setattr(
+        publication,
+        "_call_linux_renameat2",
+        lambda _sfd, _sn, _dfd, dn: (_ for _ in ()).throw(
+            OSError(errno.EINVAL, os.strerror(errno.EINVAL), dn)
+        ),
+    )
+
+    real_unlink = publication.os.unlink
+    failed_once = False
+
+    def fail_probe_unlink(path: object, **kwargs: object) -> None:
+        nonlocal failed_once
+        if not failed_once and path == "0000" and kwargs.get("dir_fd") is not None:
+            failed_once = True
+            raise OSError(errno.EIO, os.strerror(errno.EIO), "0000")
+        real_unlink(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(publication.os, "unlink", fail_probe_unlink)
+
+    with pytest.raises(OSError) as exc_info:
+        apply_generator_transaction(root, request)
+
+    assert failed_once
+    assert exc_info.value.errno == errno.EIO
+    assert target.read_bytes() == b"before\n"
+    assert recover_generator_transaction(root) is False
+    assert target.read_bytes() == b"before\n"

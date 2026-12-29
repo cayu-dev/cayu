@@ -37,6 +37,8 @@ from cayu.cli._guarded_tree_publication import (
     DestinationPolicy,
     GuardedTreePublicationError,
     GuardedTreeStage,
+    _tag_filesystem_operation,
+    filesystem_operation_name,
     publish_guarded_tree,
 )
 from cayu.cli._identity import identity_markdown
@@ -91,14 +93,64 @@ class _ScaffoldCodingPreflightError(_ScaffoldCommandError):
     """Coding dependencies failed before stage population began."""
 
 
+_SCAFFOLD_OTHER_FILESYSTEM_HINT = (
+    "Generate the project in a directory on another filesystem, such as /tmp, and move it here."
+)
+
+
+def _scaffold_publication_directory(target: Path) -> Path:
+    parent = target.parent
+    if parent.is_absolute():
+        return parent
+    try:
+        return parent.resolve()
+    except OSError:
+        return parent
+
+
+def _first_os_error_cause(error: BaseException) -> OSError | None:
+    seen: set[int] = set()
+    current: BaseException | None = error.__cause__
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError):
+            return current
+        current = current.__cause__
+    return None
+
+
+def _scaffold_publication_os_error_message(error: OSError, *, target: Path) -> str:
+    operation = filesystem_operation_name(error) or "filesystem publication"
+    directory = _scaffold_publication_directory(target)
+    return (
+        f"could not publish scaffold in {directory}: "
+        f"{operation} failed ({_scaffold_error_message(error)}). "
+        f"{_SCAFFOLD_OTHER_FILESYSTEM_HINT}"
+    )
+
+
 def _translated_scaffold_publication_error(
     error: GuardedTreePublicationError,
+    *,
+    target: Path | None = None,
 ) -> _ScaffoldCommandError:
     """Retain bounded shared-owner diagnostics at the scaffold boundary."""
 
     message = str(error)
     if error.paths:
         message += "; affected paths: " + ", ".join(repr(path) for path in error.paths)
+    if target is not None and error.code in {
+        "stable_identity_unavailable",
+        "no_replace_unavailable",
+        "parent_inspection_failed",
+    }:
+        cause = _first_os_error_cause(error)
+        directory = _scaffold_publication_directory(target)
+        operation = (filesystem_operation_name(cause) if cause is not None else None) or error.code
+        reason = message if cause is None else f"{message}; system error: {cause}"
+        message = (
+            f"in {directory}: {operation} failed ({reason}). {_SCAFFOLD_OTHER_FILESYSTEM_HINT}"
+        )
     translated = _ScaffoldCommandError(message)
     for note in getattr(error, "__notes__", ()):
         translated.add_note(note)
@@ -3841,7 +3893,11 @@ def _publish_new_project(
     plan: ApplicationPlan,
     target_not_empty: bool = False,
 ) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _tag_filesystem_operation(exc, "mkdir")
+        raise
     _require_safe_scaffold_parent(target.parent)
     try:
         request_digest = _scaffold_publication_request_digest(
@@ -3872,7 +3928,7 @@ def _publish_new_project(
                 in {"publication_request_conflict", "unsafe_tree_entry", "unsupported_tree_entry"}
             ):
                 raise _ScaffoldTargetNotEmpty from None
-            raise _translated_scaffold_publication_error(error) from error
+            raise _translated_scaffold_publication_error(error, target=target) from error
         raise
 
 
@@ -4159,7 +4215,13 @@ def run_new(args: argparse.Namespace) -> int:
             message=f"{target} already exists and is not empty",
             as_json=args.json,
         )
-    except (_ScaffoldCommandError, OSError, ValueError) as exc:
+    except OSError as exc:
+        return _new_error(
+            code="SCAFFOLD_PUBLICATION_FAILED",
+            message=_scaffold_publication_os_error_message(exc, target=target),
+            as_json=args.json,
+        )
+    except (_ScaffoldCommandError, ValueError) as exc:
         return _new_error(
             code="SCAFFOLD_PUBLICATION_FAILED",
             message=f"could not publish scaffold: {_scaffold_error_message(exc)}",

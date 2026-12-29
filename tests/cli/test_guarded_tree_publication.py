@@ -5072,3 +5072,518 @@ def test_guarded_tree_recovery_classifies_invalid_unicode_cleanup_metadata(
     assert journal.is_file()
     assert manifest.is_file()
     assert (destination / "value.txt").read_text(encoding="utf-8") == "new\n"
+
+
+_NOREPLACE_REFUSED_ERRNOS = (
+    pytest.param(errno.EINVAL, id="EINVAL"),
+    pytest.param(errno.ENOSYS, id="ENOSYS"),
+    pytest.param(errno.ENOTSUP, id="ENOTSUP"),
+    pytest.param(errno.EOPNOTSUPP, id="EOPNOTSUPP"),
+)
+_HARDLINK_REFUSED_ERRNOS = (
+    pytest.param(errno.EPERM, id="EPERM"),
+    pytest.param(errno.EOPNOTSUPP, id="EOPNOTSUPP"),
+    pytest.param(errno.ENOSYS, id="ENOSYS"),
+)
+
+
+def _install_refused_renameat2(
+    monkeypatch: pytest.MonkeyPatch,
+    refused_errno: int,
+) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+
+    def refuse(
+        _source_fd: int,
+        source_name: str,
+        _destination_fd: int,
+        destination_name: str,
+    ) -> None:
+        calls.append((source_name, destination_name))
+        raise publication._tag_filesystem_operation(
+            OSError(refused_errno, os.strerror(refused_errno), destination_name),
+            "renameat2",
+        )
+
+    monkeypatch.setattr(publication, "_call_linux_renameat2", refuse)
+    return calls
+
+
+def _run_crashing_publication_without_noreplace(
+    destination: Path,
+    *,
+    phase: str,
+    exit_code: int,
+    refused_errno: int = errno.EINVAL,
+    policy: str = "absent_or_empty",
+) -> None:
+    script = textwrap.dedent(
+        f"""
+        import os
+        from pathlib import Path
+        from cayu.cli import _guarded_tree_publication as publication
+        from cayu.cli._guarded_tree_publication import DestinationPolicy, publish_guarded_tree
+
+        destination = Path({str(destination)!r})
+        def refuse(_src_fd, _src_name, _dst_fd, dst_name):
+            raise publication._tag_filesystem_operation(
+                OSError({refused_errno!r}, os.strerror({refused_errno!r}), dst_name),
+                "renameat2",
+            )
+        publication._call_linux_renameat2 = refuse
+        def populate(staging):
+            staging.write_text('value.txt', 'new\\n')
+        def fault(current):
+            if current == {phase!r}:
+                os._exit({exit_code})
+        publication._publication_fault = fault
+        publish_guarded_tree(
+            destination,
+            consumer='test',
+            request_digest={_REQUEST_DIGEST!r},
+            policy=DestinationPolicy({policy!r}),
+            populate=populate,
+        )
+        """
+    )
+    repository_root = Path(__file__).resolve().parents[2]
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repository_root,
+        env={**os.environ, "PYTHONPATH": str(repository_root / "src")},
+        check=False,
+    )
+    assert completed.returncode == exit_code
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("refused_errno", _NOREPLACE_REFUSED_ERRNOS)
+@pytest.mark.parametrize("target_state", ("absent", "empty"))
+def test_cayu_new_succeeds_when_renameat2_is_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    refused_errno: int,
+    target_state: str,
+) -> None:
+    from cayu.cli import main
+
+    target = tmp_path / "demo"
+    if target_state == "empty":
+        target.mkdir()
+    calls = _install_refused_renameat2(monkeypatch, refused_errno)
+
+    exit_code = main(["new", "demo", "--dir", str(tmp_path), "--json"])
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "created"
+    assert calls
+    assert (target / "pyproject.toml").is_file()
+    assert (target / "app.py").is_file()
+    assert _owned_paths(tmp_path) == []
+    assert _pending_journal_paths(target) == ()
+    assert not _active_journal_path(target).exists()
+    assert _receipt_path(target).is_file()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("link_errno", _HARDLINK_REFUSED_ERRNOS)
+@pytest.mark.parametrize("target_state", ("absent", "empty"))
+def test_cayu_new_succeeds_when_renameat2_and_link_are_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    link_errno: int,
+    target_state: str,
+) -> None:
+    from cayu.cli import main
+
+    target = tmp_path / "demo"
+    if target_state == "empty":
+        target.mkdir()
+    rename_calls = _install_refused_renameat2(monkeypatch, errno.EINVAL)
+    link_calls: list[tuple[object, object]] = []
+
+    def refuse_link(src: object, dst: object, **_kwargs: object) -> None:
+        link_calls.append((src, dst))
+        raise OSError(link_errno, os.strerror(link_errno), str(dst))
+
+    monkeypatch.setattr(publication.os, "link", refuse_link)
+
+    exit_code = main(["new", "demo", "--dir", str(tmp_path), "--json"])
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "created"
+    assert rename_calls
+    assert link_calls
+    assert (target / "pyproject.toml").is_file()
+    assert (target / "app.py").is_file()
+    assert _owned_paths(tmp_path) == []
+    assert _pending_journal_paths(target) == ()
+    assert _receipt_path(target).is_file()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("link_errno", _HARDLINK_REFUSED_ERRNOS)
+def test_noreplace_fallback_refuses_plain_rename_for_non_metadata_regular_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_errno: int,
+) -> None:
+    source = tmp_path / "staged.txt"
+    source.write_text("new\n", encoding="utf-8")
+    _install_refused_renameat2(monkeypatch, errno.EINVAL)
+    monkeypatch.setattr(
+        publication.os,
+        "link",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError(link_errno, os.strerror(link_errno), "user-target.txt")
+        ),
+    )
+
+    expected_parent = publication._capture_parent(tmp_path)
+    with (
+        publication._pinned_parent(tmp_path, expected=expected_parent) as parent,
+        pytest.raises(OSError) as exc_info,
+    ):
+        publication._rename_name_no_replace(parent, source.name, "user-target.txt")
+
+    assert exc_info.value.errno == link_errno
+    assert publication.filesystem_operation_name(exc_info.value) == "link"
+    assert source.read_text(encoding="utf-8") == "new\n"
+    assert not (tmp_path / "user-target.txt").exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("refused_errno", _NOREPLACE_REFUSED_ERRNOS)
+@pytest.mark.parametrize("existing_kind", ("file", "filled_directory"))
+def test_noreplace_fallback_never_replaces_existing_file_or_filled_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refused_errno: int,
+    existing_kind: str,
+) -> None:
+    _install_refused_renameat2(monkeypatch, refused_errno)
+    expected_parent = publication._capture_parent(tmp_path)
+
+    # Existing destination present before the absence check.
+    staged_dir = tmp_path / "staged-dir"
+    staged_dir.mkdir()
+    (staged_dir / "new.txt").write_text("new\n", encoding="utf-8")
+    staged_file = tmp_path / "staged-file"
+    staged_file.write_text("new\n", encoding="utf-8")
+    target = tmp_path / "existing-target"
+    if existing_kind == "file":
+        target.write_text("keep\n", encoding="utf-8")
+    else:
+        target.mkdir()
+        (target / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+    with publication._pinned_parent(tmp_path, expected=expected_parent) as parent:
+        for source_name in (staged_dir.name, staged_file.name):
+            with pytest.raises(FileExistsError):
+                publication._rename_entries_no_replace(
+                    source_parent_descriptor=parent.descriptor,
+                    source_parent_path=parent.path,
+                    source_name=source_name,
+                    destination_parent_descriptor=parent.descriptor,
+                    destination_parent_path=parent.path,
+                    destination_name=target.name,
+                )
+
+    if existing_kind == "file":
+        assert target.read_text(encoding="utf-8") == "keep\n"
+    else:
+        assert (target / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+    assert (staged_dir / "new.txt").read_text(encoding="utf-8") == "new\n"
+    assert staged_file.read_text(encoding="utf-8") == "new\n"
+
+    # Destination appears concurrently between the absence check and os.rename.
+    raced_target = tmp_path / "raced-target"
+    real_rename = publication.os.rename
+    created = False
+
+    def race_before_rename(src: object, dst: object, **kwargs: object) -> None:
+        nonlocal created
+        if not created and dst == raced_target.name:
+            created = True
+            if existing_kind == "file":
+                raced_target.write_text("raced-keep\n", encoding="utf-8")
+            else:
+                raced_target.mkdir()
+                (raced_target / "keep.txt").write_text("raced-keep\n", encoding="utf-8")
+        real_rename(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(publication.os, "rename", race_before_rename)
+    with pytest.raises(OSError) as exc_info:
+        publish_guarded_tree(
+            raced_target,
+            consumer="test",
+            request_digest=_REQUEST_DIGEST,
+            policy=DestinationPolicy.ABSENT_OR_EMPTY,
+            populate=_populate,
+        )
+
+    assert created
+    assert exc_info.value.errno in {errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST}
+    if existing_kind == "file":
+        assert raced_target.read_text(encoding="utf-8") == "raced-keep\n"
+    else:
+        assert (raced_target / "keep.txt").read_text(encoding="utf-8") == "raced-keep\n"
+        assert not (raced_target / "nested").exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize(
+    ("phase", "expected_outcome"),
+    [
+        ("stage_created", "rolled_back"),
+        ("stage_synced", "rolled_back"),
+        ("commit_intent_synced", "rolled_back"),
+        ("original_backed_up", "rolled_back"),
+        ("tree_renamed", "published"),
+        ("published", "published"),
+        ("cleanup_owned", "published"),
+        ("cleanup_sealed", "published"),
+        ("settled", "published"),
+    ],
+)
+def test_guarded_tree_recovers_after_process_death_at_every_phase_when_renameat2_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    expected_outcome: str,
+) -> None:
+    destination = tmp_path / "published"
+    destination.mkdir()
+    _run_crashing_publication_without_noreplace(
+        destination,
+        phase=phase,
+        exit_code=73,
+    )
+    calls = _install_refused_renameat2(monkeypatch, errno.EINVAL)
+
+    assert recover_guarded_tree(destination) == expected_outcome
+
+    if expected_outcome == "published":
+        assert (destination / "value.txt").read_text(encoding="utf-8") == "new\n"
+        assert _receipt_path(destination).is_file()
+        assert not _active_journal_path(destination).exists()
+        assert calls
+    else:
+        assert destination.is_dir()
+        assert list(destination.iterdir()) == []
+        assert not _journal_path(destination).exists()
+    assert _owned_paths(tmp_path) == []
+    assert _pending_journal_paths(destination) == ()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize(
+    ("phase", "policy", "expected_outcome"),
+    [
+        ("journal_temp_linked", "absent_or_empty", "rolled_back"),
+        ("cleanup_manifest_temp_linked", "replace_directory", "published"),
+        ("receipt_linked", "absent_or_empty", "published"),
+    ],
+)
+def test_guarded_tree_recovers_after_crash_between_link_and_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    policy: str,
+    expected_outcome: str,
+) -> None:
+    destination = tmp_path / "published"
+    destination.mkdir()
+    if policy == "replace_directory":
+        (destination / "old.txt").write_text("old\n", encoding="utf-8")
+    _run_crashing_publication_without_noreplace(
+        destination,
+        phase=phase,
+        exit_code=74,
+        policy=policy,
+    )
+
+    if phase == "journal_temp_linked":
+        active = _active_journal_path(destination)
+        pending = _pending_journal_paths(destination)
+        assert active.is_file()
+        assert len(pending) == 1
+        assert os.path.samestat(
+            active.stat(follow_symlinks=False),
+            pending[0].stat(follow_symlinks=False),
+        )
+    elif phase == "cleanup_manifest_temp_linked":
+        manifests = list(tmp_path.glob(".cayu-tree-authority-*.json"))
+        pending_manifests = list(tmp_path.glob(".cayu-tree-authority-*.json.pending-*"))
+        assert len(manifests) == 1
+        assert len(pending_manifests) == 1
+        assert os.path.samestat(
+            manifests[0].stat(follow_symlinks=False),
+            pending_manifests[0].stat(follow_symlinks=False),
+        )
+    else:
+        active = _active_journal_path(destination)
+        receipt = _receipt_path(destination)
+        assert active.is_file()
+        assert receipt.is_file()
+        assert os.path.samestat(
+            active.stat(follow_symlinks=False),
+            receipt.stat(follow_symlinks=False),
+        )
+
+    _install_refused_renameat2(monkeypatch, errno.EINVAL)
+    assert recover_guarded_tree(destination) == expected_outcome
+
+    assert _owned_paths(tmp_path) == []
+    assert _pending_journal_paths(destination) == ()
+    assert not list(tmp_path.glob(".cayu-tree-authority-*"))
+    if expected_outcome == "published":
+        assert (destination / "value.txt").read_text(encoding="utf-8") == "new\n"
+        assert _receipt_path(destination).is_file()
+        assert not _active_journal_path(destination).exists()
+    else:
+        assert destination.is_dir()
+        assert list(destination.iterdir()) == []
+        assert not _active_journal_path(destination).exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+def test_cayu_new_recovers_after_crash_between_journal_link_and_unlink(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu.cli import main
+
+    destination = tmp_path / "demo"
+    destination.mkdir()
+    _run_crashing_publication_without_noreplace(
+        destination,
+        phase="journal_temp_linked",
+        exit_code=74,
+    )
+    assert len(_pending_journal_paths(destination)) == 1
+    assert _active_journal_path(destination).is_file()
+
+    _install_refused_renameat2(monkeypatch, errno.EINVAL)
+    exit_code = main(["new", "demo", "--dir", str(tmp_path), "--json"])
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "created"
+    assert (destination / "pyproject.toml").is_file()
+    assert _pending_journal_paths(destination) == ()
+    assert not _active_journal_path(destination).exists()
+    assert _receipt_path(destination).is_file()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+def test_guarded_tree_rejects_mismatched_pending_journal_alongside_active_journal(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "published"
+    destination.mkdir()
+    _run_crashing_publication(destination, phase="stage_synced", exit_code=75)
+    active = _active_journal_path(destination)
+    content = active.read_bytes()
+    stray = active.with_name(publication._pending_metadata_name(active.name, content))
+    stray.write_bytes(content)
+    stray.chmod(0o600)
+    stray_stat = stray.stat(follow_symlinks=False)
+
+    with pytest.raises(GuardedTreePublicationError) as exc_info:
+        recover_guarded_tree(destination)
+
+    assert exc_info.value.code == "invalid_publication_journal"
+    assert os.path.samestat(stray_stat, stray.stat(follow_symlinks=False))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
+@pytest.mark.parametrize("target_state", ("absent", "empty"))
+@pytest.mark.parametrize("failure_mode", ("renameat2_eacces", "fsync_eio"))
+def test_cayu_new_reports_clear_error_when_publication_os_error_has_no_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    target_state: str,
+    failure_mode: str,
+) -> None:
+    from cayu.cli import main
+
+    target = tmp_path / "demo"
+    if target_state == "empty":
+        target.mkdir()
+
+    if failure_mode == "renameat2_eacces":
+        _install_refused_renameat2(monkeypatch, errno.EACCES)
+        expected_operation = "renameat2"
+        expected_reason = os.strerror(errno.EACCES)
+    else:
+        monkeypatch.setattr(
+            publication.os,
+            "fsync",
+            lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, os.strerror(errno.EIO))),
+        )
+        expected_operation = "fsync"
+        expected_reason = os.strerror(errno.EIO)
+
+    exit_code = main(["new", "demo", "--dir", str(tmp_path), "--json"])
+
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "SCAFFOLD_PUBLICATION_FAILED"
+    message = payload["error"]["message"]
+    assert expected_operation in message
+    assert str(tmp_path) in message
+    assert expected_reason in message
+    assert (
+        "Generate the project in a directory on another filesystem, such as /tmp, and move it here."
+    ) in message
+    if target_state == "absent":
+        assert not target.exists()
+    else:
+        assert target.is_dir()
+        assert list(target.iterdir()) == []
+    assert _owned_paths(tmp_path) == []
+    assert not list(tmp_path.glob(".cayu-tree-publication-*"))
+
+
+def test_cayu_new_preserves_stable_identity_reason_with_ioctl_cause(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu.cli import main, scaffold
+
+    def fail_identity(*_args: object, **_kwargs: object) -> object:
+        ioctl_error = OSError(errno.ENOTTY, os.strerror(errno.ENOTTY))
+        generation_error = GuardedTreePublicationError(
+            "stable_identity_unavailable",
+            "the Linux filesystem does not expose an object generation",
+        )
+        generation_error.__cause__ = ioctl_error
+        raise GuardedTreePublicationError(
+            "stable_identity_unavailable",
+            "Linux fallback identity requires a persistent user xattr",
+            paths=("demo",),
+        ) from generation_error
+
+    monkeypatch.setattr(scaffold, "publish_guarded_tree", fail_identity)
+
+    exit_code = main(["new", "demo", "--dir", str(tmp_path), "--json"])
+
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "SCAFFOLD_PUBLICATION_FAILED"
+    message = payload["error"]["message"]
+    assert "Linux fallback identity requires a persistent user xattr" in message
+    assert "affected paths: 'demo'" in message
+    assert os.strerror(errno.ENOTTY) in message
+    assert str(tmp_path) in message
+    assert (
+        "Generate the project in a directory on another filesystem, such as /tmp, and move it here."
+    ) in message
+    assert not (tmp_path / "demo").exists()
