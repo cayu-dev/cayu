@@ -20,6 +20,11 @@ from tests.core.knowledge_maintenance_conformance import (
     maintenance_proposal,
 )
 from tests.core.test_knowledge_reader_sessions import _Database
+from tests.core.work_context_store_conformance import (
+    _delivery_processor,
+    _stageable_delivery,
+    context,
+)
 
 from cayu.events import Event, EventType
 from cayu.knowledge._erasure_view import knowledge_erasure_view
@@ -46,14 +51,23 @@ from cayu.knowledge.records import (
 from cayu.knowledge.relations import KnowledgeRelation, KnowledgeRelationKind
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.knowledge.usage import KnowledgeShown, knowledge_lookup_payload
+from cayu.memory import AgentRecallProcessingRequest, RecallSituation
 from cayu.messages import Message
 from cayu.notices import InMemoryNoticeStore
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import RunRequest, bind_knowledge_maintenance
-from cayu.storage import InMemoryKnowledgeStore, SQLiteKnowledgeStore
+from cayu.storage import (
+    InMemoryKnowledgeStore,
+    SQLiteAgentWorkContextStore,
+    SQLiteKnowledgeStore,
+)
 from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.storage.notices_sqlite import SQLiteNoticeStore
+from cayu.work_context import (
+    DEFAULT_AGENT_RECALL_CHECKPOINT_STREAM_ID,
+    InMemoryAgentWorkContextStore,
+)
 
 pytestmark = pytest.mark.store_semantics
 
@@ -77,7 +91,7 @@ _OWNER = (
 
 
 class _Stores:
-    """The three stores of one application, in one database."""
+    """The four stores of one application, in one database."""
 
     def __init__(self, name: str, tmp_path, request) -> None:
         self.name = name
@@ -88,21 +102,25 @@ class _Stores:
             self.knowledge: Any = InMemoryKnowledgeStore(access_scope=_ALL)
             self.sessions: Any = InMemorySessionStore()
             self.notices: Any = InMemoryNoticeStore()
+            self.work_contexts: Any = InMemoryAgentWorkContextStore()
             return
         self.sessions = await self.database.open()
         if self.name == "sqlite":
             self.knowledge = SQLiteKnowledgeStore(self.database.path, access_scope=_ALL)
             self.notices = SQLiteNoticeStore(self.database.path)
+            self.work_contexts = SQLiteAgentWorkContextStore(self.database.path)
             return
         from cayu.storage.knowledge_postgres import PostgresKnowledgeStore
         from cayu.storage.notices_postgres import PostgresNoticeStore
+        from cayu.storage.work_context_postgres import PostgresAgentWorkContextStore
 
         self.knowledge = PostgresKnowledgeStore(self.database.dsn, access_scope=_ALL)
         self.notices = PostgresNoticeStore(self.database.dsn)
+        self.work_contexts = PostgresAgentWorkContextStore(self.database.dsn)
 
     async def close(self) -> None:
         if self.database is not None:
-            for store in (self.knowledge, self.notices, self.sessions):
+            for store in (self.knowledge, self.notices, self.work_contexts, self.sessions):
                 await store.close()
 
     async def holders(self) -> dict[str, set[str]]:
@@ -110,7 +128,7 @@ class _Stores:
 
         found: dict[str, set[str]] = {}
         if self.database is None:
-            for store in (self.knowledge, self.sessions, self.notices):
+            for store in (self.knowledge, self.sessions, self.notices, self.work_contexts):
                 for where, owners in _held(store, type(store).__name__):
                     found.setdefault(where, set()).add(owners)
             return found
@@ -335,6 +353,7 @@ async def _fill(stores: _Stores) -> None:
             store_id=await knowledge.read_store_identity(),
         )
 
+    await _stage_recall(stores)
     named = {"entry_id": _NOTE, "revision": ref.revision}
     for session_id in (*sorted(_SOURCES), "read-it", "was-refused-it"):
         await _session(stores, session_id)
@@ -347,12 +366,49 @@ async def _fill(stores: _Stores) -> None:
     await _session(stores, "fork-of-writer", parent="wrote-it")
 
 
+async def _stage_recall(stores: _Stores) -> None:
+    """Recall that an agent is to be handed: the text and whatever else matched."""
+
+    work = context(revision=1, operation_id="context")
+    await stores.work_contexts.publish_work_context(work, expected_revision=None)
+    now = datetime.now(UTC)
+    # Recall reads with the agent's own scope, which these stores, opened to see all, refuse.
+    scope = KnowledgeAccessScope.for_namespace(_SPACE)
+    seen = InMemoryKnowledgeStore(access_scope=scope)
+    await seen.create_entry(*_entry(_NOTE))
+    result = await _delivery_processor(seen).process(
+        AgentRecallProcessingRequest(
+            agent_id="agent",
+            work_context=work,
+            situation=RecallSituation(
+                query=_WORD,
+                knowledge_access_scope=scope,
+                knowledge_namespace=_SPACE,
+                current_time=now,
+            ),
+            checkpoint_stream_id=DEFAULT_AGENT_RECALL_CHECKPOINT_STREAM_ID,
+            processing_id="recall",
+            operation_id="recall",
+            updated_by="runtime",
+            updated_at=now,
+        )
+    )
+    await stores.work_contexts.stage_recall_delivery(
+        _stageable_delivery(
+            result, delivery_id="delivery", expected_checkpoint_revision=None, staged_at=now
+        )
+    )
+    (found,) = await stores.work_contexts.read_recall_deliveries_with_entry(_NOTE)
+    assert _WORD in repr(await stores.work_contexts.load_recall_delivery(found.delivery_id))
+
+
 async def _view(stores: _Stores) -> dict[str, Any]:
     return await knowledge_erasure_view(
         stores.knowledge,
         _NOTE,
         notices=stores.notices,
         sessions=stores.sessions,
+        work_contexts=stores.work_contexts,
         access_scope=_ALL,
         redact=lambda value: value,
     )
@@ -388,6 +444,7 @@ def test_every_place_that_keeps_the_text_is_erased_or_named(stores, state) -> No
                 expected_revision=view["revision"],
                 expected_sha256=view["sha256"],
                 notices=stores.notices,
+                work_contexts=stores.work_contexts,
                 access_scope=_ALL,
                 every_status=True,
             )
@@ -400,6 +457,8 @@ def test_every_place_that_keeps_the_text_is_erased_or_named(stores, state) -> No
     removes, leaves = view["removes"], view["leaves"]
     assert view["erased"] is gone and removes["flags"] == 1
     assert (removes["activation_receipts"] > 0) is (state != "half-erased")
+    deliveries = after["removes"].pop("recall_deliveries")
+    assert removes["recall_deliveries"]["waiting"] == 1 and not any(deliveries.values())
     assert after["erased"] and not any(after["removes"].values())
     readers = {"read-it", "rechecked-it", "merged-it", "fork-of-reader", "fork-of-fork"}
     assert set(leaves["reader_sessions"]) == readers | (set() if gone else {"fork-of-writer"})

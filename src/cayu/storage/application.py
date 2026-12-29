@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from cayu.tasks.progress import TaskProgressStore
     from cayu.tasks.steps import TaskStepStore
     from cayu.tasks.store import TaskStore
+    from cayu.work_context import AgentWorkContextStore
 
 
 class ApplicationStores:
@@ -50,7 +51,8 @@ class ApplicationStores:
     ``budget_ledger`` and ``event_watcher_store`` are recorded beside
     ``session_store``: a ``CayuApp`` built on that session store without its own
     ``budget_ledger`` or ``event_watcher_store`` uses them.
-    ``notice_store`` is recorded the same way, for an app without its own ``notice_store``.
+    ``notice_store`` and ``work_context_store`` are recorded the same way, for an app without
+    its own.
     ``task_step_store`` is recorded beside ``task_store``: a ``CayuApp`` built on that
     task store without its own ``task_step_store`` uses it. ``task_progress_store`` is
     recorded the same way.
@@ -81,6 +83,7 @@ class ApplicationStores:
         "_task_step_store",
         "_task_store",
         "_tool_authorization_grant_store",
+        "_work_context_store",
     )
 
     def __init__(
@@ -96,6 +99,7 @@ class ApplicationStores:
         budget_ledger: BudgetLedger | None = None,
         event_watcher_store: EventWatcherStore | None = None,
         notice_store: NoticeStore | None = None,
+        work_context_store: AgentWorkContextStore | None = None,
         task_step_store: TaskStepStore | None = None,
         task_progress_store: TaskProgressStore | None = None,
         pool: Any | None = None,
@@ -116,6 +120,10 @@ class ApplicationStores:
             from cayu._store_notices import attach_session_store_notice_store
 
             attach_session_store_notice_store(session_store, notice_store)
+        if work_context_store is not None:
+            from cayu._store_work_contexts import attach_session_store_work_context_store
+
+            attach_session_store_work_context_store(session_store, work_context_store)
         if task_step_store is not None:
             from cayu._store_task_steps import attach_task_store_step_store
 
@@ -134,6 +142,7 @@ class ApplicationStores:
         self._budget_ledger = budget_ledger
         self._event_watcher_store = event_watcher_store
         self._notice_store = notice_store
+        self._work_context_store = work_context_store
         self._task_step_store = task_step_store
         self._task_progress_store = task_progress_store
         self._pool = pool
@@ -161,6 +170,7 @@ class ApplicationStores:
             f"budget_ledger={self._budget_ledger is not None!r}, "
             f"event_watchers={self._event_watcher_store is not None!r}, "
             f"notices={self._notice_store is not None!r}, "
+            f"work_contexts={self._work_context_store is not None!r}, "
             f"task_steps={self._task_step_store is not None!r}, "
             f"task_progress={self._task_progress_store is not None!r}, "
             f"pool_max_size={self._pool_max_size!r})"
@@ -263,6 +273,12 @@ class ApplicationStores:
         return self._notice_store
 
     @property
+    def work_context_store(self) -> AgentWorkContextStore | None:
+        """The store of agents' work contexts and staged recall in the same database, when built."""
+
+        return self._work_context_store
+
+    @property
     def task_step_store(self) -> TaskStepStore | None:
         """The saved step results of the task store's tasks, in the same database, when built."""
 
@@ -322,6 +338,7 @@ class ApplicationStores:
             self._budget_ledger,
             self._event_watcher_store,
             self._notice_store,
+            self._work_context_store,
             self._task_step_store,
             self._task_progress_store,
             self._knowledge_store,
@@ -365,6 +382,7 @@ def open_application_stores(
     budget_ledger: bool = True,
     event_watchers: bool = True,
     notices: bool = True,
+    work_contexts: bool = True,
     task_steps: bool = True,
     task_progress: bool = False,
     public_authority_alias_codec: PublicAuthorityAliasCodec | None = None,
@@ -429,6 +447,12 @@ def open_application_stores(
     builds none. Diagnostic inspection never builds one. Nothing connects to
     PostgreSQL during construction.
 
+    ``work_contexts=True`` (the default) adds the store of agents' work contexts and staged
+    recall the same way: a ``SQLiteAgentWorkContextStore`` or a
+    ``PostgresAgentWorkContextStore``. A ``CayuApp`` built on this session store without its
+    own ``work_context_store`` uses it to erase the recall that repeats an erased knowledge
+    entry. ``work_contexts=False`` and diagnostic inspection build none.
+
     ``task_steps=True`` (the default) adds a task step store beside the task store: a
     ``SQLiteTaskStepStore`` in the same SQLite file, or a ``PostgresTaskStepStore`` on
     the shared pool. A ``CayuApp`` built on this task store without its own
@@ -458,6 +482,8 @@ def open_application_stores(
         raise TypeError("event_watchers must be a bool.")
     if type(notices) is not bool:
         raise TypeError("notices must be a bool.")
+    if type(work_contexts) is not bool:
+        raise TypeError("work_contexts must be a bool.")
     if type(task_steps) is not bool:
         raise TypeError("task_steps must be a bool.")
     if type(task_progress) is not bool:
@@ -476,6 +502,7 @@ def open_application_stores(
             budget_ledger=budget_ledger,
             event_watchers=event_watchers,
             notices=notices,
+            work_contexts=work_contexts,
             task_steps=tasks and task_steps,
             task_progress=tasks and task_progress,
             public_authority_alias_codec=public_authority_alias_codec,
@@ -508,6 +535,7 @@ def open_application_stores(
         budget_ledger=budget_ledger,
         event_watchers=event_watchers,
         notices=notices,
+        work_contexts=work_contexts,
         task_steps=tasks and task_steps,
         task_progress=tasks and task_progress,
         public_authority_alias_codec=public_authority_alias_codec,
@@ -526,6 +554,7 @@ def _open_sqlite_stores(
     budget_ledger: bool,
     event_watchers: bool,
     notices: bool,
+    work_contexts: bool,
     task_steps: bool,
     task_progress: bool,
     public_authority_alias_codec: PublicAuthorityAliasCodec | None,
@@ -566,6 +595,7 @@ def _open_sqlite_stores(
     ledger = None
     watcher_store = None
     notice_store = None
+    work_context_store = None
     step_store = None
     progress_store = None
     # Diagnostic inspection is read-only: it never reserves budget, claims events or
@@ -583,6 +613,10 @@ def _open_sqlite_stores(
             from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
             notice_store = SQLiteNoticeStore(path)
+        if work_contexts:
+            from cayu.storage.work_context_sqlite import SQLiteAgentWorkContextStore
+
+            work_context_store = SQLiteAgentWorkContextStore(path)
         if task_steps:
             from cayu.storage.task_steps_sqlite import SQLiteTaskStepStore
 
@@ -602,6 +636,7 @@ def _open_sqlite_stores(
         budget_ledger=ledger,
         event_watcher_store=watcher_store,
         notice_store=notice_store,
+        work_context_store=work_context_store,
         task_step_store=step_store,
         task_progress_store=progress_store,
     )
@@ -625,6 +660,7 @@ def _open_postgres_stores(
     budget_ledger: bool,
     event_watchers: bool,
     notices: bool,
+    work_contexts: bool,
     task_steps: bool,
     task_progress: bool,
     public_authority_alias_codec: PublicAuthorityAliasCodec | None,
@@ -641,6 +677,7 @@ def _open_postgres_stores(
         from cayu.storage.task_progress_postgres import PostgresTaskProgressStore
         from cayu.storage.task_steps_postgres import PostgresTaskStepStore
         from cayu.storage.tasks_postgres import PostgresTaskStore
+        from cayu.storage.work_context_postgres import PostgresAgentWorkContextStore
     except ModuleNotFoundError as exc:
         if (exc.name or "").partition(".")[0] not in {"psycopg", "psycopg_pool"}:
             raise
@@ -775,6 +812,11 @@ def _open_postgres_stores(
         ),
         notice_store=(
             PostgresNoticeStore(pool=pool, schema_mode=SchemaMode.VALIDATE) if notices else None
+        ),
+        work_context_store=(
+            PostgresAgentWorkContextStore(pool=pool, schema_mode=SchemaMode.VALIDATE)
+            if work_contexts
+            else None
         ),
         task_step_store=(
             PostgresTaskStepStore(pool=pool, schema_mode=SchemaMode.VALIDATE)

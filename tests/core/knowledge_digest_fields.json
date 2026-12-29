@@ -280,6 +280,11 @@
     "valid_until?",
     "last_confirmed_at?"
   ],
+  "KnowledgeErasureDeliveries": [
+    "acknowledged",
+    "waiting",
+    "waiting_with_other_entries"
+  ],
   "KnowledgeErasureFootprint": [
     "entry",
     "removal_sequence",
@@ -300,6 +305,7 @@
     "sha256",
     "footprint",
     "flags",
+    "deliveries?",
     "proposals",
     "erased_proposals",
     "removals",

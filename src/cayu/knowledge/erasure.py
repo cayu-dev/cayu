@@ -1,19 +1,24 @@
 """Erase one knowledge entry for good: from its store and from the flags about it.
 
 ``KnowledgeStore.delete_entry`` keeps the entry's text unless it is given ``hard=True``, and
-the flags about an entry are notices, which quote it and live in another store.
-:func:`erase_knowledge_entry` removes both::
+the flags about an entry are notices, which quote it and live in another store. Recall that was
+staged for an agent (``AgentWorkContextStore``) repeats the text too.
+:func:`erase_knowledge_entry` removes all three::
 
     from cayu.knowledge.erasure import erase_knowledge_entry
 
     result = await erase_knowledge_entry(
-        store, "customer-note", expected_revision=3, notices=app.notice_store, erased_by="ana"
+        store,
+        "customer-note",
+        expected_revision=3,
+        notices=app.notice_store,
+        work_contexts=app.work_context_store,
+        erased_by="ana",
     )
 
 What it can't reach: the sessions that wrote the entry or read it, a flag about another
 entry that quotes this one, a proposal to change it, an entry made from it, a maintenance
-proposal about another entry, the entries it replaced, recall deliveries staged for an agent,
-exports, backups, logs and the model provider. A model that still has the text in a session may
+proposal about another entry, the entries it replaced, exports, backups, logs and the model provider. A model that still has the text in a session may
 propose it again, since what a store remembers of a rejected entry is erased too.
 
 :func:`preview_knowledge_erasure` says first what an erasure removes and what it leaves.
@@ -27,7 +32,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Mapping
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from cayu.knowledge.changes import KnowledgeErasureFootprint, KnowledgeRemoval
 from cayu.knowledge.flags import StoreFlags
@@ -38,6 +43,7 @@ from cayu.notices import NOTICE_STATUSES, NoticeStore
 
 if TYPE_CHECKING:
     from cayu.knowledge.base import KnowledgeStore
+    from cayu.work_context import AgentWorkContextStore
 
 
 class KnowledgeErasureResult(BaseModel):
@@ -50,12 +56,30 @@ class KnowledgeErasureResult(BaseModel):
     entry_erased: bool
     #: How many flags about the entry this call erased.
     flags_erased: int
+    #: How many staged recall deliveries that repeat the entry this call erased; ``None``
+    #: when it was given no ``work_contexts``.
+    deliveries_erased: int | None = None
     #: The maintenance proposals that went with the entry, by this call or an earlier one,
     #: because it was their replacement. Their ``sources`` stay and may hold the same text;
     #: ``archived_sources`` are the ones an approval took out of use.
     proposals: tuple[KnowledgeMaintenanceErasure, ...] = ()
     #: Whether files of the stores may still hold the text (``leaves_erased_bytes``).
     old_copies_may_remain: bool
+
+
+class KnowledgeErasureDeliveries(BaseModel):
+    """How many staged recall deliveries go with an entry, each whole."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: Those a worker has acknowledged: only what is kept of them goes.
+    acknowledged: int
+    #: Those no worker has acknowledged yet. A worker that claimed one was given the text and
+    #: may keep it, but can't acknowledge it any more; the others never arrive.
+    waiting: int
+    #: How many of ``waiting`` carry other entries too, whose recall is lost with them. The
+    #: agent gets those again when its work context changes and it is processed again.
+    waiting_with_other_entries: int
 
 
 class KnowledgeErasurePreview(BaseModel):
@@ -76,6 +100,11 @@ class KnowledgeErasurePreview(BaseModel):
     footprint: KnowledgeErasureFootprint
     #: How many flags about the entry would go, settled ones too.
     flags: int
+    #: The staged recall deliveries that would go; ``None`` when no ``work_contexts`` was given
+    #: to look in.
+    deliveries: KnowledgeErasureDeliveries | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     #: What would be kept of the maintenance proposals that go with the entry, because it is
     #: their replacement (``KnowledgeStore.read_proposals_to_erase``). Their ``sources`` stay
     #: and may hold the same text.
@@ -93,6 +122,7 @@ async def preview_knowledge_erasure(
     entry_id: str,
     *,
     notices: NoticeStore | None,
+    work_contexts: AgentWorkContextStore | None = None,
     access_scope: KnowledgeAccessScope | None = None,
     every_status: bool = False,
     namespace: str | None = None,
@@ -133,6 +163,7 @@ async def preview_knowledge_erasure(
         flags=0
         if flags is None
         else len(await flags.listed(entry_ids=[entry_id], statuses=NOTICE_STATUSES)),
+        deliveries=None if work_contexts is None else await _deliveries(work_contexts, entry_id),
         proposals=await _proposals(
             store.read_proposals_to_erase(
                 entry_id,
@@ -152,7 +183,7 @@ async def preview_knowledge_erasure(
             )
         ),
         removals=removals,
-        old_copies_may_remain=_old_copies_may_remain(store, notices),
+        old_copies_may_remain=_old_copies_may_remain(store, notices, work_contexts),
     )
 
 
@@ -162,6 +193,7 @@ async def erase_knowledge_entry(
     *,
     expected_revision: int,
     notices: NoticeStore | None,
+    work_contexts: AgentWorkContextStore | None = None,
     erased_by: str | None = None,
     reason: str | None = None,
     access_scope: KnowledgeAccessScope | None = None,
@@ -171,7 +203,8 @@ async def erase_knowledge_entry(
     namespace: str | None = None,
     labels: Mapping[str, str] | None = None,
 ) -> KnowledgeErasureResult:
-    """Erase the entry, every revision of it, and every flag about it.
+    """Erase the entry, every revision of it, every flag about it, and the recall staged for an
+    agent that repeats it.
 
     ``expected_revision`` is the revision whoever decided this saw; if the entry changed
     since, nothing is erased and ``KnowledgeRevisionConflict`` is raised. An ID that was
@@ -179,13 +212,17 @@ async def erase_knowledge_entry(
     as ``expected_sha256`` too: another entry under the ID then stays, and the conflict says
     ``recreated``. Entries with the same ID, revision and content are the same to it, since
     erasing either erases the same text. ``notices`` is
-    where the flags are, or ``None`` when the application keeps none. ``erased_by`` and
+    where the flags are, or ``None`` when the application keeps none, and ``work_contexts``
+    where recall is staged. A delivery goes whole, whoever it is for, and is found by the
+    entry's ID alone, since it doesn't name its store: when several stores share one
+    work-context store and an ID, the others' go too. ``erased_by`` and
     ``reason`` are kept with the record of the erasure (``KnowledgeStore.read_removals``),
     so a reason must not repeat what is erased.
 
-    The entry goes first and the flags after it, in another transaction. A call that was
-    cut short in between is finished by calling again with the same arguments, which also
-    erases a flag that a check running meanwhile raised after this one looked. An ID the
+    The entry goes first, then the flags and then the deliveries, each in a transaction of its
+    own. A call that was cut short in between is finished by calling again with the same
+    arguments, which also erases a flag or a delivery that something running meanwhile added
+    after this one looked. An ID the
     store never had raises ``KeyError``. An entry outside the scope, or for one that is gone,
     the latest that was removed under the ID, raises ``KnowledgeAccessDenied``, as from
     ``delete_entry``.
@@ -198,6 +235,9 @@ async def erase_knowledge_entry(
 
     # Before anything is erased: it raises when it can't tell which flags are this store's.
     flags = None if notices is None else await StoreFlags.of(notices, store)
+    if work_contexts is not None:
+        # It raises here when this store can't find deliveries.
+        await work_contexts.read_recall_deliveries_with_entry(entry_id)
     erased = await store.delete_entry(
         entry_id,
         expected_revision=expected_revision,
@@ -232,6 +272,9 @@ async def erase_knowledge_entry(
         entry_id=entry_id,
         entry_erased=erased is not None,
         flags_erased=0 if flags is None else await flags.erase(entry_id),
+        deliveries_erased=None
+        if work_contexts is None
+        else len(await work_contexts.erase_recall_deliveries_with_entry(entry_id)),
         proposals=await _proposals(
             store.read_maintenance_erasures(
                 entry_id=entry_id,
@@ -241,7 +284,19 @@ async def erase_knowledge_entry(
                 labels=labels,
             )
         ),
-        old_copies_may_remain=_old_copies_may_remain(store, notices),
+        old_copies_may_remain=_old_copies_may_remain(store, notices, work_contexts),
+    )
+
+
+async def _deliveries(
+    work_contexts: AgentWorkContextStore, entry_id: str
+) -> KnowledgeErasureDeliveries:
+    found = await work_contexts.read_recall_deliveries_with_entry(entry_id)
+    waiting = [one for one in found if one.state != "acknowledged"]
+    return KnowledgeErasureDeliveries(
+        acknowledged=len(found) - len(waiting),
+        waiting=len(waiting),
+        waiting_with_other_entries=sum(len(one.entry_ids) > 1 for one in waiting),
     )
 
 
@@ -255,11 +310,17 @@ async def _proposals(
         return ()
 
 
-def _old_copies_may_remain(store: KnowledgeStore, notices: NoticeStore | None) -> bool:
-    return store.leaves_erased_bytes or (notices is not None and notices.leaves_erased_bytes)
+def _old_copies_may_remain(
+    store: KnowledgeStore,
+    notices: NoticeStore | None,
+    work_contexts: AgentWorkContextStore | None,
+) -> bool:
+    others = [one for one in (notices, work_contexts) if one is not None]
+    return any(one.leaves_erased_bytes for one in (store, *others))
 
 
 __all__ = [
+    "KnowledgeErasureDeliveries",
     "KnowledgeErasurePreview",
     "KnowledgeErasureResult",
     "erase_knowledge_entry",

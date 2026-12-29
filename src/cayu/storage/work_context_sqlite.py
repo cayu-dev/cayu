@@ -12,6 +12,11 @@ from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._phase_timing import TimedStoreLock
+from cayu.storage._recall_delivery_entry_schema import (
+    RECALL_DELIVERY_ENTRY_REVISION,
+    SQLITE_DELIVERY_REFERENCES,
+    SQLITE_ERASE_DELIVERY,
+)
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.work_context import (
     AgentRecallCheckpoint,
@@ -21,6 +26,7 @@ from cayu.work_context import (
     AgentRecallDeliveryConflict,
     AgentRecallDeliveryEvidenceKind,
     AgentRecallDeliveryRecord,
+    AgentRecallDeliveryReference,
     AgentRecallDeliveryRelease,
     AgentRecallDeliveryState,
     AgentRecallSubscription,
@@ -48,6 +54,7 @@ from cayu.work_context import (
     _claim_agent_recall_delivery_record,
     _claim_agent_recall_subscription_record,
     _claim_agent_recall_subscription_wake,
+    _delivery_reference,
     _positive_revision,
     _prepare_agent_recall_subscription_evaluation,
     _release_agent_recall_delivery_record,
@@ -86,7 +93,7 @@ from cayu.work_context import (
     validate_agent_work_context_publication,
 )
 
-_SQLITE_MIN_REQUIRED_REVISION = 73
+_SQLITE_MIN_REQUIRED_REVISION = RECALL_DELIVERY_ENTRY_REVISION
 
 
 def _document(value) -> str:
@@ -214,8 +221,12 @@ class SQLiteAgentWorkContextStore(AgentWorkContextStore):
         path: str | Path,
         *,
         schema_mode: schema.SchemaMode = schema.SchemaMode.CREATE,
+        read_only: bool = False,
         clock=None,
     ) -> None:
+        """Open the store at ``path``. ``read_only=True`` opens an existing database for
+        reading only; it requires ``schema_mode=SchemaMode.VALIDATE``, and writes fail."""
+
         require_sqlite_store_allowed("SQLiteAgentWorkContextStore")
         if isinstance(path, Path):
             db_path = path
@@ -225,10 +236,14 @@ class SQLiteAgentWorkContextStore(AgentWorkContextStore):
             raise TypeError("SQLiteAgentWorkContextStore path must be a string or Path.")
         if not isinstance(schema_mode, schema.SchemaMode):
             raise TypeError("schema_mode must be a SchemaMode.")
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool.")
+        if read_only and schema_mode is not schema.SchemaMode.VALIDATE:
+            raise ValueError("read_only SQLite stores require schema_mode=validate.")
         self.path = db_path
         self._clock = utc_clock(clock)
         self._lock = TimedStoreLock()
-        self._connection = sqlite_connection.connect(db_path)
+        self._connection = sqlite_connection.connect(db_path, read_only=read_only)
         try:
             sqlite_support.reconcile_schema(
                 self._connection,
@@ -694,6 +709,38 @@ class SQLiteAgentWorkContextStore(AgentWorkContextStore):
                 if acknowledged != current:
                     self._update_delivery_state_unlocked(current, acknowledged)
                 return copy_agent_recall_delivery_record(acknowledged)
+
+    async def read_recall_deliveries_with_entry(
+        self,
+        entry_id: str,
+    ) -> list[AgentRecallDeliveryReference]:
+        entry_id = require_nonblank(entry_id, "entry_id")
+        async with self._lock:
+            return self._recall_deliveries_with_entry_unlocked(entry_id)
+
+    def _recall_deliveries_with_entry_unlocked(
+        self, entry_id: str
+    ) -> list[AgentRecallDeliveryReference]:
+        return [
+            _delivery_reference(row, datetime.fromisoformat(row[7]))
+            for row in self._connection.execute(SQLITE_DELIVERY_REFERENCES, (entry_id,))
+        ]
+
+    async def erase_recall_deliveries_with_entry(
+        self,
+        entry_id: str,
+    ) -> list[AgentRecallDeliveryReference]:
+        entry_id = require_nonblank(entry_id, "entry_id")
+        async with self._lock:
+            with (
+                sqlite_connection._overwriting_deleted(self._connection),
+                sqlite_connection._transaction(self._connection),
+            ):
+                erased = self._recall_deliveries_with_entry_unlocked(entry_id)
+                for one in erased:
+                    for sql in SQLITE_ERASE_DELIVERY:
+                        self._connection.execute(sql, (one.delivery_id,))
+                return erased
 
     async def publish_recall_subscription(
         self,

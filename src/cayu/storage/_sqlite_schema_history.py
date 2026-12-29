@@ -102,6 +102,10 @@ from cayu.storage._notice_schema import (
 from cayu.storage._participant_bindings_schema import SQLITE_PARTICIPANT_BINDINGS_DDL
 from cayu.storage._pending_action_counts_sql import SQLITE_PENDING_ACTION_COUNTS_INDEX_DDL
 from cayu.storage._product_operation_schema import SQLITE_PRODUCT_OPERATION_DDL
+from cayu.storage._recall_delivery_entry_schema import (
+    RECALL_DELIVERY_ENTRY_REVISION,
+    SQLITE_RECALL_DELIVERY_ENTRY_DDL,
+)
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._request_charge_schema import (
     CHARGE_BY_HAND_REVISION,
@@ -994,6 +998,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: SQLITE_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
     # The sessions that a recheck or a proposed merge ran for an entry.
     KNOWLEDGE_SESSION_INDEX_REVISION: SQLITE_KNOWLEDGE_SESSION_INDEX_DDL,
+    # The staged recall deliveries that repeat an entry's text.
+    RECALL_DELIVERY_ENTRY_REVISION: SQLITE_RECALL_DELIVERY_ENTRY_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

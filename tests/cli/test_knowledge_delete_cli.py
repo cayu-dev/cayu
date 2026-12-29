@@ -21,6 +21,7 @@ from tests.core.knowledge_maintenance_conformance import (
     maintenance_proposal,
 )
 from tests.core.test_knowledge_lookup_totals import _create
+from tests.core.test_recall_delivery_erasure import _stage
 
 from cayu._validation import MAX_SESSION_ID_BYTES
 from cayu.cli import main
@@ -30,7 +31,7 @@ from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceDecisionKin
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import InMemoryNoticeStore
-from cayu.storage import SQLiteKnowledgeStore, SQLiteSessionStore
+from cayu.storage import SQLiteAgentWorkContextStore, SQLiteKnowledgeStore, SQLiteSessionStore
 from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
@@ -293,6 +294,42 @@ def test_an_older_agent_never_sends_the_erasure_to_another(capsys, monkeypatch) 
         code, _, err = _delete(capsys, "returns", "--hard", "--yes")
     assert code == 1 and "can't erase knowledge; deploy it with a newer Cayu" in err
     assert asked and all(path.startswith("/ours/api/") for path in asked), asked
+
+
+def test_it_erases_the_recall_staged_with_it(database, capsys) -> None:  # noqa: F811
+    async def stage() -> None:
+        store = SQLiteAgentWorkContextStore(database)
+        try:
+            await _stage(store, "both", "returns", "other")
+            await _stage(store, "one", "returns")
+        finally:
+            await store.close()
+
+    asyncio.run(stage())
+    target = ("returns", "--hard", "--sqlite", str(database))
+    code, out, _ = _delete(capsys, *target, "--dry-run")
+    assert code == 0 and "Recall deliveries staged" not in out
+    assert (
+        "2 unacknowledged recall delivery(s) staged with it, 1 of them with other entries too "
+        "(a worker that claimed one may already hold a copy)"
+    ) in out
+    code, out, _ = _delete(capsys, *target, "--yes")
+    assert code == 0 and "2 recall delivery(s) are erased from the store" in out
+
+    # Staged since, from recall that was read before.
+    async def late() -> None:
+        store = SQLiteAgentWorkContextStore(database)
+        try:
+            await _stage(store, "late", "returns")
+        finally:
+            await store.close()
+
+    asyncio.run(late())
+    code, out, _ = _delete(capsys, *target, "--yes", "--json")
+    result = json.loads(out)["result"]
+    assert (code, result["entry_erased"], result["deliveries_erased"]) == (0, False, 1)
+    code, out, err = _delete(capsys, *target, "--yes")
+    assert (code, err) == (0, "") and "nothing was left" in out
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal"])

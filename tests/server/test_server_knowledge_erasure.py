@@ -11,6 +11,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 from fastapi.testclient import TestClient
 from tests.core.test_knowledge_maintenance_persistence import _accepted, _publisher
+from tests.core.test_recall_delivery_erasure import _stage
 
 from cayu import CayuApp
 from cayu.knowledge.flags import raise_knowledge_flag
@@ -19,6 +20,7 @@ from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import InMemoryNoticeStore
 from cayu.server import AuthContext, ServerConfig, create_server
 from cayu.storage.memory import InMemoryKnowledgeStore
+from cayu.work_context import InMemoryAgentWorkContextStore
 
 _ALL = KnowledgeAccessScope.privileged()
 _GONE = {"expected_revision": 1, "expected_sha256": "gone-1"}
@@ -47,13 +49,16 @@ def _client(
     return client
 
 
-def test_an_approved_entry_is_shown_and_erased_with_its_flags() -> None:
+def test_an_approved_entry_is_shown_and_erased_with_its_flags_and_recall() -> None:
     store = InMemoryKnowledgeStore(
         [KnowledgeEntry(id="note", text="A secret.", status=KnowledgeStatus.PENDING)],
         access_scope=_ALL,
     )
     notices = InMemoryNoticeStore()
-    with _client(store, notices=notices) as client:
+    recall = InMemoryAgentWorkContextStore()
+    for name, entry_ids in (("both", ("note", "other")), ("one", ("note",)), ("not", ("other",))):
+        asyncio.run(_stage(recall, name, *entry_ids))
+    with _client(store, notices=notices, work_context_store=recall) as client:
         assert (
             client.post(
                 "/api/knowledge/note/approve", headers={"Idempotency-Key": "keep"}
@@ -71,6 +76,11 @@ def test_an_approved_entry_is_shown_and_erased_with_its_flags() -> None:
         shown = client.get("/api/knowledge/note/erasure").json()
         assert (shown["revision"], shown["erased"]) == (2, False)
         assert (shown["removes"]["revisions"], shown["removes"]["flags"]) == (2, 1)
+        assert shown["removes"]["recall_deliveries"] == {
+            "acknowledged": 0,
+            "waiting": 2,
+            "waiting_with_other_entries": 1,
+        }
         assert "secret" not in str(shown)
 
         digest = {"expected_sha256": shown["sha256"]}
@@ -90,6 +100,7 @@ def test_an_approved_entry_is_shown_and_erased_with_its_flags() -> None:
             "entry_id": "note",
             "entry_erased": True,
             "flags_erased": 1,
+            "deliveries_erased": 2,
             "proposals": [],
             "old_copies_may_remain": False,
         }

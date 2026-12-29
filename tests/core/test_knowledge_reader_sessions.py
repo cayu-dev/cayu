@@ -369,6 +369,7 @@ async def test_the_preview_names_the_sessions_that_agents_ran() -> None:
                 entry_id,
                 notices=notices,
                 sessions=app.session_store,
+                work_contexts=None,
                 access_scope=rechecks.SCOPE,
                 redact=lambda value: value,
             )
@@ -395,6 +396,7 @@ async def test_the_preview_of_a_merged_entry_names_who_wrote_it() -> None:
         proposal.replacement.entry_id,
         notices=None,
         sessions=sessions,
+        work_contexts=None,
         access_scope=rechecks.SCOPE,
         redact=lambda value: value,
     )

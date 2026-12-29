@@ -11,7 +11,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
 from cayu.cli._output import OutputIsDatabase, output_destination, terminal_safe
@@ -34,7 +34,7 @@ def add_knowledge_delete_parser(commands: Any) -> None:
         help="Erase a knowledge entry for good, with --hard.",
         description=(
             "Erase a knowledge entry for good: every revision, its chunks, evidence and "
-            "relations, and every flag about it. It says first what goes and what stays (the "
+            "relations, every flag about it, and recall staged for an agent that repeats it. It says first what goes and what stays (the "
             "sessions that hold the text, entries and proposals that may quote it) and asks "
             "for the entry's id. It works for an entry of any status and needs full access. To "
             "only take an entry out of use, `cayu knowledge archive` it. If a run is cut "
@@ -170,7 +170,9 @@ class _LocalStore:
         async def read() -> dict[str, Any]:
             knowledge, notices, scope, _ = await _open_local_stores(self._target, read_only=True)
             sessions: Any = _session_store(self._target)
+            deliveries = None
             try:
+                deliveries = _work_contexts(self._target, read_only=True)
                 view: dict[str, Any] | None = None
                 after = None
                 while view is None or after is not None:
@@ -179,6 +181,7 @@ class _LocalStore:
                         entry_id,
                         notices=notices,
                         sessions=sessions,
+                        work_contexts=deliveries,
                         access_scope=scope,
                         redact=_redact_sensitive,
                         sessions_after=after,
@@ -192,6 +195,8 @@ class _LocalStore:
             except KeyError:
                 raise ValueError("Knowledge entry not found.") from None
             finally:
+                if deliveries is not None:
+                    await deliveries.close()
                 await sessions.close()
                 await notices.close()
                 await knowledge.close()
@@ -208,13 +213,16 @@ class _LocalStore:
 
         async def run() -> dict[str, Any]:
             knowledge, notices, scope, _ = await _open_local_stores(self._target, read_only=False)
+            deliveries = None
             try:
+                deliveries = _work_contexts(self._target, read_only=False)
                 result = await erase_knowledge_entry(
                     knowledge,
                     view["entry_id"],
                     expected_revision=view["revision"],
                     expected_sha256=view["sha256"],
                     notices=notices,
+                    work_contexts=deliveries,
                     erased_by=by,
                     reason=_redact_sensitive(reason),
                     access_scope=scope,
@@ -225,6 +233,8 @@ class _LocalStore:
                     "The entry changed since it was shown; nothing was erased."
                 ) from None
             finally:
+                if deliveries is not None:
+                    await deliveries.close()
                 await notices.close()
                 await knowledge.close()
             return result.model_dump(mode="json")
@@ -233,6 +243,26 @@ class _LocalStore:
 
     def close(self) -> None:
         pass
+
+
+def _work_contexts(target: SessionStoreTarget, *, read_only: bool) -> Any:
+    """The store of the recall staged for agents, in the local database."""
+
+    from cayu.storage.migrations import SchemaMode
+
+    if target.postgres_dsn is None:
+        from cayu.storage.work_context_sqlite import SQLiteAgentWorkContextStore
+
+        return SQLiteAgentWorkContextStore(
+            cast("Any", target.sqlite_path),
+            schema_mode=SchemaMode.VALIDATE,
+            read_only=read_only,
+        )
+    from cayu.storage.work_context_postgres import PostgresAgentWorkContextStore
+
+    return PostgresAgentWorkContextStore(
+        target.postgres_dsn, schema_mode=SchemaMode.VALIDATE, read_only=read_only
+    )
 
 
 def _open(args: argparse.Namespace) -> _Api | _LocalStore:
@@ -256,6 +286,7 @@ def _goes(view: dict[str, Any]) -> list[str]:
     receipts = removes["activation_receipts"]
     return [
         f"{removes['flags']} flag(s) about it, settled ones too",
+        *_deliveries_go(removes["recall_deliveries"]),
         *([f"{receipts} activation receipt(s), which repeat it"] if receipts else []),
         *(
             f"maintenance proposal {one}, which repeats it"
@@ -264,10 +295,32 @@ def _goes(view: dict[str, Any]) -> list[str]:
     ]
 
 
+def _deliveries_go(deliveries: dict[str, int] | None) -> list[str]:
+    if deliveries is None:
+        return []
+    said = []
+    if deliveries["acknowledged"]:
+        said.append(
+            f"{deliveries['acknowledged']} recall delivery(s) staged with it that a worker "
+            "has accepted"
+        )
+    if deliveries["waiting"]:
+        others = deliveries["waiting_with_other_entries"]
+        said.append(
+            f"{deliveries['waiting']} unacknowledged recall delivery(s) staged with it"
+            + (f", {others} of them with other entries too" if others else "")
+            + " (a worker that claimed one may already hold a copy)"
+        )
+    return said
+
+
 def _nothing_left(view: dict[str, Any]) -> bool:
     removes = view["removes"]
     return view["erased"] and not (
-        removes["flags"] or removes["activation_receipts"] or removes["maintenance_proposals"]
+        removes["flags"]
+        or any((removes["recall_deliveries"] or {}).values())
+        or removes["activation_receipts"]
+        or removes["maintenance_proposals"]
     )
 
 
@@ -335,7 +388,14 @@ def _described(view: dict[str, Any]) -> list[str]:
         "This can't be looked up, so check it yourself:",
         "  Sessions with a tool of your own that read the store without recording what it "
         "showed, and forks of a session that was deleted.",
-        "  Recall deliveries staged for an agent, which can hold the whole text.",
+        *(
+            [
+                "  Recall deliveries staged for an agent, which can hold the whole text: this "
+                "Agent names no store for them."
+            ]
+            if removes["recall_deliveries"] is None
+            else []
+        ),
         "  Entries and proposals outside the namespace and labels you can see here.",
         "  Flags about other entries, other entries that say the same in their own words, "
         "artifacts, eval cases, exports, backups, logs and what the model provider keeps.",
@@ -363,6 +423,7 @@ def _outcome(result: dict[str, Any], old_copies: str, removes: dict[str, Any]) -
         f"{count} {what}"
         for count, what in (
             (result["flags_erased"], "flag(s)"),
+            (result["deliveries_erased"] or 0, "recall delivery(s)"),
             (len(removes["maintenance_proposals"]), "maintenance proposal(s)"),
             (removes["activation_receipts"], "activation receipt(s)"),
         )
@@ -414,6 +475,7 @@ def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> None:
             "entry_id": args.entry_id,
             "entry_erased": False,
             "flags_erased": 0,
+            "deliveries_erased": None if view["removes"]["recall_deliveries"] is None else 0,
             "proposals": view["erased_proposals"],
             "old_copies_may_remain": view["old_copies_may_remain"],
         }

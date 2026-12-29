@@ -186,6 +186,9 @@ visibility, model attention, notification consumption, or task completion.
 Provider composition and exposure transitions remain owned by their existing
 runtime contracts.
 
+A delivery keeps the recalled text, also after it was acknowledged.
+[Erasing a knowledge entry](#erasing-an-entry-for-good) erases the deliveries that repeat it.
+
 Storage revision 71 is a clean prerelease break. It installs only empty
 delivery, state, claim, and release tables beside the checkpoint authority. It
 does not infer or backfill deliveries from existing checkpoints, knowledge,
@@ -846,26 +849,29 @@ accessible change through `read_changes`.
 ### Erasing an entry for good
 
 `delete_entry` keeps the text unless it is given `hard=True`, and flags about an entry quote it
-from another store. `erase_knowledge_entry` (`cayu.knowledge.erasure`) removes both:
+from another store. Recall staged for an agent repeats it from a third.
+`erase_knowledge_entry` (`cayu.knowledge.erasure`) removes all of them:
 
 ```python
 from cayu.knowledge.erasure import erase_knowledge_entry, preview_knowledge_erasure
 
-preview = await preview_knowledge_erasure(store, "customer-note", notices=app.notice_store)
+stores = {"notices": app.notice_store, "work_contexts": app.work_context_store}
+preview = await preview_knowledge_erasure(store, "customer-note", **stores)
 result = await erase_knowledge_entry(
     store,
     "customer-note",
     expected_revision=preview.revision,  # what whoever decided this saw
     expected_sha256=preview.sha256,
-    notices=app.notice_store,
+    **stores,
     erased_by="ana",
     reason="The customer asked for it.",
 )
 ```
 
 The entry goes first with every revision, chunk, evidence record and relation, then every flag
-about it, settled ones included. The two stores share no transaction: if the call is cut short
-in between, calling it again with the same arguments removes the flags that are left. An entry
+about it, settled ones included, then the recall deliveries that repeat it. The stores share no
+transaction: if the call is cut short in between, calling it again with the same arguments removes
+the flags and deliveries that are left. An entry
 that changed since `expected_revision` stays, with its flags, and raises
 `KnowledgeRevisionConflict`. So does another entry that was created under the ID after the first
 was erased: its revisions start over, so the revision alone could name it, and `expected_sha256`,
@@ -908,7 +914,8 @@ What stays:
   the new text or this one, a merge made from it repeats it, and an entry that cites it or is
   linked to it may quote it;
 - flags and maintenance proposals about other entries that quote it;
-- recall deliveries staged for an agent (`cayu_agent_recall_deliveries`), which can hold the text;
+- recall that a worker already claimed, wherever it put it, and recall deliveries in a store that
+  you don't pass as `work_contexts` (then `deliveries` and `deliveries_erased` are `None`);
 - the names in `erased_by`, `proposed_by` and `reviewer`, which the application sets: give
   them an identifier, never a text;
 - receipts and the change line. They hold no text, but they can hold hashes made from it, and
@@ -918,8 +925,34 @@ What stays:
 A model that still has the text may propose it again, since the memory of a rejected entry is
 erased with it.
 
-`preview_knowledge_erasure(store, entry_id, notices=app.notice_store)` says beforehand what goes:
-how many revisions, chunks, evidence records, relations, flags and activation receipts (each
+**Staged recall** goes a whole [delivery](#atomic-staged-recall-delivery) at a time, whoever it is
+for, because its digest covers everything it carries. The preview counts the deliveries that a
+worker has acknowledged apart from those that none has (`deliveries.waiting`), and says how many
+of the latter carry other entries too (`waiting_with_other_entries`), whose recall is lost with
+them. A worker that claimed a waiting delivery was given its text and may keep a copy, which the
+erasure can't reach. Processing the same work context again doesn't bring the other entries back,
+since the checkpoint has moved past them. To stage those entries again, publish the task's work context with a change, process
+it, and stage the result under a new delivery and operation ID: a changed context reads the whole
+index again. For a subscription, publish a revision of it bound to the changed context.
+
+A worker that claims a delivery and finds it erased is refused: renewing, releasing or
+acknowledging the claim raises `AgentRecallDeliveryConflict` with `unknown_delivery`
+(`AgentRecallSubscriptionConflict` with `unknown_wake` for a subscription's wake, which goes with
+its delivery). Drop the work and claim the next one. A claim hands the text over, so renew it right
+before you use the text when much time has passed. The checkpoint stays, so the same result can't be
+staged a second time. Deliveries are found by the entry's ID alone, since they don't name the
+knowledge store: when several stores share one work-context store and an ID, the others' go too.
+A delivery staged after the erasure from recall that was read before it stays; erase again to
+remove it. `read_recall_deliveries_with_entry(entry_id)` and
+`erase_recall_deliveries_with_entry(entry_id)` do the same on the work-context store itself.
+
+`CayuApp(work_context_store=...)` names the store, which the server's routes then use too. An app
+on the stores of `open_application_stores` has the one in the same database without being told.
+The lookup reads an index, not every delivery. While PostgreSQL has no valid one, as after a
+migration that was stopped, it finds the same deliveries by reading the whole table.
+
+`preview_knowledge_erasure(store, entry_id, **stores)` says beforehand what goes: how many
+revisions, chunks, evidence records, relations, flags, deliveries and activation receipts (each
 receipt repeats the whole entry), and which maintenance proposals, because it is their
 replacement. It names the entries, proposals and sessions above that the knowledge store knows of,
 and changes nothing. For an entry that is already gone it says what is left: a pruned one leaves

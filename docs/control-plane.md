@@ -1415,11 +1415,13 @@ returns 409. Members cannot retire entries. Retirement does not replace Keep or 
 for pending proposals: a pending entry returns 409.
 
 Retiring keeps the text. Full-access callers erase an entry for good, whatever its status, with
-`POST /api/knowledge/{entry_id}/erase` and `{"expected_revision": N, "reason": "..."}` (the
-reason is optional). `GET /api/knowledge/{entry_id}/erasure` first says what would go
-(`removes`) and what stays (`leaves`); it changes nothing.
+`POST /api/knowledge/{entry_id}/erase` and `{"expected_revision": N, "expected_sha256": "...", "reason": "..."}`
+(the reason is optional). `GET /api/knowledge/{entry_id}/erasure` first says what would go
+(`removes`) and what stays (`leaves`), with the revision and digest to send; it changes nothing.
+`removes.recall_deliveries` counts the staged recall that repeats the entry, and is null when the
+app has no `work_context_store`.
 It names the sessions that were shown the entry a page at a time: pass `next_reader_session` as
-`sessions_after` until it is null. The erasure answers `entry_erased`, `flags_erased` and
+`sessions_after` until it is null. The erasure answers `entry_erased`, `flags_erased`, `deliveries_erased` and
 `old_copies_may_remain`, with what is kept of the maintenance proposals that went with the entry
 (`proposals`), and repeating it finishes one that was cut short. An entry that changed
 since answers 409. An entry outside the

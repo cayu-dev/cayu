@@ -111,6 +111,7 @@ async def _view(stores: _Stores, limits: dict[str, Any], entry_id: str = _NOTE) 
         entry_id,
         notices=stores.notices,
         sessions=stores.sessions,
+        work_contexts=None,
         access_scope=_ALL,
         redact=lambda value: value,
         **limits,

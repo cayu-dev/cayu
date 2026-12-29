@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.notices import NoticeStore
     from cayu.sessions.store import SessionStore
+    from cayu.work_context import AgentWorkContextStore
 
 #: How many sessions one page of the preview names. Every page reads all lookups again, so it
 #: is as many as fit the 64 MiB that the CLI takes in one answer, were each id as long as it can
@@ -28,6 +29,7 @@ async def knowledge_erasure_view(
     *,
     notices: NoticeStore | None,
     sessions: SessionStore | None,
+    work_contexts: AgentWorkContextStore | None,
     access_scope: KnowledgeAccessScope,
     redact: Callable[[Any], Any],
     sessions_after: str | None = None,
@@ -41,6 +43,7 @@ async def knowledge_erasure_view(
         store,
         entry_id,
         notices=notices,
+        work_contexts=work_contexts,
         access_scope=access_scope,
         every_status=True,
         namespace=namespace,
@@ -68,6 +71,10 @@ async def knowledge_erasure_view(
             "relations": held.relations,
             "activation_receipts": held.activation_receipts,
             "flags": preview.flags,
+            # `null` when there is no store to look in.
+            "recall_deliveries": None
+            if preview.deliveries is None
+            else preview.deliveries.model_dump(),
             "maintenance_proposals": [one.proposal_id for one in preview.proposals],
         },
         "leaves": {

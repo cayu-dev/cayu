@@ -59,6 +59,7 @@ from cayu.storage._notice_schema import (
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
 )
+from cayu.storage._recall_delivery_entry_schema import RECALL_DELIVERY_ENTRY_REVISION
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._request_charge_schema import CHARGE_BY_HAND_REVISION, REQUEST_CHARGE_REVISION
 from cayu.storage._schema_errors import SchemaError
@@ -1030,6 +1031,14 @@ REVISIONS: tuple[Revision, ...] = (
     # concurrently. Session stores require them. An older binary doesn't use them.
     Revision(
         revision=KNOWLEDGE_SESSION_INDEX_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Staged recall deliveries are found by the knowledge entries whose text they repeat, so
+    # that an erasure reaches them: an index on PostgreSQL, a table that a trigger keeps on
+    # SQLite. Work-context stores require it. What an older binary stages is found too.
+    Revision(
+        revision=RECALL_DELIVERY_ENTRY_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

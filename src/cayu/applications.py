@@ -72,6 +72,7 @@ from cayu._policy_prices import PolicyPrices
 from cayu._store_notices import resolve_notice_store
 from cayu._store_task_progress import resolve_task_progress_store
 from cayu._store_task_steps import resolve_task_step_store
+from cayu._store_work_contexts import resolve_work_context_store
 from cayu._task_wait import collect_failures, combine_drain_results, wait_until_idle
 from cayu._validation import (
     canonical_bounded_durable_json_bytes,
@@ -817,6 +818,7 @@ from cayu.verification.completion_verifiers import (
     DeterministicCompletionVerifier,
 )
 from cayu.verification.provider_completion_verifiers import ProviderCompletionVerifier
+from cayu.work_context import AgentWorkContextStore
 from cayu.workspaces.observation_recovery import abandoned_workspace_observation_reads
 from cayu.workspaces.sources import WorkspaceSource
 
@@ -1020,6 +1022,7 @@ class CayuApp(
         task_progress_store: TaskProgressStore | None = None,
         task_step_store: TaskStepStore | None = None,
         notice_store: NoticeStore | None = None,
+        work_context_store: AgentWorkContextStore | None = None,
         show_knowledge_flags: bool = True,
         knowledge_checks: KnowledgeChecks | None = None,
         knowledge_outcome_signals: KnowledgeOutcomeSignals | None = None,
@@ -1357,6 +1360,7 @@ class CayuApp(
         self._task_progress_store = task_progress_store
         self._task_step_store = task_step_store
         self._notice_store = notice_store
+        self._work_context_store = resolve_work_context_store(work_context_store, session_store)
         # Set when an agent registers a wake tool; task workers then reconcile wakes.
         self._uses_session_wakes = False
         self._running_task_queries: list[TaskQuery | None] = []

@@ -9,13 +9,14 @@ work context and access-policy identity; it is not provider-exposure evidence.
 from __future__ import annotations
 
 import asyncio
+import json
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator, model_validator
 
@@ -27,6 +28,7 @@ from cayu._validation import (
     copy_durable_json_object,
     freeze_json_value,
     require_durable_clean_nonblank,
+    require_nonblank,
     thaw_json_value,
 )
 
@@ -1141,6 +1143,20 @@ class AgentRecallDeliveryRecord(_WorkContextModel):
         ):
             raise ValueError("Delivery acknowledgement conflicts with its final claim.")
         return self
+
+
+class AgentRecallDeliveryReference(_WorkContextModel):
+    """Which staged delivery repeats the text of a knowledge entry, without any text.
+
+    ``entry_ids`` are all the entries it carries. A delivery that isn't acknowledged and
+    carries others too takes recall with it that no worker has accepted yet.
+    """
+
+    delivery_id: str
+    key: AgentRecallCheckpointKey
+    state: AgentRecallDeliveryState
+    staged_at: datetime
+    entry_ids: tuple[str, ...]
 
 
 class AgentRecallSubscriptionStatus(StrEnum):
@@ -3359,6 +3375,9 @@ def validate_agent_recall_checkpoint_advance(
 class AgentWorkContextStore(ABC):
     """Narrow durable store for work contexts and freshness checkpoints."""
 
+    #: Whether the store's files may still hold the text of a delivery that was erased.
+    leaves_erased_bytes: ClassVar[bool] = True
+
     @abstractmethod
     async def publish_work_context(
         self,
@@ -3458,6 +3477,32 @@ class AgentWorkContextStore(ABC):
         acknowledged_at: datetime,
     ) -> AgentRecallDeliveryRecord:
         """Acknowledge durable downstream acceptance without claiming exposure."""
+
+    async def read_recall_deliveries_with_entry(
+        self,
+        entry_id: str,
+    ) -> list[AgentRecallDeliveryReference]:
+        """The staged deliveries that repeat a knowledge entry, acknowledged ones too, oldest
+        first. They are found by the entry's ID alone: a delivery doesn't name its store.
+        """
+
+        raise NotImplementedError("This AgentWorkContextStore can't find an entry's deliveries.")
+
+    async def erase_recall_deliveries_with_entry(
+        self,
+        entry_id: str,
+    ) -> list[AgentRecallDeliveryReference]:
+        """Erase those deliveries for good, with their claims and the subscription wake that
+        announced them, and say which they were.
+
+        A delivery's text is bound to its digest, so it goes whole, with what it carries of
+        other entries. Its checkpoint stays. From then on a worker that holds a claim on it is
+        refused with ``unknown_delivery`` (``unknown_wake`` for the wake), a new claim gets the
+        next delivery, and the same processing result can't be staged again. A worker that
+        already has the text keeps it, so renew a claim right before using what it returned.
+        """
+
+        raise NotImplementedError("This AgentWorkContextStore can't erase deliveries.")
 
     @abstractmethod
     async def publish_recall_subscription(
@@ -3582,8 +3627,51 @@ class AgentWorkContextStore(ABC):
         return None
 
 
+def _delivery_entry_ids(delivery: AgentRecallDelivery) -> tuple[str, ...]:
+    """The knowledge entries whose text a delivery repeats."""
+
+    recall = delivery.processing_result["recall"] or {}
+    found = {
+        candidate["record"]["locator"].get("entry_id") for candidate in recall.get("candidates", ())
+    }
+    return tuple(sorted(one for one in found if type(one) is str))
+
+
+def _delivery_reference(row: Any, staged_at: datetime) -> AgentRecallDeliveryReference:
+    """What ``delivery_references_sql`` reads of one delivery."""
+
+    return AgentRecallDeliveryReference(
+        delivery_id=str(row[0]),
+        key=AgentRecallCheckpointKey(
+            agent_id=str(row[1]),
+            task_id=str(row[2]),
+            knowledge_namespace=str(row[3]),
+            access_policy_sha256=str(row[4]),
+            checkpoint_stream_id=str(row[5]),
+        ),
+        state=AgentRecallDeliveryState(str(row[6])),
+        staged_at=_utc(staged_at, "staged_at"),
+        entry_ids=tuple(sorted(set(json.loads(row[8])))),
+    )
+
+
+def _drop(kept: dict[str, Any], matches: Callable[[Any], bool]) -> None:
+    for name in [name for name, value in kept.items() if matches(value)]:
+        del kept[name]
+
+
+def _forget(queues: dict[Any, deque[str]], key: Any, value: str) -> None:
+    queue = queues.get(key)
+    if queue is not None and value in queue:
+        queue.remove(value)
+        if not queue:
+            del queues[key]
+
+
 class InMemoryAgentWorkContextStore(AgentWorkContextStore):
     """Copy-safe reference implementation of the durable contract."""
+
+    leaves_erased_bytes = False
 
     def __init__(self, *, clock=None) -> None:
         self._clock = utc_clock(clock)
@@ -3968,6 +4056,70 @@ class InMemoryAgentWorkContextStore(AgentWorkContextStore):
             self._delivery_acknowledgements[acknowledgement_id] = claim.delivery_id
             self._trim_delivery_queue_unlocked(acknowledged.delivery.key().sort_key())
             return copy_agent_recall_delivery_record(acknowledged)
+
+    async def read_recall_deliveries_with_entry(
+        self,
+        entry_id: str,
+    ) -> list[AgentRecallDeliveryReference]:
+        entry_id = require_nonblank(entry_id, "entry_id")
+        async with self._lock:
+            return self._recall_deliveries_with_entry_unlocked(entry_id)
+
+    def _recall_deliveries_with_entry_unlocked(
+        self, entry_id: str
+    ) -> list[AgentRecallDeliveryReference]:
+        found = []
+        for record in self._recall_deliveries.values():
+            entry_ids = _delivery_entry_ids(record.delivery)
+            if entry_id in entry_ids:
+                found.append(
+                    AgentRecallDeliveryReference(
+                        delivery_id=record.delivery.delivery_id,
+                        key=record.delivery.key(),
+                        state=record.state,
+                        staged_at=record.delivery.staged_at,
+                        entry_ids=entry_ids,
+                    )
+                )
+        return sorted(found, key=lambda one: (one.staged_at, one.delivery_id))
+
+    async def erase_recall_deliveries_with_entry(
+        self,
+        entry_id: str,
+    ) -> list[AgentRecallDeliveryReference]:
+        entry_id = require_nonblank(entry_id, "entry_id")
+        async with self._lock:
+            erased = self._recall_deliveries_with_entry_unlocked(entry_id)
+            for one in erased:
+                self._erase_recall_delivery_unlocked(one.delivery_id)
+            return erased
+
+    def _erase_recall_delivery_unlocked(self, delivery_id: str) -> None:
+        delivery = self._recall_deliveries.pop(delivery_id).delivery
+        key = delivery.key()
+        del self._delivery_by_checkpoint[(key.sort_key(), delivery.checkpoint.revision)]
+        del self._delivery_by_operation[delivery.operation_id]
+        _forget(self._delivery_queues, key.sort_key(), delivery_id)
+        _drop(self._delivery_claims, lambda claim: claim[1] == delivery_id)
+        _drop(self._delivery_releases, lambda release: release.delivery_id == delivery_id)
+        _drop(self._delivery_acknowledgements, lambda owner: owner == delivery_id)
+        wake_id = self._subscription_evaluation_by_delivery.pop(delivery_id, None)
+        if wake_id is None:
+            return
+        wake = self._subscription_wakes.pop(wake_id)
+        evaluation = self._subscription_evaluations.pop(wake_id)
+        del self._subscription_evaluation_by_processing_operation[
+            evaluation.processing_operation_id
+        ]
+        _forget(self._subscription_wake_queues, key.authority_sort_key(), wake_id)
+        subscription_id = wake.subscription.subscription_id
+        pending = self._pending_subscription_wake_ids.get(subscription_id, set())
+        pending.discard(wake_id)
+        if not pending:
+            self._pending_subscription_wake_ids.pop(subscription_id, None)
+        _drop(self._subscription_wake_claims, lambda claim: claim[1] == wake_id)
+        _drop(self._subscription_wake_releases, lambda release: release.wake_id == wake_id)
+        _drop(self._subscription_wake_acknowledgements, lambda owner: owner == wake_id)
 
     async def publish_recall_subscription(
         self,
@@ -4606,6 +4758,7 @@ __all__ = [
     "AgentRecallDeliveryConflict",
     "AgentRecallDeliveryEvidenceKind",
     "AgentRecallDeliveryRecord",
+    "AgentRecallDeliveryReference",
     "AgentRecallDeliveryRelease",
     "AgentRecallDeliveryState",
     "AgentRecallSubscription",

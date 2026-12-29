@@ -109,6 +109,12 @@ from cayu.storage._notice_schema import (
 )
 from cayu.storage._participant_bindings_schema import POSTGRES_PARTICIPANT_BINDINGS_DDL
 from cayu.storage._product_operation_schema import POSTGRES_PRODUCT_OPERATION_DDL
+from cayu.storage._recall_delivery_entry_schema import (
+    DELIVERY_ENTRIES_INDEX,
+    POSTGRES_DELIVERY_ENTRIES_DDL,
+    RECALL_DELIVERY_ENTRY_REVISION,
+    RECALL_DELIVERY_REFERENCES,
+)
 from cayu.storage._redundant_index_schema import (
     POSTGRES_REDUNDANT_INDEX_DDL,
     REDUNDANT_INDEX_REVISION,
@@ -1215,6 +1221,7 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: POSTGRES_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
     # The indexes are built concurrently, below.
     KNOWLEDGE_SESSION_INDEX_REVISION: (),
+    RECALL_DELIVERY_ENTRY_REVISION: (),
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,
@@ -5156,6 +5163,34 @@ _CONCURRENT_INDEX_MIGRATIONS: dict[int, tuple[_ConcurrentIndexMigration, ...]] =
             create_statement=POSTGRES_MAINTENANCE_SESSIONS_DDL,
             drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {MAINTENANCE_SESSIONS_INDEX}",
             access_method="gin",
+        ),
+    ),
+    # An erasure finds the staged recall deliveries that repeat an entry on the first, and
+    # deletes them without reading whole tables for their foreign keys on the others.
+    RECALL_DELIVERY_ENTRY_REVISION: (
+        _ConcurrentIndexMigration(
+            index_name=DELIVERY_ENTRIES_INDEX,
+            table_name="cayu_agent_recall_deliveries",
+            key_definitions=(
+                "jsonb_path_query_array(delivery_json, "
+                '\'$."processing_result"."recall"."candidates"[*]."record"."locator"'
+                '."entry_id"\'::jsonpath)',
+            ),
+            predicate_definition=None,
+            create_statement=POSTGRES_DELIVERY_ENTRIES_DDL,
+            drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {DELIVERY_ENTRIES_INDEX}",
+            access_method="gin",
+        ),
+        *(
+            _ConcurrentIndexMigration(
+                index_name=name,
+                table_name=table,
+                key_definitions=columns,
+                predicate_definition=None,
+                create_statement=f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table}({', '.join(columns)})",
+                drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {name}",
+            )
+            for name, (table, columns) in RECALL_DELIVERY_REFERENCES.items()
         ),
     ),
     # Recovery lists the sessions whose checkpoint holds an unsettled invocation

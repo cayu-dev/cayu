@@ -19,6 +19,7 @@ _T = TypeVar("_T")
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.work_context import AgentWorkContextStore
 
 
 class NoticeEntrances:
@@ -27,6 +28,13 @@ class NoticeEntrances:
         """Where the app's notices are kept (``cayu.notices``), or ``None``."""
 
         return self._notice_store
+
+    @property
+    def work_context_store(self: CayuApp) -> AgentWorkContextStore | None:
+        """Where recall is staged for agents (``cayu.work_context``), or ``None``. The app
+        only erases in it: an erased knowledge entry takes the recall that repeats it along."""
+
+        return self._work_context_store
 
     def _require_notice_store(self: CayuApp) -> NoticeStore:
         if self._notice_store is None:

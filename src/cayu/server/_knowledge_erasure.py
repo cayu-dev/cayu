@@ -2,9 +2,9 @@
 
 ``GET /knowledge/{entry_id}/erasure`` says what would go and what stays;
 ``POST /knowledge/{entry_id}/erase`` erases the entry at the revision the caller saw, with
-the flags about it (``cayu.knowledge.erasure``). They reach every entry in the knowledge
-review workflow's namespace, labels and access scope, whatever its status, since an archived
-or dropped entry keeps its text too. Both need full access.
+the flags about it and the recall staged with it (``cayu.knowledge.erasure``). They reach every
+entry in the knowledge review workflow's namespace, labels and access scope,
+whatever its status, since an archived or dropped entry keeps its text too. Both need full access.
 """
 
 from __future__ import annotations
@@ -72,6 +72,7 @@ def register_knowledge_erasure(
                 entry_id,
                 notices=app.notice_store,
                 sessions=app.session_store,
+                work_contexts=app.work_context_store,
                 access_scope=owner.access_scope,
                 redact=app.redact_json,
                 sessions_after=sessions_after,
@@ -117,6 +118,7 @@ def register_knowledge_erasure(
                 expected_revision=body.expected_revision,
                 expected_sha256=body.expected_sha256,
                 notices=app.notice_store,
+                work_contexts=app.work_context_store,
                 erased_by=identity,
                 reason=app.redact_json(body.reason),
                 access_scope=owner.access_scope,
