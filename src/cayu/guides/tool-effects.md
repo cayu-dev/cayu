@@ -300,7 +300,8 @@ reaches the reconciler as a `source="operator"` receipt. Check every receipt aga
 the downstream system before answering `completed`: a reconciler that accepts a
 receipt as given lets a person's word settle the call.
 
-`slack_post_message` from `cayu.connectors.slack` carries one. Each post holds
+The `slack_post_message` tool that `cayu.connectors.slack.tools(include_writes=True)`
+returns carries one. Each post holds
 Slack message metadata with a digest of the call's idempotency key (never the
 key). When the context's `arguments` name the channel by its ID, a lookup reads
 only that channel's history, or with `thread_ts` only that thread's replies:
@@ -323,7 +324,8 @@ it couldn't read and why; the call stays unknown, and a later lookup or a
 receipt can settle it. When the runtime's wait itself runs out, the caller gets
 `ToolEffectReconciliationTimeout` and the lookup stops at its next Slack call.
 
-`email_send` from `cayu.connectors.email` carries one too. The email service
+The `email_send` tool that `cayu.connectors.email.tools(include_writes=True)`
+returns carries one too. The email service
 records a send under its key, a digest of the call's idempotency key, before it
 hands the message over, so a lookup asks for that key alone and needs neither
 `arguments` nor `dispatched_at`. It answers `completed` when the service says
@@ -333,7 +335,8 @@ way can be recorded after the lookup. A receipt whose `structured` names the mes
 checked the same way, and is a `conflict` when that isn't the message under the
 key.
 
-`github_comment` from `cayu.connectors.github` carries one too. Each comment
+The `github_comment` tool that `cayu.connectors.github.tools(include_writes=True)`
+returns carries one too. Each comment
 ends with a hidden marker (`call_marker`) holding a digest of the call's
 idempotency key. A lookup reads the comments of each repository the toolkit was
 given (`repositories`), a page of each in turn, newest first, until GitHub has
@@ -364,7 +367,8 @@ tool's answer is checked against the same state, and is a `conflict` when the
 state doesn't bear it out. A lookup still reading when the runtime's wait ends
 raises `WriteLookupIncomplete`.
 
-`snowflake_execute` from `cayu.connectors.snowflake` appends a marker naming
+The `snowflake_execute` tool that `cayu.connectors.snowflake.tools(include_writes=True)`
+returns appends a marker naming
 its call (`call_tag`, a digest of the idempotency key) to the query tag the
 statement would have had (the user's or the account's `QUERY_TAG`, which it
 reads first), and sets it for that request only. Snowflake takes a tag of at

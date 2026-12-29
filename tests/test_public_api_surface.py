@@ -14,6 +14,19 @@ from cayu._exports import EXPORTS
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _ROOT_IMPORT_PATTERN = re.compile(r"from cayu import (\(([^)]*)\)|([^\n(]+))", re.DOTALL)
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_LINE_WS = r"[ \t]*(?:\n[ \t]*)?"
+_REQ_WS = r"(?:[ \t]*\n[ \t]*|[ \t]+)"
+_FENCED_CODE_BLOCK_PATTERN = re.compile(r"(?ms)^[ \t]*(`{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
+_BACKTICK_IDENTIFIER = rf"(?<!`)`{_IDENTIFIER}`(?!`)"
+_GUIDE_FROM_IMPORT_PATTERN = re.compile(
+    rf"({_BACKTICK_IDENTIFIER}"
+    rf"(?:(?:{_LINE_WS},{_LINE_WS}(?:and|or){_REQ_WS}"
+    rf"|{_LINE_WS},{_LINE_WS}"
+    rf"|{_REQ_WS}(?:and|or){_REQ_WS}){_BACKTICK_IDENTIFIER})*)"
+    rf"{_REQ_WS}from{_REQ_WS}(?<!`)`(cayu(?:\.{_IDENTIFIER})*)`(?!`)"
+)
+_BACKTICK_IDENTIFIER_CAPTURE = re.compile(rf"`({_IDENTIFIER})`")
 _COMMON_NAMES = {
     "Agent",
     "AgentSpec",
@@ -215,3 +228,82 @@ def test_every_documented_root_import_is_exported() -> None:
         module_name, symbol = EXPORTS[name]
         assert name in dir(cayu), f"cayu.{name} is not discoverable"
         assert getattr(cayu, name) is getattr(importlib.import_module(module_name), symbol), name
+
+
+def _extract_guide_from_imports(text: str) -> list[tuple[str, str]]:
+    prose = _FENCED_CODE_BLOCK_PATTERN.sub("", text)
+    found: list[tuple[str, str]] = []
+    for match in _GUIDE_FROM_IMPORT_PATTERN.finditer(prose):
+        module_name = match.group(2)
+        for name in _BACKTICK_IDENTIFIER_CAPTURE.findall(match.group(1)):
+            found.append((module_name, name))
+    return found
+
+
+def _missing_module_exports(items: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    missing: list[tuple[str, str]] = []
+    for module_name, name in dict.fromkeys(items):
+        try:
+            module = importlib.import_module(module_name)
+            getattr(module, name)
+        except (AttributeError, ImportError):
+            missing.append((module_name, name))
+    return missing
+
+
+def test_every_documented_guide_module_import_is_exported() -> None:
+    documented: dict[tuple[str, str], Path] = {}
+    for path in sorted((_REPO_ROOT / "src" / "cayu" / "guides").glob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        for item in _extract_guide_from_imports(text):
+            documented.setdefault(item, path)
+
+    assert documented, (
+        "guide scan found no `name` from `cayu.module` phrases — the scanner is broken"
+    )
+    missing = {
+        f"{module_name}.{name}": str(documented[(module_name, name)].relative_to(_REPO_ROOT))
+        for module_name, name in _missing_module_exports(sorted(documented))
+    }
+    assert not missing, f"documented in guide with `from` but not importable: {missing}"
+
+
+def test_guide_module_import_scanner_checks_from_lists_and_ignores_in() -> None:
+    sample = (
+        "Use `a`, `b` and `c` from `cayu.runtime`,\n"
+        "`d`, `e`, and `f`\nfrom `cayu.tools`,\n"
+        "`g` or `h` from\n  `cayu.storage`,\n"
+        "and `slack_post_message` in `cayu.connectors.slack`.\n"
+        "```markdown\n"
+        "`not_an_export` from `cayu.runtime`\n"
+        "```\n"
+    )
+    assert _extract_guide_from_imports(sample) == [
+        ("cayu.runtime", "a"),
+        ("cayu.runtime", "b"),
+        ("cayu.runtime", "c"),
+        ("cayu.tools", "d"),
+        ("cayu.tools", "e"),
+        ("cayu.tools", "f"),
+        ("cayu.storage", "g"),
+        ("cayu.storage", "h"),
+    ]
+    for old_sentence, expected in (
+        (
+            "`slack_post_message` from `cayu.connectors.slack` carries one.",
+            ("cayu.connectors.slack", "slack_post_message"),
+        ),
+        (
+            "`email_send` from `cayu.connectors.email` carries one too.",
+            ("cayu.connectors.email", "email_send"),
+        ),
+        (
+            "`github_comment` from `cayu.connectors.github` carries one too.",
+            ("cayu.connectors.github", "github_comment"),
+        ),
+        (
+            "`snowflake_execute` from `cayu.connectors.snowflake` appends a marker naming",
+            ("cayu.connectors.snowflake", "snowflake_execute"),
+        ),
+    ):
+        assert _missing_module_exports(_extract_guide_from_imports(old_sentence)) == [expected]
