@@ -537,6 +537,36 @@ def _load_worker_target(target: str, *, name: str) -> Any:
     return worker
 
 
+async def _await_worker_settings(app: CayuApp, stop: asyncio.Event, *, until_idle: bool) -> None:
+    """Wait for the release's first usable values before starting independent work."""
+    controller = app.managed_settings_controller
+    if controller is None:
+        return
+    if controller.state() != "applied":
+        if until_idle:
+            raise WorkerError("The worker has no current settings for this release.")
+        print("Waiting for this release's managed settings before starting work.", file=sys.stderr)
+    while not stop.is_set() and controller.state() != "applied":
+        # The controller owns polling and reports. The worker can still drain
+        # or receive a stop while the release's schema is being published.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=controller.poll_interval)
+    if stop.is_set():
+        return
+    snapshot = controller.snapshot
+    assert snapshot is not None
+    built = controller.build_snapshot
+    for setting in app.managed_settings():
+        if setting.applies != "restart":
+            continue
+        previous = None if built is None else built.values.get(setting.key)
+        if previous != snapshot.values.get(setting.key):
+            raise WorkerError(
+                "Managed settings changed after application construction. "
+                "Restart the worker to apply the release's startup settings."
+            )
+
+
 async def _invoke_worker(
     target: Any,
     app: CayuApp,
@@ -625,10 +655,15 @@ async def _invoke_worker(
     drain_watch = asyncio.create_task(watch_cloud_drain(request_drain))
     try:
         # No-ops outside Cayu Cloud; close_project_app stops them.
-        await app.start_managed_settings(role="worker")
-        await app.start_model_slots()
-        for eval_app in eval_apps:
-            await eval_app.start_model_slots()
+        applications = {id(target_app): target_app for target_app in (app, *eval_apps)}
+        for target_app in applications.values():
+            await target_app.start_managed_settings(role="worker")
+        for target_app in applications.values():
+            await _await_worker_settings(target_app, stop, until_idle=until_idle)
+            if stop.is_set():
+                return 0 if received_signal is None else 128 + received_signal
+        for target_app in applications.values():
+            await target_app.start_model_slots()
         # A grant a stopped process left staged authorizes nothing until it is settled.
         await reconcile_hosted_tool_authorization_grants(
             app, timeout_s=STARTUP_RECONCILIATION_SECONDS

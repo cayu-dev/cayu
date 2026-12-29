@@ -452,6 +452,13 @@ got one, the code's defaults apply. When Cloud has no schema for the Release yet
 (409 `settings_schema_missing`), the defaults apply and the next poll tries
 again.
 
+A Cloud-connected `cayu worker` waits for a current snapshot before starting
+its entrypoint, recovery or evaluation work. It can still stop or drain during
+this wait. An until-idle invocation reports an error if no current snapshot is
+available. If a restart setting changed since the application was built, the
+worker exits before starting work so a new process can build with that value.
+After startup, polling keeps the last good values through an outage.
+
 After each read the controller reports to Cloud when what it applied changed,
 and at least every 5 minutes: `applied` with the snapshot's revision, `stale`
 once the snapshot is past `valid_until`, or `unreported` (revision `null`) when
