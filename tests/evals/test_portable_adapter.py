@@ -10,11 +10,20 @@ import pytest
 
 from cayu import AgentSpec, CayuApp, Tool, ToolEffect, ToolSpec
 from cayu.connections import ModelSlots
-from cayu.evals import ScriptedModelProvider
+from cayu.context import StructuredOutputSpec
+from cayu.evals import (
+    AssertionEvidenceView,
+    EvalOutcome,
+    RootStatusAssertionSpec,
+    ScriptedModelProvider,
+    StructuredOutputFieldAssertionSpec,
+    evaluate_assertion_specs,
+)
 from cayu.evals.portable import PortableAdapter
 from cayu.providers import ModelStreamEvent
 from cayu.sessions import ModelTarget
 from cayu.tools import AlwaysRequireApprovalToolPolicy
+from cayu.tools.catalogue import STRUCTURED_OUTPUT_TOOL_NAME
 
 
 class Writer(Tool):
@@ -288,5 +297,96 @@ def test_runtime_reminder_is_still_one_caller_turn():
             assert call.arguments.value == {"result": "blue"}
         finally:
             await app.aclose()
+
+    asyncio.run(check())
+
+
+OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "accepted": {"type": "boolean"},
+        "verdict": {"$ref": "#/$defs/verdict", "title": "Verdict"},
+        "score": {"anyOf": [{"type": "number", "minimum": 0.5}, {"type": "null"}]},
+    },
+    "required": ["accepted", "verdict"],
+    "additionalProperties": False,
+    "$defs": {"verdict": {"enum": ["keep", "drop"]}},
+}
+
+
+def output_adapter(binding, writes, apps, **changes):
+    spec = StructuredOutputSpec(name="review", json_schema=OUTPUT_SCHEMA)
+    return replace(adapter(binding, writes, apps), answer_tool=None, **{"output": spec, **changes})
+
+
+def test_output_contract_is_the_name_and_the_schema_as_given(tmp_path):
+    binding = tmp_path / "portable.py"
+    binding.write_text("binding")
+    item = output_adapter(binding, [], [])
+    contract = item.output_contract()
+    assert contract == {"name": "review", "json_schema": OUTPUT_SCHEMA}
+    assert StructuredOutputSpec(**contract) == item.output
+    contract["json_schema"]["properties"].clear()
+    assert item.output_contract()["json_schema"] == OUTPUT_SCHEMA
+    assert item.recordable_tools() == {"finish", "deliver"}
+    original = item.adapter_revision()
+    changed = StructuredOutputSpec(name="review", json_schema={"type": "object"})
+    assert replace(item, output=changed).adapter_revision() != original
+    with pytest.raises(ValueError, match="answer tool"):
+        adapter(binding, [], []).output_contract()
+
+
+@pytest.mark.parametrize("name", [None, "two words", "x" * 65])
+def test_adapter_needs_one_answer_and_a_named_output(name):
+    item = adapter(Path(__file__), [], [])
+    spec = StructuredOutputSpec(name=name, json_schema=OUTPUT_SCHEMA)
+    with pytest.raises(ValueError, match="Name the structured output"):
+        replace(item, answer_tool=None, output=spec)
+    with pytest.raises(ValueError, match="not both"):
+        replace(item, output=spec)
+    with pytest.raises(ValueError, match="not both"):
+        replace(item, answer_tool=None)
+
+
+def test_structured_output_trial_uses_the_production_output_path():
+    writes = []
+    apps = []
+    item = output_adapter(Path(__file__), writes, apps)
+    output = {"accepted": False, "verdict": "drop"}
+    checks = (
+        RootStatusAssertionSpec(id="completed", expected="completed"),
+        StructuredOutputFieldAssertionSpec(
+            id="output-field", pointer="/verdict", operator="equals", value="drop"
+        ),
+    )
+
+    async def check():
+        provider = ClosableProvider(
+            [
+                ModelStreamEvent.tool_call(
+                    name=STRUCTURED_OUTPUT_TOOL_NAME, arguments={"output": output}
+                ),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ]
+        )
+        app, trajectory = await item.run_portable_question("trial", "Review it.", provider=provider)
+        try:
+            view = AssertionEvidenceView.model_validate_json(
+                item.project_portable_evidence(app, trajectory).model_dump_json()
+            )
+        finally:
+            await app.aclose()
+        assert view.structured_output == output and view.structured_output_state == "complete"
+        assert view.process_events.count("session_started") == 1
+        assert "structured_output_validated" in view.process_events
+        assert view.tool_call_evidence_state == view.tool_evidence_state == "complete"
+        assert [result.outcome for result in evaluate_assertion_specs(checks, view)] == [
+            EvalOutcome.PASSED,
+            EvalOutcome.PASSED,
+        ]
+        # The approval floor still covers every external tool, the former answer tool included.
+        with pytest.raises(RuntimeError, match="session_interrupted"):
+            await item.run_portable_question("paused", "Review.", provider=scripted("finish"))
+        assert not writes and all(app.shutdown_outcome is not None for app in apps)
 
     asyncio.run(check())

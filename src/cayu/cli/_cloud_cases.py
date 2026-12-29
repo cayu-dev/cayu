@@ -4,6 +4,7 @@
 (`_cloud_case_writes`) have Compass write cases from the Agent's sessions; `list`, `show`,
 `edit`, `confirm` and `discard` (`_cloud_case_proposals`) review the cases proposed. `retry-writers`
 (`_cloud_case_retry`) marks the case writers that don't run again by themselves to run again.
+`check-output` (`_cloud_case_outputs`) proposes a case for one structured-output field.
 
 Where the Organization runs its own Arena case service (the `case_review` built-in feature),
 a signed-in developer or admin turns case review on for an Agent: Cayu Cloud enrolls the
@@ -40,6 +41,11 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_case_outputs import (
+    add_output_case_parser,
+    output_case_command,
+    render_output_case,
+)
 from cayu.cli._cloud_case_proposals import add_review_parsers, render_review, review_command
 from cayu.cli._cloud_case_retry import (
     add_retry_parser,
@@ -91,6 +97,7 @@ CHANGES = (
     *POLICY_WRITES,
     "write",
     "retry-writers",
+    "check-output",
     "edit",
     "confirm",
     "discard",
@@ -275,6 +282,7 @@ def add_cases_parser(
         add_output_argument(command, _render_allowance)
     add_write_parsers(actions, seconds=seconds, render=render_writes)
     add_retry_parser(actions, render=render_retry)
+    add_output_case_parser(actions, render=render_output_case)
     add_review_parsers(actions, render=render_review)
 
 
@@ -296,6 +304,13 @@ def cases_command(
     action = arguments.cases_command
     if action == "retry-writers":
         return retry_command(
+            arguments,
+            client=client,
+            application_id=application_id,
+            recovery_arguments=recovery_arguments,
+        )
+    if action == "check-output":
+        return output_case_command(
             arguments,
             client=client,
             application_id=application_id,

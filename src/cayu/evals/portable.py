@@ -1,4 +1,8 @@
-"""One fresh, single-turn evaluation with a recording stand-in for the answer tool."""
+"""One fresh, single-turn evaluation of an agent that submits its answer or returns it.
+
+An agent that finishes with a tool gets a recording stand-in for that tool. An agent that
+returns structured output runs with the same output specification production gives it.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import re
 import secrets
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +32,8 @@ from cayu import (
     ToolResult,
     ToolSpec,
 )
-from cayu.context import RequestFootprintConfig
+from cayu._validation import copy_durable_json_value
+from cayu.context import RequestFootprintConfig, StructuredOutputSpec
 from cayu.environments import Environment, EnvironmentSpec
 from cayu.evals import (
     AssertionEvidenceView,
@@ -51,6 +57,8 @@ from cayu.sessions._run_identity import eval_trial_scope
 from cayu.storage import InMemoryKnowledgeStore, KnowledgeAccessScope
 from cayu.tasks import InMemoryTaskStore
 from cayu.tools import AllowAllToolPolicy, ApprovalFloorToolPolicy, ToolPolicyRouter
+
+_OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 class _Recorder(Tool):
@@ -77,7 +85,7 @@ class _TrialApp(CayuApp):
     def __init__(
         self,
         agent: str,
-        answer: str,
+        answer: str | None,
         scope: KnowledgeAccessScope | None,
         resources: tuple[SupportsAsyncClose | SupportsAsyncAclose, ...],
     ) -> None:
@@ -120,10 +128,11 @@ class _TrialApp(CayuApp):
                         reconcilers = dict(options["tool_effect_reconcilers"])
                         reconcilers.pop(self._answer, None)
                         options["tool_effect_reconcilers"] = reconcilers
-            policy = ToolPolicyRouter(
-                {self._answer: AllowAllToolPolicy()},
-                default=policy if policy is not None else AllowAllToolPolicy(),
-            )
+            if self._answer is not None:
+                policy = ToolPolicyRouter(
+                    {self._answer: AllowAllToolPolicy()},
+                    default=policy if policy is not None else AllowAllToolPolicy(),
+                )
         external = {
             tool.spec.name: "External calls require approval during evaluation."
             for tool in tools
@@ -140,18 +149,30 @@ class PortableAdapter:
 
     Registration receives a fresh app and the optional scripted provider override.
     Include immutable fixture revisions for any inputs the binding reads outside its module.
+
+    Name the ``answer_tool`` the agent finishes with. For an agent that returns structured
+    output, pass ``answer_tool=None`` and, as ``output``, the named specification its
+    production run uses, so the trial exercises the same path.
     """
 
     agent_name: str
-    answer_tool: str
+    answer_tool: str | None
     binding: Path
     register: Callable[[CayuApp, ModelProvider | None], None]
     provider_factory: Callable[[], ModelProvider]
     knowledge_scope: KnowledgeAccessScope | None = None
     fixture_revisions: tuple[str, ...] = ()
+    output: StructuredOutputSpec | None = None
 
     def __post_init__(self) -> None:
-        ToolCompletionPolicy(tool_names=(self.answer_tool,))
+        if (self.answer_tool is None) == (self.output is None):
+            raise ValueError("Supply an answer tool or a structured output, not both.")
+        if self.answer_tool is not None:
+            ToolCompletionPolicy(tool_names=(self.answer_tool,))
+        elif self.output is not None and not _OUTPUT_NAME.fullmatch(self.output.name or ""):
+            raise ValueError(
+                "Name the structured output with 1 to 64 letters, digits, underscores or hyphens."
+            )
 
     async def _app(self, provider: ModelProvider | None) -> CayuApp:
         selected = provider if provider is not None else self.provider_factory()
@@ -167,8 +188,9 @@ class PortableAdapter:
             app.register_provider(selected, default=True)
             self.register(app, provider)
             tools = app.get_agent(self.agent_name).tools
-            if self.answer_tool not in tools or not isinstance(
-                tools[self.answer_tool].tool, _Recorder
+            if self.answer_tool is not None and (
+                self.answer_tool not in tools
+                or not isinstance(tools[self.answer_tool].tool, _Recorder)
             ):
                 raise ValueError("Register the named answer tool on the selected agent.")
             return app
@@ -178,10 +200,11 @@ class PortableAdapter:
 
     def _contract(self, app: CayuApp) -> dict[str, Any]:
         tools = app.get_agent(self.agent_name).tools
-        return {
-            "tools": sorted(name for name, tool in tools.items() if tool.publish_arguments),
-            "schema": tools[self.answer_tool].schema,
-        }
+        recordable = sorted(name for name, tool in tools.items() if tool.publish_arguments)
+        if self.output is not None:
+            return {"tools": recordable, "output": self.output.model_dump(mode="json")}
+        assert self.answer_tool is not None
+        return {"tools": recordable, "schema": tools[self.answer_tool].schema}
 
     async def _probe(self) -> dict[str, Any]:
         app = await self._app(ScriptedModelProvider([]))
@@ -203,6 +226,17 @@ class PortableAdapter:
     def recordable_tools(self) -> frozenset[str]:
         """Names available for tool call assertions."""
         return frozenset(self._metadata["tools"])
+
+    def output_contract(self) -> dict[str, Any]:
+        """The structured output's name and JSON schema, as production's schema check reads them.
+
+        The host puts one expected value into an output that already passed that check and runs
+        the check again, so this adapter doesn't say which fields or values a case can use.
+        """
+        if self.output is None:
+            raise ValueError("This adapter records an answer tool, not a structured output.")
+        schema = copy_durable_json_value(self.output.json_schema, "json_schema")
+        return {"name": self.output.name, "json_schema": schema}
 
     def adapter_revision(self) -> str:
         """Identify the binding independently of the agent implementation being evaluated."""
@@ -244,7 +278,10 @@ class PortableAdapter:
                 session_id=invocation,
                 messages=[message],
                 target=target,
-                tool_completion=ToolCompletionPolicy(tool_names=(self.answer_tool,)),
+                structured_output=self.output,
+                tool_completion=ToolCompletionPolicy(tool_names=(self.answer_tool,))
+                if self.answer_tool is not None
+                else None,
             )
             async with eval_trial_scope():
                 async for _ in app.run(request):

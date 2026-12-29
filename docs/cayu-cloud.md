@@ -1912,7 +1912,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
 `cases set-sealed-allowance|withdraw-sealed-allowance`,
 `cases set-mission-policy|withdraw-mission-policy`,
-`reach grant|end|rotate`, `cases enable|disable|write|retry-writers|confirm|discard|set-portable-allowance|withdraw-portable-allowance`,
+`reach grant|end|rotate`, `cases enable|disable|write|retry-writers|check-output|confirm|discard|set-portable-allowance|withdraw-portable-allowance`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models use|reset|set`, `gateway providers add|replace|sign-in|remove|on|off`,
 `gateway limits set|alerts`, `organizations limits set`,
@@ -4563,6 +4563,33 @@ runs aren't allowed (`model_runs_not_allowed`) or the allowance or forks are use
 request is kept on this computer without sending a new purchase again automatically (guarded
 confirmations are looked up with `resolve_only: true` on the next `write`). A Cayu Cloud without the
 routes answers that it doesn't offer writing cases yet (`case_writes_not_offered`).
+
+### Checking a structured-output field
+
+An agent that returns structured output submits no final answer, so no case writer can write a
+case for it. Read the session, then say what one field should have been. Put the session's one
+user message, exactly as it was sent, in a file:
+
+```console
+cayu cloud cases check-output --application example-agent --session review-41 \
+  --field /verdict --expected drop < request.txt
+cayu cloud cases check-output --application example-agent --session review-41 \
+  --field /result/safe --expected-json false < request.txt
+```
+
+`--field` is a JSON pointer. `--expected` gives a string and `--expected-json` a number, `true` or
+`false`. A string also needs `--exact`, because other wording can be equally right, unless the
+output's schema limits the field to a fixed list of values. The command drops the final
+line ending of the file and nothing else.
+
+The Organization's Compass checks that the session started from one user message, completed in one
+run and returned that field, and that its Release has a portable adapter for this output
+(`cayu guide evals-production#portable-trials`). It then puts your value into the session's own
+output and runs the schema check production runs. A value that check refuses is refused.
+Compass can't read the message, so check it when you
+review the case. It runs no model and spends nothing. When your value differs from what the session
+returned, the returned value becomes the case's private wrong example. Otherwise add one with
+`cases add-wrong-example`. Follow the job the command prints, then confirm the case like any other.
 
 ### Retrying case writers
 

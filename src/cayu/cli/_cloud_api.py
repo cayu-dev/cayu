@@ -333,6 +333,8 @@ _REPORTED_API_REFUSALS = frozenset(
         # `cayu cloud cases retry-writers`: the Organization's Compass serves no retry of case
         # writers yet; the message names what it serves, what is needed and who upgrades it.
         (409, "case_writer_retry_unsupported"),
+        # `cayu cloud cases check-output`: the Organization's Compass predates it.
+        (409, "output_cases_unsupported"),
         (504, "operator_check_timeout"),
         # `cayu cloud service status`: an Agent with no service whose next deploy starts with
         # its worker paused (`paused`, `paused_at`).

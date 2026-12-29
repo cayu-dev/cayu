@@ -266,14 +266,67 @@ For custom registration, pass your own `register(app, provider)` function to
 fresh app and honor the scripted provider override. Keep the binding file and
 any read-only fixtures fixed across candidates. Supply their content digests
 in `fixture_revisions`. The adapter revision hashes the binding bytes, contract
-version, agent and answer tool, answer schema, recordable tool names, evidence
+version, agent and answer tool, answer or output schema, recordable tool names, evidence
 policy, knowledge scope and declared fixture revisions. Changing a prompt
 alone preserves the pin.
+
+### Agents that return structured output
+
+An agent whose run returns structured output has no final tool to record. Pass
+the specification the production run uses, and leave the answer tool out:
+
+```python
+from pathlib import Path
+
+from cayu.evals.portable import PortableAdapter
+
+from agents.registration import register_agents
+from configuration import configured_provider
+from workflows.review import review_output
+
+_adapter = PortableAdapter(
+    agent_name="reviewer",
+    answer_tool=None,
+    output=review_output(),
+    binding=Path(__file__),
+    register=lambda app, provider: register_agents(app, provider_override=provider),
+    provider_factory=configured_provider,
+)
+
+adapter_revision = _adapter.adapter_revision
+output_contract = _adapter.output_contract
+run_portable_question = _adapter.run_portable_question
+project_portable_evidence = _adapter.project_portable_evidence
+```
+
+Export `output_contract` in place of `REQUIRED_TOOL` and `recordable_tools`.
+Import the specification rather than copying it, so that a changed schema
+changes the adapter revision. Give it a name of 1 to 64 letters, digits,
+underscores or hyphens. If it names a check, register that check in `register`.
+
+`output_contract()` returns the output's name and its JSON schema, unchanged.
+When a person says what one field should have been
+(`cayu cloud cases check-output`), Compass puts that value into the session's
+own validated output and runs the schema check production runs. A value the
+check refuses can't become a case, even if it would pass with other fields
+changed too. A check you registered for the output isn't run.
+
+A text value also needs `--exact`, because different wording can be equally
+right. It doesn't when the check refuses other text in that field because the
+field has a fixed list of values. Every comparison is exact, and numbers
+compare by value, so `3` equals `3.0`.
+
+One binding covers one agent and one output. The trial sends the question as
+the only user message, so it suits a step that starts from a single message.
+
+### Module interface
 
 If you need a different application factory, keep this module interface:
 
 - `REQUIRED_TOOL` names the final tool. `recordable_tools()` returns the set of
   names the trial can record. `adapter_revision()` returns a `sha256:` digest.
+- For structured output, `output_contract()` replaces both names. It returns
+  the output's `name` and its `json_schema`.
 - `await run_portable_question(invocation, question)` returns an open app and
   its trajectory. Use the invocation as the root session ID, pass the exact
   question as the single user message, and finish without resuming. Close the
