@@ -713,6 +713,16 @@ at startup, before accepting work. A book that adds prices to the bundled one, t
 bundled book, so an application limit priced with it also gets live Gateway prices for
 the models it lacks.
 
+When your own code sizes a reservation and needs both current prices and current
+model limits from the same catalog response, call `await provider.read_catalog()`.
+It performs one `/v1/models` lookup and returns a `GatewayCatalog` with `prices`
+(the `PriceBook` from `price_book()`) and `limits` (the `ModelCatalog` of served
+input and output limits, or `None` when no row carries both), without replacing
+the limits `served_model_catalog()` keeps for context policies. Use it only when
+your own code sizes a reservation: a `BudgetPolicy` limit without `pricing=`
+already reads live prices by itself. The snapshot is not a quote; the Gateway can
+change its catalog before a call runs.
+
 To price per-session caps without managing refreshes yourself, compose the same
 provider into `GatewayPrices`. It reads the catalog once and reuses that book for
 `refresh_after_s` (300 seconds unless set); the first call after that reads it again.

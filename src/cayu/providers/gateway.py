@@ -14,6 +14,7 @@ import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
@@ -829,6 +830,30 @@ class GatewayProvider(ChatCompletionsProvider):
         )
 
     @detach_provider_call_traceback
+    async def read_catalog(self) -> GatewayCatalog:
+        """Fetch one fresh Gateway catalog snapshot with both prices and served model limits.
+
+        Uses the same shared, retried lookup as ``price_book()``, for this provider's
+        ``api``, and parses both ``prices`` and ``limits`` from the same ``/v1/models``
+        response. Raises on lookup failure, or ``ValueError`` when the catalog has no
+        usable price, and never falls back to limits read earlier. Models without a
+        usable price or without both limits are absent from that part, and ``limits``
+        is ``None`` when no row carries both.
+
+        ``served_model_catalog()`` keeps its own lifetime limits: limits kept for
+        context policies stay unchanged. The snapshot is not a quote; the Gateway can
+        change its catalog before a call runs.
+        """
+        from cayu.providers._gateway_pricing import catalog_model_limits, catalog_price_book
+
+        models = await self._catalog_models(retry=True)
+        prices = catalog_price_book(
+            models, url=f"{self.base_url.rstrip('/')}/models", wire_api=self._wire_api
+        )
+        limits = catalog_model_limits(models, wire_api=self._wire_api)
+        return GatewayCatalog(prices=prices, limits=limits)
+
+    @detach_provider_call_traceback
     async def usage_price_book(self) -> PriceBook:
         """``price_book()`` with the ids the Gateway retired, for pricing recorded usage.
 
@@ -998,6 +1023,21 @@ def _end_lookup(
     if not lookup.cancelled():
         # Retrieved here so a failure every caller abandoned is not logged as unhandled.
         lookup.exception()
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayCatalog:
+    """One Gateway catalog read's prices and served model limits.
+
+    ``prices`` is the ``PriceBook`` that ``GatewayProvider.price_book()`` returns.
+    ``limits`` is the ``ModelCatalog`` of served ``max_input_tokens`` and
+    ``max_output_tokens`` limits from the same response, or ``None`` when no row
+    carries both. Neither is a price quote: the Gateway can change its catalog
+    before a call runs.
+    """
+
+    prices: PriceBook
+    limits: ModelCatalog | None
 
 
 class GatewayPricesUnavailable(RuntimeError):

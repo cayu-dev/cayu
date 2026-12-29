@@ -92,6 +92,7 @@ from cayu.providers.demo import DEMO_PROVIDER_NAME as DEMO_PROVIDER_NAME
 from cayu.providers.demo import DemoModelProvider as DemoModelProvider
 from cayu.providers.diagnostics import ProviderErrorCapture as ProviderErrorCapture
 from cayu.providers.diagnostics import capture_provider_errors as capture_provider_errors
+from cayu.providers.gateway import GatewayCatalog as GatewayCatalog
 from cayu.providers.gateway import GatewayPrices as GatewayPrices
 from cayu.providers.gateway import GatewayPricesUnavailable as GatewayPricesUnavailable
 from cayu.providers.gateway import GatewayProvider as GatewayProvider
