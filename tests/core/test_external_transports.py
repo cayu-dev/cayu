@@ -91,12 +91,15 @@ def test_what_nobody_can_take_yet_is_bounded(monkeypatch, line):
     assert kept == (0 if line == "one long line" else 1)
 
 
-def test_the_next_frame_is_read_once_the_last_was_taken():
+def test_the_next_frame_is_read_once_the_adapter_is_done_with_the_last(monkeypatch):
     frame = {"method": "item/started", "params": {"turnId": "t"}}
     client = _transport([frame] * 3)
     client.turn_id = "t"
     unread = SimpleNamespace(first_event=0, next_event=0)
     client._router._turn_states["t"] = unread
+    # Only what the transport does before it waits for the next one.
+    base = type(client).__mro__[2]
+    monkeypatch.setattr(base, "next_turn_notification", lambda *_: None, raising=False)
     read = []
 
     def reader():
@@ -111,8 +114,12 @@ def test_the_next_frame_is_read_once_the_last_was_taken():
     for taken in (1, 2):
         thread.join(timeout=0.1)
         assert len(read) == taken
+        # Taken isn't done with: the adapter may still store it.
         unread.first_event += 1
         client.took()
+        thread.join(timeout=0.1)
+        assert len(read) == taken
+        client.next_turn_notification("t")
     # A run that ends without taking the rest lets the reader go.
     client.stop_transport()
     thread.join(timeout=5)

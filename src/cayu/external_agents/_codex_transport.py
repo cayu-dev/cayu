@@ -27,18 +27,22 @@ class BoundedCodexTransport:
     """Mixin for the pinned CodexClient's sole reader and stderr drain.
 
     The SDK queues frames without a bound, so this reads the next one only once the
-    adapter took the last: a guest that writes faster than the run is recorded waits on
-    its pipe. A run may then be as long as its deadline and budget allow. Notifications the
-    SDK would put in any queue but the run's turn's, where nobody reads them, are dropped.
+    adapter is done with the last: a guest that writes faster than the run is recorded waits
+    on its pipe, and a request waits until the usage before it was stored and checked. A run
+    may then be as long as its deadline and budget allow. Notifications the SDK would
+    put in any queue but the run's turn's, where nobody reads them, are dropped.
     """
 
     _proc: Any = None
     _stderr_thread: threading.Thread | None
-    # The turn whose notifications the adapter takes, once Codex started it.
+    # The turn whose notifications the adapter takes, once Codex answered that it started it.
     turn_id: str | None = None
     # Called from the reader thread when a frame was added to `raw_frames`.
     on_raw_frame: Callable[[], None] | None = None
     _released: bool = False
+    # How many of its turn's notifications the adapter is done with.
+    _done: int = 0
+    _withholds: bool = False
     _loose_bytes: int = 0
     _parsed: Any = None
     # Set when Codex's output ended, which it does only once Codex has exited.
@@ -54,12 +58,27 @@ class BoundedCodexTransport:
         self._used_up_bytes = 0
 
     def next_turn_notification(self, turn_id: str) -> Any:
-        notification = super().next_turn_notification(turn_id)  # ty: ignore[unresolved-attribute]
-        self.took()
-        return notification
+        with self._taken:
+            # Asking for the next, the adapter is done with those it took: they are recorded.
+            turn = self._turn(turn_id)
+            self._done = 0 if turn is None else turn.first_event
+            self._taken.notify_all()
+        return super().next_turn_notification(turn_id)  # ty: ignore[unresolved-attribute]
+
+    def withhold_answers(self) -> None:
+        """Answer no request from now on: the run ends, and any answer lets Codex go on.
+
+        Even declined, Codex takes its next model step, which somebody pays and nobody records.
+        """
+        self._withholds = True
+
+    def _write_message(self, payload: dict[str, Any]) -> None:
+        if self._withholds and "method" not in payload:
+            return
+        super()._write_message(payload)  # ty: ignore[unresolved-attribute]
 
     def took(self) -> None:
-        """The adapter took a frame, so the reader may go on."""
+        """The adapter took the raw frames, so the reader may go on."""
         with self._taken:
             self._taken.notify_all()
 
@@ -73,9 +92,12 @@ class BoundedCodexTransport:
     def _has_untaken(self) -> bool:
         if self.raw_frames:
             return True
+        turn = self._turn(self.turn_id)
+        return turn is not None and turn.next_event > self._done
+
+    def _turn(self, turn_id: str | None) -> Any:
         router = getattr(self, "_router", None)
-        turn = None if router is None else router._turn_states.get(self.turn_id)
-        return turn is not None and turn.next_event > turn.first_event
+        return None if router is None else router._turn_states.get(turn_id)
 
     def stop_transport(self) -> None:
         """Unblock SDK writes even when guest cleanup reported a failure."""
@@ -88,7 +110,14 @@ class BoundedCodexTransport:
     def _read_message(self) -> dict[str, Any]:
         while True:
             message, size = self._read_frame()
-            if "method" not in message or "id" in message:
+            if "method" not in message:
+                result = message.get("result")
+                turn = result.get("turn") if isinstance(result, dict) else None
+                if isinstance(turn, dict) and isinstance(turn.get("id"), str):
+                    # Known here first, so what comes next already waits for the adapter.
+                    self.turn_id = turn["id"]
+                return message
+            if "id" in message:
                 return message
             turn_id = self._queued_turn(message)
             if self._released or turn_id is None or turn_id != (self.turn_id or turn_id):

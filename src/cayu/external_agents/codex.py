@@ -152,6 +152,8 @@ class CodexAgentAdapter:
             except BaseException:
                 future.cancel()
                 allowed = False
+                if client is not None and context.execution_deadline.expired:
+                    client.withhold_answers()
             finally:
                 with futures_lock:
                     futures.discard(future)
@@ -280,7 +282,6 @@ class CodexAgentAdapter:
                     for raw in raw_observations():
                         yield raw
                 turn = answer.result()
-                client.turn_id = turn.turn.id
                 counters: dict[str, int] = {}
                 final_text: str | None = None
                 fallback_text: str | None = None
@@ -397,6 +398,8 @@ class CodexAgentAdapter:
             finally:
 
                 async def close() -> None:
+                    if client is not None:
+                        client.withhold_answers()
                     closing.set()
                     if client is not None:
                         # Nobody takes frames now, and a launcher may close only once what
