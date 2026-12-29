@@ -278,6 +278,41 @@ async def await_process_launch(
     return cancellation
 
 
+async def await_task_resisting_cancellation(
+    task: asyncio.Future[_ResultT],
+) -> tuple[CapturedAwaitableOutcome[_ResultT], asyncio.CancelledError | None]:
+    """Wait for ``task`` to finish without uncancelling or re-cancelling the caller.
+
+    Unlike ``await_shielded_task_outcome``, this leaves ``Task.cancelling()``
+    intact and consumes any pending cancellation delivery so returning normally
+    never leaves an undelivered ``_must_cancel`` request on the caller.
+    """
+
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+    current_task = asyncio.current_task()
+    while current_task is not None and getattr(current_task, "_must_cancel", False) is True:
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+    if task.cancelled():
+        try:
+            task.result()
+        except asyncio.CancelledError as cancelled:
+            return CapturedAwaitableOutcome(error=cancelled), cancellation
+    exc = task.exception()
+    if exc is not None:
+        return CapturedAwaitableOutcome(error=exc), cancellation
+    return CapturedAwaitableOutcome(result=task.result()), cancellation
+
+
 async def await_shielded_task_outcome(
     task: asyncio.Future[_ResultT],
     *,

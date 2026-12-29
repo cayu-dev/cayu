@@ -2858,6 +2858,11 @@ class TaskStoreDispatcher(Dispatcher):
                     # Nothing is left to renew; the owner stops this heartbeat.
                     return None
                 renewal_started = loop.time()
+                if renewal_started >= claim_deadline_monotonic:
+                    raise TaskClaimLost(
+                        "Dispatch task heartbeat acknowledgement did not arrive before "
+                        "the last positively known lease deadline."
+                    )
                 renewal_task = asyncio.create_task(
                     self._tasks.heartbeat(
                         task_id,
@@ -2889,15 +2894,22 @@ class TaskStoreDispatcher(Dispatcher):
                     raise
                 if renewed.lease_expires_at is None:  # pragma: no cover - store contract
                     raise TaskClaimLost("Dispatch heartbeat returned no worker lease.")
-                lease_authority.lease_expires_at = renewed.lease_expires_at
-                claim_deadline_monotonic = _conservative_dispatch_lease_deadline(
+                now = loop.time()
+                renewed_deadline = _conservative_dispatch_lease_deadline(
                     renewal_started,
                     self._lease_seconds,
                 )
-                if loop.time() >= claim_deadline_monotonic:
+                if now >= renewed_deadline:
                     raise TaskClaimLost(
                         "Dispatch task heartbeat acknowledgement consumed the renewed lease."
                     )
+                if now >= claim_deadline_monotonic:
+                    raise TaskClaimLost(
+                        "Dispatch task heartbeat acknowledgement arrived after "
+                        "the last positively known lease deadline."
+                    )
+                lease_authority.lease_expires_at = renewed.lease_expires_at
+                claim_deadline_monotonic = renewed_deadline
                 if _task_cancellation_requested(renewed):
                     # Use the existing owned natural-drain path. Interrupting
                     # an opaque dispatch waiter is not proof its effects ended.

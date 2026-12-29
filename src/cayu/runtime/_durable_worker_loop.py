@@ -1190,6 +1190,9 @@ async def run_durable_lease_heartbeat(
         wait_result = _normalize_worker_wait_result(await wait(wait_seconds, stop))
         if wait_result is DurableWorkerWaitResult.STOP:
             return stopped_outcome
+        if lease_deadline is not None and clock() >= lease_deadline():
+            assert deadline_failure is not None
+            raise deadline_failure()
         try:
             update = await heartbeat()
             outcome = None if after_heartbeat is None else await after_heartbeat(update)

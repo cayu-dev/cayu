@@ -41,6 +41,8 @@ class TaskLeaseAuthority:
         self.keep_renewing_on_cancellation = False
         # Whether the cancellation the heartbeat saw only fences a claim its worker lost.
         self.cancelled_by_worker_loss = False
+        # Set when a drain heartbeat loses lease authority after the initial heartbeat stopped.
+        self.authority_lost: BaseException | None = None
         self.handoff_id = handoff_id
         self.lock = asyncio.Lock()
 

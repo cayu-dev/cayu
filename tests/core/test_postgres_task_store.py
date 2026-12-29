@@ -6475,3 +6475,269 @@ def test_postgres_immediate_retry_successor_notifies_remote_waiter(postgres_dsn)
             await consumer.close()
 
     asyncio.run(run())
+
+
+def test_postgres_worker_rejects_post_deadline_renewal_and_drain_lease_loss(
+    postgres_dsn,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from cayu.tasks import worker as task_worker
+
+    async def run() -> None:
+        await _truncate(postgres_dsn)
+        store = _new_store(postgres_dsn)
+        app = CayuApp(task_store=store, enable_logging=False)
+        try:
+            # 1. Normal renewal (busy_retry=False) whose acknowledgement arrives
+            # past the prior monotonic deadline must be rejected without advancing
+            # local lease authority.
+            created = await store.create_task(TaskCreate(task_id="pg-late-renewal", type="job"))
+            claim = await store.claim_task("pg-owner-1", lease_seconds=30)
+            assert claim is not None and claim.lease_expires_at is not None
+
+            now = 100.0
+            prior_deadline = 115.0
+            authority = task_worker._TaskLeaseAuthority(
+                claim.lease_expires_at,
+                claim_generation=claim.claim_generation,
+                task_id=claim.id,
+                worker_id="pg-owner-1",
+                deadline_monotonic=prior_deadline,
+            )
+            original_heartbeat = store.heartbeat
+
+            async def stalled_heartbeat(*args, **kwargs):
+                nonlocal now
+                updated = await original_heartbeat(*args, **kwargs)
+                now = 117.0
+                return updated
+
+            monkeypatch.setattr(store, "heartbeat", stalled_heartbeat)
+            monkeypatch.setattr(task_worker, "monotonic", lambda: now)
+            with pytest.raises(TaskClaimLost):
+                await task_worker._renew_task_lease_before_deadline(
+                    store,
+                    claim.id,
+                    "pg-owner-1",
+                    30,
+                    lease_authority=authority,
+                    claim_deadline_monotonic=prior_deadline,
+                    busy_retry=False,
+                )
+            assert authority.deadline_monotonic == prior_deadline
+            assert authority.lease_expires_at == claim.lease_expires_at
+
+            # Simulate worker crash before fencing: while the store-committed
+            # renewal holds, no other worker may claim it; once expired, reclaim
+            # fences the started task as cancellation_requested.
+            await store.mark_claimed_task_execution_started(
+                created.id, "pg-owner-1", claim_generation=claim.claim_generation
+            )
+            assert await store.reclaim_expired() == []
+            assert await store.claim_task("pg-owner-2") is None
+            monkeypatch.setattr(store, "heartbeat", original_heartbeat)
+            await expire_lost_worker_lease(store, created.id)
+            reclaimed = await store.reclaim_expired()
+            assert reclaimed == []
+            fenced = await store.load_task(created.id)
+            assert fenced is not None
+            assert fenced.status_reason == "cancellation_requested"
+            assert await store.claim_task("pg-owner-2") is None
+
+            # 2. Stopped-handler drain rejects post-deadline renewal, interrupts
+            # promptly, settles CANCELLED, and surfaces TaskClaimLost.
+            drain_task = await store.create_task(
+                TaskCreate(task_id="pg-late-drain-renewal", type="job")
+            )
+            drain_now = 200.0
+            in_drain = False
+            drain_entered = asyncio.Event()
+            handler_started = asyncio.Event()
+            handler_interrupted = asyncio.Event()
+            release_handler = asyncio.Event()
+            captured_authority: list[task_worker._TaskLeaseAuthority] = []
+
+            original_quiesce = task_worker._quiesce_task_retry_handler_before_terminalization
+
+            async def wrapped_quiesce(*args, **kwargs):
+                nonlocal in_drain
+                in_drain = True
+                auth = args[6] if len(args) > 6 else kwargs["lease_authority"]
+                captured_authority.append(auth)
+                drain_entered.set()
+                return await original_quiesce(*args, **kwargs)
+
+            async def stalled_drain_heartbeat(*args, **kwargs):
+                nonlocal drain_now
+                updated = await original_heartbeat(*args, **kwargs)
+                if in_drain:
+                    auth = captured_authority[0]
+                    assert auth.deadline_monotonic is not None
+                    drain_now = auth.deadline_monotonic + 0.25
+                return updated
+
+            async def fast_wait(seconds: float, stop: asyncio.Event) -> bool:
+                nonlocal drain_now
+                if stop.is_set():
+                    return True
+                await asyncio.sleep(0.01)
+                if stop.is_set():
+                    return True
+                drain_now += seconds
+                return False
+
+            async def handler(_app, _task, _worker_id):
+                handler_started.set()
+                try:
+                    await release_handler.wait()
+                except asyncio.CancelledError:
+                    handler_interrupted.set()
+                    raise
+                return {}
+
+            monkeypatch.setattr(
+                task_worker,
+                "_quiesce_task_retry_handler_before_terminalization",
+                wrapped_quiesce,
+            )
+            monkeypatch.setattr(store, "heartbeat", stalled_drain_heartbeat)
+            monkeypatch.setattr(task_worker, "monotonic", lambda: drain_now)
+            monkeypatch.setattr(task_worker, "_wait_or_stop", fast_wait)
+
+            worker_task = asyncio.create_task(
+                run_task_worker(
+                    app,
+                    store,
+                    handler,
+                    worker_id="pg-drain-owner",
+                    lease_seconds=3,
+                    max_tasks=1,
+                    poll_interval_s=0.01,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                    interrupt_on_cancel=True,
+                    execution_grace_s=60,
+                )
+            )
+            try:
+                await asyncio.wait_for(handler_started.wait(), 5)
+                await store.cancel_task(drain_task.id, {"code": "operator"})
+                await asyncio.wait_for(drain_entered.wait(), 5)
+                done, _ = await asyncio.wait({worker_task}, timeout=3.0)
+                assert done, "Postgres worker did not stop after post-deadline drain renewal"
+                with pytest.raises(TaskClaimLost):
+                    worker_task.result()
+                assert handler_interrupted.is_set()
+                settled = await store.load_task(drain_task.id)
+                assert settled is not None and settled.status is TaskStatus.CANCELLED
+            finally:
+                release_handler.set()
+                if not worker_task.done():
+                    worker_task.cancel()
+                    await asyncio.gather(worker_task, return_exceptions=True)
+
+            # 3. Elapsed retry drain awaits an in-flight committed renewal before
+            # settling the retry deadline so the receipt digest matches the store.
+            from cayu.tasks import TaskRetryAttemptReport, TaskRetryBudget
+
+            elapsed_task = await store.create_task(
+                TaskCreate(
+                    task_id="pg-elapsed-in-flight-drain-renewal",
+                    type="job",
+                    retry_policy=TaskRetryPolicy(max_attempts=2, max_elapsed_seconds=1.0),
+                    retry_budget=TaskRetryBudget(max_elapsed_seconds=None),
+                )
+            )
+            elapsed_started = asyncio.Event()
+            elapsed_in_drain = False
+            elapsed_drain_entered = asyncio.Event()
+            elapsed_renewal_committed = asyncio.Event()
+            release_elapsed_ack = asyncio.Event()
+            release_elapsed_handler = asyncio.Event()
+            paused_elapsed_ack = False
+
+            async def wrapped_elapsed_quiesce(*args, **kwargs):
+                nonlocal elapsed_in_drain
+                elapsed_in_drain = True
+                elapsed_drain_entered.set()
+                return await original_quiesce(*args, **kwargs)
+
+            async def delayed_elapsed_heartbeat(*args, **kwargs):
+                nonlocal paused_elapsed_ack
+                if elapsed_in_drain and not paused_elapsed_ack:
+                    paused_elapsed_ack = True
+                    # Extend with a distinct lease duration so Postgres commits a new
+                    # lease_expires_at strictly ahead of the pre-drain lease.
+                    kwargs = {**kwargs, "extend_seconds": 60}
+                    updated = await original_heartbeat(*args, **kwargs)
+                    elapsed_renewal_committed.set()
+                    await release_elapsed_ack.wait()
+                    return updated
+                return await original_heartbeat(*args, **kwargs)
+
+            async def fast_elapsed_wait(_seconds: float, stop: asyncio.Event) -> bool:
+                if stop.is_set():
+                    return True
+                await asyncio.sleep(0.01)
+                return stop.is_set()
+
+            async def elapsed_handler(_app, _task, _worker_id):
+                elapsed_started.set()
+                await release_elapsed_handler.wait()
+                return TaskRetryAttemptReport(
+                    idempotency_key="pg-elapsed-handler-finished",
+                    disposition=TaskRetryAttemptDisposition.SUCCEEDED,
+                    result={"ok": True},
+                    token_count=4,
+                    estimated_cost=Decimal("0.02"),
+                )
+
+            monkeypatch.undo()
+            monkeypatch.setattr(
+                task_worker,
+                "_quiesce_task_retry_handler_before_terminalization",
+                wrapped_elapsed_quiesce,
+            )
+            monkeypatch.setattr(store, "heartbeat", delayed_elapsed_heartbeat)
+            monkeypatch.setattr(task_worker, "_wait_or_stop", fast_elapsed_wait)
+
+            elapsed_worker = asyncio.create_task(
+                run_task_worker(
+                    app,
+                    store,
+                    elapsed_handler,
+                    worker_id="pg-elapsed-owner",
+                    lease_seconds=30,
+                    max_tasks=1,
+                    poll_interval_s=0.01,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                    interrupt_on_cancel=False,
+                )
+            )
+            try:
+                await asyncio.wait_for(elapsed_started.wait(), 5)
+                # Wait past the 1s max_elapsed_seconds on Postgres's clock.
+                await asyncio.wait_for(elapsed_drain_entered.wait(), 5)
+                await asyncio.wait_for(elapsed_renewal_committed.wait(), 5)
+                release_elapsed_handler.set()
+                asyncio.get_running_loop().call_later(0.05, release_elapsed_ack.set)
+                done, _ = await asyncio.wait({elapsed_worker}, timeout=5.0)
+                assert done, "Postgres worker did not settle elapsed retry after drain renewal"
+                assert elapsed_worker.result() == 1
+                settled_elapsed = await store.load_task(elapsed_task.id)
+                assert settled_elapsed is not None
+                assert settled_elapsed.status is TaskStatus.FAILED
+                assert settled_elapsed.retry_series is not None
+                assert settled_elapsed.retry_series.cumulative_tokens == 4
+            finally:
+                release_elapsed_handler.set()
+                release_elapsed_ack.set()
+                if not elapsed_worker.done():
+                    elapsed_worker.cancel()
+                    await asyncio.gather(elapsed_worker, return_exceptions=True)
+        finally:
+            await app.aclose()
+            await store.close()
+
+    asyncio.run(asyncio.wait_for(run(), 30))
