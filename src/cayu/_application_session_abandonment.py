@@ -112,16 +112,20 @@ class SessionAbandonmentEntrances:
         remain unknown. A live owner, unfinished attached task or unattested
         fresh run stays alone. Expired attached task owners are recovered by the
         task worker's separate handoff recovery.
-        Missing terminal evidence of an already committed abandonment is finished
-        immediately. Interrupted sessions from the last seven days with a validated
-        pending interruption marker are also repaired without the window; native
-        admission still protects a live publisher. Fully published pauses are not
-        selected by this repair. It
-        also finishes every completed, failed or paused turn whose process stopped
-        before it published its terminal events or released its session, as
-        :meth:`recover_abandoned_sessions` does. The server runs this on a schedule (``ServerLifecycleConfig``); call it yourself
-        when you run Cayu without the server. Results list only the sessions it
-        acted on.
+        Missing terminal evidence and pending environment cleanup of an already
+        committed abandonment are finished immediately: of any age on stores
+        that keep failure-look marks (Memory, SQLite, PostgreSQL), and within
+        the last seven days on custom stores without failure-look marks.
+        Non-decision interrupted repairs (validated pending interruption
+        markers, unfinished sandbox discards, unwithdrawn held calls, and
+        unsaved bindings from a lost recovery) stay limited to the last seven
+        days without the inactivity window; native admission still protects a
+        live publisher. Fully published pauses are not selected by this repair.
+        Unsettled committed terminal decisions on completed, failed, or paused
+        turns are finished regardless of age, as
+        :meth:`recover_abandoned_sessions` does. The server runs this on a
+        schedule (``ServerLifecycleConfig``); call it yourself when you run
+        Cayu without the server. Results list only the sessions it acted on.
         """
 
         return tuple(

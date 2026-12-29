@@ -2793,9 +2793,16 @@ A live owner or unattested fresh run is left alone. An unfinished attached task
 remains with the task worker's separate expired-handoff recovery. One session's
 failure is reported with a `failed` action
 and never stops the sweep. The sweep also finishes an abandonment that failed a
-session but stopped before publishing `session.failed` or settling the run's
-interaction (a process that died in between), immediately for abandonments from
-the last seven days. Model settlement commits its exact terminal decision together
+session but stopped before publishing `session.failed`, settling the run's
+interaction, or finishing its environment cleanup (including removing a sandbox
+allocation left by a lost worker). On stores that keep failure-look marks
+(Memory, SQLite, and PostgreSQL), owed `failed` sessions are finished however
+old; on custom stores without failure-look marks, that scan stays limited to the
+last seven days. `completed` sessions and unsettled committed terminal decisions
+on any status are discovered through indexed markers with no seven-day limit.
+Non-decision repairs on `interrupted` sessions (validated pending interruption
+markers, unfinished sandbox discards, unwithdrawn held calls, and unsaved
+bindings left by a lost recovery) remain limited to the last seven days. Model settlement commits its exact terminal decision together
 with the model stage and interaction outcome. Other interrupted recovery paths
 retain their pending interruption marker. Native committed decisions and validated
 interruption markers are repaired without inactivity grace; native admission still
@@ -2822,11 +2829,14 @@ finishes it. The other process remembers it, and reads it again only once it cha
 environment was registered. After an upgrade that adds the mark,
 or that teaches the sweeps a new kind of debt, the first sweep reads every failed session
 once, however old. It stores what it found page by page, so a sweep that is stopped goes on
-where it was. This sweep finishes only what ended in the last seven days and otherwise just
-stores the mark. `recover_abandoned_sessions` has no such limit. On PostgreSQL a sweep leaves
+where it was. On stores that keep failure-look marks, `reconcile_orphaned_sessions` finishes
+any owed `failed` session however old (including sandbox allocations left by runs lost more
+than seven days ago) and reads settled failed sessions zero times afterward, just as
+`recover_abandoned_sessions` has no age limit. On PostgreSQL a sweep leaves
 out a session whose row another transaction has locked, and the next sweep looks at it. If the
 lock is taken after the sweep read the page, finishing that session waits for it. A custom
-`SessionStore` keeps no marks, and its failed sessions are listed in every sweep.
+`SessionStore` keeps no marks, and its failed sessions are listed in every sweep, with
+`reconcile_orphaned_sessions` stopping at the last seven days.
 
 The sweep doesn't free an `interrupted` session whose stop is fully published but whose
 worker was lost before it released the session. Such a session refuses a new message and

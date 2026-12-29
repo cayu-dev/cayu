@@ -990,13 +990,10 @@ class SessionAbandonment:
         self._session_recovery = session_recovery
         self._environment_lifecycle = environment_lifecycle
         self._resolve_registered_environment = resolve_registered_environment
-        # For the sweeps with a time limit and for those without: the failed sessions that wait
-        # for an environment which isn't registered here, each with the stamp of that look. The
-        # stamp goes with any change of the session, so until then it isn't read again.
-        self._waits_elsewhere: dict[bool, dict[str, tuple[int, frozenset[str]]]] = {
-            True: {},
-            False: {},
-        }
+        # The failed sessions that wait for an environment which isn't registered here, each with
+        # the stamp of that look. The stamp goes with any change of the session, so until then it
+        # isn't read again.
+        self._waits_elsewhere: dict[str, tuple[int, frozenset[str]]] = {}
 
     async def abandon(
         self,
@@ -2401,13 +2398,16 @@ class SessionAbandonment:
         registration or task attribution. Native
         invocation admission still guards recovery; permanent abandonment also
         freezes its attached task set. It then finishes abandonments
-        that failed a session but stopped before its terminal evidence
-        (``_finish_unfinished_failures``), and terminal turns whose run stopped
-        before it published what their decision owes (``recover_committed_outcomes``).
+        that failed a session but stopped before its terminal evidence or environment cleanup
+        (``_finish_unfinished_failures``, of any age on stores that keep failure-look marks,
+        or within ``_UNFINISHED_TERMINAL_LOOKBACK`` on stores that do not), and terminal turns
+        whose run stopped before it published what their decision owes
+        (``recover_committed_outcomes``, unbounded across statuses).
         Interrupted sessions from the last seven days with a validated pending
         interruption marker also finish through the existing recovery owner, and so do
-        interrupted or failed ones whose sandbox a person had begun to discard, or whose
-        files a recovery had still to copy back when it was lost itself.
+        interrupted ones from the last seven days (or failed ones of any age on marked stores)
+        whose sandbox a person had begun to discard, or whose files a recovery had still to
+        copy back when it was lost itself.
         One session's failure is reported, not raised, so it can't hold up the rest.
         A lost run whose execution profile changed with at least one changed
         component stored as opaque (``PROCESS_LOCAL``) is abandoned and finished
@@ -2563,9 +2563,7 @@ class SessionAbandonment:
             )
         )
 
-    async def _look(
-        self, session: Session, checkpoint: dict[str, Any] | None, *, finishes: bool
-    ) -> _Look:
+    async def _look(self, session: Session, checkpoint: dict[str, Any] | None) -> _Look:
         """Whether a sweep has anything to finish for a failed session until it changes.
 
         Every kind of debt is decided here, whichever sweep finishes it. ``OWES_NOTHING`` needs
@@ -2573,8 +2571,7 @@ class SessionAbandonment:
         has none, and a subagent that is still open counts as owed: nothing in the session
         would say that it ended.
 
-        It only reads, unless the sweep ``finishes`` this session: then it also says that files
-        may be lost, which else stays owed.
+        It only reads, except that it also says when files may be lost, which else stays owed.
         """
 
         waits = _waits_for_environments(session, checkpoint)
@@ -2619,18 +2616,16 @@ class SessionAbandonment:
             if await self._incomplete_recovery.has_unfinished_linked_failure_binding(session):
                 return OWES
             if files_out_of_reach(session.status, checkpoint) is not None:
-                if (
-                    not finishes
-                    or await self._incomplete_recovery.execution_owner(session) == "live"
-                ):
+                if await self._incomplete_recovery.execution_owner(session) == "live":
                     return OWES
                 # Not every sweep says so by itself, and none looks again after this.
                 if (await self._say_files_are_out_of_reach(session)).events:
                     return OWES
         if not elsewhere:
             return OWES_NOTHING
-        missing = frozenset(name for name in elsewhere if not self._environment_registered(name))
-        return _Look(owes=True, missing=missing)
+        if any(map(self._environment_registered, elsewhere)):
+            return OWES
+        return _Look(owes=True, missing=frozenset(elsewhere))
 
     async def _sweep_failed(
         self,
@@ -2641,27 +2636,27 @@ class SessionAbandonment:
     ) -> list[IncompleteSessionRecoveryResult]:
         """Run ``finish`` on each failed session of ``query`` that may owe something.
 
-        One that owes nothing is not read again until it changes. That is stored for each page
-        before the next one is read, so a sweep that is stopped goes on where it was. Only
-        those that ended since ``ended_since`` are finished. An older one is still looked at
-        once, and then left to the sweeps without that limit.
+        On a store that keeps failure-look marks, every failed session still marked as owed is
+        finished however old. One that owes nothing is not read again until it changes. That is
+        stored for each page before the next one is read, so a sweep that is stopped goes on
+        where it was.
 
         One that only waits for an environment which isn't registered here can't be settled: an
         application that has it finishes the session. This application remembers it, and until
         the session changes or the environment is registered, a pass only lists its row.
 
-        A store that can't keep this lists every failed session each time, as far back as
-        ``ended_since``.
+        A store that can't keep failure-look marks lists failed sessions each time, stopping at
+        ``ended_since`` when given.
         """
 
-        waits = self._waits_elsewhere[ended_since is not None]
+        waits = self._waits_elsewhere
         still_waiting: set[str] = set()
         results: list[IncompleteSessionRecoveryResult] = []
         cursor: str | None = None
         while True:
             query = query.model_copy(update={"status": SessionStatus.FAILED, "cursor": cursor})
             page = await self._session_store._look_at_failed_sessions(
-                query, rules=FAILED_SESSION_RULES, seen_since=ended_since
+                query, rules=FAILED_SESSION_RULES
             )
             keeps_looks = page is not None
             stamps = {} if page is None else page.stamps
@@ -2678,8 +2673,7 @@ class SessionAbandonment:
             checkpoints = await self._checkpoints_of(stamps.keys() - waiting)
             settled: dict[str, int] = {}
             for session in page.sessions:
-                recent = ended_since is None or session.updated_at >= ended_since
-                if not recent and not keeps_looks:
+                if not keeps_looks and ended_since is not None and session.updated_at < ended_since:
                     return results
                 if keeps_looks and session.id not in stamps:
                     # Somebody is changing it, and finishing it would wait for them. It isn't
@@ -2690,14 +2684,12 @@ class SessionAbandonment:
                 read = session.id in checkpoints
                 checkpoint = checkpoints.get(session.id)
                 if not (read and _surely_owes_nothing(session, checkpoint)):
-                    result = await finish(session) if recent else None
+                    result = await finish(session)
                     if result is not None:
                         results.append(result)
                         continue
                     try:
-                        look = (
-                            await self._look(session, checkpoint, finishes=recent) if read else OWES
-                        )
+                        look = await self._look(session, checkpoint) if read else OWES
                         if look.missing:
                             waits[session.id] = (stamps[session.id], look.missing)
                             still_waiting.add(session.id)
@@ -2716,8 +2708,9 @@ class SessionAbandonment:
                     settled, rules=FAILED_SESSION_RULES
                 )
             if page.next_cursor is None or page.next_cursor == cursor:
-                for session_id in waits.keys() - still_waiting:
-                    waits.pop(session_id, None)
+                if keeps_looks and not query.inactive_for_seconds:
+                    for session_id in waits.keys() - still_waiting:
+                        waits.pop(session_id, None)
                 return results
             cursor = page.next_cursor
 
@@ -2748,9 +2741,10 @@ class SessionAbandonment:
         An abandonment commits ``failed`` before it publishes ``session.failed`` and
         settles the run's interaction, so a process that died in between, or a
         publication that failed, leaves a failed session no running-session sweep
-        selects again. This revisits failed sessions that ended within
-        ``_UNFINISHED_TERMINAL_LOOKBACK``, newest first, and finishes each
-        abandoned one still missing that evidence. Native linked-task failure
+        selects again. On stores that keep failure-look marks, this finishes every
+        owed failed session regardless of age, newest first. On stores without
+        failure-look marks, it revisits only failed sessions that ended within
+        ``_UNFINISHED_TERMINAL_LOOKBACK``. Native linked-task failure
         decisions retain their own exact task/terminal owner through this scan. So does the
         failure of a closed approval, which stores no decision.
         """

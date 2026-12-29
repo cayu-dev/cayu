@@ -20,8 +20,21 @@ from tests.core.test_delete_a_session_that_waits_on_a_subagent import _waits
 from tests.core.test_files_of_a_lost_run import LOST, _files, _lose, _owes, equip
 from tests.core.test_files_of_a_lost_run import tasks as lost_run_tasks  # noqa: F401
 from tests.core.test_late_copy_back import workers as workers
+from tests.core.test_session_execution_presence import _stores
+from tests.runtime.runtime_provider_support import VersionedFakeProvider
+from tests.runtime.test_orphaned_session_reconciliation import (
+    _profile_app,
+    _profile_tool,
+    _ProfileClock,
+    _RecoverableSlot,
+    _request,
+    _slot,
+    _tool_call_events,
+    _WorkerDied,
+)
 
 from cayu import EventType, RunRequest, SessionStatus
+from cayu.environments import Environment
 from cayu.runtime import _failed_session_debts, _session_abandonment
 from cayu.sessions import InMemorySessionStore
 from cayu.sessions.queries import SessionQuery
@@ -89,8 +102,8 @@ async def _recovers_of_terminal_tasks(world):
 SWEEPS = [_reconciles, _recovers, _recovers_of_terminal_tasks]
 
 
-async def _listed(store, *, rules=RULES, seen_since=None):
-    page = await store._look_at_failed_sessions(SessionQuery(), rules=rules, seen_since=seen_since)
+async def _listed(store, *, rules=RULES):
+    page = await store._look_at_failed_sessions(SessionQuery(), rules=rules)
     return page.stamps
 
 
@@ -199,15 +212,15 @@ def test_new_rules_look_at_every_session_again(backend, request, sqlite_resource
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_an_old_session_is_listed_once_for_a_sweep_with_a_limit(backend, request, sqlite_resources):
+def test_an_old_stamped_session_stays_listed_until_settled(backend, request, sqlite_resources):
     async def scenario(world):
         await _fails(world, "source")
-        later = datetime.now(UTC) + timedelta(days=1)
-        earlier = later - timedelta(days=2)
-        assert set(await _listed(world.store, seen_since=later)) == {"source"}
-        assert not await _listed(world.store, seen_since=later)
-        assert set(await _listed(world.store, seen_since=earlier)) == {"source"}
-        assert set(await _listed(world.store)) == {"source"}
+        stamps = await _listed(world.store)
+        assert set(stamps) == {"source"}
+        await _age_session(world.store, "source", days=10)
+        assert await _listed(world.store) == stamps
+        await world.store._settle_failed_session_looks(stamps, rules=RULES)
+        assert not await _listed(world.store)
         await _cleaned(world)
 
     _in_world(scenario, backend, request, sqlite_resources)
@@ -660,3 +673,297 @@ def test_a_sweep_that_is_stopped_goes_on_where_it_was(
             await world.store.delete_session(name)
 
     _in_world(scenario, backend, request, sqlite_resources)
+
+
+async def _expire_owner(store, session_id):
+    if isinstance(store, (InMemorySessionStore, SQLiteSessionStore)):
+        store._ownership_clock = lambda: datetime.now(UTC) + timedelta(hours=1)
+        return
+    await _execute(
+        store,
+        "UPDATE cayu_session_execution_owners SET owner_json = "
+        "jsonb_set(owner_json, '{lease_expires_at}', '\"2020-01-01T00:00:00+00:00\"') "
+        f"WHERE session_id = '{session_id}'",
+    )
+
+
+async def _age_session(store, session_id, *, days):
+    old_at = datetime.now(UTC) - timedelta(days=days)
+    if isinstance(store, InMemorySessionStore):
+        session = store._sessions[session_id]
+        store._sessions[session_id] = session.model_copy(update={"updated_at": old_at})
+        return
+    await _execute(
+        store,
+        f"UPDATE cayu_sessions SET updated_at = '{old_at.isoformat()}' WHERE id = '{session_id}'",
+    )
+
+
+def _allocation_app(store, clock, factory):
+    return _profile_app(
+        store,
+        clock=clock,
+        tool=_profile_tool(identity=None, crash=False),
+        provider=VersionedFakeProvider(_tool_call_events()),
+        environment=factory,
+    )
+
+
+async def _count_store_reads(store, monkeypatch, sweep):
+    """Count reads on ``store`` during ``sweep`` without turning it into a custom store."""
+
+    reads, store_type = Counter(), type(store)
+
+    def counted(name, real):
+        @functools.wraps(real)
+        async def read(*arguments, **options):
+            reads[name] += 1
+            return await real(*arguments, **options)
+
+        return read
+
+    with monkeypatch.context() as patch:
+        for name in ("load", "load_checkpoint", "load_checkpoints", "query_events"):
+            patch.setattr(store_type, name, counted(name, getattr(store_type, name)))
+        await sweep()
+    return sum(reads.values())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_sandbox_allocation_older_than_seven_days_is_reaped(
+    backend, monkeypatch, request, sqlite_resources
+):
+    """A lost run's pending allocation is still reaped after a week, then idle sweeps read none."""
+
+    async def scenario():
+        async with _stores(backend, request, sqlite_resources) as (store, _):
+            clock = _ProfileClock(datetime.now(UTC))
+            environment = Environment(_slot().environment.spec)
+            dying = _RecoverableSlot(environment, die=True)
+            slot = _RecoverableSlot(environment)
+            writer = _allocation_app(store, clock, dying)
+            elsewhere = _allocation_app(store, clock, None)
+            here = _allocation_app(store, clock, slot)
+            try:
+                with pytest.raises(_WorkerDied):
+                    async for _ in writer.run(_request("source")):
+                        pass
+                await _expire_owner(store, "source")
+
+                # A process without the environment abandons the session and stamps the look.
+                for _ in range(2):
+                    await elsewhere.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert (await store.load("source")).status is SessionStatus.FAILED
+                assert slot.reaped == []
+
+                # More than a week passes before a process with the environment sweeps.
+                await _age_session(store, "source", days=10)
+                assert (
+                    await _count_store_reads(
+                        store,
+                        monkeypatch,
+                        lambda: elsewhere.reconcile_orphaned_sessions(inactive_for_seconds=0),
+                    )
+                    == 0
+                )
+
+                await here.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert len(slot.reaped) == 1
+
+                # The next sweep settles the session; later sweeps read nothing.
+                await here.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert (
+                    await _count_store_reads(
+                        store,
+                        monkeypatch,
+                        lambda: here.reconcile_orphaned_sessions(inactive_for_seconds=0),
+                    )
+                    == 0
+                )
+                assert (
+                    await _count_store_reads(
+                        store,
+                        monkeypatch,
+                        lambda: elsewhere.reconcile_orphaned_sessions(inactive_for_seconds=0),
+                    )
+                    == 0
+                )
+                assert not await _listed(store)
+            finally:
+                for app in (writer, elsewhere, here):
+                    await app.aclose()
+                if backend == "postgres" and await store.load("source") is not None:
+                    await store.delete_session("source")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_idle_sweep_reads_zero_old_settled_failed_sessions(
+    backend, monkeypatch, request, sqlite_resources
+):
+    """Many settled failed sessions older than a week cost zero reads on idle passes."""
+
+    async def scenario(world):
+        names = [f"old-failed-{number}" for number in range(6)]
+        try:
+            for name in names:
+                await _fails(world, name)
+                await _age_session(world.store, name, days=10)
+            reads = _Reads(world, monkeypatch)
+            assert await reads.of(_reconciles) > 0
+            assert not await _listed(world.store)
+            assert await reads.of(_reconciles) == 0
+        finally:
+            for name in names:
+                if await world.store.load(name) is not None:
+                    await world.store.delete_session(name)
+
+    _in_world(scenario, backend, request, sqlite_resources)
+
+
+def test_custom_store_without_looks_keeps_seven_day_cutoff(monkeypatch, request, sqlite_resources):
+    """A store that keeps no failure-look marks still stops at the seven-day cutoff."""
+
+    async def declines(self, query, **_):
+        return None
+
+    async def scenario():
+        async with _stores("memory", request, sqlite_resources) as (store, _):
+            monkeypatch.setattr(InMemorySessionStore, "_look_at_failed_sessions", declines)
+            clock = _ProfileClock(datetime.now(UTC))
+            environment = Environment(_slot().environment.spec)
+            dying = _RecoverableSlot(environment, die=True)
+            slot = _RecoverableSlot(environment)
+            writer = _allocation_app(store, clock, dying)
+            elsewhere = _allocation_app(store, clock, None)
+            here = _allocation_app(store, clock, slot)
+            try:
+                for session_id in ("old-owed", "recent-owed"):
+                    with pytest.raises(_WorkerDied):
+                        async for _ in writer.run(_request(session_id)):
+                            pass
+                    await _expire_owner(store, session_id)
+                await elsewhere.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                await _age_session(store, "old-owed", days=10)
+
+                loaded_checkpoints: list[str] = []
+                real_load_checkpoint = InMemorySessionStore.load_checkpoint
+
+                async def tracked_load_checkpoint(self, session_id):
+                    loaded_checkpoints.append(session_id)
+                    return await real_load_checkpoint(self, session_id)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(InMemorySessionStore, "load_checkpoint", tracked_load_checkpoint)
+                    await here.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert len(slot.reaped) == 1
+                assert "recent-owed" in loaded_checkpoints
+                assert "old-owed" not in loaded_checkpoints
+            finally:
+                for app in (writer, elsewhere, here):
+                    await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def _clone_memory_store(store: InMemorySessionStore) -> InMemorySessionStore:
+    """Copy in-memory store records as a freshly started process would see them."""
+
+    copied = InMemorySessionStore(ownership_clock=store._ownership_clock)
+    skip = {"_lock", "_ownership_clock", "_session_usage_cache"}
+    records = {name: value for name, value in vars(store).items() if name not in skip}
+    vars(copied).update(copy.deepcopy(records))
+    return copied
+
+
+@pytest.mark.parametrize("crash_point", ["after_stamp_before_reap", "after_reap_before_settle"])
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_old_owed_failed_session_survives_crash_between_writes(
+    backend, crash_point, monkeypatch, tmp_path
+):
+    """A crash after stamping or after reaping still finishes and settles an old owed session."""
+
+    async def scenario():
+        clock = _ProfileClock(datetime.now(UTC))
+        environment = Environment(_slot().environment.spec)
+        database = tmp_path / f"{crash_point}.sqlite"
+        store = (
+            InMemorySessionStore(ownership_clock=clock)
+            if backend == "memory"
+            else SQLiteSessionStore(database, ownership_clock=clock)
+        )
+        dying = _RecoverableSlot(environment, die=True)
+        slot = _RecoverableSlot(environment)
+
+        async def reopen(current_store):
+            if backend == "sqlite":
+                await current_store.close()
+                return SQLiteSessionStore(database, ownership_clock=clock)
+            return _clone_memory_store(current_store)
+
+        writer = _allocation_app(store, clock, dying)
+        elsewhere = _allocation_app(store, clock, None)
+        try:
+            with pytest.raises(_WorkerDied):
+                async for _ in writer.run(_request("source")):
+                    pass
+            clock.advance(600)
+            for _ in range(2):
+                await elsewhere.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            await _age_session(store, "source", days=10)
+        finally:
+            await writer.aclose()
+            await elsewhere.aclose()
+
+        store = await reopen(store)
+        crashing = _allocation_app(store, clock, slot)
+        try:
+            if crash_point == "after_stamp_before_reap":
+
+                async def dies(*_args, **_kwargs):
+                    raise _WorkerDied
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(crashing._session_abandonment, "_finish", dies)
+                    with pytest.raises(_WorkerDied):
+                        await crashing.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert slot.reaped == []
+            else:
+                await crashing.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert len(slot.reaped) == 1
+
+                async def dies_settling(self, *_args, **_kwargs):
+                    raise _WorkerDied
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(type(store), "_settle_failed_session_looks", dies_settling)
+                    with pytest.raises(_WorkerDied):
+                        await crashing.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        finally:
+            await crashing.aclose()
+
+        store = await reopen(store)
+        assert set(await _listed(store)) == {"source"}
+        recovered = _allocation_app(store, clock, slot)
+        try:
+            await recovered.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            assert len(slot.reaped) == 1
+            if crash_point == "after_stamp_before_reap":
+                await recovered.reconcile_orphaned_sessions(inactive_for_seconds=0)
+
+            assert (
+                await _count_store_reads(
+                    store,
+                    monkeypatch,
+                    lambda: recovered.reconcile_orphaned_sessions(inactive_for_seconds=0),
+                )
+                == 0
+            )
+            assert not await _listed(store)
+        finally:
+            await recovered.aclose()
+            if backend == "sqlite":
+                await store.close()
+
+    asyncio.run(scenario())

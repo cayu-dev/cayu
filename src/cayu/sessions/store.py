@@ -6144,16 +6144,15 @@ class SessionStore(ABC):
         )
 
     async def _look_at_failed_sessions(
-        self, query: SessionQuery, *, rules: int, seen_since: datetime | None = None
+        self, query: SessionQuery, *, rules: int
     ) -> FailedSessionLooks | None:
         """The failed sessions of ``query`` that a sweep has to look at; ``None`` if unsupported.
 
         That is each one that no look by ``rules`` or later ones has found to owe nothing
-        since its checkpoint, status or run epoch last changed. With ``seen_since``, one that
-        was updated before then is left out once it has been looked at, whatever came of it.
+        since its checkpoint, status or run epoch last changed.
         """
 
-        del query, rules, seen_since
+        del query, rules
         return None
 
     async def _settle_failed_session_looks(self, stamps: Mapping[str, int], *, rules: int) -> None:

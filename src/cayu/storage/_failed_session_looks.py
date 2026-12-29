@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Mapping, Sequence
-from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from cayu.sessions import _page_reads as page_reads
@@ -41,20 +40,11 @@ def _of_failed(query: SessionQuery) -> SessionQuery:
     return copy_session_query(query).model_copy(update={"status": SessionStatus.FAILED})
 
 
-def _to_look_at(
-    dialect: session_store_sql.SessionStoreSqlDialect,
-    marker: str,
-    *,
-    rules: int,
-    seen_since: datetime | None,
-) -> session_store_sql.SqlClause:
+def _to_look_at(marker: str, *, rules: int) -> session_store_sql.SqlClause:
     # Both databases use the partial index only for the literal status.
-    sql = f"cayu_sessions.{FAILED_STATUS_SQL} AND cayu_sessions.failure_look < {marker}"
-    if seen_since is None:
-        return session_store_sql.SqlClause(sql, (rules,))
     return session_store_sql.SqlClause(
-        f"{sql} AND (cayu_sessions.failure_look >= 0 OR cayu_sessions.updated_at >= {marker})",
-        (rules, dialect.datetime_param(seen_since)),
+        f"cayu_sessions.{FAILED_STATUS_SQL} AND cayu_sessions.failure_look < {marker}",
+        (rules,),
     )
 
 
@@ -93,24 +83,18 @@ class MemoryFailedSessionLooksMixin:
         return mark if unchanged else 0
 
     async def _look_at_failed_sessions(
-        self, query: SessionQuery, *, rules: int, seen_since: datetime | None = None
+        self, query: SessionQuery, *, rules: int
     ) -> FailedSessionLooks | None:
         from cayu.sessions import _memory_session_queries as memory_session_queries
 
         if await page_reads.page_reads_are_bounded():
             return None
 
-        def to_look_at(session: Session) -> bool:
-            mark = self._failure_look(session)
-            return mark < rules and (
-                mark >= 0 or seen_since is None or session.updated_at >= seen_since
-            )
-
         page = await memory_session_queries.list_sessions(
             self._read_session_query_state,
             _of_failed(query),
             checkpoint_marker=None,
-            only=to_look_at,
+            only=lambda session: self._failure_look(session) < rules,
         )
         stamp, marks = _new_stamp(), {}
         async with self._lock:
@@ -142,7 +126,7 @@ class SQLiteFailedSessionLooksMixin:
     _run_write: Any
 
     async def _look_at_failed_sessions(
-        self, query: SessionQuery, *, rules: int, seen_since: datetime | None = None
+        self, query: SessionQuery, *, rules: int
     ) -> FailedSessionLooks | None:
         from cayu.storage import _sqlite_session_queries as session_queries
 
@@ -153,9 +137,7 @@ class SQLiteFailedSessionLooksMixin:
             ownership_clock=self._ownership_clock,
             query=_of_failed(query),
             checkpoint_marker=None,
-            extra_clause=_to_look_at(
-                session_queries.SQL_DIALECT, "?", rules=rules, seen_since=seen_since
-            ),
+            extra_clause=_to_look_at("?", rules=rules),
             index=FAILED_SESSION_LOOK_INDEX,
         )
         if not page.sessions:
@@ -206,7 +188,7 @@ class PostgresFailedSessionLooksMixin:
     _ready_connection: Any
 
     async def _look_at_failed_sessions(
-        self, query: SessionQuery, *, rules: int, seen_since: datetime | None = None
+        self, query: SessionQuery, *, rules: int
     ) -> FailedSessionLooks | None:
         from cayu.storage import _postgres_session_queries as session_queries
 
@@ -216,9 +198,7 @@ class PostgresFailedSessionLooksMixin:
             self._ready_connection,
             _of_failed(query),
             checkpoint_marker=None,
-            extra_clause=_to_look_at(
-                session_queries.SQL_DIALECT, "%s", rules=rules, seen_since=seen_since
-            ),
+            extra_clause=_to_look_at("%s", rules=rules),
         )
         if not page.sessions:
             return _looks(page, {})

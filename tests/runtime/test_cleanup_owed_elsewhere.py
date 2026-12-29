@@ -246,14 +246,22 @@ def test_files_out_of_reach_are_told_before_a_look_settles_the_session(tmp_path,
 
 
 @SQLITE
-def test_a_sweep_only_reads_a_session_from_before_its_window(tmp_path, monkeypatch, database_url):
-    """It reads it once, and leaves what is owed to the sweep without a window."""
+def test_reconcile_finishes_an_old_owed_session_and_then_reads_nothing(
+    tmp_path, monkeypatch, database_url
+):
+    """On a marked store, orphan reconciliation finishes owed failed sessions however old."""
 
     async def scenario(world):
         await _loses_files_out_of_reach(world)
         long_ago = (datetime.now(UTC) - timedelta(days=30)).isoformat()
         world.store._connection.execute("UPDATE cayu_sessions SET updated_at = ?", (long_ago,))
         world.changes()
+
+        await world.here.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        assert await _told(world) == ["WorkspaceOutOfReach"]
+        await world.here.reconcile_orphaned_sessions(inactive_for_seconds=0)
+        assert not await world.listed()
+
         calls, store_type = Counter(), type(world.store)
 
         def counted(name, real):
@@ -270,18 +278,7 @@ def test_a_sweep_only_reads_a_session_from_before_its_window(tmp_path, monkeypat
                 if inspect.iscoroutinefunction(real) and not name.startswith("_"):
                     patch.setattr(store_type, name, counted(name, real))
             await world.here.reconcile_orphaned_sessions(inactive_for_seconds=0)
-            assert calls["load_checkpoints"]
-            assert all(name.startswith(("load", "list", "query", "read")) for name in calls), calls
-            calls.clear()
-            await world.here.reconcile_orphaned_sessions(inactive_for_seconds=0)
             assert not {name for name in calls if name.startswith(("load", "query"))}
-        assert not await _told(world)
-        assert await world.listed() == ["source"]
-
-        for _ in range(2):
-            await world.here.recover_abandoned_sessions(inactive_for_seconds=0)
-        assert await _told(world) == ["WorkspaceOutOfReach"]
-        assert not await world.listed()
 
     _in_world(database_url, tmp_path, scenario)
 
@@ -316,9 +313,7 @@ def test_only_what_needs_an_environment_waits_for_it(tmp_path, database_url):
         await _sweeps(world.elsewhere)
         session = await world.store.load("source")
         for checkpoint, (owes, waits) in cases:
-            look = await world.elsewhere._session_abandonment._look(
-                session, checkpoint, finishes=True
-            )
+            look = await world.elsewhere._session_abandonment._look(session, checkpoint)
             assert look == (owes, frozenset({_ENVIRONMENT} if waits else ())), checkpoint
 
     _in_world(database_url, tmp_path, scenario)
