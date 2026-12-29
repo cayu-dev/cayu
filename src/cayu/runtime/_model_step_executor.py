@@ -6310,6 +6310,8 @@ async def _build_context(
         _context_secret_redactor_scope(secret_redactor),
         # A plain policy's own lookups are recorded as a runtime-managed one's are.
         _context_recall_telemetry_publisher_scope(publish_recall_telemetry),
+        knowledge_flags_scope(knowledge_flags),
+        knowledge_checks_scope(knowledge_checks),
         knowledge_reader_scope(knowledge_reader),
     ):
         plain_result = await context_policy.build(request)
