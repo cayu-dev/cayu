@@ -24,29 +24,45 @@ from cayu.tasks.series import (
     task_occurrence,
 )
 
-#: ``error["code"]`` of a queued occurrence its series cancelled before it was due.
+#: ``error["code"]`` of a queued occurrence its series cancelled before it was claimed.
 WITHDRAWN_CODE = "task_series_occurrence_withdrawn"
 #: One series cancels one occurrence at most once, so its schedule operation is fixed.
 _WITHDRAW_OPERATION = "task-series-withdraw"
 
 
-def withdrawable(task: Task | None, *, now: datetime) -> bool:
+def withdrawable(
+    task: Task | None,
+    *,
+    now: datetime,
+    withdraw_due: bool = False,
+    series: TaskSeries | None = None,
+) -> bool:
     """Whether a changed or retired series may still cancel this queued occurrence.
 
-    Only one that nothing has started and that isn't due yet: a due occurrence can be
-    claimed at any moment, so it counts as started, as does one a worker gave back.
-    One a person put on hold stays held.
+    By default, only one that nothing has started and that isn't due yet: a due
+    occurrence can be claimed at any moment, so it counts as started, as does one a
+    worker gave back. With ``withdraw_due=True``, a due occurrence no worker ever
+    claimed counts too, unless ``series`` is given and its new timetable still has
+    the occurrence's time. One a person put on hold stays held.
     """
 
-    return (
-        task is not None
-        and task.status is TaskStatus.PENDING
-        and task.worker_id is None
-        and task.schedule is not None
-        and task.schedule.admitted_at is None
-        and task.available_at is not None
-        and task.available_at > now
-    )
+    if (
+        task is None
+        or task.status is not TaskStatus.PENDING
+        or task.worker_id is not None
+        or task.schedule is None
+        or task.schedule.admitted_at is not None
+        or task.available_at is None
+    ):
+        return False
+    if task.available_at > now:
+        return True
+    if not withdraw_due:
+        return False
+    if series is None:
+        return True
+    occurrence = task_occurrence(task)
+    return occurrence is None or not _on_timetable(series.recurrence, occurrence[1], now=now)
 
 
 def withdrawal(task: Task) -> tuple[TaskScheduleCancelRequest, dict[str, Any]]:
@@ -61,7 +77,7 @@ def withdrawal(task: Task) -> tuple[TaskScheduleCancelRequest, dict[str, Any]]:
         ),
         {
             "code": WITHDRAWN_CODE,
-            "message": "The task series was changed or deleted before this occurrence was due.",
+            "message": "The task series was changed or deleted before this occurrence was claimed.",
         },
     )
 

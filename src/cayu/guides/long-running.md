@@ -684,8 +684,15 @@ async def run_reports(app, report_handler, stop=None):
 ```
 
 When the schedule comes from your own configuration, use `reconcile_task_series(app.task_store,
-[weekly_report], prefix="weekly-")` at start instead: it also moves the occurrence already
-queued when the timetable or the task changed, and retires series you no longer list.
+[weekly_report], prefix="weekly-")` at start instead: it moves a queued occurrence
+that isn't due yet when the timetable or the task changed, and retires series you
+no longer list. An occurrence that is already due, claimed or running finishes as
+it is: with `SKIP` a worker that first picks it up later than `misfire_grace_seconds`
+cancels it without running it, and with `FIRE_ONCE` it runs. The same holds for an
+occurrence queued before a pause and still unclaimed when the series resumes. Pass
+`withdraw_due=True` to withdraw due unclaimed occurrences whose time isn't on the
+new timetable (or whose series was retired), or run `cayu task series skip ID` to
+drop one by hand.
 
 `save_task_series` keeps the series in the task store and queues its first
 occurrence as an ordinary scheduled task with the id `<series_id>@<UTC time>`.

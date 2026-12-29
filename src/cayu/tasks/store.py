@@ -1583,7 +1583,7 @@ class TaskStore(ABC):
         return None
 
     async def save_task_series(
-        self, series: TaskSeries, *, requeue: bool = False
+        self, series: TaskSeries, *, requeue: bool = False, withdraw_due: bool = False
     ) -> TaskSeriesState:
         """Store ``series`` (replacing its definition if it exists) and queue its next occurrence.
 
@@ -1599,8 +1599,13 @@ class TaskStore(ABC):
         transaction, a queued occurrence that isn't due yet and isn't what the
         definition would queue from now is cancelled (``error["code"]``
         ``task_series_occurrence_withdrawn``), and an active series gets the
-        definition's first occurrence after now. One that is due, claimed, running or
-        on hold is kept, and the series follows the new definition when it ends. The
+        definition's first occurrence after now. By default, one that is due, claimed,
+        running or on hold is kept, and the series follows the new definition when it
+        ends. With ``withdraw_due=True`` (which requires ``requeue=True`` and raises
+        ``ValueError`` without it), a due occurrence no worker ever claimed is also
+        withdrawn when its time isn't on the new timetable; one whose time the new
+        timetable still has stays even when only the task template changed, and one
+        that was claimed, given back by a worker or put on hold stays as it is. The
         new occurrence never reuses a cancelled one's task id. Nothing is written when
         neither the definition nor the queued occurrence would change.
         """
@@ -1633,14 +1638,17 @@ class TaskStore(ABC):
         raise NotImplementedError("This TaskStore does not support task series.")
 
     async def reconcile_task_series(
-        self, wanted: tuple[TaskSeries, ...], *, prefix: str
+        self, wanted: tuple[TaskSeries, ...], *, prefix: str, withdraw_due: bool = False
     ) -> TaskSeriesReconciliation:
         """Store ``wanted`` and retire every other series whose id starts with ``prefix``.
 
         Call :func:`cayu.tasks.reconcile_task_series`, which checks the arguments. One
-        transaction saves each wanted series as ``save_task_series(requeue=True)`` does
-        and deletes the others as ``delete_task_series(withdraw_queued=True)`` does.
-        Calls for one prefix must run one after the other.
+        transaction saves each wanted series as
+        ``save_task_series(requeue=True, withdraw_due=withdraw_due)`` does and deletes
+        the others as ``delete_task_series(withdraw_queued=True)`` does, also
+        withdrawing a retired series' due unclaimed occurrence when
+        ``withdraw_due=True``. ``withdrawn`` lists every occurrence task id this call
+        cancelled. Calls for one prefix must run one after the other.
         """
 
         raise NotImplementedError("This TaskStore does not reconcile task series.")

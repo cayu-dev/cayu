@@ -434,11 +434,25 @@ It makes the stored series whose ids start with `prefix` exactly the ones given:
 - One that changed nothing writes nothing. A series someone paused stays paused, and
   resumes on the new timetable.
 
-An occurrence that is already due, claimed or running finishes as it is, and the series
-follows the new definition when it ends. One a person put on hold stays held. One a
+By default, an occurrence that is already due, claimed or running finishes as it is,
+and the series follows the new definition when it ends: with `SKIP` a worker that
+first picks it up later than `misfire_grace_seconds` cancels it without running it,
+and with `FIRE_ONCE` it runs. One a person put on hold stays held. One a
 person rescheduled stays where they put it, unless its task changed, its time left the
 timetable or an earlier time joined it. A person's
 cancellation of one occurrence is kept too: that time isn't queued again.
+
+Pass `withdraw_due=True` to `reconcile_task_series` (or to
+`save_task_series(series, requeue=True, withdraw_due=True)`, which raises `ValueError`
+without `requeue=True`) to also cancel a due occurrence that no worker has ever claimed
+when its time is no longer on the new timetable or its series is retired. A due
+occurrence whose time the new timetable still has stays even when only the task
+template changed, so a changed input never loses a run, and one that was claimed,
+given back by a worker or put on hold stays as it is. Withdrawal runs in the same
+store transaction, so reconciliation won't withdraw an occurrence a worker claimed
+first. If the series is retired before `series_task_handler` checks it, the wrapper
+still cancels the occurrence without running the handler.
+`done.withdrawn` lists every occurrence task id the call cancelled, due or not.
 
 A cancelled occurrence keeps its task, with `error["code"]`
 `task_series_occurrence_withdrawn`, so its id is taken. When the same time is queued

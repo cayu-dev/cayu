@@ -5872,55 +5872,77 @@ class InMemoryTaskStore(TaskStore):
         return state.model_copy(deep=True)
 
     def _requeue_task_series(
-        self, existing: TaskSeriesState, state: TaskSeriesState, queued: Task, now: datetime
+        self,
+        existing: TaskSeriesState,
+        state: TaskSeriesState,
+        queued: Task,
+        now: datetime,
+        *,
+        withdrawn: list[str] | None = None,
     ) -> TaskSeriesState:
         """Move a saved series' queued occurrence, one nothing started, to its definition."""
-        planned, following = advance_series(state, after=now, now=now, load=self._tasks.get)
-        if keeps_queued(state, planned, following, queued, now=now):
-            if state.series == existing.series:
-                return existing
-        else:
-            created = None
-            if not state.paused:
-                state, created = advance_series(
-                    state,
-                    after=now,
-                    now=now,
-                    load=lambda task_id: (
-                        as_withdrawn(queued) if task_id == queued.id else self._tasks.get(task_id)
-                    ),
-                )
-            if created is not None:
-                self._publish_prepared_task_write(self._prepare_task_write(created), event_now=now)
-            # Stored first, so the cancellation finds the series already past ``queued``.
-            self._task_series[state.series.series_id] = state
-            request, error = withdrawal(queued)
-            self._cancel_scheduled_task(request, error=error)
+        if queued.available_at is not None and queued.available_at > now:
+            planned, following = advance_series(state, after=now, now=now, load=self._tasks.get)
+            if keeps_queued(state, planned, following, queued, now=now):
+                if state.series == existing.series:
+                    return existing
+                self._task_series[state.series.series_id] = state
+                return state
+        created = None
+        if not state.paused:
+            state, created = advance_series(
+                state,
+                after=now,
+                now=now,
+                load=lambda task_id: (
+                    as_withdrawn(queued) if task_id == queued.id else self._tasks.get(task_id)
+                ),
+            )
+        if created is not None:
+            self._publish_prepared_task_write(self._prepare_task_write(created), event_now=now)
+        # Stored first, so the cancellation finds the series already past ``queued``.
         self._task_series[state.series.series_id] = state
+        request, error = withdrawal(queued)
+        self._cancel_scheduled_task(request, error=error)
+        if withdrawn is not None:
+            withdrawn.append(queued.id)
         return state
 
-    def _save_task_series_requeued(self, series: TaskSeries, now: datetime) -> TaskSeriesState:
+    def _save_task_series_requeued(
+        self,
+        series: TaskSeries,
+        now: datetime,
+        *,
+        withdraw_due: bool = False,
+        withdrawn: list[str] | None = None,
+    ) -> TaskSeriesState:
         existing = self._task_series.get(series.series_id)
         state = saved_series_state(existing, series, now=now)
         if existing is None:
             planned, created = advance_series(state, after=None, now=now, load=self._tasks.get)
             found = self._tasks.get(planned.next_task_id or "")
             if found is not None and leftover_occurrence(state, created, found, now=now):
-                return self._requeue_task_series(state, state, found, now)
+                return self._requeue_task_series(state, state, found, now, withdrawn=withdrawn)
             return self._settle_task_series(state, after=None)
         queued = self._tasks.get(existing.next_task_id or "")
-        if queued is not None and withdrawable(queued, now=now):
-            return self._requeue_task_series(existing, state, queued, now)
+        if queued is not None and withdrawable(
+            queued, now=now, withdraw_due=withdraw_due, series=state.series
+        ):
+            return self._requeue_task_series(existing, state, queued, now, withdrawn=withdrawn)
         if state.series == existing.series and not needs_occurrence(existing, queued):
             return existing
         return self._settle_task_series(state, after=now)
 
     async def save_task_series(
-        self, series: TaskSeries, *, requeue: bool = False
+        self, series: TaskSeries, *, requeue: bool = False, withdraw_due: bool = False
     ) -> TaskSeriesState:
+        if withdraw_due and not requeue:
+            raise ValueError("withdraw_due requires requeue=True.")
         async with self._lock:
             if requeue:
-                state = self._save_task_series_requeued(series, self._clock())
+                state = self._save_task_series_requeued(
+                    series, self._clock(), withdraw_due=withdraw_due
+                )
                 return state.model_copy(deep=True)
             existing = self._task_series.get(series.series_id)
             state = saved_series_state(existing, series, now=self._clock())
@@ -5941,14 +5963,26 @@ class InMemoryTaskStore(TaskStore):
             state = paused_series_state(existing, paused=paused, now=self._clock())
             return self._settle_task_series(state, after=self._clock())
 
-    def _delete_task_series(self, series_id: str, *, withdraw_queued: bool) -> bool:
+    def _delete_task_series(
+        self,
+        series_id: str,
+        *,
+        withdraw_queued: bool,
+        withdraw_due: bool = False,
+        now: datetime | None = None,
+        withdrawn: list[str] | None = None,
+    ) -> bool:
         state = self._task_series.pop(series_id, None)
         if state is None:
             return False
         queued = self._tasks.get(state.next_task_id or "") if withdraw_queued else None
-        if queued is not None and withdrawable(queued, now=self._clock()):
+        if queued is not None and withdrawable(
+            queued, now=self._clock() if now is None else now, withdraw_due=withdraw_due
+        ):
             request, error = withdrawal(queued)
             self._cancel_scheduled_task(request, error=error)
+            if withdrawn is not None:
+                withdrawn.append(queued.id)
         return True
 
     async def delete_task_series(self, series_id: str, *, withdraw_queued: bool = False) -> bool:
@@ -5956,12 +5990,15 @@ class InMemoryTaskStore(TaskStore):
             return self._delete_task_series(series_id, withdraw_queued=withdraw_queued)
 
     async def reconcile_task_series(
-        self, wanted: tuple[TaskSeries, ...], *, prefix: str
+        self, wanted: tuple[TaskSeries, ...], *, prefix: str, withdraw_due: bool = False
     ) -> TaskSeriesReconciliation:
         async with self._lock:
             now = self._clock()
+            withdrawn: list[str] = []
             states = tuple(
-                self._save_task_series_requeued(series, now).model_copy(deep=True)
+                self._save_task_series_requeued(
+                    series, now, withdraw_due=withdraw_due, withdrawn=withdrawn
+                ).model_copy(deep=True)
                 for series in wanted
             )
             kept = {series.series_id for series in wanted}
@@ -5971,8 +6008,16 @@ class InMemoryTaskStore(TaskStore):
                 )
             )
             for series_id in retired:
-                self._delete_task_series(series_id, withdraw_queued=True)
-            return TaskSeriesReconciliation(series=states, retired=retired)
+                self._delete_task_series(
+                    series_id,
+                    withdraw_queued=True,
+                    withdraw_due=withdraw_due,
+                    now=now,
+                    withdrawn=withdrawn,
+                )
+            return TaskSeriesReconciliation(
+                series=states, retired=retired, withdrawn=tuple(sorted(withdrawn))
+            )
 
     async def list_task_series(self, *, limit: int = 100, offset: int = 0) -> list[TaskSeriesState]:
         limit, offset = series_page(limit, offset)

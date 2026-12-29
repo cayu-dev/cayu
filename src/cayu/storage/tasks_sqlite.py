@@ -4135,17 +4135,24 @@ class SQLiteTaskStore(TaskStore):
         return state
 
     def _requeue_task_series_unlocked(
-        self, existing: TaskSeriesState, state: TaskSeriesState, queued: Task, now: datetime
+        self,
+        existing: TaskSeriesState,
+        state: TaskSeriesState,
+        queued: Task,
+        now: datetime,
+        *,
+        withdrawn: list[str] | None = None,
     ) -> TaskSeriesState:
         """Move a saved series' queued occurrence, one nothing started, to its definition."""
-        planned, following = advance_series(
-            state, after=now, now=now, load=self._load_task_unlocked
-        )
-        if keeps_queued(state, planned, following, queued, now=now):
-            if state.series == existing.series:
-                return existing
-            self._save_task_series_unlocked(state)
-            return state
+        if queued.available_at is not None and queued.available_at > now:
+            planned, following = advance_series(
+                state, after=now, now=now, load=self._load_task_unlocked
+            )
+            if keeps_queued(state, planned, following, queued, now=now):
+                if state.series == existing.series:
+                    return existing
+                self._save_task_series_unlocked(state)
+                return state
         created = None
         if not state.paused:
             state, created = advance_series(
@@ -4165,6 +4172,8 @@ class SQLiteTaskStore(TaskStore):
         self._save_task_series_unlocked(state)
         request, error = withdrawal(queued)
         self._cancel_scheduled_task_unlocked(request, error=error)
+        if withdrawn is not None:
+            withdrawn.append(queued.id)
         return state
 
     def _queued_occurrence_unlocked(self, state: TaskSeriesState | None) -> Task | None:
@@ -4173,7 +4182,12 @@ class SQLiteTaskStore(TaskStore):
         return self._load_task_unlocked(state.next_task_id)
 
     def _save_task_series_requeued_unlocked(
-        self, series: TaskSeries, now: datetime
+        self,
+        series: TaskSeries,
+        now: datetime,
+        *,
+        withdraw_due: bool = False,
+        withdrawn: list[str] | None = None,
     ) -> TaskSeriesState:
         existing = self._load_task_series_unlocked(series.series_id)
         state = saved_series_state(existing, series, now=now)
@@ -4183,22 +4197,32 @@ class SQLiteTaskStore(TaskStore):
             )
             found = self._queued_occurrence_unlocked(planned)
             if found is not None and leftover_occurrence(state, created, found, now=now):
-                return self._requeue_task_series_unlocked(state, state, found, now)
+                return self._requeue_task_series_unlocked(
+                    state, state, found, now, withdrawn=withdrawn
+                )
             return self._settle_task_series_unlocked(state, after=None)
         queued = self._queued_occurrence_unlocked(existing)
-        if queued is not None and withdrawable(queued, now=now):
-            return self._requeue_task_series_unlocked(existing, state, queued, now)
+        if queued is not None and withdrawable(
+            queued, now=now, withdraw_due=withdraw_due, series=state.series
+        ):
+            return self._requeue_task_series_unlocked(
+                existing, state, queued, now, withdrawn=withdrawn
+            )
         if state.series == existing.series and not needs_occurrence(existing, queued):
             return existing
         return self._settle_task_series_unlocked(state, after=now)
 
     async def save_task_series(
-        self, series: TaskSeries, *, requeue: bool = False
+        self, series: TaskSeries, *, requeue: bool = False, withdraw_due: bool = False
     ) -> TaskSeriesState:
+        if withdraw_due and not requeue:
+            raise ValueError("withdraw_due requires requeue=True.")
         async with self._lock:
             with self._verified_transaction_unlocked():
                 if requeue:
-                    return self._save_task_series_requeued_unlocked(series, self._clock())
+                    return self._save_task_series_requeued_unlocked(
+                        series, self._clock(), withdraw_due=withdraw_due
+                    )
                 existing = self._load_task_series_unlocked(series.series_id)
                 state = saved_series_state(existing, series, now=self._clock())
                 return self._settle_task_series_unlocked(
@@ -4229,15 +4253,27 @@ class SQLiteTaskStore(TaskStore):
                 state = paused_series_state(existing, paused=paused, now=self._clock())
                 return self._settle_task_series_unlocked(state, after=self._clock())
 
-    def _delete_task_series_unlocked(self, series_id: str, *, withdraw_queued: bool) -> bool:
+    def _delete_task_series_unlocked(
+        self,
+        series_id: str,
+        *,
+        withdraw_queued: bool,
+        withdraw_due: bool = False,
+        now: datetime | None = None,
+        withdrawn: list[str] | None = None,
+    ) -> bool:
         state = self._load_task_series_unlocked(series_id) if withdraw_queued else None
         cursor = self._connection.execute(
             "DELETE FROM cayu_task_series WHERE series_id = ?", (series_id,)
         )
         queued = self._queued_occurrence_unlocked(state)
-        if queued is not None and withdrawable(queued, now=self._clock()):
+        if queued is not None and withdrawable(
+            queued, now=self._clock() if now is None else now, withdraw_due=withdraw_due
+        ):
             request, error = withdrawal(queued)
             self._cancel_scheduled_task_unlocked(request, error=error)
+            if withdrawn is not None:
+                withdrawn.append(queued.id)
         return cursor.rowcount == 1
 
     async def delete_task_series(self, series_id: str, *, withdraw_queued: bool = False) -> bool:
@@ -4246,13 +4282,17 @@ class SQLiteTaskStore(TaskStore):
                 return self._delete_task_series_unlocked(series_id, withdraw_queued=withdraw_queued)
 
     async def reconcile_task_series(
-        self, wanted: tuple[TaskSeries, ...], *, prefix: str
+        self, wanted: tuple[TaskSeries, ...], *, prefix: str, withdraw_due: bool = False
     ) -> TaskSeriesReconciliation:
         async with self._lock:
             with self._verified_transaction_unlocked():
                 now = self._clock()
+                withdrawn: list[str] = []
                 states = tuple(
-                    self._save_task_series_requeued_unlocked(series, now) for series in wanted
+                    self._save_task_series_requeued_unlocked(
+                        series, now, withdraw_due=withdraw_due, withdrawn=withdrawn
+                    )
+                    for series in wanted
                 )
                 kept = {series.series_id for series in wanted}
                 rows = self._connection.execute(
@@ -4262,8 +4302,16 @@ class SQLiteTaskStore(TaskStore):
                 ).fetchall()
                 retired = tuple(row[0] for row in rows if row[0] not in kept)
                 for series_id in retired:
-                    self._delete_task_series_unlocked(series_id, withdraw_queued=True)
-                return TaskSeriesReconciliation(series=states, retired=retired)
+                    self._delete_task_series_unlocked(
+                        series_id,
+                        withdraw_queued=True,
+                        withdraw_due=withdraw_due,
+                        now=now,
+                        withdrawn=withdrawn,
+                    )
+                return TaskSeriesReconciliation(
+                    series=states, retired=retired, withdrawn=tuple(sorted(withdrawn))
+                )
 
     async def list_task_series(self, *, limit: int = 100, offset: int = 0) -> list[TaskSeriesState]:
         limit, offset = series_page(limit, offset)

@@ -93,10 +93,17 @@ def _run(open_store, scenario) -> None:
     asyncio.run(main())
 
 
-def _daily(series_id: str, hour: int, *, title: str | None = None, **fields) -> TaskSeries:
+def _daily(
+    series_id: str,
+    hour: int,
+    *,
+    title: str | None = None,
+    start_at: datetime = BASE - timedelta(days=30),
+    **fields,
+) -> TaskSeries:
     return TaskSeries(
         series_id=series_id,
-        recurrence=TaskRecurrence(cron=f"0 {hour} * * *", start_at=BASE - timedelta(days=30)),
+        recurrence=TaskRecurrence(cron=f"0 {hour} * * *", start_at=start_at),
         task=TaskCreate(type=KIND, title=title, input={"series": series_id}),
         **fields,
     )
@@ -358,10 +365,13 @@ def test_a_paused_series_stays_paused_and_resumes_on_the_new_timetable(open_stor
         await store.set_task_series_paused("s", True)
         done = await reconcile_task_series(store, [_daily("s", 12)], prefix="s")
         assert done.series[0].paused
+        assert done.withdrawn == (occurrence_task_id("s", _at(17)),)
         # The old occurrence is gone and nothing takes its place while it is paused.
         assert await _pending(store) == []
         again = await reconcile_task_series(store, [_daily("s", 12)], prefix="s")
-        assert again == done
+        assert again.series == done.series
+        assert again.retired == ()
+        assert again.withdrawn == ()
         resumed = await store.set_task_series_paused("s", False)
         assert resumed.next_task_id == occurrence_task_id("s", _at(12))
         assert await _pending(store) == [resumed.next_task_id]
@@ -377,10 +387,15 @@ def test_reconcile_creates_changes_and_retires_under_its_prefix(open_store) -> N
         )
         assert [state.series.series_id for state in done.series] == ["app.a", "app.b"]
         assert done.retired == ()
+        assert done.withdrawn == ()
         done = await reconcile_task_series(
             store, [_daily("app.b", 11), _daily("app.c", 12)], prefix="app."
         )
         assert done.retired == ("app.a",)
+        assert done.withdrawn == (
+            occurrence_task_id("app.a", _at(9)),
+            occurrence_task_id("app.b", _at(10)),
+        )
         assert [state.series.series_id for state in await store.list_task_series()] == [
             "app.b",
             "app.c",
@@ -396,6 +411,10 @@ def test_reconcile_creates_changes_and_retires_under_its_prefix(open_store) -> N
         done = await reconcile_task_series(store, [_daily("app.a", 9)], prefix="app.")
         assert done.series[0].next_task_id == occurrence_task_id("app.a", _at(9)) + "-2"
         assert done.retired == ("app.b", "app.c")
+        assert done.withdrawn == (
+            occurrence_task_id("app.b", _at(11)),
+            occurrence_task_id("app.c", _at(12)),
+        )
 
     _run(open_store, scenario)
 
@@ -611,5 +630,334 @@ def test_the_stored_shape_is_unchanged(open_store) -> None:
         queued = await store.load_task(state.next_task_id or "")
         assert queued is not None
         assert set(queued.metadata["cayu_series"]) == {"series_id", "occurrence_at"}
+
+    _run(open_store, scenario)
+
+
+def test_withdraw_due_requires_requeue(open_store) -> None:
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        with pytest.raises(ValueError, match="requeue"):
+            await store.save_task_series(_daily("s", 9), withdraw_due=True)
+        assert await store.list_task_series() == []
+
+    _run(open_store, scenario)
+
+
+def test_reconcile_omits_withdraw_due_when_false_for_custom_stores() -> None:
+    class CustomTaskStore(InMemoryTaskStore):
+        async def reconcile_task_series(  # type: ignore[override]
+            self, wanted: tuple[TaskSeries, ...], *, prefix: str
+        ):
+            return await super().reconcile_task_series(wanted, prefix=prefix)
+
+    async def scenario() -> None:
+        store = CustomTaskStore()
+        done = await reconcile_task_series(store, [_daily("app.a", 9)], prefix="app.")
+        assert [state.series.series_id for state in done.series] == ["app.a"]
+        assert done.retired == ()
+        with pytest.raises(TypeError):
+            await reconcile_task_series(store, [], prefix="app.", withdraw_due=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("withdraw_due", [False, True])
+def test_an_overdue_occurrence_runs_by_default_and_is_withdrawn_with_option(
+    open_store, withdraw_due: bool
+) -> None:
+    """Daily 09:00 FIRE_ONCE, no worker until 10:00, redeploy at 10:00 moves it to 11:00."""
+
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        nine = occurrence_task_id("s", _at(9))
+        eleven = occurrence_task_id("s", _at(11))
+        await store.save_task_series(_daily("s", 9, start_at=BASE, misfire_policy="fire_once"))
+
+        clock.now = _at(10)
+        done = await reconcile_task_series(
+            store,
+            [_daily("s", 11, start_at=BASE, misfire_policy="fire_once")],
+            prefix="s",
+            withdraw_due=withdraw_due,
+        )
+
+        app = CayuApp(task_store=store, enable_logging=False)
+        ran: list[str] = []
+
+        async def handler(_app: CayuApp, task: Task, _worker: str) -> None:
+            ran.append(task.id)
+
+        wrapped = series_task_handler(store, handler)
+
+        if not withdraw_due:
+            assert done.withdrawn == ()
+            assert done.series[0].next_task_id == nine
+            claimed = await store.claim_task("worker", TaskQuery(type=KIND))
+            assert claimed is not None and claimed.id == nine
+            await wrapped(app, claimed, "worker")
+            await _finish(store, claimed)
+            assert ran == [nine]
+            after = await store.load_task_series("s")
+            assert after is not None and after.next_task_id == eleven
+            assert await _pending(store) == [eleven]
+            return
+
+        assert done.withdrawn == (nine,)
+        assert done.series[0].next_task_id == eleven
+        old = await store.load_task(nine)
+        assert old is not None and old.status is TaskStatus.CANCELLED
+        assert old.error is not None and old.error["code"] == WITHDRAWN_CODE
+        assert "was due" not in old.error["message"]
+        assert await store.claim_task("worker", TaskQuery(type=KIND)) is None
+        assert await _pending(store) == [eleven]
+
+        clock.now = _at(11)
+        claimed = await store.claim_task("worker", TaskQuery(type=KIND))
+        assert claimed is not None and claimed.id == eleven
+        await wrapped(app, claimed, "worker")
+        await _finish(store, claimed)
+        assert ran == [eleven]
+
+        # save_task_series(requeue=True, withdraw_due=True) does the same for one series.
+        clock.now = _at(8, day=1)
+        await store.save_task_series(
+            _daily("one", 9, start_at=_at(0, day=1), misfire_policy="fire_once")
+        )
+        clock.now = _at(10, day=1)
+        one_nine = occurrence_task_id("one", _at(9, day=1))
+        one_eleven = occurrence_task_id("one", _at(11, day=1))
+        moved = await store.save_task_series(
+            _daily("one", 11, start_at=_at(0, day=1), misfire_policy="fire_once"),
+            requeue=True,
+            withdraw_due=True,
+        )
+        assert moved.next_task_id == one_eleven
+        old_one = await store.load_task(one_nine)
+        assert old_one is not None and old_one.status is TaskStatus.CANCELLED
+        assert old_one.error is not None and old_one.error["code"] == WITHDRAWN_CODE
+
+    _run(open_store, scenario)
+
+
+def test_a_due_occurrence_still_on_the_new_timetable_stays_with_withdraw_due(open_store) -> None:
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        nine = occurrence_task_id("s", _at(9))
+        first = await store.save_task_series(
+            _daily("s", 9, start_at=BASE, misfire_policy="fire_once")
+        )
+        clock.now = _at(10)
+
+        # Unchanged series writes nothing and keeps the due occurrence.
+        same = await reconcile_task_series(
+            store,
+            [_daily("s", 9, start_at=BASE, misfire_policy="fire_once")],
+            prefix="s",
+            withdraw_due=True,
+        )
+        assert same.series == (first,)
+        assert same.withdrawn == ()
+        assert await _pending(store) == [nine]
+
+        # Same cron with start_at taken from now still has 09:00 on the timetable.
+        restarted = _daily("s", 9, start_at=_at(10), misfire_policy="fire_once")
+        done = await reconcile_task_series(store, [restarted], prefix="s", withdraw_due=True)
+        assert done.withdrawn == ()
+        assert done.series[0].next_task_id == nine
+        assert await _pending(store) == [nine]
+
+        # Only the task template changed: the due occurrence still stays.
+        reworded = await reconcile_task_series(
+            store,
+            [_daily("s", 9, title="New", start_at=BASE, misfire_policy="fire_once")],
+            prefix="s",
+            withdraw_due=True,
+        )
+        assert reworded.withdrawn == ()
+        assert reworded.series[0].next_task_id == nine
+        assert await _pending(store) == [nine]
+
+        # An expanded timetable that still includes 09:00 also keeps it.
+        expanded = _daily(
+            "s", 9, title="New", start_at=BASE, misfire_policy="fire_once"
+        ).model_copy(update={"recurrence": TaskRecurrence(cron="0 9,15 * * *", start_at=BASE)})
+        kept = await reconcile_task_series(store, [expanded], prefix="s", withdraw_due=True)
+        assert kept.withdrawn == ()
+        assert kept.series[0].next_task_id == nine
+        assert await _pending(store) == [nine]
+
+        # A start_at still ahead drops today's 09:00 from the timetable, so it is withdrawn.
+        held_back = _daily("s", 9, title="New", start_at=_at(0, day=1), misfire_policy="fire_once")
+        moved = await reconcile_task_series(store, [held_back], prefix="s", withdraw_due=True)
+        tomorrow_nine = occurrence_task_id("s", _at(9, day=1))
+        assert moved.withdrawn == (nine,)
+        assert moved.series[0].next_task_id == tomorrow_nine
+        assert await _pending(store) == [tomorrow_nine]
+
+    _run(open_store, scenario)
+
+
+def test_a_retired_series_due_occurrence_is_withdrawn_only_with_option(open_store) -> None:
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        keep_id = occurrence_task_id("keep", _at(9))
+        drop_id = occurrence_task_id("drop", _at(9))
+        await store.save_task_series(_daily("keep", 9, start_at=BASE, misfire_policy="fire_once"))
+        await store.save_task_series(_daily("drop", 9, start_at=BASE, misfire_policy="fire_once"))
+        clock.now = _at(10)
+
+        default_done = await reconcile_task_series(store, [], prefix="keep", withdraw_due=False)
+        assert default_done.retired == ("keep",)
+        assert default_done.withdrawn == ()
+        kept = await store.load_task(keep_id)
+        assert kept is not None and kept.status is TaskStatus.PENDING
+
+        withdrawn_done = await reconcile_task_series(store, [], prefix="drop", withdraw_due=True)
+        assert withdrawn_done.retired == ("drop",)
+        assert withdrawn_done.withdrawn == (drop_id,)
+        dropped = await store.load_task(drop_id)
+        assert dropped is not None and dropped.status is TaskStatus.CANCELLED
+        assert dropped.error is not None and dropped.error["code"] == WITHDRAWN_CODE
+
+    _run(open_store, scenario)
+
+
+def test_a_claimed_given_back_or_held_occurrence_stays_with_withdraw_due(open_store) -> None:
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        # 1. Held (paused) occurrence stays on both timetable change and retire.
+        held_state = await store.save_task_series(
+            _daily("held", 9, start_at=BASE, misfire_policy="fire_once")
+        )
+        held_id = held_state.next_task_id or ""
+        await store.pause_task(held_id, reason="wait")
+        clock.now = _at(10)
+        held_before = await store.load_task(held_id)
+        changed = await reconcile_task_series(
+            store,
+            [_daily("held", 15, start_at=BASE, misfire_policy="fire_once")],
+            prefix="held",
+            withdraw_due=True,
+        )
+        assert changed.withdrawn == ()
+        assert changed.series[0].next_task_id == held_id
+        assert await store.load_task(held_id) == held_before
+        retired = await reconcile_task_series(store, [], prefix="held", withdraw_due=True)
+        assert retired.retired == ("held",)
+        assert retired.withdrawn == ()
+        assert await store.load_task(held_id) == held_before
+
+        # 2. Given-back occurrence stays on both timetable change and retire.
+        clock.now = _at(8)
+        given_state = await store.save_task_series(
+            _daily("given", 9, start_at=BASE, misfire_policy="fire_once")
+        )
+        given_id = given_state.next_task_id or ""
+        clock.now = _at(10)
+        given_claim = await store.claim_task("worker", TaskQuery(type=KIND))
+        assert given_claim is not None and given_claim.id == given_id
+        await store.release_task(given_id, "worker", claim_generation=given_claim.claim_generation)
+        given_before = await store.load_task(given_id)
+        changed = await reconcile_task_series(
+            store,
+            [_daily("given", 15, start_at=BASE, misfire_policy="fire_once")],
+            prefix="given",
+            withdraw_due=True,
+        )
+        assert changed.withdrawn == ()
+        assert changed.series[0].next_task_id == given_id
+        assert await store.load_task(given_id) == given_before
+        retired = await reconcile_task_series(store, [], prefix="given", withdraw_due=True)
+        assert retired.retired == ("given",)
+        assert retired.withdrawn == ()
+        assert await store.load_task(given_id) == given_before
+        # Move it out of pending so the next claim targets the claimed-series test.
+        await store.pause_task(given_id, reason="done")
+
+        # 3. Claimed occurrence finishes under both withdraw_due=False and withdraw_due=True,
+        # and also stays when its series is retired.
+        for suffix, withdraw_due in (("default", False), ("opt", True)):
+            series_id = f"claimed-{suffix}"
+            clock.now = _at(8)
+            state = await store.save_task_series(
+                _daily(series_id, 9, start_at=BASE, misfire_policy="fire_once")
+            )
+            queued_id = state.next_task_id or ""
+            clock.now = _at(10)
+            claimed = await store.claim_task("worker", TaskQuery(type=KIND))
+            assert claimed is not None and claimed.id == queued_id
+            before = await store.load_task(queued_id)
+            done = await reconcile_task_series(
+                store,
+                [_daily(series_id, 15, start_at=BASE, misfire_policy="fire_once")],
+                prefix=series_id,
+                withdraw_due=withdraw_due,
+            )
+            assert done.withdrawn == ()
+            assert done.series[0].next_task_id == queued_id
+            assert await store.load_task(queued_id) == before
+            await _finish(store, claimed)
+            after = await store.load_task_series(series_id)
+            assert after is not None and after.next_task_id == occurrence_task_id(
+                series_id, _at(15)
+            )
+            await reconcile_task_series(store, [], prefix=series_id)
+
+        clock.now = _at(8)
+        retire_state = await store.save_task_series(
+            _daily("claimed-retire", 9, start_at=BASE, misfire_policy="fire_once")
+        )
+        retire_id = retire_state.next_task_id or ""
+        clock.now = _at(10)
+        retire_claim = await store.claim_task("worker", TaskQuery(type=KIND))
+        assert retire_claim is not None and retire_claim.id == retire_id
+        retire_before = await store.load_task(retire_id)
+        retired = await reconcile_task_series(store, [], prefix="claimed-retire", withdraw_due=True)
+        assert retired.retired == ("claimed-retire",)
+        assert retired.withdrawn == ()
+        assert await store.load_task(retire_id) == retire_before
+
+    _run(open_store, scenario)
+
+
+def test_withdrawing_due_races_with_a_worker_claiming(open_store) -> None:
+    """In one store transaction, either the worker claims first or reconcile withdraws it."""
+
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        peer = open_store()
+        try:
+            for number in range(6):
+                series_id = f"w{number}"
+                clock.now = _at(8)
+                await store.save_task_series(
+                    _daily(series_id, 9, start_at=BASE, misfire_policy="fire_once")
+                )
+                nine = occurrence_task_id(series_id, _at(9))
+                eleven = occurrence_task_id(series_id, _at(11))
+                clock.now = _at(10)
+
+                claimed, done = await asyncio.gather(
+                    store.claim_task("worker", TaskQuery(type=KIND)),
+                    reconcile_task_series(
+                        peer,
+                        [_daily(series_id, 11, start_at=BASE, misfire_policy="fire_once")],
+                        prefix=series_id,
+                        withdraw_due=True,
+                    ),
+                )
+                if claimed is not None:
+                    assert claimed.id == nine
+                    assert done.withdrawn == ()
+                    assert done.series[0].next_task_id == nine
+                    await _finish(store, claimed)
+                    after = await store.load_task_series(series_id)
+                    assert after is not None and after.next_task_id == eleven
+                else:
+                    assert done.withdrawn == (nine,)
+                    assert done.series[0].next_task_id == eleven
+                    old = await store.load_task(nine)
+                    assert old is not None and old.status is TaskStatus.CANCELLED
+                    assert old.error is not None and old.error["code"] == WITHDRAWN_CODE
+                # Clean up pending 11:00 so it doesn't leak into the next loop iteration's claim.
+                await reconcile_task_series(store, [], prefix=series_id)
+        finally:
+            if peer is not store and hasattr(peer, "close"):
+                await peer.close()
 
     _run(open_store, scenario)

@@ -1462,6 +1462,12 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     assert first_task is not None and first_task.startswith("weekly-report@")
     assert again_task == first_task
 
+    assert main(["guide", "long-running#recurring-work-on-a-schedule"]) == 0
+    recurring_section = " ".join(capsys.readouterr().out.split())
+    assert "withdraw_due=True" in recurring_section
+    assert "cayu task series skip ID" in recurring_section
+    assert "also moves the occurrence already queued" not in recurring_section
+
     # Approval and restart: the guide's own restart test.
     namespace["test_payment_survives_restart"](tmp_path / "approval")
     assert list(namespace["PAID"].values()) == ["INV-7"]

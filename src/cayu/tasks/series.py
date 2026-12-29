@@ -603,16 +603,21 @@ async def _publish_occurrence(
 
 
 class TaskSeriesReconciliation(BaseModel):
-    """What :func:`reconcile_task_series` left stored, and the ids it retired."""
+    """What :func:`reconcile_task_series` left stored, retired, and withdrew."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     series: tuple[TaskSeriesState, ...]
     retired: tuple[str, ...]
+    withdrawn: tuple[str, ...] = ()
 
 
 async def reconcile_task_series(
-    task_store: TaskStore, wanted: Iterable[TaskSeries], *, prefix: str
+    task_store: TaskStore,
+    wanted: Iterable[TaskSeries],
+    *,
+    prefix: str,
+    withdraw_due: bool = False,
 ) -> TaskSeriesReconciliation:
     """Make the stored series whose ids start with ``prefix`` exactly ``wanted``.
 
@@ -621,9 +626,14 @@ async def reconcile_task_series(
     occurrence that isn't due yet is replaced by the first occurrence of the new
     definition after now (``TaskStore.save_task_series(requeue=True)``); one that
     changed nothing writes nothing. A stored series that isn't wanted any more is
-    retired: deleted, with its queued occurrence cancelled. An occurrence that is due,
-    claimed or running always finishes as it is. A series someone paused stays
-    paused: leave a series out of ``wanted`` to turn it off from configuration.
+    retired: deleted, with its queued occurrence cancelled. By default, an occurrence
+    that is due, claimed or running finishes as it is. With ``withdraw_due=True``, a
+    due occurrence no worker ever claimed is also cancelled when its time isn't on the
+    new timetable or its series is retired; a due one whose time the new timetable
+    still has stays even when only the task template changed, and one that was
+    claimed, given back by a worker or put on hold stays as it is. ``withdrawn`` lists
+    every occurrence task id this call cancelled, due or not. A series someone paused
+    stays paused: leave a series out of ``wanted`` to turn it off from configuration.
 
     It is one transaction (``TaskStore.reconcile_task_series``), so a process lost
     halfway changes nothing. Several processes may call it at once: calls for one
@@ -639,7 +649,9 @@ async def reconcile_task_series(
         raise ValueError("wanted has two series with one series_id.")
     if not all(series_id.startswith(prefix) for series_id in ids):
         raise ValueError(f"Every wanted series_id must start with the prefix {prefix!r}.")
-    return await task_store.reconcile_task_series(series, prefix=prefix)
+    if not withdraw_due:
+        return await task_store.reconcile_task_series(series, prefix=prefix)
+    return await task_store.reconcile_task_series(series, prefix=prefix, withdraw_due=True)
 
 
 SeriesLookup = Callable[[Task], TaskSeries | None | Awaitable[TaskSeries | None]]

@@ -1714,6 +1714,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         state: TaskSeriesState,
         queued: Task,
         now: datetime,
+        *,
+        withdrawn: list[str] | None = None,
     ) -> TaskSeriesState:
         """Move a saved series' queued occurrence, one nothing started, to its definition."""
 
@@ -1723,12 +1725,13 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         async def load_withdrawn(task_id: str) -> Task | None:
             return as_withdrawn(queued) if task_id == queued.id else await load(task_id)
 
-        planned, following = await advance_series_async(state, after=now, now=now, load=load)
-        if keeps_queued(state, planned, following, queued, now=now):
-            if state.series == existing.series:
-                return existing
-            await self._save_task_series_row(cur, state)
-            return state
+        if queued.available_at is not None and queued.available_at > now:
+            planned, following = await advance_series_async(state, after=now, now=now, load=load)
+            if keeps_queued(state, planned, following, queued, now=now):
+                if state.series == existing.series:
+                    return existing
+                await self._save_task_series_row(cur, state)
+                return state
         created = None
         if not state.paused:
             state, created = await advance_series_async(
@@ -1740,6 +1743,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._save_task_series_row(cur, state)
         request, error = withdrawal(queued)
         await self._cancel_scheduled_task(cur, request, error=error)
+        if withdrawn is not None:
+            withdrawn.append(queued.id)
         return state
 
     async def _lock_task_series(
@@ -1804,6 +1809,9 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         tasks: dict[str, Task],
         now: datetime,
         also_tasks: set[str],
+        *,
+        withdraw_due: bool = False,
+        withdrawn: list[str] | None = None,
     ) -> TaskSeriesState:
         """Save a series locked by ``_lock_task_series``, moving its queued occurrence."""
         state = saved_series_state(existing, series, now=now)
@@ -1818,18 +1826,26 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         # Start over with it locked before any series.
                         also_tasks.add(found.id)
                         raise _TaskSeriesMoved
-                    return await self._requeue_task_series(cur, state, state, found, now)
+                    return await self._requeue_task_series(
+                        cur, state, state, found, now, withdrawn=withdrawn
+                    )
             return await self._settle_task_series(cur, state, after=None)
         queued = tasks.get(existing.next_task_id or "")
-        if queued is not None and withdrawable(queued, now=now):
-            return await self._requeue_task_series(cur, existing, state, queued, now)
+        if queued is not None and withdrawable(
+            queued, now=now, withdraw_due=withdraw_due, series=state.series
+        ):
+            return await self._requeue_task_series(
+                cur, existing, state, queued, now, withdrawn=withdrawn
+            )
         if state.series == existing.series and not needs_occurrence(existing, queued):
             return existing
         return await self._settle_task_series(cur, state, after=now)
 
     async def save_task_series(
-        self, series: TaskSeries, *, requeue: bool = False
+        self, series: TaskSeries, *, requeue: bool = False, withdraw_due: bool = False
     ) -> TaskSeriesState:
+        if withdraw_due and not requeue:
+            raise ValueError("withdraw_due requires requeue=True.")
         await self._ensure_ready()
         series_id = series.series_id
         also_tasks: set[str] = set()
@@ -1841,7 +1857,13 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 )
                 now = await self._verified_evidence_now(cur)
                 return await self._save_task_series_requeued(
-                    cur, series, states.get(series_id), tasks, now, also_tasks
+                    cur,
+                    series,
+                    states.get(series_id),
+                    tasks,
+                    now,
+                    also_tasks,
+                    withdraw_due=withdraw_due,
                 )
             existing = await self._load_task_series_row(cur, series_id, lock=True)
             now = await self._verified_evidence_now(cur)
@@ -1870,13 +1892,28 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
 
         return await self._run_owned_mutation(operation)
 
-    async def _delete_task_series(self, cur: Any, series_id: str, queued: Task | None) -> bool:
+    async def _delete_task_series(
+        self,
+        cur: Any,
+        series_id: str,
+        queued: Task | None,
+        *,
+        withdraw_due: bool = False,
+        now: datetime | None = None,
+        withdrawn: list[str] | None = None,
+    ) -> bool:
         """Delete a locked series and cancel ``queued`` (locked too) if nothing started it."""
         await cur.execute("DELETE FROM cayu_task_series WHERE series_id = %s", (series_id,))
         existed = cur.rowcount == 1
-        if queued is not None and withdrawable(queued, now=await self._verified_evidence_now(cur)):
+        if queued is not None and withdrawable(
+            queued,
+            now=await self._verified_evidence_now(cur) if now is None else now,
+            withdraw_due=withdraw_due,
+        ):
             request, error = withdrawal(queued)
             await self._cancel_scheduled_task(cur, request, error=error)
+            if withdrawn is not None:
+                withdrawn.append(queued.id)
         return existed
 
     async def delete_task_series(self, series_id: str, *, withdraw_queued: bool = False) -> bool:
@@ -1894,7 +1931,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         return await self._run_task_series_mutation(operation)
 
     async def reconcile_task_series(
-        self, wanted: tuple[TaskSeries, ...], *, prefix: str
+        self, wanted: tuple[TaskSeries, ...], *, prefix: str, withdraw_due: bool = False
     ) -> TaskSeriesReconciliation:
         await self._ensure_ready()
         kept = {series.series_id for series in wanted}
@@ -1910,17 +1947,34 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             stored = {row[0] for row in await cur.fetchall()}
             states, tasks = await self._lock_task_series(cur, stored | kept, also_tasks=also_tasks)
             now = await self._verified_evidence_now(cur)
+            withdrawn: list[str] = []
             saved = [
                 await self._save_task_series_requeued(
-                    cur, series, states.get(series.series_id), tasks, now, also_tasks
+                    cur,
+                    series,
+                    states.get(series.series_id),
+                    tasks,
+                    now,
+                    also_tasks,
+                    withdraw_due=withdraw_due,
+                    withdrawn=withdrawn,
                 )
                 for series in wanted
             ]
             retired = tuple(sorted(states.keys() - kept))
             for series_id in retired:
                 queued = tasks.get(states[series_id].next_task_id or "")
-                await self._delete_task_series(cur, series_id, queued)
-            return TaskSeriesReconciliation(series=tuple(saved), retired=retired)
+                await self._delete_task_series(
+                    cur,
+                    series_id,
+                    queued,
+                    withdraw_due=withdraw_due,
+                    now=now,
+                    withdrawn=withdrawn,
+                )
+            return TaskSeriesReconciliation(
+                series=tuple(saved), retired=retired, withdrawn=tuple(sorted(withdrawn))
+            )
 
         return await self._run_task_series_mutation(operation)
 
