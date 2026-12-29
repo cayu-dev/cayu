@@ -783,6 +783,16 @@ def _surely_owes_nothing(session: Session, checkpoint: dict[str, Any] | None) ->
         return False  # Whoever finishes it says what is wrong with it.
 
 
+class StagedRetirementConflict(SessionStatusConflict):
+    """A closer advanced the epoch itself and then failed its retirement checks."""
+
+
+def _repair_actions(events: list[Event]) -> tuple[IncompleteSessionRecoveryAction, ...]:
+    if any(event.type is EventType.WORKSPACE_OBSERVATION_FINALIZED for event in events):
+        return (IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_OBSERVATION,)
+    return ()
+
+
 class InterruptionUnfinished(SessionStatusConflict):
     """Somebody else is finishing the session's interruption, so it can't be closed yet."""
 
@@ -1227,9 +1237,11 @@ class SessionAbandonment:
                 "in this application, and the session has child sessions that haven't "
                 "ended; end them first."
             )
+        emitted: list[Event] = []
         abandoned = await self._incomplete_recovery.abandon_without_environment(
             session,
             reason=reason,
+            emitted=emitted,
             metadata=metadata,
             inactive_for_seconds=inactive_for_seconds,
         )
@@ -1237,7 +1249,11 @@ class SessionAbandonment:
             session_id=session.id,
             previous_status=SessionStatus.INTERRUPTED,
             status=abandoned.status,
-            actions=(IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT,),
+            actions=(
+                IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT,
+                *_repair_actions(emitted),
+            ),
+            events=tuple(emitted),
             message=(
                 "Abandoned the session; its unknown tool outcomes were not dispatched "
                 f"again. Its environment {session.environment_name!r} isn't registered in "
@@ -1526,15 +1542,21 @@ class SessionAbandonment:
                         await self._external_waits.retire(session_id, found_wait)
                     if await self._incomplete_recovery.finish_interruption(current):
                         continue
+                    emitted: list[Event] = []
                     closed = await self._incomplete_recovery.close_waiting_session(
                         session_id,
                         reason=SESSION_CLOSED_REASON,
+                        emitted=emitted,
                         metadata=metadata,
                         waiting_on=waiting_on,
                         as_found=current,
                         open_below=below,
                     )
                     break
+                except StagedRetirementConflict:
+                    # This close advanced the epoch itself. Repeating it would
+                    # take another claim without any change to the blocking task.
+                    raise
                 except SessionStatusConflict:
                     latest = await self._session_store.load(session_id)
                     if latest is None or latest.instance_id != session.instance_id:
@@ -1563,7 +1585,8 @@ class SessionAbandonment:
                     session_id=session_id,
                     previous_status=current.status,
                     status=closed.status,
-                    actions=(IncompleteSessionRecoveryAction.CLOSED,),
+                    actions=(IncompleteSessionRecoveryAction.CLOSED, *_repair_actions(emitted)),
+                    events=tuple(emitted),
                     message="Closed the session; it can no longer continue.",
                 )
             )

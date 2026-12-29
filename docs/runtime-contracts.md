@@ -2770,6 +2770,9 @@ under the same fenced claim, and the abandonment record lists it under
 result withheld (`tool.call.failed`, reason `abandoned_before_tool_result_hooks`)
 when they hadn't, since running them needs the run's hooks and environment. Workspace
 observations still open are closed first. No tool, hook or model runs again.
+Closing or abandoning an interrupted tool round uses this same publisher. When
+no recovery already owns the pause, the closer claims its exact run epoch
+before publishing the first outstanding result and holds it through retirement.
 
 Every attested lost execution is eligible without waiting for the inactivity
 window, regardless of environment registration or task attribution. The

@@ -202,6 +202,8 @@ from cayu.runtime._session_abandonment import (
     EXPIRED_APPROVAL_DENIAL_REASON,
     STRANDED_APPROVAL_DENIAL_REASON,
     InterruptionUnfinished,
+    StagedRetirementConflict,
+    _repair_actions,
     abandoned_session_from_checkpoint,
     abandoned_session_record,
     has_stored_opaque_difference,
@@ -6624,6 +6626,8 @@ class IncompleteSessionRecovery:
                     abandoned = await self._abandon_unknown_tool_round(
                         session=session,
                         pending_round=pending_tool_round,
+                        emitted=events,
+                        claim_id=claim_id,
                         reason=reason,
                         metadata=metadata,
                         open_below=open_below,
@@ -6808,6 +6812,8 @@ class IncompleteSessionRecovery:
                     session=session,
                     pending_round=pending_tool_round,
                     pending_approval=pending_approval,
+                    emitted=events,
+                    claim_id=claim_id,
                     reason=reason,
                     metadata=metadata,
                     open_below=open_below,
@@ -7032,6 +7038,7 @@ class IncompleteSessionRecovery:
                     if action is not IncompleteSessionRecoveryAction.PENDING_TOOL_EFFECT
                 ),
                 IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT,
+                *(a for a in _repair_actions(events) if a not in actions),
             ),
             events=tuple(events),
             message="Abandoned the session; its unknown tool outcomes were not dispatched again.",
@@ -7101,15 +7108,77 @@ class IncompleteSessionRecovery:
         )
         return copied, durable_round
 
+    async def _retire_staged_round(
+        self,
+        session: Session,
+        pending_round: pending_rounds.PendingToolRound,
+        commit: Callable[[Session, str, AbandonedToolResults], Awaitable[Session]],
+        *,
+        claim_id: str | None = None,
+        inactive_for_seconds: int = 0,
+    ) -> Session:
+        """Keep ownership from the first stage write through retirement of the round."""
+
+        async def publish(fenced: Session, owner: str) -> Session:
+            results = await self._publish_abandoned_round(fenced, owner, pending_round)
+            return await commit(fenced, owner, results)
+
+        if claim_id is not None:
+            return await publish(session, claim_id)
+        # Direct close and environment-free abandonment have no recovery owner.
+        # Claim the exact pause at store time, including its inactivity guard.
+        claim = await self._recovery_ownership.claim(
+            session=session,
+            required_run_epoch=session.run_epoch,
+            inactive_for_seconds=inactive_for_seconds,
+        )
+        if claim is None:
+            raise SessionStatusConflict("Session changed before its staged results were closed.")
+        failure: BaseException | None = None
+        try:
+            return await self._recovery_ownership.run_with_heartbeat(
+                claim=claim, recovery=lambda: publish(claim.session, claim.claim_id)
+            )
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            await self._recovery_ownership.cleanup_claim(
+                authority=claim.require_authority(),
+                authoritative_failure=failure,
+                claim_has_not_dispatched_work=True,
+            )
+
+    async def _publish_abandoned_round(
+        self, session: Session, owner: str, pending_round: pending_rounds.PendingToolRound
+    ) -> AbandonedToolResults:
+        try:
+            environment = self._resolve_registered_environment(session.environment_name)
+        except KeyError:
+            environment = None
+        return await publish_abandoned_tool_results(
+            session=session,
+            claim_id=owner,
+            pending_round=pending_round,
+            session_store=self._session_store,
+            event_writer=self._event_writer,
+            redactor=self._secret_redactor,
+            workspace_observation_recovery=self._workspace_observation_recovery,
+            registered_environment=environment,
+        )
+
     async def _abandon_unknown_tool_round(
         self,
         *,
+        emitted: list[Event] | None = None,
         session: Session,
         pending_round: pending_rounds.PendingToolRound | None,
         reason: str,
         metadata: dict[str, Any],
         pending_approval: PendingToolApproval | None = None,
         pending_user_input: PendingUserInput | None = None,
+        claim_id: str | None = None,
+        inactive_for_seconds: int = 0,
         admit: Callable[[Session, dict[str, Any] | None, datetime], None] | None = None,
         open_below: Sequence[dict[str, Any]] | None = None,
     ) -> Session | None:
@@ -7142,6 +7211,9 @@ class IncompleteSessionRecovery:
             elif pending_approval is not None:
                 closed["approval_id"] = pending_approval.approval_id
 
+        published: list[dict[str, str]] = []
+        publication_owner: str | None = None
+
         def abandon(
             current_session: Session,
             checkpoint: dict[str, Any] | None,
@@ -7164,15 +7236,47 @@ class IncompleteSessionRecovery:
                 )
             if ABANDONED_SESSION_CHECKPOINT_KEY in copied:
                 raise RuntimeError("Session already retains abandonment evidence.")
+            if publication_owner is not None:
+                claim = _incomplete_recovery_claim_from_checkpoint(copied)
+                if claim is None or claim[0] != publication_owner:
+                    raise SessionStatusConflict("Recovery changed before the round was closed.")
             copied[ABANDONED_SESSION_CHECKPOINT_KEY] = abandoned_session_record(
                 reason=reason,
                 metadata=metadata,
                 tool_round=durable_round,
+                published_tool_calls=published,
                 unknown_tool_calls=unknown_tool_calls,
                 closed=closed,
                 open_below=open_below,
             )
             return copied
+
+        if pending_round is not None and pending_round.staged_terminals:
+
+            async def retire(
+                fenced: Session, owner: str, fenced_round: AbandonedToolResults
+            ) -> Session:
+                nonlocal session, pending_round, publication_owner
+                session = fenced
+                pending_round = fenced_round.pending_round
+                publication_owner = owner
+                if emitted is not None:
+                    emitted.extend(fenced_round.events)
+                published.extend(fenced_round.published_tool_calls)
+                return await self._commit_abandonment(
+                    session,
+                    task_id=task_id,
+                    from_statuses={SessionStatus.INTERRUPTED},
+                    checkpoint_transform=abandon,
+                )
+
+            return await self._retire_staged_round(
+                session,
+                pending_round,
+                retire,
+                claim_id=claim_id,
+                inactive_for_seconds=inactive_for_seconds,
+            )
 
         if admit is None:
             return await self._commit_abandonment(
@@ -7413,6 +7517,7 @@ class IncompleteSessionRecovery:
         self,
         session_id: str,
         *,
+        emitted: list[Event] | None = None,
         reason: str,
         metadata: dict[str, Any],
         waiting_on: str | None = None,
@@ -7568,7 +7673,11 @@ class IncompleteSessionRecovery:
                 and action.tool_call_id not in named
             )
 
+        published: list[dict[str, str]] = []
+        publication_owner: str | None = None
+
         def close(current_session: Session, current: dict[str, Any] | None) -> dict[str, Any]:
+            assert session is not None
             if (current_session.instance_id, current_session.run_epoch) != (
                 session.instance_id,
                 session.run_epoch,
@@ -7612,10 +7721,15 @@ class IncompleteSessionRecovery:
             self._require_no_owed_copy_back(copied)
             # Its children are closed next; nothing will deliver to this wait.
             copied.pop(foreground_child_checkpoint.FOREGROUND_CHILD_WAIT_KEY, None)
+            if publication_owner is not None:
+                claim = _incomplete_recovery_claim_from_checkpoint(copied)
+                if claim is None or claim[0] != publication_owner:
+                    raise SessionStatusConflict("Recovery changed before the round was closed.")
             copied[ABANDONED_SESSION_CHECKPOINT_KEY] = abandoned_session_record(
                 reason=reason,
                 metadata=metadata,
                 tool_round=durable_round,
+                published_tool_calls=published,
                 unknown_tool_calls=unknown_tool_calls,
                 closed=closed,
                 # Decided by a person whose process was lost before an event said so.
@@ -7629,6 +7743,35 @@ class IncompleteSessionRecovery:
                 open_below=open_below,
             )
             return copied
+
+        if pending_round is not None and pending_round.staged_terminals:
+
+            async def retire(
+                fenced: Session, owner: str, fenced_round: AbandonedToolResults
+            ) -> Session:
+                nonlocal session, pending_round, publication_owner
+                nonlocal unanswered_at_run_epoch
+                if unanswered_at_run_epoch is not None:
+                    unanswered_at_run_epoch = fenced.run_epoch
+                session = fenced
+                pending_round = fenced_round.pending_round
+                publication_owner = owner
+                if emitted is not None:
+                    emitted.extend(fenced_round.events)
+                published.extend(fenced_round.published_tool_calls)
+                return await self._commit_abandonment(
+                    session,
+                    task_id=fenced_round.pending_round.task_id,
+                    from_statuses=closable,
+                    checkpoint_transform=close,
+                )
+
+            try:
+                return await self._retire_staged_round(session, pending_round, retire)
+            except SessionStatusConflict as exc:
+                if publication_owner is not None:
+                    raise StagedRetirementConflict(str(exc)) from exc
+                raise
 
         try:
             return await self._commit_abandonment(
@@ -7645,6 +7788,7 @@ class IncompleteSessionRecovery:
         self,
         expected: Session,
         *,
+        emitted: list[Event] | None = None,
         reason: str,
         metadata: dict[str, Any],
         inactive_for_seconds: int,
@@ -7761,6 +7905,8 @@ class IncompleteSessionRecovery:
                 reason=reason,
                 metadata=metadata,
                 admit=admit,
+                emitted=emitted,
+                inactive_for_seconds=inactive_for_seconds,
             )
         except RuntimeError as exc:
             # The session resumed, its pause changed, or another recovery claimed it.
@@ -8448,23 +8594,8 @@ class IncompleteSessionRecovery:
         unknown_tool_calls: list[dict[str, str]] = []
         tool_results: AbandonedToolResults | None = None
         if pending_round is not None:
-            try:
-                registered_environment = self._resolve_registered_environment(
-                    fenced.environment_name
-                )
-            except KeyError:
-                registered_environment = None
-            # Results the lost run staged and didn't publish are published, not lost
-            # with the round it retires.
-            tool_results = await publish_abandoned_tool_results(
-                session=fenced,
-                claim_id=claim.claim_id,
-                pending_round=pending_round,
-                session_store=self._session_store,
-                event_writer=self._event_writer,
-                redactor=self._secret_redactor,
-                workspace_observation_recovery=self._workspace_observation_recovery,
-                registered_environment=registered_environment,
+            tool_results = await self._publish_abandoned_round(
+                fenced, claim.claim_id, pending_round
             )
             pending_round = tool_results.pending_round
             calls = tuple(call.tool_call_id for call in pending_round.tool_calls)

@@ -486,3 +486,75 @@ def test_a_result_is_labelled_withheld_only_by_recovery(payload, withheld) -> No
         payload={"tool_call_id": "call-1", **payload},
     )
     assert _withheld(event) is withheld
+
+
+@pytest.mark.parametrize("path", ["close", "missing", "registered", "before_append", "late"])
+def test_interrupted_round_keeps_a_crashed_workers_staged_sibling(
+    tmp_path, database_url, path, monkeypatch
+):
+    _orphan(tmp_path, database_url, "before_append" if path == "before_append" else "sibling")
+
+    async def scenario():
+        stores = _stores(database_url, tmp_path / "cayu.db")
+        store = stores.session_store
+        try:
+            [stage] = await _staged(store)
+            await store.update_status("scan", SessionStatus.INTERRUPTED)
+            tool = _Record()
+            reader, provider = _application(
+                store,
+                tool=tool,
+                sibling=True,
+                environment=_slot() if path == "registered" else None,
+            )
+            try:
+                if path == "late":
+                    from cayu.runtime import _session_abandonment_fence as fence
+                    from cayu.sessions.records import SessionStatusConflict
+
+                    attempts = 0
+
+                    async def attached(*args, **kwargs):
+                        nonlocal attempts
+                        attempts += 1
+                        assert attempts == 1
+                        raise SessionStatusConflict("A task attached.")
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(fence, "claim_abandonment_task_fence", attached)
+                        with pytest.raises(SessionStatusConflict, match="A task attached"):
+                            await reader.close_session("scan", reason="Lost delivery.")
+                    assert attempts == 1
+                if path in {"close", "before_append", "late"}:
+                    result = await reader.close_session("scan", reason="Lost delivery.")
+                else:
+                    result = await reader.abandon_session("scan", reason="Lost delivery.")
+                assert result.status is SessionStatus.FAILED
+                events = await store.load_events("scan")
+                [terminal] = _terminals(events)
+                assert terminal.id == stage["event"]["id"]
+                if path != "late":
+                    [reported] = _terminals(result.events)
+                    assert reported.type == terminal.type
+                    assert reported.tool_name == terminal.tool_name
+                record = (await store.load_checkpoint("scan"))["abandoned_session"]
+                [listed] = record["published_tool_calls"]
+                assert listed["event_id"] == terminal.id
+                if stage["hooks_state"] == "completed":
+                    assert listed["result"] == "recorded"
+                    assert terminal.payload["result"]["content"] == "recorded"
+                else:
+                    assert listed["result"] == "withheld"
+                    assert "recorded" not in terminal.payload["result"]["content"]
+                assert [c["tool_call_id"] for c in record["unknown_tool_calls"]] == (
+                    [] if path == "before_append" else ["call-2"]
+                )
+                assert not tool.runs and not provider.requests
+                await reader.close_session("scan", reason="Closed again.")
+                assert _terminals(await store.load_events("scan")) == [terminal]
+            finally:
+                await reader.aclose()
+        finally:
+            await stores.close()
+
+    asyncio.run(scenario())
