@@ -1671,9 +1671,61 @@ def test_restart_tests_guide_clock_example_runs(capsys, tmp_path: Path) -> None:
     assert "PostgresTaskStore" in stores_section
     assert "ownership_clock" in stores_section
 
-    assert main(["guide", "restart-tests#not-covered-yet"]) == 0
-    not_covered = capsys.readouterr().out
-    assert "clock control" not in not_covered
+    assert main(["guide", "restart-tests"]) == 0
+    full_guide = capsys.readouterr().out
+    assert "## Not covered yet" not in full_guide
+
+
+def test_restart_tests_guide_kill_examples_run_from_importable_files(
+    capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import importlib
+    import sys
+
+    assert main(["guide", "restart-tests"]) == 0
+    guide = capsys.readouterr().out
+    assert "## Not covered yet" not in guide
+    blocks = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+
+    model_blocks = [block for block in blocks if "kill_during_model_call" in block]
+    event_blocks = [block for block in blocks if "kill_at_event" in block]
+    assert len(model_blocks) == 1
+    assert len(event_blocks) == 1
+
+    for block in (model_blocks[0], event_blocks[0]):
+        assert "tests." not in block
+        assert "ScriptedModelProvider" not in block
+        assert "ModelProvider" not in block
+        assert "subprocess" not in block
+        assert "multiprocessing" not in block
+
+    modules_dir = tmp_path / "guide_modules"
+    modules_dir.mkdir()
+    monkeypatch.syspath_prepend(str(modules_dir))
+
+    cases = [
+        (
+            "restart_guide_kill_model_example",
+            model_blocks[0],
+            "test_kill_during_model_call_recovers_and_resumes",
+            tmp_path / "model_store",
+        ),
+        (
+            "restart_guide_kill_event_example",
+            event_blocks[0],
+            "test_kill_at_tool_call_started_persists_event_and_recovers",
+            tmp_path / "event_store",
+        ),
+    ]
+    for module_name, source, fn_name, store_path in cases:
+        store_path.mkdir()
+        (modules_dir / f"{module_name}.py").write_text(source, encoding="utf-8")
+        importlib.invalidate_caches()
+        try:
+            module = importlib.import_module(module_name)
+            getattr(module, fn_name)(store_path)
+        finally:
+            sys.modules.pop(module_name, None)
 
 
 def test_untrusted_code_guide_sandbox_test_runs(capsys, tmp_path: Path) -> None:

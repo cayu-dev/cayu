@@ -129,6 +129,8 @@ The class itself, for a test without the harness, is
 | --- | --- |
 | `await harness.run(request)` | Runs a `RunRequest` (or `ResumeRequest`) until the session completes, fails or pauses. |
 | `await harness.restart()` | Closes the app (`aclose()`), then the stores the harness opened, and builds the next generation. |
+| `await harness.kill_during_model_call(request, turn=1)` | Runs `request` in a spawned child process, kills it with `SIGKILL` during that model call (after the call is recorded, before it answers), and builds the next generation. |
+| `await harness.kill_at_event(request, event_type, occurrence=1)` | Runs `request` in a spawned child process, kills it with `SIGKILL` through an event sink right after that event is stored, and builds the next generation. |
 | `await harness.approve(action, actor=...)` / `deny(...)` | Resolves a pending tool approval through `resolve_tool_approval` and runs on. |
 | `await harness.answer_user_input(action, answer)` | Answers a pending `ask_user` question through `resolve_user_input` and runs on. |
 | `await harness.resume(session_id, messages=[...])` | Continues the conversation with new messages. |
@@ -203,6 +205,183 @@ def test_scheduled_occurrence_is_claimed_after_clock_advances(tmp_path):
 
     asyncio.run(scenario())
 ```
+
+## Killing a run mid-flight
+
+Clean restarts test pauses between steps. To test crash recovery while work is
+in flight, use `kill_during_model_call` or `kill_at_event`. Both close the
+current generation, run the `RunRequest` or `ResumeRequest` in a real child
+process started with `spawn`, end it with `SIGKILL` at that exact point, and
+build the next generation in your test process so you can reconcile and resume.
+
+- `kill_during_model_call(request, turn=1)` kills inside `ScriptedModelProvider`
+  after Cayu records the model call and before the provider yields its first
+  event. `load_active_model_completion_stage` returns the open call afterwards,
+  and the provider keeps the same declared identity in both processes without a
+  subclass.
+- `kill_at_event(request, event_type, occurrence=1)` kills through an event sink
+  after the matching event is stored.
+- Completed turns before the kill advance the script; a turn cut off mid-call
+  never answered, so it stays unused. `harness.model_requests` leaves the
+  child's requests out.
+- If the run finishes, pauses, raises, or exits without reaching the kill point,
+  the call fails loudly with what happened instead (including the child's
+  traceback).
+- Because the child starts with `spawn`, `factory`, `request`, and any `clock=`
+  passed to the harness must be importable: a module-level function or a
+  `functools.partial` of one, not a closure. Anything a tool changes in Python
+  memory stays in the killed child, so a test that counts effects records them
+  in a file or a database.
+
+Kill a run during its model call, verify the open call is recorded, reconcile
+orphaned sessions, and resume:
+
+```python
+import asyncio
+
+from cayu import AgentSpec, CayuApp, Message, RunRequest
+from cayu.providers import ModelStreamEvent
+from cayu.testing import RestartHarness
+
+
+def build_assistant_app(*, provider, session_store, task_store) -> CayuApp:
+    app = CayuApp(session_store=session_store, task_store=task_store, enable_logging=False)
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="assistant", model="scripted-model"))
+    return app
+
+
+def test_kill_during_model_call_recovers_and_resumes(tmp_path):
+    script = [[ModelStreamEvent.text_delta("Recovered."), ModelStreamEvent.completed()]]
+    request = RunRequest(
+        agent_name="assistant",
+        session_id="crash-model-1",
+        messages=[Message.text("user", "Draft the summary.")],
+    )
+
+    async def scenario():
+        async with RestartHarness(
+            build_assistant_app,
+            store_dir=tmp_path,
+            model_script=script,
+        ) as harness:
+            await harness.kill_during_model_call(request, turn=1)
+            stage = await harness.app.session_store.load_active_model_completion_stage(
+                "crash-model-1"
+            )
+            assert stage is not None
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(
+                "crash-model-1",
+                messages=[Message.text("user", "Please continue.")],
+            )
+            assert step.completed
+            assert step.final_text == "Recovered."
+
+    asyncio.run(scenario())
+```
+
+Kill a run right after a named event is stored (recording external effects in a
+file so they cross processes, and binding the path with `functools.partial`):
+
+```python
+import asyncio
+import functools
+from pathlib import Path
+
+from cayu import AgentSpec, CayuApp, Message, RunRequest, Tool, ToolEffect, ToolResult, ToolSpec
+from cayu.events import EventType
+from cayu.providers import ModelStreamEvent
+from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.testing import RestartHarness
+
+
+class RecordReceipt(Tool):
+    def __init__(self, log_path: Path) -> None:
+        self._log_path = log_path
+        self.spec = ToolSpec(
+            name="record_receipt",
+            description="Write one receipt identifier to the log file.",
+            input_schema={
+                "type": "object",
+                "properties": {"receipt_id": {"type": "string", "maxLength": 128}},
+                "required": ["receipt_id"],
+                "additionalProperties": False,
+            },
+            effect=ToolEffect.IDEMPOTENT,
+            max_terminal_payload_bytes=4096,
+            execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                name="record_receipt", behavior_version="1", implementation_version="1"
+            ),
+        )
+        super().__init__()
+
+    async def run(self, ctx, args):
+        if len(args["receipt_id"]) > 128:
+            return ToolResult(content="Receipt ID exceeds the 128-character limit.", is_error=True)
+        entry = f"{ctx.idempotency_key}:{args['receipt_id']}"
+        existing = (
+            self._log_path.read_text(encoding="utf-8").splitlines()
+            if self._log_path.exists()
+            else []
+        )
+        if entry not in existing:
+            with self._log_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{entry}\n")
+        return ToolResult(content=f"Recorded {args['receipt_id']}.")
+
+
+def build_receipt_app(*, provider, session_store, task_store, log_path: Path) -> CayuApp:
+    app = CayuApp(session_store=session_store, task_store=task_store, enable_logging=False)
+    app.register_provider(provider, default=True)
+    app.register_agent(
+        AgentSpec(name="receipts", model="scripted-model"),
+        tools=[RecordReceipt(log_path)],
+    )
+    return app
+
+
+def test_kill_at_tool_call_started_persists_event_and_recovers(tmp_path):
+    log_path = tmp_path / "receipts.log"
+    factory = functools.partial(build_receipt_app, log_path=log_path)
+    script = [
+        [
+            ModelStreamEvent.tool_call(
+                id="receipt-1",
+                name="record_receipt",
+                arguments={"receipt_id": "R-1"},
+            ),
+            ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+        ],
+        [ModelStreamEvent.text_delta("Resumed after tool crash."), ModelStreamEvent.completed()],
+    ]
+    request = RunRequest(
+        agent_name="receipts",
+        session_id="crash-event-1",
+        messages=[Message.text("user", "Record receipt R-1.")],
+    )
+
+    async def scenario():
+        async with RestartHarness(factory, store_dir=tmp_path, model_script=script) as harness:
+            await harness.kill_at_event(request, EventType.TOOL_CALL_STARTED)
+            history = await harness.events("crash-event-1")
+            assert any(event.type == EventType.TOOL_CALL_STARTED for event in history)
+            assert not log_path.exists()
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(
+                "crash-event-1",
+                messages=[Message.text("user", "Continue after crash.")],
+            )
+            assert step.completed
+            assert step.final_text == "Resumed after tool crash."
+
+    asyncio.run(scenario())
+```
+
+For what Cayu's recovery does after a lost process, see
+`cayu guide durable-operations`.
 
 ## Stores
 
@@ -319,11 +498,3 @@ def test_response_factory_session_resumes_across_apps(tmp_path):
 
     asyncio.run(scenario())
 ```
-
-## Not covered yet
-
-The harness restarts cleanly between steps. It does not inject a crash in the
-middle of a model call or tool dispatch.
-Crash recovery after a lost process is described in
-`cayu guide order-support#troubleshooting-and-limits` and
-`cayu guide durable-operations`.

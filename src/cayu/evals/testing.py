@@ -363,6 +363,8 @@ class ScriptedModelProvider(ModelProvider):
         self._positional_eval_owner = _eval_trial_owner.get()
         self._active_eval_invocation: _ScriptedEvalInvocation | None = None
         self.requests: list[ModelRequest] = []
+        self._before_stream_hook: Callable[[int], None] | None = None
+        self._completed_turns = 0
         self._operation_adapter = _ScriptedProviderOperationAdapter(self) if background else None
         if copied_identity is not None:
             descriptor = getattr(type(self), "execution_profile_identity", None)
@@ -438,8 +440,17 @@ class ScriptedModelProvider(ModelProvider):
         return self._batches[index]
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        if self._before_stream_hook is not None:
+            self._before_stream_hook(len(self.requests) + 1)
+        turn_counted = False
         for event in self._consume_batch(request):
+            if event.type is ModelStreamEventType.ERROR and not turn_counted:
+                self._completed_turns += 1
+                turn_counted = True
             yield event
+            if event.type is ModelStreamEventType.COMPLETED and not turn_counted:
+                self._completed_turns += 1
+                turn_counted = True
 
     async def billing_identity_for_request(self, request: ModelRequest) -> BillingIdentity | None:
         if self.billing_provider_name is None:

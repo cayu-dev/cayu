@@ -124,6 +124,7 @@ class RuntimeEventWriter:
         self._session_store = session_store
         self._budget_store = budget_store
         self._event_sinks = tuple(event_sinks)
+        self._internal_event_sinks: tuple[tuple[EventSink, int], ...] = ()
         self._secret_redactor = secret_redactor or SecretRedactor()
         store_alias_codec = session_store.public_authority_alias_codec
         if (
@@ -835,10 +836,27 @@ class RuntimeEventWriter:
             )
         return delivery
 
+    def _attach_event_sink(self, sink: EventSink, *, after_sequence: int = 0) -> None:
+        if not isinstance(sink, EventSink):
+            raise TypeError("sink must be an EventSink.")
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer.")
+        self._internal_event_sinks = (*self._internal_event_sinks, (sink, after_sequence))
+
     async def _emit_to_sinks(self, delivery: _EventSinkDelivery) -> list[Exception]:
         failures: list[Exception] = []
         event = delivery.event
-        for sink in self._event_sinks:
+        sinks = self._event_sinks
+        if self._internal_event_sinks:
+            sinks = (
+                *sinks,
+                *(
+                    sink
+                    for sink, after_sequence in self._internal_event_sinks
+                    if delivery.event_sequence > after_sequence
+                ),
+            )
+        for sink in sinks:
             try:
                 await _emit_event_sink(sink, delivery)
             except Exception as exc:

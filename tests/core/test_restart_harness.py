@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ from cayu import (
     AgentSpec,
     CayuApp,
     Message,
+    ResumeRequest,
     RunRequest,
     SessionStatus,
     Tool,
@@ -22,7 +25,9 @@ from cayu import (
     ToolResult,
     ToolSpec,
 )
-from cayu.providers import ModelStreamEvent
+from cayu.events import EventType
+from cayu.providers import ModelProviderError, ModelStreamEvent
+from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import ExecutionProfileBehaviorIdentity, ExecutionProfileMismatchError
 from cayu.sessions import InMemorySessionStore
 from cayu.testing import RestartHarness, RestartStep, ScriptedModelProvider
@@ -743,3 +748,489 @@ def test_invalid_clock_is_refused_before_opening_stores(tmp_path: Path) -> None:
             store_dir=tmp_path,
             clock="not-a-clock",  # type: ignore[arg-type]
         )
+
+
+class _RecordNote(Tool):
+    def __init__(self, log_path: Path | None) -> None:
+        self._log_path = log_path
+        self.spec = ToolSpec(
+            name="record_note",
+            description="Record one note in an external log.",
+            input_schema={
+                "type": "object",
+                "properties": {"note": {"type": "string", "maxLength": 128}},
+                "required": ["note"],
+                "additionalProperties": False,
+            },
+            effect=ToolEffect.IDEMPOTENT,
+            max_terminal_payload_bytes=4096,
+            execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                name="record_note", behavior_version="1", implementation_version="1"
+            ),
+        )
+        super().__init__()
+
+    async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        del ctx
+        if self._log_path is not None:
+            with self._log_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{args['note']}\n")
+        return ToolResult(content=f"Recorded {args['note']}.")
+
+
+def _build_kill_test_app(
+    *,
+    provider,
+    session_store,
+    task_store,
+    log_path: Path | None = None,
+    require_approval: bool = False,
+) -> CayuApp:
+    app = CayuApp(session_store=session_store, task_store=task_store, enable_logging=False)
+    app.register_provider(provider, default=True)
+    app.register_agent(
+        AgentSpec(name="worker", model="scripted-model", system_prompt="Handle requests."),
+        tools=[_RecordNote(log_path)],
+        tool_policy=RefundsNeedApproval() if require_approval else None,
+    )
+    return app
+
+
+def _fixed_clock(moment: datetime) -> datetime:
+    return moment
+
+
+def _build_clock_recording_kill_app(
+    *,
+    provider,
+    session_store,
+    task_store,
+    clock_log: Path,
+    clock: Any,
+) -> CayuApp:
+    recorded = f"{session_store._ownership_clock().isoformat()}|{task_store._clock().isoformat()}\n"
+    with clock_log.open("a", encoding="utf-8") as handle:
+        handle.write(recorded)
+    app = CayuApp(
+        session_store=session_store,
+        task_store=task_store,
+        clock=clock,
+        enable_logging=False,
+    )
+    app.register_provider(provider, default=True)
+    app.register_agent(
+        AgentSpec(name="worker", model="scripted-model", system_prompt="Handle requests."),
+    )
+    return app
+
+
+def _raising_kill_factory(*, provider, session_store, task_store) -> CayuApp:
+    del provider, session_store, task_store
+    raise ValueError("boom inside spawned child factory")
+
+
+def _exiting_kill_factory(*, provider, session_store, task_store) -> CayuApp:
+    del provider, session_store, task_store
+    os._exit(9)
+
+
+def _worker_request(session_id: str, text: str = "Run the step.") -> RunRequest:
+    return RunRequest(
+        agent_name="worker",
+        session_id=session_id,
+        messages=[Message.text("user", text)],
+    )
+
+
+def test_kill_during_model_call_leaves_open_stage_and_resumes(
+    store_location: dict[str, Any],
+) -> None:
+    session_id = f"kill-model-{uuid4().hex}"
+    script = [final("Recovered after kill.")]
+
+    async def scenario() -> None:
+        async with RestartHarness(
+            _build_kill_test_app,
+            model_script=script,
+            **store_location,
+        ) as harness:
+            app = await harness.kill_during_model_call(_worker_request(session_id), turn=1)
+            assert app is harness.app
+            assert harness.generation == 2
+            assert harness.remaining_model_turns == 1
+            assert harness.model_requests == ()
+
+            stage = await app.session_store.load_active_model_completion_stage(session_id)
+            assert stage is not None
+
+            await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(session_id, messages=[Message.text("user", "Still there?")])
+            assert step.completed
+            assert step.final_text == "Recovered after kill."
+            assert harness.remaining_model_turns == 0
+            assert len(harness.model_requests) == 1
+
+    asyncio.run(scenario())
+
+
+def test_kill_during_second_model_call_consumes_first_turn_only(tmp_path: Path) -> None:
+    log_path = tmp_path / "notes.log"
+    session_id = f"kill-turn-2-{uuid4().hex}"
+    script = [
+        call("record_note", {"note": "first-turn"}, "note-1"),
+        final("Completed on resumed second turn."),
+    ]
+    factory = functools.partial(_build_kill_test_app, log_path=log_path)
+
+    async def scenario() -> None:
+        async with RestartHarness(factory, model_script=script, store_dir=tmp_path) as harness:
+            await harness.kill_during_model_call(_worker_request(session_id), turn=2)
+            assert log_path.read_text(encoding="utf-8").splitlines() == ["first-turn"]
+            assert harness.remaining_model_turns == 1
+            assert harness.model_requests == ()
+
+            stage = await harness.app.session_store.load_active_model_completion_stage(session_id)
+            assert stage is not None
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(
+                session_id, messages=[Message.text("user", "Finish after turn 2 kill.")]
+            )
+            assert step.completed
+            assert step.final_text == "Completed on resumed second turn."
+            assert harness.remaining_model_turns == 0
+            assert len(harness.model_requests) == 1
+            await harness.assert_tool_ran_once(session_id, "record_note")
+            assert log_path.read_text(encoding="utf-8").splitlines() == ["first-turn"]
+
+    asyncio.run(scenario())
+
+
+def test_kill_at_event_tool_call_started_persists_event_and_recovers(
+    store_location: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "notes.log"
+    session_id = f"kill-event-{uuid4().hex}"
+    script = [
+        call("record_note", {"note": "after-start"}, "note-1"),
+        final("Done after event kill."),
+    ]
+    factory = functools.partial(_build_kill_test_app, log_path=log_path)
+
+    async def scenario() -> None:
+        async with RestartHarness(factory, model_script=script, **store_location) as harness:
+            await harness.kill_at_event(
+                _worker_request(session_id),
+                EventType.TOOL_CALL_STARTED,
+            )
+            history = await harness.events(session_id)
+            assert any(event.type == EventType.TOOL_CALL_STARTED for event in history)
+            assert not any(event.type == EventType.TOOL_CALL_COMPLETED for event in history)
+            assert not log_path.exists()
+            assert harness.remaining_model_turns == 1
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(
+                session_id, messages=[Message.text("user", "Continue after crash.")]
+            )
+            assert step.completed
+            assert step.final_text == "Done after event kill."
+            assert harness.remaining_model_turns == 0
+
+    asyncio.run(scenario())
+
+
+def test_kill_at_second_model_text_delta_keeps_open_stage_and_preserves_turn(
+    tmp_path: Path,
+) -> None:
+    session_id = f"kill-delta-{uuid4().hex}"
+    script = [
+        [
+            ModelStreamEvent.text_delta("Part one. "),
+            ModelStreamEvent.text_delta("Part two."),
+            ModelStreamEvent.completed(),
+        ]
+    ]
+
+    async def scenario() -> None:
+        async with RestartHarness(
+            _build_kill_test_app,
+            model_script=script,
+            store_dir=tmp_path,
+        ) as harness:
+            await harness.kill_at_event(
+                _worker_request(session_id),
+                EventType.MODEL_TEXT_DELTA,
+                occurrence=2,
+            )
+            stage = await harness.app.session_store.load_active_model_completion_stage(session_id)
+            assert stage is not None
+            assert harness.remaining_model_turns == 1
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(
+                session_id, messages=[Message.text("user", "Retry after delta crash.")]
+            )
+            assert step.completed
+            assert step.final_text == "Part one. Part two."
+            assert harness.remaining_model_turns == 0
+
+    asyncio.run(scenario())
+
+
+def test_kill_at_event_after_retried_model_error_counts_error_batch(tmp_path: Path) -> None:
+    log_path = tmp_path / "notes.log"
+    session_id = f"kill-retry-error-{uuid4().hex}"
+    retryable_503 = ModelProviderError(
+        "Service unavailable",
+        provider="scripted",
+        status_code=503,
+        retryable=True,
+    )
+    script = [
+        [
+            ModelStreamEvent.error("Service unavailable", cause=retryable_503),
+            ModelStreamEvent.completed(),
+        ],
+        call("record_note", {"note": "after-retry"}, "note-retry"),
+        final("Final answer after retry and kill."),
+    ]
+    factory = functools.partial(_build_kill_test_app, log_path=log_path)
+    request = RunRequest(
+        agent_name="worker",
+        session_id=session_id,
+        messages=[Message.text("user", "Run the step.")],
+        retry_policy=RetryPolicy(max_attempts=2, initial_delay_s=0.0, jitter_s=0.0),
+    )
+
+    async def scenario() -> None:
+        async with RestartHarness(factory, model_script=script, store_dir=tmp_path) as harness:
+            await harness.kill_at_event(
+                request,
+                EventType.TOOL_CALL_STARTED,
+            )
+            history = await harness.events(session_id)
+            assert any(event.type == EventType.MODEL_ERROR for event in history)
+            assert any(event.type == EventType.TOOL_CALL_STARTED for event in history)
+            assert not log_path.exists()
+            assert harness.remaining_model_turns == 1
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(
+                session_id, messages=[Message.text("user", "Continue after retry crash.")]
+            )
+            assert step.completed
+            assert step.final_text == "Final answer after retry and kill."
+            assert harness.remaining_model_turns == 0
+            assert not log_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_kill_supports_resume_request_and_ignores_prior_event_deliveries(tmp_path: Path) -> None:
+    log_path = tmp_path / "notes.log"
+    session_a = f"kill-a-{uuid4().hex}"
+    session_b = f"kill-b-{uuid4().hex}"
+    script = [
+        call("record_note", {"note": "a-1"}, "note-a"),
+        final("First step."),
+        final("Resumed step."),
+    ]
+    factory = functools.partial(_build_kill_test_app, log_path=log_path)
+
+    async def scenario() -> None:
+        async with RestartHarness(factory, model_script=script, store_dir=tmp_path) as harness:
+            # First kill leaves a persisted TOOL_CALL_STARTED side-effect claim leased in the DB.
+            await harness.kill_at_event(
+                _worker_request(session_a),
+                EventType.TOOL_CALL_STARTED,
+            )
+            # Run session_b to completion in parent, then kill a ResumeRequest during its model call.
+            first = await harness.run(_worker_request(session_b))
+            assert first.completed
+            assert first.final_text == "First step."
+
+            await harness.kill_during_model_call(
+                ResumeRequest(session_id=session_b, messages=[Message.text("user", "More.")]),
+                turn=1,
+            )
+            stage = await harness.app.session_store.load_active_model_completion_stage(session_b)
+            assert stage is not None
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            resumed = await harness.resume(session_b, messages=[Message.text("user", "Again.")])
+            assert resumed.completed
+            assert resumed.final_text == "Resumed step."
+
+            # A second kill_at_event on a run without tools must fail loudly rather than
+            # matching session_a's earlier TOOL_CALL_STARTED event.
+            with pytest.raises(RuntimeError, match="event tool.call.started.*was not reached"):
+                await harness.kill_at_event(
+                    ResumeRequest(
+                        session_id=session_b, messages=[Message.text("user", "No tool.")]
+                    ),
+                    EventType.TOOL_CALL_STARTED,
+                )
+
+    asyncio.run(scenario())
+
+
+def test_kill_fails_loudly_when_point_is_never_reached(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        # 1. Run completes before target model turn.
+        async with RestartHarness(
+            _build_kill_test_app,
+            model_script=[final("Only one turn.")],
+            store_dir=tmp_path / "turn-missed",
+        ) as harness:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Kill point 'model call turn 5' was not reached:.*completed.*1 model call",
+            ):
+                await harness.kill_during_model_call(_worker_request("s-turn"), turn=5)
+
+        # 2. Run completes without emitting the target event.
+        async with RestartHarness(
+            _build_kill_test_app,
+            model_script=[final("No tool calls.")],
+            store_dir=tmp_path / "event-missed",
+        ) as harness:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Kill point 'event tool\.call\.started' was not reached:.*completed",
+            ):
+                await harness.kill_at_event(
+                    _worker_request("s-event"),
+                    EventType.TOOL_CALL_STARTED,
+                )
+
+        # 3. Child raises an exception: error includes point, exception, and traceback.
+        async with RestartHarness(
+            _raising_kill_factory,
+            model_script=[final("Unreached.")],
+            store_dir=tmp_path / "child-raises",
+        ) as harness:
+            with pytest.raises(RuntimeError) as exc_info:
+                await harness.kill_during_model_call(_worker_request("s-raise"), turn=1)
+            message = str(exc_info.value)
+            assert "model call turn 1" in message
+            assert "ValueError: boom inside spawned child factory" in message
+            assert "Traceback (most recent call last):" in message
+            assert "_raising_kill_factory" in message
+
+        # 4. Child dies in another way without reaching the kill point.
+        async with RestartHarness(
+            _exiting_kill_factory,
+            model_script=[final("Unreached.")],
+            store_dir=tmp_path / "child-exits",
+        ) as harness:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Kill point 'model call turn 1' was not reached:.*exit code 9",
+            ):
+                await harness.kill_during_model_call(_worker_request("s-exit"), turn=1)
+
+    asyncio.run(scenario())
+
+
+def test_kill_refuses_closure_factory_before_anything_runs(tmp_path: Path) -> None:
+    ledger = RefundLedger()
+    calls = 0
+
+    def closure_factory(**parts: Any) -> CayuApp:
+        nonlocal calls
+        calls += 1
+        return build_app(ledger=ledger, **parts)
+
+    async def scenario() -> None:
+        async with RestartHarness(
+            closure_factory,
+            model_script=[final("Hello.")],
+            store_dir=tmp_path,
+        ) as harness:
+            initial_app = await harness.start()
+            assert calls == 1
+            assert harness.generation == 1
+
+            with pytest.raises(TypeError, match="importable.*functools\\.partial.*not a closure"):
+                await harness.kill_during_model_call(refund_request("s-closure"), turn=1)
+            with pytest.raises(TypeError, match="importable.*functools\\.partial.*not a closure"):
+                await harness.kill_at_event(
+                    refund_request("s-closure"),
+                    EventType.TOOL_CALL_STARTED,
+                )
+
+            # Parent generation was never closed and closure was never invoked again.
+            assert calls == 1
+            assert harness.generation == 1
+            assert harness.app is initial_app
+            assert await initial_app.session_store.load("s-closure") is None
+
+    asyncio.run(scenario())
+
+
+def test_kill_forwards_picklable_clock_to_child_stores(tmp_path: Path) -> None:
+    moment = datetime(2026, 6, 15, 10, 30, 0, tzinfo=UTC)
+    clock = functools.partial(_fixed_clock, moment)
+    clock_log = tmp_path / "child-clocks.log"
+    factory = functools.partial(
+        _build_clock_recording_kill_app,
+        clock_log=clock_log,
+        clock=clock,
+    )
+    session_id = f"kill-clock-{uuid4().hex}"
+
+    async def scenario() -> None:
+        async with RestartHarness(
+            factory,
+            model_script=[final("Recovered on clock.")],
+            store_dir=tmp_path,
+            clock=clock,
+        ) as harness:
+            await harness.kill_during_model_call(_worker_request(session_id), turn=1)
+            lines = clock_log.read_text(encoding="utf-8").splitlines()
+            expected = f"{moment.isoformat()}|{moment.isoformat()}"
+            # First line is from the killed child; second is from the rebuilt parent generation.
+            assert lines == [expected, expected]
+
+            await harness.app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            step = await harness.resume(session_id, messages=[Message.text("user", "Continue.")])
+            assert step.completed
+            assert step.final_text == "Recovered on clock."
+
+    asyncio.run(scenario())
+
+
+def test_kill_refuses_unpicklable_clock_before_anything_runs(tmp_path: Path) -> None:
+    moment = datetime(2026, 6, 15, 10, 30, 0, tzinfo=UTC)
+
+    def closure_clock() -> datetime:
+        return moment
+
+    async def scenario() -> None:
+        async with RestartHarness(
+            _build_kill_test_app,
+            model_script=[final("Hello.")],
+            store_dir=tmp_path,
+            clock=closure_clock,
+        ) as harness:
+            initial_app = await harness.start()
+            assert harness.generation == 1
+
+            with pytest.raises(
+                TypeError, match="clock must be importable.*functools\\.partial.*not a closure"
+            ):
+                await harness.kill_during_model_call(_worker_request("s-clock"), turn=1)
+            with pytest.raises(
+                TypeError, match="clock must be importable.*functools\\.partial.*not a closure"
+            ):
+                await harness.kill_at_event(
+                    _worker_request("s-clock"),
+                    EventType.TOOL_CALL_STARTED,
+                )
+
+            assert harness.generation == 1
+            assert harness.app is initial_app
+            assert await initial_app.session_store.load("s-clock") is None
+
+    asyncio.run(scenario())
