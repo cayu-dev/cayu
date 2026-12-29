@@ -3703,6 +3703,7 @@ def test_sqlite_session_store_migrates_revision_one_database_to_latest_schema(tm
         (189, 161),
         (190, 161),
         (191, 161),
+        (192, 161),
     ]
     assert version == schema_migrations.LATEST_REVISION
 

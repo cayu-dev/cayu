@@ -62,6 +62,10 @@ from cayu.storage._failed_session_look_schema import (
     SQLITE_FAILED_SESSION_LOOK_ADDED_COLUMNS,
     SQLITE_FAILED_SESSION_LOOK_DDL,
 )
+from cayu.storage._interrupted_session_work_schema import (
+    INTERRUPTED_SESSION_WORK_REVISION,
+    SQLITE_INTERRUPTED_SESSION_WORK_DDL,
+)
 from cayu.storage._knowledge_erasure_schema import (
     KNOWLEDGE_ERASURE_REVISION,
     SQLITE_KNOWLEDGE_ERASURE_DDL,
@@ -996,6 +1000,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     WORKSPACE_CLAIMS_REVISION: SQLITE_WORKSPACE_CLAIMS_DDL,
     # Which failed sessions owe nothing; the column is added by _MIGRATION_ADD_COLUMNS.
     FAILED_SESSION_LOOK_REVISION: SQLITE_FAILED_SESSION_LOOK_DDL,
+    # Partial indexes for interrupted sessions with pending sweep work or unresolved tool effects.
+    INTERRUPTED_SESSION_WORK_REVISION: SQLITE_INTERRUPTED_SESSION_WORK_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",

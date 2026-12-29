@@ -1952,8 +1952,11 @@ async def list_sessions(
     checkpoint_marker: str | None,
     access_bounds: SessionReadBounds | None = None,
     extra_clause: session_store_sql.SqlClause | None = None,
+    source_sql: str | None = None,
 ) -> SessionListResult:
-    if checkpoint_marker is None:
+    if source_sql is not None:
+        session_source_sql = source_sql
+    elif checkpoint_marker is None:
         session_source_sql = "cayu_sessions"
     elif checkpoint_marker in _CHECKPOINT_MARKER_SESSION_SOURCES:
         session_source_sql = _CHECKPOINT_MARKER_SESSION_SOURCES[checkpoint_marker]

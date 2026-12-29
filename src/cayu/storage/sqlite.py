@@ -122,6 +122,8 @@ from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_sqlite import SQLiteExternalWaitMixin
 from cayu.storage._failed_session_look_schema import FAILED_SESSION_LOOK_REVISION
 from cayu.storage._failed_session_looks import SQLiteFailedSessionLooksMixin
+from cayu.storage._interrupted_session_work import SQLiteInterruptedSessionWorkMixin
+from cayu.storage._interrupted_session_work_schema import INTERRUPTED_SESSION_WORK_REVISION
 from cayu.storage._knowledge_session_index_schema import KNOWLEDGE_SESSION_INDEX_REVISION
 from cayu.storage._phase_timing import TimedStoreLock, TimedStoreReadQueue
 from cayu.storage._read_lanes import ReadLane, current_read_lane
@@ -524,6 +526,7 @@ _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     KNOWLEDGE_SESSION_INDEX_REVISION,
     WORKSPACE_CLAIMS_REVISION,
     FAILED_SESSION_LOOK_REVISION,
+    INTERRUPTED_SESSION_WORK_REVISION,
 )
 _T = TypeVar("_T")
 # Read-only connections per file-backed session store. Interactive reads (one
@@ -1213,6 +1216,7 @@ class SQLiteSessionStore(
     SQLiteSessionExecutionMixin,
     SQLiteWorkspaceClaimsMixin,
     SQLiteFailedSessionLooksMixin,
+    SQLiteInterruptedSessionWorkMixin,
     SQLiteContextSelectionFenceMixin,
     SQLiteCreationFenceMixin,
     SessionStore,

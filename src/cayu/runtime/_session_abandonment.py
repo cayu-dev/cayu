@@ -2411,19 +2411,26 @@ class SessionAbandonment:
             for status in statuses:
                 cursor: str | None = None
                 while True:
-                    page = await self._session_store.list_sessions(
-                        SessionQuery(
-                            status=status,
-                            inactive_for_seconds=None if fast_only else inactive_for_seconds,
-                            order_by=(
-                                SessionOrder.UPDATED_AT_DESC
-                                if status is SessionStatus.INTERRUPTED
-                                else SessionOrder.CREATED_AT_ASC
-                            ),
-                            limit=1000,
-                            cursor=cursor,
-                        )
+                    query = SessionQuery(
+                        status=status,
+                        inactive_for_seconds=None if fast_only else inactive_for_seconds,
+                        order_by=(
+                            SessionOrder.UPDATED_AT_DESC
+                            if status is SessionStatus.INTERRUPTED
+                            else SessionOrder.CREATED_AT_ASC
+                        ),
+                        limit=1000,
+                        cursor=cursor,
                     )
+                    page = (
+                        await self._session_store._list_interrupted_sessions_with_pending_work(
+                            query
+                        )
+                        if status is SessionStatus.INTERRUPTED
+                        else None
+                    )
+                    if page is None:
+                        page = await self._session_store.list_sessions(query)
                     for session in page.sessions:
                         if (
                             status is SessionStatus.INTERRUPTED
@@ -3285,9 +3292,14 @@ class SessionAbandonment:
         results: list[IncompleteSessionRecoveryResult] = []
         cursor: str | None = None
         while True:
-            page = await self._session_store.list_sessions(
-                query.model_copy(update={"cursor": cursor})
+            page_query = query.model_copy(update={"cursor": cursor})
+            page = (
+                await self._session_store._list_interrupted_sessions_with_unresolved_tool_effects(
+                    page_query
+                )
             )
+            if page is None:
+                page = await self._session_store.list_sessions(page_query)
             for session in page.sessions:
                 result = await finish(session)
                 if result is not None:

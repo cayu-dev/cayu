@@ -6160,6 +6160,22 @@ class SessionStore(ABC):
 
         raise NotImplementedError("This SessionStore does not keep looks at failed sessions.")
 
+    async def _list_interrupted_sessions_with_pending_work(
+        self, query: SessionQuery | None = None
+    ) -> SessionListResult | None:
+        """Interrupted sessions of ``query`` with pending checkpoint work; ``None`` if unsupported."""
+
+        del query
+        return None
+
+    async def _list_interrupted_sessions_with_unresolved_tool_effects(
+        self, query: SessionQuery | None = None
+    ) -> SessionListResult | None:
+        """Interrupted sessions of ``query`` with executing/unknown tool effects; ``None`` if unsupported."""
+
+        del query
+        return None
+
     async def list_decided_approvals(self) -> list[DecidedApproval]:
         """Every approval whose decision is stored and not carried out, the oldest first.
 

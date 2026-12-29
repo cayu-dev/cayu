@@ -125,6 +125,8 @@ from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_postgres import PostgresExternalWaitMixin
 from cayu.storage._failed_session_look_schema import FAILED_SESSION_LOOK_REVISION
 from cayu.storage._failed_session_looks import PostgresFailedSessionLooksMixin
+from cayu.storage._interrupted_session_work import PostgresInterruptedSessionWorkMixin
+from cayu.storage._interrupted_session_work_schema import INTERRUPTED_SESSION_WORK_REVISION
 from cayu.storage._knowledge_session_index_schema import KNOWLEDGE_SESSION_INDEX_REVISION
 from cayu.storage._receipt_ledger_rows import join_receipt_ledger
 from cayu.storage._session_execution import PostgresSessionExecutionMixin
@@ -528,6 +530,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     KNOWLEDGE_SESSION_INDEX_REVISION,
     WORKSPACE_CLAIMS_REVISION,
     FAILED_SESSION_LOOK_REVISION,
+    INTERRUPTED_SESSION_WORK_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY
@@ -660,6 +663,7 @@ class PostgresSessionStore(
     PostgresSessionExecutionMixin,
     PostgresWorkspaceClaimsMixin,
     PostgresFailedSessionLooksMixin,
+    PostgresInterruptedSessionWorkMixin,
     PostgresContextSelectionFenceMixin,
     PostgresCreationFenceMixin,
     postgres_base._PostgresStoreBase,

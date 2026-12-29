@@ -165,13 +165,13 @@ def test_retained_abandonment_rechecks_inactivity_after_selection(
             )
             app, started, provider, tool = await _interrupted_session(store, clock=lambda: now[0])
             now[0] += timedelta(hours=2)
-            original_list = store.list_sessions
+            original_list = store._list_interrupted_sessions_with_unresolved_tool_effects
             selected = False
 
-            async def interleaved_list(query):
+            async def interleaved_list(query=None):
                 nonlocal selected
                 page = await original_list(query)
-                if query.status is SessionStatus.INTERRUPTED and page.sessions and not selected:
+                if page is not None and page.sessions and not selected:
                     selected = True
                     if refresh_activity:
                         target = await app.inspect_tool_effect(
@@ -188,7 +188,11 @@ def test_retained_abandonment_rechecks_inactivity_after_selection(
                         assert current.last_activity_at == now[0]
                 return page
 
-            monkeypatch.setattr(store, "list_sessions", interleaved_list)
+            monkeypatch.setattr(
+                store,
+                "_list_interrupted_sessions_with_unresolved_tool_effects",
+                interleaved_list,
+            )
             [result] = await app.recover_abandoned_sessions(
                 inactive_for_seconds=3600, abandon_sessions_of_terminal_tasks=True
             )

@@ -296,6 +296,7 @@ from cayu.sessions.transcript_queries import (
 from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._creation_fence import MemoryCreationFenceMixin
 from cayu.storage._failed_session_looks import MemoryFailedSessionLooksMixin
+from cayu.storage._interrupted_session_work import MemoryInterruptedSessionWorkMixin
 from cayu.storage._session_execution import MemorySessionExecutionMixin
 from cayu.storage._workspace_claims import MemoryWorkspaceClaimsMixin
 from cayu.tools.exposure import ToolCapabilityCeiling
@@ -411,6 +412,7 @@ class InMemorySessionStore(
     MemorySessionExecutionMixin,
     MemoryWorkspaceClaimsMixin,
     MemoryFailedSessionLooksMixin,
+    MemoryInterruptedSessionWorkMixin,
     MemoryCreationFenceMixin,
     SessionStore,
 ):

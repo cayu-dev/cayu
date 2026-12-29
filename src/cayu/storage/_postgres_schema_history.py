@@ -70,6 +70,15 @@ from cayu.storage._failed_session_look_schema import (
     POSTGRES_FAILED_SESSION_LOOK_DDL,
     POSTGRES_FAILED_SESSION_LOOK_INDEX_DDL,
 )
+from cayu.storage._interrupted_session_work_schema import (
+    INTERRUPTED_SESSION_PENDING_WORK_INDEX,
+    INTERRUPTED_SESSION_WORK_REVISION,
+    POSTGRES_INTERRUPTED_PENDING_WORK_INDEX_DDL,
+    POSTGRES_INTERRUPTED_PENDING_WORK_PREDICATE,
+    POSTGRES_UNRESOLVED_TOOL_EFFECT_INDEX_DDL,
+    POSTGRES_UNRESOLVED_TOOL_EFFECT_PREDICATE,
+    UNRESOLVED_TOOL_EFFECT_INDEX,
+)
 from cayu.storage._knowledge_erasure_schema import (
     KNOWLEDGE_ERASURE_REVISION,
     POSTGRES_KNOWLEDGE_ERASURE_DDL,
@@ -1220,6 +1229,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     WORKSPACE_CLAIMS_REVISION: POSTGRES_WORKSPACE_CLAIMS_DDL,
     # Which failed sessions owe nothing. The index is built concurrently, below.
     FAILED_SESSION_LOOK_REVISION: POSTGRES_FAILED_SESSION_LOOK_DDL,
+    # Partial indexes for interrupted-session sweep work are built concurrently, below.
+    INTERRUPTED_SESSION_WORK_REVISION: (),
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),
@@ -5214,6 +5225,28 @@ _CONCURRENT_INDEX_MIGRATIONS: dict[int, tuple[_ConcurrentIndexMigration, ...]] =
             predicate_definition=FAILED_STATUS_SQL,
             create_statement=POSTGRES_FAILED_SESSION_LOOK_INDEX_DDL,
             drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {FAILED_SESSION_LOOK_INDEX}",
+        ),
+    ),
+    # The sweeps list interrupted sessions with pending checkpoint work or unresolved tool
+    # effects from these partial indexes instead of reading ordinary paused checkpoints.
+    INTERRUPTED_SESSION_WORK_REVISION: (
+        _ConcurrentIndexMigration(
+            index_name=INTERRUPTED_SESSION_PENDING_WORK_INDEX,
+            table_name="cayu_checkpoints",
+            key_definitions=("session_id",),
+            predicate_definition=POSTGRES_INTERRUPTED_PENDING_WORK_PREDICATE,
+            create_statement=POSTGRES_INTERRUPTED_PENDING_WORK_INDEX_DDL,
+            drop_statement=(
+                f"DROP INDEX CONCURRENTLY IF EXISTS {INTERRUPTED_SESSION_PENDING_WORK_INDEX}"
+            ),
+        ),
+        _ConcurrentIndexMigration(
+            index_name=UNRESOLVED_TOOL_EFFECT_INDEX,
+            table_name="cayu_session_operations",
+            key_definitions=("session_id",),
+            predicate_definition=POSTGRES_UNRESOLVED_TOOL_EFFECT_PREDICATE,
+            create_statement=POSTGRES_UNRESOLVED_TOOL_EFFECT_INDEX_DDL,
+            drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {UNRESOLVED_TOOL_EFFECT_INDEX}",
         ),
     ),
     # Recovery lists the sessions whose checkpoint holds an unsettled invocation

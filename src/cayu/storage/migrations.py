@@ -42,6 +42,7 @@ from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._failed_session_look_schema import FAILED_SESSION_LOOK_REVISION
+from cayu.storage._interrupted_session_work_schema import INTERRUPTED_SESSION_WORK_REVISION
 from cayu.storage._knowledge_erasure_schema import KNOWLEDGE_ERASURE_REVISION
 from cayu.storage._knowledge_evidence_schema import CONTRADICTING_EVIDENCE_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
@@ -1057,6 +1058,14 @@ REVISIONS: tuple[Revision, ...] = (
     # it, clear it too. The floor stays at revision 161's. Session stores require it.
     Revision(
         revision=FAILED_SESSION_LOOK_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Partial indexes on cayu_checkpoints and cayu_session_operations let recovery sweeps
+    # find interrupted sessions with actionable work without loading ordinary paused
+    # checkpoints. Purely additive; older binaries maintain both indexes automatically.
+    Revision(
+        revision=INTERRUPTED_SESSION_WORK_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),
