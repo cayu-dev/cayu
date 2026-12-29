@@ -84,15 +84,86 @@ opens, and `routes`, its React Router routes under the app's layout.
 
 ### Add an area
 
-Add the route under `/app` in `integrations/http/__init__.py`, on `router` and
-behind the same sign-in. A route that changes the Agent's state takes
-`Depends(may_change_dependency(person))` instead, which refuses a role that may not
-change things.
+This example is for operator apps, where every signed-in operator may read every task,
+proposal and delivery step. With organizations, do not query the application-wide
+`app.task_store` or read unscoped proposals and steps from a member route: scope findings
+and their associated proposals and deliveries to the signed-in member's authorized
+resources (`await app.access(person.subject)` — see `cayu guide b2b`).
+
+Add the route under `/app` in `integrations/http/__init__.py`, included on `router`
+behind the same sign-in (`router.include_router(findings_router(app, person=person))`).
+A route that changes the Agent's state takes `Depends(may_change_dependency(person))`
+instead, which refuses a role that may not change things.
+
+Read live Cayu records instead of copying approval or delivery state into task results.
+Here each completed `finding` task's result holds only the finding (`id`, `title`) and
+its `proposal_session_id`. The route reads the proposal's live status with
+`app.read_tool_call_proposal(session_id)` and the delivery's live state from
+`task_steps(app.task_step_store, STEPS_ID)` using the same `STEPS_ID` the sender used:
+
+- `sent`: `await steps.load(step_name)` returns a saved result;
+- `unsettled`: there is a claim (`await steps.claim(step_name)`) and no saved result —
+  show this as "not confirmed yet", never as "failed";
+- `not_attempted`: neither exists.
+
+The route sends and reconciles nothing. Bound the findings it reads with `TaskQuery`'s
+`limit`, since each row performs a few reads by key, and answer with `tagged_json` so an
+unchanged read costs a `304`.
 
 ```python
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+
+from cayu import CayuApp
+from cayu.server.etag import tagged_json
+from cayu.tasks import TaskQuery, TaskStatus, task_steps
+
+STEPS_ID = "finding-deliveries"  # Same id the sender passes to task_steps(...).
+
+
+def findings_router(app: CayuApp, *, person: Any) -> APIRouter:
+    """Operator-only `/findings` route; with organizations, scope reads to the signed-in member."""
+
+    router = APIRouter(dependencies=[Depends(person)])
+
     @router.get("/findings")
-    async def findings(signed_in: Person = Depends(person)) -> list[dict[str, str]]:
-        return [{"id": "disk", "title": "The disk is almost full"}]
+    async def findings(
+        request: Request,
+        response: Response,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 50,
+    ) -> list[dict[str, str | None]]:
+        if app.task_store is None or app.task_step_store is None:
+            raise RuntimeError("Findings requires task_store and task_step_store.")
+        tasks = await app.task_store.list_tasks(
+            TaskQuery(type="finding", status=TaskStatus.COMPLETED, limit=limit)
+        )
+        steps = task_steps(app.task_step_store, STEPS_ID)
+        rows: list[dict[str, str | None]] = []
+        for task in tasks:
+            if not isinstance(task.result, dict):
+                continue
+            finding_id = task.result["id"]
+            session_id = task.result.get("proposal_session_id")
+            proposal = await app.read_tool_call_proposal(session_id) if session_id else None
+            step_name = f"send:{finding_id}"
+            if await steps.load(step_name) is not None:
+                delivery = "sent"
+            elif await steps.claim(step_name) is not None:
+                delivery = "unsettled"
+            else:
+                delivery = "not_attempted"
+            rows.append(
+                {
+                    "id": finding_id,
+                    "title": task.result["title"],
+                    "proposal_status": None if proposal is None else proposal.status.value,
+                    "delivery": delivery,
+                }
+            )
+        return tagged_json(request, response, rows)
+
+    return router
 ```
 
 Write the page as an area of its own, in `web/src/agent/findings.tsx`:
@@ -106,8 +177,20 @@ import { AppPageHeader, AppPageTitle } from "@kit/layouts/app";
 import type { AppArea } from "../app/area";
 import { useAreaApi } from "../app/services";
 
-const finding = z.object({ id: z.string(), title: z.string() });
+const deliveryState = z.enum(["sent", "unsettled", "not_attempted"]);
+const finding = z.object({
+  id: z.string(),
+  title: z.string(),
+  proposal_status: z.string().nullable(),
+  delivery: deliveryState,
+});
 type Finding = z.infer<typeof finding>;
+
+const deliveryLabel: Record<Finding["delivery"], string> = {
+  sent: "sent",
+  unsettled: "not confirmed yet",
+  not_attempted: "not attempted",
+};
 
 function findingsApi(request: Requester) {
   return { list: (signal?: AbortSignal) => request("findings", { signal, schema: z.array(finding) }) };
@@ -138,7 +221,11 @@ function FindingsPage() {
       </AppPageHeader>
       <ul>
         {findings.data?.map((item) => (
-          <li key={item.id}>{item.title}</li>
+          <li key={item.id}>
+            <span>{item.title}</span>{" "}
+            <span>{item.proposal_status ?? "no proposal"}</span>{" "}
+            <span>{deliveryLabel[item.delivery]}</span>
+          </li>
         ))}
       </ul>
     </div>

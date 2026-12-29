@@ -530,9 +530,12 @@ those stores uses it. An app that builds its stores another way passes
 `PostgresTaskStepStore` on that database;
 `InMemoryTaskStepStore` is for tests. `cayu task steps TASK_ID` lists what a task
 saved, and `--step NAME` shows one result. `steps.forget(name)` makes the next run
-repeat one step, and `steps.clear()` drops a task's saved steps. Clear them
-only after the task is complete, so a loss during cleanup doesn't throw away
-the progress a restart would reuse.
+repeat one step. `steps.clear()` removes every saved result and claim under that id.
+Do not call it while a page or another task still reads those steps (or while the
+task is still running, so a loss during cleanup doesn't throw away progress a
+restart would reuse): clearing steps shared across tasks also lets a later task
+act again. `app.delete_task(task_id)` removes a task's steps with it; steps saved
+under an id that isn't a task's id stay until `steps.clear()`.
 
 Save a step's result as soon as the step finishes, not at the end of the
 handler. A handler that keeps results in memory until it returns loses all of
@@ -941,7 +944,6 @@ async def handle_task(app, task, worker_id):
                 )
             )
     await complete_managed_task(app.task_store, task, worker_id, {"proposed": proposed})
-    await steps.clear()  # only after the task is complete
 ```
 
 The task is created with `restartable=True` and the worker runs with

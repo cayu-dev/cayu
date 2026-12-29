@@ -4320,6 +4320,43 @@ def test_lost_worker_webhook_job_guide_example_handles_duplicates_loss_and_cance
     asyncio.run(case_cancel_during_first_post())
 
 
+def test_lost_worker_and_anatomy_guides_keep_step_claims_readable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["guide", "lost-worker#putting-it-together"]) == 0
+    closing = capsys.readouterr().out
+    assert closing.startswith("## Putting it together\n")
+    closing_blocks = re.findall(r"```python\n(.*?)```", closing, re.DOTALL)
+    assert len(closing_blocks) == 1
+    assert "steps.clear()" not in closing_blocks[0]
+
+    assert main(["guide", "lost-worker#save-other-steps-with-tasksteps"]) == 0
+    save_steps = " ".join(capsys.readouterr().out.split())
+    assert "`steps.clear()` removes every saved result and claim under that id." in save_steps
+    assert "while a page or another task still reads those steps" in save_steps
+    assert "`app.delete_task(task_id)` removes a task's steps with it" in save_steps
+    assert "under an id that isn't a task's id stay until `steps.clear()`" in save_steps
+
+    assert main(["guide", "anatomy#what-the-application-database-should-not-copy"]) == 0
+    anatomy_table = capsys.readouterr().out
+    delivery_rows = [
+        line for line in anatomy_table.splitlines() if line.startswith("| Delivery state")
+    ]
+    assert len(delivery_rows) == 1
+    assert "`steps.load(name)`" in delivery_rows[0]
+    assert "`steps.claim(name)`" in delivery_rows[0]
+
+    root = Path(__file__).resolve().parents[2]
+    triggering = (root / "docs/triggering-runs.md").read_text(encoding="utf-8")
+    saved_section = triggering.split("### Saved step results", 1)[1].split("\n### ", 1)[0]
+    saved_blocks = re.findall(r"```python\n(.*?)```", saved_section, re.DOTALL)
+    assert len(saved_blocks) == 1
+    assert "steps.clear()" not in saved_blocks[0]
+    saved_normalized = " ".join(saved_section.split())
+    assert "`steps.clear()` removes every saved result and claim under that id" in saved_normalized
+    assert "`app.delete_task(task_id)` removes a task's steps with it" in saved_normalized
+
+
 def test_create_task_once_repeat_return_is_documented_and_example_runs(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

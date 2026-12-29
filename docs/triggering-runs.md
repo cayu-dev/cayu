@@ -832,14 +832,16 @@ async def handle_task(app, task, worker_id):
     for finding in await steps.run("rank", lambda: rank(checkout)):
         proposed.append(await steps.run(f"propose:{finding['id']}", lambda f=finding: propose(f)))
     await complete_managed_task(app.task_store, task, worker_id, {"proposed": proposed})
-    await steps.clear()  # optional, and only after the task is complete
 ```
 
 `steps.run(name, fn)` returns the saved result when the step has one and
 otherwise calls `fn` (sync or async), saves what it returns and returns that.
 The first saved result for a step wins, so two runs racing on one step agree.
 An exception saves nothing, and `steps.forget(name)` deletes one step so the next run
-repeats it.
+repeats it. `steps.clear()` removes every saved result and claim under that id; do not
+call it while a page or another task still reads those steps, or before the task has
+completed. `app.delete_task(task_id)` removes a task's steps with it, while steps saved
+under an id that isn't a task's id stay until `steps.clear()`.
 
 A result is any JSON value, kept whole with its step and read back whole. Cayu sets no
 limit on its size; the database does. SQLite holds 1,000,000,000 bytes in one value unless
