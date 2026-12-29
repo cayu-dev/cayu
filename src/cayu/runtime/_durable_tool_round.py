@@ -79,7 +79,14 @@ from cayu.runtime._fork_tool_call_limit import recovered_limit_refusal
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
 )
-from cayu.runtime._loop_policy_closure import PolicyClosure, policy_blocked_event
+from cayu.runtime._loop_policy_closure import (
+    TOOL_POLICY_FAILURE_BLOCKED_BY,
+    PolicyClosure,
+    call_is_unexposed_in_round,
+    policy_blocked_event,
+    unexposed_policy_blocked_event,
+    unexposed_policy_outcome,
+)
 from cayu.runtime._message_redaction import redact_runtime_message_for_boundary
 from cayu.runtime._never_ran_terminals import terminal_never_ran
 from cayu.runtime._phase_timing import (
@@ -143,6 +150,7 @@ from cayu.tools.exposure import (
     NOT_EXPOSED_IN_REQUEST_REASON,
     ResolvedToolExposureAuthority,
     unexposed_tool_result,
+    validate_resolved_tool_exposure_authority,
 )
 from cayu.tools.policy import ToolPolicyDecision
 from cayu.tools.terminal_publication import ToolTerminalPublicationGovernor
@@ -1065,9 +1073,36 @@ class DurableToolRound:
         remaining_tool_calls = [
             tool_call for tool_call in tool_calls if tool_call.id not in completed_ids
         ]
+        tool_exposure: ResolvedToolExposureAuthority | None = None
+        is_tool_policy_failure = False
+        unexposed_call_ids: set[str] = set()
         if isinstance(decision, PolicyClosure):
+            _, initial_pending_round = await self._load_pending_round(
+                "Limited tool round lost its durable pending marker."
+            )
+            tool_exposure = initial_pending_round.tool_exposure
+            if tool_exposure is not None:
+                tool_exposure = validate_resolved_tool_exposure_authority(
+                    tool_exposure,
+                    registered_agent.tool_capabilities,
+                    catalogue_revision=registered_agent.tool_catalogue.revision,
+                )
+            is_tool_policy_failure = decision.blocked_by == TOOL_POLICY_FAILURE_BLOCKED_BY
+            if is_tool_policy_failure:
+                unexposed_call_ids = {
+                    call.id
+                    for call in remaining_tool_calls
+                    if call_is_unexposed_in_round(
+                        call,
+                        registered_agent=registered_agent,
+                        tool_exposure=tool_exposure,
+                    )
+                }
             skipped_outcomes = [
-                decision.outcome(call, tool_round_identity) for call in remaining_tool_calls
+                unexposed_policy_outcome(call)
+                if call.id in unexposed_call_ids
+                else decision.outcome(call, tool_round_identity)
+                for call in remaining_tool_calls
             ]
         else:
             skipped_outcomes = _limit_reached_tool_round_results(
@@ -1098,21 +1133,39 @@ class DurableToolRound:
                         tool_call_id=call_id,
                         redactor=base_round_redactor,
                         unsafe_output=False,
+                        tool_policy_failure_closure=is_tool_policy_failure,
                     )
                 ),
             )
             if isinstance(decision, PolicyClosure):
-                skipped_event = event_with_execution_profile_authority(
-                    policy_blocked_event(
-                        skipped_outcome,
-                        session=session,
-                        registered_agent=registered_agent,
-                        registered_environment=registered_environment,
-                        identity=tool_round_identity,
-                        redactor=base_round_redactor,
-                    ),
-                    execution_profile,
-                )
+                if skipped_outcome.call.id in unexposed_call_ids:
+                    if tool_exposure is None:
+                        raise RuntimeError("Unexposed tool call lost its frozen exposure snapshot.")
+                    skipped_event = event_with_execution_profile_authority(
+                        unexposed_policy_blocked_event(
+                            skipped_outcome,
+                            session=session,
+                            registered_agent=registered_agent,
+                            registered_environment=registered_environment,
+                            identity=tool_round_identity,
+                            tool_exposure=tool_exposure,
+                        ),
+                        execution_profile,
+                    )
+                else:
+                    skipped_event = event_with_execution_profile_authority(
+                        policy_blocked_event(
+                            skipped_outcome,
+                            session=session,
+                            registered_agent=registered_agent,
+                            registered_environment=registered_environment,
+                            identity=tool_round_identity,
+                            redactor=base_round_redactor,
+                            blocked_by=decision.blocked_by,
+                            tool_exposure=tool_exposure,
+                        ),
+                        execution_profile,
+                    )
             else:
                 skipped_event = _limit_reached_tool_call_event(
                     session=session,
@@ -1146,6 +1199,145 @@ class DurableToolRound:
         if cancellation is not None:
             raise cancellation
         await raise_if_interrupted(session.id)
+
+    @timed_owned_round(recovered=True)
+    async def finish_tool_policy_failure_recovery(
+        self,
+        *,
+        messages: list[Message],
+        pending_round: pending_rounds.PendingToolRound,
+        recorded_call_ids: set[str],
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        expected_transcript_cursor: int,
+        execution_profile: ExecutionProfileIdentity | None,
+        redactor: SecretRedactor,
+        materialize_expected_deferred_input: DeferredInputMaterializer,
+    ) -> AsyncGenerator[Event, None]:
+        """Finish closing an unplanned round that already started tool-policy failure closure."""
+
+        session = self._session
+        tool_round_identity = pending_rounds.pending_tool_round_identity(pending_round)
+        tool_calls = tool_round_recovery.pending_round_tool_calls(pending_round)
+        publication_scope: Literal["static", "dynamic", "unknown"] = (
+            "unknown"
+            if pending_round.assistant_publication is None
+            else pending_round.assistant_publication.secret_resolution_scope
+        )
+        tool_exposure = pending_round.tool_exposure
+        if tool_exposure is not None:
+            tool_exposure = validate_resolved_tool_exposure_authority(
+                tool_exposure,
+                registered_agent.tool_capabilities,
+                catalogue_revision=registered_agent.tool_catalogue.revision,
+            )
+        closure = PolicyClosure.tool_policy_failed()
+        remaining_tool_calls = [call for call in tool_calls if call.id not in recorded_call_ids]
+        unexposed_call_ids = {
+            call.id
+            for call in remaining_tool_calls
+            if call_is_unexposed_in_round(
+                call,
+                registered_agent=registered_agent,
+                tool_exposure=tool_exposure,
+            )
+        }
+        skipped_outcomes = tool_results.redact_tool_call_outcomes(
+            [
+                unexposed_policy_outcome(call)
+                if call.id in unexposed_call_ids
+                else closure.outcome(call, tool_round_identity)
+                for call in remaining_tool_calls
+            ],
+            redactor,
+        )
+        base_round_redactor = _redactor_for_tool_calls(
+            redactor,
+            registered_agent=registered_agent,
+            tool_calls=tool_calls,
+        )
+        emitted_events: list[Event] = []
+        for skipped_outcome in skipped_outcomes:
+            await self._session_store.transform_checkpoint(
+                session.id,
+                lambda _current_session, current_checkpoint, call_id=skipped_outcome.call.id: (
+                    tool_round_recovery.checkpoint_with_assistant_publication_snapshot(
+                        current_checkpoint,
+                        tool_round_identity=tool_round_identity,
+                        tool_call_id=call_id,
+                        redactor=base_round_redactor,
+                        unsafe_output=False,
+                        tool_policy_failure_closure=True,
+                    )
+                ),
+            )
+            if skipped_outcome.call.id in unexposed_call_ids:
+                if tool_exposure is None:
+                    raise RuntimeError("Unexposed tool call lost its frozen exposure snapshot.")
+                skipped_event = event_with_execution_profile_authority(
+                    unexposed_policy_blocked_event(
+                        skipped_outcome,
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        identity=tool_round_identity,
+                        tool_exposure=tool_exposure,
+                    ),
+                    execution_profile,
+                )
+            else:
+                skipped_event = event_with_execution_profile_authority(
+                    policy_blocked_event(
+                        skipped_outcome,
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        identity=tool_round_identity,
+                        redactor=base_round_redactor,
+                        blocked_by=closure.blocked_by,
+                        secret_resolution_scope=publication_scope,
+                        tool_exposure=tool_exposure,
+                    ),
+                    execution_profile,
+                )
+            emitted_events.append(await self._event_writer.emit(skipped_event))
+
+        _, pending_round = await self._load_pending_round(
+            "Tool-policy failure recovery lost its durable pending marker."
+        )
+        checkpoint, pending_round = await self._complete_recovery_assistant_publication(
+            registered_agent=registered_agent,
+            redactor=redactor,
+            pending_round=pending_round,
+            execution_scope_unknown_ids=frozenset(),
+        )
+        lifecycle_events = await self._session_store.load_tool_round_lifecycle_events_for_round(
+            session.id,
+            [call.tool_call_id for call in pending_round.tool_calls],
+            tool_round_identity=tool_round_identity,
+        )
+        _, cancellation = await self._commit_snapshot(
+            checkpoint,
+            pending_round,
+            lifecycle_events,
+            expected_statuses={
+                SessionStatus.RUNNING,
+                SessionStatus.INTERRUPTING,
+                SessionStatus.INTERRUPTED,
+            },
+            expected_transcript_cursor=expected_transcript_cursor,
+        )
+        materialized = await materialize_expected_deferred_input(
+            session.id,
+            pending_round.deferred_messages,
+            cancellation=cancellation,
+        )
+        messages[:] = materialized.messages
+        cancellation = materialized.cancellation
+        for event in emitted_events:
+            yield event
+        if cancellation is not None:
+            raise cancellation
 
     async def prepare_interruption(
         self,

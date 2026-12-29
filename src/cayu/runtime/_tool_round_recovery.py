@@ -137,9 +137,12 @@ def checkpoint_with_assistant_publication_snapshot(
     tool_call_id: str,
     redactor: SecretRedactor,
     unsafe_output: bool,
+    tool_policy_failure_closure: bool = False,
 ) -> dict[str, Any]:
     """Durably fold one sealed invocation scope into its assistant projection."""
 
+    if type(tool_policy_failure_closure) is not bool:
+        raise TypeError("tool_policy_failure_closure must be a boolean.")
     copied_checkpoint = (
         {} if checkpoint is None else copy_durable_json_value(checkpoint, "checkpoint")
     )
@@ -152,29 +155,34 @@ def checkpoint_with_assistant_publication_snapshot(
             tool_round_identity
         ):
             raise RuntimeError("Assistant publication update targets a different tool round.")
-        if pending_round.assistant_message_state == "published":
-            return copied_checkpoint
-        expected_ids = {call.tool_call_id for call in pending_round.tool_calls}
-        updated_publication = _updated_assistant_publication(
-            _publication_with_legacy_projection(
-                pending_round.assistant_publication,
-                message=pending_round.quarantined_assistant_message,
+        update: dict[str, Any] = {}
+        if tool_policy_failure_closure and pending_round.tool_policy_failure_closure is not True:
+            update["tool_policy_failure_closure"] = True
+        if pending_round.assistant_message_state != "published":
+            expected_ids = {call.tool_call_id for call in pending_round.tool_calls}
+            update["assistant_publication"] = _updated_assistant_publication(
+                _publication_with_legacy_projection(
+                    pending_round.assistant_publication,
+                    message=pending_round.quarantined_assistant_message,
+                    redactor=redactor,
+                ),
+                expected_ids=expected_ids,
+                tool_call_id=tool_call_id,
                 redactor=redactor,
-            ),
-            expected_ids=expected_ids,
-            tool_call_id=tool_call_id,
-            redactor=redactor,
-            unsafe_output=unsafe_output,
-            cover_call=True,
-        )
-        updated_round = pending_round.model_copy(
-            update={"assistant_publication": updated_publication},
-        )
+                unsafe_output=unsafe_output,
+                cover_call=True,
+            )
+        if not update:
+            return copied_checkpoint
+        updated_round = pending_round.model_copy(update=update)
         updated_round = pending_rounds.revalidated_pending_tool_round(updated_round)
         copied_checkpoint[pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY] = (
             updated_round.model_dump(mode="json")
         )
         return copied_checkpoint
+
+    if tool_policy_failure_closure:
+        raise RuntimeError("Tool-policy failure closure requires a pending tool round.")
 
     # User-input pauses move the same round-owned projection into their single
     # pending checkpoint. Import lazily to keep the schema modules acyclic.

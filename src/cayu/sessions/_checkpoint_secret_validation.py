@@ -342,6 +342,7 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "timezone",
     "tool_exposure",
     "tool_completion",
+    "tool_policy_failure_closure",
     "tool_names",
     "registered_count",
     "ceiling_count",

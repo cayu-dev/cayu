@@ -1122,9 +1122,12 @@ def test_cayu_app_fails_session_when_tool_policy_raises_before_execution():
         EventType.SESSION_STARTED,
         EventType.MODEL_STARTED,
         EventType.MODEL_COMPLETED,
+        EventType.TOOL_CALL_BLOCKED,
         EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
+    assert events[3].payload["blocked_by"] == "tool_policy_failed"
+    assert events[3].payload["reason"] == "tool_policy_failed"
     assert tool.calls == []
     assert events[-1].payload == {
         "failure_evidence": _expected_failure_evidence("sess_policy_raises", "RuntimeError"),

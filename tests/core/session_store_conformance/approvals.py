@@ -1622,11 +1622,18 @@ def test_session_store_conformance_lost_policy_authority_never_becomes_executabl
                     )
                 ]
                 assert events[-1].type is EventType.SESSION_FAILED
+                blocked = next(
+                    event for event in events if event.type is EventType.TOOL_CALL_BLOCKED
+                )
+                assert blocked.payload["blocked_by"] == "tool_policy_failed"
 
             raw_checkpoint = await store.load_checkpoint(session_id)
             assert raw_checkpoint is not None
             assert "pending_tool_approval" not in raw_checkpoint
-            assert raw_checkpoint["pending_tool_round"]["policy_state"] == "unplanned"
+            if lost_outcome == "deny":
+                assert raw_checkpoint["pending_tool_round"]["policy_state"] == "unplanned"
+            else:
+                assert "pending_tool_round" not in raw_checkpoint
             assert policy_calls == [lost_outcome]
             assert tool_calls == []
 
@@ -1649,37 +1656,53 @@ def test_session_store_conformance_lost_policy_authority_never_becomes_executabl
                     )
                 )
             ]
-            requested = next(
-                event
-                for event in resume_events
-                if event.type is EventType.TOOL_CALL_APPROVAL_REQUESTED
-            )
-            approval = await _pending_approval_for_public_event(store, requested)
-            assert approval.tool_calls[0].policy_evidence == "ambiguous"
-            assert approval.tool_calls[0].policy_decision is None
-
-            resolution_events = [
-                event
-                async for event in recovery_app.resolve_tool_approval(
-                    ToolApprovalRequest(
-                        session_id=session_id,
-                        approval_id=approval.approval_id,
-                        tool_round_id=approval.tool_round_id,
-                        tool_call_id=approval.tool_call_id,
-                        decision=ToolApprovalDecision.APPROVE,
-                    )
+            if lost_outcome == "deny":
+                requested = next(
+                    event
+                    for event in resume_events
+                    if event.type is EventType.TOOL_CALL_APPROVAL_REQUESTED
                 )
-            ]
-            assert policy_calls == [lost_outcome]
-            assert tool_calls == []
-            ambiguous_block = next(
-                event for event in resolution_events if event.type is EventType.TOOL_CALL_BLOCKED
-            )
-            assert ambiguous_block.payload["blocked_by"] == "policy_evaluation_ambiguous"
-            assert not any(
-                event.type in {EventType.TOOL_CALL_APPROVED, EventType.TOOL_CALL_STARTED}
-                for event in resolution_events
-            )
+                approval = await _pending_approval_for_public_event(store, requested)
+                assert approval.tool_calls[0].policy_evidence == "ambiguous"
+                assert approval.tool_calls[0].policy_decision is None
+
+                resolution_events = [
+                    event
+                    async for event in recovery_app.resolve_tool_approval(
+                        ToolApprovalRequest(
+                            session_id=session_id,
+                            approval_id=approval.approval_id,
+                            tool_round_id=approval.tool_round_id,
+                            tool_call_id=approval.tool_call_id,
+                            decision=ToolApprovalDecision.APPROVE,
+                        )
+                    )
+                ]
+                assert policy_calls == [lost_outcome]
+                assert tool_calls == []
+                ambiguous_block = next(
+                    event
+                    for event in resolution_events
+                    if event.type is EventType.TOOL_CALL_BLOCKED
+                )
+                assert ambiguous_block.payload["blocked_by"] == "policy_evaluation_ambiguous"
+                assert not any(
+                    event.type in {EventType.TOOL_CALL_APPROVED, EventType.TOOL_CALL_STARTED}
+                    for event in resolution_events
+                )
+            else:
+                assert policy_calls == [lost_outcome]
+                assert tool_calls == []
+                assert not any(
+                    event.type
+                    in {
+                        EventType.TOOL_CALL_APPROVAL_REQUESTED,
+                        EventType.TOOL_CALL_APPROVED,
+                        EventType.TOOL_CALL_STARTED,
+                    }
+                    for event in resume_events
+                )
+                assert resume_events[-1].type is EventType.SESSION_COMPLETED
         finally:
             await _close_store(store)
 

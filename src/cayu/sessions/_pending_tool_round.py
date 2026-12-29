@@ -81,6 +81,10 @@ class PendingToolRound(BaseModel):
     tool_calls: list[PendingToolCallApproval]
     policy_state: Literal["unplanned", "planned"] = "unplanned"
     policy_context_version: Literal[1] | None = None
+    tool_policy_failure_closure: Literal[True] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     request_metadata: dict[str, Any] = Field(default_factory=dict)
     deferred_messages: list[Message] = Field(default_factory=list)
     assistant_message_state: Literal["published", "quarantined"] = "published"
@@ -341,6 +345,10 @@ class PendingToolRound(BaseModel):
                 raise ValueError("An unplanned pending tool round cannot contain policy authority.")
         elif any(call.policy_evidence is ToolPolicyEvidence.UNPLANNED for call in self.tool_calls):
             raise ValueError("A planned pending tool round cannot contain unplanned calls.")
+        if self.tool_policy_failure_closure is True and self.policy_state != "unplanned":
+            raise ValueError(
+                "Tool-policy failure closure applies only to an unplanned pending tool round."
+            )
         unexposed_calls = [
             call for call in self.tool_calls if call.policy_evidence is ToolPolicyEvidence.UNEXPOSED
         ]

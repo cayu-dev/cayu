@@ -453,3 +453,4 @@ class ToolRoundPolicyPlan:
     # point so it includes earlier same-round source labels. Tool execution and pause/resume reuse
     # the exact set the policy gated the call with, instead of rescanning or a pre-round snapshot.
     active_taint_labels: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    failure: Exception | None = None

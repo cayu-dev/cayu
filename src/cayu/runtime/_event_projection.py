@@ -3603,6 +3603,8 @@ def _recognize_policy_block_controls(
         "fork_controller_allowance",
         # A loop policy that closed the round before any of its calls ran.
         "loop_policy",
+        # A tool policy that failed while evaluating the round before any call started.
+        "tool_policy_failed",
     }:
         if decision is not None or requested_decision is not None:
             raise ValueError("Hook-origin tool blocks cannot assert a policy decision.")

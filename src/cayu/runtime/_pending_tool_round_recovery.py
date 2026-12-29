@@ -112,6 +112,10 @@ from cayu.runtime._isolated_tool_process import (
     isolated_tool_dispatch_settlement_storage_key,
     isolated_tool_dispatch_storage_key,
 )
+from cayu.runtime._loop_policy_closure import (
+    TOOL_POLICY_FAILURE_BLOCKED_BY,
+    call_is_unexposed_in_round,
+)
 from cayu.runtime._run_limits import (
     SessionUsageTracker,
 )
@@ -149,6 +153,7 @@ from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
+from cayu.sessions._assistant_tool_round_publication import validate_tool_exposure_terminal_event
 from cayu.sessions._checkpoint_mutations import (
     SessionRuntimePublicationConflict,
     runtime_publication_checkpoint_value_digest,
@@ -194,6 +199,56 @@ from cayu.tools.exposure import (
 )
 from cayu.tools.policy import ToolPolicyDecision
 from cayu.vaults.redaction import SecretRedactor
+
+
+def _is_tool_policy_failure_closure_recovery(
+    *,
+    pending_round: pending_rounds.PendingToolRound,
+    registered_agent: runtime_records.RegisteredAgentState,
+    lifecycle_events: list[Event],
+    started_ids: set[str],
+) -> bool:
+    """Whether an unplanned round already entered tool-policy failure closure."""
+
+    if started_ids:
+        return False
+    has_policy_failure_event = any(
+        event.type is EventType.TOOL_CALL_BLOCKED
+        and event.payload.get("blocked_by") == TOOL_POLICY_FAILURE_BLOCKED_BY
+        for event in lifecycle_events
+    )
+    if pending_round.tool_policy_failure_closure is not True and not has_policy_failure_event:
+        return False
+    calls_by_id = {
+        call.id: call for call in tool_round_recovery.pending_round_tool_calls(pending_round)
+    }
+    tool_exposure = pending_round.tool_exposure
+    for event in lifecycle_events:
+        if event.type is not EventType.TOOL_CALL_BLOCKED:
+            return False
+        blocked_by = event.payload.get("blocked_by")
+        if blocked_by == TOOL_POLICY_FAILURE_BLOCKED_BY:
+            continue
+        if blocked_by == "tool_exposure":
+            if tool_exposure is None:
+                return False
+            tool_call_id = event.payload.get("tool_call_id")
+            if type(tool_call_id) is not str:
+                return False
+            call = calls_by_id.get(tool_call_id)
+            if call is None or not call_is_unexposed_in_round(
+                call,
+                registered_agent=registered_agent,
+                tool_exposure=tool_exposure,
+            ):
+                return False
+            try:
+                validate_tool_exposure_terminal_event(event, tool_exposure=tool_exposure)
+            except (TypeError, ValueError):
+                return False
+            continue
+        return False
+    return True
 
 
 def _approval_interrupt_close_intent_matches(
@@ -1466,6 +1521,45 @@ class PendingToolRoundRecovery:
                     "Pending tool round has no durable policy plan; resume it under a "
                     "claimed run fence before recovering tool results."
                 )
+            lifecycle_events = await self.load_tool_round_lifecycle_events(
+                session_id=session.id,
+                pending_round=pending_round,
+            )
+            recorded_outcomes, started_ids = tool_round_recovery.recorded_tool_outcomes(
+                events=lifecycle_events,
+                pending_round=pending_round,
+            )
+            if _is_tool_policy_failure_closure_recovery(
+                pending_round=pending_round,
+                registered_agent=registered_agent,
+                lifecycle_events=lifecycle_events,
+                started_ids=started_ids,
+            ):
+                owner = DurableToolRound(
+                    session=session,
+                    tool_round_identity=tool_round_identity,
+                    session_store=self._session_store,
+                    event_writer=self._event_writer,
+                )
+                async with contextlib.aclosing(
+                    owner.finish_tool_policy_failure_recovery(
+                        messages=messages,
+                        pending_round=pending_round,
+                        recorded_call_ids=set(recorded_outcomes),
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        expected_transcript_cursor=expected_transcript_cursor,
+                        execution_profile=execution_profile,
+                        redactor=self._secret_redactor,
+                        materialize_expected_deferred_input=partial(
+                            self._deferred_input.materialize_expected,
+                            projection_cursor=projection_cursor,
+                        ),
+                    )
+                ) as recovery_events:
+                    async for event in recovery_events:
+                        yield event
+                return
             replanned_tool_calls = [
                 approval_support.tool_call_request_from_pending(call)
                 for call in pending_round.tool_calls
