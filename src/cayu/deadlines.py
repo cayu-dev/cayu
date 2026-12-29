@@ -1051,7 +1051,10 @@ def bind_execution_deadline(
 
 @asynccontextmanager
 async def task_event_deadline_scope(
-    deadline: ExecutionDeadline, *, event_id: str | None = None
+    deadline: ExecutionDeadline,
+    *,
+    event_id: str | None = None,
+    _worker_limit: HandlerTimeLimit | None = None,
 ) -> AsyncIterator[None]:
     """Carry a task's outer event deadline into owned sessions and their continuations."""
     parent = _TASK_EVENT.get()
@@ -1067,6 +1070,24 @@ async def task_event_deadline_scope(
         enclosing = current_execution_deadline()
         limit = current_handler_time_limit()
         if (
+            limit is not None
+            and limit is _worker_limit
+            and limit.source == "task_worker"
+            and limit._timer is not None
+            and parent is None
+            and enclosing.expires_at is None
+        ):
+            # The worker already selected the earlier hard limit from the
+            # store's remaining event budget. Keep the event visible without
+            # a second interrupt during the handler's cancellation cleanup.
+            # Its later expiry must not be reported as the worker timer's.
+            with bind_execution_deadline(selected, _event_bound=True):
+                owner_token = _OWNER.set(asyncio.current_task())
+                try:
+                    yield
+                finally:
+                    _OWNER.reset(owner_token)
+        elif (
             limit is None
             or limit.source != "task_event"
             or limit.grace_s != 0

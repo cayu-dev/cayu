@@ -2829,7 +2829,7 @@ async def _await_task_handler(
             contextlib.nullcontext()
             if event_deadline is None
             else task_event_deadline_scope(
-                event_deadline, event_id=task.invocation.event_retry_key
+                event_deadline, event_id=task.invocation.event_retry_key, _worker_limit=time_limit
             ),
             execution_access(
                 task.invocation.resource_access,
