@@ -1667,16 +1667,6 @@ def test_reconciliation_retries_opaque_abandonment_registered_environment_cleanu
                     pass
             clock.advance(600)
 
-            with monkeypatch.context() as patched:
-                patched.setattr(reader2._session_abandonment, "_finish", transient_finish_error)
-                await reader2.reconcile_orphaned_sessions(inactive_for_seconds=0)
-
-            assert (await store.load("opaque-binding-retry")).status is SessionStatus.FAILED
-            assert (
-                await _latest_interaction_event(store, "opaque-binding-retry")
-                is EventType.INTERACTION_FAILED
-            )
-
             binding_pending = True
             real_prepare = reader2._environment_lifecycle.prepare_terminal_binding_finalization
             real_finish = reader2._session_abandonment._finish
@@ -1699,6 +1689,18 @@ def test_reconciliation_retries_opaque_abandonment_registered_environment_cleanu
                     "prepare_terminal_binding_finalization",
                     fake_prepare,
                 )
+                with monkeypatch.context() as failing_finish:
+                    failing_finish.setattr(
+                        reader2._session_abandonment, "_finish", transient_finish_error
+                    )
+                    await reader2.reconcile_orphaned_sessions(inactive_for_seconds=0)
+
+                assert (await store.load("opaque-binding-retry")).status is SessionStatus.FAILED
+                assert (
+                    await _latest_interaction_event(store, "opaque-binding-retry")
+                    is EventType.INTERACTION_FAILED
+                )
+
                 patched.setattr(reader2._session_abandonment, "_finish", finish_and_release)
                 [retried] = await reader2.reconcile_orphaned_sessions(inactive_for_seconds=0)
                 assert retried.session_id == "opaque-binding-retry"
