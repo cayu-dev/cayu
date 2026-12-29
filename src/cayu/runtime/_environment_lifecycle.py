@@ -58,6 +58,7 @@ from cayu.egress.transitions import (
     EgressAuthorityAdoptionHandler,
 )
 from cayu.environments._cleanup_handoff import KeptTeardowns, keep_cleanup_owners
+from cayu.environments._copy_back_attempt import asked_of_environment, asked_of_session
 from cayu.environments._finalization_disposal import finalization_disposal_checkpoint
 from cayu.environments._phase_timing import EnvironmentPhaseTimer
 from cayu.environments.admission import (
@@ -1836,7 +1837,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         return RuntimeEnvironmentLifecycleProgressReporter(
             operation=operation,
             policy=policy,
-            publish=publish,
+            publish=asked_of_session(publish),
             binding_generation_id=binding_generation_id,
             operation_id=(
                 "envop_"
@@ -3418,7 +3419,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
 
             async def resolve_factory() -> EnvironmentFactoryResult:
                 nonlocal result
-                resolved = await operation_factory()
+                resolved = await asked_of_environment(operation_factory(), completion_recovery)
                 if type(resolved) is not EnvironmentFactoryResult:
                     raise TypeError(
                         "Environment factory resolution must return EnvironmentFactoryResult."
@@ -4509,7 +4510,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             completed_disposal = state
 
         token = (
-            finalization_disposal_checkpoint.set(checkpoint_disposal)
+            finalization_disposal_checkpoint.set(asked_of_session(checkpoint_disposal))
             if registered_environment.factory_backed
             else None
         )
@@ -6013,13 +6014,16 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 bound = await _await_with_environment_lifecycle_reporter(
                     progress_reporter,
                     lambda: environment_operation_boundary.await_environment_operation(
-                        lambda: binding._recover_completion_finalization(
-                            registered_environment.environment.workspace,
-                            registered_environment.environment.runner,
-                            session_id=session.id,
-                            agent_name=registered_agent.spec.name,
-                            environment_name=environment_name,
-                            recovery_state=recovery_marker["binding_state"],
+                        lambda: asked_of_environment(
+                            binding._recover_completion_finalization(
+                                registered_environment.environment.workspace,
+                                registered_environment.environment.runner,
+                                session_id=session.id,
+                                agent_name=registered_agent.spec.name,
+                                environment_name=environment_name,
+                                recovery_state=recovery_marker["binding_state"],
+                            ),
+                            completion_recovery,
                         ),
                         operation_name="Environment workspace completion recovery",
                         redactor=self._secret_redactor,
@@ -6558,8 +6562,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 publish=publish,
             )
 
-        binding.materialization.attach_observer(observe)
-        binding.materialization.attach_admission(admit)
+        binding.materialization.attach_observer(asked_of_session(observe))
+        binding.materialization.attach_admission(asked_of_session(admit))
         return await self._event_writer.emit(event(EventType.ENVIRONMENT_DEFERRED, {}))
 
     async def _admit_materialized_runner(
@@ -8807,10 +8811,8 @@ async def _finalize_binding_after_mutation_quiescence(
     metadata: dict[str, Any] | None,
 ) -> WorkspaceSnapshot | None:
     registered_environment.workspace_mutation_fence.require_available_nowait()
-    return await binding.finalize(
-        bound_workspace,
-        outcome=outcome,
-        metadata=metadata,
+    return await asked_of_environment(
+        binding.finalize(bound_workspace, outcome=outcome, metadata=metadata), binding
     )
 
 

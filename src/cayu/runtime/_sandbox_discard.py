@@ -14,6 +14,9 @@ it, and every other path leaves the sandbox to it:
 A removal that can't be confirmed doesn't hold the session back: the answer names the
 sandbox, and nothing else in the session knows it any more. The answer that the marker keeps
 is the only source of the event, of every result and of the log.
+
+A lost worker can also leave a sandbox behind a failed session where nothing records that
+its files are owed. The same request then stores that marker, already decided.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from cayu._validation import copy_durable_record
+from cayu.environments._copy_back_attempt import watching_copy_back
 from cayu.environments.factory import EnvironmentFactoryOperation, EnvironmentFactoryRequest
 from cayu.events import (
     Event,
@@ -46,15 +50,21 @@ from cayu.runtime._environment_allocation import (
     _factory_reconnect_state_from_checkpoint,
 )
 from cayu.runtime._environment_allocation_records import load_allocation_event
-from cayu.runtime._failure_ownership import recovering_now
+from cayu.runtime._failure_ownership import live_failure_owner, recovering_now
 from cayu.runtime._owed_copy_back import still_has_files_to_copy
+from cayu.runtime._stopped_turn_copy_back import latest_binding_event
 from cayu.sessions._completion_finalization import (
     COPY_BACK_ENDED_KEY,
     DISCARD_KEY,
+    DISCARDED_TURN_KEY,
     PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
     marker_bind_id,
     pending_completion_finalization_from_checkpoint,
 )
+from cayu.sessions._execution_profile_checkpoint import (
+    active_invocation_execution_profile_from_checkpoint,
+)
+from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
@@ -68,7 +78,6 @@ if TYPE_CHECKING:
     from cayu.runtime._invocation_lifecycle import InvocationContext
     from cayu.runtime._session_recovery import SessionRecovery
     from cayu.sessions.records import CheckpointTransform
-    from cayu.sessions.store import SessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -146,15 +155,19 @@ async def marker_given_up(
 ) -> dict[str, Any]:
     """``marker`` once its files are lost. It names the sandbox that is still to be removed."""
 
+    checkpoint = await lifecycle._session_store.load_checkpoint(session.id)
     known = lifecycle._allocation_coordinator.known_allocation(
-        await lifecycle._session_store.load_checkpoint(session.id),
-        environment_name=marker["environment_name"],
+        checkpoint, environment_name=marker["environment_name"]
     )
     decision = {
         "reason": discard.reason,
         "resolved_by": discard.resolved_by,
         "allocation_id": None if known is None else known.intent.allocation_id,
     }
+    if "bind_id" not in marker:
+        active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if active is not None:
+            decision[DISCARDED_TURN_KEY] = active.interaction_id
     return {**marker, COPY_BACK_ENDED_KEY: "lost", DISCARD_KEY: decision}
 
 
@@ -185,27 +198,234 @@ def removes_allocation(
     return known is not None and known.intent.allocation_id == decision["allocation_id"]
 
 
-async def require_something_to_discard(store: SessionStore, session: Session) -> str:
-    """Which copy-back can be given up. Refuses a request that would change nothing."""
+@dataclass(frozen=True)
+class OwedFiles:
+    """Which bind's files a request is about."""
 
+    generation_id: str
+    interaction_id: str | None
+    # Only a marker that its own worker stored has it.
+    bind_id: str | None = None
+
+    def still(self, now: OwedFiles) -> bool:
+        """Whether ``now`` means the same files, also after a recovery stored their marker."""
+
+        if self.bind_id is not None and now.bind_id is not None:
+            return self.bind_id == now.bind_id
+        return (self.generation_id, self.interaction_id) == (
+            now.generation_id,
+            now.interaction_id,
+        )
+
+
+async def require_something_to_discard(
+    lifecycle: EnvironmentLifecycle, session: Session
+) -> OwedFiles:
+    """Whose files can be given up. Refuses a request that would change nothing."""
+
+    store = lifecycle._session_store
     checkpoint = await store.load_checkpoint(session.id)
     marker = pending_completion_finalization_from_checkpoint(checkpoint)
     if marker is not None and (still_has_files_to_copy(marker) or DISCARD_KEY in marker):
-        return marker_bind_id(marker)
+        active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        return OwedFiles(
+            marker["binding_generation_id"],
+            None if active is None else active.interaction_id,
+            marker.get("bind_id"),
+        )
     if marker is not None:
         raise SessionStatusConflict(
             "The session's files are settled, and only the cleanup of its last turn is left; "
             "recover it (recover_incomplete_session)."
         )
+    if left := await left_behind(lifecycle, session, checkpoint):
+        active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        return OwedFiles(
+            left.payload["binding_generation_id"],
+            None if active is None else active.interaction_id,
+        )
     raise SessionStatusConflict(
-        "The session owes no workspace copy-back; there is nothing to discard."
+        "The session owes no workspace copy-back, and nothing shows that a lost worker "
+        "left its sandbox behind; there is nothing to discard."
     )
 
 
+async def left_behind(
+    lifecycle: EnvironmentLifecycle, session: Session, checkpoint: dict[str, Any] | None
+) -> Event | None:
+    """How the bind began whose sandbox a failed session's lost worker left, if any.
+
+    The failed run itself bound the workspace, its finalization never ended, and nothing is
+    stored that recovery goes by. A sandbox that is kept on purpose doesn't count: a run that
+    failed before its bind was complete keeps an earlier turn's sandbox for the next one, and
+    a finalization that parks or preserves its sandbox says so when it begins.
+    """
+
+    name = session.environment_name
+    if (
+        session.status is not SessionStatus.FAILED
+        or name is None
+        or pending_completion_finalization_from_checkpoint(checkpoint) is not None
+    ):
+        return None
+    receipt = lifecycle._allocation_coordinator.receipt_from_checkpoint(
+        checkpoint, environment_name=name
+    )
+    active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if receipt is None or receipt.intent.session_id != session.id or active is None:
+        return None
+    store = lifecycle._session_store
+    latest = await latest_binding_event(
+        store,
+        session.id,
+        name,
+        EventType.ENVIRONMENT_BINDING_COMPLETED,
+        EventType.ENVIRONMENT_BINDING_FAILED,
+        EventType.ENVIRONMENT_BINDING_FINALIZE_STARTED,
+        EventType.ENVIRONMENT_BINDING_FINALIZE_COMPLETED,
+        EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED,
+    )
+    if (
+        latest is None
+        or latest.type
+        not in (
+            EventType.ENVIRONMENT_BINDING_COMPLETED,
+            EventType.ENVIRONMENT_BINDING_FINALIZE_STARTED,
+        )
+        or "factory_allocation_action" in latest.payload
+    ):
+        return None
+    # A sandbox that starts with its first use is bound by an event that doesn't name its turn.
+    # So the order tells: whatever a turn binds comes after the turn began.
+    turn = await store.query_events(
+        EventQuery(
+            session_id=session.id,
+            interaction_id=active.interaction_id,
+            event_type=EventType.INTERACTION_STARTED,
+            limit=1,
+        )
+    )
+    if not turn:
+        return None
+    began = await store.query_events(
+        EventQuery(
+            session_id=session.id,
+            environment_name=name,
+            event_type=EventType.ENVIRONMENT_BINDING_STARTED,
+            after_sequence=turn[0].sequence,
+            order_by=EventOrder.SEQUENCE_DESC,
+            limit=1,
+        )
+    )
+    return began[0].event if began else None
+
+
+async def with_left_behind(
+    lifecycle: EnvironmentLifecycle, result: IncompleteSessionRecoveryResult
+) -> IncompleteSessionRecoveryResult:
+    """``result`` saying that a sandbox may still be there, when recovery left one alone."""
+
+    if result.status is not SessionStatus.FAILED:
+        return result
+    store = lifecycle._session_store
+    session = await store.load(result.session_id)
+    if session is None:
+        return result
+    left = await left_behind(lifecycle, session, await store.load_checkpoint(session.id))
+    if left is None or await live_failure_owner(
+        store, session, environment_lifecycle=lifecycle, exclude_current_control_task=True
+    ):
+        return result
+    return result.model_copy(
+        update={
+            "message": (
+                f"{result.message} A lost worker may have left the sandbox of environment "
+                f"{left.environment_name!r} behind, and nothing shows that its files were copied back. "
+                "CayuApp.discard_session_sandbox(session_id, reason=...) or `cayu session "
+                "discard-sandbox` removes it, with the files in it."
+            )
+        }
+    )
+
+
+async def left_behind_marker(
+    lifecycle: EnvironmentLifecycle, session: Session, checkpoint: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """What a requested discard has to remove when nothing records the sandbox as owed.
+
+    This only reads. The recovery that carries the discard out stores the decision once it
+    has claimed the session (``decide_left_behind``).
+    """
+
+    if requested_discard(session) is None:
+        return None
+    left = await left_behind(lifecycle, session, checkpoint)
+    if left is None:
+        return None
+    store, name = lifecycle._session_store, left.environment_name
+    if await live_failure_owner(
+        store, session, environment_lifecycle=lifecycle, exclude_current_control_task=True
+    ):
+        raise SessionStatusConflict(
+            "The session's worker still ends its failed run, so nothing was discarded. Wait "
+            "until it is done."
+        )
+    active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if name is None or active is None:
+        raise RuntimeError("The sandbox to discard lost the record of its bind.")
+    return {
+        "version": 1,
+        "outcome": "failed",
+        "task_id": None,
+        "environment_name": name,
+        # Its bind has no other name in what the lost worker stored.
+        "binding_generation_id": left.payload["binding_generation_id"],
+        "execution_profile_fingerprint": active.profile.fingerprint,
+        "binding_state": {},
+    }
+
+
+async def decide_left_behind(
+    lifecycle: EnvironmentLifecycle, session: Session, marker: dict[str, Any]
+) -> dict[str, Any]:
+    """``marker`` with the decision, once a recovery owns ``session``.
+
+    From then on it is a discard like any other: a recovery finishes it.
+    """
+
+    discard = requested_discard(session)
+    if discard is None:
+        raise RuntimeError("The request to discard the sandbox was lost.")
+    given_up = await marker_given_up(lifecycle, session, marker, discard)
+    if given_up[DISCARD_KEY]["allocation_id"] is None:
+        raise SessionStatusConflict("The session went on, so nothing was given up.")
+    return given_up
+
+
+# What settles the files. It holds whatever else the same recovery ran into.
+_SETTLES = frozenset(
+    {
+        IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,
+        IncompleteSessionRecoveryAction.DISCARDED_SANDBOX,
+    }
+)
+_WITHOUT_ANOTHER_TRY = (
+    "To give the files up without another try, use `cayu session discard-sandbox SESSION_ID "
+    '--reason "..."` without --recover-first (in Python, without recover_first).'
+)
+_GIVEN_UP_ALREADY = "Its files were given up already, by an earlier request."
+
+
 async def settled_by_recovery(
-    recovery: SessionRecovery, session: Session
+    recovery: SessionRecovery, lifecycle: EnvironmentLifecycle, session: Session
 ) -> IncompleteSessionRecoveryResult | None:
-    """Copy the files back after all, or finish an earlier discard. ``None`` if neither."""
+    """Copy the files back after all, or finish an earlier discard.
+
+    ``None`` means that the files may be given up, and only one thing leads there: a try to
+    copy them back ran, and the environment failed it. Every other outcome is raised or
+    returned and gives nothing up, whichever action it has and also when recovery found no
+    copy-back to try. So an action that is added later keeps the files too.
+    """
 
     if session.status is SessionStatus.RUNNING:
         # A recovery that is asked for takes a session over from its worker at once.
@@ -213,25 +433,53 @@ async def settled_by_recovery(
             "The session still runs. Wait until it ends, or don't ask to recover it first if "
             "its worker is lost."
         )
-    try:
-        # A person says that its worker is lost, also one that is still copying back.
-        with only_this_run(session), recovering_now(session.id, None):
-            result = await recovery.recover_incomplete_session(
-                IncompleteSessionRecoveryRequest(session_id=session.id)
+    store = lifecycle._session_store
+    decided = discard_is_unfinished(await store.load_checkpoint(session.id))
+    with watching_copy_back() as attempt:
+        try:
+            # A person says that its worker is lost, also one that is still copying back.
+            with only_this_run(session), recovering_now(session.id, None):
+                result = await recovery.recover_incomplete_session(
+                    IncompleteSessionRecoveryRequest(session_id=session.id)
+                )
+        except Exception as error:
+            if not attempt.environment_failed:
+                error.add_note(
+                    f"{_GIVEN_UP_ALREADY} The next recovery removes the sandbox."
+                    if decided
+                    else "Nothing was given up: recovery failed, and not because the "
+                    f"environment couldn't give the files back. {_WITHOUT_ANOTHER_TRY}"
+                )
+                raise
+            logger.warning(
+                "Session %s: its files could not be copied back (%s).",
+                session.id,
+                type(error).__name__,
             )
-    except Exception as error:
-        logger.warning(
-            "Session %s: its files could not be copied back (%s).",
-            session.id,
-            type(error).__name__,
-        )
-        return None
-    if {
-        IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,
-        IncompleteSessionRecoveryAction.DISCARDED_SANDBOX,
-    }.intersection(result.actions):
+            return None
+    if _SETTLES.intersection(result.actions):
         return result
-    return None
+    if attempt.environment_failed:
+        return None
+    checkpoint = await store.load_checkpoint(session.id)
+    if _was_skipped(result):
+        return with_way_on(result, checkpoint, recovered_first=True)
+    if discard_is_unfinished(checkpoint):
+        answer = f"{_GIVEN_UP_ALREADY} The next recovery removes the sandbox."
+    elif pending_completion_finalization_from_checkpoint(checkpoint) is not None:
+        answer = (
+            "Nothing was given up: recovery didn't get to try to copy the files back. Ask "
+            f"again. {_WITHOUT_ANOTHER_TRY}"
+        )
+    else:
+        current = await store.load(session.id)
+        if current is None or await left_behind(lifecycle, current, checkpoint) is None:
+            return result
+        answer = (
+            "Nothing was given up: the lost worker left nothing by which recovery could try to "
+            f"copy the sandbox's files back. {_WITHOUT_ANOTHER_TRY}"
+        )
+    return result.model_copy(update={"message": f"{result.message} {answer}"})
 
 
 async def record_discard(
@@ -459,26 +707,42 @@ def with_answer(result: IncompleteSessionRecoveryResult) -> IncompleteSessionRec
     return result
 
 
-def with_way_on(result: IncompleteSessionRecoveryResult) -> IncompleteSessionRecoveryResult:
-    """``result`` with what a person can do, if somebody else held the session."""
-
-    if {
+def _was_skipped(result: IncompleteSessionRecoveryResult) -> bool:
+    return not {
         IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,
         IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,
-    }.intersection(result.actions):
+    }.isdisjoint(result.actions)
+
+
+def with_way_on(
+    result: IncompleteSessionRecoveryResult,
+    checkpoint: dict[str, Any] | None,
+    *,
+    recovered_first: bool = False,
+) -> IncompleteSessionRecoveryResult:
+    """``result`` with what a person can do, if somebody else held the session."""
+
+    if not _was_skipped(result):
+        return result
+    if discard_is_unfinished(checkpoint):
+        answer = (
+            f"{_GIVEN_UP_ALREADY} Whoever holds the session removes the sandbox, or the next "
+            "recovery does."
+        )
+    else:
         way_on = (
             "Wait until it ends, or ask again once its worker is gone."
             if result.status is SessionStatus.RUNNING
+            else "Ask again in a moment."
+            if recovered_first
             else "If they can't, `cayu session discard-sandbox SESSION_ID --recover-first --reason "
             '"..."` takes the session over, tries once more to copy them back, and gives them '
             "up if that fails (in Python, recover_first=True)."
         )
-        return result.model_copy(
-            update={
-                "message": (
-                    f"{result.message} Nothing was given up: whoever holds the session may "
-                    f"still copy its files back. {way_on}"
-                )
-            }
+        answer = (
+            "Nothing was given up: whoever holds the session may still copy its files back. "
+            f"{way_on}"
         )
-    return result
+        if recovered_first:
+            answer = f"{answer} {_WITHOUT_ANOTHER_TRY}"
+    return result.model_copy(update={"message": f"{result.message} {answer}"})

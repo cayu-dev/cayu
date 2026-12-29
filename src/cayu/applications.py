@@ -371,7 +371,7 @@ from cayu.resource_access import (
     ResourceSessionStream,
     runtime_stream_entrance,
 )
-from cayu.runtime import _hook_actions
+from cayu.runtime import _hook_actions, _sandbox_discard
 from cayu.runtime import _inline_dispatch as inline_dispatch
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
@@ -7767,6 +7767,7 @@ class CayuApp(
         del request
         with recovering_now(session_id, inactive_for_seconds):
             result = await recovery
+        result = await _sandbox_discard.with_left_behind(self._environment_lifecycle, result)
         return await self._project_incomplete_recovery_result_for_public_api(result)
 
     @_tracked_entrance

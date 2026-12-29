@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 import pytest
-from tests.core.late_copy_back_support import MARKER, Gate, Worker
+from tests.core.late_copy_back_support import MARKER, Gate, ScriptedModelProvider, Worker
 from tests.core.test_late_copy_back import SAVED, _edit, _files, _recover
 from tests.docker_toolchain import docker_toolchain_profile
 from tests.environments.test_docker_coding_live import _configuration_or_skip
@@ -20,8 +20,11 @@ import cayu.environments.bindings as bindings
 import cayu.environments.docker_coding as docker_coding
 from cayu import EventType, SessionStatus
 from cayu.environments import DockerCodingEnvironmentFactory, EnvironmentSpec
+from cayu.providers import ModelStreamEvent
 from cayu.runners import DockerImageIdentity
 from cayu.runners.docker import DockerRunner
+from cayu.runtime import _sandbox_discard, _session_outcome_publication
+from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
 from cayu.sessions.records import SessionStatusConflict
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
@@ -160,6 +163,8 @@ class _Real:
 
 
 class _DockerWorker(Worker):
+    lifecycle_policy = None
+
     def __init__(self, containers, location, root, session_id):
         self.containers = containers
         super().__init__(location, root, session_id)
@@ -168,7 +173,11 @@ class _DockerWorker(Worker):
         source = LocalWorkspace(self.source, workspace_id="source")
         factory = self.containers.factory(source, self.capacity)
         self.app.register_environment_factory(
-            EnvironmentSpec(name="coding", execution_profile_identity=self.identity),
+            EnvironmentSpec(
+                name="coding",
+                execution_profile_identity=self.identity,
+                lifecycle_policy=self.lifecycle_policy,
+            ),
             factory,
             default=True,
         )
@@ -500,5 +509,162 @@ def test_a_container_that_is_still_there_is_discarded(workers, containers, monke
         await first.close()
         await second.close()
         assert _files(second) == {"kept.txt": "kept", "next.txt": "next turn"}
+
+    asyncio.run(scenario())
+
+
+@contextlib.asynccontextmanager
+async def _lost_after_its_failure(worker, *, wakes_up=False):
+    """Fail a turn of ``worker``, which loses the session before it records what it owes.
+
+    Yields what lets the worker go on and end. ``wakes_up`` lets it go on with its cleanup.
+    """
+
+    reached, opened = asyncio.Event(), asyncio.Event()
+    go_on = EnvironmentLifecycle.checkpoint_completion_finalization
+
+    async def fail(_self, _request):
+        await worker.write("answer.txt", "saved answer")
+        yield ModelStreamEvent.error("model service unavailable")
+
+    async def not_stored(*_args, **_kwargs):
+        return None
+
+    async def lost(*args, **kwargs):
+        reached.set()
+        await opened.wait()
+        if wakes_up:
+            return await go_on(*args, **kwargs)
+        raise RuntimeError("This worker is lost.")
+
+    with pytest.MonkeyPatch.context() as fault:
+        fault.setattr(ScriptedModelProvider, "stream", fail)
+        fault.setattr(_session_outcome_publication, "failed_run_marker", not_stored)
+        fault.setattr(EnvironmentLifecycle, "checkpoint_completion_finalization", lost)
+        turn = asyncio.create_task(worker.run())
+        waiting = asyncio.create_task(reached.wait())
+        await asyncio.wait({turn, waiting}, return_when=FIRST)
+        assert reached.is_set(), turn
+        await worker.lose_lease()
+
+    async def let_go_on():
+        opened.set()
+        await asyncio.gather(turn, return_exceptions=True)
+        await worker.app.drain_environment_cleanups(timeout_s=20)
+
+    try:
+        yield let_go_on
+    finally:
+        await let_go_on()
+        await worker.close()
+
+
+async def _recover_after_the_lease(worker):
+    while True:
+        result = await _recover(worker)
+        if IncompleteSessionRecoveryAction.SKIPPED_ACTIVE not in result.actions:
+            return result
+        await asyncio.sleep(0.1)
+
+
+def test_a_failed_turn_of_a_lost_worker_is_saved(workers, containers):
+    """The binding stored what it owes when it began, so nothing is left behind."""
+
+    async def scenario():
+        first = workers()
+        async with _lost_after_its_failure(first):
+            second = workers()
+            result = await _recover_after_the_lease(second)
+            assert result.actions == (
+                IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,
+            )
+            assert "discard" not in result.message
+            assert containers.left() == []
+            _edit(second)
+        assert _files(second) == EDITED
+        await second.close()
+
+    asyncio.run(scenario())
+
+
+def test_files_that_cannot_be_saved_after_all_are_given_up(workers, containers):
+    """The try to save them makes a marker of the same bind, not of a later one."""
+
+    async def scenario():
+        first = workers()
+        async with _lost_after_its_failure(first):
+            [name] = containers.created
+            containers.remove(name)
+            second = workers()
+            while True:
+                result = await second.app.discard_session_sandbox(
+                    second.session_id, reason="its container is gone", recover_first=True
+                )
+                if IncompleteSessionRecoveryAction.SKIPPED_ACTIVE not in result.actions:
+                    break
+                await asyncio.sleep(0.1)
+            assert result.actions[0] is IncompleteSessionRecoveryAction.DISCARDED_SANDBOX
+            assert name[:12] in result.message
+        assert _files(second) == {"kept.txt": "kept"}
+        assert MARKER not in await second.store.load_checkpoint(second.session_id)
+        await second.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("containers", ["docker"], indirect=True)
+@pytest.mark.parametrize("wakes_up", [None, "during", "after"])
+def test_a_deferred_container_of_a_lost_worker_is_reported_and_discarded(
+    workers, containers, monkeypatch, wakes_up
+):
+    """One that starts with its first use has no such record. Only a person has it removed."""
+
+    async def scenario():
+        create = containers.factory
+
+        def deferred(source, capacity):
+            factory = create(source, capacity)
+            factory.deferred = True
+            return factory
+
+        containers.factory = deferred
+        first = workers()
+        async with _lost_after_its_failure(first, wakes_up=bool(wakes_up)) as let_go_on:
+            second = workers()
+            for _ in range(2):
+                reported = await _recover_after_the_lease(second)
+                assert reported.status is SessionStatus.FAILED
+                assert "cayu session discard-sandbox" in reported.message
+                assert len(containers.left()) == 1
+            kept = await second.app.discard_session_sandbox(
+                second.session_id, reason="nobody needs its files", recover_first=True
+            )
+            assert "Nothing was given up" in kept.message
+            assert len(containers.left()) == 1
+            remove = _sandbox_discard.remove_sandbox
+
+            async def after_the_worker_woke_up(*args):
+                # The decision is stored by now.
+                await let_go_on()
+                assert _files(second) == {"kept.txt": "kept"}
+                return await remove(*args)
+
+            if wakes_up == "during":
+                monkeypatch.setattr(_sandbox_discard, "remove_sandbox", after_the_worker_woke_up)
+            result = await second.app.discard_session_sandbox(
+                second.session_id, reason="nobody needs its files"
+            )
+            assert result.actions[0] is IncompleteSessionRecoveryAction.DISCARDED_SANDBOX
+            assert "was removed" in result.message
+            assert containers.left() == []
+            if wakes_up == "after":
+                await let_go_on()
+        # The lost worker came back after that, wrote nothing and has nothing left to do.
+        if wakes_up:
+            assert first.app._environment_lifecycle._active_environment_setups == {}
+        assert _files(second) == {"kept.txt": "kept"}
+        assert "discard" not in (await _recover_after_the_lease(second)).message
+        await second.close()
 
     asyncio.run(scenario())

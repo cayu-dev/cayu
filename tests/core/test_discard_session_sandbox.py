@@ -476,13 +476,13 @@ def test_only_the_run_that_owes_the_files_is_taken_over(workers, recover_first):
         second, third = workers(), workers()
         check, checked = _sandbox_discard.require_something_to_discard, []
 
-        async def then_it_goes_on(store, session):
-            owed = await check(store, session)
+        async def then_it_goes_on(lifecycle, session):
+            owed = await check(lifecycle, session)
             if not checked:
                 checked.append(session.id)
                 await _recover(third)
                 assert (await third.resume())[-1].type is EventType.SESSION_COMPLETED
-                checked.append(await store.load(session.id))
+                checked.append(await third.store.load(session.id))
             return owed
 
         with pytest.MonkeyPatch.context() as race:

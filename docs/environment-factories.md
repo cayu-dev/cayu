@@ -3008,11 +3008,18 @@ sandbox as possibly still running, for a person to check there. An interrupted s
 resumed with a new sandbox or closed; a linked task whose output was lost fails. The history keeps who asked and
 why, in the `environment.binding.finalize_failed` event with `error_type` `SandboxDiscarded`.
 
-It is refused while a live worker or a recovery holds the session, and when the session owes no
-copy-back, which includes one whose sandbox is kept on purpose or parked. A worker that still tries
+The same request removes the sandbox that a lost worker left behind a session that has already
+failed. `recover_incomplete_session` leaves such a sandbox alone, because its files may be the only
+copy, and says in its message that it may still be there.
+
+It is refused while a live worker or a recovery holds the session, and when there is nothing to
+discard, which includes a sandbox that is kept on purpose or parked. A worker that still tries
 to copy the files back holds the session too, for as long as it runs. `--recover-first` takes the
 session over from it and tries once more to copy them back; only if that fails too are they given
 up. In Python that is `recover_first=True`. It never takes over a session that is still running.
+If recovery doesn't get to try, nothing is given up, and the answer says so. That can be the case for a
+sandbox that a lost worker left behind, since nothing may say how to copy its files back. The
+request without `--recover-first` removes it.
 
 To keep the owing session as it is and go on beside it, fork it at the end of its transcript without
 its checkpoint (`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a

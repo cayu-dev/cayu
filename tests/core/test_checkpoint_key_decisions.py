@@ -44,6 +44,8 @@ NOT_CHECKPOINT_KEYS = frozenset(
         "summary_start",
         # In ``pending_completion_finalization``.
         "turn_completed",
+        # In its ``discarded`` and in ``settled_copy_back``.
+        "interaction_id",
         # In a pause's or a stored model completion's payload.
         "assistant_message_state",
         "assistant_publication",

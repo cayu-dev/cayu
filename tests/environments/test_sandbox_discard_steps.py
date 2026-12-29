@@ -22,6 +22,7 @@ from tests.environments.test_docker_late_copy_back import _DockerWorker, _Fake
 import cayu.environments.bindings as bindings
 from cayu import EventType, Message, SessionStatus
 from cayu.environments import DockerCodingEnvironmentFactory
+from cayu.environments.lifecycle import EnvironmentLifecyclePolicy
 from cayu.runners.docker import DockerRunner
 from cayu.runtime import _sandbox_discard
 from cayu.sessions.records import SessionStatusConflict
@@ -36,6 +37,7 @@ SESSION = "late-docker"
 KEPT = {"kept.txt": "kept"}
 #: Each different state is met by a few of the things that can come next. ``meetings`` lets
 #: all of them meet it, and ``commits`` also takes the commits that change no such state.
+_CREATE = DockerCodingEnvironmentFactory.create
 WALK = os.environ.get("CAYU_DISCARD_WALK", "")
 _READS = ("load", "query", "list", "get", "count", "find", "inspect", "search", "read")
 
@@ -353,6 +355,97 @@ def test_every_step_of_a_discard_is_finished_once(
     asyncio.run(scenario())
 
 
+@contextlib.contextmanager
+def _refusing(store, at, calls_of):
+    """Refuse the ``at``-th call of ``store``. Yields the names of the calls until then."""
+
+    calls = []
+    only = {"progress reports": "environment.lifecycle.progress", "the factory": "asked by it"}
+
+    def counts(arguments):
+        return calls_of not in only or only[calls_of] in str(arguments)
+
+    def wrap(name, original):
+        async def call(self, *args, **kwargs):
+            if self is store and len(calls) < at and counts(args):
+                calls.append(name)
+                if len(calls) == at:
+                    raise ConnectionError("The store does not answer.")
+            return await original(self, *args, **kwargs)
+
+        return call
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name, member in inspect.getmembers(SQLiteSessionStore, inspect.iscoroutinefunction):
+            if not name.startswith("_") and name != "close":
+                patch.setattr(SQLiteSessionStore, name, wrap(name, member))
+        yield calls
+
+
+def _asks_a_store_itself(monkeypatch, store):
+    """Let the factory look something up in ``store`` before it reconnects."""
+
+    async def create(self, *args, **kwargs):
+        try:
+            await store.load("asked by it")
+        except ConnectionError as error:
+            raise RuntimeError("The sandbox can't be reached.") from error
+        return await _CREATE(self, *args, **kwargs)
+
+    monkeypatch.setattr(DockerCodingEnvironmentFactory, "create", create)
+
+
+@pytest.mark.parametrize("calls_of", ["recovery", "progress reports", "the factory"])
+def test_recover_first_gives_nothing_up_when_only_the_store_fails(
+    containers, monkeypatch, calls_of
+):
+    """No failure of the store says anything about the files, whichever call it hits."""
+
+    async def scenario():
+        # The environment's own code then writes to the store while it copies.
+        policy = EnvironmentLifecyclePolicy(progress_min_interval_seconds=0.0)
+        monkeypatch.setattr(_DockerWorker, "lifecycle_policy", policy)
+        first = _LaterWorker(containers, containers.root, 0)
+        await first.interrupt_with_copy_back_owed()
+        await first.lose_lease()
+        owed = containers.root
+        # Every eleventh call meets some of each phase; ``CAYU_DISCARD_WALK`` takes them all.
+        at, wrong, refused = 1, [], 0
+        while True:
+            containers.root = owed.with_name(f"refused-{at}")
+            _copy(owed, containers.root)
+            monkeypatch.setattr(bindings, "_SYNC_RESOURCE_OWNERS", {})
+            worker = _LaterWorker(containers, containers.root, 1)
+            if calls_of == "the factory":
+                _asks_a_store_itself(monkeypatch, worker.store)
+            with _refusing(worker.store, at, calls_of) as calls:
+                try:
+                    [result] = await asyncio.wait_for(_discard_after_a_recovery(worker.app), 60)
+                    said = f"{[action.value for action in result.actions]} {result.message}"
+                except Exception as error:
+                    said = f"{type(error).__name__}: {error}"
+                    refused += 1
+            step = await _step(worker.store, containers)
+            saved = "answer.txt" in _files(worker)
+            if (
+                await _discards(worker.store)
+                or step[0] == "decided"
+                or not (saved or containers.left())
+            ):
+                wrong.append(f"{at} {calls[-1]}: {step} {said}"[:500])
+            await worker.close()
+            if len(calls) < at:
+                assert saved and step[0] == "settled", said
+                break
+            at += 11 if calls_of == "recovery" and not WALK else 1
+        first.let_copy_go()
+        await first.close()
+        assert not wrong, "\n" + "\n".join(wrong)
+        assert refused > (0 if calls_of == "the factory" else 1)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("after", ["the decision", "letting go"])
 def test_a_late_worker_neither_copies_nor_ends_the_discard(containers, monkeypatch, after):
     """The worker that owed the files wakes up between two steps of their discard."""
@@ -395,6 +488,34 @@ def test_a_late_worker_neither_copies_nor_ends_the_discard(containers, monkeypat
         assert _files(second) == KEPT
         assert containers.left() == []
         await _close(second.app)
+        await first.close()
+        await second.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_worker_that_recorded_nothing_recognises_a_finished_discard(containers):
+    """The marker of its files doesn't name its bind, and is gone by the time it wakes up."""
+
+    async def scenario():
+        first = _LaterWorker(containers, containers.root, 0)
+        await first.interrupt_with_copy_back_owed()
+        await first.lose_lease()
+        first.lifecycle._active_environment_setups[SESSION].copy_back_claim.recorded = False
+        second = _LaterWorker(containers, containers.root, 1)
+
+        def unnamed(_session, checkpoint):
+            marker = {key: value for key, value in checkpoint[MARKER].items() if key != "bind_id"}
+            return {**checkpoint, MARKER: marker}
+
+        await second.store.transform_checkpoint(SESSION, unnamed)
+        result = await second.app.discard_session_sandbox(SESSION, reason="the first reason")
+        assert result.actions[0] is IncompleteSessionRecoveryAction.DISCARDED_SANDBOX
+        assert MARKER not in await second.store.load_checkpoint(SESSION)
+        first.let_copy_go()
+        assert await first.app.drain_environment_cleanups(timeout_s=30)
+        assert first.lifecycle._active_environment_setups == {}
+        assert _files(second) == KEPT
         await first.close()
         await second.close()
 

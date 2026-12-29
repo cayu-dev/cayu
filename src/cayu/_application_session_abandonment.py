@@ -223,6 +223,10 @@ class SessionAbandonmentEntrances:
         are given up only if another try to copy them back fails; if it succeeds, the result
         is that recovery's. This never happens by itself or after a time.
 
+        It also removes the sandbox that a lost worker left behind a failed session. If
+        recovery finds nothing by which it could copy that sandbox's files back,
+        ``recover_first`` leaves it alone, and the result says so.
+
         The result has the action ``discarded_sandbox`` and its message says what became of
         the sandbox: removed, already gone, or, if its provider didn't confirm that, its
         name, for a person to check. The history keeps who asked and why. An interrupted
@@ -240,21 +244,23 @@ class SessionAbandonmentEntrances:
             raise TypeError("discarded_by must be a ResolutionActor.")
         internal_id = await self._resolve_public_session_id(session_id)
 
-        async def load() -> tuple[Session, str]:
+        async def load() -> tuple[Session, _sandbox_discard.OwedFiles]:
             session = await self._runtime_session_store.load(internal_id)
             if session is None:
                 raise KeyError(f"Session not found: {session_id}")
             return session, await _sandbox_discard.require_something_to_discard(
-                self._runtime_session_store, session
+                self._environment_lifecycle, session
             )
 
         session, owed = await load()
         if recover_first:
-            settled = await _sandbox_discard.settled_by_recovery(self._session_recovery, session)
+            settled = await _sandbox_discard.settled_by_recovery(
+                self._session_recovery, self._environment_lifecycle, session
+            )
             if settled is not None:
                 return await self._project_incomplete_recovery_result_for_public_api(settled)
             session, still_owed = await load()
-            if still_owed != owed:
+            if not owed.still(still_owed):
                 raise SessionStatusConflict("The session went on, so nothing was given up.")
         discard = _sandbox_discard.SandboxDiscard(
             session_id=session.id,
@@ -269,7 +275,9 @@ class SessionAbandonmentEntrances:
                 )
             )
         return await self._project_incomplete_recovery_result_for_public_api(
-            _sandbox_discard.with_way_on(result)
+            _sandbox_discard.with_way_on(
+                result, await self._runtime_session_store.load_checkpoint(session.id)
+            )
         )
 
 

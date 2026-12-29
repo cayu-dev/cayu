@@ -19,7 +19,8 @@ def add_discard_sandbox_parser(commands: Any) -> None:
             "be, for example because its container is gone. The files are lost, also when the "
             "sandbox could still have given them back; --recover-first tries that once more. "
             "The sandbox is removed; if its provider doesn't confirm that, the answer names it, "
-            "for you to check there. Who asked and why is kept in the session's history. A "
+            "for you to check there. It also removes the sandbox that a lost worker left "
+            "behind a failed session. Who asked and why is kept in the session's history. A "
             "session that a live worker holds is refused, and so is one with nothing to "
             "discard. It opens the project's application in this process, because the "
             "sandbox is reached through the environment that application registers."
@@ -32,7 +33,8 @@ def add_discard_sandbox_parser(commands: Any) -> None:
         action="store_true",
         help=(
             "First try once more to copy the files back, also when a worker still holds the "
-            "session for that, and give them up only if it fails."
+            "session for that, and give them up only if it fails. If there is no way to try, "
+            "nothing is given up, and the answer says so."
         ),
     )
     parser.add_argument(

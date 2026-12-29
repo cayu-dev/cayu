@@ -10,16 +10,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 
-
-class CopyBackSettled(RuntimeError):
-    """The copy-back was made or given up already, so nothing is to be written."""
+from cayu.environments._copy_back_attempt import CopyBackSettled, asked_of_session
 
 
 class CopyBackGuard:
     """One finalization's check, and whether it found the copy-back settled."""
 
     def __init__(self, check: Callable[[], Awaitable[None]]) -> None:
-        self._check = check
+        self._check = asked_of_session(check)
         self.settled = False
 
     async def require_owed(self) -> None:

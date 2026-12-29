@@ -27,10 +27,13 @@ from cayu.environments._completed_turn_copy_back import (
     completed_turn_copy_back,
     note_workspace_saved,
 )
+from cayu.environments._copy_back_attempt import copy_back_attempt
 from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments._finalization_disposal import finalization_disposal_checkpoint
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
 from cayu.sessions._completion_finalization import (
+    DISCARD_KEY,
+    DISCARDED_TURN_KEY,
     SETTLED_COPY_BACK_CHECKPOINT_KEY,
     marker_bind_id,
     pending_completion_finalization_from_checkpoint,
@@ -79,6 +82,8 @@ class _Observed:
     settled: Any
     interaction_id: str | None
     recovering: bool
+    # The turn whose files a person gave up although no worker had recorded them as owed.
+    discarded_turn: str | None
 
 
 def note_marker_recorded(owner: Any, marker: dict[str, Any]) -> CopyBackClaim | None:
@@ -149,6 +154,12 @@ async def _observe(store: SessionStore, session_id: str) -> _Observed:
         # A marker that is only kept for its task owes no copy: it says how that ended.
         ended = settled_by_ended_marker(marker)
         active = state.get(ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY)
+        # The marker says it while the sandbox is being removed, and the settled record after.
+        discard = (
+            state.get(SETTLED_COPY_BACK_CHECKPOINT_KEY)
+            if marker is None
+            else marker.get(DISCARD_KEY)
+        )
         found.append(
             _Observed(
                 session=session,
@@ -156,6 +167,7 @@ async def _observe(store: SessionStore, session_id: str) -> _Observed:
                 settled=ended or state.get(SETTLED_COPY_BACK_CHECKPOINT_KEY),
                 interaction_id=active.get("interaction_id") if type(active) is dict else None,
                 recovering=_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY in state,
+                discarded_turn=(discard.get(DISCARDED_TURN_KEY) if type(discard) is dict else None),
             )
         )
 
@@ -208,7 +220,11 @@ async def _require_owed(store: SessionStore, session_id: str, owner: Any) -> Non
         elif (
             same_session
             and type(now.settled) is dict
-            and now.settled.get("bind_id") == owner.registered_environment.bind_id
+            and (
+                now.settled.get("bind_id") == owner.registered_environment.bind_id
+                # Only this worker's own bind can be meant: no other of its turn follows.
+                or (now.discarded_turn is not None and now.discarded_turn == binding.interaction_id)
+            )
         ):
             if now.settled.get("copied") is True and mine:
                 # A recovery that finds the copy made may say that the turn is saved.
@@ -307,6 +323,7 @@ def start_apart_from_session(
     context.run(copy_back_guard.set, None)
     context.run(completed_turn_copy_back.set, None)
     context.run(finalization_disposal_checkpoint.set, None)
+    context.run(copy_back_attempt.set, None)
     return asyncio.get_running_loop().create_task(work, name=name, context=context)
 
 

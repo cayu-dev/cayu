@@ -33,6 +33,10 @@ SETTLED_COPY_BACK_CHECKPOINT_KEY = "settled_copy_back"
 COPY_BACK_ENDED_KEY = "copy_back_ended"
 #: Who gave the files up, and why. Only a recovery that finishes the marker may clear it.
 DISCARD_KEY = "discarded"
+#: In a discard, and in the settled record after it: the turn whose files were given up, when
+#: nothing had recorded them as owed. Its worker, which knows its bind by a name that is not
+#: stored, can only recognise the decision by this.
+DISCARDED_TURN_KEY = "interaction_id"
 _MAX_COMPLETION_FINALIZATION_CHECKPOINT_BYTES = 4 * 1024 * 1024
 
 
@@ -125,6 +129,11 @@ def checkpoint_with_settled_copy_back(
         "bind_id": marker_bind_id(marker),
         "copied": copied,
     }
+    discarded = marker.get(DISCARD_KEY)
+    if type(discarded) is dict and discarded.get(DISCARDED_TURN_KEY) is not None:
+        checkpoint[SETTLED_COPY_BACK_CHECKPOINT_KEY][DISCARDED_TURN_KEY] = discarded[
+            DISCARDED_TURN_KEY
+        ]
     return checkpoint
 
 
@@ -174,7 +183,11 @@ def copy_back_given_up(checkpoint: dict[str, Any] | None, marker: dict[str, Any]
     """Whether ``checkpoint`` says that the files ``marker`` names are lost."""
 
     settled = (checkpoint or {}).get(SETTLED_COPY_BACK_CHECKPOINT_KEY)
-    return settled == {"bind_id": marker_bind_id(marker), "copied": False}
+    return (
+        type(settled) is dict
+        and settled.get("bind_id") == marker_bind_id(marker)
+        and settled.get("copied") is False
+    )
 
 
 def fails_its_task(

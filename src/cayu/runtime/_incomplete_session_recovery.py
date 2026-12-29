@@ -2514,6 +2514,7 @@ class IncompleteSessionRecovery:
         # The hooks that a published one still owes; they run only once recovery may write.
         owed_approval_hooks: _OwedApprovalHooks | None = None
         terminal_binding_finalization = None
+        left_behind_marker: dict[str, Any] | None = None
         if session.status in _RECOVERY_RESUMABLE_SESSION_STATUSES:
             terminal_repair = await self.terminal_finalization.repair_required(
                 session=session,
@@ -2594,6 +2595,13 @@ class IncompleteSessionRecovery:
                     )
                 if terminal_binding_finalization is not None:
                     pending_completion_finalization = terminal_binding_finalization.marker()
+                    has_pending_work = True
+            if pending_completion_finalization is None:
+                left_behind_marker = await _sandbox_discard.left_behind_marker(
+                    self._environment_lifecycle, session, checkpoint
+                )
+                if left_behind_marker is not None:
+                    pending_completion_finalization = left_behind_marker
                     has_pending_work = True
             if (
                 owed_terminal_decision is not None
@@ -3471,6 +3479,20 @@ class IncompleteSessionRecovery:
                         session=claim.session,
                         invocation_context=invocation_context,
                         expected=terminal_binding_finalization,
+                    )
+                if left_behind_marker is not None:
+                    given_up = await _sandbox_discard.decide_left_behind(
+                        self._environment_lifecycle, claim.session, left_behind_marker
+                    )
+                    await self._replace_owed_marker(
+                        session=claim.session,
+                        claim_id=claim.claim_id,
+                        marker=None,
+                        replace=lambda current: (
+                            completion_finalization.checkpoint_with_owed_copy_back(
+                                current, given_up
+                            )
+                        ),
                     )
                 external_cleanup = False
                 if execution_to_wait is not None:
@@ -4603,7 +4625,7 @@ class IncompleteSessionRecovery:
         *,
         session: Session,
         claim_id: str,
-        marker: dict[str, Any],
+        marker: dict[str, Any] | None,
         replace: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> None:
         def replaced(
@@ -5123,6 +5145,8 @@ class IncompleteSessionRecovery:
             # Retrying copy-back leaves that continuation untouched.
             if provider_interrupt_payload is not None or (
                 pending_completion_finalization["outcome"] != "interrupted"
+                # Files that were given up conflict with nothing.
+                and completion_finalization.DISCARD_KEY not in pending_completion_finalization
                 and (
                     pending_approval is not None
                     or pending_user_input is not None
