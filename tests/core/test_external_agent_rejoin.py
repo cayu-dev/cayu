@@ -38,6 +38,7 @@ from cayu.external_agents import (
     run_external_agent,
 )
 from cayu.external_agents._kept import Keep, stop_kept_run
+from cayu.external_agents.claude import _MessageTracker
 from cayu.external_agents.recording import ExternalAgentRecorder
 from cayu.sessions import InterruptSessionRequest
 from cayu.sessions.records import SessionStatus
@@ -415,8 +416,9 @@ def test_a_limit_crossed_while_nobody_was_connected_is_reported_however_the_run_
     ends = {"the CLI's error": "in an error", "no result": "without a result"}.get(way, "")
     (kept.root / "work" / "ends").write_text(ends)
     if way == "the deadline":
-        # It waits for a second answer until the keeper stops it.
-        session_id = kept.crash("waiting", 2, seconds=15, cap="1.5 notify=1.75")
+        # Die before step 2 is recorded; the CLI then waits for a second answer until the keeper
+        # stops it at the deadline.
+        session_id = kept.crash("before model.completed", 2, seconds=15, cap="1.5 notify=1.75")
     else:
         (kept.root / "work" / "asks-nothing").touch()
         session_id = kept.crash("model.completed", 1, cap="1.5 notify=1.75")
@@ -587,23 +589,18 @@ def test_a_request_that_waited_for_the_check_that_ends_the_run_gets_no_answer(
     async def scenario() -> None:
         app = support.open_app(kept.root)
         emit, asked = app.emit_event, []
-        check, writes, waits = ExternalAgentRecorder.check_budget, asyncio.Event(), asyncio.Event()
-        run: list[Any] = []  # The run checks by itself before it lets anything ask.
-        requests, steps = 0, await _paid_steps(app, session_id)
+        wait, writes, waits = _MessageTracker.wait_recorded, asyncio.Event(), asyncio.Event()
+        steps = await _paid_steps(app, session_id)
 
         async def authorize(_name: str, arguments: dict[str, Any], _call: str) -> bool:
             asked.append(arguments["n"])
             return True
 
-        async def checks(recorder: ExternalAgentRecorder) -> None:
-            nonlocal requests
-            run.append(asyncio.current_task())
-            requests += run[-1] is not run[0]
-            if run[-1] is not run[0] and requests == 3:
+        async def waits_recorded(tracker: _MessageTracker, target: int, deadline: Any) -> bool:
+            if len(asked) == 2 and not waits.is_set():
                 await writes.wait()
-                assert recorder.usage_lock.locked()
                 waits.set()
-            await check(recorder)
+            return await wait(tracker, target, deadline)
 
         async def last_step(event: Any) -> Any:
             nonlocal steps
@@ -618,7 +615,7 @@ def test_a_request_that_waited_for_the_check_that_ends_the_run_gets_no_answer(
                 raise OSError("The store is away.")
             return await emit(event)
 
-        monkeypatch.setattr(ExternalAgentRecorder, "check_budget", checks)
+        monkeypatch.setattr(_MessageTracker, "wait_recorded", waits_recorded)
         monkeypatch.setattr(app, "emit_event", last_step)
         # Well before the run's own deadline: nothing waits for the answer.
         ends_as = "cleanup failed" if away else "budget cannot admit"

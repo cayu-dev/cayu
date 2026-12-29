@@ -1026,13 +1026,20 @@ async def _run_external_agent(
         assert session is not None
         recorded = recorder
         assert recorded is not None
-        return ExternalAgentContext(
+
+        async def check_budget() -> None:
+            if not recorded.gateway_usage_authoritative:
+                for drain in tuple(ctx._drain_observations):
+                    await drain()
+            await recorded.check_budget()
+
+        ctx = ExternalAgentContext(
             session.id,
             prompt,
             request.execution_deadline,
             output_schema,
             authorize,
-            recorded.check_budget,
+            check_budget,
             recorded.protect_secret,
             lambda value: recorded.redactor.redact_json(value) != value,
             recorded.record_model_usage,
@@ -1040,6 +1047,7 @@ async def _run_external_agent(
             ends_run=recorded.ends_run,
             kept=kept,
         )
+        return ctx
 
     async def come_after(recorder: ExternalAgentRecorder) -> None:
         if not recorder.stored:

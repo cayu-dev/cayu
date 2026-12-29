@@ -15,6 +15,7 @@ from typing import Any, Literal, get_args
 
 from jsonschema import Draft202012Validator
 
+from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
 from cayu.external_agents._cleanup import close_external_guest
 from cayu.external_agents._process_exit import (
     exit_observation,
@@ -45,44 +46,147 @@ class _RawEvent:
     event: dict[str, Any]
 
 
-def _raw_events_client(sdk):
-    """The SDK's client, also yielding each event as the CLI wrote it.
+class _MessageTracker:
+    """Track CLI frames from SDK receipt until the recorder finishes storing them."""
 
-    The SDK's typed messages drop fields, and it skips event types it doesn't know.
-    """
+    def __init__(self) -> None:
+        self.enqueued = 0
+        self.finished = 0
+        self.closed = False
+        self.tracked = False
+        self._changed = asyncio.Event()
 
-    parse_message = import_module("claude_agent_sdk._internal.message_parser").parse_message
+    def _wake(self) -> None:
+        changed, self._changed = self._changed, asyncio.Event()
+        changed.set()
 
-    class Client(sdk.ClaudeSDKClient):
-        async def receive_messages(self):
-            async for event in self._query.receive_messages():
-                # Partial messages are pieces of an `assistant` event that follows. A
-                # secret split across two pieces couldn't be recognized in either.
-                if event.get("type") != "stream_event":
-                    yield _RawEvent(event)
-                message = parse_message(event)
-                if message is not None:
+    def finish_one(self) -> None:
+        self.finished += 1
+        self._wake()
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._wake()
+
+    async def wait_recorded(self, target: int, deadline: ExecutionDeadline) -> bool:
+        while not self.closed and self.finished < target:
+            remaining = deadline.remaining_seconds()
+            if remaining is not None and remaining <= 0:
+                return False
+            changed = self._changed
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=remaining)
+            except TimeoutError:
+                post = deadline.remaining_seconds()
+                if post is not None and post <= 0:
+                    return False
+        return not self.closed
+
+
+class _TrackedSendStream:
+    """Count non-sentinel frames as the SDK enqueues them before direct handoff."""
+
+    def __init__(self, inner: Any, tracker: _MessageTracker) -> None:
+        self._inner = inner
+        self._tracker = tracker
+
+    async def send(self, item: dict[str, Any]) -> None:
+        tracked = item.get("type") not in {"end", "error"}
+        if tracked:
+            self._tracker.enqueued += 1
+        try:
+            await self._inner.send(item)
+        except BaseException:
+            if tracked:
+                self._tracker.enqueued -= 1
+            raise
+
+    def send_nowait(self, item: dict[str, Any]) -> None:
+        self._inner.send_nowait(item)
+        if item.get("type") not in {"end", "error"}:
+            self._tracker.enqueued += 1
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+
+def _tracked_client(sdk: Any, tracker: _MessageTracker, *, raw_events: bool) -> Any:
+    """The SDK's client, tracking every CLI frame until its observations are recorded."""
+
+    base = sdk.ClaudeSDKClient
+    overrides: dict[str, Any] = {}
+
+    def set_attribute(self: Any, name: str, value: Any) -> None:
+        # The SDK assigns the query before starting its reader. By the time
+        # connect returns a send may already be in flight, invisible to both
+        # buffer statistics and any wrapper installed after initialization.
+        if name == "_query" and value is not None:
+            if not isinstance(value._message_send, _TrackedSendStream):
+                value._message_send = _TrackedSendStream(value._message_send, tracker)
+            tracker.tracked = True
+        base.__setattr__(self, name, value)
+
+    overrides["__setattr__"] = set_attribute
+
+    if hasattr(base, "receive_messages"):
+
+        async def receive_messages(self: Any) -> AsyncGenerator[Any]:
+            if getattr(self, "_query", None) is None:
+                async for message in base.receive_messages(self):
                     yield message
+                return
+            parse_message = import_module("claude_agent_sdk._internal.message_parser").parse_message
+            try:
+                while (event := await self._query.receive_frame()) is not None:
+                    if not (
+                        event.get("type") == "system"
+                        and event.get("subtype") == "session_state_changed"
+                        and event.get("sdk_host_only") is True
+                    ):
+                        # Partial messages are pieces of an `assistant` event that follows. A
+                        # secret split across two pieces couldn't be recognized in either.
+                        if raw_events and event.get("type") != "stream_event":
+                            yield _RawEvent(event)
+                        message = parse_message(event)
+                        if message is not None:
+                            yield message
+                    tracker.finish_one()
+            finally:
+                tracker.close()
 
-    return Client
+        overrides["receive_messages"] = receive_messages
+
+    return type("Client", (base,), overrides)
 
 
-async def _owned_messages(client_type, options, prompt):
+async def _owned_messages(
+    client_type: Any, options: Any, prompt: Any, tracker: _MessageTracker
+) -> AsyncGenerator[Any]:
     """Keep SDK task-group ownership and disconnect in one explicitly joined task."""
-    queue = asyncio.Queue(maxsize=1)
+    queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
     accepted = asyncio.Event()
 
     async def receive() -> None:
         process = None
         exited = False
-        async with client_type(options=options) as client:
-            await client.query(prompt)
-            async for message in client.receive_response():
-                await queue.put(message)
-                await accepted.wait()
-                accepted.clear()
-            process = getattr(getattr(client, "_transport", None), "_process", None)
-            exited = await natural_exit(process, synchronous=False)
+        try:
+            async with client_type(options=options) as client:
+                await client.query(prompt)
+                try:
+                    async for message in client.receive_response():
+                        await queue.put(message)
+                        await accepted.wait()
+                        accepted.clear()
+                finally:
+                    tracker.close()
+                process = getattr(getattr(client, "_transport", None), "_process", None)
+                exited = await natural_exit(process, synchronous=False)
+        finally:
+            tracker.close()
         await queue.put(exit_observation(process, exited))
         await accepted.wait()
 
@@ -203,8 +307,21 @@ class ClaudeAgentAdapter:
         except ImportError:
             raise ImportError("Install cayu[claude-agent-sdk] to use ClaudeAgentAdapter.") from None
         decisions: dict[str, tuple[str, dict[str, Any], bool]] = {}
+        tracker = _MessageTracker()
+
+        async def drain_observations() -> None:
+            if not await tracker.wait_recorded(tracker.enqueued, context.execution_deadline):
+                if tracker.closed:
+                    raise ExternalAgentError("External observation stream has closed.")
+                context.execution_deadline.require_admission("external budget check")
+                raise ExecutionDeadlineExceeded(context.execution_deadline, "external budget check")
 
         async def authorize(name: str, arguments: dict[str, Any], call_id: str) -> bool:
+            if not await tracker.wait_recorded(tracker.enqueued, context.execution_deadline):
+                raise asyncio.CancelledError
+            withhold_on_deadline = tracker.tracked or context.ends_run is not None
+            if withhold_on_deadline and context.execution_deadline.expired:
+                raise asyncio.CancelledError
             previous = decisions.get(call_id)
             if previous is not None:
                 if previous[:2] != (name, arguments):
@@ -213,10 +330,16 @@ class ClaudeAgentAdapter:
             try:
                 allowed = await decide(name, arguments, call_id)
             except Exception as error:
-                if context.ends_run is not None and context.ends_run(error):
+                if (
+                    tracker.closed
+                    or (context.ends_run is not None and context.ends_run(error))
+                    or (withhold_on_deadline and context.execution_deadline.expired)
+                ):
                     # The SDK would send the error as the answer, and the CLI goes on with one.
                     raise asyncio.CancelledError from None
                 raise
+            if tracker.closed or (withhold_on_deadline and context.execution_deadline.expired):
+                raise asyncio.CancelledError
             decisions[call_id] = name, dict(arguments), allowed
             return allowed
 
@@ -327,11 +450,14 @@ class ClaudeAgentAdapter:
                     else {"type": "json_schema", "schema": context.output_schema},
                     extra_args={"no-session-persistence": None},
                 )
-                client_type = _raw_events_client(sdk) if self.raw_events else sdk.ClaudeSDKClient
+                client_type = _tracked_client(sdk, tracker, raw_events=self.raw_events)
                 model_reported = self.model is not None
                 sequence = 0
                 raw_sequence = 0
-                async with aclosing(_owned_messages(client_type, options, prompt())) as stream:
+                context._drain_observations.append(drain_observations)
+                async with aclosing(
+                    _owned_messages(client_type, options, prompt(), tracker)
+                ) as stream:
                     async for message in stream:
                         if isinstance(message, _RawEvent):
                             raw_sequence += 1
@@ -536,6 +662,8 @@ class ClaudeAgentAdapter:
                                 },
                                 "final:result",
                             )
+                with suppress(ValueError):
+                    context._drain_observations.remove(drain_observations)
                 ended = True
                 if not answered:
                     raise ExternalAgentError("Claude exited without a result.")
@@ -549,4 +677,6 @@ class ClaudeAgentAdapter:
                     raise
                 raise error from None
             finally:
+                with suppress(ValueError):
+                    context._drain_observations.remove(drain_observations)
                 await close_external_guest(launch.close)
