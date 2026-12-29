@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from itertools import takewhile
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +28,8 @@ from cayu.sessions.records import Session
 from cayu.vaults import SecretRedactor
 
 if TYPE_CHECKING:
+    from cayu.runtime._session_finalization import SessionFinalization
+    from cayu.runtime.execution_profiles import ExecutionProfileIdentity
     from cayu.sessions.store import SessionStore
 
 
@@ -163,6 +166,59 @@ class ToolRoundPolicyRun:
                 payload=payload,
             )
         )
+
+    async def apply_before_tool_round(
+        self,
+        session: Session,
+        tool_calls: list[runtime_records.ToolCallRequest],
+        messages: list[Message],
+        *,
+        assistant_message: Message | None,
+        step: int,
+        max_steps: int | None,
+        identity: ToolRoundIdentity,
+        environment_name: str | None,
+        finalization: SessionFinalization,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        execution_profile: ExecutionProfileIdentity | None,
+        projection_cursor: int,
+    ) -> AsyncGenerator[Event, None]:
+        """Ask ``before_tool_round`` policies and close the round when one decides it."""
+
+        from cayu.runtime._tool_round_executor import ToolRoundFinishCutoffRequest
+
+        async for event in self.before_tool_round(
+            session,
+            tool_calls,
+            messages,
+            end=len(messages) - (messages[-1] is assistant_message),
+            step=step,
+            max_steps=max_steps,
+            identity=identity,
+            environment_name=environment_name,
+        ):
+            yield event
+        if self.closure is None:
+            return
+        # None of the round's calls ran: close them as a limit does.
+        closing = finalization.close_tool_round_at_finish_cutoff(
+            ToolRoundFinishCutoffRequest(
+                decision=self.closure,
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                messages=messages,
+                tool_calls=tool_calls,
+                completed_tool_outcomes=[],
+                tool_round_identity=identity,
+                execution_profile=execution_profile,
+                projection_cursor=projection_cursor,
+            )
+        )
+        async with aclosing(closing) as closing_events:
+            async for event in closing_events:
+                yield event
 
     def _remember(self, tool_calls: list[runtime_records.ToolCallRequest]) -> None:
         """Add this response's calls, after forgetting a row that it doesn't continue.

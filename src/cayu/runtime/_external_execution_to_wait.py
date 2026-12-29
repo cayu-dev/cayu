@@ -14,6 +14,10 @@ from cayu.runtime._external_wait_execution_scope import execution_preparation_sc
 from cayu.runtime._external_wait_observation import external_wait_tracker
 from cayu.runtime._external_wait_receiver import ExternalWaitLatchReceiver
 from cayu.runtime._session_continuation_owner import LATCH_FAMILY, SessionContinuationOwner
+from cayu.runtime._session_run.closed_round_stop import (
+    TURN_LIMITS as _TURN_LIMITS,
+)
+from cayu.runtime._session_run.closed_round_stop import detect_closed_tool_round_stop
 from cayu.runtime.stop_policy import StopLimit
 from cayu.sessions._external_wait_records import external_continuation_intent, external_wait_owner
 from cayu.sessions.external_waits import (
@@ -27,18 +31,6 @@ from cayu.sessions.records import SessionStatus
 
 if TYPE_CHECKING:
     from cayu.runtime._model_completion_contracts import ModelCompletionRecoveryContext
-
-#: The limits on a turn that only grow nearer. A budget can be raised or start a new period.
-_TURN_LIMITS = frozenset(
-    {
-        StopLimit.INPUT_TOKENS,
-        StopLimit.OUTPUT_TOKENS,
-        StopLimit.TOTAL_TOKENS,
-        StopLimit.TOOL_CALLS,
-        StopLimit.MODEL_STEPS,
-        StopLimit.ELAPSED_SECONDS,
-    }
-)
 
 
 class TaskTurnNotFinished(ExternalWaitUnavailable):
@@ -290,20 +282,37 @@ class _ExternalExecutionToWait:
             return None
         pointer = model_step_publication_from_checkpoint(checkpoint)
         pending = pending_tool_round_from_checkpoint(checkpoint)
+        completion = None
         if (
             pointer is None
             or pointer.classification["type"] in _NON_TURN_CLASSIFICATIONS
             or not self._at_published_step(pointer, pending, cursor)
-            # The session keeps the last step of an earlier turn until this one has its own.
-            or (
-                (unpublished is None or pointer.stage_id != unpublished.stage_id)
-                and await self._latest(
-                    session, event_id=pointer.completion_event_id, interaction_id=interaction_id
-                )
-                is None
-            )
         ):
             raise ExternalWaitUnavailable("The turn ended before it had a result to recover.")
+        if unpublished is None or pointer.stage_id != unpublished.stage_id:
+            # The session keeps the last step of an earlier turn until this one has its own.
+            completion = await self._latest(
+                session, event_id=pointer.completion_event_id, interaction_id=interaction_id
+            )
+            if completion is None:
+                raise ExternalWaitUnavailable("The turn ended before it had a result to recover.")
+        if (
+            pointer.tool_round_id is not None
+            and pending is None
+            and unpublished is None
+            and completion is not None
+        ):
+            closed_stop = await detect_closed_tool_round_stop(
+                self._invocation_store,
+                session_id=session.id,
+                interaction_id=interaction_id,
+                pointer=pointer,
+                completion_sequence=completion.sequence,
+            )
+            if closed_stop is not None:
+                if closed_stop.kind == "limit":
+                    raise ExternalWaitUnavailable("The turn reached a limit of its own.")
+                raise ExternalWaitUnavailable("A loop policy ended the turn before its tool round.")
         stage = await self._invocation_store.load_model_completion_stage(
             session.id, pointer.stage_id
         )

@@ -428,6 +428,7 @@ from cayu.runtime._session_run.before_tool_round import ToolRoundPolicyRun
 from cayu.runtime._session_run.checkpoint_replacement import (
     _replace_checkpoint_preserving_runtime_state,
 )
+from cayu.runtime._session_run.closed_round_stop import closed_tool_round_stop_stream
 from cayu.runtime._session_run.fork_profile import (
     _FORK_INITIAL_PROFILE_POLICY_ID,
     _fork_initial_profile_actor,
@@ -480,7 +481,6 @@ from cayu.runtime._tool_invocation.admission import ToolApprovalRequired
 from cayu.runtime._tool_round_executor import (
     SessionWakeScheduled,
     ToolRoundExecutor,
-    ToolRoundFinishCutoffRequest,
     UserInputRequired,
 )
 from cayu.runtime._work_attempt_session_mutation import (
@@ -6687,19 +6687,12 @@ class SessionEngine(BeforeStopPolicies):
             finally:
                 await close_undecided_outcome(decided_outcome)
 
-        async def park_whole_turn_completion() -> AsyncIterator[Event]:
-            # Successful structured/final-tool outcomes are whole-turn boundaries,
-            # just like before-stop COMPLETE, for an external or a participant wait
-            # alike. Park before terminalizing the writer.
+        async def publish_stop_interruption(
+            decision: BeforeStopDecision,
+        ) -> AsyncGenerator[Event, None]:
             nonlocal decided_outcome
-            assert execution_to_wait is not None
-            await execution_to_wait.park(invocation_context)
             decided_outcome = self._session_outcomes.publish_stop_interruption(
-                outcome_context(),
-                BeforeStopDecision(
-                    action=BeforeStopAction.INTERRUPT,
-                    reason="Explicit continuation wait reached a whole-turn boundary.",
-                ),
+                outcome_context(), decision
             )
             try:
                 async for event in decided_outcome:
@@ -6707,6 +6700,20 @@ class SessionEngine(BeforeStopPolicies):
                 decided_outcome_published()
             finally:
                 await close_undecided_outcome(decided_outcome)
+
+        async def park_whole_turn_completion() -> AsyncIterator[Event]:
+            # Successful structured/final-tool outcomes are whole-turn boundaries,
+            # just like before-stop COMPLETE, for an external or a participant wait
+            # alike. Park before terminalizing the writer.
+            assert execution_to_wait is not None
+            await execution_to_wait.park(invocation_context)
+            decision = BeforeStopDecision(
+                action=BeforeStopAction.INTERRUPT,
+                reason="Explicit continuation wait reached a whole-turn boundary.",
+            )
+            async with contextlib.aclosing(publish_stop_interruption(decision)) as outcome_events:
+                async for event in outcome_events:
+                    yield event
 
         async def finalize_abandoned_run(deadline_expired: bool, **evidence: Any) -> Event | None:
             """Interrupt an abandoned run and, after a deadline, fail its task.
@@ -6927,19 +6934,13 @@ class SessionEngine(BeforeStopPolicies):
                     # The native park already accepted the entire turn, including
                     # stop policies. Finish its interrupted publication/cleanup;
                     # do not reevaluate policies or dispatch another model step.
-                    decided_outcome = self._session_outcomes.publish_stop_interruption(
-                        outcome_context(),
-                        BeforeStopDecision(
-                            action=BeforeStopAction.INTERRUPT,
-                            reason="Explicit continuation wait reached a whole-turn boundary.",
-                        ),
+                    parked = BeforeStopDecision(
+                        action=BeforeStopAction.INTERRUPT,
+                        reason="Explicit continuation wait reached a whole-turn boundary.",
                     )
-                    try:
-                        async for event in decided_outcome:
+                    async with contextlib.aclosing(publish_stop_interruption(parked)) as events:
+                        async for event in events:
                             yield event
-                        decided_outcome_published()
-                    finally:
-                        await close_undecided_outcome(decided_outcome)
                     return
             effective_deadline(
                 current_execution_deadline(), outcome_state.session.execution_deadline
@@ -7702,6 +7703,23 @@ class SessionEngine(BeforeStopPolicies):
                 async for event in finish_interruption(pending=pending):
                     yield event
                 return
+            if recovered_assistant_step is None and not messages_to_append:
+                closed_stop_stream = await closed_tool_round_stop_stream(
+                    self.session_store,
+                    session=outcome_state.session,
+                    interaction_id=invocation_context.binding.interaction_id,
+                    agent_name=registered_agent.spec.name,
+                    environment_name=environment_name,
+                    boundary=model_boundary,
+                    active_run=active_run,
+                    publish_limit_interruption=publish_limit_interruption,
+                    publish_stop_interruption=publish_stop_interruption,
+                )
+                if closed_stop_stream is not None:
+                    async with contextlib.aclosing(closed_stop_stream) as outcome_events:
+                        async for event in outcome_events:
+                            yield event
+                    return
             skip_model_steps = False
             if (
                 (
@@ -9033,15 +9051,11 @@ class SessionEngine(BeforeStopPolicies):
                             del continuation_transform
                             continue
                         if before_stop_decision.action == BeforeStopAction.INTERRUPT:
-                            decided_outcome = self._session_outcomes.publish_stop_interruption(
-                                outcome_context(), before_stop_decision
-                            )
-                            try:
-                                async for event in decided_outcome:
+                            async with contextlib.aclosing(
+                                publish_stop_interruption(before_stop_decision)
+                            ) as outcome_events:
+                                async for event in outcome_events:
                                     yield event
-                                decided_outcome_published()
-                            finally:
-                                await close_undecided_outcome(decided_outcome)
                             return
                         if before_stop_decision.action == BeforeStopAction.FAIL:
                             raise RuntimeError(
@@ -9116,37 +9130,26 @@ class SessionEngine(BeforeStopPolicies):
                 if tool_round_identity is None:
                     raise RuntimeError("Ordinary tool calls require a tool-round identity.")
                 if tool_round_policies.policies:
-                    async for event in tool_round_policies.before_tool_round(
+                    policy_stream = tool_round_policies.apply_before_tool_round(
                         outcome_state.session,
                         tool_calls,
                         messages,
-                        end=len(messages) - (messages[-1] is assistant_message),
+                        assistant_message=assistant_message,
                         step=step,
                         max_steps=max_steps,
                         identity=tool_round_identity,
                         environment_name=environment_name,
-                    ):
-                        yield event
+                        finalization=self._session_finalization,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        execution_profile=execution_profile,
+                        projection_cursor=model_projection_cursor,
+                    )
+                    async with contextlib.aclosing(policy_stream) as policy_events:
+                        async for event in policy_events:
+                            yield event
                     policy_closure = tool_round_policies.closure
                     if policy_closure is not None:
-                        # None of the round's calls ran: close them as a limit does.
-                        closing = self._session_finalization.close_tool_round_at_finish_cutoff(
-                            ToolRoundFinishCutoffRequest(
-                                decision=policy_closure,
-                                session=outcome_state.session,
-                                registered_agent=registered_agent,
-                                registered_environment=registered_environment,
-                                messages=messages,
-                                tool_calls=tool_calls,
-                                completed_tool_outcomes=[],
-                                tool_round_identity=tool_round_identity,
-                                execution_profile=execution_profile,
-                                projection_cursor=model_projection_cursor,
-                            )
-                        )
-                        async with contextlib.aclosing(closing) as closing_events:
-                            async for event in closing_events:
-                                yield event
                         close_new_pending_round_on_interrupt = False
                         if tool_round_policies.failure is not None:
                             raise tool_round_policies.failure
@@ -9155,18 +9158,14 @@ class SessionEngine(BeforeStopPolicies):
                                 outcome_state.session
                             )
                             continue
-                        decided_outcome = self._session_outcomes.publish_stop_interruption(
-                            outcome_context(),
-                            BeforeStopDecision.interrupt(
-                                policy_closure.reason, metadata=policy_closure.metadata
-                            ),
+                        decision = BeforeStopDecision.interrupt(
+                            policy_closure.reason, metadata=policy_closure.metadata
                         )
-                        try:
-                            async for event in decided_outcome:
+                        async with contextlib.aclosing(
+                            publish_stop_interruption(decision)
+                        ) as outcome_events:
+                            async for event in outcome_events:
                                 yield event
-                            decided_outcome_published()
-                        finally:
-                            await close_undecided_outcome(decided_outcome)
                         return
                 # The round may yield interruption evidence after cancellation.
                 # Observe its close before session cleanup releases the run fence;
