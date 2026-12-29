@@ -326,6 +326,54 @@ async def test_leftovers_of_a_live_copy(
         assert (await store.list_revisions()).revision_ids == ()
 
 
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("refusal", ["sealed", "writable_again", "permanent"])
+def test_cleanup_checks_the_parent_when_removal_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: bool, refusal: str
+) -> None:
+    entry = tmp_path / "leftover"
+    entry.mkdir()
+    child = entry / "child"
+    if directory:
+        child.mkdir()
+    else:
+        child.write_text("data")
+
+    operation = "rmdir" if directory else "unlink"
+    remove = getattr(os, operation)
+    attempts = 0
+
+    def refuse(name: str, *, dir_fd: int) -> None:
+        nonlocal attempts
+        if name == child.name:
+            attempts += 1
+            if refusal == "permanent" or attempts == 1:
+                if refusal != "permanent":
+                    os.fchmod(dir_fd, 0o555)
+                    if refusal == "writable_again":
+                        # Another cleaner got here before the mode check.
+                        os.fchmod(dir_fd, 0o700)
+                raise PermissionError(errno.EACCES, "synthetic refusal", name)
+        remove(name, dir_fd=dir_fd)
+
+    descriptor = os.open(tmp_path, os.O_RDONLY)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, operation, refuse)
+            if refusal == "permanent":
+                with pytest.raises(PermissionError, match="synthetic refusal"):
+                    revision_store._removed(descriptor, entry.name)
+            else:
+                assert revision_store._removed(descriptor, entry.name) == (
+                    refusal == "writable_again"
+                )
+        assert attempts == (1 if refusal == "sealed" else 2)
+        assert child.exists() == (refusal != "writable_again")
+        assert revision_store._removed(descriptor, entry.name)
+    finally:
+        os.close(descriptor)
+
+
 @_async_test
 async def test_a_copy_in_use_is_named(
     store: LocalRevisionStore, folder: Path, monkeypatch: pytest.MonkeyPatch

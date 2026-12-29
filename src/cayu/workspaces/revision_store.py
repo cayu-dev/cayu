@@ -927,7 +927,7 @@ def _removed(folder: int, name: str) -> bool:
     return True
 
 
-def _remove(folder: int, name: str) -> None:
+def _remove(folder: int, name: str, *, nested: bool = False) -> None:
     """Delete one entry and all below it. Another process may be deleting it too.
 
     What can't be deleted stays, with the folders above it, and doesn't stop the rest.
@@ -937,9 +937,25 @@ def _remove(folder: int, name: str) -> None:
     info = _lstat(folder, name)
     if info is None:
         return
+
+    def remove_name() -> None:
+        remove = os.rmdir if stat.S_ISDIR(info.st_mode) else os.unlink
+        try:
+            remove(name, dir_fd=folder)
+        except PermissionError:
+            if not nested:
+                raise
+            # We made this parent writable. A writer that lost its lock
+            # can seal it again. Check before visiting any more siblings.
+            if not os.fstat(folder).st_mode & 0o200:
+                raise _EntryChanged(f"{name!r} is still being written") from None
+            # Another cleaner may already have made it writable again.
+            # A lasting permission error still propagates.
+            remove(name, dir_fd=folder)
+
     with suppress(FileNotFoundError):
         if not stat.S_ISDIR(info.st_mode):
-            os.unlink(name, dir_fd=folder)
+            remove_name()
             return
         failed: OSError | _EntryChanged | None = None
         others = 0
@@ -948,20 +964,17 @@ def _remove(folder: int, name: str) -> None:
             os.fchmod(descriptor, 0o700)
             for child in os.listdir(descriptor):
                 try:
-                    _remove(descriptor, child)
+                    _remove(descriptor, child, nested=True)
                 except (OSError, _EntryChanged) as error:
                     others += failed is not None
                     failed = failed or error
-            if isinstance(failed, PermissionError) and not os.fstat(descriptor).st_mode & 0o200:
-                # An owner that lost its lock finished this folder: it is read-only again.
-                raise _EntryChanged(f"{name!r} is still being written") from None
         finally:
             os.close(descriptor)
         if failed is not None:
             if others:
                 failed.add_note(f"{others} more in {name!r} couldn't be deleted either.")
             raise failed
-        os.rmdir(name, dir_fd=folder)
+        remove_name()
 
 
 def _make_folders(path: Path) -> None:
