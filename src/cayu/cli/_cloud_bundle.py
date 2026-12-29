@@ -104,6 +104,7 @@ def add_bundle_parser(commands: argparse._SubParsersAction[Any]) -> None:
         metavar="FILE",
         help="The .tar.gz to write, which must not exist yet.",
     )
+    bundle.set_defaults(_cloud_output_is_new=True)
     bundle.add_argument(
         "--revision",
         metavar="COMMIT",

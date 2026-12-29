@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -78,6 +79,27 @@ def cloud_login_files(context: Path | None) -> list[tuple[str, Path]]:
         # No valid context is selected; signing in reports that.
         pass
     return files
+
+
+def refuse_cloud_login_output(arguments: argparse.Namespace) -> None:
+    """Refuse a `cayu cloud` command whose `--output` is a file it signs in with, before it
+    does anything. A command that only ever makes a new file says so with
+    ``_cloud_output_is_new`` and isn't looked at: `bundle` works without a login."""
+
+    output = getattr(arguments, "output", None)
+    if output is None or getattr(arguments, "_cloud_output_is_new", False):
+        return
+    from cayu.cli.cloud import CloudCommandError
+
+    # As the command opens it: of these, only `console` expands a leading `~`.
+    written = Path(output).expanduser() if arguments.command == "console" else Path(output)
+    files = cloud_login_files(getattr(arguments, "context", None))
+    key_file = getattr(arguments, "api_key_file", None)
+    if key_file is not None:
+        files.append(("the Cloud API key file", Path(key_file).expanduser()))
+    for name, path in files:
+        if same_file(written, path):
+            raise CloudCommandError("invalid_input", f"--output and {name} name the same file.")
 
 
 def _rereadable(path: Path) -> bool:
