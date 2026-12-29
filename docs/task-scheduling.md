@@ -288,14 +288,16 @@ settings, and Cayu keeps its occurrences:
 - `misfire_policy` says what happens to occurrences missed while nothing published
   or ran them. `SKIP` (the default) goes on with the next future occurrence, and an
   occurrence that a worker first picks up more than `misfire_grace_seconds` (60)
-  late completes with `{"series_skipped": true}` without running the handler. `FIRE_ONCE` runs
+  late is cancelled with `error["code"] == "series_skipped"` (`SERIES_SKIPPED_CODE`)
+  and no result without running the handler. `FIRE_ONCE` runs
   one occurrence for the whole gap: the one already queued, however late a worker picks it
   up, stands for every occurrence due by then, and the next one is still ahead. For a
   series the task store keeps, the latest occurrence that comes due while a run goes on
   runs once after it. For one the application keeps, the next occurrence is already queued
   before the handler runs; picked up late, it stands in turn for every one due by then.
-- To pause, have `series_for` return `None`: the queued occurrence completes with
-  `{"series_paused": true}` without running the handler, and nothing more is
+- To pause, have `series_for` return `None`: the queued occurrence is cancelled with
+  `error["code"] == "series_paused"` (`SERIES_PAUSED_CODE`) and no result without
+  running the handler, and nothing more is
   published. To cancel it at once instead, use `cancel_scheduled_task` on it. To
   resume, call `publish_next_occurrence(task_store, series, after=now)`; it steps
   over a future occurrence that was cancelled and queues the one after it.
@@ -312,8 +314,8 @@ settings, and Cayu keeps its occurrences:
   admitted the occurrence, so all of them queue the same one, and an attempt that
   follows one lost before it published still publishes. An occurrence is skipped on
   every attempt when it was first admitted late and runs on every attempt when it
-  was admitted on time. A paused or skipped one settles as a succeeded attempt with
-  the same result. The policy can't set `max_elapsed_seconds`, because an
+  was admitted on time. A paused or skipped one settles as a cancelled attempt with
+  the same error. The policy can't set `max_elapsed_seconds`, because an
   occurrence is queued before it is due.
 - A local time that a daylight-saving change skips doesn't occur that day, and one
   it repeats occurs once. `next_occurrence` and `last_occurrence` compute times
@@ -352,7 +354,8 @@ await run_task_worker(
   needs to run between the two, so a crash can't leave the series without its next
   occurrence. An older occurrence that ends later doesn't queue anything.
 - Without `series_for`, `series_task_handler` reads the stored series: an occurrence
-  of a paused or deleted series completes as `series_paused`, and the wrapper
+  of a paused or deleted series is cancelled with `error["code"] == "series_paused"`,
+  and the wrapper
   publishes nothing itself.
 - With `series_for` on a series the store keeps (for example one that reads the stored
   series and adds a pause setting of its own), the wrapper publishes nothing either: the

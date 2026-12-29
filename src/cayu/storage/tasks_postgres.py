@@ -3400,7 +3400,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                             str(status),
                             None if request.result is None else pg_support._dumps(request.result),
                             None if request.error is None else pg_support._dumps(request.error),
-                            now,
+                            None if status is TaskStatus.CANCELLED else now,
                             now,
                             now,
                             request.task_id,
@@ -3570,7 +3570,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                             str(terminal_status),
                             None if request.result is None else pg_support._dumps(request.result),
                             None if request.error is None else pg_support._dumps(request.error),
-                            now,
+                            None if terminal_status is TaskStatus.CANCELLED else now,
                             now,
                             now,
                             request.task_id,
@@ -6734,7 +6734,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     "status_payload": None,
                     "result": result,
                     "error": error,
-                    "started_at": task.started_at or now,
+                    "started_at": (
+                        task.started_at
+                        if status is TaskStatus.CANCELLED
+                        else (task.started_at or now)
+                    ),
                     "completed_at": now,
                     "updated_at": now,
                     "interrupted_handoff_id": None,

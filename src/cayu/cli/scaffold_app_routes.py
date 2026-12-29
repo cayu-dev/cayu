@@ -1278,6 +1278,7 @@ from cayu.tasks import (
     TaskStore,
     task_occurrence,
 )
+from cayu.tasks.series import SERIES_PAUSED_CODE, SERIES_SKIPPED_CODE
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
@@ -1302,7 +1303,7 @@ _ENDED = {
 
 # How an occurrence ended. `skipped`: it started past its grace in a series that skips late
 # occurrences, or a dependency was skipped; `not_run`: its series was paused or deleted
-# before it ran (`series_task_handler` completes it without running the work).
+# before it ran (`series_task_handler` cancels it without running the work).
 Outcome = Literal["completed", "failed", "cancelled", "skipped", "not_run"]
 
 
@@ -1474,17 +1475,22 @@ async def _occurrence(store: TaskStore, first: Task) -> Occurrence | None:
 def _outcome(task: Task) -> Outcome | None:
     if task.status not in _ENDED:
         return None
-    result = task.result or {}
-    if result.get("series_paused") is True:
-        return "not_run"
-    if (
-        result.get("series_skipped") is True
-        or task.status is TaskStatus.DEPENDENCY_SKIPPED
-    ):
+    if task.status is TaskStatus.CANCELLED:
+        code = (task.error or {}).get("code")
+        if code == SERIES_PAUSED_CODE:
+            return "not_run"
+        if code == SERIES_SKIPPED_CODE:
+            return "skipped"
+        return "cancelled"
+    if task.status is TaskStatus.DEPENDENCY_SKIPPED:
         return "skipped"
     if task.status is TaskStatus.COMPLETED:
+        if task.result == {"series_paused": True}:
+            return "not_run"
+        if task.result == {"series_skipped": True}:
+            return "skipped"
         return "completed"
-    return "failed" if task.status is TaskStatus.FAILED else "cancelled"
+    return "failed"
 
 
 def router(app: CayuApp, *, person: PersonDependency) -> APIRouter:

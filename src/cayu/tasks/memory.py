@@ -5654,7 +5654,9 @@ class InMemoryTaskStore(TaskStore):
                 "worker_id": None,
                 "lease_expires_at": None,
                 "interrupted_handoff_id": None,
-                "started_at": task.started_at or now,
+                "started_at": (
+                    task.started_at if status is TaskStatus.CANCELLED else (task.started_at or now)
+                ),
                 "completed_at": now,
                 "updated_at": now,
                 "retry_series": None,

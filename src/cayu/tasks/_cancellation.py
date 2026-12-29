@@ -554,7 +554,7 @@ def _reconciled_task_cancellation(
             "worker_id": None,
             "lease_expires_at": None,
             "interrupted_handoff_id": None,
-            "started_at": task.started_at or committed_at,
+            "started_at": task.started_at,
             "completed_at": committed_at,
             "updated_at": committed_at,
         },

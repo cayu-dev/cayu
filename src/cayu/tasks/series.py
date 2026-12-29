@@ -58,6 +58,10 @@ SERIES_METADATA_KEY = "cayu_series"
 #: finds a series' occurrences. Metadata, not a label: a task's labels are the labels it
 #: runs as, which decide what it may read and who may see it.
 SERIES_ID_METADATA_KEY = "cayu_series_id"
+#: ``error["code"]`` on a cancelled occurrence skipped because a worker first picked it up late.
+SERIES_SKIPPED_CODE = "series_skipped"
+#: ``error["code"]`` on a cancelled occurrence whose series was paused or deleted.
+SERIES_PAUSED_CODE = "series_paused"
 # How far a cron search looks before deciding an expression never matches again.
 _CRON_SEARCH_DAYS = 366 * 8
 # How many cancelled future occurrences publication steps over before giving up.
@@ -734,29 +738,44 @@ def series_task_handler(
     one it published under the old definition is cancelled only if nothing has started
     it and the new timetable doesn't run its time; one already due runs.
     Either way, an occurrence of a paused or deleted series
-    (``series_for`` returns ``None``) is completed with ``{"series_paused": true}``
+    (``series_for`` returns ``None``) is cancelled with
+    ``error={"code": SERIES_PAUSED_CODE, "message": ...}`` and no result
     without running ``handler``, and one first admitted more than
-    ``misfire_grace_seconds`` late in a ``SKIP`` series with ``{"series_skipped":
-    true}``, on every attempt; one admitted on time runs, however late a restart or
-    retry of it starts. An occurrence of a series with a ``retry_policy`` is settled
-    with a succeeded ``TaskRetryAttemptReport`` carrying that result, and ``handler``
-    returns its own report as for any retry-series task. Tasks that aren't series
+    ``misfire_grace_seconds`` late in a ``SKIP`` series is cancelled with
+    ``error={"code": SERIES_SKIPPED_CODE, "message": ...}``, on every attempt;
+    one admitted on time runs, however late a restart or retry of it starts. An
+    occurrence of a series with a ``retry_policy`` is settled with a cancelled
+    ``TaskRetryAttemptReport`` carrying that error, and ``handler`` returns its
+    own report as for any retry-series task. Tasks that aren't series
     occurrences go to ``handler`` unchanged.
     """
 
+    from cayu.tasks._cancellation import _task_cancellation_terminalization_request
+    from cayu.tasks._terminalization import _terminalize_claimed_task
     from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetryAttemptReport
-    from cayu.tasks.worker import complete_managed_task
 
-    async def settle(task: Task, worker_id: str, outcome: str) -> Any:
-        result = {outcome: True}
-        if task.retry_series is None:
-            await complete_managed_task(task_store, task, worker_id, result)
-            return None
-        return TaskRetryAttemptReport(
-            idempotency_key=f"{outcome}:{task.id}",
-            disposition=TaskRetryAttemptDisposition.SUCCEEDED,
-            result=result,
+    async def settle(task: Task, worker_id: str, code: str, message: str) -> Any:
+        error = {"code": code, "message": message}
+        if task.retry_series is not None:
+            return TaskRetryAttemptReport(
+                idempotency_key=f"{code}:{task.id}",
+                disposition=TaskRetryAttemptDisposition.CANCELLED,
+                error=error,
+            )
+        requested = await task_store.request_claimed_task_cancellation(
+            task.id,
+            worker_id,
+            claim_generation=task.claim_generation,
+            error=error,
         )
+        cancellation = _task_cancellation_terminalization_request(
+            requested,
+            worker_id=worker_id,
+            claim_generation=task.claim_generation,
+        )
+        if cancellation is not None:
+            await _terminalize_claimed_task(task_store, cancellation)
+        return None
 
     async def run(app: CayuApp, task: Task, worker_id: str) -> Any:
         occurrence = task_occurrence(task)
@@ -770,7 +789,12 @@ def series_task_handler(
             if inspect.isawaitable(found):
                 found = await found
         if found is None:
-            return await settle(task, worker_id, "series_paused")
+            return await settle(
+                task,
+                worker_id,
+                SERIES_PAUSED_CODE,
+                "The task series was paused or deleted before this occurrence ran.",
+            )
         if not isinstance(found, TaskSeries):
             raise TypeError("series_for must return a TaskSeries or None.")
         series = found
@@ -791,7 +815,12 @@ def series_task_handler(
             )
         late = (admitted - occurrence[1]).total_seconds() > series.misfire_grace_seconds
         if late and series.misfire_policy is TaskMisfirePolicy.SKIP:
-            return await settle(task, worker_id, "series_skipped")
+            return await settle(
+                task,
+                worker_id,
+                SERIES_SKIPPED_CODE,
+                "This occurrence was first picked up after the series misfire grace period.",
+            )
         try:
             return await handler(app, task, worker_id)
         finally:
@@ -806,6 +835,8 @@ def series_task_handler(
 __all__ = [
     "SERIES_ID_METADATA_KEY",
     "SERIES_METADATA_KEY",
+    "SERIES_PAUSED_CODE",
+    "SERIES_SKIPPED_CODE",
     "TaskRecurrence",
     "TaskSeries",
     "TaskSeriesReconciliation",

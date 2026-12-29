@@ -693,10 +693,12 @@ The `query` keeps this worker to its own task type; without one it claims any
 task in the store. The transaction that ends an occurrence (completed, failed or
 cancelled) queues the next one. An occurrence whose worker died stays claimed
 until abandoned-task recovery settles it, and the series waits for that; see
-`cayu guide lost-worker`. `series_task_handler` completes an occurrence of a
-paused or deleted series without running the handler. With
+`cayu guide lost-worker`. `series_task_handler` cancels an occurrence of a
+paused or deleted series (`error["code"] == "series_paused"`) without running
+the handler. With
 `misfire_policy=SKIP` (the default), an occurrence a worker first picks up more
-than `misfire_grace_seconds` late completes without running it. `FIRE_ONCE` runs
+than `misfire_grace_seconds` late is cancelled (`error["code"] == "series_skipped"`)
+without running it. `FIRE_ONCE` runs
 once for the whole gap: an occurrence already queued runs however late it is and
 stands for every one due by the time a worker picks it up. Of those that come due
 while it runs, the latest runs after it.

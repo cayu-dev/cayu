@@ -27,6 +27,7 @@ from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task, TaskRetryPolicy, TaskStatus
 from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetryAttemptReport
 from cayu.tasks.scheduling import TaskMisfirePolicy
+from cayu.tasks.series import SERIES_PAUSED_CODE, SERIES_SKIPPED_CODE
 from cayu.tasks.store import TaskStore
 from cayu.tasks.worker import complete_managed_task, run_task_worker
 
@@ -210,7 +211,7 @@ def test_the_handler_wrapper_publishes_the_next_occurrence_first_and_honours_pau
         upcoming = await store.load_task(second_id)
         assert upcoming is not None and upcoming.status is TaskStatus.PENDING
 
-        # A paused series completes its queued occurrence without running it,
+        # A paused series cancels its queued occurrence without running it,
         # and publishes nothing more.
         paused.add("digest")
         clock["now"] = now + timedelta(hours=1)
@@ -218,7 +219,9 @@ def test_the_handler_wrapper_publishes_the_next_occurrence_first_and_honours_pau
         assert second is not None and second.id == second_id
         await wrapped(app, second, "worker")
         done = await store.load_task(second_id)
-        assert done is not None and done.result == {"series_paused": True}
+        assert done is not None and done.status is TaskStatus.CANCELLED
+        assert done.result is None
+        assert done.error is not None and done.error["code"] == SERIES_PAUSED_CODE
         assert ran == [first.id]
         assert len(await store.list_tasks(TaskQuery(type="digest"))) == 2
 
@@ -257,7 +260,9 @@ def test_a_late_occurrence_of_a_skip_series_is_skipped_but_the_series_goes_on() 
         )
         assert ran == []
         skipped = await store.load_task(claimed.id)
-        assert skipped is not None and skipped.result == {"series_skipped": True}
+        assert skipped is not None and skipped.status is TaskStatus.CANCELLED
+        assert skipped.result is None
+        assert skipped.error is not None and skipped.error["code"] == SERIES_SKIPPED_CODE
         pending = await store.list_tasks(TaskQuery(type="late", status=TaskStatus.PENDING))
         assert [task.available_at for task in pending] == [start + timedelta(hours=3)]
         await app.aclose()
@@ -336,7 +341,7 @@ def test_a_series_retry_policy_retries_a_failed_occurrence() -> None:
             "report", start + timedelta(hours=1)
         )
 
-        # A paused series settles its retrying occurrence as a succeeded attempt.
+        # A paused series settles its retrying occurrence as a cancelled attempt.
         paused = series.model_copy(update={"series_id": "paused-report"})
         await publish_next_occurrence(store, paused)
         await run_task_worker(
@@ -349,8 +354,9 @@ def test_a_series_retry_policy_retries_a_failed_occurrence() -> None:
             recover_interrupted_handoffs=False,
         )
         done = await store.load_task(occurrence_task_id("paused-report", start))
-        assert done is not None and done.status is TaskStatus.COMPLETED
-        assert done.result == {"series_paused": True}
+        assert done is not None and done.status is TaskStatus.CANCELLED
+        assert done.result is None
+        assert done.error is not None and done.error["code"] == SERIES_PAUSED_CODE
         await app.aclose()
 
     asyncio.run(scenario())
@@ -552,7 +558,9 @@ def test_an_attempt_lost_before_it_published_does_not_stop_the_series(
         assert late is not None and late.id == following.id
         skipped = await wrapped(app, late, "worker-b")
         assert isinstance(skipped, TaskRetryAttemptReport)
-        assert skipped.result == {"series_skipped": True}
+        assert skipped.disposition is TaskRetryAttemptDisposition.CANCELLED
+        assert skipped.result is None
+        assert skipped.error is not None and skipped.error["code"] == SERIES_SKIPPED_CODE
         after = await store.load_task(occurrence_task_id("lost", start + timedelta(hours=4)))
         assert after is not None
         assert after.metadata["cayu_series"]["missed"]["count"] == 2

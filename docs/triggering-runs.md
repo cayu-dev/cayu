@@ -148,7 +148,9 @@ status=TaskStatus.COMPLETED))`, which orders by `completed_at` in the store. For
 newest per input field, `task_store.latest_tasks(TaskQuery(type="pass",
 status=TaskStatus.COMPLETED), by="input.repository")` returns one task per distinct
 repository, newest first, in one query on SQLite and PostgreSQL. `cayu task latest`
-reads the same.
+reads the same. Skipped and paused series occurrences end `cancelled` (with
+`error["code"]` set to `"series_skipped"` or `"series_paused"`), so
+`status=TaskStatus.COMPLETED` returns only runs whose handler completed.
 
 To find the tasks that belong to one person or one job, create them with labels
 (`TaskCreate(type="review", labels={"person": "ana", "job": "close"})`; a task created

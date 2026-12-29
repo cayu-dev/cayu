@@ -5724,7 +5724,11 @@ class SQLiteTaskStore(TaskStore):
                             if request.error is None
                             else sqlite_records.json_dumps(request.error)
                         ),
-                        sqlite_records.format_datetime(now),
+                        (
+                            None
+                            if status is TaskStatus.CANCELLED
+                            else sqlite_records.format_datetime(now)
+                        ),
                         sqlite_records.format_datetime(now),
                         sqlite_records.format_datetime(now),
                         request.task_id,
@@ -8429,7 +8433,11 @@ class SQLiteTaskStore(TaskStore):
                     "status_payload": None,
                     "result": result,
                     "error": error,
-                    "started_at": task.started_at or now,
+                    "started_at": (
+                        task.started_at
+                        if status is TaskStatus.CANCELLED
+                        else (task.started_at or now)
+                    ),
                     "completed_at": now,
                     "updated_at": now,
                     "interrupted_handoff_id": None,

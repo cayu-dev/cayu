@@ -381,6 +381,69 @@ def test_the_pages_are_titled_with_the_project_and_the_package_named() -> None:
     assert lock["name"] == lock["packages"][""]["name"] == "acme-web"
 
 
+def test_generated_task_series_outcome_reads_cancelled_error_codes(tmp_path: Path) -> None:
+    import asyncio
+    import importlib.util
+
+    from cayu.tasks import InMemoryTaskStore, Task, TaskCreate, TaskStatus
+    from cayu.tasks.series import SERIES_PAUSED_CODE, SERIES_SKIPPED_CODE
+
+    files = project_files(PROJECT)
+    for rel in (
+        "integrations/http/generated/whoami.py",
+        "integrations/http/generated/task_series.py",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(files[rel], encoding="utf-8")
+    for pkg in ("integrations", "integrations/http", "integrations/http/generated"):
+        init = tmp_path / pkg / "__init__.py"
+        if not init.exists():
+            init.write_text("", encoding="utf-8")
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_test_generated_task_series", tmp_path / "integrations/http/generated/task_series.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "integrations" or name.startswith("integrations."):
+                sys.modules.pop(name, None)
+
+    base = asyncio.run(InMemoryTaskStore().create_task(TaskCreate(task_id="t1", type="digest")))
+
+    def make_task(
+        status: TaskStatus,
+        *,
+        result: dict[str, object] | None = None,
+        error: dict[str, object] | None = None,
+    ) -> Task:
+        return base.model_copy(update={"status": status, "result": result, "error": error})
+
+    assert module._outcome(make_task(TaskStatus.PENDING)) is None
+    assert (
+        module._outcome(make_task(TaskStatus.CANCELLED, error={"code": SERIES_PAUSED_CODE}))
+        == "not_run"
+    )
+    assert (
+        module._outcome(make_task(TaskStatus.CANCELLED, error={"code": SERIES_SKIPPED_CODE}))
+        == "skipped"
+    )
+    assert (
+        module._outcome(make_task(TaskStatus.CANCELLED, error={"code": "operator_stop"}))
+        == "cancelled"
+    )
+    assert module._outcome(make_task(TaskStatus.CANCELLED)) == "cancelled"
+    assert module._outcome(make_task(TaskStatus.DEPENDENCY_SKIPPED)) == "skipped"
+    assert module._outcome(make_task(TaskStatus.COMPLETED, result={"ok": True})) == "completed"
+    assert module._outcome(make_task(TaskStatus.FAILED, error={"code": "boom"})) == "failed"
+
+
 def _write(root: Path, files: dict[str, str]) -> None:
     for path, text in files.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)

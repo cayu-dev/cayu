@@ -24,6 +24,7 @@ from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task, TaskRetryPolicy, TaskStatus
 from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetryAttemptReport
 from cayu.tasks.scheduling import TaskScheduleCancelRequest
+from cayu.tasks.series import SERIES_PAUSED_CODE, SERIES_SKIPPED_CODE
 from cayu.tasks.store import TaskStore
 from cayu.tasks.worker import run_task_worker
 
@@ -195,7 +196,9 @@ def test_the_wrapper_reads_the_stored_series() -> None:
         await wrapped(app, claimed, "worker")
         assert ran == []
         done = await store.load_task(claimed.id)
-        assert done is not None and done.result == {"series_paused": True}
+        assert done is not None and done.status is TaskStatus.CANCELLED
+        assert done.result is None
+        assert done.error is not None and done.error["code"] == SERIES_PAUSED_CODE
         # Paused, so the store queued nothing after it.
         assert len(await store.list_tasks(TaskQuery(type="digest-s4"))) == 1
         await app.aclose()
@@ -417,6 +420,198 @@ def test_a_catch_up_run_stands_for_everything_missed(
         state = await store.load_task_series("s9")
         assert state is not None and state.next_task_id == occurrence_task_id("s9", at(8))
         assert (state.missed_occurrences, state.last_missed_at) == (5, at(7))
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("with_retry", [False, True], ids=["ordinary", "retry"])
+def test_skipped_and_paused_occurrences_cancel_through_the_worker(
+    backend: str, with_retry: bool, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario() -> None:
+        store = _store(backend, tmp_path, request)
+        app = CayuApp(task_store=store, enable_logging=False)
+        retry = TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0.0) if with_retry else None
+        ran: list[str] = []
+
+        async def handler(
+            _app: CayuApp, task: Task, worker_id: str
+        ) -> TaskRetryAttemptReport | None:
+            ran.append(task.id)
+            if task.retry_series is not None:
+                return TaskRetryAttemptReport(
+                    idempotency_key=f"done:{task.id}",
+                    disposition=TaskRetryAttemptDisposition.SUCCEEDED,
+                    result={"ok": True},
+                )
+            await store.complete_task(
+                task.id, {"ok": True}, worker_id=worker_id, claim_generation=task.claim_generation
+            )
+            return None
+
+        # 1. Late occurrence of a SKIP series: saved on time, picked up 2.5 hours late.
+        late_start = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2, minutes=30)
+        skip_id = f"skip-{'r' if with_retry else 'o'}"
+        skip_series = _series(skip_id, late_start, retry_policy=retry)
+        if backend == "postgres":
+            orig_db_now = store._database_now  # type: ignore[attr-defined]
+
+            async def frozen_db_now(_cur: object) -> datetime:
+                return late_start
+
+            store._database_now = frozen_db_now  # type: ignore[attr-defined]
+            try:
+                await store.save_task_series(skip_series)
+            finally:
+                store._database_now = orig_db_now  # type: ignore[attr-defined]
+        else:
+            orig_clock = store._clock  # type: ignore[attr-defined]
+            orig_owner_clock = store._ownership_clock  # type: ignore[attr-defined]
+            store._clock = store._ownership_clock = lambda: late_start  # type: ignore[attr-defined]
+            try:
+                await store.save_task_series(skip_series)
+            finally:
+                store._clock = orig_clock  # type: ignore[attr-defined]
+                store._ownership_clock = orig_owner_clock  # type: ignore[attr-defined]
+
+        skip_type = f"digest-{skip_id}"
+        count = await run_task_worker(
+            app,
+            store,
+            series_task_handler(store, handler),
+            worker_id="worker",
+            query=TaskQuery(type=skip_type),
+            max_tasks=1,
+            reclaim=False,
+            recover_interrupted_handoffs=False,
+        )
+        assert count == 1 and ran == []
+        skipped = await store.load_task(occurrence_task_id(skip_id, late_start))
+        assert skipped is not None
+        assert skipped.status is TaskStatus.CANCELLED
+        assert skipped.result is None
+        assert skipped.error is not None and skipped.error["code"] == SERIES_SKIPPED_CODE
+        assert (
+            await store.latest_tasks(TaskQuery(type=skip_type, status=TaskStatus.COMPLETED)) == []
+        )
+        assert (
+            await store.latest_task(TaskQuery(type=skip_type, status=TaskStatus.COMPLETED)) is None
+        )
+        skip_state = await store.load_task_series(skip_id)
+        assert skip_state is not None
+        assert skip_state.next_task_id == occurrence_task_id(
+            skip_id, late_start + timedelta(hours=3)
+        )
+        next_skip = await store.load_task(skip_state.next_task_id)
+        assert next_skip is not None and next_skip.status is TaskStatus.PENDING
+
+        # 2. Occurrence of a paused series: cancelled without running, resumes cleanly.
+        pause_start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+        pause_id = f"pause-{'r' if with_retry else 'o'}"
+        pause_type = f"digest-{pause_id}"
+        await store.save_task_series(_series(pause_id, pause_start, retry_policy=retry))
+        await store.set_task_series_paused(pause_id, True)
+        count = await run_task_worker(
+            app,
+            store,
+            series_task_handler(store, handler),
+            worker_id="worker",
+            query=TaskQuery(type=pause_type),
+            max_tasks=1,
+            reclaim=False,
+            recover_interrupted_handoffs=False,
+        )
+        assert count == 1 and ran == []
+        paused_task = await store.load_task(occurrence_task_id(pause_id, pause_start))
+        assert paused_task is not None
+        assert paused_task.status is TaskStatus.CANCELLED
+        assert paused_task.result is None
+        assert paused_task.error is not None and paused_task.error["code"] == SERIES_PAUSED_CODE
+        assert (
+            await store.latest_tasks(TaskQuery(type=pause_type, status=TaskStatus.COMPLETED)) == []
+        )
+        assert (
+            await store.latest_task(TaskQuery(type=pause_type, status=TaskStatus.COMPLETED)) is None
+        )
+        assert len(await store.list_tasks(TaskQuery(type=pause_type))) == 1
+
+        resumed = await store.set_task_series_paused(pause_id, False)
+        assert resumed.next_task_id == occurrence_task_id(
+            pause_id, pause_start + timedelta(hours=1)
+        )
+        next_after_resume = await store.load_task(resumed.next_task_id)
+        assert next_after_resume is not None and next_after_resume.status is TaskStatus.PENDING
+
+        await app.aclose()
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cancelled_task_preserves_started_at(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario() -> None:
+        store = _store(backend, tmp_path, request)
+        app = CayuApp(task_store=store, enable_logging=False)
+
+        # Cancelled before any claim: started_at stays None and completed_at is recorded.
+        await store.create_task(TaskCreate(task_id="never-claimed", type="cancel-pending"))
+        cancelled_pending = await store.cancel_task("never-claimed", {"code": "operator_stop"})
+        assert cancelled_pending.status is TaskStatus.CANCELLED
+        assert cancelled_pending.started_at is None
+        assert cancelled_pending.completed_at is not None
+        reloaded_pending = await store.load_task("never-claimed")
+        assert reloaded_pending is not None
+        assert reloaded_pending.started_at is None
+        assert reloaded_pending.completed_at == cancelled_pending.completed_at
+
+        # Cancelled retry-policy task before any claim also leaves started_at None.
+        await store.create_task(
+            TaskCreate(
+                task_id="never-claimed-retry",
+                type="cancel-pending-retry",
+                retry_policy=TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+            )
+        )
+        cancelled_retry = await store.cancel_task("never-claimed-retry", {"code": "operator_stop"})
+        assert cancelled_retry.status is TaskStatus.CANCELLED
+        assert cancelled_retry.started_at is None
+        assert cancelled_retry.completed_at is not None
+        reloaded_retry = await store.load_task("never-claimed-retry")
+        assert reloaded_retry is not None and reloaded_retry.started_at is None
+
+        # Cancelled while running through a worker keeps its started_at.
+        await store.create_task(TaskCreate(task_id="running-cancel", type="cancel-running"))
+        observed_started: list[datetime] = []
+
+        async def running_handler(_app: CayuApp, task: Task, _worker_id: str) -> None:
+            live = await store.load_task(task.id)
+            assert live is not None and live.started_at is not None
+            observed_started.append(live.started_at)
+            await store.cancel_task(task.id, {"code": "operator_stop"})
+
+        ran = await run_task_worker(
+            app,
+            store,
+            running_handler,
+            worker_id="worker",
+            query=TaskQuery(type="cancel-running"),
+            max_tasks=1,
+            reclaim=False,
+            recover_interrupted_handoffs=False,
+        )
+        assert ran == 1 and len(observed_started) == 1
+        cancelled_running = await store.load_task("running-cancel")
+        assert cancelled_running is not None
+        assert cancelled_running.status is TaskStatus.CANCELLED
+        assert cancelled_running.started_at == observed_started[0]
+        assert cancelled_running.completed_at is not None
+
+        await app.aclose()
         await _close(store)
 
     asyncio.run(scenario())

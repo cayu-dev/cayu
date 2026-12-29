@@ -1004,7 +1004,11 @@ def _runtime_task_retry_terminal_settlement(
             "error": deepcopy(error),
             "worker_id": None,
             "lease_expires_at": None,
-            "started_at": task.started_at or committed_at,
+            "started_at": (
+                task.started_at
+                if status is TaskStatus.CANCELLED
+                else (task.started_at or committed_at)
+            ),
             "completed_at": committed_at,
             "updated_at": committed_at,
             "retry_series": settled_series,
@@ -1351,7 +1355,9 @@ def _settled_task_retry_attempt(
             "error": outcome_error,
             "worker_id": None,
             "lease_expires_at": None,
-            "started_at": task.started_at or now,
+            "started_at": (
+                task.started_at if status is TaskStatus.CANCELLED else (task.started_at or now)
+            ),
             "completed_at": now,
             "updated_at": now,
             "retry_series": settled_series,

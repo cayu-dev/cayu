@@ -179,7 +179,7 @@
     "web/tsconfig.json": "662bf1f0975a7df5d106ce2ed37331fd8b16d85a6919af56cad54a3ede7ad483",
     "web/vite.config.ts": "92317f03fa019ef89d9a10e921dfa8716bafd4d374ea29145b00c10c6a7b6a29",
     "integrations/http/__init__.py": "ea3c01458de73945c3825061927268befee227e33f064dfac306f5fb41d4d140",
-    "integrations/http/generated/task_series.py": "cb9521ae70010e83cf9bc5b6438bb10696b20a540e3faf4ee8c605e37d2c7e27",
+    "integrations/http/generated/task_series.py": "1d1d59bbc16523116516c29917ae77eac88ad47ff5f8f0700d3a95e90f1a1521",
     "integrations/http/fixed_settings.py": "2ad13b3c7168cf65f59013bdffeeb4d1ee89ae1cf410a6663ed820e65f3dc57c",
     "integrations/http/overview_metrics.py": "9765c4521b495520357075f5b2a3052520bc9ec1b2a8073004c042cc8617db48",
     "tests/test_web_app.py": "be762a21c7c27246e4856dab54df049518eb101f85d799a49cc2ed67ceb5d48f",
