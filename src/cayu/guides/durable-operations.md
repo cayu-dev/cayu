@@ -35,7 +35,7 @@ apply a policy on a schedule with `run_storage_retention_worker` (run as
 warning at startup when a SQLite or Postgres session store passes 1 GiB or
 keeps terminal sessions older than 30 days with no retention run in the last
 week. See
-[storage retention](https://github.com/cayu-dev/cayu/blob/main/docs/storage-retention.md).
+`cayu guide docs/storage-retention`.
 
 Reconstruction also requires compatible identities for service-backed tools,
 custom policies, and environments. See `cayu guide durable-service-tools` for

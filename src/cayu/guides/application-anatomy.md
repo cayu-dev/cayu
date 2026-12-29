@@ -53,7 +53,7 @@ One app can serve many requests. Do not build a new app per request to give
 each one its own workspace: register an environment factory such as
 `LocalWorkspaceEnvironmentFactory`, which attaches each request to its own
 prepared directory. See
-[Per-request local workspaces](https://github.com/cayu-dev/cayu/blob/main/docs/environment-factories.md#per-request-local-workspaces).
+`cayu guide docs/environment-factories#per-request-local-workspaces`.
 
 Sessions stay in the session store until something deletes them, so a
 long-running app calls `await app.delete_session(session_id)` once a session
@@ -61,7 +61,7 @@ has completed or failed.
 It runs the same closure as `DELETE /api/sessions/{id}` and raises `ValueError`
 for a session that can still run or resume. With `InMemorySessionStore` this
 keeps memory bounded. See
-[Dropping finished sessions from a shared app](https://github.com/cayu-dev/cayu/blob/main/docs/environment-factories.md#dropping-finished-sessions-from-a-shared-app).
+`cayu guide docs/environment-factories#dropping-finished-sessions-from-a-shared-app`.
 
 ## Resume versus anatomical succession
 
@@ -255,7 +255,7 @@ The database keeps every session until something removes it: storage retention
 is off by default, so schedule a policy with `run_storage_retention_worker` (a
 `cayu worker` entrypoint) or `cayu storage prune --apply`. `cayu serve` logs a
 warning at startup when the session store has grown past 1 GiB or 30 days with
-no retention run in the last week. See [storage retention](https://github.com/cayu-dev/cayu/blob/main/docs/storage-retention.md).
+no retention run in the last week. See `cayu guide docs/storage-retention`.
 
 Keep application-owned durable records in the configured database. Application
 tables may share it with their own table prefix; Cayu reserves `cayu_` for its
@@ -389,7 +389,7 @@ variable's, then the default. `applies` says when a change takes effect:
 Agents, providers and environment factories declare theirs with `settings=` when
 they are registered. Do not keep a settings table or a config file the
 application reloads; the declaration and Cloud's value are the record. See
-[managed settings](https://github.com/cayu-dev/cayu/blob/main/docs/managed-settings.md).
+`cayu guide docs/managed-settings`.
 
 ## Usage and cost
 

@@ -347,7 +347,7 @@ def add_session_parser(subparsers: Any) -> None:
         description=(
             "Walk the session's event chain and report that it holds, or the first event "
             "sequence where it breaks. Exits 5 when it does not hold. See "
-            "docs/event-chain.md for what the chain shows."
+            "docs/event-chain.md (`cayu guide docs/event-chain`) for what the chain shows."
         ),
     )
     chain_parser.add_argument("session_id")
@@ -365,7 +365,8 @@ def add_session_parser(subparsers: Any) -> None:
         description=(
             "Show the session's latest event-chain hash, its event sequence and where its "
             "chain starts. Keep the hash outside the session's database, then check it later "
-            "with `cayu session verify-chain --through-sequence`. See docs/event-chain.md."
+            "with `cayu session verify-chain --through-sequence`. See docs/event-chain.md "
+            "(`cayu guide docs/event-chain`)."
         ),
     )
     head_parser.add_argument("session_id")
@@ -377,7 +378,7 @@ def add_session_parser(subparsers: Any) -> None:
         description=(
             "List the sessions whose latest event-chain hash changed after --after, oldest "
             "change first, each once with its latest hash. Pass next_cursor as --after to "
-            "continue. See docs/event-chain.md."
+            "continue. See docs/event-chain.md (`cayu guide docs/event-chain`)."
         ),
     )
     _add_target_options(heads_parser)

@@ -292,7 +292,14 @@ python-version = "3.11"
 extra-paths = ["src"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/cayu"]
+only-include = ["src/cayu", "docs"]
+sources = { "src" = "", "docs" = "cayu/docs" }
+exclude = [
+  "/docs/**",
+  "!/docs/*.md",
+  "!/docs/recipes/*.md",
+  "/docs/release-notes.md",
+]
 artifacts = [
   "src/cayu/data/**",
   "src/cayu/server/dashboard/**",
@@ -303,10 +310,15 @@ artifacts = [
 
 [tool.hatch.build.targets.sdist]
 include = [
+  "/docs/*.md",
+  "/docs/recipes/*.md",
   "/examples/aws/lambda_microvm_sidecar",
   "/src/cayu",
   "/LICENSE",
   "/NOTICE",
   "/README.md",
   "/pyproject.toml",
+]
+exclude = [
+  "/docs/release-notes.md",
 ]

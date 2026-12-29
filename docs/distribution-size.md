@@ -82,6 +82,12 @@ item is the editable dashboard source archive in `cayu/data` (3.9 MB unpacked,
 every installed file; the counts here cover `.py` files only (the wheel also has
 about 7,000 lines of `.pyi` stubs and 6,500 lines of Markdown guides).
 
+The wheel also ships `docs/*.md` (excluding `docs/release-notes.md`) and
+`docs/recipes/*.md` under `cayu/docs/` so `cayu guide docs/NAME[#SECTION]` works
+offline against the installed release. Those Markdown pages add 112 files
+(5.8 MB unpacked, 2.0 MB compressed on a 20.2 MB wheel) and zero lines to the
+core import closure.
+
 Per subpackage, with the lines loaded after one stub turn:
 
 | Subpackage | Python files | Python lines | Share | Loaded lines |

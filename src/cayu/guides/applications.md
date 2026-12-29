@@ -620,7 +620,7 @@ authorization, claims, and settlement) in the same database with
   storage retention is off by default. Preview it with
   `cayu storage prune --dry-run --older-than 30d` and apply a policy on a schedule
   with `run_storage_retention_worker` or `cayu storage prune --apply`; see
-  [storage retention](https://github.com/cayu-dev/cayu/blob/main/docs/storage-retention.md).
+  `cayu guide docs/storage-retention`.
 - Deployments of applications with automatic memory must set
   `CAYU_MEMORY_EVIDENCE_KEY`; the local `data/memory-evidence.key` is git-ignored
   and never reaches a deployment.
@@ -630,7 +630,7 @@ authorization, claims, and settlement) in the same database with
 `cayu new NAME --with app-database` gives the application tables of its own, for
 every preset, in an `app` schema beside Cayu's `cayu_*` tables. The generated files use
 `cayu.app_database`, whose rules are in
-[the application database](https://github.com/cayu-dev/cayu/blob/main/docs/app-database.md).
+`cayu guide docs/app-database`.
 
 - One variable places Cayu's stores and these tables. With `CAYU_DATABASE_URL` both are in
   that PostgreSQL database; without it both are local SQLite files. A deployment sets
@@ -664,7 +664,7 @@ every preset, in an `app` schema beside Cayu's `cayu_*` tables. The generated fi
   (`cayu.data_moves`): a paged source and one idempotent step per item, run with
   `uv run cayu data-move run MODULE:NAME [--dry-run]`. It reports each item's outcome,
   including conflicts with rows the application changed since, and where to resume.
-  See [data moves](https://github.com/cayu-dev/cayu/blob/main/docs/data-moves.md).
+  See `cayu guide docs/data-moves`.
 - Set up a new local database with
   `uv run cayu storage migrate && uv run alembic upgrade head` (either order works);
   after that, `uv run alembic upgrade head` applies the application's migrations.

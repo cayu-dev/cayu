@@ -43,7 +43,7 @@ it keeps those groups in its own tables and writes its own `ResourceAccessPolicy
 `policies/access.py` over the same `memberships()`, adding to the grant
 `MembershipAccessPolicy` gives a rule for each of the person's groups. Each rule names the
 group's organization, so a group of the same name in another organization never matches.
-Cayu's `docs/memberships.md` ("Groups of your own") has an example.
+`cayu guide docs/memberships#groups-of-your-own` has an example.
 
 ## Run it locally
 
@@ -299,7 +299,7 @@ keep sharing with departments, keep them as the application's own groups and wri
 policy for them ("Who decides what" above). Members can now be managed with `uv run --no-sync
 cayu memberships list|add|remove`.
 
-The library itself is described in Cayu's `docs/memberships.md`.
+The library itself is described in `cayu guide docs/memberships`.
 
 ## Deploy
 

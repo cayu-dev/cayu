@@ -187,7 +187,7 @@ or emit health changes through the same sink to repair its own failures.
 When the destination is a service reached over HTTP, use
 `cayu.human_attention_handoff` instead of writing the consumer above. It is the same
 integration, packaged: an `EventSink` plus a bounded reconciler that speak the versioned
-`cayu.human-attention-handoff/v1` receiver protocol (`docs/runtime-contracts.md`). Any
+`cayu.human-attention-handoff/v1` receiver protocol (`cayu guide docs/runtime-contracts#human-attention-handoff-receiver-protocol`). Any
 service can implement the receiver; Runtime names none.
 
 It needs no code. `CayuApp` reads `CAYU_ATTENTION_HANDOFF_URL` and
@@ -288,7 +288,7 @@ cancel authorized recovery; the resolver owns that decision.
 A delivery receipt acknowledges transport only. It cannot resume a session.
 After authenticating and authorizing the person, refresh the current action and
 use the existing exact-action API. Over HTTP, the optional server's
-[inbox](https://github.com/cayu-dev/cayu/blob/main/docs/inbox.md) lists the same
+inbox (`cayu guide docs/inbox`) lists the same
 actions with their `attention_id` and settles an approval or question in one
 non-streaming call, recording the authenticated person. From a terminal,
 `cayu inbox list`, `show`, `approve`, `deny` and `dismiss` use those routes, locally or
@@ -367,7 +367,7 @@ and raises it again; `reopen=` with the acknowledged occurrence asks again at
 once. Title and text pass through the application's secret redactor first. When
 the attention receiver takes notices, the handoff hands it the open ones.
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between
-workers. See [notices](https://github.com/cayu-dev/cayu/blob/main/docs/inbox.md#notices).
+workers. See `cayu guide docs/inbox#notices`.
 
 A notice can also say who it is for and what it is about: `role=`, `agent=`, a `link=` to
 your own page (`https://...`, or a path such as `/claims/1042`), and `fields=`, a few exact
@@ -384,7 +384,7 @@ A notice can ask a person for an answer while no session waits: pass
 `cayu.notices`), record what they say with `app.answer_notice(key, occurrence, text, by=...)`,
 and read `notice.question_state` and `notice.answer` on a later pass. Both arguments of the
 question are optional. See
-[asking a person a question](https://github.com/cayu-dev/cayu/blob/main/docs/inbox.md#asking-a-person-a-question).
+`cayu guide docs/inbox#asking-a-person-a-question`.
 
 The notice store keeps the latest occurrence under your key, with its status
 and who acknowledged it. A newer occurrence replaces it, and the older inbox

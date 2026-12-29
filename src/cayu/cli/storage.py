@@ -492,7 +492,8 @@ def _add_prune_arguments(sub: argparse.ArgumentParser) -> None:
         help=(
             "SQLite with --apply: run VACUUM afterwards so the file shrinks. It needs "
             "free disk space about the size of the database and blocks writers while "
-            "it runs. PostgreSQL reuses freed space itself; see docs/storage-retention.md."
+            "it runs. PostgreSQL reuses freed space itself; see docs/storage-retention.md "
+            "(`cayu guide docs/storage-retention`)."
         ),
     )
     sub.add_argument(
@@ -2730,7 +2731,8 @@ def _prune(args: argparse.Namespace) -> int:
     if getattr(args, "vacuum", False) and args.postgres is not None:
         raise ValueError(
             "--vacuum is only valid for SQLite. PostgreSQL reuses the space that "
-            "pruning frees; see docs/storage-retention.md for VACUUM on PostgreSQL."
+            "pruning frees; see docs/storage-retention.md (`cayu guide docs/storage-retention`) "
+            "for VACUUM on PostgreSQL."
         )
     policy = _prune_policy(args)
     targets = _prune_targets(args)

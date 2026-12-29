@@ -449,7 +449,7 @@ carries its own idempotency key, and `steps.act_once` for an effect that is
 neither. The claim and the result are kept in the step store,
 which is the record of whether the effect happened. Do not keep a "sending" or
 "sent" row of your own beside it. See
-[claiming a step before its effect](https://github.com/cayu-dev/cayu/blob/main/docs/triggering-runs.md#claiming-a-step-before-its-effect).
+`cayu guide docs/triggering-runs#claiming-a-step-before-its-effect`.
 
 ## Send something once from a worker
 

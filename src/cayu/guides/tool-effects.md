@@ -683,7 +683,7 @@ too; to decide which sites may be read, use a tool policy on the call's `url`.
 When the fetch must not run in the Cayu process,
 `WebBridge` (`cayu.tools`) builds the same `web_fetch` over a sandboxed browser
 or a hosted adapter; see
-[web fetch profiles](https://github.com/cayu-dev/cayu/blob/main/docs/web-fetch.md).
+`cayu guide docs/web-fetch`.
 
 Do not write a second fetch tool beside it; one without admission lets a model
 read the deployment's own network.
@@ -692,7 +692,7 @@ When your own code has to fetch URLs it didn't choose and `WebFetchTool` returns
 too little (a site audit that records every hop's status, headers, type and body),
 give your HTTPX client `cayu.egress.PublicHttpTransport`. It makes the same address
 check part of opening each connection and leaves statuses, types and bodies to you;
-see [an application's own requests](https://github.com/cayu-dev/cayu/blob/main/docs/web-fetch.md#an-applications-own-requests).
+see `cayu guide docs/web-fetch#an-applications-own-requests`.
 
 ## Keep a tool's result inside its bound
 

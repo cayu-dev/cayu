@@ -222,7 +222,7 @@ refuses every write before it leaves, and lists each one in the view's `refused`
 
 The marker on GitHub is the record that the write happened. Do not keep
 "sending" or "sent" rows for a comment or an issue. See
-[write once](https://github.com/cayu-dev/cayu/blob/main/docs/connector-toolkits.md#write-once).
+`cayu guide docs/connector-toolkits#write-once`.
 
 ## Reading admission errors
 

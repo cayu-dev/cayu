@@ -19,7 +19,7 @@ project), so the CLI is the version the Agent pins. Then:
 - `cayu guide cloud` prints this page as that version ships it. If it differs from what you
   are reading, follow the printed one.
 - `cayu guide` lists the other package-shipped guides, for the Agent's own code.
-- `docs/cayu-cloud.md` in the Cayu source repository explains each command at length.
+- `cayu guide docs/cayu-cloud` explains each command at length.
 
 Commands print a JSON envelope (`operation`, `result`, and `error` with a stable
 `error.category` when one fails; a refusal exits `2`). Commands that print readable text by
@@ -75,7 +75,7 @@ cayu cloud --context PATH deploy . --organization ORG_ID
   names the Organization to pass. Don't work around it; ask which one is meant.
 
 Changing commands say on standard error which Organization and Cloud they act in. Reads say
-nothing. `docs/cayu-cloud.md` lists which commands change something.
+nothing. `cayu guide docs/cayu-cloud` lists which commands change something.
 
 ## 3. Common tasks
 

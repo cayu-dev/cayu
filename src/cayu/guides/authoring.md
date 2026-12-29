@@ -125,7 +125,7 @@ legacy module aliases and specialized root/runtime re-exports. Use current
 concept paths for imports and generated code. Same-build recovery remains supported; old import
 paths and cross-build execution-profile continuity are not compatibility promises.
 
-The [complete source ownership and migration map](https://github.com/cayu-dev/cayu/blob/main/docs/public-concepts.md)
+The complete source ownership and migration map (`cayu guide docs/public-concepts`)
 includes specialized modules and retained root-level concepts. This package's
 installed source and export manifests are authoritative for its version.
 
@@ -646,13 +646,13 @@ A stand-in is never called unless the host names the tool in the controller's
   recorded is never replaced.
 
 The call's events say `simulated_by: author_stand_in`; the model can't tell the
-answer from a real one. See `docs/fork-overlays.md`, "Simulated tools".
+answer from a real one. See `cayu guide docs/fork-overlays#simulated-tools`.
 
 ### Test a tool that runs another tool
 
 A tool can prepare a copy of a project and run Cayu's file and command tools
-there through `ctx.tools` (`docs/runtime-contracts.md`, "Running another tool in
-another workspace"). `ctx.tools` exists only during a real call, so calling
+there through `ctx.tools` (`cayu guide docs/runtime-contracts#running-another-tool-in-another-workspace`).
+`ctx.tools` exists only during a real call, so calling
 `tool.run(...)` yourself doesn't test it. `cayu.testing.try_tool_call` makes one
 real call in an in-memory application, without a model:
 
@@ -714,7 +714,7 @@ The answer covers that tool, those arguments, that place name and that `key`
 only. Compute the plan from the arguments, without side effects: Cayu asks for it
 again before an approved call starts and refuses the call if it differs. When a
 run depends on what the call finds, let the model make a second call for it. See
-"Planned runs" in `docs/runtime-contracts.md`.
+"Planned runs" in `cayu guide docs/runtime-contracts#running-another-tool-in-another-workspace`.
 
 ### End each turn through a known tool
 
@@ -962,7 +962,7 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
   a schedule tick: `create_task_unless_active(task_store, TaskCreate(...), key=KEY)`,
   not a list of active tasks before `create_task`. It queues again once that task
   ended; `create_task_once` never does after a success
-  ([which one to use](../../../docs/triggering-runs.md#queue-a-task-unless-one-is-active)).
+  (`cayu guide docs/triggering-runs#queue-a-task-unless-one-is-active`).
 - Operator cancel: `current_task_cancellation()`, not an application flag
   polled between units (`cayu guide long-running#time-limit-for-worker-runs`).
 - A time limit for a run: `RunRequest(execution_deadline=ExecutionDeadline.after(s))`
@@ -977,19 +977,19 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
 - An effect a person allowed up front: a `PreauthorizedToolCallPolicy` or tool
   authorization grant that allows that call, not a worker resolving its own
   approval with a `ResolutionActor`
-  ([tool authorization grants](../../../docs/tool-authorization-grants.md#preauthorizing-one-exact-call)).
+  (`cayu guide docs/tool-authorization-grants#preauthorizing-one-exact-call`).
 - One spend cap for a job and its helpers: `BudgetLimit(scope="causal",
   key=causal_budget_id)`, priced with
   `default_price_book().with_prices(ModelPrice.fixed(...))`, not per-session caps
   or `allow_unpriced=True` (`cayu guide references#cost-control`).
 - Tools a mode must never offer: `RunRequest(tool_capability_ceiling=ToolCapabilityCeiling(...))`,
   not a policy that denies them after the model calls them
-  ([tool exposure](../../../docs/runtime-contracts.md#tool-exposure-selection-contracts)).
+  (`cayu guide docs/runtime-contracts#tool-exposure-selection-contracts`).
 - Helper agents: child sessions with `parent_session_id` (or `ctx.agents.run`
   from a tool), with stable ids under `run_once`, not random ids and an answer
-  cache ([running another agent](../../../docs/runtime-contracts.md#running-another-agent-from-a-tool)).
+  cache (`cayu guide docs/runtime-contracts#running-another-agent-from-a-tool`).
 - Settings an operator changes without a redeploy: `app.declare_settings([...])`,
-  not `os.environ` ([managed settings](../../../docs/managed-settings.md)).
+  not `os.environ` (`cayu guide docs/managed-settings`).
 
 ## 7. Prove behavior through public seams
 
@@ -1072,7 +1072,7 @@ supported observer.
   execution_deadline=ExecutionDeadline.after(seconds))` for a Runtime finish-by boundary.
   Inspect `await ctx.remaining_seconds()` to reserve application-selected finalization
   time; children and resumed executions retain the original effective expiry. See the
-  [execution deadline contract](../../../docs/runtime-contracts.md#execution-deadlines).
+  `cayu guide docs/runtime-contracts#execution-deadlines`.
 - **Multi-agent:** justify each role, bound delegation, persist lineage, and eval
   both child behavior and parent synthesis.
 

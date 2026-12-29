@@ -86,7 +86,7 @@ so read it before approving. To see what each call would change too, give the ap
 review policy, such as
 `CayuApp(human_review_policy=ToolArgumentReview({"change_account": ("account",)}))` from
 `cayu.approvals`
-([how it gets its key](../../../docs/human-review.md#ready-made-policy-show-named-tool-arguments)).
+(`cayu guide docs/human-review#ready-made-policy-show-named-tool-arguments`).
 `cayu inbox show` then prints those arguments.
 
 The Developer dashboard's Pending page and `cayu inbox show` say that the taint policy asked,

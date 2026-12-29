@@ -843,9 +843,9 @@ Not built yet: pausing a session to ask a person about a flag.
 ## Reference
 
 Every behaviour here, with its bounds and edge cases, is described in Cayu's
-[memory foundation](../../../docs/memory-foundation.md): [knowledge flags](../../../docs/memory-foundation.md#knowledge-flags),
-[what knowledge rests on](../../../docs/memory-foundation.md#what-knowledge-rests-on),
-[checking knowledge against what it rests on](../../../docs/memory-foundation.md#checking-knowledge-against-what-it-rests-on),
-[flagging knowledge when work that relied on it is rejected](../../../docs/memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected)
-and [letting the model flag knowledge it was told is wrong](../../../docs/memory-foundation.md#letting-the-model-flag-knowledge-it-was-told-is-wrong).
+`cayu guide docs/memory-foundation`: `cayu guide docs/memory-foundation#knowledge-flags`,
+`cayu guide docs/memory-foundation#what-knowledge-rests-on`,
+`cayu guide docs/memory-foundation#checking-knowledge-against-what-it-rests-on`,
+`cayu guide docs/memory-foundation#flagging-knowledge-when-work-that-relied-on-it-is-rejected`
+and `cayu guide docs/memory-foundation#letting-the-model-flag-knowledge-it-was-told-is-wrong`.
 Storing and searching knowledge is `cayu guide references#knowledge`.

@@ -59,6 +59,11 @@ _WHEEL_DASHBOARD_SOURCE_PREFIX = f"cayu/{BUNDLE_PACKAGE_ROOT}"
 _SDIST_DASHBOARD_PARTS_PREFIX = f"src/cayu/{PARTS_PACKAGE_ROOT}"
 _WHEEL_DASHBOARD_PARTS_PREFIX = f"cayu/{PARTS_PACKAGE_ROOT}"
 _GUIDE_FILES = {filename for filename, _description in _GUIDES.values()}
+_EXCLUDED_DOC_FILES = {"release-notes.md"}
+_DOC_FILES = {
+    *(path.name for path in (_ROOT / "docs").glob("*.md") if path.name not in _EXCLUDED_DOC_FILES),
+    *(f"recipes/{path.name}" for path in (_ROOT / "docs" / "recipes").glob("*.md")),
+}
 _SDIST_REQUIRED = {
     *{"src/" + name for name in _PUBLIC_LAYOUT_REQUIRED},
     "LICENSE",
@@ -66,6 +71,7 @@ _SDIST_REQUIRED = {
     "PKG-INFO",
     "README.md",
     "pyproject.toml",
+    *{f"docs/{name}" for name in _DOC_FILES},
     "src/cayu/__init__.py",
     "src/cayu/examples/__init__.py",
     "src/cayu/examples/order_support.py",
@@ -94,6 +100,7 @@ _WHEEL_REQUIRED = {
     "cayu/cli/_targets.py",
     "cayu/cli/__init__.py",
     "cayu/cli/console.py",
+    *{f"cayu/docs/{name}" for name in _DOC_FILES},
     "cayu/examples/__init__.py",
     "cayu/examples/order_support.py",
     "cayu/data/__init__.py",
@@ -180,6 +187,19 @@ class ValidatedReleaseContents:
     sidecar: dict[str, bytes]
     dashboard_bundle: bytes
     dashboard_parts: bytes
+    docs: dict[str, bytes]
+
+
+def _is_allowed_doc_member(parts: tuple[str, ...], *, is_file: bool) -> bool:
+    if not parts:
+        return not is_file
+    if len(parts) == 1:
+        if parts[0] == "recipes" and not is_file:
+            return True
+        return is_file and parts[0].endswith(".md") and parts[0] not in _EXCLUDED_DOC_FILES
+    if len(parts) == 2 and parts[0] == "recipes":
+        return is_file and parts[1].endswith(".md")
+    return False
 
 
 def _fail(message: str) -> Never:
@@ -364,6 +384,9 @@ def validate_sdist(archive: Path) -> ValidatedReleaseContents:
             if top == "examples":
                 if relative.parts[:3] != ("examples", "aws", "lambda_microvm_sidecar"):
                     _fail(f"{archive}: unexpected source-distribution path: {relative}")
+            elif top == "docs":
+                if not _is_allowed_doc_member(relative.parts[1:], is_file=member.isfile()):
+                    _fail(f"{archive}: unexpected source-distribution path: {relative}")
             elif top not in _SDIST_ALLOWED_ROOTS and top not in _SDIST_ALLOWED_TREES:
                 _fail(f"{archive}: unexpected source-distribution path: {relative}")
             if not member.isfile():
@@ -419,8 +442,16 @@ def validate_sdist(archive: Path) -> ValidatedReleaseContents:
         package_version=package_version,
         prefix=_SDIST_DASHBOARD_PARTS_PREFIX,
     )
+    docs = {
+        name.removeprefix("docs/"): content
+        for name, content in contents_by_relative_name.items()
+        if name.startswith("docs/")
+    }
     return ValidatedReleaseContents(
-        sidecar=sidecar, dashboard_bundle=dashboard_bundle, dashboard_parts=dashboard_parts
+        sidecar=sidecar,
+        dashboard_bundle=dashboard_bundle,
+        dashboard_parts=dashboard_parts,
+        docs=docs,
     )
 
 
@@ -440,7 +471,11 @@ def validate_wheel(archive: Path) -> ValidatedReleaseContents:
         _validate_unique_paths(paths, archive=archive)
         name_set = {str(path) for path in paths}
         file_contents: dict[str, bytes] = {}
-        for member in members:
+        for member, path in zip(members, paths, strict=True):
+            if path.parts[:2] == ("cayu", "docs") and not _is_allowed_doc_member(
+                path.parts[2:], is_file=not member.is_dir()
+            ):
+                _fail(f"{archive}: unexpected packaged documentation path: {path}")
             if member.is_dir():
                 continue
             content = wheel.read(member)
@@ -528,8 +563,16 @@ def validate_wheel(archive: Path) -> ValidatedReleaseContents:
         package_version=package_version,
         prefix=_WHEEL_DASHBOARD_PARTS_PREFIX,
     )
+    docs = {
+        name.removeprefix("cayu/docs/"): content
+        for name, content in file_contents.items()
+        if name.startswith("cayu/docs/")
+    }
     return ValidatedReleaseContents(
-        sidecar=sidecar, dashboard_bundle=dashboard_bundle, dashboard_parts=dashboard_parts
+        sidecar=sidecar,
+        dashboard_bundle=dashboard_bundle,
+        dashboard_parts=dashboard_parts,
+        docs=docs,
     )
 
 
@@ -676,6 +719,22 @@ def validate_dashboard_parts_equivalence(
         _fail(f"{wheel}: dashboard parts package differs from the sdist's")
 
 
+def validate_docs_equivalence(
+    sdist: Path,
+    wheel: Path,
+    *,
+    sdist_docs: dict[str, bytes] | None = None,
+    wheel_docs: dict[str, bytes] | None = None,
+) -> None:
+    source = sdist_docs if sdist_docs is not None else validate_sdist(sdist).docs
+    package = wheel_docs if wheel_docs is not None else validate_wheel(wheel).docs
+    if source.keys() != package.keys():
+        _fail(f"{wheel}: packaged documentation inventory differs from the sdist's")
+    mismatched = sorted(name for name in source if source[name] != package[name])
+    if mismatched:
+        _fail(f"{wheel}: packaged documentation differs from the sdist's: {', '.join(mismatched)}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", nargs="+", type=Path)
@@ -703,6 +762,12 @@ def main(argv: list[str] | None = None) -> int:
         wheels[0],
         sdist_parts=sdist_contents.dashboard_parts,
         wheel_parts=wheel_contents.dashboard_parts,
+    )
+    validate_docs_equivalence(
+        sdists[0],
+        wheels[0],
+        sdist_docs=sdist_contents.docs,
+        wheel_docs=wheel_contents.docs,
     )
     print(f"validated {sdists[0]} and {wheels[0]}")
     return 0

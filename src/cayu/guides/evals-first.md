@@ -163,5 +163,5 @@ cayu eval compare baseline.eval-result.json result.eval-result.json \
   correctness, groundedness, helpfulness, or tone.
 - Use `cayu guide evals-production` to evaluate a retained production session,
   a controlled multi-stage scenario, tool behavior, or memory use.
-- Use the repository's `docs/evals.md` for complete SDK, schema, HTTP, storage,
+- Use `cayu guide docs/evals` for complete SDK, schema, HTTP, storage,
   and embedding contracts.

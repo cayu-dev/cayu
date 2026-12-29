@@ -843,5 +843,5 @@ def storage_growth_warning(
         f"and {last_run}. Storage retention is off by default: preview it with "
         "`cayu storage prune --dry-run --older-than 30d`, then apply it on a schedule "
         "with `run_storage_retention_worker` or `cayu storage prune --apply`. "
-        "See docs/storage-retention.md."
+        "See docs/storage-retention.md (`cayu guide docs/storage-retention`)."
     )

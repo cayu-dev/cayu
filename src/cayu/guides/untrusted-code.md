@@ -17,7 +17,7 @@ own `docker run` wrapper or allowlisting proxy; Cayu has both parts.
   default `metadata_isolation="required"`). Each session gets its own Lambda
   MicroVM, and it is the composition that satisfies
   `ExecutionRequirements.untrusted()`. It needs your own AWS permissions. See
-  [Coding in a cloud sandbox](https://github.com/cayu-dev/cayu/blob/main/docs/environment-factories.md#coding-in-a-cloud-sandbox).
+  `cayu guide docs/environment-factories#coding-in-a-cloud-sandbox`.
 - **An Agent deployed on Cayu Cloud:** `BrokeredSandboxCodingEnvironmentFactory`
   (below). The Agent holds no cloud permission, so it can't use the self-hosted
   path; Cloud allocates, leases and destroys the sandbox for it.
@@ -206,7 +206,7 @@ project's dependencies; `workspace_setup_commands` can install them after
 copy-in, with an allowlist naming the package index. A coding app built with
 `cayu new --preset coding` instead picks Docker locally and the broker on
 Cloud with `select_coding_backend`, using one toolchain profile on both. See
-[Coding in a sandbox brokered by Cayu Cloud](https://github.com/cayu-dev/cayu/blob/main/docs/environment-factories.md#coding-in-a-sandbox-brokered-by-cayu-cloud)
+`cayu guide docs/environment-factories#coding-in-a-sandbox-brokered-by-cayu-cloud`
 for leases, copy limits and toolchain profiles in brokered sandboxes.
 
 ## Run a reviewed script and get its files back

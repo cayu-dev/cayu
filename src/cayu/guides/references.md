@@ -163,8 +163,8 @@ proxy, knowledge store, and MCP servers. Register a static environment or an
 `EnvironmentFactory`; choose a default explicitly. Local workspaces and runners
 are development conveniences, not isolation boundaries. Start with Docker for
 local development and Lambda MicroVM for cloud sandboxing. Docker shares the
-host kernel and does not satisfy `ExecutionRequirements.untrusted()`. See the
-[execution path and host table](https://github.com/cayu-dev/cayu/blob/main/docs/execution-capabilities.md#choose-a-sandbox-and-restrict-network-access)
+host kernel and does not satisfy `ExecutionRequirements.untrusted()`. See
+`cayu guide docs/execution-capabilities#choose-a-sandbox-and-restrict-network-access`
 for Docker runners/coding environments, cloud sandboxes and network restrictions.
 
 ## artifacts
@@ -182,7 +182,7 @@ credentials keep provider credentials out of the tool process. Install
 `cayu[egress]` for Docker or `cayu[aws,egress]` for Lambda MicroVM, and select
 an enforcing adapter to
 restrict network access, including credentialless package-index destinations.
-The [virtual-egress guide](https://github.com/cayu-dev/cayu/blob/main/docs/virtual-egress.md)
+`cayu guide docs/virtual-egress`
 shows `VirtualEgressEnvironmentFactory` and deny-by-default policy. The Docker
 coding environment disables networking when no such access is needed.
 
@@ -585,7 +585,7 @@ spend per limit definition. Only a `BudgetPolicy` limit's amount can change with
 starting a new count: what it has reserved and spent in its window counts against
 the new amount. That amount isn't in a session's execution profile either, so a paused
 session resumes under the amount of then. In Cayu Cloud, its setting
-`budget.<name>.max_estimated_cost` changes it without a restart (`docs/managed-settings.md`).
+`budget.<name>.max_estimated_cost` changes it without a restart (`cayu guide docs/managed-settings`).
 Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 

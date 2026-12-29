@@ -190,12 +190,12 @@ cached and are not an error.
 
 OpenAI Responses caches prefixes automatically; Cayu also sends a stable
 `prompt_cache_key` per conversation lineage (forks share it), described under
-"Prompt-cache affinity" in `docs/runtime-contracts.md`. Chat Completions
+`cayu guide docs/runtime-contracts#prompt-cache-affinity`. Chat Completions
 endpoints follow their own provider's caching rules; `ChatCompletionsProvider`
 sends the same key as `prompt_cache_key` when its `prompt_cache_key` setting is on,
 which it is by default only for OpenAI's own API (pass `prompt_cache_key=True` for a
 compatible endpoint that documents the field). Measured before/after
-numbers are in `docs/late-system-message-caching-results.md`.
+numbers are in `cayu guide docs/late-system-message-caching-results`.
 A cache key changes no answer, so neither that setting nor a
 `prompt_cache_key` in `AgentSpec.provider_options` is part of the execution
 profile: turning one on, or changing it, never stops a paused session from
@@ -266,8 +266,8 @@ object (an HTTP error body or a stream's error event) as final, even for an HTTP
 the step fails after one attempt with `retry_disposition` `explicit_nonretryable`.
 A server saying yes does not make an error retryable that Cayu would not retry. When
 the error also names the limit that refused the request, its scope, reset time, name
-and who can change it are kept as `provider_limit_*` fields (the "Limit refusals"
-section of `docs/provider-error-diagnostics.md`).
+and who can change it are kept as `provider_limit_*` fields (see
+`cayu guide docs/provider-error-diagnostics#limit-refusals`).
 
 A provider can also decline a request on policy or safety grounds, as OpenAI does with
 an error code such as `cyber_policy`. The OpenAI, Chat Completions and Gateway
@@ -275,8 +275,8 @@ adapters mark such a `model.error` with `provider_refusal` `policy` and the prov
 code in `provider_refusal_code`, also on `RunOutcome.failure`, so an application can
 tell it from a malformed request, a bad credential or a busy service without knowing
 each provider's codes. The step is not retried on that model; with a
-`RunRequest.failover` it moves to the next configured target (the "Policy refusals"
-section of `docs/provider-error-diagnostics.md`).
+`RunRequest.failover` it moves to the next configured target (see
+`cayu guide docs/provider-error-diagnostics#policy-refusals`).
 
 A gateway in front of a provider can pass a failed upstream request through with a
 status that normally means a refusal, such as HTTP 403 with
@@ -484,7 +484,7 @@ the same preset in a neutral scaffold. Optional `OPENROUTER_HTTP_REFERER` and
 The upstream provider is reported by name (`upstream_provider`) when it is a
 short plain name without a registered secret; other values become a digest. A
 short secret that was never registered can still pass as a name; see
-`docs/provider-error-diagnostics.md`.
+`cayu guide docs/provider-error-diagnostics`.
 
 Put routing controls in `AgentSpec.provider_options["openrouter"]`. Streamed
 `reasoning_details` are concatenated in order and privately replayed unchanged,

@@ -492,7 +492,7 @@ An agent's app can show what the agent is waiting on a person for, and let the
 person decide there: approve or deny a tool call, answer a question, keep or drop a
 knowledge proposal. These are the same records Cayu Cloud and the Developer
 dashboard show, so a decision made in any of them shows as settled in the others,
-with the person who made it. [The agent's inbox](../../../docs/inbox.md) describes
+with the person who made it. `cayu guide docs/inbox` describes
 the routes, item states and conflicts.
 
 ```js
@@ -600,7 +600,7 @@ A card settles through the same inbox routes, so the decision is recorded
 with the person, and the item shows as settled everywhere. `cayu check` warns
 when `web/package-lock.json` resolves the package to another version than the
 installed Cayu. See
-[use the dashboard's pages in your own app](https://github.com/cayu-dev/cayu/blob/main/docs/control-plane.md#use-the-dashboards-pages-in-your-own-app).
+`cayu guide docs/control-plane#use-the-dashboards-pages-in-your-own-app`.
 
 The inbox is the record of what waits and how it was settled. Do not keep a
 "waiting on" list or decision rows of your own.

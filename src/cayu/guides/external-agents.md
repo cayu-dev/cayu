@@ -192,7 +192,7 @@ after the script exits. Use a `claude` CLI version that the installed
 `claude-agent-sdk` supports. `sessions.db` keeps every run until something removes
 it; for a long-lived service, schedule storage retention with
 `run_storage_retention_worker` or `cayu storage prune --apply`
-([storage retention](https://github.com/cayu-dev/cayu/blob/main/docs/storage-retention.md)).
+(`cayu guide docs/storage-retention`).
 
 `local_agent_launch` gives the CLI `PATH`, `HOME` and the locale settings of this
 process, so a CLI that is already logged in keeps using its login. No other host
@@ -842,8 +842,7 @@ still asked about each tool call.
 Both read the files in the folder, which the author of a change under review can edit. To
 give either agent the instructions of a commit you trust instead, leave these options off,
 read the text with `read_workspace_instructions(...)` from `cayu.environments`, and put its
-`content` in the prompt. "Instructions from a commit" in the
-[runtime contracts](../../../docs/runtime-contracts.md#instructions-from-a-commit) has an
+`content` in the prompt. `cayu guide docs/runtime-contracts#instructions-from-a-commit` has an
 example.
 
 ## Record a CLI's own behaviour

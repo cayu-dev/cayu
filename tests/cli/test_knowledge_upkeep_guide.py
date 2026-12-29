@@ -22,7 +22,7 @@ from cayu.knowledge.upkeep import (
     KnowledgeUpkeepCounts,
 )
 
-_DOCS = "../../../docs/memory-foundation.md"
+_DOCS = "cayu guide docs/memory-foundation"
 
 
 def _guide(capsys) -> str:
@@ -119,7 +119,7 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
         "checking-knowledge-against-what-it-rests-on",
         "flagging-knowledge-when-work-that-relied-on-it-is-rejected",
     ):
-        assert f"({_DOCS}#{section})" in guide
+        assert f"`{_DOCS}#{section}`" in guide
 
 
 def test_the_guide_says_what_the_ready_made_upkeep_does(capsys) -> None:

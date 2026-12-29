@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from cayu import AgentSpec, ToolContext
 from cayu.approvals import ResolutionActor, ResolutionActorSource
 from cayu.cli import main
 from cayu.cli._identity import CAYU_CAPABILITIES, CAYU_IDENTITY, CAYU_IS_NOT
-from cayu.cli.guide import _GUIDES, _guide_section
+from cayu.cli.guide import _GUIDES, _guide_section, plugin_marketplace_dir
 from cayu.tools import ToolPolicyDecision, ToolPolicyRequest
 
 
@@ -719,7 +720,7 @@ def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
     section = capsys.readouterr().out
     assert section.startswith("### Durable work")
 
-    references = re.findall(r"`cayu guide ([a-z0-9#-]+)`", section)
+    references = re.findall(r"`cayu guide ([A-Za-z0-9/#-]+)`", section)
     assert "lost-worker" in references
     assert "tool-effects#act-once-recovery" in references
     for reference in references:
@@ -1080,17 +1081,155 @@ def test_guide_accepts_the_file_name_a_topic_is_published_under(capsys) -> None:
     assert by_file == capsys.readouterr().out
 
 
-def test_unknown_guide_topic_suggests_topics_and_explains_repository_docs(capsys) -> None:
+def test_guide_prints_shipped_doc_pages_and_suggests_pages_on_unknown(capsys) -> None:
+    assert main(["guide"]) == 0
+    listing = capsys.readouterr().out
+    assert "cayu guide docs/NAME" in listing
+    assert "docs/project-server" not in listing
+
+    assert main(["guide", "docs/project-server"]) == 0
+    plain = capsys.readouterr().out
+    assert plain.startswith("# Project server process\n")
+
+    assert main(["guide", "docs/project-server", "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["schema_version"] == 1
+    assert document["topic"] == "docs/project-server"
+    assert document["section"] is None
+    assert document["package_source"] == "cayu.docs/project-server.md"
+    assert document["summary"] == "Project server process"
+    assert document["related_topics"] == []
+    assert document["content"] == plain
+    assert document["verification_commands"] == [
+        "uv run --no-sync cayu inspect --json",
+        "uv run --no-sync cayu check --fail-on warning --json",
+    ]
+
+    assert main(["guide", "docs/project-server#serve-the-developer-dashboard", "--json"]) == 0
+    section_doc = json.loads(capsys.readouterr().out)
+    assert section_doc["topic"] == "docs/project-server"
+    assert section_doc["section"] == "serve-the-developer-dashboard"
+    assert section_doc["package_source"] == "cayu.docs/project-server.md"
+    assert section_doc["content"].startswith("## Serve the Developer dashboard\n")
+
+    # Markdown/GitHub anchors with underscores, duplicate heading suffixes, and HTML anchors work
+    # alongside the legacy underscore-stripped guide anchors.
+    assert main(["guide", "docs/private-argument-continuity#run_command", "--json"]) == 0
+    underscore_doc = json.loads(capsys.readouterr().out)
+    assert underscore_doc["content"].startswith("## `run_command`\n")
+
+    assert main(["guide", "docs/private-argument-continuity#runcommand", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["content"] == underscore_doc["content"]
+
+    assert main(["guide", "docs/runtime-contracts#versioning", "--json"]) == 0
+    first_versioning = json.loads(capsys.readouterr().out)["content"]
+    assert main(["guide", "docs/runtime-contracts#versioning-1", "--json"]) == 0
+    second_versioning = json.loads(capsys.readouterr().out)["content"]
+    assert first_versioning.startswith("### Versioning\n")
+    assert second_versioning.startswith("### Versioning\n")
+    assert first_versioning != second_versioning
+
+    assert main(["guide", "docs/cayu-cloud#agent-operator-credentials", "--json"]) == 0
+    html_anchor_doc = json.loads(capsys.readouterr().out)["content"]
+    assert html_anchor_doc.startswith("## Agent Developer dashboard credentials\n")
+
+    assert main(["guide", "docs/recipes/ci-eval-reporting", "--json"]) == 0
+    recipe = json.loads(capsys.readouterr().out)
+    assert recipe["topic"] == "docs/recipes/ci-eval-reporting"
+    assert recipe["package_source"] == "cayu.docs/recipes/ci-eval-reporting.md"
+
+    # Release notes are excluded from shipped package docs.
+    assert main(["guide", "docs/release-notes", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "UNKNOWN_GUIDE_TOPIC"
+
+    # Unknown topic suggests both matching topics and matching doc pages.
     assert main(["guide", "evals"]) == 2
     error = capsys.readouterr().err
     assert "Did you mean:" in error
+    assert "docs/evals" in error
     assert "evals-first" in error
 
+    # Missing `docs/` prefix suggests the shipped doc page.
     assert main(["guide", "project-server", "--json"]) == 2
     report = json.loads(capsys.readouterr().out)["error"]
     assert report["code"] == "UNKNOWN_GUIDE_TOPIC"
-    assert "docs/project-server.md are not shipped with the package" in report["message"]
-    assert isinstance(report["suggestions"], list)
+    assert "docs/project-server" in report["suggestions"]
+
+    # Unknown page suggests a close page when one exists, and exits 2 when none does.
+    assert main(["guide", "docs/project-servr", "--json"]) == 2
+    typo = json.loads(capsys.readouterr().out)["error"]
+    assert typo["code"] == "UNKNOWN_GUIDE_TOPIC"
+    assert "docs/project-server" in typo["suggestions"]
+
+    assert main(["guide", "docs/no-such-page-xyz", "--json"]) == 2
+    missing = json.loads(capsys.readouterr().out)["error"]
+    assert missing["code"] == "UNKNOWN_GUIDE_TOPIC"
+    assert missing["suggestions"] == []
+
+
+def test_shipped_guides_and_skills_address_docs_via_cayu_guide_and_commands_run(capsys) -> None:
+    guides_root = Path(__file__).resolve().parents[2] / "src/cayu/guides"
+    shipped_files = sorted(
+        {
+            *guides_root.glob("*.md"),
+            *plugin_marketplace_dir().rglob("*.md"),
+            *(guides_root / filename for filename, _ in _GUIDES.values()),
+        }
+    )
+    assert shipped_files
+
+    doc_path_pattern = re.compile(r"(?<![A-Za-z0-9_./:-])(?:\.\./)*docs/[A-Za-z0-9_./-]+\.md")
+    markdown_link_pattern = re.compile(r"\]\(([^)\s]+)\)")
+    repo_docs_url_prefix = "https://github.com/cayu-dev/cayu/"
+
+    bad_references: list[str] = []
+    commands_run: set[tuple[str, ...]] = set()
+
+    for path in shipped_files:
+        text = path.read_text(encoding="utf-8")
+        label = str(path.relative_to(guides_root))
+        for match in doc_path_pattern.finditer(text):
+            bad_references.append(f"{label}: {match.group(0)}")
+        for match in markdown_link_pattern.finditer(text):
+            target = match.group(1)
+            if target.startswith(repo_docs_url_prefix):
+                if "/docs/" in target or target.endswith("/docs"):
+                    bad_references.append(f"{label}: {target}")
+            elif "://" not in target and not target.startswith(("mailto:", "#")):
+                link_path = target.split("#", 1)[0].split("?", 1)[0]
+                if link_path.startswith("docs/") or "/docs/" in link_path:
+                    bad_references.append(f"{label}: {target}")
+
+        # Collect every `cayu guide ...` command in inline code (even when wrapped) and shell blocks.
+        candidates: list[str] = []
+        for span in re.findall(r"(?<!`)`([^`]+)`(?!`)", text):
+            normalized = " ".join(span.split())
+            if normalized == "cayu guide" or normalized.startswith("cayu guide "):
+                candidates.append(normalized)
+        for block in re.findall(r"```(?:bash|sh|console)\n(.*?)```", text, re.DOTALL):
+            for line in block.splitlines():
+                line = line.split("  #", 1)[0].strip()
+                if line == "cayu guide" or line.startswith("cayu guide "):
+                    candidates.append(line)
+                for embedded in re.findall(r"\$\((?:uv run )?(cayu guide[^)]*)\)", line):
+                    candidates.append(" ".join(embedded.split()))
+
+        for command in candidates:
+            tokens = tuple(shlex.split(command)[1:])
+            if tokens in commands_run:
+                continue
+            assert main(list(tokens)) == 0, f"{label}: `{command}` failed"
+            assert capsys.readouterr().out, f"{label}: `{command}` printed nothing"
+            commands_run.add(tokens)
+
+    assert bad_references == [], (
+        "Shipped guides and skills must reference docs via `cayu guide docs/NAME[#section]`:\n"
+        + "\n".join(bad_references)
+    )
+    assert any(
+        len(tokens) == 2 and tokens[1].startswith("docs/") and "#" in tokens[1]
+        for tokens in commands_run
+    )
 
 
 def test_restart_tests_guide_example_runs_across_a_restart(capsys, tmp_path: Path) -> None:
@@ -1104,7 +1243,7 @@ def test_restart_tests_guide_example_runs_across_a_restart(capsys, tmp_path: Pat
     namespace["test_refund_survives_restart_before_approval"](tmp_path)
     assert namespace["REFUNDS"] == ["A-1"]
 
-    for reference in re.findall(r"`cayu guide ([a-z0-9#-]+)`", guide):
+    for reference in re.findall(r"`cayu guide ([A-Za-z0-9/#-]+)`", guide):
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()
     assert main(["guide", "authoring"]) == 0
@@ -1534,7 +1673,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
 
     asyncio.run(rerun_reuses_finished_sessions())
 
-    for reference in re.findall(r"`cayu guide ([a-z0-9#-]+)`", guide):
+    for reference in re.findall(r"`cayu guide ([A-Za-z0-9/#-]+)`", guide):
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()
     assert main(["guide", "authoring#cayu-map"]) == 0
@@ -1620,7 +1759,7 @@ def test_external_agents_guide_example_records_a_scrubbed_priced_session(
     assert "1000 input and 200 output tokens" in printed
     assert secret not in printed
 
-    for reference in re.findall(r"`cayu guide ([a-z0-9#-]+)`", guide):
+    for reference in re.findall(r"`cayu guide ([A-Za-z0-9/#-]+)`", guide):
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()
 

@@ -431,8 +431,8 @@ cayu cloud compass findings list my-agent
 Agent must register it. Repeat it to watch several; each `enroll` sets the
 whole list, so an agent left out is no longer watched. `cayu cloud compass
 --help` lists the rest: `show`, `disable`, `pass`, `job`, `missions`, and
-`findings show|accept|dismiss`. The full schema and the Python API are in the
-repository's `docs/evals.md`.
+`findings show|accept|dismiss`. The full schema and the Python API are in
+`cayu guide docs/evals`.
 
 To make an Agent ready for improvement missions, and for who decides its
 objectives, run `cayu guide improvable-agents`.
@@ -483,5 +483,5 @@ Retain the credential-free `report.json` as a CI artifact, then use
 `cayu eval publish report.json` to retry the exact publication without rerunning
 the workload. GitHub metadata defaults come from environment/event fields; use
 `--report-commit` when checkout tests a different SHA from `GITHUB_SHA`.
-See `docs/recipes/ci-eval-reporting.md` for grants, metadata overrides, rotation
+See `cayu guide docs/recipes/ci-eval-reporting` for grants, metadata overrides, rotation
 and the artifact-retention workflow.

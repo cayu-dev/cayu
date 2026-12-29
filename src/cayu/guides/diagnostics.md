@@ -199,7 +199,7 @@ under a condition, or in the same function, method or an enclosing function.
 When a person allows the effect before the run, record it with a tool
 authorization grant or `PreauthorizedToolCallPolicy`, so the policy allows that
 call and no pause is created; see
-[tool authorization grants](../../../docs/tool-authorization-grants.md#preauthorizing-one-exact-call).
+`cayu guide docs/tool-authorization-grants#preauthorizing-one-exact-call`.
 A person's decision relayed with their own identity, and a system actor that
 only denies (an approval deadline), are not reported.
 

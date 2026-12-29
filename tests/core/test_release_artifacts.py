@@ -46,6 +46,7 @@ validate_wheel = artifact_validator["validate_wheel"]
 validate_sidecar_equivalence = artifact_validator["validate_sidecar_equivalence"]
 validate_dashboard_source_equivalence = artifact_validator["validate_dashboard_source_equivalence"]
 validate_dashboard_parts_equivalence = artifact_validator["validate_dashboard_parts_equivalence"]
+validate_docs_equivalence = artifact_validator["validate_docs_equivalence"]
 
 
 def test_built_wheel_serve_startup_timeout_reaps_process(
@@ -111,6 +112,7 @@ def _valid_wheel_names(sidecar: dict[str, bytes] | None = None) -> set[str]:
         "cayu/cli/_targets.py",
         "cayu/cli/__init__.py",
         "cayu/cli/console.py",
+        *{f"cayu/docs/{name}" for name in artifact_validator["_DOC_FILES"]},
         "cayu/examples/__init__.py",
         "cayu/examples/order_support.py",
         "cayu/data/__init__.py",
@@ -300,6 +302,54 @@ def test_release_requires_every_registered_guide(tmp_path: Path, kind: str, file
         validator = validate_sdist
     with pytest.raises(ValueError, match=rf"missing required .*files: .*{re.escape(member)}"):
         validator(archive)
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+@pytest.mark.parametrize("doc_name", ["project-server.md", "recipes/ci-eval-reporting.md"])
+def test_release_requires_shipped_doc_pages(tmp_path: Path, kind: str, doc_name: str) -> None:
+    if kind == "wheel":
+        archive = tmp_path / "missing-doc.whl"
+        member = f"cayu/docs/{doc_name}"
+        _write_wheel(archive, _valid_wheel_names() - {member})
+        validator = validate_wheel
+    else:
+        archive = tmp_path / "missing-doc.tar.gz"
+        member = f"docs/{doc_name}"
+        _write_sdist(archive, omitted_names={member})
+        validator = validate_sdist
+    with pytest.raises(ValueError, match=rf"missing required .*files: .*{re.escape(member)}"):
+        validator(archive)
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+@pytest.mark.parametrize("excluded", ["release-notes.md", "public-api-packages.json"])
+def test_release_rejects_excluded_doc_files(tmp_path: Path, kind: str, excluded: str) -> None:
+    if kind == "wheel":
+        archive = tmp_path / "extra-doc.whl"
+        _write_wheel(archive, _valid_wheel_names() | {f"cayu/docs/{excluded}"})
+        with pytest.raises(ValueError, match="unexpected packaged documentation path"):
+            validate_wheel(archive)
+    else:
+        archive = tmp_path / "extra-doc.tar.gz"
+        _write_sdist(archive, additional_names={f"docs/{excluded}"})
+        with pytest.raises(ValueError, match="unexpected source-distribution path"):
+            validate_sdist(archive)
+
+
+def test_validate_release_artifacts_require_identical_docs(tmp_path: Path) -> None:
+    sdist = tmp_path / f"cayu-{_VERSION}.tar.gz"
+    wheel = tmp_path / f"cayu-{_VERSION}-py3-none-any.whl"
+    _write_sdist(sdist)
+    _write_wheel(wheel, _valid_wheel_names())
+    validate_docs_equivalence(sdist, wheel)
+
+    with pytest.raises(ValueError, match="packaged documentation differs"):
+        validate_docs_equivalence(
+            sdist,
+            wheel,
+            sdist_docs={"project-server.md": b"source"},
+            wheel_docs={"project-server.md": b"wheel"},
+        )
 
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])

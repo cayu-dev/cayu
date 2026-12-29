@@ -268,7 +268,7 @@ tries an approved call that failed once more. A person approves each new proposa
 The proposal stays as it was asked when a later pass brings other arguments. Put what must
 be asked separately in the subject, or close the proposal to have it asked with the new ones.
 When two workers ask at once, one of them raises the proposal, and the other may read it as
-`unsettled` until it was asked. `docs/runtime-contracts.md` has the table of every status.
+`unsettled` until it was asked. `cayu guide docs/runtime-contracts#toolpolicy` has the table of every status.
 Once the last proposal was deleted with `app.delete_session(...)`, the subject isn't asked
 about again: that raises `RunOnceSessionDeleted`, since the call may have run. Use another
 subject to ask again.
@@ -497,7 +497,7 @@ $ uv run --no-sync cayu grants revoke GRANT_ID --reason "No longer routine."
 ```
 
 `--remember` can't be combined with `--as`, `--claim-task` or `--adopt-profile`.
-[From the command line](https://github.com/cayu-dev/cayu/blob/main/docs/tool-authorization-grants.md#from-the-command-line)
+`cayu guide docs/tool-authorization-grants#from-the-command-line`
 has every option, and `--application NAME` for a Cayu Cloud Agent. A grant
 applies in its session; `--scope workspace` needs a workspace the application
 named with `workspace_id=`.
@@ -567,7 +567,7 @@ with `hosting.run_to_wait(...)`. Then:
   inside a task, and repairs a task a crash left out.
 
 Deep guide, with the full example and status codes:
-[external-event waits](https://github.com/cayu-dev/cayu/blob/main/docs/external-event-waits.md#run-them-from-cayu-serve-and-cayu-worker).
+`cayu guide docs/external-event-waits#run-them-from-cayu-serve-and-cayu-worker`.
 
 ## Timers
 
@@ -600,7 +600,7 @@ an entrypoint supports the flag by returning `run_task_worker_until_idle(...)`
 when `worker_until_idle_requested()` is true. Create a pause's timers from a
 runtime hook, in whichever process the session pauses, so the store's next due
 time covers them.
-Deep guide: [task scheduling](https://github.com/cayu-dev/cayu/blob/main/docs/task-scheduling.md).
+Deep guide: `cayu guide docs/task-scheduling`.
 
 For the agent itself to wait, register `SleepUntilTool()`. The session sleeps with
 nothing running, and `run_task_worker` continues the same tool call when its wake
@@ -635,7 +635,7 @@ hasn't ended. It then has that one successor and never starts again. Close it fi
 (`app.close_session`) when it was interrupted and still keeps a sandbox, or when nobody knows
 whether one of its calls took effect: the successor then starts with the names of those calls,
 and `unknown_tool_calls` lists them.
-Deep guide: [session forks](https://github.com/cayu-dev/cayu/blob/main/docs/session-forks.md).
+Deep guide: `cayu guide docs/session-forks`.
 
 ## Recurring work on a schedule
 
@@ -691,7 +691,7 @@ runs, and pauses and resumes them for `admin` and `developer`.
 
 The task store records each run's status and result and the next one queued. Do
 not keep a "last ran at" or run-history table of your own. Deep guide:
-[recurring series](https://github.com/cayu-dev/cayu/blob/main/docs/task-scheduling.md#recurring-series).
+`cayu guide docs/task-scheduling#recurring-series`.
 
 ## Event retry policy
 
