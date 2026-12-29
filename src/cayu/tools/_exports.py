@@ -438,6 +438,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "WebFetchHttpTransport": ("cayu.tools.web", "WebFetchHttpTransport"),
     "WebFetchResolver": ("cayu.tools.web", "WebFetchResolver"),
     "WebFetchTool": ("cayu.tools.web", "WebFetchTool"),
+    "WebPageText": ("cayu.tools.web", "WebPageText"),
     "WebSearchAdapter": ("cayu.tools.web", "WebSearchAdapter"),
     "WebSearchAdapterRequest": ("cayu.tools.web", "WebSearchAdapterRequest"),
     "WebSearchRestrictions": ("cayu.tools.web", "WebSearchRestrictions"),
@@ -479,6 +480,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "tool_catalogue_descriptors_within_ceiling",
     ),
     "validate_application_tool_name": ("cayu.tools.catalogue", "validate_application_tool_name"),
+    "web_page_text": ("cayu.tools.web", "web_page_text"),
     "ToolCallSummary": ("cayu.tools.outcomes", "ToolCallSummary"),
 }
 
@@ -757,6 +759,7 @@ PUBLIC_NAMES = [
     "WebFetchHttpTransport",
     "WebFetchResolver",
     "WebFetchTool",
+    "WebPageText",
     "WebSearchAdapter",
     "WebSearchAdapterRequest",
     "WebSearchRestrictions",
@@ -787,5 +790,6 @@ PUBLIC_NAMES = [
     "fit_items",
     "tool_catalogue_descriptors_within_ceiling",
     "validate_application_tool_name",
+    "web_page_text",
     "ToolCallSummary",
 ]

@@ -733,6 +733,61 @@ def test_public_pages_reference_example_refuses_loopback_without_network(capsys)
         asyncio.run(namespace["read_page"]("https://127.0.0.1/"))
 
 
+def test_tool_effects_web_page_text_example_runs_on_stored_page(capsys) -> None:
+    import httpx
+
+    from cayu.egress import EgressDestinationDeniedError
+    from cayu.tools import WebPageText
+
+    assert main(["guide", "references#public-pages"]) == 0
+    references_section = " ".join(capsys.readouterr().out.split())
+    assert "`web_page_text`" in references_section
+    assert "`WebPageText`" in references_section
+    assert "`untrusted_content_source = True`" in references_section
+    assert "`cayu guide outside-text`" in references_section
+
+    assert main(["guide", "tool-effects#fetch-public-pages-with-webfetchtool"]) == 0
+    section = capsys.readouterr().out
+    normalized = " ".join(section.split())
+    assert "`web_page_text`" in section
+    assert "untrusted" in normalized.lower()
+    assert "`untrusted_content_source = True`" in section
+    assert "`cayu guide outside-text`" in section
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 2
+    namespace: dict[str, Any] = {}
+    exec(
+        compile(snippets[1], "tool-effects#fetch-public-pages-with-webfetchtool", "exec"),
+        namespace,
+    )
+    with pytest.raises(EgressDestinationDeniedError):
+        asyncio.run(namespace["fetch_page_text"]("https://127.0.0.1/"))
+
+    stored_html = (
+        b"<!doctype html><html><head><title>Status Page</title></head>"
+        b"<body><h1>All Systems Operational</h1><p>No incidents.</p></body></html>"
+    )
+
+    def serve_stored_page(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://example.com/status"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=stored_html,
+            request=request,
+        )
+
+    namespace["PublicHttpTransport"] = lambda: httpx.MockTransport(serve_stored_page)
+    page = asyncio.run(namespace["fetch_page_text"]("https://example.com/status"))
+    assert page == WebPageText(
+        title="Status Page",
+        text="All Systems Operational\nNo incidents.",
+        links=(),
+        truncation_reasons=(),
+    )
+
+
 def test_every_cayu_map_row_routes_to_a_package_shipped_local_guide(capsys) -> None:
     assert main(["guide", "authoring#cayu-map"]) == 0
     authoring = capsys.readouterr().out

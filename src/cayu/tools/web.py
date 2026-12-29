@@ -18,6 +18,7 @@ from urllib.parse import SplitResult, quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
+from cayu._validation import FrozenJsonDict
 from cayu.egress._resolution import (
     InvalidResolvedAddressError,
     ProhibitedResolvedAddressError,
@@ -168,6 +169,111 @@ class _WebFetchRedirectDeniedError(Exception):
 
 class _WebFetchUnsupportedContentError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class WebPageText:
+    """Plain text and metadata extracted from a fetched web page.
+
+    The returned ``title``, ``text`` and ``links`` were written by the page's author
+    and are untrusted outside text, without ``WebFetchTool``'s
+    ``<untrusted_web_content>`` framing. Mark the text as untrusted before putting it
+    into a prompt; a tool that returns it sets ``untrusted_content_source = True``.
+    See ``cayu guide outside-text``.
+    """
+
+    title: str | None
+    text: str
+    links: tuple[Mapping[str, Any], ...] = ()
+    truncation_reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "links",
+            tuple(
+                link if type(link) is FrozenJsonDict else FrozenJsonDict(link)
+                for link in self.links
+            ),
+        )
+        object.__setattr__(self, "truncation_reasons", tuple(self.truncation_reasons))
+
+
+async def web_page_text(
+    content: bytes,
+    *,
+    content_type: str | None = None,
+    url: str | None = None,
+    links: bool = False,
+    max_content_bytes: int | None = None,
+) -> WebPageText:
+    """Convert a fetched web page to the plain text ``WebFetchTool`` extracts.
+
+    Accepts the same HTML and text content types and character sets as
+    :class:`WebFetchTool`, raising ``ValueError`` for unsupported or missing content
+    types. With ``links=True``, ``url`` is required to resolve relative addresses;
+    ``text`` numbers only links to other pages accepted by :class:`WebFetchTool`'s
+    URL rules (HTTPS on port 443, so relative links resolving to HTTP are omitted)
+    and lists their addresses after it, and ``links`` holds the same entries as
+    read-only mappings. With ``max_content_bytes=None`` (the default), the whole
+    page is returned; pass a positive byte limit to bound the output and report cuts
+    in ``truncation_reasons``.
+
+    The returned text is untrusted: the page's author wrote it, and it does not carry
+    ``WebFetchTool``'s ``<untrusted_web_content>`` lines. Mark it as untrusted before
+    putting it into a prompt; a tool that returns it sets
+    ``untrusted_content_source = True``. See ``cayu guide outside-text``.
+    """
+
+    if not isinstance(content, (bytes, bytearray)):
+        raise TypeError("content must be bytes.")
+    if content_type is not None and type(content_type) is not str:
+        raise TypeError("content_type must be a string or None.")
+    if url is not None and type(url) is not str:
+        raise TypeError("url must be a string or None.")
+    if type(links) is not bool:
+        raise TypeError("links must be a bool.")
+    if max_content_bytes is not None and (
+        type(max_content_bytes) is not int or max_content_bytes < 1
+    ):
+        raise ValueError("max_content_bytes must be a positive integer or None.")
+    if links:
+        if url is None or not url.strip():
+            raise ValueError("url is required when links=True.")
+        try:
+            split = urlsplit(url)
+            _ = split.port
+        except ValueError as exc:
+            raise ValueError("url must be an absolute HTTP or HTTPS URL when links=True.") from exc
+        if (
+            split.scheme.lower() not in {"http", "https"}
+            or not split.netloc
+            or split.hostname is None
+        ):
+            raise ValueError("url must be an absolute HTTP or HTTPS URL when links=True.")
+
+    headers = {} if content_type is None else {"content-type": content_type}
+    extracted = await _extract_page(
+        WebFetchHttpResponse(status_code=200, headers=headers, body=bytes(content)),
+        max_content_bytes,
+        links_from=url if links else None,
+    )
+    if extracted is None:
+        parsed_type, _ = _parse_content_type(content_type)
+        detail = repr(parsed_type) if parsed_type else "missing"
+        raise ValueError(f"Unsupported content type: {detail}.")
+    text = extracted.content if extracted.links is None else extracted.links.shown
+    extracted_links = (
+        tuple(FrozenJsonDict(link) for link in extracted.links.links)
+        if extracted.links is not None
+        else ()
+    )
+    return WebPageText(
+        title=extracted.title,
+        text=text,
+        links=extracted_links,
+        truncation_reasons=extracted.truncation_reasons,
+    )
 
 
 @dataclass(frozen=True)
@@ -1372,7 +1478,7 @@ def _web_search_content_types(value: Any) -> tuple[str, ...]:
 class _BoundedNormalizedText:
     _LINE_BREAKS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 
-    def __init__(self, max_bytes: int, *, preserve_line_breaks: bool) -> None:
+    def __init__(self, max_bytes: int | None, *, preserve_line_breaks: bool) -> None:
         self.max_bytes = max_bytes
         self.preserve_line_breaks = preserve_line_breaks
         self._buffer = bytearray()
@@ -1393,7 +1499,7 @@ class _BoundedNormalizedText:
                 continue
             separator = self._pending_separator if self._buffer else None
             candidate = f"{separator or ''}{character}".encode()
-            if len(self._buffer) + len(candidate) > self.max_bytes:
+            if self.max_bytes is not None and len(self._buffer) + len(candidate) > self.max_bytes:
                 self.truncated = True
                 continue
             self._buffer.extend(candidate)
@@ -1413,14 +1519,14 @@ class _BoundedNormalizedText:
 
 
 class _TextExtractor(HTMLParser):
-    def __init__(self, max_content_bytes: int) -> None:
+    def __init__(self, max_content_bytes: int | None) -> None:
         super().__init__(convert_charrefs=True)
         self.content = _BoundedNormalizedText(
             max_content_bytes,
             preserve_line_breaks=True,
         )
         self.title = _BoundedNormalizedText(
-            MAX_WEB_FETCH_TITLE_BYTES,
+            None if max_content_bytes is None else MAX_WEB_FETCH_TITLE_BYTES,
             preserve_line_breaks=False,
         )
         self._head_depth = 0
@@ -1506,7 +1612,7 @@ class _LinkedTextExtractor(_TextExtractor):
     the first of them that doesn't fit, so no number is ever shown without its address.
     """
 
-    def __init__(self, max_content_bytes: int, page_url: str) -> None:
+    def __init__(self, max_content_bytes: int | None, page_url: str) -> None:
         super().__init__(max_content_bytes)
         self._limit = max_content_bytes
         self._base = page_url
@@ -1583,17 +1689,19 @@ class _LinkedTextExtractor(_TextExtractor):
         number = len(self._links) + 1 if known is None else known["number"]
         # A link without text of its own is shown by its name.
         marker = f"{name} [link {number}]" if name and not text else f"[link {number}]"
-        cost = len(marker.encode()) + 1
-        if known is None:
-            cost += len(f"[link {number}] {address}")
-            cost += 1 if self._links else len(_LINKS_HEADING)
-        if cost > self.content.max_bytes - self.content.size:
+        if self._limit is not None:
+            assert self.content.max_bytes is not None
+            cost = len(marker.encode()) + 1
             if known is None:
-                self._too_large.add(address)
-            # One that fits no result of this size doesn't end the text.
-            self.content.truncated = cost <= self._limit
-            return
-        self.content.max_bytes -= cost
+                cost += len(f"[link {number}] {address}")
+                cost += 1 if self._links else len(_LINKS_HEADING)
+            if cost > self.content.max_bytes - self.content.size:
+                if known is None:
+                    self._too_large.add(address)
+                # One that fits no result of this size doesn't end the text.
+                self.content.truncated = cost <= self._limit
+                return
+            self.content.max_bytes -= cost
         separator = "\n" if not text and self.content.at_line_break else " "
         self._markers.append((self.content.size, separator, marker))
         if known is None:
@@ -1695,7 +1803,7 @@ def _clean_href(value: str) -> str:
 
 async def _extract_page(
     response: WebFetchHttpResponse,
-    max_content_bytes: int,
+    max_content_bytes: int | None,
     *,
     links_from: str | None = None,
 ) -> _ExtractedPage | None:
@@ -1806,8 +1914,10 @@ __all__ = [
     "WebFetchHttpTransport",
     "WebFetchResolver",
     "WebFetchTool",
+    "WebPageText",
     "WebSearchAdapter",
     "WebSearchAdapterRequest",
     "WebSearchRestrictions",
     "WebSearchTool",
+    "web_page_text",
 ]

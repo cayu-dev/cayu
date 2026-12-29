@@ -396,10 +396,12 @@ from cayu.tools.web import WebFetchHttpResponse as WebFetchHttpResponse
 from cayu.tools.web import WebFetchHttpTransport as WebFetchHttpTransport
 from cayu.tools.web import WebFetchResolver as WebFetchResolver
 from cayu.tools.web import WebFetchTool as WebFetchTool
+from cayu.tools.web import WebPageText as WebPageText
 from cayu.tools.web import WebSearchAdapter as WebSearchAdapter
 from cayu.tools.web import WebSearchAdapterRequest as WebSearchAdapterRequest
 from cayu.tools.web import WebSearchRestrictions as WebSearchRestrictions
 from cayu.tools.web import WebSearchTool as WebSearchTool
+from cayu.tools.web import web_page_text as web_page_text
 from cayu.tools.web_access import WebAccessCircuitPolicy as WebAccessCircuitPolicy
 from cayu.tools.web_access import WebAccessEvidence as WebAccessEvidence
 from cayu.tools.web_access import WebAccessEvidenceSource as WebAccessEvidenceSource

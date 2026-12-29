@@ -696,8 +696,31 @@ When your own code fetches public pages (a scheduled scan, a package index, or a
 site audit that records every hop's status, headers, type and body), give your
 HTTPX client `cayu.egress.PublicHttpTransport`. It makes the same address check
 part of opening each connection and leaves statuses, types and bodies to you;
-see `cayu guide references#public-pages` and
+pass the response body to `web_page_text` from `cayu.tools` to get the same
+plain text `WebFetchTool` extracts, without a default byte bound or the tool's
+`<untrusted_web_content>` lines. See `cayu guide references#public-pages` and
 `cayu guide docs/web-fetch#an-applications-own-requests`.
+
+```python
+import httpx
+
+from cayu.egress import PublicHttpTransport
+from cayu.tools import WebPageText, web_page_text
+
+
+async def fetch_page_text(url: str) -> WebPageText:
+    async with httpx.AsyncClient(transport=PublicHttpTransport()) as client:
+        response = await client.get(url)
+    return await web_page_text(
+        response.content,
+        content_type=response.headers.get("content-type"),
+        url=str(response.url),
+    )
+```
+
+The returned text is untrusted: the page's author wrote it. Before putting it
+into a prompt, mark it as untrusted; a tool that returns it sets
+`untrusted_content_source = True`. See `cayu guide outside-text`.
 
 ## Keep a tool's result inside its bound
 

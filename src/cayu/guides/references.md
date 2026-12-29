@@ -145,6 +145,14 @@ leaves timeouts, response size, and the number of redirects to the application.
 See `cayu guide docs/web-fetch#an-applications-own-requests` for bounded
 streaming across redirects.
 
+To convert a fetched response to plain text (and optionally resolved links) the
+way `WebFetchTool` does, pass its body to `web_page_text` from `cayu.tools`
+(returns a frozen `WebPageText`, unbounded unless `max_content_bytes` is given).
+Its text is untrusted outside text without `<untrusted_web_content>` framing:
+mark it untrusted before putting it into a prompt, and set
+`untrusted_content_source = True` on any tool that returns it; see
+`cayu guide outside-text`.
+
 ## approvals
 
 Run `cayu guide order-support` for the installed restartable support agent and
