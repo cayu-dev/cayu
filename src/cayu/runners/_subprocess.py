@@ -16,6 +16,7 @@ from cayu.runners._cleanup import _cleanup_artifact
 from cayu.runners._diagnostics import SubprocessLaunchRefused, tag_runner_failure_phase
 from cayu.runners._process_groups import _group_can_execute, _group_exists
 from cayu.runners._redacted_output import RedactedOutputCapture
+from cayu.runners._supervised_command import SupervisedCommand, let_it_outlive_its_transport
 from cayu.runners.base import ExecResult, attach_cancellation_artifacts
 from cayu.vaults import SecretRedactor
 from cayu.vaults.redaction import _bounded_redacted_head
@@ -169,6 +170,38 @@ class SubprocessCommand:
         return "shell"
 
 
+def _result_of_failed_launch(
+    error: Exception,
+    command: SubprocessCommand,
+    *,
+    redactor: SecretRedactor,
+    output_limit: int | None,
+) -> ExecResult:
+    """What a command that isn't there or can't be run gives. Any other failure is raised."""
+
+    if isinstance(error, FileNotFoundError):
+        message, exit_code = f"Command not found: {command.command_name}", 127
+    elif isinstance(error, PermissionError):
+        message, exit_code = f"Command not executable: {command.command_name}", 126
+    else:
+        if isinstance(error, OSError) and error.errno == errno.E2BIG:
+            refusal = SubprocessLaunchRefused(errno.E2BIG, "Local subprocess launch refused")
+            tag_runner_failure_phase(refusal, "launch")
+            raise refusal from None
+        tag_runner_failure_phase(error, "launch")
+        raise error
+    return _redact_and_bound_exec_result(
+        ExecResult(
+            stderr=message,
+            exit_code=exit_code,
+            stdout_bytes=0,
+            stderr_bytes=len(message.encode("utf-8")),
+        ),
+        redactor=redactor,
+        output_limit=output_limit,
+    )
+
+
 async def run_subprocess(
     command: SubprocessCommand,
     *,
@@ -183,11 +216,13 @@ async def run_subprocess(
     output_redactor: SecretRedactor | None = None,
     start_new_session: bool | None = None,
     report_cleanup: bool = False,
+    supervised: SupervisedCommand | None = None,
 ) -> ExecResult:
     """Run a subprocess with bounded output, timeout, and cancellation cleanup.
 
     Only LocalRunner opts into report_cleanup: killing a local adapter helper
     does not establish quiescence of the remote command that helper launched.
+    ``supervised`` holds the same command and environment, for a supervisor to run.
     """
 
     if type(command) is not SubprocessCommand:
@@ -218,22 +253,28 @@ async def run_subprocess(
     environment = copy_runner_env(env, inherit_env=False)
     env = None
     use_new_session = os.name == "posix" if start_new_session is None else start_new_session
+    started_command, pass_fds = owned_command, ()
+    if supervised is not None:
+        environment = dict(supervised.environment)
+        started_command = SubprocessCommand(argv=supervised.start())
+        pass_fds = supervised.pass_fds
 
     try:
-        if owned_command.argv is not None:
+        if started_command.argv is not None:
             if os.name == "posix":
                 spawn = asyncio.create_subprocess_exec(
-                    *owned_command.argv,
+                    *started_command.argv,
                     cwd=working_dir,
                     env=environment,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=use_new_session,
+                    pass_fds=pass_fds,
                 )
             else:
                 spawn = asyncio.create_subprocess_exec(
-                    *owned_command.argv,
+                    *started_command.argv,
                     cwd=working_dir,
                     env=environment,
                     stdin=asyncio.subprocess.PIPE,
@@ -272,6 +313,8 @@ async def run_subprocess(
         if launch_cancellation is not None:
             failure = launch.exception() if launch.done() else TimeoutError()
             if failure is not None:
+                if supervised is not None:
+                    supervised.never_ran()
                 # A program that isn't there or can't be run was never started, so there
                 # is nothing to stop. After any other failure that isn't known.
                 if report_cleanup:
@@ -281,38 +324,16 @@ async def run_subprocess(
                     )
                 raise launch_cancellation
         process = launch.result()
-    except FileNotFoundError:
-        message = f"Command not found: {owned_command.command_name}"
-        return _redact_and_bound_exec_result(
-            ExecResult(
-                stderr=message,
-                exit_code=127,
-                stdout_bytes=0,
-                stderr_bytes=len(message.encode("utf-8")),
-            ),
-            redactor=redactor,
-            output_limit=output_limit,
-        )
-    except PermissionError:
-        message = f"Command not executable: {owned_command.command_name}"
-        return _redact_and_bound_exec_result(
-            ExecResult(
-                stderr=message,
-                exit_code=126,
-                stdout_bytes=0,
-                stderr_bytes=len(message.encode("utf-8")),
-            ),
-            redactor=redactor,
-            output_limit=output_limit,
-        )
-
+        if supervised is not None:
+            let_it_outlive_its_transport(process)
+            if launch_cancellation is None:
+                supervised.admit()
     except Exception as error:
-        if isinstance(error, OSError) and error.errno == errno.E2BIG:
-            refusal = SubprocessLaunchRefused(errno.E2BIG, "Local subprocess launch refused")
-            tag_runner_failure_phase(refusal, "launch")
-            raise refusal from None
-        tag_runner_failure_phase(error, "launch")
-        raise
+        if supervised is not None:
+            supervised.never_ran()
+        return _result_of_failed_launch(
+            error, owned_command, redactor=redactor, output_limit=output_limit
+        )
 
     stdout = RedactedOutputCapture(redactor=redactor, limit=output_limit)
     binary_stdout = (
@@ -358,7 +379,7 @@ async def run_subprocess(
             )
             await _cleanup_failed_subprocess_io(
                 process,
-                process_group=use_new_session,
+                process_group=use_new_session if supervised is None else supervised,
                 stdin_task=stdin_task,
                 stdout_task=stdout_task,
                 stderr_task=stderr_task,
@@ -370,7 +391,7 @@ async def run_subprocess(
         if timed_out:
             cleanup_complete = await _kill_timed_out_process(
                 process,
-                process_group=use_new_session,
+                process_group=use_new_session if supervised is None else supervised,
                 stdin_task=stdin_task,
                 stdout_task=stdout_task,
                 stderr_task=stderr_task,
@@ -383,14 +404,22 @@ async def run_subprocess(
                 stdout_task,
                 stderr_task,
                 wait_task,
+                supervised=supervised is not None,
                 captures=(stdout if binary_stdout is None else binary_stdout, stderr),
             )
         else:
             await asyncio.gather(stdout_task, stderr_task)
+            if supervised is not None:
+                try:
+                    supervised.raise_failure()
+                except OSError as error:
+                    return _result_of_failed_launch(
+                        error, owned_command, redactor=redactor, output_limit=output_limit
+                    )
     except asyncio.CancelledError as cancellation:
         cleanup_complete = await _cleanup_cancelled_process(
             process,
-            process_group=use_new_session,
+            process_group=use_new_session if supervised is None else supervised,
             stdin_task=stdin_task,
             stdout_task=stdout_task,
             stderr_task=stderr_task,
@@ -660,8 +689,11 @@ def _copy_cwd(cwd: Path | str | None) -> str | None:
 async def _kill_process(
     process: asyncio.subprocess.Process,
     *,
-    process_group: bool,
+    process_group: bool | SupervisedCommand,
 ) -> bool:
+    if isinstance(process_group, SupervisedCommand):
+        process_group.stop()
+        return True
     if os.name == "posix" and process_group:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -677,7 +709,7 @@ async def _kill_process(
 async def _kill_timed_out_process(
     process: asyncio.subprocess.Process,
     *,
-    process_group: bool,
+    process_group: bool | SupervisedCommand,
     stdin_task: asyncio.Task[None],
     stdout_task: asyncio.Task[None],
     stderr_task: asyncio.Task[None],
@@ -711,7 +743,7 @@ async def _kill_timed_out_process(
 async def _cleanup_cancelled_process(
     process: asyncio.subprocess.Process,
     *,
-    process_group: bool,
+    process_group: bool | SupervisedCommand,
     stdin_task: asyncio.Task[None],
     stdout_task: asyncio.Task[None],
     stderr_task: asyncio.Task[None],
@@ -728,8 +760,11 @@ async def _cleanup_cancelled_process(
     except Exception:
         # Cancellation stays authoritative even if the preferred tree cleanup
         # fails unexpectedly. Make one final best-effort direct-child kill.
-        with contextlib.suppress(OSError):
-            process.kill()
+        if isinstance(process_group, SupervisedCommand):
+            process_group.stop()
+        else:
+            with contextlib.suppress(OSError):
+                process.kill()
     finally:
         try:
             io_cancellation = await _cleanup_io_tasks_resisting_cancellation(
@@ -743,7 +778,9 @@ async def _cleanup_cancelled_process(
             # A cancelled reader may stop after its last data chunk but before
             # consuming EOF. Close remaining pipe transports while the event
             # loop is alive; closure alone does not prove child termination.
-            detached = _detach_process(process)
+            detached = _detach_process(
+                process, supervised=isinstance(process_group, SupervisedCommand)
+            )
     return (
         complete
         and detached
@@ -762,7 +799,7 @@ def _subprocess_io_settled(process: asyncio.subprocess.Process, *tasks: asyncio.
 async def _cleanup_failed_subprocess_io(
     process: asyncio.subprocess.Process,
     *,
-    process_group: bool,
+    process_group: bool | SupervisedCommand,
     stdin_task: asyncio.Task[None],
     stdout_task: asyncio.Task[None],
     stderr_task: asyncio.Task[None],
@@ -789,7 +826,7 @@ async def _cleanup_failed_subprocess_io(
 async def _kill_process_and_wait(
     process: asyncio.subprocess.Process,
     *,
-    process_group: bool,
+    process_group: bool | SupervisedCommand,
     wait_task: asyncio.Task[int],
 ) -> bool:
     tree_killed = await _kill_process(process, process_group=process_group)
@@ -802,6 +839,8 @@ async def _kill_process_and_wait(
     wait_task.result()
     if process.returncode is None:
         return False
+    if isinstance(process_group, SupervisedCommand):
+        return process_group.stopped()
     # Killing the leader alone is insufficient. Require the owned POSIX group
     # to be gone and the wait to have completed. I/O EOF is checked separately.
     return await _await_group_stopped(process.pid, started=started)
@@ -950,6 +989,7 @@ async def _bounded_drain(
     stderr_task: asyncio.Task[None],
     wait_task: asyncio.Task[int],
     *,
+    supervised: bool,
     captures: tuple[RedactedOutputCapture | _BinaryOutputCapture, ...],
 ) -> None:
     """Await the post-kill exit + read tasks under a wall-clock bound.
@@ -971,24 +1011,32 @@ async def _bounded_drain(
         for capture in captures:
             capture.truncated = True
         await _cleanup_io_tasks(stdout_task, stderr_task, wait_task)
-        _detach_process(process)
+        _detach_process(process, supervised=supervised)
     except asyncio.CancelledError:
         await _cleanup_io_tasks(stdout_task, stderr_task, wait_task)
-        _detach_process(process)
+        _detach_process(process, supervised=supervised)
         raise
 
 
-def _detach_process(process: asyncio.subprocess.Process) -> bool:
+def _detach_process(process: asyncio.subprocess.Process, *, supervised: bool) -> bool:
     """Close the subprocess transport after abandoning a pipe-holding child.
 
     The direct child is already killed; closing the transport releases our pipe
     ends while the loop is still running, avoiding an "event loop is closed"
     teardown warning if a leaked descendant keeps the write ends open.
+
+    A supervisor may still be ending its command, and its transport stays to await its exit.
+    Only the pipes are closed.
     """
     transport = getattr(process, "_transport", None)
     if transport is None:
         return False
     try:
+        if supervised:
+            for descriptor in range(3):
+                if (pipe := transport.get_pipe_transport(descriptor)) is not None:
+                    pipe.close()
+            return True
         transport.close()
     except Exception:
         return False

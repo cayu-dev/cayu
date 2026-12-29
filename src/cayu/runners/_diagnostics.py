@@ -15,6 +15,7 @@ class SubprocessLaunchRefused(OSError):
 # What Cayu's own runners, sandbox broker and workspaces raise. A sandbox that isn't made can have
 # any of them as its reason.
 _CAYU_ERROR_TYPE_NAMES = """
+    ChildReapObservationError CommandSupervisorLost
     DockerContainerOwnershipError DockerRuntimeConfigurationError EnvironmentMaterializationError
     LambdaMicroVMAllocationRecoveryError LambdaMicroVMAllocationTerminated
     LambdaMicroVMBrowserControlError LambdaMicroVMBrowserWorkloadError

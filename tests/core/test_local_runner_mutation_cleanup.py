@@ -70,8 +70,8 @@ def test_native_local_runner_cleanup_preserves_mutation_authority(tmp_path, mode
         if mode == "io_failure":
             original_detach = subprocess_module._detach_process
 
-            def failed_detach(process):
-                original_detach(process)
+            def failed_detach(process, *, supervised):
+                original_detach(process, supervised=supervised)
                 return False
 
             monkeypatch.setattr(subprocess_module, "_detach_process", failed_detach)

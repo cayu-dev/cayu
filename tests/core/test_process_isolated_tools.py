@@ -5,7 +5,9 @@ import base64
 import json
 import os
 import signal
+import subprocess
 import sys
+import textwrap
 import time
 import warnings
 from collections.abc import Mapping
@@ -39,6 +41,7 @@ from cayu.events import Event, EventType
 from cayu.messages import Message, ToolResultPart
 from cayu.observability.hooks import BeforeToolCallDecision, BeforeToolCallHookContext, RuntimeHook
 from cayu.providers.base import ModelStreamEvent
+from cayu.runners import _process_tree as process_tree
 from cayu.runtime import _isolated_tool_process as isolated_process
 from cayu.runtime import _isolated_tool_supervisor as isolated_supervisor
 from cayu.runtime import _tool_execution as tool_execution
@@ -507,11 +510,11 @@ def test_supervisor_observation_failure_retains_cleanup_ownership(
     def retry_sleep(_seconds: float) -> None:
         raise RetryObserved
 
-    monkeypatch.setattr(isolated_supervisor, "_direct_children", unavailable_children)
-    monkeypatch.setattr(isolated_supervisor.time, "sleep", retry_sleep)
+    monkeypatch.setattr(process_tree, "direct_children", unavailable_children)
+    monkeypatch.setattr(process_tree.time, "sleep", retry_sleep)
 
     with pytest.raises(RetryObserved):
-        isolated_supervisor._settle_owned_children(
+        process_tree.settle_owned_children(
             worker_process_group_id=123,
             worker_status=None,
             term_grace_seconds=0.1,
@@ -607,13 +610,13 @@ def test_supervisor_reaping_retains_only_worker_status_under_descendant_churn(
     )
 
     monkeypatch.setattr(
-        isolated_supervisor.os,
+        process_tree.os,
         "waitpid",
         lambda _pid, _options: next(observations),
     )
 
     assert (
-        isolated_supervisor._reap_exited(
+        process_tree.reap_exited(
             worker_pid=worker_pid,
             worker_status=None,
         )
@@ -639,12 +642,12 @@ def test_supervisor_reaping_preserves_worker_status_across_transient_wait_error(
             raise observation
         return observation
 
-    monkeypatch.setattr(isolated_supervisor.os, "waitpid", observe)
-    monkeypatch.setattr(isolated_supervisor, "_direct_children", lambda: ())
-    monkeypatch.setattr(isolated_supervisor.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(process_tree.os, "waitpid", observe)
+    monkeypatch.setattr(process_tree, "direct_children", lambda: ())
+    monkeypatch.setattr(process_tree.time, "sleep", lambda _seconds: None)
 
     assert (
-        isolated_supervisor._settle_owned_children(
+        process_tree.settle_owned_children(
             worker_process_group_id=worker_pid,
             worker_status=None,
             term_grace_seconds=0.1,
@@ -861,26 +864,26 @@ def test_supervisor_stops_signalling_worker_group_after_leader_is_reaped(
     child_signals: list[tuple[int, signal.Signals]] = []
 
     monkeypatch.setattr(
-        isolated_supervisor,
-        "_reap_exited",
+        process_tree,
+        "reap_exited",
         lambda **kwargs: kwargs["worker_status"],
     )
-    monkeypatch.setattr(isolated_supervisor, "_direct_children", lambda: next(observed_children))
+    monkeypatch.setattr(process_tree, "direct_children", lambda: next(observed_children))
     monkeypatch.setattr(
-        isolated_supervisor,
-        "_signal_group",
+        process_tree,
+        "signal_group",
         lambda process_group_id, selected_signal: group_signals.append(
             (process_group_id, selected_signal)
         ),
     )
     monkeypatch.setattr(
-        isolated_supervisor,
-        "_signal_pid",
+        process_tree,
+        "signal_pid",
         lambda child_pid, selected_signal: child_signals.append((child_pid, selected_signal)),
     )
-    monkeypatch.setattr(isolated_supervisor.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(process_tree.time, "sleep", lambda _seconds: None)
 
-    isolated_supervisor._settle_owned_children(
+    process_tree.settle_owned_children(
         worker_process_group_id=123,
         worker_status=0,
         term_grace_seconds=0.1,
@@ -5375,3 +5378,67 @@ def test_public_runtime_propagates_execution_deadline_to_isolated_worker() -> No
         assert events[-1].type is EventType.SESSION_COMPLETED
 
     asyncio.run(run())
+
+
+@pytest.mark.process
+def test_a_process_forked_from_a_lost_parent_does_not_keep_its_tool_running(tmp_path: Path) -> None:
+    """The fork holds a copy of the control pipe, whose end says nothing then."""
+
+    started, pids = tmp_path / "started", tmp_path / "pids"
+    code = f"""
+        import asyncio, os, time
+        from pathlib import Path
+        from tests.core.test_process_isolated_tools import _execute, _tool
+
+        async def main():
+            tool = _tool(
+                mode="gil_block",
+                deadline_seconds=600,
+                factory_config={{"seconds": 600, "started_path": {str(started)!r}}},
+            )
+            call = asyncio.create_task(_execute(tool))
+            while not Path({str(started)!r}).exists():
+                await asyncio.sleep(0.01)
+            [supervisor] = Path(f"/proc/self/task/{{os.getpid()}}/children").read_text().split()
+            if (fork := os.fork()) == 0:
+                time.sleep(600)
+            Path({str(pids)!r}).write_text(f"{{fork}} {{supervisor}}\\n")
+            await call
+
+        asyncio.run(main())
+    """
+    parent = subprocess.Popen([sys.executable, "-c", textwrap.dedent(code)])
+    left: list[int] = []
+    try:
+        _wait_until(lambda: pids.exists() and pids.read_text().endswith("\n"))
+        left = [int(pid) for pid in pids.read_text().split()]
+        parent.kill()
+        parent.wait()
+        _wait_until(lambda: not Path(f"/proc/{left[1]}").exists())
+    finally:
+        parent.kill()
+        parent.wait()
+        for pid in left:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM if pid == left[-1] else signal.SIGKILL)
+
+
+def test_asyncio_does_not_kill_a_supervisor_with_its_transport() -> None:
+    async def run() -> asyncio.subprocess.Process:
+        process = await isolated_process._spawn_supervisor("sleep", "600")
+        cast("Any", process)._transport.close()
+        return process
+
+    process = asyncio.run(run())
+    try:
+        assert os.waitpid(process.pid, os.WNOHANG) == (0, 0)
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+        os.waitpid(process.pid, 0)
+
+
+def _wait_until(condition: Any) -> None:
+    end = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < end
+        time.sleep(0.02)

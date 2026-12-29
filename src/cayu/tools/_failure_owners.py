@@ -185,6 +185,7 @@ ISOLATED_OWNERS = _decided(
 #: which it was. ``NotImplementedError`` is how a custom store says it lacks an operation.
 EXCEPTION_OWNERS = _decided(
     platform="""
+        ChildReapObservationError CommandSupervisorLost
         LambdaMicroVMAllocationRecoveryError LambdaMicroVMAllocationTerminated
         LambdaMicroVMBrowserControlError LambdaMicroVMEndpointTransientError LambdaMicroVMError
         LambdaMicroVMOwnershipUnverified LambdaMicroVMProtocolError LocalRevisionDamagedError
@@ -241,6 +242,7 @@ RUNNER_REASON_OWNERS: dict[str, ToolFailureOwner] = {
 #: here is ``unknown``, as is ``Exception``: one that the runner's boundary doesn't name.
 RUNNER_ERROR_OWNERS = RUNNER_REASON_OWNERS | _decided(
     platform="""
+        ChildReapObservationError CommandSupervisorLost
         AssertionError AttributeError BlockingIOError BrokenPipeError ChildProcessError
         ConnectionAbortedError ConnectionError ConnectionRefusedError ConnectionResetError
         IndexError InterruptedError KeyError NameError OSError ProcessLookupError RecursionError

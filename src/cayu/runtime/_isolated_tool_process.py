@@ -35,6 +35,7 @@ from cayu._validation import (
     copy_durable_json_object,
     inspect_bounded_durable_json,
 )
+from cayu.runners._supervised_command import let_it_outlive_its_transport, own_exit
 from cayu.runtime._isolated_tool_protocol import (
     ISOLATED_TOOL_TERMINAL_FRAME_HEADER_BYTES,
     IsolatedToolChildFailure,
@@ -1475,8 +1476,9 @@ class _IsolatedToolProcessOwner:
             self._close_parent_pipe_fds()
             raise IsolatedToolPreDispatchFailure("process_boundary_setup_failed") from None
         environment = {**_CHILD_BASE_ENVIRONMENT, **self._tool.environment_copy()}
+        parent_exit = own_exit()
         spawn_task = asyncio.create_task(
-            asyncio.create_subprocess_exec(
+            _spawn_supervisor(
                 sys.executable,
                 "-I",
                 _SUPERVISOR_SCRIPT,
@@ -1486,6 +1488,7 @@ class _IsolatedToolProcessOwner:
                 str(self._control_read_owner.descriptor),
                 "--settlement-fd",
                 str(self._settlement_proof_owner.descriptor),
+                *(() if parent_exit is None else ("--parent-fd", str(parent_exit))),
                 "--worker-module",
                 _WORKER_MODULE,
                 "--term-grace-seconds",
@@ -1502,6 +1505,7 @@ class _IsolatedToolProcessOwner:
                     self._result_write_owner.descriptor,
                     self._control_read_owner.descriptor,
                     self._settlement_proof_owner.descriptor,
+                    *(() if parent_exit is None else (parent_exit,)),
                 ),
                 start_new_session=True,
             ),
@@ -2092,6 +2096,12 @@ async def _write_request(writer: asyncio.StreamWriter, data: bytes) -> None:
             # Closing stdin flushes buffered request bytes as the worker starts.
             # The exchange deadline bounds this write, not the cleanup grace.
             await writer.wait_closed()
+
+
+async def _spawn_supervisor(*argv: str, **options: Any) -> asyncio.subprocess.Process:
+    process = await asyncio.create_subprocess_exec(*argv, **options)
+    let_it_outlive_its_transport(process)
+    return process
 
 
 async def _close_process_stdin(writer: asyncio.StreamWriter) -> None:

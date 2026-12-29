@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from os import PathLike
@@ -36,6 +37,7 @@ from cayu.runners._subprocess import (
     validate_stdin,
     validate_timeout,
 )
+from cayu.runners._supervised_command import SupervisedCommand, command_notes
 from cayu.runners.base import (
     DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
     ExecCommand,
@@ -561,8 +563,19 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
         invocation_redactor = resolved_secret_redactor(resolved_secrets).merged_with(
             output_redactor
         )
+        notes = command_notes.get()
+        supervised = (
+            None
+            if notes is None
+            else SupervisedCommand(
+                subprocess_command.argv or ["/bin/sh", "-c", subprocess_command.shell or ""],
+                environment,
+                notes,
+            )
+        )
         subprocess_run = run_subprocess(
             subprocess_command,
+            supervised=supervised,
             cwd=working_dir,
             env=environment,
             timeout_s=timeout,
@@ -578,7 +591,8 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
         # crossing an await; this frame must not retain it on cancellation.
         environment = {}
         try:
-            result = await subprocess_run
+            with nullcontext() if supervised is None else supervised:
+                result = await subprocess_run
         except BaseException as error:
             if runner_workspace_mutation_settlement(result=None, error=error) == "uncertain":
                 self._close_exec("local command cleanup could not be confirmed")

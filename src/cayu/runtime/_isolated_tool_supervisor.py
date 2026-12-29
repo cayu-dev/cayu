@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
+import importlib
 import os
 import select
 import signal
@@ -14,9 +14,8 @@ from contextlib import suppress
 from math import isfinite
 from pathlib import Path
 from types import FrameType
-from typing import Final
+from typing import Any, Final
 
-_PR_SET_CHILD_SUBREAPER: Final = 36
 _POLL_SECONDS: Final = 0.01
 _EXIT_SOFTWARE: Final = 70
 _PROBE_CHILD_SUBREAPER_ARGUMENT: Final = "--probe-child-subreaper"
@@ -24,137 +23,31 @@ _SETTLEMENT_ACK_COMPLETED: Final = b"\x01\x00"
 _SETTLEMENT_ACK_SUPERVISOR_FAILED: Final = b"\x01\x01"
 _WORKER_ADMISSION: Final = b"\x01"
 
+
+def _load_process_tree() -> Any:
+    # Isolated Python runs this file by path, so ``cayu`` can't be imported.
+    directory = str(Path(__file__).resolve().parents[1] / "runners")
+    sys.path.append(directory)
+    try:
+        return importlib.import_module("_process_tree")
+    finally:
+        sys.path.remove(directory)
+
+
+_tree = _load_process_tree()
+_enable_child_subreaper = _tree.enable_child_subreaper
+_direct_children = _tree.direct_children
+_ChildReapObservationError = _tree.ChildReapObservationError
+_reap_exited = _tree.reap_exited
+_settle_owned_children = _tree.settle_owned_children
+_propagate_worker_status = _tree.propagate_worker_status
+
 _shutdown_requested = False
 
 
 def _request_shutdown(_signum: int, _frame: FrameType | None) -> None:
     global _shutdown_requested
     _shutdown_requested = True
-
-
-def _enable_child_subreaper() -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    prctl = libc.prctl
-    prctl.argtypes = [
-        ctypes.c_int,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-    ]
-    prctl.restype = ctypes.c_int
-    if prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
-
-
-def _direct_children() -> tuple[int, ...]:
-    children_path = Path(f"/proc/self/task/{os.getpid()}/children")
-    contents = children_path.read_text(encoding="ascii").strip()
-    if not contents:
-        return ()
-    return tuple(int(value) for value in contents.split())
-
-
-class _ChildReapObservationError(OSError):
-    """Carry constant-size worker evidence across a retryable waitpid failure."""
-
-    def __init__(self, worker_status: int | None) -> None:
-        self.worker_status = worker_status
-        super().__init__("Child-process reaping observation failed.")
-
-
-def _reap_exited(
-    *,
-    worker_pid: int | None,
-    worker_status: int | None,
-) -> int | None:
-    """Reap every exited child while retaining only the worker leader status."""
-
-    while True:
-        try:
-            child_pid, status = os.waitpid(-1, os.WNOHANG)
-        except ChildProcessError:
-            return worker_status
-        except OSError as error:
-            raise _ChildReapObservationError(worker_status) from error
-        if child_pid == 0:
-            return worker_status
-        if worker_status is None and worker_pid is not None and child_pid == worker_pid:
-            worker_status = status
-
-
-def _signal_pid(child_pid: int, selected_signal: signal.Signals) -> None:
-    with suppress(ProcessLookupError):
-        os.kill(child_pid, selected_signal)
-
-
-def _signal_group(process_group_id: int, selected_signal: signal.Signals) -> None:
-    with suppress(ProcessLookupError):
-        os.killpg(process_group_id, selected_signal)
-
-
-def _settle_owned_children(
-    *,
-    worker_process_group_id: int | None,
-    worker_status: int | None,
-    term_grace_seconds: float,
-    kill_grace_seconds: float,
-) -> int | None:
-    phase_deadline = time.monotonic() + term_grace_seconds
-    selected_signal = signal.SIGTERM
-    while True:
-        try:
-            worker_status = _reap_exited(
-                worker_pid=worker_process_group_id,
-                worker_status=worker_status,
-            )
-            children = _direct_children()
-        except _ChildReapObservationError as error:
-            worker_status = error.worker_status
-            # Losing observation cannot be converted into cleanup proof. Keep
-            # this owner alive with any leader status already reaped so the
-            # next observation cannot mistake an unreapable PID for live work.
-            time.sleep(_POLL_SECONDS)
-            continue
-        except (OSError, ValueError):
-            # Losing observation cannot be converted into cleanup proof. Keep
-            # this owner alive so the parent remains fenced and can retry.
-            time.sleep(_POLL_SECONDS)
-            continue
-        if not children:
-            return worker_status
-        try:
-            # Once waitpid() has reaped the worker leader, Linux may reuse its
-            # numeric PID as an unrelated process-group ID.  Adopted survivors
-            # are direct children of this subreaper and are signalled below, so
-            # retaining group authority after that point is both unnecessary
-            # and unsafe.
-            if worker_process_group_id is not None and worker_status is None:
-                _signal_group(worker_process_group_id, selected_signal)
-            for child_pid in children:
-                _signal_pid(child_pid, selected_signal)
-        except OSError:
-            time.sleep(_POLL_SECONDS)
-            continue
-        now = time.monotonic()
-        if selected_signal is signal.SIGTERM and now >= phase_deadline:
-            selected_signal = signal.SIGKILL
-            phase_deadline = now + kill_grace_seconds
-        # The configured KILL grace bounds the public owner's first proof
-        # attempt.  If an uninterruptible child remains, this supervisor must
-        # retain ownership instead of exiting and orphaning it.
-        time.sleep(_POLL_SECONDS if now < phase_deadline else min(0.05, _POLL_SECONDS * 5))
-
-
-def _propagate_worker_status(status: int) -> int:
-    if os.WIFEXITED(status):
-        return os.WEXITSTATUS(status)
-    if os.WIFSIGNALED(status):
-        selected_signal = os.WTERMSIG(status)
-        if selected_signal not in {signal.SIGKILL, signal.SIGSTOP}:
-            signal.signal(selected_signal, signal.SIG_DFL)
-        os.kill(os.getpid(), selected_signal)
-    return _EXIT_SOFTWARE
 
 
 def _positive_float(value: str) -> float:
@@ -175,6 +68,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--result-fd", type=int, required=True)
     parser.add_argument("--control-fd", type=int, required=True)
+    # Says that the parent is gone, also while a process forked from it holds the control pipe.
+    parser.add_argument("--parent-fd", type=int)
     parser.add_argument("--settlement-fd", type=int, required=True)
     parser.add_argument("--worker-module", required=True)
     parser.add_argument("--term-grace-seconds", type=_non_negative_float, required=True)
@@ -229,6 +124,8 @@ def _await_worker_admission(control_poller: select.poll, control_fd: int) -> boo
             return False
         if not events:
             continue
+        if any(descriptor != control_fd for descriptor, _events in events):
+            return False
         try:
             admission = os.read(control_fd, len(_WORKER_ADMISSION) + 1)
         except InterruptedError:
@@ -276,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
             arguments.control_fd,
             select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL,
         )
+        if arguments.parent_fd is not None:
+            control_poller.register(arguments.parent_fd, select.POLLIN)
         worker_admitted = _await_worker_admission(
             control_poller,
             arguments.control_fd,
