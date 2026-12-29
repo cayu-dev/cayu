@@ -586,7 +586,8 @@ def _segment_regex(segment: str) -> str:
                     if inner.startswith("!")
                     else _literal_regex_class(inner)
                 )
-                parts.append(f"[{inner}]")
+                # Negated classes and ranges can include a path separator.
+                parts.append(f"(?!/)[{inner}]")
                 index = closing
         else:
             parts.append(re.escape(char))

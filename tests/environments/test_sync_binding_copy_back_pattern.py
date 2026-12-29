@@ -342,3 +342,17 @@ def test_a_result_over_the_limits_deletes_nothing_to_make_room(tmp_path: Path) -
         _hand_back(tmp_path, work, max_total_bytes=1000)
 
     assert _files(source) == before
+
+
+def test_class_in_copy_back_pattern_excludes_nested_files(tmp_path: Path) -> None:
+    source, _ = _tree(tmp_path)
+
+    def work(root: Path) -> None:
+        (root / "pkg-a.txt").write_text("new\n")
+        (root / "pkg/a.txt").write_text("edited\n")
+        (root / "pkg/b.txt").unlink()
+
+    _hand_back(tmp_path, work, copy_back_pattern="pkg[!_]*.txt")
+    assert (source / "pkg-a.txt").read_text() == "new\n"
+    assert (source / "pkg/a.txt").read_text() == "given\n"
+    assert (source / "pkg/b.txt").read_text() == "given\n"

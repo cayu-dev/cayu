@@ -62,6 +62,15 @@ def test_list_pattern_question_mark_and_character_classes() -> None:
     assert matches_list_pattern("a[1.txt", "a[1.txt") is True
 
 
+@pytest.mark.parametrize("pattern", ["nested[!_]*.py", "nested[.-0]*.py"])
+def test_character_classes_stay_within_one_segment(pattern: str) -> None:
+    # The range from dot to zero includes the slash between them.
+    assert matches_list_pattern("nested.a.py", pattern)
+    assert matches_list_pattern("nested0a.py", pattern)
+    assert not matches_list_pattern("nested/a.py", pattern)
+    assert not matches_list_pattern("nested_a.py", pattern)
+
+
 def test_list_pattern_ignores_empty_and_dot_segments() -> None:
     assert matches_list_pattern("d/a.txt", "d//a.txt") is True
     assert matches_list_pattern("d/a.txt", "./d/a.txt") is True
@@ -85,8 +94,12 @@ _TREE = {
     "root.txt": b"root",
     "root.md": b"md",
     "nested/a.txt": b"a",
+    "nested/a.py": b"python",
     "nested/deep/b.txt": b"b",
     "other/c.log": b"c",
+    "nested.a.py": b"dot",
+    "nested0a.py": b"zero",
+    "nested_a.py": b"underscore",
 }
 
 _PATTERNS = (
@@ -98,6 +111,8 @@ _PATTERNS = (
     "**",
     "root.?xt",
     "other/*",
+    "nested[!_]*.py",
+    "nested[.-0]*.py",
 )
 
 
