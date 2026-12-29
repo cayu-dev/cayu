@@ -708,7 +708,7 @@ def test_automatic_compaction_real_cancellation_during_start_publication_propaga
 
         assert exc_info.value.args == ("cancel during compaction start publication",)
         assert task.cancelled()
-        assert task.cancelling() == 0
+        assert task.cancelling() == 1
         assert compaction_provider.requests == []
         durable = await store.load_events(session_id)
         assert sum(event.type == EventType.CONTEXT_COMPACTION_STARTED for event in durable) == 1
@@ -967,7 +967,7 @@ def test_automatic_compaction_preserves_later_cancellation_during_termination_pe
         await asyncio.sleep(0)
         assert not task.done()
         allow_termination_persistence.set()
-        with pytest.raises(BaseExceptionGroup) as exc_info:
+        with pytest.raises(asyncio.CancelledError) as exc_info:
             await task
 
         def leaves(error: BaseException) -> list[BaseException]:
@@ -975,16 +975,16 @@ def test_automatic_compaction_preserves_later_cancellation_during_termination_pe
                 return [leaf for nested in error.exceptions for leaf in leaves(nested)]
             return [error]
 
-        cancellations = [
-            leaf for leaf in leaves(exc_info.value) if isinstance(leaf, asyncio.CancelledError)
-        ]
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, BaseExceptionGroup)
+        cancellations = [leaf for leaf in leaves(cause) if isinstance(leaf, asyncio.CancelledError)]
         assert [cancellation.args for cancellation in cancellations] == [
             ("primary cancellation during provider dispatch",),
             ("later cancellation during termination persistence",),
         ]
-        assert len(leaves(exc_info.value)) == 2
-        assert task.cancelling() == 0
-        assert not task.cancelled()
+        assert len(leaves(cause)) == 2
+        assert task.cancelling() == 2
+        assert task.cancelled()
 
         events = await store.load_events(session_id)
         assert (

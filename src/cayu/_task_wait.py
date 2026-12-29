@@ -7,6 +7,8 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar, cast
 
+from cayu._owner_cancellation import internal_cancel, internal_uncancel
+
 _ResultT = TypeVar("_ResultT")
 
 # The task that consumed its own cancellation to finish cleanup and has not
@@ -143,7 +145,8 @@ def consume_pending_task_cancellation(
             else asyncio.CancelledError(cancel_message)
         )
     while current_task.cancelling() > preserve_requests:
-        current_task.uncancel()
+        if internal_uncancel(current_task, cancellation=captured) <= 0:
+            break
     note_consumed_cancellation()
     return captured
 
@@ -222,9 +225,9 @@ def restore_task_cancellation_requests(
             _CONSUMED_CANCELLATION_OWNER.set(None)
         for _request in range(count):
             if has_cancellation_message:
-                current_task.cancel(cancellation_message)
+                internal_cancel(current_task, cancellation_message)
             else:
-                current_task.cancel()
+                internal_cancel(current_task)
 
 
 async def redeliver_task_cancellation(count: int, *, cancellation: asyncio.CancelledError) -> None:

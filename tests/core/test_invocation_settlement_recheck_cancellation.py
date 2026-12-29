@@ -69,8 +69,13 @@ def test_recheck_cancellation_preserves_completed_result(tmp_path, monkeypatch, 
             AgentSpec(name="worker", model="scripted-model"), tools=[CompletedTool()]
         )
 
-        async def collect(stream):
-            return [event async for event in stream]
+        public = []
+
+        async def collect(stream, sink=None):
+            collected = [] if sink is None else sink
+            async for event in stream:
+                collected.append(event)
+            return collected
 
         consumer = asyncio.create_task(
             collect(
@@ -80,7 +85,8 @@ def test_recheck_cancellation_preserves_completed_result(tmp_path, monkeypatch, 
                         agent_name="worker",
                         messages=[Message.text("user", "write")],
                     )
-                )
+                ),
+                public,
             )
         )
         interruption = None
@@ -101,9 +107,10 @@ def test_recheck_cancellation_preserves_completed_result(tmp_path, monkeypatch, 
             invocation_task.cancel("second settlement cancellation")
             release.set()
             if interrupt_session:
-                public, interrupted = await asyncio.wait_for(
-                    asyncio.gather(consumer, interruption), 10
-                )
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(consumer, 10)
+                assert invocation_task.cancelling() == 1
+                interrupted = await asyncio.wait_for(interruption, 10)
                 assert any(event.type is EventType.TOOL_CALL_COMPLETED for event in public)
                 assert [event.type for event in interrupted] == [EventType.SESSION_INTERRUPTED]
             else:

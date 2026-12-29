@@ -1878,7 +1878,7 @@ def test_cancellation_during_provider_start_waits_for_identity_before_releasing_
     cancelled, cancelling, start_calls, status = asyncio.run(scenario())
 
     assert cancelled
-    assert cancelling == 0
+    assert cancelling == 1
     assert start_calls == 1
     assert status is ProviderOperationInspectionStatus.PROVIDER_OPERATION_IN_PROGRESS
 

@@ -30,6 +30,7 @@ from cayu._exception_groups import (
 from cayu._exception_state import pop_exception_state, set_exception_state
 from cayu._task_wait import (
     consume_pending_task_cancellation,
+    restore_task_cancellation_requests,
     unexpected_child_cancellation_error,
 )
 from cayu._validation import (
@@ -3420,10 +3421,8 @@ def _restore_current_task_cancellation_requests(
     current_task = asyncio.current_task()
     if current_task is None:
         return
-    for _request in range(consumed_requests):
-        current_task.cancel()
-    for _request in range(max(minimum_requests - current_task.cancelling(), 0)):
-        current_task.cancel()
+    restore_task_cancellation_requests(consumed_requests)
+    restore_task_cancellation_requests(max(minimum_requests - current_task.cancelling(), 0))
 
 
 def _consume_current_task_cancellation_requests(

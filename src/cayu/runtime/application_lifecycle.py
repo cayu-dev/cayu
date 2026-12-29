@@ -441,6 +441,7 @@ def _counted_entrance(
                 del args, kwargs
             cancellation = OwnerCancellation()
             failure: BaseException | None = None
+            closed_at_yield = False
             try:
                 advance = anext(iterator)
                 while True:
@@ -456,6 +457,7 @@ def _counted_entrance(
                     try:
                         yield event
                     except GeneratorExit:
+                        closed_at_yield = True
                         raise
                     except BaseException as error:
                         advance = iterator.athrow(error)
@@ -474,7 +476,7 @@ def _counted_entrance(
                 finally:
                     lease.admission.release(lease)
                     try:
-                        await cancellation.settle(failure)
+                        await cancellation.settle(failure, closed_at_yield=closed_at_yield)
                     finally:
                         failure = None
 

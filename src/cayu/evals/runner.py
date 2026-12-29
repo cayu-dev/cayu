@@ -21,6 +21,7 @@ from weakref import WeakKeyDictionary
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cayu._exception_groups import exception_tree_contains
+from cayu._owner_cancellation import SignedTimeout
 from cayu._task_wait import capture_awaitable_outcome
 from cayu._validation import (
     MAX_PORTABLE_JSON_INTEGER,
@@ -3529,7 +3530,7 @@ async def _run_session_case_once(
         effective_source_limit=selected_memory_source_limit,
         effective_max_bytes=selected_memory_max_bytes,
     )
-    deadline: asyncio.Timeout | None = None
+    deadline: SignedTimeout | None = None
 
     def require_evidence_read_allowed() -> None:
         if deadline is not None and deadline.expired():

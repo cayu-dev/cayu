@@ -15,7 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 
 from cayu._clock import normalize_utc_datetime
 from cayu._exception_groups import iter_exception_tree
-from cayu._owner_cancellation import OwnerRequest, note_owner_cancellation
+from cayu._owner_cancellation import (
+    OwnerRequest,
+    SignedTimeout,
+    note_owner_cancellation,
+    signed_timeout,
+)
 
 EXECUTION_DEADLINE_METADATA_KEY = "cayu:execution_deadline"
 EXECUTION_DEADLINE_ORIGIN_METADATA_KEY = "cayu:execution_deadline_origin"
@@ -207,8 +212,8 @@ def effective_deadline(*boundaries: ExecutionDeadline) -> ExecutionDeadline:
 
 
 _CURRENT: ContextVar[ExecutionDeadline | None] = ContextVar("cayu_execution_deadline", default=None)
-_TIMERS: ContextVar[tuple[tuple[asyncio.Timeout, ExecutionDeadline], ...]] = ContextVar(
-    "cayu_deadline_timers", default=()
+_TIMERS: ContextVar[tuple[tuple[asyncio.Timeout | SignedTimeout, ExecutionDeadline], ...]] = (
+    ContextVar("cayu_deadline_timers", default=())
 )
 
 
@@ -828,7 +833,7 @@ def deadline_metadata(deadline: ExecutionDeadline) -> dict[str, Any]:
 @asynccontextmanager
 async def execution_deadline_scope(
     deadline: ExecutionDeadline, *, _event_bound: bool = False
-) -> AsyncIterator[asyncio.Timeout]:
+) -> AsyncIterator[SignedTimeout]:
     """Bind/inherit a boundary and enforce it through ordinary task cancellation.
 
     Exit runs after enclosed cancellation settlement. Cleanup must not call
@@ -843,14 +848,13 @@ async def execution_deadline_scope(
         else effective_deadline(_TASK_EVENT_INNER.get() or ExecutionDeadline(), deadline)
     )
     task = asyncio.current_task()
+    entry_cancelling = 0 if task is None else task.cancelling()
     already_owned = _OWNER.get() is task and selected.expires_at == parent.expires_at
     owner_token = _OWNER.set(task)
-    timer: asyncio.Timeout | None = None
+    timer: SignedTimeout | None = None
     timeout_cancellation: asyncio.CancelledError | None = None
     try:
-        async with asyncio.timeout(
-            None if already_owned else selected.remaining_seconds()
-        ) as timer:
+        async with signed_timeout(None if already_owned else selected.remaining_seconds()) as timer:
             timer_token = _TIMERS.set((*_TIMERS.get(), (timer, selected)))
             try:
                 yield timer
@@ -867,11 +871,12 @@ async def execution_deadline_scope(
     except BaseException as exc:
         failure = exc
         if timer is not None and timer.expired():
-            # Only asyncio.timeout's translation of our escaping cancellation
+            # Only our timer's translation of our escaping cancellation
             # becomes the public deadline exception. An application/provider
             # timeout or secondary cleanup failure keeps its original identity.
             if (
-                type(exc) is TimeoutError
+                timer.raised_timeout
+                and type(exc) is TimeoutError
                 and timeout_cancellation is not None
                 and exc.__cause__ is timeout_cancellation
             ):
@@ -884,9 +889,12 @@ async def execution_deadline_scope(
                     retire_pending_cancellation_request,
                 )
 
-                retire_pending_cancellation_request(exc, still_pending=task.cancelling())
-            if task is not None and task.cancelling() == 0:
-                # asyncio.timeout has consumed its own cancellation request.
+                retire_pending_cancellation_request(
+                    exc,
+                    still_pending=max(task.cancelling() - entry_cancelling, 0),
+                )
+            if task is not None and timer.owns_cancellation:
+                # The timer has consumed its own cancellation request.
                 # Keep this process-local authority on the escaping exception;
                 # public/serialized deadline observations are not stop authority.
                 failure.__dict__["_cayu_deadline_expiry_task"] = task

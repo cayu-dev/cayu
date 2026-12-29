@@ -7,7 +7,11 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 
 from cayu._exception_groups import exception_cause, exception_tree_contains, set_exception_cause
-from cayu._task_wait import capture_awaitable_outcome, unexpected_child_cancellation_error
+from cayu._task_wait import (
+    capture_awaitable_outcome,
+    restore_task_cancellation_requests,
+    unexpected_child_cancellation_error,
+)
 from cayu.events import Event
 from cayu.sessions._invocation_scope import _SessionRunFenceContext
 from cayu.workspaces.observation_recovery import (
@@ -323,10 +327,9 @@ async def _close_delegated_event_stream(
                         0,
                     )
                 )
-                for _request in range(
+                restore_task_cancellation_requests(
                     max(
                         cancellation_requests_to_preserve - cancellation_requests_after_cleanup,
                         0,
                     )
-                ):
-                    current_task.cancel()
+                )

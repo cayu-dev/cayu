@@ -2630,9 +2630,9 @@ def test_approval_close_cancellation_materializes_deferred_input_before_propagat
         else:
             pytest.fail("Approval close did not preserve caller cancellation.")
         assert resolution_task.cancelled() is True
-        # The shield helper consumes the request while durable work drains,
-        # then re-raises the captured cancellation as the task's final state.
-        assert resolution_task.cancelling() == 0
+        # The run boundary restores the external request count after shielded
+        # cleanup while re-raising the captured cancellation.
+        assert resolution_task.cancelling() == 1
         return store, provider, tool, staged, deferred_message, approval
 
     store, provider, tool, staged, deferred_message, approval = asyncio.run(run())

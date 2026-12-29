@@ -30,7 +30,11 @@ from cayu._exception_groups import (
     rebuild_exception_group,
     set_exception_cause,
 )
-from cayu._task_wait import await_shielded_task_outcome, redeliver_task_cancellation
+from cayu._task_wait import (
+    await_shielded_task_outcome,
+    redeliver_task_cancellation,
+    restore_task_cancellation_requests,
+)
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
@@ -2378,10 +2382,7 @@ def _raise_clean_runner_cancellation(
     cancellation = _clean_runner_cancellation(args, artifacts)
     if cause is not None:
         attach_runner_cancellation_failure(cancellation, cause)
-    current_task = asyncio.current_task()
-    if current_task is not None:
-        for _request in range(restore_cancellation_requests):
-            current_task.cancel()
+    restore_task_cancellation_requests(restore_cancellation_requests)
     raise cancellation from cause
 
 

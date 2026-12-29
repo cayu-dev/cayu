@@ -9,6 +9,11 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
+from cayu._owner_cancellation import (
+    _StopCancel,
+    clear_run_stop_cancels,
+    note_run_stop_cancel,
+)
 from cayu._task_wait import note_consumed_cancellation
 from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.events import Event, EventType, copy_event
@@ -173,13 +178,12 @@ class TerminalFinalizationClaimHandoff:
 
 
 def clear_current_task_cancellation() -> None:
-    """Consume cancellation after durable interruption ownership is proven."""
+    """Consume in-process stop cancellation after durable interruption ownership is proven."""
 
     current_task = asyncio.current_task()
     if current_task is None:
         return
-    while current_task.cancelling():
-        current_task.uncancel()
+    clear_run_stop_cancels(current_task)
     note_consumed_cancellation()
 
 
@@ -259,6 +263,7 @@ class SessionControl(Generic[UsageTrackerT]):
         # By request id, from before the stop's store write.
         self._requested_stops: dict[str, RequestedStop] = {}
         self._cancelling_for: RequestedStop | None = None
+        self._stop_cancel_tokens: dict[tuple[str, asyncio.Task[Any]], list[_StopCancel]] = {}
         self._interrupt_signals: dict[str, asyncio.Event] = {}
         self._terminal_finalization_claim_handoffs: dict[str, TerminalFinalizationClaimHandoff] = {}
         # Heartbeats of handoffs no task accepted, stopped but possibly still
@@ -467,6 +472,9 @@ class SessionControl(Generic[UsageTrackerT]):
         if not active_runs:
             self._active_runs.pop(session_id, None)
             self.execution_presence.discard_unused_progress(session_id)
+        if task not in self._active_control_tasks.get(session_id, ()):
+            for token in self._stop_cancel_tokens.pop((session_id, task), ()):
+                clear_run_stop_cancels(task, token=token)
 
     def active_session_count(self) -> int:
         """How many sessions have a run in progress in this process."""
@@ -545,6 +553,9 @@ class SessionControl(Generic[UsageTrackerT]):
         control_tasks.discard(task)
         if not control_tasks:
             self._active_control_tasks.pop(session_id, None)
+        if task not in self._active_runs.get(session_id, ()):
+            for token in self._stop_cancel_tokens.pop((session_id, task), ()):
+                clear_run_stop_cancels(task, token=token)
 
     def has_active_run(self, session_id: str) -> bool:
         """Whether a run of ``session_id`` is in progress in this process."""
@@ -793,7 +804,9 @@ class SessionControl(Generic[UsageTrackerT]):
                 and not task.cancelling()
                 and not self.is_emitting_interrupted(session_id, task=task)
             ):
-                task.cancel()
+                token = note_run_stop_cancel(task)
+                if token is not None:
+                    self._stop_cancel_tokens.setdefault((session_id, task), []).append(token)
             signalled = True
         return signalled
 

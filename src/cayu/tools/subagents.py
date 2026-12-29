@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-from cayu._task_wait import await_shielded_task_outcome, unexpected_child_cancellation_error
+from cayu._task_wait import (
+    await_shielded_task_outcome,
+    restore_task_cancellation_requests,
+    unexpected_child_cancellation_error,
+)
 from cayu._validation import (
     _RESERVED_LABEL_PREFIX,
     canonical_durable_json_bytes,
@@ -612,7 +616,6 @@ class SubagentTool(Tool, ChildSessionRecoveryMatcher):
                         subsequent_cancellation=submission.subsequent_cancellation,
                         cancellation_requests_consumed=(submission.cancellation_requests_consumed),
                     ) from None
-                current_task = asyncio.current_task()
                 if submission.error is not None and is_durable_subagent_submission_unsettled(
                     submission.error,
                     parent_session_id=ctx.session_id,
@@ -625,9 +628,7 @@ class SubagentTool(Tool, ChildSessionRecoveryMatcher):
                         subsequent_cancellation=submission.subsequent_cancellation,
                         cancellation_requests_consumed=(submission.cancellation_requests_consumed),
                     ) from None
-                if current_task is not None:
-                    for _ in range(submission.cancellation_requests_consumed):
-                        current_task.cancel()
+                restore_task_cancellation_requests(submission.cancellation_requests_consumed)
                 if submission.error is not None:
                     raise submission.cancellation from submission.error
                 raise submission.cancellation

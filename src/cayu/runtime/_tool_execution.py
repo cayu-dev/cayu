@@ -9,6 +9,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from cayu._exception_groups import exception_cause, exception_tree_contains
+from cayu._owner_cancellation import (
+    absorb_stale_must_cancel,
+    active_signed_count,
+    adjust_active_signed,
+    has_pending_external_cancel,
+    internal_cancel,
+    internal_uncancel,
+)
 from cayu._task_wait import restore_task_cancellation_requests
 from cayu._validation import (
     DurableValueError,
@@ -97,14 +105,18 @@ class _ToolTimeoutOwner:
 
     __slots__ = (
         "_cancellation_baseline",
+        "_entry_pending_cancel",
         "_expired",
         "_external_request_count",
         "_handle",
         "_latest_external_message",
         "_marker",
         "_owned_request_consumed",
+        "_owned_request_uncancelled",
+        "_previous_cancel_message",
         "_request_dispatched",
         "_same_task",
+        "_signed_active",
         "_stops_at",
         "_task",
     )
@@ -121,13 +133,17 @@ class _ToolTimeoutOwner:
             raise RuntimeError("Tool timeout requires an active asyncio task.")
         self._task = task
         self._cancellation_baseline = task.cancelling()
+        self._entry_pending_cancel = has_pending_external_cancel(task)
         self._marker = _ToolTimeoutCancellationMarker()
         self._expired = False
         self._external_request_count = 0
         self._latest_external_message: object | None = None
+        self._previous_cancel_message: object | None = getattr(task, "_cancel_message", None)
         self._request_dispatched = False
         self._same_task = same_task
+        self._signed_active = False
         self._owned_request_consumed = False
+        self._owned_request_uncancelled = False
         loop = asyncio.get_running_loop()
         self._stops_at = loop.time() + timeout_seconds
         self._handle: asyncio.TimerHandle | None = loop.call_later(
@@ -148,18 +164,29 @@ class _ToolTimeoutOwner:
         # contributes no cancellation request for that handoff to subtract.
         if self._task.cancelling() > self._cancellation_baseline:
             return
-        self._request_dispatched = True
-        self._task.cancel(self._marker)
+        if internal_cancel(self._task, self._marker, signed=True):
+            self._request_dispatched = True
+            self._signed_active = True
 
-    def close(self) -> None:
+    def _cancel_handle(self) -> None:
         handle = self._handle
         self._handle = None
         if handle is not None:
             handle.cancel()
 
+    def _release_signed(self) -> None:
+        if self._signed_active:
+            self._signed_active = False
+            adjust_active_signed(self._task, -1)
+
+    def close(self) -> None:
+        self._cancel_handle()
+        self._release_signed()
+
     def consume_request(self) -> None:
         """Remove this owner's request after its timeout callback has fired."""
 
+        self._cancel_handle()
         pending_requests = max(
             self._task.cancelling() - self._cancellation_baseline,
             0,
@@ -172,8 +199,36 @@ class _ToolTimeoutOwner:
         )
         if self._external_request_count > 0:
             self._latest_external_message = getattr(self._task, "_cancel_message", None)
-        if owned_request_is_pending:
-            self._task.uncancel()
+        if (
+            owned_request_is_pending
+            and internal_uncancel(self._task, signed=self._signed_active) > 0
+        ):
+            self._signed_active = False
+            self._owned_request_uncancelled = True
+            if getattr(self._task, "_cancel_message", None) is self._marker:
+                cast("Any", self._task)._cancel_message = self._previous_cancel_message
+        else:
+            self._release_signed()
+
+    async def absorb_stale_cancellation(self) -> None:
+        """Absorb a stale pending delivery left after uncancelling at ``c_0 > 0``."""
+
+        if (
+            self._owned_request_uncancelled
+            and self._external_request_count == 0
+            and not self._entry_pending_cancel
+            and active_signed_count(self._task) == 0
+        ):
+            try:
+                await absorb_stale_must_cancel(self._task)
+            except asyncio.CancelledError:
+                pending_requests = max(
+                    self._task.cancelling() - self._cancellation_baseline,
+                    0,
+                )
+                self._external_request_count = max(pending_requests, 1)
+                self._latest_external_message = getattr(self._task, "_cancel_message", None)
+                raise
 
     def callers_consumed(self, consumed_requests: int) -> int:
         """How many requests a shield consumed beyond this owner's own.
@@ -898,8 +953,8 @@ async def _run_tool(
             try:
                 raw_result = await invoke_registered_tool()
             finally:
-                timer.close()
                 timer.consume_request()
+                await timer.absorb_stale_cancellation()
         else:
 
             async def invoke_tool() -> ToolResult:
@@ -917,8 +972,8 @@ async def _run_tool(
                 # count used to distinguish the deadline from caller control.
                 raw_result = await operation_task
             finally:
-                timer.close()
                 timer.consume_request()
+                await timer.absorb_stale_cancellation()
     except asyncio.CancelledError as exc:
         if timer is None:
             raise

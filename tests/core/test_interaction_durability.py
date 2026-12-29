@@ -1997,7 +1997,7 @@ def test_runtime_cancellation_reconciles_corrupt_transition_publication_result()
 
         assert raised.value.args == ("cancel before corrupt transition result",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         cause = exception_cause(raised.value)
         assert cause is not None
         assert (
@@ -2191,7 +2191,7 @@ def test_runtime_cancellation_after_transition_commit_waits_for_store_settlement
         with pytest.raises(asyncio.CancelledError):
             await consumer
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert len(store.attempted_events) == 1
         session = await store.load(session_id)
         durable = await store.load_events(session_id)
@@ -2275,7 +2275,7 @@ def test_setup_failure_transition_cancellation_is_reconciled_at_sibling_boundary
 
         assert raised.value.args == ("cancel setup failure transition",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert (
             session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
             not in raised.value.__dict__
@@ -2401,7 +2401,7 @@ def test_interrupt_transition_cancellation_consumes_exact_settlement_handoff(
 
             assert raised.value.args == ("cancel interrupted transition replay",)
             assert consumer.cancelled() is True
-            assert consumer.cancelling() == 0
+            assert consumer.cancelling() == 1
             assert (
                 session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
                 not in raised.value.__dict__
@@ -2506,7 +2506,7 @@ def test_recovery_limit_cancellation_reconciles_precommit_transition_failures() 
 
         assert raised.value.args == ("cancel recovery limit before transition commit",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert (
             session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
             not in raised.value.__dict__
@@ -2617,7 +2617,7 @@ def test_recovery_limit_cancellation_consumes_committed_transition_handoff(
 
         assert raised.value.args == ("cancel recovery limit after transition commit",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert (
             session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
             not in raised.value.__dict__
@@ -2890,7 +2890,7 @@ def test_runtime_cancellation_preserves_queue_guarded_running_transition() -> No
 
         assert raised.value.args == ("cancel queue-guarded transition",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert len(store.attempted_events) == 1
         session = await store.load(session_id)
         durable = await store.load_events(session_id)
@@ -2968,7 +2968,7 @@ def test_runtime_cancellation_clears_transition_handoff_after_run_fence_loss() -
 
             assert raised.value.args == ("cancel while transition loses run fence",)
             assert consumer.cancelled() is True
-            assert consumer.cancelling() == 0
+            assert consumer.cancelling() == 1
             assert (
                 session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
                 not in raised.value.__dict__
@@ -3053,7 +3053,7 @@ def test_runtime_cancellation_fences_thread_dispatched_transition_until_settled(
 
         assert raised.value.args == ("cancel opaque transition dispatch",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert sink.completion_started.is_set() is False
         assert store.cleanup_transition_started.is_set() is False
         assert len(store.attempted_events) == 1
@@ -3117,7 +3117,7 @@ def test_runtime_cancellation_durably_records_settled_transition_failures() -> N
 
         assert raised.value.args == ("cancel after ambiguous transition failures",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert store.attempts == 2
         assert len(observed_cancellations) == 1
         cancellation_cause = exception_cause(observed_cancellations[0])
@@ -3200,7 +3200,7 @@ def test_runtime_cancellation_preserves_interrupted_diagnostic_hook_failure() ->
 
         assert raised.value.args == ("cancel before interrupted diagnostic publication",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert len(observed_cancellations) == 1
         cancellation_cause = exception_cause(observed_cancellations[0])
         assert cancellation_cause is not None
@@ -3277,7 +3277,7 @@ def test_runtime_cancellation_after_post_commit_failure_records_durable_diagnost
 
         assert raised.value.args == ("cancel after committed transition acknowledgement loss",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert store.attempts == 2
         assert len(observed_cancellations) == 1
         cancellation_cause = exception_cause(observed_cancellations[0])
@@ -3424,7 +3424,7 @@ def test_sqlite_cancellation_fences_diagnostic_after_transition_settles(
 
             assert raised.value.args == ("cancel before post-settlement receipt reconciliation",)
             assert consumer.cancelled() is True
-            assert consumer.cancelling() == 0
+            assert consumer.cancelling() == 1
             assert (
                 session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
                 not in raised.value.__dict__
@@ -3527,7 +3527,7 @@ def test_sqlite_cancellation_reconciles_pruned_setup_failure_transition_receipt(
 
         assert raised.value.args == ("cancel before pruned receipt reconciliation",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert store.attempts == 2
         session = await store.load(session_id)
         durable = await store.load_events(session_id)
@@ -3602,7 +3602,7 @@ def test_runtime_cancellation_rejects_conflicting_complete_transition_receipt() 
 
         assert raised.value.args == ("cancel before conflicting receipt readback",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert (
             session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
             not in raised.value.__dict__
@@ -3668,7 +3668,7 @@ def test_runtime_cancellation_rejects_incoherent_transition_receipt_result() -> 
 
         assert raised.value.args == ("cancel before incoherent receipt readback",)
         assert consumer.cancelled() is True
-        assert consumer.cancelling() == 0
+        assert consumer.cancelling() == 1
         assert (
             session_finalization_module._INTERACTION_TRANSITION_CANCELLATION_OUTCOME_ATTRIBUTE
             not in raised.value.__dict__

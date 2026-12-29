@@ -5244,7 +5244,7 @@ def test_runtime_preserves_caller_cancellation_swallowed_during_manifest_load() 
 
     assert cancelling == 1
     assert task.cancelled()
-    assert task.cancelling() == 0
+    assert task.cancelling() == 1
     assert requests == []
 
 
@@ -5347,7 +5347,7 @@ def test_runtime_preserves_cancellation_swallowed_after_manifest_commit() -> Non
 
     assert cancelling == 1
     assert cancelled_task.cancelled()
-    assert cancelled_task.cancelling() == 0
+    assert cancelled_task.cancelling() == 1
     assert cancelled_requests == []
     assert [record.event.payload["status"] for record in committed_events] == ["first_seen"]
     assert committed_baseline.generation == 1

@@ -1421,9 +1421,9 @@ def test_compact_session_caller_cancellation_does_not_wait_for_uncertain_claim_c
         ):
             await asyncio.wait_for(task, timeout=1)
 
-        # Durable cancellation cleanup consumes the delivered request before
-        # re-raising the same caller-visible cancellation signal.
-        assert task.cancelling() == 0
+        # Durable cancellation cleanup restores the external request count before
+        # re-raising the caller-visible cancellation signal.
+        assert task.cancelling() == 1
         assert task.cancelled()
         assert provider.cancelled.is_set()
         assert not store.renewal_finished.is_set()

@@ -26,6 +26,7 @@ from cayu._task_wait import (
     ShieldedTaskOutcome,
     await_shielded_task_outcome,
     capture_awaitable_outcome,
+    restore_task_cancellation_requests,
     unexpected_child_cancellation_error,
 )
 from cayu._validation import (
@@ -127,12 +128,7 @@ def is_workspace_observation_recovery_rejected(error: BaseException) -> bool:
 def restore_workspace_observation_cancellation_requests(count: int) -> None:
     """Restore shield-consumed requests immediately before control escapes."""
 
-    if type(count) is not int or count < 0:
-        raise ValueError("Consumed cancellation request count must be a non-negative int.")
-    current_task = asyncio.current_task()
-    if current_task is not None:
-        for _request in range(count):
-            current_task.cancel()
+    restore_task_cancellation_requests(count)
 
 
 @dataclass(frozen=True, slots=True)

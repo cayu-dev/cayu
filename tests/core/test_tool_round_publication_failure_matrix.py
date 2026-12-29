@@ -355,7 +355,7 @@ def test_two_call_round_survives_cancellation_at_publication_boundary(
             assert sorted(tool.calls) == ["first", "second"]
             assert len(tool.calls) == 2
             assert len(provider.requests) == 1
-            assert running.cancelling() == 0
+            assert running.cancelling() == 1
             assert running.cancelled() is True
             await _assert_published_round(store, session_id=session_id)
 
@@ -882,7 +882,20 @@ def test_interrupted_round_preserves_repeated_cancellation_at_publication(
                     raise
 
             monkeypatch.setattr(executor, "_close_interrupted_round", observe_close)
-            running = asyncio.create_task(_collect_run(app, session_id=session_id))
+            events: list[Event] = []
+
+            async def collect_into_events() -> list[Event]:
+                async for event in app.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id=session_id,
+                        messages=[Message.text("user", "execute both calls once")],
+                    )
+                ):
+                    events.append(event)
+                return events
+
+            running = asyncio.create_task(collect_into_events())
             interrupting = None
             try:
                 await asyncio.wait_for(tool.blocked.wait(), timeout=_WATCHDOG_SECONDS)
@@ -891,13 +904,18 @@ def test_interrupted_round_preserves_repeated_cancellation_at_publication(
                 running.cancel("interrupted round publication cancellation")
                 running.cancel("interrupted round publication cancellation")
                 store.release_publication.set()
-                events = await asyncio.wait_for(running, timeout=_WATCHDOG_SECONDS)
+                with pytest.raises(
+                    asyncio.CancelledError,
+                    match="interrupted round publication cancellation",
+                ):
+                    await asyncio.wait_for(running, timeout=_WATCHDOG_SECONDS)
+                assert running.cancelling() == 2
                 interrupted = await asyncio.wait_for(interrupting, timeout=_WATCHDOG_SECONDS)
             finally:
                 store.release_publication.set()
                 await _finish_tasks(running, *([] if interrupting is None else [interrupting]))
                 assert await app.drain_background_interruptions()
-            # Closure retains cancellation; session control normalizes the operator stop.
+            # Closure retains cancellation; operator stop is cleared while external cancels remain.
             assert cancellations == [("interrupted round publication cancellation",)]
             assert events[-1].type is EventType.SESSION_INTERRUPTED
             assert events[-1].id == interrupted[-1].id

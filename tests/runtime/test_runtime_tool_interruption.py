@@ -1226,6 +1226,7 @@ def test_interrupt_session_preserves_tool_results_when_interrupted_before_append
         def __init__(self) -> None:
             super().__init__()
             self.interrupt_on_next_tool_round_publication = False
+            self.cancel_active_runs: Any = None
             self.run_task: asyncio.Task[list[Event]] | None = None
 
         async def publish_runtime_publication(
@@ -1240,9 +1241,9 @@ def test_interrupt_session_preserves_tool_results_when_interrupted_before_append
             if self.interrupt_on_next_tool_round_publication and request.kind == "tool-round":
                 self.interrupt_on_next_tool_round_publication = False
                 await self.update_status(session_id, SessionStatus.INTERRUPTING)
-                if self.run_task is None:
+                if self.run_task is None or self.cancel_active_runs is None:
                     raise AssertionError("Run task was not initialized.")
-                self.run_task.cancel()
+                assert self.cancel_active_runs(session_id)
             return await super().publish_runtime_publication(
                 session_id,
                 request=request,
@@ -1263,6 +1264,7 @@ def test_interrupt_session_preserves_tool_results_when_interrupted_before_append
         ]
     )
     app = CayuApp(session_store=store)
+    store.cancel_active_runs = app._session_control.cancel_active_runs
     app.register_provider(provider, default=True)
     app.register_agent(
         AgentSpec(name="assistant", model="fake-model"),

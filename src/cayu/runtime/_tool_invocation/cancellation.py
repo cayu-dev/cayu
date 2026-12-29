@@ -12,6 +12,7 @@ from cayu._exception_groups import (
     iter_exception_tree,
     set_exception_cause,
 )
+from cayu._task_wait import restore_task_cancellation_requests
 from cayu._validation import (
     copy_json_value,
 )
@@ -91,10 +92,7 @@ def _raise_restored_post_tool_cancellation(
 ) -> Never:
     """Redeliver owned cancellation without erasing Task.cancelling() evidence."""
 
-    current_task = asyncio.current_task()
-    if current_task is not None:
-        for _request in range(restore_cancellation_requests):
-            current_task.cancel()
+    restore_task_cancellation_requests(restore_cancellation_requests)
     raise cancellation from cause
 
 

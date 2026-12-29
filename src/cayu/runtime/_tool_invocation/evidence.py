@@ -12,6 +12,7 @@ from cayu._exception_groups import (
 )
 from cayu._task_wait import (
     await_shielded_task_outcome,
+    restore_task_cancellation_requests,
 )
 from cayu.events import (
     Event,
@@ -355,9 +356,8 @@ class InvocationEvidence:
         if current_task is None:  # pragma: no cover - coroutine execution invariant
             interrupt.add_note("A later cancellation could not be redelivered after publication.")
             return False
-        cancellation_args = later_cancellation.args
-        if not cancellation_args:
-            current_task.cancel()
-        else:
-            current_task.cancel(cancellation_args[0])
+        restore_task_cancellation_requests(
+            max(publication_outcome.cancellation_requests_consumed, 1),
+            cancellation=later_cancellation,
+        )
         return True

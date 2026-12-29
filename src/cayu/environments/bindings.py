@@ -31,6 +31,7 @@ from cayu._exception_groups import (
 )
 from cayu._task_wait import (
     await_shielded_task_outcome,
+    restore_task_cancellation_requests,
     run_thread_to_completion,
     unexpected_child_cancellation_error,
 )
@@ -1514,11 +1515,7 @@ def _redeliver_settlement_cancellation(
     current_task = asyncio.current_task()
     if current_task is None:  # pragma: no cover - coroutine execution invariant
         raise RuntimeError("SyncBinding could not redeliver caller cancellation.")
-    cancellation_args = cancellation.args
-    if not cancellation_args:
-        current_task.cancel()
-    else:
-        current_task.cancel(cancellation_args[0])
+    restore_task_cancellation_requests(1, cancellation=cancellation)
 
 
 def _exception_graph_contains_identity(

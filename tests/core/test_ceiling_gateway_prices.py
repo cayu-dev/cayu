@@ -8,7 +8,6 @@ import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -391,20 +390,19 @@ def _elapsed_limit_passes_in_a_stalled_read(upstream: Gateway, monkeypatch) -> N
     """The run's ``ELAPSED_LIMIT`` ends the step in flight once a catalog read stalls, so no
     machine is slow enough to end it earlier."""
 
-    timers: list[asyncio.Timeout] = []
+    original = _elapsed_limit.signed_timeout
+    timers: list[Any] = []
 
-    def timeout(delay: float) -> asyncio.Timeout:
-        assert 0 < delay <= ELAPSED_LIMIT
-        timers.append(asyncio.timeout(None))
+    def timeout(delay: float | None) -> Any:
+        assert delay is not None and 0 < delay <= ELAPSED_LIMIT
+        timers.append(original(None))
         return timers[-1]
 
     def pass_now() -> None:
         timers[-1].reschedule(asyncio.get_running_loop().time())
 
     upstream.on_stall = pass_now
-    monkeypatch.setattr(
-        _elapsed_limit, "asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": timeout})
-    )
+    monkeypatch.setattr(_elapsed_limit, "signed_timeout", timeout)
 
 
 def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit(monkeypatch) -> None:

@@ -432,9 +432,7 @@ def test_session_store_conformance_user_input_open_close_cancellation_reconstruc
                 await opening
             assert open_cancellation.value.args == ("cancel user-input open acknowledgement",)
             assert opening.cancelled() is True
-            # The publication owner consumes the request while it settles the
-            # committed child, then raises the preserved cancellation.
-            assert opening.cancelling() == 0
+            assert opening.cancelling() == 1
             store.publish_runtime_publication = original_publish  # type: ignore[method-assign]
 
             checkpoint = await store.load_checkpoint(session_id)
@@ -496,7 +494,7 @@ def test_session_store_conformance_user_input_open_close_cancellation_reconstruc
                 await closing
             assert close_cancellation.value.args == ("cancel user-input close acknowledgement",)
             assert closing.cancelled() is True
-            assert closing.cancelling() == 0
+            assert closing.cancelling() == 1
             store.publish_runtime_publication = original_publish  # type: ignore[method-assign]
 
             close_receipt = await store.load_runtime_publication_receipt(

@@ -4446,7 +4446,7 @@ def test_cayu_app_preserves_chat_http_completion_before_real_tail_cancellation(
     assert body.tail_cancelled.is_set()
     assert body.closed
     assert task.cancelled()
-    assert task.cancelling() == 0
+    assert task.cancelling() == 1
     assert EventType.MODEL_RETRY not in {event.type for event in durable_events}
     completions = [event for event in durable_events if event.type == EventType.MODEL_COMPLETED]
     assert len(completions) == 1

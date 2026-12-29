@@ -1483,7 +1483,7 @@ def test_compact_session_preserves_observed_usage_when_terminal_signal_replaces_
                 match="cancel after completed tool call",
             ):
                 await task
-            assert task.cancelling() == 0
+            assert task.cancelling() == 1
             assert task.cancelled()
         else:
             await wait_for_caller_settlement(task)
