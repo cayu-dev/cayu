@@ -359,6 +359,9 @@ class RememberKnowledgePolicy(BaseModel):
     #: label the session doesn't carry is left off. Notes that differ only in these labels
     #: are separate entries.
     copy_session_labels: tuple[str, ...] = ()
+    #: Refuse all writes, including corroborations, in sessions matching every
+    #: supplied label. An empty mapping leaves remembering enabled everywhere.
+    refuse_session_labels: dict[str, str] = Field(default_factory=dict)
     #: Whether ``same_as`` may name a kept (active) entry. A pending entry can always be
     #: corroborated; a kept one only when this is set, since recording a source appends a
     #: revision to kept knowledge (with the same text and status). It also decides whether
@@ -429,6 +432,11 @@ class RememberKnowledgePolicy(BaseModel):
     def copy_required_labels(cls, value) -> dict[str, str]:
         return copy_label_map(value, "require_labels")
 
+    @field_validator("refuse_session_labels", mode="before")
+    @classmethod
+    def copy_refused_labels(cls, value) -> dict[str, str]:
+        return copy_label_map(value, "refuse_session_labels")
+
     @field_validator("copy_session_labels", mode="before")
     @classmethod
     def validate_copied_label_keys(cls, value) -> tuple[str, ...]:
@@ -474,6 +482,16 @@ class RememberKnowledgePolicy(BaseModel):
             key: session_labels[key] for key in self.copy_session_labels if key in session_labels
         }
         return {**copied, **self.require_labels}, copied
+
+
+def _session_write_refusal(policy: RememberKnowledgePolicy, ctx: ToolContext) -> ToolResult | None:
+    refused = policy.refuse_session_labels
+    if refused and all(ctx.session_labels.get(k) == v for k, v in refused.items()):
+        return ToolResult(
+            content="This conversation cannot contribute to shared knowledge.",
+            is_error=True,
+        )
+    return None
 
 
 def _policy_for_running_agent(policy: RememberKnowledgePolicy) -> RememberKnowledgePolicy:
@@ -554,6 +572,7 @@ def _copy_remember_knowledge_policy(
             # contract instead of leaking a helper-level ValueError.
             require_labels=policy.require_labels,
             copy_session_labels=policy.copy_session_labels,
+            refuse_session_labels=policy.refuse_session_labels,
             corroborate_kept=policy.corroborate_kept,
             require_basis=policy.require_basis,
             refuse_similar=policy.refuse_similar,
@@ -1269,6 +1288,8 @@ class RememberKnowledgeTool(Tool):
             return _knowledge_not_admitted_result()
         with tool_argument_validation():
             policy = _policy_for_running_agent(_copy_remember_knowledge_policy(self._policy))
+            if (refusal := _session_write_refusal(policy, ctx)) is not None:
+                return refusal
             same_as = _optional_entry_id(args, "same_as")
             reason = _optional_arg_string(args, "reason")
             if reason is not None and same_as is None:

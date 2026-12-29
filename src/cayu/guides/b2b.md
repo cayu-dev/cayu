@@ -215,6 +215,14 @@ enforces it, so no tool has to remember to filter:
 - `remember_knowledge` copies `organization` from the conversation
   (`RememberKnowledgePolicy(copy_session_labels=("organization",))`), never from the model.
   The store refuses a note without it, or with another organization's.
+  Members can see pending suggestions from shared conversations before review.
+  In an “Only me” conversation the agent can read shared knowledge but cannot
+  propose a note or add a source to one. To share a note, start a conversation
+  shared with the organization.
+  In an existing project, set `refuse_session_labels={"sharing": "personal"}` on
+  the tool's `RememberKnowledgePolicy` in `tools/registration.py` and change the
+  tool's behavior version. Review existing suggestions separately. The policy
+  applies to new writes and leaves earlier notes unchanged.
 - Recall, `search_knowledge`, `read_knowledge`, `list_knowledge` and the pending notes recall
   offers all read through the same filter.
 - Curation is per organization: `uv run --no-sync cayu knowledge list --status pending

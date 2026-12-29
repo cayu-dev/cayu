@@ -2169,6 +2169,23 @@ async def _remember_in_alices_conversation(store: InMemoryKnowledgeStore) -> str
         tool for tool in build_agent_tools() if isinstance(tool, RememberKnowledgeTool)
     )
     labels = conversation_labels(subject="alice", membership=ALICE, sharing="personal")
+    before = await store.newest_change_sequence()
+    for extra in ({}, {"same_as": "existing"}):
+        private = await remember.run(
+            ToolContext(
+                session_id="private",
+                session_labels=labels,
+                knowledge_store=store,
+                idempotency_key="private-note",
+            ),
+            {"text": "Personal note", "labels": {"sharing": "organization"}, **extra},
+        )
+        assert private.is_error and "shared knowledge" in private.content
+        assert await store.newest_change_sequence() == before
+
+    labels = conversation_labels(
+        subject="alice", membership=ALICE, sharing="organization"
+    )
     result = await remember.run(
         ToolContext(
             session_id="alice-conversation",
@@ -2323,6 +2340,7 @@ policy=RememberKnowledgePolicy(
     default_namespace=KNOWLEDGE_NAMESPACE,
     # Each note carries the conversation's organization, never one the model names.
     copy_session_labels=("organization",),
+    refuse_session_labels={"sharing": "personal"},
 ),
 """
 # The standard tests' remembered notes, which need the organization they belong to: the store
@@ -2356,7 +2374,8 @@ that forgets to filter still can't reach another organization's.
   organization's only. So is any run labelled with an `organization`, such as one a schedule
   or an operator task starts with `app.run`.
 - `remember_knowledge` labels each note with the conversation's organization
-  (`copy_session_labels`), never one the model names.
+  (`copy_session_labels`), never one the model names. It refuses writes from “Only me”
+  conversations because members can read pending suggestions before review.
 - Review one organization's pending notes with `uv run --no-sync cayu knowledge list
   --status pending --label organization=ID`, then `cayu knowledge keep` or `drop`. Knowledge
   you add yourself needs an `organization` label too; the store refuses it without one.
@@ -2423,7 +2442,12 @@ def _organization_knowledge_files(
             "knowledge/retrieval.py",
         ),
         "tools/registration.py": _replace_block_once(
-            files["tools/registration.py"],
+            _replace_once(
+                files["tools/registration.py"],
+                'behavior_version="1",',
+                'behavior_version="2",',
+                "tools/registration.py",
+            ),
             _REMEMBER_POLICY,
             _ORGANIZATION_REMEMBER_POLICY,
             "tools/registration.py",

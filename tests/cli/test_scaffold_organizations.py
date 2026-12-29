@@ -58,6 +58,8 @@ def test_organizations_keep_knowledge_and_memory_scoped_to_each_organization() -
 
     assert 'session_label_keys=("organization",),' in files["knowledge/retrieval.py"]
     assert 'copy_session_labels=("organization",),' in files["tools/registration.py"]
+    assert 'refuse_session_labels={"sharing": "personal"}' in files["tools/registration.py"]
+    assert 'behavior_version="2"' in files["tools/registration.py"]
     assert "MembershipAccessPolicy(memberships(), knowledge=True)" in files["policies/access.py"]
     assert "tests/test_organization_knowledge.py" in files
     for guidance in ("README.md", "AGENTS.md"):

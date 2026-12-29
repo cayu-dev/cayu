@@ -571,3 +571,24 @@ def test_a_rule_and_its_governance_come_together() -> None:
             tool(policy=_tools(Policy())["revise"]._policy)
         with pytest.raises(TypeError, match="decide_activation"):
             tool(activation_policy=object())
+
+
+@pytest.mark.parametrize("change", ["revise", "retire"])
+async def test_a_personal_session_cannot_change_shared_knowledge(stores, change):
+    knowledge, _ = stores
+    rule = Policy()
+    tool = _tools(rule, refuse_session_labels={"sharing": "personal"})[change]
+    before = await knowledge.newest_change_sequence()
+    result = await tool.run(
+        ToolContext(
+            session_id="private",
+            session_labels={"sharing": "personal"},
+            knowledge_access_scope=SCOPE,
+            knowledge_store=knowledge,
+            idempotency_key="private-change",
+        ),
+        _call(change)[1],
+    )
+    assert result.is_error and "shared knowledge" in result.content
+    assert not rule.requests
+    assert await knowledge.newest_change_sequence() == before

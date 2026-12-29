@@ -123,6 +123,7 @@ from cayu.tools.knowledge import (
     _remember_existing_entry_is_live,
     _require_arg_string,
     _require_knowledge_store,
+    _session_write_refusal,
     _validate_bounded_positive_int,
 )
 
@@ -239,6 +240,8 @@ class _ChangeKnowledgeTool(Tool):
             return _missing_knowledge_store_result()
         if await knowledge_not_admitted("read"):
             return _knowledge_not_admitted_result()
+        if (refusal := _session_write_refusal(self._policy, ctx)) is not None:
+            return refusal
         with tool_argument_validation():
             ref = revision_arg(args)
             text, title, basis = self._replacement(args, ctx)
