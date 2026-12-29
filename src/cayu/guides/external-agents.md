@@ -11,6 +11,9 @@ If you want Cayu to run the model loop, tools and recovery itself, build a norma
 Cayu agent instead (`cayu guide authoring`). These adapters are separate from
 `ModelProvider`, which is one model step.
 
+To queue many runs across workers, one at a time per login, and store each run's
+archive and transcript as artifacts, see [Run many of them](#run-many-of-them).
+
 ## What you need
 
 Required:
@@ -439,6 +442,265 @@ stdin and stdout, and `close` stops and waits for every process the CLI started.
 Put any token you hand to the CLI in `secret_values` so Cayu scrubs it.
 `mcp_servers` (Claude) and `codex_config_overrides` (Codex) are optional
 per-run settings.
+
+## Run many of them
+
+To run a queue of coding CLI runs across workers with at most one active run per
+login, queue one `cli-run` task per run with `TaskCreate(concurrency_key=...)`
+and pair it with a dependent `cli-collect` task in a `TaskGraphCreate`, worked
+by `run_task_worker`. Name the login with a label such as `f"login:{login}"`,
+never the credential itself, because the key is stored on the task. The key
+holds for as long as a worker has the `cli-run` task, across all workers sharing
+the task store. Do not set `retry_policy` on the `cli-run` task:
+`run_external_agent` does not support retry series (see
+[Sessions, tasks and deadlines](#sessions-tasks-and-deadlines)).
+
+```python
+import hashlib
+import json
+from datetime import UTC, datetime
+
+from cayu import Message, RunRequest
+from cayu.artifacts import ArtifactScope
+from cayu.deadlines import ExecutionDeadline
+from cayu.external_agents import ExternalAgentError, run_external_agent
+from cayu.sessions import SessionQuery, SessionStatus
+from cayu.tasks import (
+    TaskCreate,
+    TaskGraphCreate,
+    TaskGraphNode,
+    TaskQuery,
+    complete_managed_task,
+    run_task_worker,
+)
+
+
+def artifact_id(session_id, role):
+    return "art_" + hashlib.sha256(f"{session_id}:{role}".encode()).hexdigest()[:32]
+
+
+async def enqueue_run(app, *, run_id, login, prompt, attempt=1, available_at=None, labels=None):
+    run_task_id = f"{run_id}-run-{attempt}"
+    collect_task_id = f"{run_id}-collect-{attempt}"
+    task_labels = dict(labels or {})
+    return await app.create_task_graph(
+        TaskGraphCreate(
+            graph_id=f"{run_id}-attempt-{attempt}",
+            nodes=(
+                TaskGraphNode(
+                    task=TaskCreate(
+                        task_id=run_task_id,
+                        type="cli-run",
+                        concurrency_key=f"login:{login}",  # Label for the login, never the credential.
+                        input={
+                            "run_id": run_id,
+                            "login": login,
+                            "prompt": prompt,
+                            "attempt": attempt,
+                        },
+                        available_at=available_at,
+                        labels=task_labels,
+                    )
+                ),
+                TaskGraphNode(
+                    task=TaskCreate(
+                        task_id=collect_task_id,
+                        type="cli-collect",
+                        input={"run_id": run_id},
+                        labels=task_labels,
+                    ),
+                    prerequisite_task_ids=(run_task_id,),
+                ),
+            ),
+        )
+    )
+
+
+async def finished_session_id(app, run_id):
+    # Read all sessions for this run_id in one unfiltered listing so a run that
+    # completes between two status queries cannot be missed and started twice.
+    sessions = []
+    query = SessionQuery(labels={"run_id": run_id})
+    while True:
+        page = await app.session_store.list_sessions(query)
+        sessions.extend(page.sessions)
+        if page.next_cursor is None:
+            break
+        query = query.model_copy(update={"cursor": page.next_cursor})
+
+    completed = next(
+        (session for session in sessions if session.status is SessionStatus.COMPLETED), None
+    )
+    if completed is not None:
+        return completed.id
+
+    open_statuses = {SessionStatus.PENDING, SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
+    open_session = next((session for session in sessions if session.status in open_statuses), None)
+    if open_session is not None:
+        raise RuntimeError(
+            f"Run {run_id} is still {open_session.status.value}; rejoin or recover it first."
+        )
+
+    interrupted = next(
+        (session for session in sessions if session.status is SessionStatus.INTERRUPTED), None
+    )
+    if interrupted is not None:
+        raise RuntimeError(
+            f"Run {run_id} was interrupted; check session.interrupted before starting a new run ID."
+        )
+    return None
+
+
+async def store_run_output(app, artifact_store, session_id, archive_bytes):
+    transcript = await app.session_store.load_transcript(session_id)
+    transcript_bytes = json.dumps(
+        [message.model_dump(mode="json") for message in transcript],
+        sort_keys=True,
+    ).encode("utf-8")
+    archive = await artifact_store.put_bytes(
+        archive_bytes,
+        artifact_id=artifact_id(session_id, "archive"),
+        filename="workspace.tar",
+        content_type="application/x-tar",
+        scope=ArtifactScope.SESSION,
+        session_id=session_id,
+    )
+    transcript_artifact = await artifact_store.put_bytes(
+        transcript_bytes,
+        artifact_id=artifact_id(session_id, "transcript"),
+        filename="transcript.json",
+        content_type="application/json",
+        scope=ArtifactScope.SESSION,
+        session_id=session_id,
+    )
+    return {
+        "session_id": session_id,
+        "archive_artifact_id": archive.id,
+        "transcript_artifact_id": transcript_artifact.id,
+    }
+
+
+def build_handler(adapter_for_login, artifact_store, read_archive, save_record):
+    async def handle(app, task, worker_id):
+        run_id = task.input["run_id"]
+        if task.type == "cli-collect":
+            session_id = await finished_session_id(app, run_id)
+            if session_id is None:
+                raise RuntimeError(f"Run {run_id} has no completed session to collect.")
+            archive_bytes = await read_archive(session_id)
+            record = await store_run_output(app, artifact_store, session_id, archive_bytes)
+            await save_record(run_id, record)
+            await complete_managed_task(app.task_store, task, worker_id, record)
+            return
+        if task.type != "cli-run":
+            raise ValueError(f"Unexpected task type: {task.type}")
+
+        login = task.input["login"]
+        prompt = task.input["prompt"]
+        session_id = await finished_session_id(app, run_id)
+        if session_id is not None:
+            await complete_managed_task(app.task_store, task, worker_id, {"session_id": session_id})
+            return
+
+        try:
+            await run_external_agent(
+                app,
+                RunRequest(
+                    agent_name="external-cli",
+                    task_id=task.id,
+                    task_worker_id=worker_id,
+                    task_lease_expires_at=task.lease_expires_at,
+                    labels={**task.invocation.access_labels, "run_id": run_id},
+                    messages=[Message.text("user", prompt)],
+                    execution_deadline=ExecutionDeadline.after(600),
+                ),
+                adapter_for_login(login),
+                prompt=prompt,
+            )
+        except ExternalAgentError as error:
+            if error.retry_at is None or error.retry_at <= datetime.now(UTC):
+                raise
+            await enqueue_run(
+                app,
+                run_id=run_id,
+                login=login,
+                prompt=prompt,
+                attempt=task.input["attempt"] + 1,
+                available_at=error.retry_at,
+                labels=dict(task.invocation.access_labels),
+            )
+
+    return handle
+
+
+async def run_worker(
+    app,
+    adapter_for_login,
+    artifact_store,
+    read_archive,
+    save_record,
+    *,
+    worker_id="cli-worker-1",
+    concurrency=3,
+    poll_interval_s=1.0,
+    stop=None,
+    max_tasks=None,
+):
+    handler = build_handler(adapter_for_login, artifact_store, read_archive, save_record)
+    return await run_task_worker(
+        app,
+        app.task_store,
+        handler,
+        worker_id=worker_id,
+        query=TaskQuery(types=("cli-run", "cli-collect")),
+        concurrency=concurrency,
+        poll_interval_s=poll_interval_s,
+        stop=stop,
+        max_tasks=max_tasks,
+    )
+```
+
+How these parts fit together:
+
+- **One run at a time per login.** While a worker holds a `cli-run` task with
+  `concurrency_key="login:claude-a"`, every worker sharing the task store skips
+  other pending tasks with that key and claims tasks for other logins instead.
+  See `cayu guide docs/triggering-runs` for the full concurrency-key contract.
+- **Quota resets.** When a login's quota window is used up,
+  `ExternalAgentError.retry_at` gives the reset time. Check that `retry_at` is
+  still in the future (so a stale timestamp cannot trigger an immediate retry
+  loop), then queue the next attempt with `available_at=error.retry_at` and the
+  same `concurrency_key` so the retry waits until the reset and still serializes
+  with other runs on that login.
+- **Artifacts, not blobs in your database.** Store the cleaned archive (see
+  [Keep what the CLI built](#keep-what-the-cli-built)) and the transcript with
+  `ArtifactStore.put_bytes` (`LocalArtifactStore` or `S3ArtifactStore` from
+  `cayu.artifacts`), and keep only `session_id` and the artifact IDs in your
+  application's own table. `put_bytes` takes the whole content as `bytes`, so
+  the cleaned archive is read into memory before storing.
+- **Deterministic artifact IDs.** Each ID has the form `art_` followed by 32
+  hexadecimal digits, derived from `session_id` and the file's role
+  (`"art_" + hashlib.sha256(f"{session_id}:archive".encode()).hexdigest()[:32]`).
+  Storing the same run's output again after a crash finds the first copy instead
+  of creating a duplicate. Derive the ID from the session and not from the task:
+  a fresh run started for a retried task builds different files, and `put_bytes`
+  refuses different content under an existing ID with
+  `ArtifactIdentityConflictError`.
+- **Collecting a run in its own task.** `run_external_agent` completes its
+  session and `cli-run` task before returning, freeing `concurrency_key`.
+  Because `cli-collect` is admitted in the same `TaskGraphCreate` with
+  `prerequisite_task_ids=(run_task_id,)`, the task store promotes `cli-collect`
+  to `pending` atomically when `cli-run` completes — so even if the worker dies
+  right after `run_external_agent`, `cli-collect` still runs to store the
+  artifacts and save the record. To add a `retry_policy` to `cli-collect`,
+  change its handler to return a `TaskRetryAttemptReport` on success instead of
+  calling `complete_managed_task`, and return a retryable failure report for
+  transient storage errors. Checking `finished_session_id` before
+  starting the CLI (keeping all attempts for a given `run_id` under one
+  `concurrency_key`) avoids starting a second CLI if another attempt runs for
+  the same `run_id`. See
+  [The process died after the answer](#the-process-died-after-the-answer) for
+  collecting a finished run's answer with `finished_run` and `run_or_collect`.
 
 ## Reference
 
@@ -1086,15 +1348,22 @@ same codes. They need no `raw_events`. `ExternalAgentError.retry_at` gives the s
 to try again then, create the next one for that time:
 
 ```python
+from datetime import UTC, datetime
+
 from cayu.tasks import TaskCreate
 
 try:
     await run_external_agent(app, request, adapter, prompt=prompt)
 except ExternalAgentError as error:
-    if error.retry_at is None:
+    if error.retry_at is None or error.retry_at <= datetime.now(UTC):
         raise
     await app.create_task(
-        TaskCreate(type="coding-trial", input=trial_input, available_at=error.retry_at)
+        TaskCreate(
+            type="cli-run",
+            concurrency_key=f"login:{login}",
+            input=run_input,
+            available_at=error.retry_at,
+        )
     )
 ```
 
@@ -1361,8 +1630,10 @@ you don't need, such as archives and caches the CLI made.
 
 ```python
 import asyncio
+import hashlib
 import tempfile
 
+from cayu.artifacts import ArtifactScope
 from cayu.sandbox_broker import BrokeredSandboxWorkspace
 from cayu.vaults import SecretRedactor, redact_tar_stream
 
@@ -1376,15 +1647,31 @@ with tempfile.TemporaryFile() as tree, tempfile.TemporaryFile() as clean:
     redactor = SecretRedactor([*prepared.secret_values, *other_secrets]).with_base64_forms()
     # It reads the whole tree, so keep it off the event loop.
     result = await asyncio.to_thread(redact_tar_stream, tree, clean, redactor)
-    size = clean.tell()
     clean.seek(0)
-    # Keep `clean`, or put it in another sandbox:
-    await BrokeredSandboxWorkspace(next_runner).write_tar_stream(clean, archive_bytes=size)
+    # `put_bytes` takes the archive as bytes in memory.
+    archive_bytes = await asyncio.to_thread(clean.read)
+    archive_id = "art_" + hashlib.sha256(f"{session_id}:archive".encode()).hexdigest()[:32]
+    archive = await artifact_store.put_bytes(
+        archive_bytes,
+        artifact_id=archive_id,
+        filename="workspace.tar",
+        content_type="application/x-tar",
+        scope=ArtifactScope.SESSION,
+        session_id=session_id,
+    )
 ```
 
 `result.redacted_paths` lists the files that changed. `prepared.secret_values` holds what
 the launch knows. It doesn't include credentials you gave a brokered runner in its
 `env_overlay`, so name those in `other_secrets`.
+
+`artifact_store` is a `LocalArtifactStore` or `S3ArtifactStore` from `cayu.artifacts`;
+`put_bytes` takes the whole archive in memory as `bytes`. To hand `clean` straight to
+another sandbox without reading it into memory, record `size = clean.tell()` before
+`clean.seek(0)` and stream it with
+`BrokeredSandboxWorkspace(next_runner).write_tar_stream(clean, archive_bytes=size)`
+instead. See [Run many of them](#run-many-of-them) for storing both the archive and the
+transcript with deterministic session-based IDs.
 
 ### Model access from a runner
 

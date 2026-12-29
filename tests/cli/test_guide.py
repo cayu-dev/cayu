@@ -2041,6 +2041,353 @@ def test_external_agents_guide_is_indexed_and_its_extras_are_listed(capsys) -> N
         assert "cayu guide external-agents" in capsys.readouterr().out
 
 
+def test_external_agents_guide_run_many_serializes_logins_retries_quota_and_dedupes_artifacts(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cayu import CayuApp
+    from cayu.artifacts import ArtifactIdentityConflictError, LocalArtifactStore
+    from cayu.external_agents import ExternalAgentError, ExternalAgentEvent
+    from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
+    from cayu.tasks import TaskCreate, TaskQuery, TaskStatus
+
+    assert main(["guide", "external-agents"]) == 0
+    full_guide = capsys.readouterr().out
+    intro = full_guide.split("## What you need", 1)[0]
+    assert "[Run many of them](#run-many-of-them)" in intro
+    run_many_pos = full_guide.index("## Run many of them")
+    reference_pos = full_guide.index("## Reference")
+    assert run_many_pos < reference_pos
+    assert "\n## " not in full_guide[run_many_pos + len("## Run many of them") : reference_pos]
+
+    keep_section = full_guide.split("### Keep what the CLI built", 1)[1].split("\n### ", 1)[0]
+    assert "artifact_store.put_bytes(" in keep_section
+    assert "LocalArtifactStore" in keep_section
+
+    quota_section = full_guide.split("## Record a CLI's own behaviour", 1)[1].split("\n## ", 1)[0]
+    assert "concurrency_key=" in quota_section
+    assert "datetime.now(UTC)" in quota_section
+
+    assert main(["guide", "external-agents#run-many-of-them"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## Run many of them")
+    for phrase in (
+        "concurrency_key",
+        "TaskGraphCreate",
+        "retry_policy",
+        "#sessions-tasks-and-deadlines",
+        "#the-process-died-after-the-answer",
+        "ArtifactStore.put_bytes",
+        "ArtifactIdentityConflictError",
+        "into memory",
+    ):
+        assert phrase in section, phrase
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 1
+    namespace: dict[str, Any] = {}
+    exec(compile(snippets[0], "external-agents#run-many-of-them", "exec"), namespace)
+
+    async def scenario() -> None:
+        app = CayuApp(
+            session_store=SQLiteSessionStore(tmp_path / "sessions.db"),
+            task_store=SQLiteTaskStore(tmp_path / "tasks.db"),
+            enable_logging=False,
+        )
+        artifact_store = LocalArtifactStore(tmp_path / "artifacts")
+        records: dict[str, dict[str, str]] = {}
+        active_by_login: dict[str, int] = {}
+        max_by_login: dict[str, int] = {}
+        starts_by_login: dict[str, int] = {}
+        a_first_started = asyncio.Event()
+        b_started = asyncio.Event()
+        cross_login_overlap = False
+        archives_by_session: dict[str, bytes] = {}
+        fail_save_once: set[str] = set()
+        quota_reset_unix = int((datetime.now(UTC) + timedelta(hours=1)).timestamp())
+        quota_reset_at = datetime.fromtimestamp(quota_reset_unix, UTC)
+        stale_reset_unix = int((datetime.now(UTC) - timedelta(minutes=1)).timestamp())
+
+        class ScriptedLoginAdapter:
+            name = "scripted-cli"
+            provider_name = "scripted"
+            model = "scripted-model"
+
+            def __init__(self, login: str) -> None:
+                self.login = login
+
+            async def stream(self, context: Any):
+                nonlocal cross_login_overlap
+                starts_by_login[self.login] = starts_by_login.get(self.login, 0) + 1
+                active_by_login[self.login] = active_by_login.get(self.login, 0) + 1
+                max_by_login[self.login] = max(
+                    max_by_login.get(self.login, 0), active_by_login[self.login]
+                )
+                try:
+                    if context.prompt == "quota-hit":
+                        raise ExternalAgentError(
+                            "Quota exhausted.",
+                            codes={
+                                "quota_window": "five_hour",
+                                "quota_resets_at": quota_reset_unix,
+                            },
+                        )
+                    if context.prompt == "stale-quota-hit":
+                        raise ExternalAgentError(
+                            "Quota exhausted with stale reset.",
+                            codes={
+                                "quota_window": "five_hour",
+                                "quota_resets_at": stale_reset_unix,
+                            },
+                        )
+                    if self.login == "claude-a" and not a_first_started.is_set():
+                        if active_by_login.get("claude-b", 0) > 0:
+                            cross_login_overlap = True
+                        a_first_started.set()
+                        await asyncio.wait_for(b_started.wait(), timeout=10)
+                        if active_by_login.get("claude-b", 0) > 0:
+                            cross_login_overlap = True
+                    elif self.login == "claude-b":
+                        if active_by_login.get("claude-a", 0) > 0:
+                            cross_login_overlap = True
+                        b_started.set()
+                        await asyncio.wait_for(a_first_started.wait(), timeout=10)
+                        if active_by_login.get("claude-a", 0) > 0:
+                            cross_login_overlap = True
+                    archives_by_session[context.session_id] = (
+                        f"clean-archive:{self.login}:{context.prompt}".encode()
+                    )
+                    yield ExternalAgentEvent(
+                        "usage", {"input_tokens": 10, "output_tokens": 5}, "u-1", self.model
+                    )
+                    yield ExternalAgentEvent("result", {"output": f"done:{context.prompt}"}, "r-1")
+                finally:
+                    active_by_login[self.login] -= 1
+
+        async def read_archive(session_id: str) -> bytes:
+            return archives_by_session[session_id]
+
+        async def save_record(run_id: str, record: dict[str, str]) -> None:
+            if run_id in fail_save_once:
+                fail_save_once.remove(run_id)
+                raise RuntimeError("transient database outage while saving record")
+            records[run_id] = record
+
+        try:
+            # 1. Two runs on one login and one on another, with concurrency=3.
+            await namespace["enqueue_run"](app, run_id="run-a1", login="claude-a", prompt="a1")
+            await namespace["enqueue_run"](app, run_id="run-a2", login="claude-a", prompt="a2")
+            await namespace["enqueue_run"](app, run_id="run-b1", login="claude-b", prompt="b1")
+
+            handled = await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-1",
+                    concurrency=3,
+                    poll_interval_s=0.02,
+                    max_tasks=6,
+                ),
+                timeout=15,
+            )
+            assert handled == 6
+            assert max_by_login == {"claude-a": 1, "claude-b": 1}
+            assert cross_login_overlap is True
+            assert set(records) == {"run-a1", "run-a2", "run-b1"}
+            for record in records.values():
+                assert set(record) == {
+                    "session_id",
+                    "archive_artifact_id",
+                    "transcript_artifact_id",
+                }
+                assert re.fullmatch(r"art_[0-9a-f]{32}", record["archive_artifact_id"])
+                assert re.fullmatch(r"art_[0-9a-f]{32}", record["transcript_artifact_id"])
+
+            # 2. Storing a run's output twice leaves one artifact per role.
+            first_record = records["run-a1"]
+            first_session = first_record["session_id"]
+            second_record = await namespace["store_run_output"](
+                app, artifact_store, first_session, archives_by_session[first_session]
+            )
+            assert second_record == first_record
+            listed = await artifact_store.list(session_id=first_session)
+            assert listed.total_count == 2
+            assert {item.id for item in listed.artifacts} == {
+                first_record["archive_artifact_id"],
+                first_record["transcript_artifact_id"],
+            }
+            with pytest.raises(ArtifactIdentityConflictError):
+                await namespace["store_run_output"](
+                    app, artifact_store, first_session, b"different-archive"
+                )
+
+            # 3. Collection survives a crash after run_external_agent and recovers idempotently.
+            await namespace["enqueue_run"](
+                app, run_id="run-crash", login="claude-a", prompt="crash"
+            )
+            # Process 1 finishes cli-run and exits before cli-collect starts.
+            await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-1",
+                    concurrency=1,
+                    poll_interval_s=0.02,
+                    max_tasks=1,
+                ),
+                timeout=15,
+            )
+            completed_run = await app.task_store.load_task("run-crash-run-1")
+            pending_collect = await app.task_store.load_task("run-crash-collect-1")
+            assert completed_run is not None and completed_run.status is TaskStatus.COMPLETED
+            assert pending_collect is not None and pending_collect.status is TaskStatus.PENDING
+
+            # First collect attempt writes artifacts then fails while saving the app record.
+            fail_save_once.add("run-crash")
+            starts_before_collect = dict(starts_by_login)
+            await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-2",
+                    concurrency=1,
+                    poll_interval_s=0.02,
+                    max_tasks=1,
+                ),
+                timeout=15,
+            )
+            failed_collect = await app.task_store.load_task("run-crash-collect-1")
+            assert failed_collect is not None and failed_collect.status is TaskStatus.FAILED
+            assert "run-crash" not in records
+            assert starts_by_login == starts_before_collect
+
+            # Retrying collection succeeds without duplicating artifacts or restarting the CLI.
+            retry_collect = await app.create_task(
+                TaskCreate(type="cli-collect", input={"run_id": "run-crash"})
+            )
+            await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-2",
+                    concurrency=1,
+                    poll_interval_s=0.02,
+                    max_tasks=1,
+                ),
+                timeout=15,
+            )
+            done_collect = await app.task_store.load_task(retry_collect.id)
+            assert done_collect is not None and done_collect.status is TaskStatus.COMPLETED
+            assert starts_by_login == starts_before_collect
+            crash_session = records["run-crash"]["session_id"]
+            assert (await artifact_store.list(session_id=crash_session)).total_count == 2
+
+            # Re-queueing an already-finished run_id collects without starting another CLI.
+            starts_before = dict(starts_by_login)
+            await namespace["enqueue_run"](
+                app, run_id="run-a1", login="claude-a", prompt="a1", attempt=2
+            )
+            await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-1",
+                    concurrency=1,
+                    poll_interval_s=0.02,
+                    max_tasks=2,
+                ),
+                timeout=15,
+            )
+            assert starts_by_login == starts_before
+            done_duplicate = await app.task_store.load_task("run-a1-collect-2")
+            assert done_duplicate is not None and done_duplicate.status is TaskStatus.COMPLETED
+            assert (await artifact_store.list(session_id=first_session)).total_count == 2
+
+            # 4. A run ending with a future retry_at leaves one pending task for that time and key.
+            await namespace["enqueue_run"](
+                app, run_id="run-quota", login="claude-a", prompt="quota-hit"
+            )
+            await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-1",
+                    concurrency=1,
+                    poll_interval_s=0.02,
+                    max_tasks=1,
+                ),
+                timeout=15,
+            )
+            failed_quota = await app.task_store.load_task("run-quota-run-1")
+            skipped_collect = await app.task_store.load_task("run-quota-collect-1")
+            assert failed_quota is not None and failed_quota.status is TaskStatus.FAILED
+            assert (
+                skipped_collect is not None
+                and skipped_collect.status is TaskStatus.DEPENDENCY_SKIPPED
+            )
+            pending = await app.task_store.list_tasks(TaskQuery(status=TaskStatus.PENDING))
+            assert len(pending) == 1
+            assert pending[0].id == "run-quota-run-2"
+            assert pending[0].available_at == quota_reset_at
+            assert pending[0].concurrency_key == "login:claude-a"
+            assert pending[0].input["run_id"] == "run-quota"
+            waiting_collect = await app.task_store.load_task("run-quota-collect-2")
+            assert (
+                waiting_collect is not None
+                and waiting_collect.status is TaskStatus.WAITING_DEPENDENCIES
+            )
+
+            # 5. A stale/past retry_at does not schedule an immediate retry loop.
+            await namespace["enqueue_run"](
+                app, run_id="run-stale-quota", login="claude-b", prompt="stale-quota-hit"
+            )
+            await asyncio.wait_for(
+                namespace["run_worker"](
+                    app,
+                    ScriptedLoginAdapter,
+                    artifact_store,
+                    read_archive,
+                    save_record,
+                    worker_id="cli-worker-1",
+                    concurrency=1,
+                    poll_interval_s=0.02,
+                    max_tasks=1,
+                ),
+                timeout=15,
+            )
+            failed_stale = await app.task_store.load_task("run-stale-quota-run-1")
+            assert failed_stale is not None and failed_stale.status is TaskStatus.FAILED
+            assert await app.task_store.load_task("run-stale-quota-run-2") is None
+            pending_after_stale = await app.task_store.list_tasks(
+                TaskQuery(status=TaskStatus.PENDING)
+            )
+            assert [task.id for task in pending_after_stale] == ["run-quota-run-2"]
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "body", ["x" * 40000, "\x01" * 40000, "🌍" * 40000], ids=["ascii", "escaped", "unicode"]
 )
