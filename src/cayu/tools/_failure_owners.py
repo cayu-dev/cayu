@@ -33,7 +33,7 @@ BLOCK_OWNERS = _decided(
     agent="tool_exposure",
     unknown="""
         before_tool_call_hook fork_controller_allowance loop_policy mcp_catalogue_authority
-        policy_evaluation_ambiguous targeted_tool_gateway targeted_tool_native
+        operator_stop policy_evaluation_ambiguous targeted_tool_gateway targeted_tool_native
         tool_policy_reauthorization
     """,
 )

@@ -133,6 +133,7 @@ def test_the_owner_comes_from_structured_evidence(payload: dict[str, Any], owner
         ({"denied_by": "command_policy"}, "unknown"),
         ({"blocked_by": "before_tool_call_hook"}, "unknown"),
         ({"blocked_by": "loop_policy"}, "unknown"),
+        ({"blocked_by": "operator_stop"}, "unknown"),
         ({"blocked_by": "a_rule_added_later"}, "unknown"),
     ],
 )

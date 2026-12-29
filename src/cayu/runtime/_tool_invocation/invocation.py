@@ -105,6 +105,7 @@ from cayu.runtime._fork_tool_call_limit import (
 )
 from cayu.runtime._held_tool_calls import HeldToolCalls, is_held
 from cayu.runtime._invocation_lifecycle import InvocationContext
+from cayu.runtime._never_ran_terminals import OPERATOR_STOP_BLOCKED_BY
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._run_limits import (
     SessionUsageTracker,
@@ -827,6 +828,7 @@ class ToolInvocation:
             simulated is None and check_policy and limit_marks_apply(policy_result, session)
         )
         limit_refused = limit_applies and is_fork_tool_call_limit_result(policy_result)
+        stopped_before_dispatch = False
         # A held call never starts either: it runs, if it does, in the session it waits in.
         if (
             emit_started
@@ -885,6 +887,11 @@ class ToolInvocation:
                 )
             )
             yield started_event, None
+            if approval_id is not None:
+                # The consumer can stop the session while it handles the start event.
+                stopped_before_dispatch = await self._session_control.interrupt_requested(
+                    session.id
+                )
 
         if registered_tool is None:
             publication_snapshot = await publication.static_scope()
@@ -929,19 +936,27 @@ class ToolInvocation:
                 yield event
             return
 
-        if fork_refused:
+        if fork_refused or stopped_before_dispatch:
             # The call never runs, so neither does any hook: published as an
             # admission refusal is, through the hook-free path.
-            refusal = (
-                policy_result.reason
-                if planned_refusal and policy_result is not None and policy_result.reason
-                else FORK_ALLOWANCE_REFUSAL
+            if stopped_before_dispatch:
+                refusal = "The session was stopped before the approved call could run."
+                blocked_by = OPERATOR_STOP_BLOCKED_BY
+            else:
+                refusal = (
+                    policy_result.reason
+                    if planned_refusal and policy_result is not None and policy_result.reason
+                    else FORK_ALLOWANCE_REFUSAL
+                )
+                blocked_by = FORK_ALLOWANCE_BLOCKED_BY
+            result = tool_execution.with_approved_arguments_notice(
+                ToolResult(content=refusal, is_error=True), approved=approved_arguments is not None
             )
-            result = ToolResult(content=refusal, is_error=True)
             payload = {
+                **approved_marker,
                 "tool_call_id": tool_call.id,
                 "idempotency_key": idempotency_key,
-                "blocked_by": FORK_ALLOWANCE_BLOCKED_BY,
+                "blocked_by": blocked_by,
                 "reason": refusal,
                 "result": result.model_dump(mode="json"),
                 **tool_argument_publication.unavailable_argument_projection().payload_fields(),
