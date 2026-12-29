@@ -969,15 +969,20 @@ def test_other_arguments_wait_until_the_subject_is_asked_about_again() -> None:
     assert paid == [{"amount": 8}]
 
 
-def test_the_guides_example_asks_once_and_again_after_a_change(tmp_path: Path) -> None:
+def _guide_block(function_name: str) -> dict:
     guide = Path(cayu.__file__).parent / "guides" / "long-running.md"
     [example] = [
         block
         for block in re.findall(r"```python\n(.*?)```", guide.read_text("utf-8"), re.DOTALL)
-        if "propose_tool_call_once" in block
+        if f"async def {function_name}(" in block
     ]
     names: dict = {}
     exec(compile(example, "long-running", "exec"), names)
+    return names
+
+
+def test_the_guides_example_asks_once_and_again_after_a_change(tmp_path: Path) -> None:
+    names = _guide_block("propose_payment")
 
     def invoices(tool: type[Pay]) -> CayuApp:
         class PayInvoice(tool):
@@ -1003,6 +1008,247 @@ def test_the_guides_example_asks_once_and_again_after_a_change(tmp_path: Path) -
     row = _Subject.of("invoices", "pay_invoice", "pay-7")
     assert [row.number(outcome.session_id) for outcome in asked] == [1, 1, 2]
     assert {outcome.status for outcome in asked} == {Status.PENDING_APPROVAL}
+
+
+def _costs_app(path: Path, tool_cls: type[Pay] = Pay) -> tuple[CayuApp, Pay]:
+    class FileRecommendation(tool_cls):
+        spec = tool_cls.spec.model_copy(update={"name": "file_recommendation", "input_schema": {}})
+
+    tool = FileRecommendation()
+    app = CayuApp(session_store=SQLiteSessionStore(path), enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="costs", model="unused"),
+        tools=[tool],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["file_recommendation"]),
+    )
+    return app, tool
+
+
+class _RevisionRecords:
+    def __init__(self, revision: int) -> None:
+        self.revision = revision
+
+    async def current_revision(self, recommendation_id: str) -> int:
+        return self.revision
+
+
+@pytest.mark.parametrize("first_to_propose", ["rev1", "rev2"])
+def test_the_guides_replacement_example_leaves_one_waiting_across_overlapping_passes(
+    first_to_propose: str, tmp_path: Path
+) -> None:
+    names = _guide_block("propose_filing")
+    propose_filing = names["propose_filing"]
+    rev1_id = _Subject.of("costs", "file_recommendation", "filing-rec-1-r1").session_id(1)
+    rev2_id = _Subject.of("costs", "file_recommendation", "filing-rec-1-r2").session_id(1)
+
+    async def scenario():
+        path = tmp_path / "overlap.db"
+        records = _RevisionRecords(revision=1)
+        app1, _ = _costs_app(path)
+        app2, _ = _costs_app(path)
+        first_proposed, second_proposed = asyncio.Event(), asyncio.Event()
+
+        def gate(app: CayuApp, *, is_first: bool, commit_rev2: bool) -> None:
+            propose = app.propose_tool_call_once
+
+            async def gated(*args, **kwargs):
+                if not is_first:
+                    await first_proposed.wait()
+                if commit_rev2:
+                    records.revision = 2
+                outcome = await propose(*args, **kwargs)
+                if is_first:
+                    first_proposed.set()
+                    await second_proposed.wait()
+                else:
+                    second_proposed.set()
+                return outcome
+
+            app.propose_tool_call_once = gated
+
+        gate(app1, is_first=first_to_propose == "rev1", commit_rev2=False)
+        gate(app2, is_first=first_to_propose == "rev2", commit_rev2=True)
+
+        r1, r2 = await asyncio.gather(
+            propose_filing(app1, records, "rec-1", 1, {"savings": 100}),
+            propose_filing(app2, records, "rec-1", 2, {"savings": 200}),
+        )
+        waiting = await _open(app2)
+        rev1_after = await app2.read_tool_call_proposal(rev1_id)
+        rev2_after = await app2.read_tool_call_proposal(rev2_id)
+        # A stale pass for revision 1 keeps it closed instead of reopening it.
+        stale = await propose_filing(app2, records, "rec-1", 1, {"savings": 100})
+        waiting_after_stale = await _open(app2)
+        await app1.aclose()
+        await app2.aclose()
+        return r1, r2, waiting, rev1_after, rev2_after, stale, waiting_after_stale
+
+    r1, r2, waiting, rev1_after, rev2_after, stale, waiting_after_stale = asyncio.run(scenario())
+    assert waiting == [rev2_id] and waiting_after_stale == [rev2_id]
+    assert r1.session_id == rev1_id and r2.session_id == rev2_id
+    assert rev1_after.status is Status.CLOSED and rev1_after.closed_by == names["SCANNER"]
+    assert rev2_after.status is Status.PENDING_APPROVAL
+    assert stale.session_id == rev1_id and stale.status is Status.CLOSED
+
+
+def test_the_guides_replacement_example_handles_slow_pass_restart_and_approval_race(
+    tmp_path: Path,
+) -> None:
+    names = _guide_block("propose_filing")
+    propose_filing = names["propose_filing"]
+    rev1_row = _Subject.of("costs", "file_recommendation", "filing-rec-1-r1")
+    rev2_row = _Subject.of("costs", "file_recommendation", "filing-rec-1-r2")
+    rev1_id, rev2_id = rev1_row.session_id(1), rev2_row.session_id(1)
+
+    # 1. Slow pass asks for revision 1 for the first time after revision 2 was proposed.
+    async def slow_pass():
+        path = tmp_path / "slow.db"
+        records = _RevisionRecords(revision=2)
+        app, _ = _costs_app(path)
+        r2 = await propose_filing(app, records, "rec-1", 2, {"savings": 200})
+        r1 = await propose_filing(app, records, "rec-1", 1, {"savings": 100})
+        waiting = await _open(app)
+        await app.aclose()
+        return r1, r2, waiting
+
+    r1, r2, waiting = asyncio.run(slow_pass())
+    assert waiting == [rev2_id]
+    assert r2.session_id == rev2_id and r2.status is Status.PENDING_APPROVAL
+    assert r1.session_id == rev1_id and r1.status is Status.CLOSED
+    assert r1.closed_by == names["SCANNER"]
+
+    # 2. A new app on the same SQLite file between proposing and closing, followed by another pass.
+    async def restart_between_propose_and_close():
+        path = tmp_path / "restart.db"
+        records = _RevisionRecords(revision=1)
+        app1, _ = _costs_app(path)
+        await propose_filing(app1, records, "rec-1", 1, {"savings": 100})
+        records.revision = 2
+
+        async def worker_dies(*args, **kwargs):
+            raise RuntimeError("worker died")
+
+        app1.close_session = worker_dies
+        with pytest.raises(RuntimeError, match="worker died"):
+            await propose_filing(app1, records, "rec-1", 2, {"savings": 200})
+        both_waiting = await _open(app1)
+        await app1.aclose()
+
+        app2, _ = _costs_app(path)
+        r2_after = await propose_filing(app2, records, "rec-1", 2, {"savings": 200})
+        waiting_after = await _open(app2)
+        rev1_after = await app2.read_tool_call_proposal(rev1_id)
+        await app2.aclose()
+
+        # A deploy that makes revision 2's waiting proposal unapprovable still asks again.
+        app3, _ = _costs_app(path, tool_cls=PayV2)
+        reasked = await propose_filing(app3, records, "rec-1", 2, {"savings": 200})
+        waiting_after_deploy = await _open(app3)
+        await app3.aclose()
+        return both_waiting, r2_after, waiting_after, rev1_after, reasked, waiting_after_deploy
+
+    (
+        both_waiting,
+        r2_after,
+        waiting_after,
+        rev1_after,
+        reasked,
+        waiting_after_deploy,
+    ) = asyncio.run(restart_between_propose_and_close())
+    assert set(both_waiting) == {rev1_id, rev2_id}
+    assert waiting_after == [rev2_id]
+    assert r2_after.session_id == rev2_id and r2_after.status is Status.PENDING_APPROVAL
+    assert rev1_after.status is Status.CLOSED and rev1_after.closed_by == names["SCANNER"]
+    assert (
+        reasked.session_id == rev2_row.session_id(2) and reasked.status is Status.PENDING_APPROVAL
+    )
+    assert waiting_after_deploy == [rev2_row.session_id(2)]
+
+    # 3. A person approves revision 1 just before it is closed.
+    async def approved_just_before_close():
+        path = tmp_path / "approve-race.db"
+        records = _RevisionRecords(revision=1)
+        app, tool = _costs_app(path)
+        asked_r1 = await propose_filing(app, records, "rec-1", 1, {"savings": 100})
+        records.revision = 2
+        close = app.close_session
+        close_attempted = False
+
+        async def approve_first(session_id, **kwargs):
+            nonlocal close_attempted
+            close_attempted = True
+            if session_id == rev1_id:
+                await _decide(app, asked_r1, "approve")
+            return await close(session_id, **kwargs)
+
+        app.close_session = approve_first
+        r2_outcome = await propose_filing(app, records, "rec-1", 2, {"savings": 200})
+        r1_after = await app.read_tool_call_proposal(rev1_id)
+        waiting_after = await _open(app)
+        await app.aclose()
+        return close_attempted, r1_after, r2_outcome, waiting_after, tool.paid
+
+    close_attempted, r1_after, r2_outcome, waiting_after, paid = asyncio.run(
+        approved_just_before_close()
+    )
+    assert close_attempted
+    assert r1_after.status is Status.COMPLETED and r1_after.decision == "approved"
+    assert r1_after.decided_by == ADA and paid == [{"savings": 100}]
+    assert r2_outcome.session_id == rev2_id and r2_outcome.status is Status.PENDING_APPROVAL
+    assert waiting_after == [rev2_id]
+
+    # 4. Unrelated sessions sharing the recommendation label (or lacking a revision label) stay open.
+    async def unrelated_sessions_untouched():
+        path = tmp_path / "scoped.db"
+        records = _RevisionRecords(revision=1)
+        app, _ = _costs_app(path)
+        await propose_filing(app, records, "rec-1", 1, {"savings": 100})
+        unrelated_no_workflow = await app.propose_tool_call_once(
+            "costs",
+            "file_recommendation",
+            {"savings": 50},
+            subject="other-workflow-rec-1",
+            labels={"recommendation": "rec-1"},
+        )
+        unrelated_other_workflow = await app.propose_tool_call_once(
+            "costs",
+            "file_recommendation",
+            {"savings": 75},
+            subject="other-workflow-rev-rec-1",
+            labels={"workflow": "other-workflow", "recommendation": "rec-1", "revision": "0"},
+        )
+        same_workflow_no_revision = await app.propose_tool_call_once(
+            "costs",
+            "file_recommendation",
+            {"savings": 25},
+            subject="costs-filing-note-rec-1",
+            labels={"workflow": "costs-filing", "recommendation": "rec-1"},
+        )
+        records.revision = 2
+        r2_outcome = await propose_filing(app, records, "rec-1", 2, {"savings": 200})
+        r1_after = await app.read_tool_call_proposal(rev1_id)
+        waiting_after = await _open(app)
+        await app.aclose()
+        return (
+            unrelated_no_workflow.session_id,
+            unrelated_other_workflow.session_id,
+            same_workflow_no_revision.session_id,
+            r1_after,
+            r2_outcome,
+            waiting_after,
+        )
+
+    (
+        no_wf_id,
+        other_wf_id,
+        no_rev_id,
+        r1_after,
+        r2_outcome,
+        waiting_after,
+    ) = asyncio.run(unrelated_sessions_untouched())
+    assert r1_after.status is Status.CLOSED and r1_after.closed_by == names["SCANNER"]
+    assert r2_outcome.session_id == rev2_id and r2_outcome.status is Status.PENDING_APPROVAL
+    assert set(waiting_after) == {rev2_id, no_wf_id, other_wf_id, no_rev_id}
 
 
 async def _past_deadline_with(store, **fields) -> tuple[Tool, CayuApp, InMemoryTaskStore]:

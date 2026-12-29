@@ -293,6 +293,87 @@ Once the last proposal was deleted with `app.delete_session(...)`, the subject i
 about again: that raises `RunOnceSessionDeleted`, since the call may have run. Use another
 subject to ask again.
 
+### Replace a proposal when its evidence changes
+
+When new evidence changes the call you want approved, keep the current revision number on
+your application's own record and bump it only when the evidence changes (not on a new
+scan, a restart or a failed filing). Put the revision in the subject and label each
+proposal with this workflow, the record ID and its revision:
+
+```python
+from contextlib import suppress
+
+from cayu.approvals import ResolutionActor
+from cayu.sessions import SessionQuery, SessionStatusConflict
+
+SCANNER = ResolutionActor(subject="nightly-scan")
+
+
+def ask_again(outcome):  # Never one the scan withdrew, or a person answered.
+    return outcome.status != "closed" and outcome.decided_at is None
+
+
+async def propose_filing(app, records, recommendation_id, revision, arguments):
+    outcome = await app.propose_tool_call_once(
+        "costs",
+        "file_recommendation",
+        arguments,
+        subject=f"filing-{recommendation_id}-r{revision}",
+        labels={
+            "workflow": "costs-filing",
+            "recommendation": recommendation_id,
+            "revision": str(revision),
+        },
+        ask_again=ask_again,
+    )
+    # After proposing, not before: whichever pass comes last sees both proposals.
+    current = await records.current_revision(recommendation_id)
+    cursor = None
+    while True:
+        page = await app.session_store.list_sessions(
+            SessionQuery(
+                labels={"workflow": "costs-filing", "recommendation": recommendation_id},
+                cursor=cursor,
+            )
+        )
+        for session in page.sessions:
+            raw_revision = session.labels.get("revision")
+            if raw_revision is None or int(raw_revision) >= current:
+                continue
+            waiting = await app.read_tool_call_proposal(session.id)
+            if waiting is None or waiting.status != "pending_approval":
+                continue
+            # A person may answer first; leave their decision intact instead of retrying.
+            with suppress(SessionStatusConflict):
+                await app.close_session(
+                    session.id,
+                    reason=f"Replaced by revision {current}.",
+                    closed_by=SCANNER,
+                    waiting_on=waiting.approval_id,
+                )
+        if page.next_cursor is None:
+            return await app.read_tool_call_proposal(outcome.session_id)
+        cursor = page.next_cursor
+```
+
+- **Commit the new revision to the record first, then propose, then close the older ones.**
+  `ask_again` alone isn't enough. A slow pass that read revision 1 can ask for it for the
+  first time after a newer pass has already proposed revision 2 and looked for older ones.
+  Because every pass proposes first and then reads the record again, the slow pass withdraws
+  its own proposal.
+- **A worker lost between proposing and closing** leaves two proposals waiting until the
+  next pass, which closes the older one.
+- **`ask_again` leaves a withdrawn proposal closed.** A proposal Cayu itself closed because
+  approving it would be refused (`approval_refusal`) is asked again whatever `ask_again` says.
+- **A close that is refused** because a person answered first is not retried. The helper
+  returns only the requested revision's outcome. To see what the person decided on an older
+  revision, read `await app.read_tool_call_proposal(session.id)` in a `SessionStatusConflict`
+  handler.
+- **A denial of one revision doesn't answer the next one.** Because each revision has its
+  own subject, a person's denial of revision 1 doesn't stop revision 2 from asking; see
+  [Remember what a person denied](#remember-what-a-person-denied) (`DenialMemory`) when an
+  application wants it to.
+
 ## React to approval outcomes
 
 ```python
