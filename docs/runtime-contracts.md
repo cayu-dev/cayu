@@ -2123,6 +2123,10 @@ call, or requires an approval where the call can't be held.
   it in `approved_runs_not_made`.
 - `describe_tool_routes` counts what the inner tools' policies can ask as possible
   for the outer tool, without knowing which runs it plans.
+  A run that is held holds the outer call when that one can be held, and asks in the
+  conversation when it can't. A gate or a hold that a planned run could change is
+  unknown (`None`). `always_waits` is `False` for a call that waits only for a run
+  its tool plans, since no policy makes the tool plan it.
 
 An inner run ends as a direct call of the same tool would. What it may have read
 taints the runs after it, however it ended, unless it was refused. Its secrets
@@ -5406,6 +5410,7 @@ a value of its own, so don't read it as either answer:
 | `exposure` | `offered`: the model may call the tool; a session's tool capability ceiling can still narrow that. `not_offered`: it can't. `unknown`: a custom exposure policy chooses, or the policy leaves the tool out but a targeted grant or tool discovery can still reach it. |
 | `approval_gates` | The gates at which calls ask a person, with `None` for a request that names no gate; empty when no call asks; `None` instead of a tuple when a gate may be reached and no call that reaches it was found. |
 | `remembered_approval_gates` | The gates among them where an authorization grant or a preauthorized call can stand in for the person; `None` when one may and no call that it answers was found. |
+| `held_approval_gates` | The gates among them where the policy holds the call (`ToolPolicyDecision.HOLD`), so that the person is asked beside the conversation and it goes on; empty when no call is held, as with a tool that can't be, whose calls ask in the conversation; `None` when one may be and no call that is was found. A fork's calls and those made with `call_tool` always ask in the conversation. |
 | `always_waits` | Whether every call that isn't denied waits for a person; `None` when a call may get through and none that does was found. It can be true where `policy_coverage` is `conditional`: a mandatory control on the gate a grantable tool asks at leaves nothing for a grant to answer. |
 | `guarded` | Whether a guard can deny calls that `policy_coverage` allows. |
 
@@ -11720,7 +11725,8 @@ boundary. Without a terminal event its status remains `INTERRUPTED`.
   historical session totals are excluded; this projection is not a billing ledger.
 - `tool_calls` contains detached `cayu.tools.ToolCallSummary` values in first
   observed order, including started calls with no terminal event. Event type
-  determines `completed`, `failed` or `blocked`; `result.is_error` alone does not
+  determines `completed`, `failed` or `blocked`, except that a `tool.call.blocked`
+  whose `denied_by` is `"held"` is `held`; `result.is_error` alone does not
   distinguish denial from failure. Summaries retain event IDs and indices,
   public call/round aliases, the final redacted result, and requested/effective
   arguments when published. `None` arguments mean unavailable, while `{}` is a

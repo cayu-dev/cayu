@@ -43,6 +43,8 @@ and `cayu guide tool-effects`.
 
 To ask only once a mail or other outside text was read, see `cayu guide outside-text`. It also
 says what to do when the user keeps talking while a call waits: a resume is refused until then.
+For a conversation that must go on while a change waits, let the policy decide
+`ToolPolicyDecision.HOLD`: [the call waits beside it](outside-text.md#hold-the-call-and-let-the-conversation-go-on).
 
 Cayu keeps the exact arguments of a waiting call, edited ones included, until it settles,
 and the decision and who made it until you delete the session. With SQLite or PostgreSQL

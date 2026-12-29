@@ -313,6 +313,9 @@ class ToolManifest(_ManifestModel):
     # In-process fact for checks, like the ones above: an approval floor or a mandatory
     # control names this tool, so no call runs without a person.
     _approval_floored: bool = PrivateAttr(default=False)
+    # In-process fact for checks, like the ones above: why the runtime asks in the
+    # conversation about calls of this tool that its policy holds.
+    _never_held_because: str | None = PrivateAttr(default=None)
 
     @field_validator("adapter_identity", mode="before")
     @classmethod
@@ -785,11 +788,12 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
         for tool in agent.tools
         if tool._application_owned
     }
-    taint_facts = {
+    person_facts = {
         (agent.name, tool.name): (
             tool._taint_source_labels,
             tool._taint_protected_labels,
             tool._approval_floored,
+            tool._never_held_because,
         )
         for agent in agents
         for tool in agent.tools
@@ -808,7 +812,8 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
                 tool._taint_source_labels,
                 tool._taint_protected_labels,
                 tool._approval_floored,
-            ) = taint_facts.get((agent.name, tool.name), ((), None, False))
+                tool._never_held_because,
+            ) = person_facts.get((agent.name, tool.name), ((), None, False, None))
     from cayu.runtime._execution_profile_admission import undeclared_execution_identity_components
     from cayu.runtime._execution_profile_continuation import _runtime_version
 
@@ -1061,6 +1066,10 @@ def _describe_tool(
     manifest._proposal_only_exposed = exposure_policy_names_it
     # Every call that isn't denied waits for a person, whatever the decisive policy allows.
     manifest._approval_floored = _approval_always_waits(tool_policy, tool_name)
+    if _policy_may_hold(decisive, tool_name) and not proposal_only:
+        from cayu.runtime._held_tool_calls import why_never_held
+
+        manifest._never_held_because = why_never_held(tool)
     if taint_policy is not None:
         manifest._taint_source_labels = tuple(
             sorted(
@@ -1110,7 +1119,7 @@ def _approval_validity_rules(
     routed = _routed_policy(policy, tool_name)
     if (
         type(routed) is not ParameterConstrainedToolPolicy
-        or routed.decision != ToolPolicyDecision.REQUIRE_APPROVAL
+        or routed.decision is ToolPolicyDecision.DENY
     ):
         return ()
 
@@ -1541,14 +1550,11 @@ def _tool_policy_coverage(
             type(rule) not in PARAMETER_RULE_TYPES for rule in rules
         ):
             return "conditional" if tool_name in policy.rules else "allowed"
+        # A person approves a held call too, beside the conversation.
+        every_call = "denied" if policy.decision is ToolPolicyDecision.DENY else "approval_required"
         for rule in rules:
             if type(rule) is EveryCallRule:
-                decision = _parameter_policy_decision(policy, tool_name)
-                if decision == "require_approval":
-                    return "approval_required"
-                if decision == "deny":
-                    return "denied"
-                continue
+                return every_call
             if type(rule) is not DenyPatternRule:
                 continue
             path = rule._path
@@ -1566,11 +1572,7 @@ def _tool_policy_coverage(
                     for pattern in patterns
                 )
             ):
-                decision = _parameter_policy_decision(policy, tool_name)
-                if decision == "require_approval":
-                    return "approval_required"
-                if decision == "deny":
-                    return "denied"
+                return every_call
         return "conditional" if tool_name in policy.rules else "allowed"
     if type(policy) is TaintAwareToolPolicy:
         return "conditional" if policy.protected_labels_for_tool(tool_name) else "allowed"
@@ -1641,6 +1643,23 @@ def _approval_always_waits(policy: ToolPolicy | None, tool_name: str) -> bool:
         else:
             return False
     return False
+
+
+def _policy_may_hold(decisive: ToolPolicy, tool_name: str) -> bool:
+    """Whether the policy that decides the tool's calls is one of Cayu's and holds some."""
+
+    if type(decisive) is SettingToolPolicy:
+        return ToolPolicyDecision.HOLD in decisive.possible_decisions()
+    if type(decisive) is ParameterConstrainedToolPolicy:
+        # What a required field finds missing is denied, never held.
+        named = any(
+            type(rule) is not RequiredFieldRule for rule in decisive.rules.get(tool_name, ())
+        )
+    elif type(decisive) is TaintAwareToolPolicy:
+        named = bool(decisive.protected_labels_for_tool(tool_name))
+    else:
+        return False
+    return named and decisive.decision is ToolPolicyDecision.HOLD
 
 
 def _decisive_policy(policy: ToolPolicy, tool_name: str) -> tuple[ToolPolicy, bool]:

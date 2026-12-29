@@ -30,6 +30,7 @@ from cayu.tools import (
     AllowAllToolPolicy,
     AlwaysRequireApprovalToolPolicy,
     ApprovalFloorToolPolicy,
+    EveryCallRule,
     ExecCommandTool,
     ParameterConstrainedToolPolicy,
     ProcessCommandPolicy,
@@ -170,6 +171,7 @@ def test_builtin_diagnostic_codes_are_unique_and_compatibility_pinned() -> None:
         "TOOL_INPUT_SCHEMA_UNCONSTRAINED",
         "TOOL_INPUT_SCHEMA_RUNTIME_UNSUPPORTED",
         "TOOL_APPROVAL_VALIDITY_RULE",
+        "TOOL_HOLD_ASKS_IN_CONVERSATION",
         "TOOL_TERMINAL_PAYLOAD_UNBOUNDED",
         "TOOL_KNOWLEDGE_STORE_UNAVAILABLE",
         "TOOL_POLICY_SETTING_ALLOWS",
@@ -751,6 +753,16 @@ def test_every_builtin_diagnostic_has_a_seeded_misconfiguration() -> None:
     )
     validity_codes = {item.code for item in check_manifest(validity.describe()).diagnostics}
 
+    unheld = CayuApp(enable_logging=False)
+    unheld.register_agent(
+        AgentSpec(name="unheld", model="model"),
+        tools=[_ExternalTool()],
+        tool_policy=ParameterConstrainedToolPolicy(
+            {"send": [EveryCallRule()]}, decision=ToolPolicyDecision.HOLD
+        ),
+    )
+    unheld_codes = {item.code for item in check_manifest(unheld.describe()).diagnostics}
+
     remote_schema = CayuApp(enable_logging=False)
     remote_schema.register_agent(
         AgentSpec(name="remote_schema", model="model"),
@@ -876,6 +888,7 @@ def test_every_builtin_diagnostic_has_a_seeded_misconfiguration() -> None:
         empty_codes
         | owned_codes
         | validity_codes
+        | unheld_codes
         | remote_schema_codes
         | missing_codes
         | homeless_codes

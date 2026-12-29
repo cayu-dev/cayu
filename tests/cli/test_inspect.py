@@ -237,10 +237,19 @@ def test_inspect_tool_routes(tmp_path: Path, monkeypatch, capsys) -> None:
     (tmp_path / "routes_project.py").write_text(
         """from cayu import AgentSpec, CayuApp, Tool, ToolEffect, ToolResult, ToolSpec
 from cayu.runtime import RequireFinalTool
-from cayu.tools import AlwaysRequireApprovalToolPolicy, StaticToolExposurePolicy
+from cayu.tools import (
+    AlwaysRequireApprovalToolPolicy,
+    EveryCallRule,
+    ParameterConstrainedToolPolicy,
+    StaticToolExposurePolicy,
+    ToolPolicyDecision,
+    ToolPolicyRouter,
+)
 
 
 class Named(Tool):
+    runs_in_any_session = True
+
     def __init__(self, name):
         self.spec = ToolSpec(name=name, effect=ToolEffect.NONE, input_schema={"type": "object"})
 
@@ -252,9 +261,16 @@ def build_app():
     app = CayuApp(enable_logging=False)
     app.register_agent(
         AgentSpec(name="writer", model="m"),
-        tools=[Named("send"), Named("read")],
-        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["send"], approval_gate="outgoing"),
-        tool_exposure_policy=StaticToolExposurePolicy(profile_id="p", tools=["send"]),
+        tools=[Named("send"), Named("read"), Named("change")],
+        tool_policy=ToolPolicyRouter(
+            {
+                "change": ParameterConstrainedToolPolicy(
+                    {"change": [EveryCallRule()]}, decision=ToolPolicyDecision.HOLD
+                )
+            },
+            default=AlwaysRequireApprovalToolPolicy(tools=["send"], approval_gate="outgoing"),
+        ),
+        tool_exposure_policy=StaticToolExposurePolicy(profile_id="p", tools=["send", "change"]),
         loop_policies=[RequireFinalTool(["send", "read"])],
     )
     return app
@@ -270,12 +286,24 @@ def build_app():
     [agent] = output["tool_routes"]
     assert agent["final_tool_groups"] == [["send", "read"]]
     assert [
-        (route["tool_name"], route["exposure"], route["approval_gates"]) for route in agent["tools"]
-    ] == [("read", "not_offered", []), ("send", "offered", ["outgoing"])]
+        (
+            route["tool_name"],
+            route["exposure"],
+            route["approval_gates"],
+            route["held_approval_gates"],
+        )
+        for route in agent["tools"]
+    ] == [
+        ("change", "offered", [None], [None]),
+        ("read", "not_offered", [], []),
+        ("send", "offered", ["outgoing"], []),
+    ]
 
     assert main(["inspect", "--tool-routes", "--table"]) == 0
     assert capsys.readouterr().out.splitlines() == [
         "Agent writer",
+        "  change: offered, approval required, asks at: (no gate), "
+        "holds beside the conversation at: (no gate)",
         "  read: not offered, allowed, asks at: never",
         "  send: offered, approval required, asks at: outgoing",
         "  must end with: send or read",

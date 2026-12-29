@@ -311,6 +311,39 @@ def test_gates_and_coverage(policy, coverage, waits, gates, remembered) -> None:
     assert (route.approval_expires_in_seconds is None) is (gates is None)
 
 
+def test_a_held_call_is_told_from_one_that_asks_in_the_conversation() -> None:
+    class Holdable(_Tool):
+        runs_in_any_session = True
+
+    class OnTheWorkspace(Holdable):
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.spec = self.spec.model_copy(
+                update={
+                    "effect": ToolEffect.EXTERNAL,
+                    "workspace_mutation": True,
+                    "parallel_safe": False,
+                }
+            )
+
+    def held(tool: _Tool, policy: ToolPolicy):
+        _Untouchable.armed = False
+        route = _route(tools=[tool, _Tool("read")], tool_policy=policy)
+        return route.policy_coverage, route.approval_gates, route.held_approval_gates
+
+    hold = _rules(EveryCallRule(), decision=ToolPolicyDecision.HOLD, approval_gate="x")
+    assert held(Holdable("send"), hold) == ("approval_required", ("x",), ("x",))
+    assert held(Holdable("send"), _asks()) == ("approval_required", ("x",), ())
+    for tool in (_Tool("send"), OnTheWorkspace("send")):
+        assert held(tool, hold) == ("approval_required", ("x",), ())
+    # The floor asks about the calls that the policy behind it lets through.
+    some = _rules(_allowlist(), decision=ToolPolicyDecision.HOLD, approval_gate="x")
+    assert held(Holdable("send"), _floor(some)) == ("conditional", ("x", None), ("x",))
+    # What a policy of the application's own decides isn't known, unless nothing can be held.
+    assert held(Holdable("send"), _Policy()) == ("unknown", None, None)
+    assert held(_Tool("send"), _Policy()) == ("unknown", None, ())
+
+
 @pytest.mark.parametrize(
     "wrap",
     (

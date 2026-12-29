@@ -74,6 +74,8 @@ class ToolCallSummary(BaseModel):
     or results are unavailable; the original events remain in RunOutcome.events.
     ``failure_code`` is a stable ``RunFailureCode`` value for a failure the
     runtime classifies (``"tool_output_too_large"``), else ``None``.
+    ``held`` is a call that a person decides beside the conversation
+    (``ToolPolicyDecision.HOLD``): this run didn't execute it and nobody refused it.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -85,7 +87,7 @@ class ToolCallSummary(BaseModel):
     tool_round_id: str | None = None
     tool_name: str | None = None
     idempotency_key: str | None = None
-    disposition: Literal["completed", "failed", "blocked", "incomplete"]
+    disposition: Literal["completed", "failed", "blocked", "held", "incomplete"]
     requested_arguments: dict[str, Any] | None = None
     effective_arguments: dict[str, Any] | None = None
     arguments_exact: bool | None = None

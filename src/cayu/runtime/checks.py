@@ -54,6 +54,7 @@ BUILTIN_DIAGNOSTIC_CODES = (
     "TOOL_INPUT_SCHEMA_UNCONSTRAINED",
     "TOOL_INPUT_SCHEMA_RUNTIME_UNSUPPORTED",
     "TOOL_APPROVAL_VALIDITY_RULE",
+    "TOOL_HOLD_ASKS_IN_CONVERSATION",
     "TOOL_TERMINAL_PAYLOAD_UNBOUNDED",
     "TOOL_KNOWLEDGE_STORE_UNAVAILABLE",
     "TOOL_POLICY_SETTING_ALLOWS",
@@ -480,6 +481,29 @@ def check_manifest(
                         verification_command="cayu check --json",
                     )
                 )
+            if tool._never_held_because is not None:
+                diagnostics.append(
+                    ProjectDiagnostic(
+                        code="TOOL_HOLD_ASKS_IN_CONVERSATION",
+                        severity=DiagnosticSeverity.INFO,
+                        subject=f"tool:{agent.name}/{tool.name}",
+                        path=f"agents.{agent.name}.tools.{tool.name}.policy_coverage",
+                        message=(
+                            f"The tool policy holds calls of '{tool.name}', but this tool can't "
+                            f"be held: {tool._never_held_because}. Its calls ask for an approval "
+                            "in the conversation, which waits until a person decides."
+                        ),
+                        hint=(
+                            "Set runs_in_any_session = True on the tool class only if a call "
+                            "means the same in another session. Otherwise expect the "
+                            "conversation to wait for this tool."
+                        ),
+                        tags=("authoring", "configuration"),
+                        parameters={"agent": agent.name, "tool": tool.name},
+                        documentation_anchor="cayu guide diagnostics#tool-hold-asks-in-conversation",
+                        verification_command="cayu check --json",
+                    )
+                )
             if tool.approval_validity_rules:
                 diagnostics.append(
                     ProjectDiagnostic(
@@ -488,7 +512,7 @@ def check_manifest(
                         subject=f"tool:{agent.name}/{tool.name}",
                         path=f"agents.{agent.name}.tools.{tool.name}.approval_validity_rules",
                         message=(
-                            f"Tool '{tool.name}' has validity rules under REQUIRE_APPROVAL: "
+                            f"Tool '{tool.name}' has validity rules under REQUIRE_APPROVAL or HOLD: "
                             + ", ".join(tool.approval_validity_rules)
                             + ". Invalid arguments are always denied."
                         ),

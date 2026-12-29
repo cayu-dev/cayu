@@ -88,7 +88,7 @@ _EVIDENCE_DECIMAL_CONTEXT = Context(
 )
 _MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-_ToolCallStatus = Literal["started", "completed", "failed", "blocked"]
+_ToolCallStatus = Literal["started", "completed", "failed", "blocked", "held"]
 _ApprovalDecision = Literal["pending", "approved", "denied", "expired", "blocked", "cancelled"]
 _PolicyDecision = Literal["allow", "deny", "require_approval", "ambiguous"]
 
@@ -2569,7 +2569,11 @@ def _project_tool_calls(
         builder.idempotency_key = builder.idempotency_key or _optional_text(
             record.event.payload.get("idempotency_key")
         )
-        builder.status = statuses[EventType(record.event.type)]
+        builder.status = (
+            "held"
+            if tool_call_held(record.event.payload)
+            else statuses[EventType(record.event.type)]
+        )
         builder.source_refs.append(_source_ref(record))
     return tuple(
         RuntimeEvidenceToolCall(

@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from tests.core.test_tool_policies import _request
 from tests.core.test_user_input import _ScriptedProvider
 
-from cayu import AgentSpec, CayuApp, Message, RunRequest
+from cayu import AgentSpec, CayuApp, Message, RunRequest, Tool, ToolResult, ToolSpec
 from cayu.events import EventType
 from cayu.runtime import check_manifest
 from cayu.tools import (
     AllowAllToolPolicy,
     AlwaysRequireApprovalToolPolicy,
     DenyPatternRule,
+    EveryCallRule,
     ParameterConstrainedToolPolicy,
     RequiredAllowlistRule,
     RequiredFieldRule,
+    SettingToolPolicy,
+    TaintAwareToolPolicy,
     ToolPolicyDecision,
     UserInputTool,
 )
@@ -178,6 +182,75 @@ def test_checker_describes_validity_rule_under_approval():
     assert "ask_user" in diagnostic.message
     assert "RequiredFieldRule(context)" in diagnostic.message
     assert diagnostic.documentation_anchor.endswith("#tool-approval-validity-rule")
+
+
+class _Changes(Tool):
+    spec = ToolSpec(name="change", input_schema={"type": "object"}, max_terminal_payload_bytes=64)
+
+    async def run(self, ctx, args):
+        return ToolResult(content="ok")
+
+
+class _ChangesAnywhere(_Changes):
+    runs_in_any_session = True
+
+
+@pytest.mark.parametrize("hold", (True, False))
+@pytest.mark.parametrize("taint", (True, False))
+def test_checker_names_a_tool_whose_calls_the_policy_cannot_hold(hold, taint):
+    decision = ToolPolicyDecision.HOLD if hold else ToolPolicyDecision.REQUIRE_APPROVAL
+    policy = (
+        TaintAwareToolPolicy(
+            taint_sources={"read": ["web"]}, protected_tools={"change": ["*"]}, decision=decision
+        )
+        if taint
+        else ParameterConstrainedToolPolicy(
+            {"change": [RequiredFieldRule("to"), EveryCallRule()]}, decision=decision
+        )
+    )
+
+    def findings(tool: Tool) -> dict[str, str]:
+        app = CayuApp(enable_logging=False)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"), tools=[tool], tool_policy=policy
+        )
+        return {d.code: d.message for d in check_manifest(app.describe()).diagnostics}
+
+    found = findings(_Changes())
+    assert ("TOOL_HOLD_ASKS_IN_CONVERSATION" in found) is hold
+    if hold:
+        assert "runs_in_any_session" in found["TOOL_HOLD_ASKS_IN_CONVERSATION"]
+    if not taint:
+        # An invalid call is denied under either decision.
+        assert "RequiredFieldRule(to)" in found["TOOL_APPROVAL_VALIDITY_RULE"]
+    assert "TOOL_HOLD_ASKS_IN_CONVERSATION" not in findings(_ChangesAnywhere())
+
+
+def test_checker_names_a_tool_that_a_setting_would_hold():
+    reader = SimpleNamespace(managed_settings=dict, read_managed_setting=lambda key: None)
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="assistant", model="fake-model"),
+        tools=[_Changes()],
+        tool_policy=SettingToolPolicy(
+            reader, "app.mode", {"allow": ToolPolicyDecision.ALLOW, "hold": ToolPolicyDecision.HOLD}
+        ),
+    )
+    codes = {d.code for d in check_manifest(app.describe()).diagnostics}
+    assert "TOOL_HOLD_ASKS_IN_CONVERSATION" in codes
+
+
+def test_checker_finds_nothing_held_by_a_policy_that_only_denies():
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="assistant", model="fake-model"),
+        tools=[_Changes()],
+        tool_policy=ParameterConstrainedToolPolicy(
+            {"change": [RequiredFieldRule("to")]}, decision=ToolPolicyDecision.HOLD
+        ),
+    )
+    codes = {d.code for d in check_manifest(app.describe()).diagnostics}
+    assert "TOOL_HOLD_ASKS_IN_CONVERSATION" not in codes
 
 
 def test_profile_changes_only_for_approval_configurations():

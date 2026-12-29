@@ -54,6 +54,7 @@ from cayu.evals.scenario import (
 )
 from cayu.evals.scenario_authoring import replace_eval_scenario_artifact_requirement
 from cayu.evals.store import EvalRunCostBudget
+from cayu.runtime.tool_routes import describe_tool_routes
 from cayu.vaults import Vault, VaultError, copy_secret_ref
 
 SCENARIO_PREFLIGHT_MAX_DIAGNOSTICS = 1_024
@@ -491,6 +492,20 @@ def _environment_material(
     return identity, environment_name, environment_manifest, registration, diagnostics
 
 
+def _may_be_held(target: CorpusTarget, tool_name: str) -> bool:
+    """Whether calls of the tool may be held: that never pauses the session for a checkpoint.
+
+    Only an empty tuple says that none is; ``None`` is a hold the report found no call for.
+    """
+
+    return any(
+        route.tool_name == tool_name and route.held_approval_gates != ()
+        for agent in describe_tool_routes(target.app)
+        if agent.agent == target.request_base.agent_name
+        for route in agent.tools
+    )
+
+
 async def preflight_eval_scenario(
     scenario: EvalScenarioDocumentV2,
     target: CorpusTarget,
@@ -582,7 +597,7 @@ async def preflight_eval_scenario(
                     event_id=event.id,
                 )
             )
-        elif tool.policy_coverage != "approval_required":
+        elif tool.policy_coverage != "approval_required" or _may_be_held(target, tool.name):
             diagnostics.append(
                 _diagnostic(
                     ScenarioLaunchDiagnosticCode.APPROVAL_POLICY_SELECTION_REQUIRED,

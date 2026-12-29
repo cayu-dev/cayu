@@ -588,11 +588,22 @@ deployment starts closed.
 ## tool-approval-validity-rule
 
 `TOOL_APPROVAL_VALIDITY_RULE` is informational. It names each required-field or
-required-allowlist rule configured under `REQUIRE_APPROVAL`. Missing, empty or
+required-allowlist rule configured under `REQUIRE_APPROVAL` or `HOLD`. Missing, empty or
 wrongly typed arguments are always denied, including when an earlier rule would
 request approval. Approval applies to authority violations of well-formed calls.
 Correct the arguments and submit a new call; an approver cannot supply them.
 Inspect these rules with `cayu check --json` and `cayu inspect --json`.
+
+## tool-hold-asks-in-conversation
+
+`TOOL_HOLD_ASKS_IN_CONVERSATION` is informational. The tool policy decides
+`ToolPolicyDecision.HOLD` for calls of this tool, but none of them can be held, for
+the reason in the message. Its calls ask for an approval in the conversation instead,
+and the conversation waits. If a call means the same in another session, set
+`runs_in_any_session = True` on the tool class; `cayu guide outside-text` says what
+that promises. A tool that uses its conversation's workspace, runner or session can't
+promise it, so leave that one as it is.
+`cayu inspect --tool-routes` shows at which gates each tool's calls are held.
 
 ## tool-input-schema-unconstrained
 

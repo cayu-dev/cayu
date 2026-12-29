@@ -61,6 +61,7 @@ from cayu.observability.hooks import BeforeToolCallDecision, RuntimeHook
 from cayu.providers import ModelStreamEvent
 from cayu.runners.docker_workload import DockerImageIdentity
 from cayu.runtime import describe_tool_routes
+from cayu.runtime._held_tool_calls import can_be_held
 from cayu.runtime._runtime_records import ToolCallRequest
 from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
 from cayu.runtime.tool_routes import _claims, _policy_path
@@ -87,9 +88,10 @@ from cayu.tools import (
 )
 from cayu.tools.structured_commands import StructuredCommandToolPolicy
 
-ALLOW, ASK, DENY = (
+ALLOW, ASK, HOLD, DENY = (
     ToolPolicyDecision.ALLOW,
     ToolPolicyDecision.REQUIRE_APPROVAL,
+    ToolPolicyDecision.HOLD,
     ToolPolicyDecision.DENY,
 )
 # The one tool that structured commands decide too, so every wrapper can act on it.
@@ -127,6 +129,8 @@ SETTINGS = namespaced_settings(
 
 
 class _Tool(Tool):
+    runs_in_any_session = True
+
     def __init__(self, name: str, schema: dict[str, Any]) -> None:
         self.spec = ToolSpec(
             name=name, effect=ToolEffect.NONE, input_schema=schema, max_terminal_payload_bytes=1024
@@ -134,6 +138,10 @@ class _Tool(Tool):
 
     async def run(self, ctx, args):
         return ToolResult(content="ok")
+
+
+class _NeverHeld(_Tool):
+    runs_in_any_session = False
 
 
 class _Rewriting(_Tool):
@@ -236,10 +244,19 @@ DECIDING = {
     "allowlist_denied": _rules(AllowlistRule("outputMode", **SUMMARY), decision=DENY),
     "required_field": _rules(RequiredFieldRule("outputMode")),
     "taint_asks": _taint(ASK),
+    "taint_holds": _taint(HOLD),
     "taint_denies": _taint(DENY),
+    "every_call_held": _rules(EveryCallRule(), decision=HOLD),
+    "allowlist_held_at_x": _rules(
+        RequiredFieldRule("outputMode"),
+        AllowlistRule("outputMode", **SUMMARY),
+        decision=HOLD,
+        **AT_X,
+    ),
     "setting": _setting(),
     "setting_never_allows": _setting(allow=ASK),
     "setting_never_asks": _setting(ask=DENY),
+    "setting_holds": _setting(ask=HOLD),
 }
 # Where the report finds no witness for a possibility, and why.
 UNREAD = {
@@ -456,13 +473,15 @@ async def _shown(agent, stores, session, arguments) -> set[tuple[str, Any]]:
                 request_metadata={},
                 taint_labels=label,
                 tool_round_id="round",
+                may_hold=can_be_held(session, agent.registration, call),
             )
         for matching, result in decided.items():
             if result.decision is ALLOW:
                 claims.add(("runs", None))
-            elif result.decision is ASK:
+            elif result.decision in (ASK, HOLD):
                 gate = result.metadata.get("cayu:approval_gate")
                 claims.add(("asks", gate))
+                claims.add(("holds" if result.decision is HOLD else "requires", gate))
                 if result.approval_expires_in_seconds is not None:
                     claims.add(("expires", result.approval_expires_in_seconds))
                 # A grant or a preauthorization stands in at this gate when one more that
@@ -558,6 +577,7 @@ def _assert_said(route, seen) -> None:
     for field, kind in (
         ("approval_gates", "asks"),
         ("remembered_approval_gates", "remembered"),
+        ("held_approval_gates", "holds"),
         ("approval_expires_in_seconds", "expires"),
     ):
         said = getattr(route, field)
@@ -569,7 +589,12 @@ def _assert_said(route, seen) -> None:
 
 
 def _unknown(route) -> bool:
-    return None in (route.always_waits, route.approval_gates, route.remembered_approval_gates)
+    return None in (
+        route.always_waits,
+        route.approval_gates,
+        route.remembered_approval_gates,
+        route.held_approval_gates,
+    )
 
 
 async def _hold(cases) -> set[str]:
@@ -596,6 +621,15 @@ def test_the_report_holds_and_is_complete_for_these_policies(name) -> None:
     chains = [(), *((wrapper,) for wrapper in KNOWN), *pairs]
     unknown = asyncio.run(_hold((name, chain) for chain in chains))
     assert unknown == {name} & UNREAD.keys()
+
+
+@pytest.mark.parametrize("name", ("taint_holds", "every_call_held", "allowlist_held_at_x"))
+def test_a_tool_that_cannot_be_held_is_reported_as_asking(name) -> None:
+    for tool, held in ((_Tool, True), (_NeverHeld, False)):
+        for chain in ((), ("floor",), ("grants",), ("grants_control_on_tool",)):
+            route, seen = asyncio.run(_check(DECIDING[name], chain, tool=tool))
+            assert route.approval_gates and bool(route.held_approval_gates) is held
+            assert any(kind == "holds" for kind, _ in seen) is held
 
 
 def test_the_report_holds_for_longer_chains() -> None:

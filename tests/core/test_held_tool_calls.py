@@ -55,6 +55,7 @@ from cayu.sessions import (
     InterruptSessionRequest,
     PendingActionQuery,
     ResumeRequest,
+    RunOutcome,
     RunRequest,
     SessionQuery,
     SessionStatus,
@@ -735,6 +736,8 @@ def test_a_planned_run_that_would_be_held_makes_the_whole_call_wait(anywhere, tm
 def test_a_proposal_whose_policy_holds_it_waits_as_itself() -> None:
     async def scenario() -> None:
         app, _ = make_app([], [SendMail()])
+        preview = await app.preview_tool_call("mailer", "send_mail", ARGS)
+        assert preview.decision is ToolPolicyDecision.REQUIRE_APPROVAL
         outcome = await app.propose_tool_call("mailer", "send_mail", ARGS, session_id="mine")
         assert outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
         assert await proposals(app) == []
@@ -759,6 +762,8 @@ def test_whoever_counts_errors_or_refusals_counts_no_held_call(backend, tmp_path
             agent_name="mailer", session_id="talk", messages=message, loop_policies=(final,)
         )
         events = [event async for event in app.run(run)]
+        [summary] = RunOutcome.from_events(events).tool_calls
+        assert (summary.disposition, summary.blocked_by) == ("held", "held")
         # The turn ended with its final tool; the model wasn't told to call it again.
         assert events[-1].type == EventType.SESSION_COMPLETED and len(provider.requests) == 2
 
@@ -777,6 +782,7 @@ def test_whoever_counts_errors_or_refusals_counts_no_held_call(backend, tmp_path
             app, RuntimeEvidenceRequest(root_session_id="talk", max_sessions=1, max_events=500)
         )
         assert [item.decision for item in report.sessions[0].policy_decisions] == ["hold"]
+        assert [item.status for item in report.sessions[0].tool_calls] == ["held"]
         counts = summarize_operation_outcomes([held]).counts
         assert (counts.invocation_blocked, counts.invocation_not_reported) == (0, 1)
         await app.aclose()

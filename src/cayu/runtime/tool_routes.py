@@ -76,7 +76,8 @@ class ToolRoute:
     """What the tool policy decides, as in the application's manifest."""
     always_waits: bool | None
     """Whether every call that isn't denied waits for a person. False for a tool that no call
-    asks about, and whenever a remembered approval can stand in for the person. ``None`` when a
+    asks about, and whenever a remembered approval can stand in for the person. False too when
+    a call waits only for a run its tool plans: no policy makes the tool plan it. ``None`` when a
     call may get through and none that does was found."""
     approval_gates: tuple[str | None, ...] | None
     """The approval gates at which calls ask a person; ``None`` inside the tuple is a request
@@ -85,6 +86,12 @@ class ToolRoute:
     remembered_approval_gates: tuple[str | None, ...] | None
     """The gates among ``approval_gates`` where an authorization grant or a preauthorized call
     can stand in for the person. ``None`` when that isn't known of every one."""
+    held_approval_gates: tuple[str | None, ...] | None
+    """The gates among ``approval_gates`` where the policy holds calls
+    (``ToolPolicyDecision.HOLD``): the person is asked beside the conversation, which goes on.
+    Empty when no call is held, as with a tool that can't be, whose calls ask in the
+    conversation. A fork's calls and those made with ``call_tool`` always ask there. ``None``
+    when it isn't known of every gate."""
     approval_expires_in_seconds: tuple[float, ...] | None
     """The time limits that approvals of the tool can carry. ``None`` when unknown."""
     approval_validity_rules: tuple[str, ...]
@@ -153,13 +160,7 @@ def _tool_route(
     path = _policy_path(policy, tool_name)
     possible, witnessed = _claims(registration, tool, path)
     if plans_runs(tool):
-        # A call also gets the answers about the runs its tool plans. Which it plans is the
-        # tool's own code, so they are possible and never seen.
-        for inner in tool.runs_tools:
-            runs, _ = _claims(registration, inner, _policy_path(policy, inner.name))
-            possible |= {claim for claim in runs if claim[0] in ("asks", "expires")}
-            if inner.tool.approval_reason is not None:
-                possible.add(("asks", None))
+        possible, witnessed = _with_planned_runs(registration, tool, possible, witnessed)
 
     def known(kind: str) -> tuple[Any, ...] | None:
         claims = {claim for claim in possible if claim[0] == kind}
@@ -178,6 +179,7 @@ def _tool_route(
         ),
         approval_gates=gates,
         remembered_approval_gates=None if gates is None else known("remembered"),
+        held_approval_gates=known("holds"),
         approval_expires_in_seconds=None if gates is None else expires,
         approval_validity_rules=_approval_validity_rules(policy, tool_name, tool.schema),
         parameter_rules=(
@@ -240,18 +242,26 @@ class _Outcome:
                 yield "remembered", gate
         else:
             yield "asks", self.gate
+            holds = self.decision is ToolPolicyDecision.HOLD
+            yield "holds" if holds else "requires", self.gate
             if self.expires_in_seconds is not None:
                 yield "expires", self.expires_in_seconds
 
 
-_Claim = tuple[Literal["runs", "asks", "remembered", "expires"], Any]
+# ``asks`` says that a person decides, ``holds`` or ``requires`` where: beside the conversation or
+# in it.
+_Claim = tuple[Literal["runs", "asks", "holds", "requires", "remembered", "expires"], Any]
 
 # A denied call has no outcome here: nothing the report says depends on one.
 _ALLOW = _Outcome(ToolPolicyDecision.ALLOW)
 _ASK = _Outcome(ToolPolicyDecision.REQUIRE_APPROVAL)
 
 # What code that isn't read can come to.
-_ANYTHING = {replace(_ALLOW, gate=_UNREAD), replace(_ASK, gate=_UNREAD)}
+_ANYTHING = {
+    _Outcome(decision, _UNREAD)
+    for decision in ToolPolicyDecision
+    if decision is not ToolPolicyDecision.DENY
+}
 _ABSENT: Any = object()
 
 
@@ -313,8 +323,18 @@ def _claims(
     registration: runtime_records.RegisteredAgentState,
     tool: runtime_records.RegisteredTool,
     path: list[ToolPolicy | None],
+    planned_by: runtime_records.RegisteredTool | None = None,
 ) -> tuple[set[_Claim], dict[_Claim, dict[str, Any]]]:
-    """What calls of the tool can come to at all, and for what does happen, a call that shows it."""
+    """What calls of the tool can come to at all, and for what does happen, a call that shows it.
+
+    A run that another tool plans is held with that tool's call, so when that one can be.
+    """
+
+    from cayu.runtime._held_tool_calls import why_never_held
+
+    waits = planned_by or tool
+    # A proposal waits in a session of its own already.
+    holdable = waits.name not in registration.proposal_tool_names and why_never_held(waits) is None
 
     def follow(call: _Call) -> Iterator[_Claim]:
         outcomes = set(_deciding_outcomes(path[-1], tool.name, call, registration))
@@ -325,6 +345,8 @@ def _claims(
                 for passed in _through(layer, outcome, tool.name, call)
             }
         for outcome in outcomes:
+            if not holdable and outcome.decision is ToolPolicyDecision.HOLD:
+                outcome = replace(outcome, decision=ToolPolicyDecision.REQUIRE_APPROVAL)
             yield from outcome.claims()
 
     possible = {claim for call in _all_calls(tool, path) for claim in follow(call)}
@@ -337,6 +359,97 @@ def _claims(
             for claim in follow(seen):
                 witnessed.setdefault(claim, arguments)
     return possible, witnessed
+
+
+def _with_planned_runs(
+    registration: runtime_records.RegisteredAgentState,
+    tool: runtime_records.RegisteredTool,
+    possible: set[_Claim],
+    witnessed: dict[_Claim, dict[str, Any]],
+) -> tuple[set[_Claim], dict[_Claim, dict[str, Any]]]:
+    """The claims of a call whose tool plans runs, from those of the call alone.
+
+    The call gets the strongest answer of its own and its runs' (``decide_with_plan``). Which
+    runs it plans is the tool's own code. So what they can add is possible and never seen, and
+    what they can change isn't shown by the call alone. That a call runs stays shown: it does
+    when its tool plans nothing.
+    """
+
+    if not possible:
+        # Every call is denied, and then the runtime doesn't ask for the plan.
+        return possible, witnessed
+    added: set[_Claim] = set()
+    refused = False
+    for inner in tool.runs_tools:
+        path = _policy_path(registration.tool_policy, inner.name)
+        runs, _ = _claims(registration, inner, path, planned_by=tool)
+        if inner.name in registration.proposal_tool_names or not runs:
+            refused = True
+            continue
+        refused = refused or _may_refuse(path, inner.name)
+        added |= runs
+        if inner.tool.approval_reason is not None and ("runs", None) in runs:
+            added |= {("asks", None), ("requires", None)}
+    kinds = {kind for kind, _ in added}
+    hidden: set[str] = set()
+    if "asks" in kinds:
+        hidden.add("remembered")
+    if "requires" in kinds:
+        # It is stronger than a hold, whose gate then isn't the call's.
+        hidden.add("holds")
+    if "expires" in kinds:
+        # The shortest time limit of all is the call's.
+        hidden.add("expires")
+
+    def stays(claim: _Claim) -> bool:
+        kind, gate = claim
+        if kind == "runs":
+            return True
+        if refused or kind in hidden:
+            return False
+        return kind != "asks" or "holds" not in hidden or ("requires", gate) in witnessed
+
+    shown = {claim: arguments for claim, arguments in witnessed.items() if stays(claim)}
+    alone = {kind for kind, _ in possible}
+
+    def changes(claim: _Claim) -> bool:
+        # A run's answer replaces only a weaker one. Its time limit counts beside any that waits.
+        kind, gate = claim
+        if "runs" in alone:
+            return kind != "runs"
+        stronger = "holds" in alone and kind in ("asks", "requires")
+        return kind == "expires" or (stronger and ("requires", gate) in added)
+
+    return possible | {claim for claim in added if changes(claim)}, shown
+
+
+def _may_refuse(path: list[ToolPolicy | None], tool_name: str) -> bool:
+    """Whether the policies can deny a run of the tool that the argument check lets through."""
+
+    if _command_layers(path, tool_name) or any(
+        type(layer) is GuardedToolPolicy and layer.guards for layer in path
+    ):
+        return True
+    policy = path[-1]
+    if type(policy) is ParameterConstrainedToolPolicy:
+        denies = {RequiredFieldRule, RequiredAllowlistRule}
+        rules = {type(rule) for rule in policy.rules.get(tool_name, ())}
+        return bool(rules) and (
+            policy.decision is ToolPolicyDecision.DENY
+            or bool(rules & denies)
+            or not rules <= set(PARAMETER_RULE_TYPES)
+        )
+    if type(policy) is TaintAwareToolPolicy:
+        return policy.decision is ToolPolicyDecision.DENY and bool(
+            policy.protected_labels_for_tool(tool_name)
+        )
+    if type(policy) is SettingToolPolicy:
+        return ToolPolicyDecision.DENY in policy.possible_decisions()
+    return policy is not None and type(policy) not in (
+        AllowAllToolPolicy,
+        AlwaysRequireApprovalToolPolicy,
+        StaticToolPolicy,
+    )
 
 
 def _admitted(
@@ -575,8 +688,7 @@ def _rule_outcomes(
     outcomes = {
         ToolPolicyDecision.ALLOW: {_ALLOW},
         ToolPolicyDecision.REQUIRE_APPROVAL: {_asks_as(policy)},
-        # A held call asks a person too, beside the conversation.
-        ToolPolicyDecision.HOLD: {_asks_as(policy)},
+        ToolPolicyDecision.HOLD: {replace(_asks_as(policy), decision=ToolPolicyDecision.HOLD)},
     }
     if not isinstance(call, _AnyCall):
         if any(type(rule) not in PARAMETER_RULE_TYPES for rule in rules):
@@ -662,9 +774,9 @@ def _through(
         reached: set[_Outcome] = set()
         for controlled in _controlled(layer, tool_name, outcome.gate):
             if controlled:
-                reached.add(
-                    replace(outcome, decision=ToolPolicyDecision.REQUIRE_APPROVAL, mandatory=True)
-                )
+                # It turns an allow into a request, and leaves a hold one.
+                decision = ToolPolicyDecision.REQUIRE_APPROVAL if allowed else outcome.decision
+                reached.add(replace(outcome, decision=decision, mandatory=True))
             elif allowed:
                 reached.add(outcome)
             else:

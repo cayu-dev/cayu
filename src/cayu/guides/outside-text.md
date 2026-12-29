@@ -166,6 +166,7 @@ session of the agent. Don't set it on a tool that uses the conversation's worksp
 artifacts, `ctx.session_id` or metadata. A held call of a tool that doesn't say so asks for an
 approval in the conversation instead, and the conversation waits. Cayu's Slack, GitHub and
 Snowflake tools and those of connector packages say so; its file, command and email tools don't.
+`cayu check` names each tool whose calls the policy holds and that can't be held.
 
 - The waiting call is on the Pending page and in `cayu inbox show` like any other. Approving it
   runs that one call, once, without asking the model. The conversation isn't told, so read the

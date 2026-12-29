@@ -41,11 +41,18 @@ from cayu.evals import (
     preflight_eval_scenario,
     validate_expected_scenario_revision,
 )
-from cayu.tools import AlwaysRequireApprovalToolPolicy
+from cayu.tools import (
+    AlwaysRequireApprovalToolPolicy,
+    EveryCallRule,
+    ParameterConstrainedToolPolicy,
+    ToolPolicy,
+    ToolPolicyDecision,
+)
 from cayu.vaults import StaticVault
 
 
 class _ReviewTool(Tool):
+    runs_in_any_session = True
     spec = ToolSpec(
         name="review_action",
         description="Perform a reviewed action.",
@@ -57,11 +64,25 @@ class _ReviewTool(Tool):
         return ToolResult(content="reviewed")
 
 
+class _ReviewByNumber(_ReviewTool):
+    spec = _ReviewTool.spec.model_copy(
+        update={
+            "input_schema": {
+                "type": "object",
+                "properties": {"number": {"type": "string", "pattern": "^T-[0-9]+$"}},
+                "required": ["number"],
+            }
+        }
+    )
+
+
 def _target(
     *,
     artifact_store: LocalArtifactStore | None = None,
     vault: StaticVault | None = None,
     approval_required: bool | None = None,
+    policy: ToolPolicy | None = None,
+    tool: Tool | None = None,
     max_file_attachment_bytes: int = DEFAULT_MAX_FILE_ATTACHMENT_BYTES,
     max_total_file_attachment_bytes: int = DEFAULT_MAX_TOTAL_FILE_ATTACHMENT_BYTES,
     max_file_attachments_per_request: int = DEFAULT_MAX_FILE_ATTACHMENTS_PER_REQUEST,
@@ -83,8 +104,8 @@ def _target(
     elif approval_required:
         app.register_agent(
             agent,
-            tools=[_ReviewTool()],
-            tool_policy=AlwaysRequireApprovalToolPolicy(),
+            tools=[tool or _ReviewTool()],
+            tool_policy=policy or AlwaysRequireApprovalToolPolicy(),
         )
     else:
         app.register_agent(agent, tools=[_ReviewTool()])
@@ -384,6 +405,23 @@ def test_preflight_requires_current_fresh_approval_policy_coverage() -> None:
     ]
     assert allowed.diagnostics[0].event_id == "approval"
     assert required.ready is True
+
+    # A held call never pauses its session, so the scenario would wait for nothing.
+    # The second tool takes only calls that the route report finds no example of.
+    holds = ParameterConstrainedToolPolicy(
+        {"review_action": [EveryCallRule()]}, decision=ToolPolicyDecision.HOLD
+    )
+    for tool in (_ReviewTool(), _ReviewByNumber()):
+        held = asyncio.run(
+            preflight_eval_scenario(
+                scenario,
+                _target(approval_required=True, policy=holds, tool=tool),
+                actor_authorized=True,
+            )
+        )
+        assert [item.code for item in held.diagnostics] == [
+            ScenarioLaunchDiagnosticCode.APPROVAL_POLICY_SELECTION_REQUIRED
+        ]
 
 
 def test_preflight_materializes_session_artifact_as_idempotent_environment_fixture(

@@ -83,7 +83,11 @@ from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
-    from cayu.runtime._runtime_records import RegisteredAgentState, ToolCallRequest
+    from cayu.runtime._runtime_records import (
+        RegisteredAgentState,
+        RegisteredTool,
+        ToolCallRequest,
+    )
     from cayu.sessions.records import Session
 
 HELD = _HELD_DENIAL_SOURCE
@@ -166,17 +170,29 @@ def can_be_held(
     registered = registered_agent.tools.get(tool_call.name)
     return (
         registered is not None
-        and registered.tool.runs_in_any_session is True
-        # What says that a tool acts on its conversation or its workspace is believed first.
-        and not tool_pauses_session(registered.tool)
-        and registered.child_session_recovery is None
-        and not registered.execution_requirements
-        and not registered.workspace_mutation
+        and why_never_held(registered) is None
         # Made through another tool, which waits for its result.
         and tool_call.targeted_tool_invocation is None
         # Nobody can decide a proposal of a fork.
         and not session_metadata_in_fork_lineage(session.metadata)
     )
+
+
+def why_never_held(registered: RegisteredTool) -> str | None:
+    """Why no call of the tool can be held, whatever the call; ``None`` when one can be."""
+
+    # What says that a tool acts on its conversation or its workspace is believed first.
+    if tool_pauses_session(registered.tool):
+        return "it pauses its session"
+    if registered.child_session_recovery is not None:
+        return "it starts a session of its own"
+    if registered.execution_requirements:
+        return "it has execution requirements"
+    if registered.workspace_mutation:
+        return "it changes the workspace"
+    if registered.tool.runs_in_any_session is not True:
+        return "it doesn't declare runs_in_any_session"
+    return None
 
 
 class HeldCallStanding(StrEnum):

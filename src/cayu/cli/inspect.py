@@ -207,17 +207,24 @@ def _inspect_tool_routes(
         )
         return 0
 
-    def gates(route: dict[str, Any]) -> str:
-        if route["approval_gates"] is None:
+    def gates(route: dict[str, Any], field: str = "approval_gates") -> str:
+        if route[field] is None:
             return "can't be read"
-        return ", ".join(gate or "(no gate)" for gate in route["approval_gates"]) or "never"
+        return ", ".join(gate or "(no gate)" for gate in route[field]) or "never"
+
+    def holds(route: dict[str, Any]) -> str:
+        # Said only where the policy holds. When neither can be read, that is said once.
+        held = route["held_approval_gates"]
+        if held == [] or (held is None and route["approval_gates"] is None):
+            return ""
+        return f", holds beside the conversation at: {gates(route, 'held_approval_gates')}"
 
     lines: list[str] = []
     for agent in routes:
         lines.append(f"Agent {agent['agent']}")
         lines += [
             f"  {route['tool_name']}: {route['exposure'].replace('_', ' ')}, "
-            f"{route['policy_coverage'].replace('_', ' ')}, asks at: {gates(route)}"
+            f"{route['policy_coverage'].replace('_', ' ')}, asks at: {gates(route)}{holds(route)}"
             for route in agent["tools"]
         ]
         lines += [f"  must end with: {' or '.join(group)}" for group in agent["final_tool_groups"]]

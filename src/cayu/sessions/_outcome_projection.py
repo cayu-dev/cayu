@@ -19,7 +19,11 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_TOOL_APPROVAL_REQUIRED,
     _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
 )
-from cayu.tools.outcomes import _TOOL_CALL_TERMINAL_DISPOSITIONS, ToolCallSummary
+from cayu.tools.outcomes import (
+    _TOOL_CALL_TERMINAL_DISPOSITIONS,
+    ToolCallSummary,
+    tool_call_held,
+)
 
 
 def _text(value: object) -> str | None:
@@ -150,7 +154,11 @@ class InvocationProjection:
         if event.type == EventType.TOOL_CALL_STARTED:
             return True
         call.update(
-            disposition=_TOOL_CALL_TERMINAL_DISPOSITIONS[EventType(event.type)],
+            disposition=(
+                "held"
+                if tool_call_held(payload)
+                else _TOOL_CALL_TERMINAL_DISPOSITIONS[EventType(event.type)]
+            ),
             terminal_event_id=event.id,
             terminal_index=index,
             reason=_text(payload.get("reason")),
