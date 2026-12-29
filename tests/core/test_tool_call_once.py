@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import sqlite3
@@ -26,7 +27,6 @@ from cayu.runtime.tool_effects import (
     ToolEffectReconciliationResult,
 )
 from cayu.sessions import (
-    InMemorySessionStore,
     InterruptSessionRequest,
     RunOnceMismatch,
     SessionExecutionInProgress,
@@ -112,7 +112,7 @@ def test_a_repeat_reads_the_first_result_back() -> None:
     assert other.result.structured == {"message_id": "msg-2"}
 
 
-def test_the_guides_example_sends_once_and_returns_the_message_id() -> None:
+def test_the_guides_example_sends_once_and_returns_the_message_id(tmp_path: Path) -> None:
     guide = Path(cayu.__file__).parent / "guides" / "lost-worker.md"
     [example] = [
         block
@@ -122,17 +122,91 @@ def test_the_guides_example_sends_once_and_returns_the_message_id() -> None:
     names: dict = {}
     exec(compile(example, "lost-worker", "exec"), names)
 
-    class SendQuestion(SendMail):
-        spec = SendMail.spec.model_copy(update={"name": "send_question"})
+    class FakeMailService:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, str]] = []
+            self._by_key: dict[str, str] = {}
 
-    async def scenario():
-        tool = SendQuestion()
-        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
-        app.register_agent(AgentSpec(name="reviewer", model="unused"), tools=[tool])
-        item = {"id": "7", "to": "a@example.test", "body": "Which project?"}
-        return [await names["send_question"](app, item) for _ in range(2)], tool.calls
+        async def send(self, *, to: str, body: str, idempotency_key: str | None) -> str:
+            assert idempotency_key
+            if idempotency_key in self._by_key:
+                return self._by_key[idempotency_key]
+            message_id = f"msg-{len(self.sent) + 1}"
+            self._by_key[idempotency_key] = message_id
+            self.sent.append({"id": message_id, "to": to, "body": body, "key": idempotency_key})
+            return message_id
 
-    assert asyncio.run(scenario()) == (["msg-1", "msg-1"], 1)
+    items_db = tmp_path / "items.db"
+    with contextlib.closing(sqlite3.connect(items_db)) as conn, conn:
+        conn.execute("CREATE TABLE items (id TEXT PRIMARY KEY, approved_to TEXT NOT NULL)")
+        conn.executemany(
+            "INSERT INTO items (id, approved_to) VALUES (?, ?)",
+            [("7", "finance@example.test"), ("8", "finance@example.test")],
+        )
+
+    async def approved_address(item_id: str) -> str | None:
+        def _lookup() -> str | None:
+            with contextlib.closing(sqlite3.connect(items_db)) as db:
+                row = db.execute(
+                    "SELECT approved_to FROM items WHERE id = ?", (item_id,)
+                ).fetchone()
+            return None if row is None else row[0]
+
+        return await asyncio.to_thread(_lookup)
+
+    mail = FakeMailService()
+    sessions_db = tmp_path / "sessions.db"
+
+    def build_app() -> CayuApp:
+        tool = names["SendQuestion"](mail)
+        policy = names["ApprovedRecipientPolicy"](approved_address)
+        assert tool.execution_profile_identity is not None
+        assert policy.execution_profile_identity is not None
+        app = CayuApp(session_store=SQLiteSessionStore(sessions_db), enable_logging=False)
+        app.register_agent(
+            AgentSpec(name="reviewer", model="unused"),
+            tools=[tool],
+            tool_policy=policy,
+        )
+        return app
+
+    async def scenario() -> None:
+        approved_item = {"id": "7", "to": "finance@example.test", "body": "Which project?"}
+        unapproved_item = {"id": "8", "to": "other@example.test", "body": "Which project?"}
+
+        app = build_app()
+        try:
+            first_id = await names["send_question"](app, approved_item)
+            assert first_id == "msg-1"
+            assert len(mail.sent) == 1
+            assert mail.sent[0]["to"] == "finance@example.test"
+
+            assert await names["send_question"](app, unapproved_item) is None
+            waiting = await app.read_tool_call_proposal("question-8")
+            assert waiting is not None
+            assert waiting.status is ToolCallProposalStatus.PENDING_APPROVAL
+            assert len(mail.sent) == 1
+        finally:
+            await app.aclose()
+
+        rebuilt = build_app()
+        try:
+            again_id = await names["send_question"](rebuilt, approved_item)
+            assert again_id == "msg-1"
+            assert len(mail.sent) == 1
+
+            model_session = await rebuilt.run_tool_call_once(
+                "reviewer",
+                "send_question",
+                {"to": "finance@example.test", "body": "Which project?"},
+                session_id="review-7",
+            )
+            assert model_session.status is ToolCallProposalStatus.PENDING_APPROVAL
+            assert len(mail.sent) == 1
+        finally:
+            await rebuilt.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_a_failed_call_is_not_tried_again() -> None:

@@ -558,17 +558,97 @@ so you end up keeping a "sent" column that a crash leaves wrong. Name the call a
 Cayu run it, without a model turn:
 
 ```python
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from cayu import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.approvals import ToolCallProposalStatus
+from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
+
+
+class SendQuestion(Tool):
+    spec = ToolSpec(
+        name="send_question",
+        description="Send a question by email.",
+        input_schema={
+            "type": "object",
+            "properties": {"to": {"type": "string"}, "body": {"type": "string"}},
+            "required": ["to", "body"],
+            "additionalProperties": False,
+        },
+        effect=ToolEffect.IDEMPOTENT,
+        max_terminal_payload_bytes=64 * 1024,
+        execution_profile_identity=ExecutionProfileBehaviorIdentity(
+            name="send-question", behavior_version="1", implementation_version="1"
+        ),
+    )
+
+    def __init__(self, mail: Any) -> None:
+        super().__init__()
+        self.mail = mail
+
+    async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        message_id = await self.mail.send(
+            to=args["to"],
+            body=args["body"],
+            idempotency_key=ctx.idempotency_key,
+        )
+        return ToolResult(
+            content=f"Sent message {message_id}.",
+            structured={"message_id": message_id},
+        )
+
+
+class ApprovedRecipientPolicy(ToolPolicy):
+    def __init__(self, approved_address: Callable[[str], Awaitable[str | None]]) -> None:
+        self.approved_address = approved_address
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="approved-recipient", behavior_version="1", implementation_version="1"
+        )
+
+    async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
+        if request.tool_name != "send_question":
+            return ToolPolicyResult(decision=ToolPolicyDecision.REQUIRE_APPROVAL)
+        if request.session.id.startswith("question-"):
+            item_id = request.session.id.removeprefix("question-")
+            approved = await self.approved_address(item_id) if item_id else None
+            if isinstance(approved, str) and approved and request.arguments.get("to") == approved:
+                return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+        return ToolPolicyResult(
+            decision=ToolPolicyDecision.REQUIRE_APPROVAL,
+            reason="Recipient is not pre-approved for this item.",
+        )
 
 
 async def send_question(app, item):
     sent = await app.run_tool_call_once(
-        "reviewer", "send_question", {"to": item["to"], "body": item["body"]},
-        session_id=f"question-{item['id']}")  # Names the effect, not the attempt.
+        "reviewer",
+        "send_question",
+        {"to": item["to"], "body": item["body"]},
+        session_id=f"question-{item['id']}",  # Names the effect, not the attempt.
+    )
     if sent.status is ToolCallProposalStatus.COMPLETED:
         return sent.result.structured["message_id"]
     return None  # sent.status and sent.reason say why it wasn't sent, or who it waits for.
 ```
+
+Register `SendQuestion(mail)` and `ApprovedRecipientPolicy(approved_address)` on the
+`reviewer` agent. The tool's `run` must make the outside request itself and return the
+provider's receipt in `structured`: a queued draft is not a receipt, because the call then
+completes as soon as the row is written and leaves the application tracking delivery on
+its own. Both the tool and the policy declare `execution_profile_identity`, since another
+process finishes the call after a crash.
+
+`ApprovedRecipientPolicy` reads the item from `request.session.id` (the
+`question-<item id>` that calling code chose) and never from the call's arguments, which
+a model may have written. Any session with another kind of id, such as a model's own, has
+no approved address and always asks a person. When the whole call, arguments included, is
+known in advance and runs under a task, use `PreauthorizedToolCallPolicy` instead
+(`cayu guide docs/tool-authorization-grants#preauthorizing-one-exact-call`).
 
 Call it again after any restart. When the call finished, you get its stored result and
 nothing runs. When its worker died partway, this one finishes it: a `NONE` or

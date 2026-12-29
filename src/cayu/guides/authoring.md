@@ -987,6 +987,8 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
   authorization grant that allows that call, not a worker resolving its own
   approval with a `ResolutionActor`
   (`cayu guide docs/tool-authorization-grants#preauthorizing-one-exact-call`).
+  When only part of the call is known in advance, check the application's record in
+  a `ToolPolicy` (`cayu guide lost-worker#send-something-once-from-a-worker`).
 - One spend cap for a job and its helpers: `BudgetLimit(scope="causal",
   key=causal_budget_id)`, priced with
   `default_price_book().with_prices(ModelPrice.fixed(...))`, not per-session caps
