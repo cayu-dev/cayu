@@ -76,7 +76,7 @@ dev = [
   "packaging>=24",
   "pillow>=13.0.0",
   "psycopg[binary]>=3.2",
-  "psycopg_pool>=3.2",
+  "psycopg_pool>=3.3.4",
   "pypdf>=6.21.4",
   "pytest>=8.0",
   "pytest-split>=0.11,<1",
@@ -113,7 +113,7 @@ openai-websocket = [
 ]
 postgres = [
   "psycopg[binary]>=3.2",
-  "psycopg_pool>=3.2",
+  "psycopg_pool>=3.3.4",
 ]
 sqlalchemy = [
   # cayu.app_database.sqlalchemy: an application's own ORM models.
@@ -188,7 +188,7 @@ all = [
   "opentelemetry-sdk>=1.45.2",
   "pillow>=13.0.0",
   "psycopg[binary]>=3.2",
-  "psycopg_pool>=3.2",
+  "psycopg_pool>=3.3.4",
   "pypdf>=6.21.4",
   "pydantic-settings>=2.7,<3",
   "pyjwt[crypto]>=2.15.0,<3",
