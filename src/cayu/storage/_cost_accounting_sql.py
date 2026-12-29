@@ -14,7 +14,10 @@ if TYPE_CHECKING:
     from cayu.runtime._cost_accounting import CostGroupKey
     from cayu.runtime._cost_accounting_refresh import CostAccountingRead
 
-COST_EVENT_PREDICATE = "cayu_events.event_type IN ('model.completed', 'model.auxiliary.attempt_settled', 'model.hosted_tool_call')"
+COST_EVENT_PREDICATE = (
+    "(cayu_events.event_type IN ('model.completed', 'model.auxiliary.attempt_settled', "
+    "'model.hosted_tool_call') OR cayu_events.event_type IN ('model.error', 'model.attempt_discarded'))"
+)
 COST_ATTEMPT_INDEX_PREFIX = 128
 
 

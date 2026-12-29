@@ -108,6 +108,7 @@ from cayu.storage import _postgres_tool_grants as tool_grants_ops
 from cayu.storage import _postgres_transcript as transcript_ops
 from cayu.storage import _postgres_transcript_content as transcript_content
 from cayu.storage import _session_summary_rows as summary_rows
+from cayu.storage._accounting_schema import INTERRUPTED_ACCOUNTING_REVISION
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._context_selection_fence import PostgresContextSelectionFenceMixin
 from cayu.storage._creation_fence import PostgresCreationFenceMixin
@@ -515,6 +516,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     HOSTED_SEARCH_BILLING_REVISION,
     EXTERNAL_CONTENT_REVISION,
     EVENT_WATCHER_QUERY_REVISION,
+    INTERRUPTED_ACCOUNTING_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY

@@ -6,7 +6,12 @@ Migration execution, hooks and conditional column changes live in
 
 from __future__ import annotations
 
-from cayu.storage._accounting_schema import SQLITE_ACCOUNTING_DDL, SQLITE_AUXILIARY_ACCOUNTING_DDL
+from cayu.storage._accounting_schema import (
+    INTERRUPTED_ACCOUNTING_REVISION,
+    SQLITE_ACCOUNTING_DDL,
+    SQLITE_AUXILIARY_ACCOUNTING_DDL,
+    SQLITE_INTERRUPTED_ACCOUNTING_DDL,
+)
 from cayu.storage._artifact_index_schema import (
     ARTIFACT_INDEX_REVISION,
     SQLITE_ARTIFACT_INDEX_DDL,
@@ -964,6 +969,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     EVENT_WATCHER_QUERY_REVISION: "",
     # Each occurrence of a notice that a later one replaced.
     EARLIER_NOTICES_REVISION: SQLITE_EARLIER_NOTICES_DDL,
+    INTERRUPTED_ACCOUNTING_REVISION: SQLITE_INTERRUPTED_ACCOUNTING_DDL,
     # The calls whose charge a provider settles after its answer.
     REQUEST_CHARGE_REVISION: SQLITE_REQUEST_CHARGE_DDL,
     # Who settled one by hand, and why; its columns are added by _MIGRATION_ADD_COLUMNS.

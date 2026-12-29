@@ -3481,6 +3481,14 @@ def test_sqlite_session_store_migrates_revision_one_database_to_latest_schema(tm
         task_columns = {
             row[1] for row in connection.execute("PRAGMA table_info(cayu_tasks)").fetchall()
         }
+        # A rollback reader forces each partial index with the old predicate.
+        # SQLite rejects the query if it cannot prove that the index covers it.
+        for index in ("idx_cayu_events_cost_attempt", "idx_cayu_events_cost_sequence"):
+            connection.execute(
+                f"EXPLAIN QUERY PLAN SELECT sequence FROM cayu_events INDEXED BY {index} "
+                "WHERE event_type IN ('model.completed', 'model.auxiliary.attempt_settled', "
+                "'model.hosted_tool_call')"
+            ).fetchall()
         version = connection.execute("PRAGMA user_version").fetchone()[0]
     finally:
         connection.close()
@@ -3689,6 +3697,7 @@ def test_sqlite_session_store_migrates_revision_one_database_to_latest_schema(tm
         (183, 161),
         (184, 161),
         (185, 161),
+        (186, 161),
     ]
     assert version == schema_migrations.LATEST_REVISION
 

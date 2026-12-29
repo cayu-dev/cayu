@@ -64,3 +64,29 @@ POSTGRES_AUXILIARY_ACCOUNTING_DDL = (
     *POSTGRES_ACCOUNTING_DDL,
     "UPDATE cayu_accounting_state SET generation = generation + 1 WHERE singleton = 1",
 )
+
+# Keep the old predicate intact as a disjunct. SQLite can then still satisfy the
+# previous reader's INDEXED BY clauses after a rollback.
+INTERRUPTED_ACCOUNTING_REVISION = 186
+
+
+def _include_model_errors(statement: str) -> str:
+    return statement.replace(
+        "'model.hosted_tool_call')",
+        "'model.hosted_tool_call') OR event_type IN ('model.error', 'model.attempt_discarded')",
+    ).replace(
+        "'tool.call.started')", "'tool.call.started', 'model.error', 'model.attempt_discarded')"
+    )
+
+
+SQLITE_INTERRUPTED_ACCOUNTING_DDL = (
+    "DROP INDEX IF EXISTS idx_cayu_events_cost_attempt;\n"
+    "DROP INDEX IF EXISTS idx_cayu_events_cost_sequence;\n"
+    "DROP TRIGGER IF EXISTS cayu_accounting_delete_generation;\n"
+    + _include_model_errors(SQLITE_ACCOUNTING_DDL)
+)
+POSTGRES_INTERRUPTED_ACCOUNTING_DDL = (
+    "DROP INDEX IF EXISTS idx_cayu_events_cost_attempt",
+    "DROP INDEX IF EXISTS idx_cayu_events_cost_sequence",
+    *map(_include_model_errors, POSTGRES_ACCOUNTING_DDL),
+)

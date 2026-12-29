@@ -429,6 +429,7 @@ def _model_stream_event_to_runtime_event(
     completion_diagnostics: dict[str, Any] | None = None,
     execution_profile_fingerprint: str | None = None,
     retry_decision: RetryDecision | None = None,
+    output_before_failure: bool = False,
     request_controls: dict[str, Any] | None = None,
 ) -> Event:
     if type(stream_event) is not ModelStreamEvent:
@@ -585,6 +586,7 @@ def _model_stream_event_to_runtime_event(
         max_attempts=max_attempts,
         model_attempt_identity=model_attempt_identity,
         decision=retry_decision,
+        output_before_failure=event_type == EventType.MODEL_ERROR and output_before_failure,
     )
     if tool_round_identity is not None:
         payload.update(copy_tool_round_identity(tool_round_identity).payload())
@@ -690,8 +692,12 @@ def _retry_attempt_payload(
     max_attempts: int,
     model_attempt_identity: ModelAttemptIdentity,
     decision: RetryDecision | None = None,
+    output_before_failure: bool = False,
 ) -> dict[str, Any]:
     enriched = dict(payload)
+    enriched.pop("output_before_failure", None)
+    if output_before_failure:
+        enriched["output_before_failure"] = True
     for key in (
         "request_refused",
         "matched_error_code",

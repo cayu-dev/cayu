@@ -43,6 +43,7 @@ class CostAccountingAuthority:
             "durable_totals": snapshot.durable_totals.model_dump(mode="json"),
             # Left out of a dump, so bound here.
             "missing_pricing_by_provider": snapshot.durable_totals.missing_pricing_by_provider,
+            "interrupted_model_steps": snapshot.durable_totals.interrupted_model_steps,
         }
         return hmac.new(
             self._key, canonical_durable_json_bytes(message, "cost cursor"), sha256
@@ -101,6 +102,9 @@ def _apply_delta(
         unpriced_auxiliary_attempts=total.unpriced_auxiliary_attempts
         + new.unpriced_auxiliary_attempts
         - old.unpriced_auxiliary_attempts,
+        interrupted_model_steps=total.interrupted_model_steps
+        + new.interrupted_model_steps
+        - old.interrupted_model_steps,
         missing_usage_model_steps=total.missing_usage_model_steps
         + new.missing_usage_model_steps
         - old.missing_usage_model_steps,

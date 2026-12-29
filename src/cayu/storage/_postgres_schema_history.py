@@ -12,8 +12,10 @@ from cayu.sessions.pending_action_contracts import (
 )
 from cayu.sessions.transcript_queries import TRANSCRIPT_SEARCH_TOKENIZER_VERSION
 from cayu.storage._accounting_schema import (
+    INTERRUPTED_ACCOUNTING_REVISION,
     POSTGRES_ACCOUNTING_DDL,
     POSTGRES_AUXILIARY_ACCOUNTING_DDL,
+    POSTGRES_INTERRUPTED_ACCOUNTING_DDL,
 )
 from cayu.storage._agent_snapshot_schema import POSTGRES_AGENT_SNAPSHOT_DDL
 from cayu.storage._artifact_index_schema import (
@@ -1185,6 +1187,7 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     EVENT_WATCHER_QUERY_REVISION: POSTGRES_EVENT_WATCHER_QUERY_DDL,
     # Each occurrence of a notice that a later one replaced.
     EARLIER_NOTICES_REVISION: POSTGRES_EARLIER_NOTICES_DDL,
+    INTERRUPTED_ACCOUNTING_REVISION: POSTGRES_INTERRUPTED_ACCOUNTING_DDL,
     # The calls whose charge a provider settles after its answer.
     REQUEST_CHARGE_REVISION: POSTGRES_REQUEST_CHARGE_DDL,
     CHARGE_BY_HAND_REVISION: POSTGRES_CHARGE_BY_HAND_DDL,

@@ -7368,6 +7368,7 @@ def _first_budget_limit_outcome(
     unpriced = _unpriced_cost(
         cost_summary,
         since=cost_baseline if limit.scope == "run" else None,
+        reserved=limit.reservation is not None,
     )
     if unpriced.any_unpriced() and not limit.allow_unpriced:
         decision = StopDecision(

@@ -25,6 +25,8 @@ from cayu.budgets.pricing import (
     _cost_line_item,
     _cost_usage_metrics_from_event_payload,
     _effective_date,
+    _interrupted_attempt,
+    _interrupted_cost,
     _missing_usage_pricing_reason,
     _optional_billing_identity,
     _optional_execution_profile_fingerprint,
@@ -36,6 +38,7 @@ from cayu.budgets.pricing import (
 )
 from cayu.budgets.usage import UsageMetrics
 from cayu.events import Event, EventType
+from cayu.runtime._cost_diagnostics import INTERRUPTED_USAGE
 
 if TYPE_CHECKING:
     from cayu.sessions.event_queries import EventQuery
@@ -43,6 +46,8 @@ if TYPE_CHECKING:
 COST_ACCOUNTING_PAGE_SIZE = 256
 COST_ACCOUNTING_MAX_PENDING_EVENTS = 256
 COST_EVENT_TYPES = (
+    EventType.MODEL_ERROR,
+    EventType.MODEL_ATTEMPT_DISCARDED,
     EventType.MODEL_COMPLETED,
     EventType.MODEL_HOSTED_TOOL_CALL,
     EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED,
@@ -168,6 +173,7 @@ class _Totals:
     auxiliary_attempts: int = 0
     unpriced_auxiliary_attempts: int = 0
     missing_usage_model_steps: int = 0
+    interrupted_model_steps: int = 0
     missing_pricing_model_steps: int = 0
     unsupported_pricing_model_steps: int = 0
     missing_pricing_by_provider: dict[str, int] = field(default_factory=dict)
@@ -185,6 +191,7 @@ class _Totals:
             self.model_steps += 1
             self.priced_model_steps += int(item.priced)
             self.unpriced_model_steps += int(not item.priced)
+            self.interrupted_model_steps += int(item.missing_pricing_reason == INTERRUPTED_USAGE)
             self.missing_usage_model_steps += int(
                 not item.priced and item.unpriced_reason == "missing_usage"
             )
@@ -207,6 +214,7 @@ class _Totals:
             auxiliary_attempts=self.auxiliary_attempts,
             unpriced_auxiliary_attempts=self.unpriced_auxiliary_attempts,
             missing_usage_model_steps=self.missing_usage_model_steps,
+            interrupted_model_steps=self.interrupted_model_steps,
             missing_pricing_model_steps=self.missing_pricing_model_steps,
             unsupported_pricing_model_steps=self.unsupported_pricing_model_steps,
             missing_pricing_by_provider=self.missing_pricing_by_provider,
@@ -278,6 +286,10 @@ class CostAccountingReducer:
                     "Cost accounting requires hosted evidence before completions in each group."
                 )
             self._add_hosted(sequence, event)
+        elif _interrupted_attempt(event):
+            self._add_item(
+                0, sequence, event.session_id, _interrupted_cost(event, 1, self._currency)
+            )
         elif event.type in {EventType.MODEL_COMPLETED, EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED}:
             self._add_pending_hosted()
             self._add_completion(sequence, event)
@@ -367,7 +379,14 @@ class CostAccountingReducer:
             return
         self._add_pending_hosted()
         for sequence, event in self._current_pending:
-            if event.type in {EventType.MODEL_COMPLETED, EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED}:
+            if _interrupted_attempt(event):
+                self._add_item(
+                    0, sequence, event.session_id, _interrupted_cost(event, 1, self._currency)
+                )
+            elif event.type in {
+                EventType.MODEL_COMPLETED,
+                EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED,
+            }:
                 self._add_completion(sequence, event)
         if (
             not self._completion_seen

@@ -1659,6 +1659,7 @@ class ModelStepExecutor:
         child_session_notification_binding: ChildSessionNotificationStageBinding | None = None,
         model_execution_selection: ModelExecutionSelection | None = None,
         prior_provider_effect_observed: bool = False,
+        stop_on_unpriced_output: bool = False,
         context_overflow: _ModelFailoverContextOverflow | None = None,
         retry_window_started_at: float | None = None,
         reserved_output_tokens: int | None = None,
@@ -2128,6 +2129,7 @@ class ModelStepExecutor:
                     retry_policy=retry_policy,
                     retry_elapsed_s=retry_elapsed_s,
                     bound_retry_decision=bound_retry_decision,
+                    stop_on_unpriced_output=stop_on_unpriced_output,
                     model_attempt_identity=model_attempt_identity,
                     transcript_cursor_before_request=transcript_cursor_before_request,
                     record_refused_attempt=record_refused_attempt,
@@ -2230,6 +2232,8 @@ class ModelStepExecutor:
                     retry_after_s,
                     unknown_provider_error,
                 ) = _typed_retry_fields(exc)
+                interrupted = exc.provider_effect_observed and not exc.completion_observed
+                stop = stop_on_unpriced_output and interrupted
                 decision = exc.retry_decision
                 if decision is None:
                     decision = retry_decision(
@@ -2240,7 +2244,8 @@ class ModelStepExecutor:
                         retryable=retryable,
                         retry_after_s=retry_after_s,
                         unknown_provider_error=unknown_provider_error,
-                        suppression=_attempt_retry_suppression(exc),
+                        suppression=_attempt_retry_suppression(exc)
+                        or (RetrySuppression.PROVIDER_EFFECT_OBSERVED if stop else None),
                         elapsed_s=retry_elapsed_s(),
                         error_code=policy_retryable_error_code(exc.cause),
                     )
@@ -2268,6 +2273,7 @@ class ModelStepExecutor:
                                 max_attempts=retry_policy.max_attempts,
                                 model_attempt_identity=model_attempt_identity,
                                 decision=decision,
+                                output_before_failure=interrupted,
                             ),
                         ),
                         execution_profile,
@@ -2288,6 +2294,8 @@ class ModelStepExecutor:
                         emitted_error,
                         None,
                     )
+                if stop:
+                    _raise_terminal_model_attempt_failure(exc)
                 if not decision.retry:
                     if model_execution_selection is not None:
                         raise _ModelFailoverCandidateExhausted(
@@ -4781,6 +4789,11 @@ class ModelStepRun:
             nonlocal latest_model_attempt_identity
             latest_model_attempt_identity = copy_model_attempt_identity(identity)
 
+        stop_on_unpriced_output = any(
+            limit.action == "interrupt" and not limit.allow_unpriced and limit.reservation is None
+            for limit in self._contextual_limits
+        )
+
         def run_attempt(
             request: ModelRequest,
             *,
@@ -4807,6 +4820,7 @@ class ModelStepRun:
                 initial_model_attempt_identity=initial_identity,
                 retry_policy=self._retry_policy,
                 retry_window_started_at=retry_window_started_at,
+                stop_on_unpriced_output=stop_on_unpriced_output,
                 transcript_cursor_before_request=transcript_cursor_before_request,
                 record_model_completion=record_model_completion,
                 record_refused_attempt=record_refused_attempt,
@@ -4841,9 +4855,16 @@ class ModelStepRun:
             attempt_variant=request_variant,
         )
         completion_observed = False
+        cost_unknown = False
         try:
             try:
                 async for event, result in attempt_events:
+                    if (
+                        event is not None
+                        and event.type is EventType.MODEL_ERROR
+                        and event.payload.get("output_before_failure") is True
+                    ):
+                        cost_unknown = True
                     if event is not None and event.type is EventType.MODEL_COMPLETED:
                         completion_observed = True
                     yield (
@@ -4854,6 +4875,10 @@ class ModelStepRun:
                     )
                 return
             except (ModelContextOverflowError, _ModelFailoverContextOverflow) as caught:
+                if stop_on_unpriced_output and cost_unknown:
+                    if isinstance(caught, _ModelFailoverContextOverflow):
+                        _raise_terminal_model_attempt_failure(caught.failure)
+                    raise
                 if isinstance(caught, _ModelFailoverContextOverflow):
                     if (
                         overflow_policy is None

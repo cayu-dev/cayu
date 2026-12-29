@@ -303,6 +303,7 @@ def _model_context_overflow_error_event(
     attempt: int,
     max_attempts: int,
     model_attempt_identity: ModelAttemptIdentity,
+    output_before_failure: bool,
 ) -> Event:
     """Terminalize one dispatched context-overflow attempt without retrying it."""
 
@@ -322,6 +323,7 @@ def _model_context_overflow_error_event(
         environment_name=environment_name,
         payload=_retry_attempt_payload(
             payload,
+            output_before_failure=output_before_failure,
             execution_provider_name=provider_name,
             requested_model=requested_model,
             step=step,
@@ -399,6 +401,7 @@ class LiveModelAttempt:
         child_session_notification_binding: ChildSessionNotificationStageBinding | None,
         prepared_model_completion_dispatch: ModelCompletionDispatch | None,
         bound_retry_decision: Callable[[RetryDecision], RetryDecision],
+        stop_on_unpriced_output: bool = False,
         retry_elapsed_s: Callable[[], float] | None = None,
         request_controls: dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[Event | None, AssistantStepResult | None]]:
@@ -628,6 +631,49 @@ class LiveModelAttempt:
         provider_control_error_emitted = False
         provider_effect_observed = False
         post_completion_failure: BaseException | None = None
+
+        error_recorded = False
+
+        async def record_abandoned_output(
+            snapshot: ProviderOperationSnapshot | None = None,
+        ) -> None:
+            # The caller may leave at the error yield itself. Its cost is already
+            # recorded then, and a completed response has its own final usage.
+            if background_exposure_recovery_pending() and (
+                snapshot is None
+                or snapshot.status
+                not in {
+                    ProviderOperationStatus.FAILED,
+                    ProviderOperationStatus.CANCELLED,
+                    ProviderOperationStatus.EXPIRED,
+                }
+            ):
+                # A reconnectable operation owns its outcome, including a completion
+                # that won cancellation. Discarding it would also prevent reconnect.
+                return
+            if not provider_effect_observed or model_completed or error_recorded:
+                return
+            await self._event_writer.emit(
+                event_with_execution_profile_authority(
+                    Event(
+                        # Cancellation is not a provider failure. The response
+                        # was discarded without final usage and has no retry.
+                        type=EventType.MODEL_ATTEMPT_DISCARDED,
+                        session_id=session.id,
+                        agent_name=registered_agent.spec.name,
+                        environment_name=environment_name,
+                        payload=_retry_attempt_payload(
+                            {"model": model_request.model, "provider": registered_provider.name},
+                            step=step,
+                            attempt=attempt,
+                            max_attempts=max_attempts,
+                            model_attempt_identity=model_attempt_identity,
+                            output_before_failure=True,
+                        ),
+                    ),
+                    execution_profile,
+                )
+            )
 
         def background_exposure_recovery_pending() -> bool:
             return bool(
@@ -1392,6 +1438,8 @@ class LiveModelAttempt:
                             if isinstance(provider_error, ModelStreamDeadlineError)
                             else RetrySuppression.PROVIDER_OPERATION
                             if provider_operation_state is not None
+                            else RetrySuppression.PROVIDER_EFFECT_OBSERVED
+                            if stop_on_unpriced_output and provider_effect_observed
                             else None
                         ),
                         retryable=(
@@ -1440,6 +1488,7 @@ class LiveModelAttempt:
                                 None if execution_profile is None else execution_profile.fingerprint
                             ),
                             retry_decision=stream_retry_decision,
+                            output_before_failure=provider_effect_observed,
                         )
                         (
                             progress,
@@ -1480,6 +1529,7 @@ class LiveModelAttempt:
                         execution_profile_fingerprint=(
                             None if execution_profile is None else execution_profile.fingerprint
                         ),
+                        output_before_failure=provider_effect_observed,
                         retry_decision=(
                             stream_retry_decision
                             if stream_event.type == ModelStreamEventType.ERROR
@@ -1490,6 +1540,7 @@ class LiveModelAttempt:
                 else:
                     emitted_event = progress_emitted_event
                 if stream_event.type == ModelStreamEventType.ERROR:
+                    error_recorded = True
                     if stream_retry_decision is None:  # pragma: no cover - set above
                         raise AssertionError("Model error lost its retry decision.")
                     failure = ModelAttemptFailed(
@@ -1556,6 +1607,7 @@ class LiveModelAttempt:
                     cancellation_snapshot,
                     ambiguous_suffix="interrupted",
                 )
+                await record_abandoned_output(cancellation_snapshot)
                 raise
             post_completion_failure = exc
         except asyncio.CancelledError as exc:
@@ -1678,6 +1730,7 @@ class LiveModelAttempt:
                     cancellation_snapshot,
                     ambiguous_suffix="cancelled-with-unknown-provider-outcome",
                 )
+                await record_abandoned_output(cancellation_snapshot)
                 raise exc from None
             if caller_cancellation:
                 post_completion_failure = exc
@@ -1689,6 +1742,7 @@ class LiveModelAttempt:
                         ContextExposureEvidenceKind.AMBIGUOUS_TRANSPORT,
                         context_exposure_ref("consumer-abandoned-stream"),
                     )
+                await record_abandoned_output()
                 raise
             post_completion_failure = exc
         except BaseExceptionGroup as exc:
@@ -1741,6 +1795,7 @@ class LiveModelAttempt:
                             automatic_retry_disabled=True,
                             retry_suppression=RetrySuppression.PROVIDER_EFFECT_OBSERVED,
                         ) from exc
+                await record_abandoned_output()
                 raise
             post_completion_failure = exc
         except ModelAttemptFailed as exc:
@@ -1924,6 +1979,7 @@ class LiveModelAttempt:
                                         max_attempts=max_attempts,
                                         model_attempt_identity=model_attempt_identity,
                                         decision=durable_stream_failure.retry_decision,
+                                        output_before_failure=provider_effect_observed,
                                     ),
                                 ),
                                 execution_profile,
@@ -2237,6 +2293,7 @@ class LiveModelAttempt:
                     event_with_execution_profile_authority(
                         _model_context_overflow_error_event(
                             provider_control_failure,
+                            output_before_failure=provider_effect_observed and not model_completed,
                             session=session,
                             provider_name=registered_provider.name,
                             requested_model=model_request.model,

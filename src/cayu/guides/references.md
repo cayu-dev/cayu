@@ -631,6 +631,16 @@ priced either, so the cap stops the session after it. The stop message names
 which cause applies. Other scopes: `"run"`, `"agent"` (key = agent name), `"causal"` (key = causal budget id, which
 defaults to the root session id and is shared by its subagents) and `"app"`;
 the last three can also go in `CayuApp(budget_policy=BudgetPolicy(limits=...))`.
+
+When a model stream breaks off after output, including a hosted search,
+Cayu counts the call as an unpriced step if it records the failure or
+cancellation before receiving final usage. A background operation that can
+still reconnect waits for its outcome. A strict limit without a reservation
+stops retries and later calls in its window. A refusal before output does
+not count. A worker killed before it can record the interruption leaves no
+such cost record. A durable reservation covers that gap by holding the
+full amount for an unresolved call.
+
 A policy limit on the bundled prices, also with `with_prices(...)` on top, stays the
 same budget when a Cayu release refreshes them: sessions keep resuming and what is
 reserved keeps counting, at the new prices. Changing your own prices makes it another

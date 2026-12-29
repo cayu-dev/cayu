@@ -124,6 +124,7 @@ class _InterruptibleOperationAdapter(_ReconnectableAdapter):
     def __init__(self) -> None:
         super().__init__()
         self.stream_started = asyncio.Event()
+        self.first_delta: ModelStreamEvent | None = None
         self.cancelled_states: list[ProviderOperationState] = []
 
     async def start(self, request: ProviderOperationStartRequest) -> ProviderOperationConnection:
@@ -136,10 +137,11 @@ class _InterruptibleOperationAdapter(_ReconnectableAdapter):
         )
 
         async def events() -> AsyncIterator[ModelStreamEvent]:
+            if self.first_delta is not None:
+                yield self.first_delta
             self.stream_started.set()
             await asyncio.Event().wait()
             raise AssertionError("unreachable")
-            yield  # pragma: no cover - keeps this an async generator
 
         return ProviderOperationConnection(
             state=state,
@@ -177,7 +179,7 @@ class _CompletionWinsLiveCancellationAdapter(_InterruptibleOperationAdapter):
                     },
                     recovery_metadata={"cursor": 2},
                 ),
-            ),
+            )[state.recovery_metadata.cursor or 0 :],
         )
 
     async def cancel(self, state: ProviderOperationState) -> ProviderOperationSnapshot:
@@ -185,6 +187,16 @@ class _CompletionWinsLiveCancellationAdapter(_InterruptibleOperationAdapter):
         self.cancelled_states.append(state)
         self.completed = True
         return self._completed_snapshot(state)
+
+    async def reconnect(self, state: ProviderOperationState) -> ProviderOperationConnection:
+        assert self.completed
+        snapshot = self._completed_snapshot(state)
+
+        async def events() -> AsyncIterator[ModelStreamEvent]:
+            for event in snapshot.events:
+                yield event
+
+        return ProviderOperationConnection(state=state, status=snapshot.status, events=events())
 
     async def retrieve(self, state: ProviderOperationState) -> ProviderOperationSnapshot:
         assert self.completed
@@ -1748,7 +1760,8 @@ def test_provider_completion_before_interruption_is_never_cancelled() -> None:
     assert adapter.cancel_calls == 0
 
 
-def test_provider_completion_winning_live_cancellation_is_reconciled() -> None:
+@pytest.mark.parametrize("partial", [False, True])
+def test_provider_completion_winning_live_cancellation_is_reconciled(partial: bool) -> None:
     async def scenario() -> tuple[
         list[Event],
         list[Event],
@@ -1757,6 +1770,10 @@ def test_provider_completion_winning_live_cancellation_is_reconciled() -> None:
     ]:
         provider = _ReconnectableProvider(background=True)
         adapter = _CompletionWinsLiveCancellationAdapter()
+        if partial:
+            adapter.first_delta = ModelStreamEvent.text_delta(
+                "completed during cancellation", recovery_metadata={"cursor": 1}
+            )
         provider.adapter = adapter
         app = CayuApp(enable_logging=False)
         app.register_provider(provider, default=True)
@@ -1791,6 +1808,7 @@ def test_provider_completion_winning_live_cancellation_is_reconciled() -> None:
 
     assert adapter.cancel_calls == 1
     assert sum(event.type is EventType.MODEL_COMPLETED for event in durable_events) == 1
+    assert not any(event.payload.get("output_before_failure") for event in durable_events)
     assert EventType.SESSION_INTERRUPTED in {event.type for event in run_events}
     assert [event.type for event in interrupt_events] == [EventType.SESSION_INTERRUPTED]
     completed = next(event for event in durable_events if event.type is EventType.MODEL_COMPLETED)

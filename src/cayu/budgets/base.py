@@ -2816,6 +2816,8 @@ class SessionBudgetStore(BudgetStore):
                 EventQuery(
                     event_types=(
                         EventType.MODEL_COMPLETED,
+                        EventType.MODEL_ERROR,
+                        EventType.MODEL_ATTEMPT_DISCARDED,
                         EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED,
                     ),
                     causal_budget_id=causal_budget_id,
@@ -4144,6 +4146,7 @@ class _UnpricedCost(NamedTuple):
 
     model_steps: int
     missing_usage_model_steps: int
+    interrupted_model_steps: int
     missing_pricing_model_steps: int
     unsupported_pricing_model_steps: int
     auxiliary_attempts: int
@@ -4157,6 +4160,7 @@ class _UnpricedCost(NamedTuple):
         reasons = [
             f"{count} model step(s) {description}"
             for count, description in (
+                (self.interrupted_model_steps, "broke off before reporting usage"),
                 (self.missing_usage_model_steps, "have missing or invalid completion usage"),
                 (self.missing_pricing_model_steps, "have no matching pricing"),
                 (self.unsupported_pricing_model_steps, "have unsupported pricing inputs"),
@@ -4166,6 +4170,7 @@ class _UnpricedCost(NamedTuple):
         # Totals recorded before the categories existed carry only the overall count.
         uncategorized = self.model_steps - (
             self.missing_usage_model_steps
+            + self.interrupted_model_steps
             + self.missing_pricing_model_steps
             + self.unsupported_pricing_model_steps
         )
@@ -4182,13 +4187,19 @@ def _unpriced_cost(
     summary: SessionCostTotals,
     *,
     since: SessionCostTotals | None = None,
+    reserved: bool = False,
 ) -> _UnpricedCost:
     """Count ``summary``'s unpriced evidence, less what ``since`` already held."""
 
     def counts(totals: SessionCostTotals) -> _UnpricedCost:
         return _UnpricedCost(
-            model_steps=totals.unpriced_model_steps,
-            missing_usage_model_steps=totals.missing_usage_model_steps,
+            # An interrupted dispatch keeps its full reservation in the
+            # ledger. Do not also stop that limit for an unpriced call.
+            model_steps=totals.unpriced_model_steps
+            - (totals.interrupted_model_steps if reserved else 0),
+            missing_usage_model_steps=totals.missing_usage_model_steps
+            - totals.interrupted_model_steps,
+            interrupted_model_steps=0 if reserved else totals.interrupted_model_steps,
             missing_pricing_model_steps=totals.missing_pricing_model_steps,
             unsupported_pricing_model_steps=totals.unsupported_pricing_model_steps,
             auxiliary_attempts=totals.unpriced_auxiliary_attempts,
@@ -4225,7 +4236,7 @@ def budget_check_from_totals(
         raise ValueError("Cost accounting currency does not match the budget limit.")
     summary.session_id = _budget_summary_id(limit)
     limit_reached = False
-    unpriced = _unpriced_cost(summary)
+    unpriced = _unpriced_cost(summary, reserved=limit.reservation is not None)
     if unpriced.any_unpriced() and not limit.allow_unpriced:
         limit_reached = True
         message = f"Budget cannot be verified because {unpriced.reasons()}."

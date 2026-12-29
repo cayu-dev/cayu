@@ -105,6 +105,7 @@ from cayu.storage import _sqlite_terminal_evidence as terminal_evidence_ops
 from cayu.storage import _sqlite_tool_grants as tool_grants_ops
 from cayu.storage import _sqlite_transcript as transcript_ops
 from cayu.storage import _sqlite_transcript_content as transcript_content
+from cayu.storage._accounting_schema import INTERRUPTED_ACCOUNTING_REVISION
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._context_selection_fence import SQLiteContextSelectionFenceMixin
 from cayu.storage._creation_fence import SQLiteCreationFenceMixin
@@ -511,6 +512,7 @@ _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     HOSTED_SEARCH_BILLING_REVISION,
     EXTERNAL_CONTENT_REVISION,
     EVENT_WATCHER_QUERY_REVISION,
+    INTERRUPTED_ACCOUNTING_REVISION,
 )
 _T = TypeVar("_T")
 # Read-only connections per file-backed session store. Interactive reads (one

@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from cayu.storage._accounting_schema import INTERRUPTED_ACCOUNTING_REVISION
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._budget_amount_schema import BUDGET_AMOUNT_REVISION
 from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION
@@ -1003,6 +1004,13 @@ REVISIONS: tuple[Revision, ...] = (
     # older binaries never read. The floor stays at revision 161's. Budget ledgers require it.
     Revision(
         revision=CHARGE_BY_HAND_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # The cost indexes and deletion trigger include interrupted attempts. Old
+    # session readers can still use the same indexes with their narrower predicate.
+    Revision(
+        revision=INTERRUPTED_ACCOUNTING_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

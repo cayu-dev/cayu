@@ -1674,6 +1674,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
     )
     policies[EventType.MODEL_ERROR] = _policy(
         *model_failure_keys,
+        "output_before_failure",
         "purpose",
         "execution_admission",
         "provider_operation_progress",
@@ -1694,6 +1695,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
     )
     policies[EventType.MODEL_ATTEMPT_DISCARDED] = _policy(
+        "output_before_failure",
         "attempt",
         "retry",
         "retry_disposition",

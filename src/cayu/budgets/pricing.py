@@ -40,7 +40,7 @@ from cayu.budgets.usage import (
     usage_metrics_from_event_payload,
 )
 from cayu.events import Event, EventType
-from cayu.runtime._cost_diagnostics import UnpricedReason, _unpriced_reason
+from cayu.runtime._cost_diagnostics import INTERRUPTED_USAGE, UnpricedReason, _unpriced_reason
 
 _TOKENS_PER_MILLION = Decimal("1000000")
 _CALLS_PER_THOUSAND = Decimal("1000")
@@ -1244,6 +1244,8 @@ class SessionCostTotals(BaseModel):
     #: dump, since line items already name each one's provider, and a detailed summary
     #: counts it from its line items.
     missing_pricing_by_provider: dict[str, StrictInt] = Field(default_factory=dict, exclude=True)
+    # A subset of missing usage, kept out of durable totals for older readers.
+    interrupted_model_steps: StrictInt = Field(default=0, ge=0, exclude=True)
 
     total_cost: Decimal = Field(ge=0)
 
@@ -1267,6 +1269,8 @@ class SessionCostTotals(BaseModel):
         return self
 
     def _check_step_totals(self) -> None:
+        if self.interrupted_model_steps > self.missing_usage_model_steps:
+            raise ValueError("Interrupted steps cannot exceed steps missing usage.")
         if self.unpriced_auxiliary_attempts > self.auxiliary_attempts:
             raise ValueError("Unpriced auxiliary attempts cannot exceed auxiliary_attempts.")
         if self.priced_model_steps + self.unpriced_model_steps != self.model_steps:
@@ -1320,6 +1324,10 @@ class SessionCostSummary(SessionCostTotals):
         # A dump leaves it out, so a summary read back counts it again, and the totals'
         # own rules are checked again with it.
         self.missing_pricing_by_provider = counted
+        self.interrupted_model_steps = sum(
+            item.model_step > 0 and item.missing_pricing_reason == INTERRUPTED_USAGE
+            for item in self.line_items
+        )
         self._check_step_totals()
         return self
 
@@ -1471,6 +1479,34 @@ def _at_reported_charge(item: CostLineItem, payload: Mapping[str, Any]) -> CostL
     )
 
 
+def _interrupted_attempt(event: Event) -> bool:
+    return (
+        event.type in {EventType.MODEL_ERROR, EventType.MODEL_ATTEMPT_DISCARDED}
+        and event.payload.get("output_before_failure") is True
+    )
+
+
+def _interrupted_cost(event: Event, step: int, currency: str) -> CostLineItem:
+    # A failed stream cannot assert final usage or a final charge. Keep any
+    # separately priced hosted actions alongside this unknown model cost.
+    return _unpriced_line_item(
+        model_step=step,
+        provider_name=_optional_nonblank(
+            event.payload.get("provider_name") or event.payload.get("provider")
+        ),
+        requested_model=_optional_nonblank(
+            event.payload.get("requested_model") or event.payload.get("model")
+        ),
+        model=None,
+        execution_profile_fingerprint=_optional_execution_profile_fingerprint(
+            event.payload.get("execution_profile_fingerprint")
+        ),
+        currency=currency,
+        reason=INTERRUPTED_USAGE,
+        billing_identity=None,
+    )
+
+
 def _estimate_session_cost(
     *,
     session_id: str,
@@ -1522,6 +1558,10 @@ def _estimate_session_cost(
 
     model_step = 0
     for event in events:
+        if _interrupted_attempt(event):
+            model_step += 1
+            line_items.append(_interrupted_cost(event, model_step, currency))
+            continue
         if event.type not in {EventType.MODEL_COMPLETED, EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED}:
             continue
         auxiliary = event.type == EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED

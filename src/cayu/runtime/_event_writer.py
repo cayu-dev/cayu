@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from cayu._event_schema import event_payload_policy
 from cayu.budgets.base import BudgetStore
+from cayu.budgets.pricing import _interrupted_attempt
 from cayu.events import (
     Event,
     EventType,
@@ -766,11 +767,7 @@ class RuntimeEventWriter:
         return delivered_event, True
 
     async def _forward_budget_event_if_required(self, event: Event) -> None:
-        if event.type in {
-            EventType.MODEL_COMPLETED,
-            EventType.MODEL_HOSTED_TOOL_CALL,
-            EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED,
-        }:
+        if _budget_event(event):
             await self._budget_store.append_event(event.model_copy(deep=True))
 
     async def _handle_unclaimed_persisted_side_effect(self, event: Event) -> int:
@@ -834,12 +831,7 @@ class RuntimeEventWriter:
                 public.id,
                 public.type,
                 delivery.attempts,
-                claim.event.type
-                in {
-                    EventType.MODEL_COMPLETED,
-                    EventType.MODEL_HOSTED_TOOL_CALL,
-                    EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED,
-                },
+                _budget_event(claim.event),
             )
         return delivery
 
@@ -1076,3 +1068,11 @@ def _add_exception_note(exc: BaseException, note: str) -> None:
     portable_note = portable_persisted_event_side_effect_error(note)
     with suppress(BaseException):
         BaseException.add_note(exc, portable_note)
+
+
+def _budget_event(event: Event) -> bool:
+    return event.type in {
+        EventType.MODEL_COMPLETED,
+        EventType.MODEL_HOSTED_TOOL_CALL,
+        EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED,
+    } or _interrupted_attempt(event)

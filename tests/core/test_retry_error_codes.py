@@ -431,8 +431,17 @@ def test_without_named_codes_every_error_keeps_its_recorded_outcome(adapter):
         for name, case, answer in cases()
         if name == adapter
     }
+    # Only these streams produced output before failing. They now carry
+    # accounting evidence in addition to their original retry diagnostics.
+    marked = {f"{name}: after text" for name in ("chat", "anthropic", "gateway", "responses")}
+    marked.update({"chat: after reasoning", "gateway: after reasoning"})
+
+    def expected_fields(case, fields):
+        names = RECORDED["published_fields"][fields]
+        return sorted([*names, "output_before_failure"]) if case in marked else names
+
     assert seen == {
-        case: [*outcome, RECORDED["published_fields"][fields]]
+        case: [*outcome, expected_fields(case, fields)]
         for case, (*outcome, fields) in RECORDED["cases"].items()
         if case.split(": ")[0] == adapter
     }
