@@ -192,6 +192,7 @@ from cayu.runtime._session_abandonment import (
     InterruptionUnfinished,
     abandoned_session_from_checkpoint,
     abandoned_session_record,
+    has_stored_opaque_difference,
     held_work,
     stranded_approval_denial,
     stranded_approval_failure_event,
@@ -3191,12 +3192,23 @@ class IncompleteSessionRecovery:
                     and _records_stop_of_invocation(session, checkpoint, active_invocation_profile)
                     and not await self._model_call_was_sent(session, active_model_completion)
                 )
+                # An abandoned or closed session never continues: its recovery
+                # only publishes terminal evidence and releases the environment
+                # binding, dispatching neither provider nor tools, so a session
+                # stranded by a changed profile can still be finalized.
+                finalizes_abandonment = (
+                    session.status is SessionStatus.FAILED
+                    and abandoned_session_from_checkpoint(checkpoint) is not None
+                )
+                reconciles_orphan = bool(orphan_reconciliation_mark(session))
                 try:
                     execution_profile_snapshot = await validate_continuation(
                         record_rejection=(
                             record_profile_rejection
                             and not publishes_recorded_stop
                             and not upgrade_takeover
+                            and not finalizes_abandonment
+                            and not reconciles_orphan
                             and closed_approval is None
                         )
                     )
@@ -3223,17 +3235,10 @@ class IncompleteSessionRecovery:
                         if (
                             record_profile_rejection
                             and not upgrade_takeover
+                            and not reconciles_orphan
                             and not owes_approval_failure
                         ):
                             await validate_continuation(record_rejection=True)
-                    # An abandoned or closed session never continues: its recovery
-                    # only publishes terminal evidence and releases the environment
-                    # binding, dispatching neither provider nor tools, so a session
-                    # stranded by a changed profile can still be finalized.
-                    finalizes_abandonment = (
-                        session.status is SessionStatus.FAILED
-                        and abandoned_session_from_checkpoint(checkpoint) is not None
-                    )
                     # Publishing the stop still finalizes the saved environment binding,
                     # so a changed environment refuses as before.
                     finalizes_recorded_stop = (
@@ -3253,8 +3258,14 @@ class IncompleteSessionRecovery:
                             != (ExecutionProfileComponentClass.RUNTIME,)
                         )
                     ):
+                        # Orphan reconciliation abandons a mismatch whose stored profile
+                        # is opaque; recording a rejection here would refresh
+                        # last_activity_at and defeat the atomic inactivity guard on the
+                        # abandonment claim that follows.
+                        opaque_orphan = reconciles_orphan and has_stored_opaque_difference(mismatch)
                         if (
-                            (upgrade_takeover or publishes_recorded_stop)
+                            (upgrade_takeover or publishes_recorded_stop or reconciles_orphan)
+                            and not opaque_orphan
                             and record_profile_rejection
                             and not owes_approval_failure
                         ):

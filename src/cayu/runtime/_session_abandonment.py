@@ -39,7 +39,10 @@ from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CH
 from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
 from cayu.runtime._terminal_evidence_reader import ended_before_pruning
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
-from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
+from cayu.runtime.execution_profiles import (
+    ExecutionProfileIdentityStrength,
+    ExecutionProfileMismatchError,
+)
 from cayu.sessions._abandonment_checkpoint import (
     ABANDONED_SESSION_CHECKPOINT_KEY,
     NEXT_SESSION_FIELD,
@@ -849,6 +852,15 @@ _SKIPPED_FOR_AN_OWNER = frozenset(
 )
 
 
+def has_stored_opaque_difference(mismatch: ExecutionProfileMismatchError) -> bool:
+    """Whether any changed component class was stored with a process-local identity."""
+
+    return any(
+        difference.expected_strength is ExecutionProfileIdentityStrength.PROCESS_LOCAL
+        for difference in mismatch.differences
+    )
+
+
 def _merged_recovery_results(
     results: list[IncompleteSessionRecoveryResult],
 ) -> IncompleteSessionRecoveryResult:
@@ -864,6 +876,7 @@ def _merged_recovery_results(
                 result.message
                 for result in results
                 if IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT in result.actions
+                or IncompleteSessionRecoveryAction.ABANDONED_ORPHANED_RUN in result.actions
                 or IncompleteSessionRecoveryAction.CLOSED in result.actions
             ),
             message,
@@ -1015,17 +1028,22 @@ class SessionAbandonment:
         )
         return _merged_recovery_results(passes)
 
+    def _environment_registered(self, environment_name: str) -> bool:
+        """Whether ``environment_name`` is registered in this application."""
+
+        try:
+            self._resolve_registered_environment(environment_name)
+        except KeyError:
+            return False
+        return True
+
     async def _environment_unregistered(self, session_id: str) -> bool:
         """Whether the session exists and names an environment this application lacks."""
 
         session = await self._session_store.load(session_id)
         if session is None or session.environment_name is None:
             return False
-        try:
-            self._resolve_registered_environment(session.environment_name)
-        except KeyError:
-            return True
-        return False
+        return not self._environment_registered(session.environment_name)
 
     async def _finish_retired_observations(
         self, session_id: str, passes: list[IncompleteSessionRecoveryResult]
@@ -2258,6 +2276,9 @@ class SessionAbandonment:
         interruption marker also finish through the existing recovery owner, and so do
         interrupted or failed ones whose sandbox a person had begun to discard.
         One session's failure is reported, not raised, so it can't hold up the rest.
+        A lost run whose execution profile changed with at least one changed
+        component stored as opaque (``PROCESS_LOCAL``) is abandoned and finished
+        the same way; declared-only changes stay running.
         """
 
         if type(inactive_for_seconds) is not int or inactive_for_seconds < 0:
@@ -2582,6 +2603,42 @@ class SessionAbandonment:
                 )
             )
 
+    async def _has_pending_registered_environment_cleanup(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> bool:
+        """Whether a failed abandoned session still owes cleanup for a registered environment."""
+
+        if not checkpoint or session.environment_name is None:
+            return False
+        if not self._environment_registered(session.environment_name):
+            return False
+        if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in checkpoint:
+            return True
+        if any(
+            not _sandbox_discard.removes_allocation(self._environment_lifecycle, checkpoint, name)
+            and self._environment_registered(name)
+            for name in await self._environment_lifecycle.pending_allocation_names(session)
+        ):
+            return True
+        active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if active_profile is None:
+            return False
+        if await self._environment_lifecycle.has_unsettled_progress(
+            session_id=session.id,
+            interaction_id=active_profile.interaction_id,
+        ):
+            return True
+        return (
+            await self._environment_lifecycle.prepare_terminal_binding_finalization(
+                session=session,
+                execution_profile=active_profile.profile,
+                registered_environment=self._resolve_registered_environment(
+                    session.environment_name
+                ),
+            )
+            is not None
+        )
+
     async def _unfinished_abandonment(self, session: Session) -> dict[str, Any] | None:
         """The abandonment record of a failed session still missing its evidence, if any."""
 
@@ -2593,6 +2650,8 @@ class SessionAbandonment:
                 await self._held_calls.withdraw_taken(session.id)
             return None
         if taken_calls(checkpoint):
+            return record
+        if await self._has_pending_registered_environment_cleanup(session, checkpoint):
             return record
         # One abandoned after it failed keeps that failure as its terminal evidence.
         if not abandoned_after_failure(record):
@@ -2709,6 +2768,17 @@ class SessionAbandonment:
                     inactive_for_seconds=inactive_for_seconds,
                     closed=None,
                 )
+            except ExecutionProfileMismatchError as mismatch:
+                if not has_stored_opaque_difference(mismatch):
+                    raise
+                abandoned = await self._abandon_orphan_without_environment(
+                    session,
+                    reason=ORPHANED_SESSION_RECONCILED_REASON,
+                    metadata={},
+                    inactive_for_seconds=inactive_for_seconds,
+                    closed=None,
+                )
+                return await self._finish(session, metadata={}, passes=[abandoned])
         except Exception as exc:
             # A refusal (the session moved on, or holds work this path leaves to its
             # own recovery) is expected; anything else is worth a warning.

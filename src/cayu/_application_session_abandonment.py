@@ -98,6 +98,13 @@ class SessionAbandonmentEntrances:
         foreground-child obligations are interrupted without consuming their work,
         even when their environment is unavailable.
 
+        The same abandonment ends a lost run whose execution profile changed and
+        stored at least one changed component as opaque (process-local, without a
+        declared ``execution_profile_identity``): no later process can match it,
+        and its registered environment binding is released. A lost run whose
+        changed components all had declared or structural identities stays
+        ``running``, so the previous code can still continue it.
+
         An attested lost execution qualifies immediately, without the inactivity
         window, including registered environments and runs without attached tasks.
         Native invocation admission still protects a later successor; recovery

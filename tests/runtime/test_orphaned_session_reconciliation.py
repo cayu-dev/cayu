@@ -41,6 +41,7 @@ from tests.server.test_server_inbox import _as, _authenticate, _items
 from cayu import (
     AgentSpec,
     CayuApp,
+    Event,
     EventType,
     Message,
     RunRequest,
@@ -51,16 +52,19 @@ from cayu import (
 )
 from cayu.budgets.base import BudgetLimit, BudgetPolicy, BudgetReservation
 from cayu.environments import Environment, EnvironmentSpec
+from cayu.environments.factory import EnvironmentAllocationScope
 from cayu.providers.base import ModelStreamEvent
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.server import ServerConfig, ServerLifecycleConfig, create_server
 from cayu.sessions import IncompleteSessionRecoveryAction
 from cayu.sessions._model_completion_publication import ModelCompletionStageDisposition
+from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity, SessionStatusConflict
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.storage import SQLiteSessionStore, open_application_stores
 from cayu.tasks import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
+from cayu.tools.policy import ToolPolicy, ToolPolicyDecision, ToolPolicyResult
 
 _ENVIRONMENT = "run-1-slot-1"
 
@@ -1226,3 +1230,691 @@ def test_the_reconciliation_loop_refuses_bad_timing(interval, inactive, error) -
                 app, asyncio.Event(), interval_seconds=interval, inactive_for_seconds=inactive
             )
         )
+
+
+class _WorkerDied(BaseException):
+    """Stands in for a killed worker: nothing below it gets to clean up."""
+
+
+class _ProfileClock:
+    def __init__(self, start: datetime) -> None:
+        self._now = start
+
+    def __call__(self) -> datetime:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += timedelta(seconds=seconds)
+
+
+def _declared_tool_identity(version: str) -> ExecutionProfileBehaviorIdentity:
+    return ExecutionProfileBehaviorIdentity(
+        name="tests:orphan-profile-tool",
+        behavior_version=version,
+        implementation_version=version,
+    )
+
+
+def _profile_tool(
+    *,
+    identity: ExecutionProfileBehaviorIdentity | None,
+    crash: bool,
+    effect: ToolEffect = ToolEffect.IDEMPOTENT,
+) -> Tool:
+    tool_spec = ToolSpec(
+        name="record",
+        effect=effect,
+        max_terminal_payload_bytes=1024,
+        execution_profile_identity=identity,
+    )
+
+    class _Tool(Tool):
+        spec = tool_spec
+
+        async def run(self, ctx, args):
+            if crash:
+                raise _WorkerDied
+            return "recorded"
+
+    return _Tool()
+
+
+class _DyingVersionedProvider(VersionedFakeProvider):
+    """Declared provider whose worker dies during the model call."""
+
+    async def stream(self, request):
+        raise _WorkerDied
+        yield  # pragma: no cover
+
+
+class _OpaqueProvider(VersionedFakeProvider):
+    """Provider without a declared identity (opaque / process-local)."""
+
+    def __init__(self, events, *, crash: bool = False) -> None:
+        super().__init__(events)
+        self._crash = crash
+
+    @property
+    def execution_profile_identity(self):
+        return None
+
+    async def stream(self, request):
+        if self._crash:
+            raise _WorkerDied
+        async for event in super().stream(request):
+            yield event
+
+
+class _OpaqueToolPolicy(ToolPolicy):
+    """Custom tool policy without a declared execution_profile_identity."""
+
+    async def authorize(self, request):
+        return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+
+
+def _profile_app(
+    store,
+    *,
+    clock,
+    tool: Tool,
+    provider,
+    tool_policy=None,
+    environment=None,
+) -> CayuApp:
+    app = CayuApp(session_store=store, enable_logging=False, clock=clock)
+    app.register_provider(provider, default=True)
+    app.register_agent(
+        AgentSpec(name="scanner", model="fake-model"),
+        tools=[tool],
+        tool_policy=tool_policy,
+    )
+    if environment is not None:
+        app.register_environment_factory(environment.environment.spec, environment)
+    return app
+
+
+def _tool_call_events() -> list[ModelStreamEvent]:
+    return [
+        ModelStreamEvent.tool_call(id="call-1", name="record", arguments={}),
+        ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+    ]
+
+
+def test_reconciliation_abandons_a_lost_run_with_an_opaque_changed_component(tmp_path) -> None:
+    cases = (
+        ("opaque_tool", "model", ToolEffect.IDEMPOTENT),
+        ("opaque_tool_external", "tool", ToolEffect.EXTERNAL),
+        ("opaque_tool_with_environment", "model", ToolEffect.IDEMPOTENT),
+        ("opaque_tool_then_declared", "model", ToolEffect.IDEMPOTENT),
+        ("opaque_tool_and_declared_provider_changed", "model", ToolEffect.IDEMPOTENT),
+        ("opaque_provider", "model", ToolEffect.IDEMPOTENT),
+        ("opaque_policy", "model", ToolEffect.IDEMPOTENT),
+    )
+
+    async def scenario() -> None:
+        clock = _ProfileClock(datetime.now(UTC))
+        store = SQLiteSessionStore(tmp_path / "sessions.sqlite", ownership_clock=clock)
+        declared = _declared_tool_identity("1")
+        try:
+            for case, crash_in, effect in cases:
+                session_id = f"opaque-{case}-{crash_in}"
+                use_env = case == "opaque_tool_with_environment"
+                tool1 = _profile_tool(
+                    identity=declared if case in {"opaque_provider", "opaque_policy"} else None,
+                    crash=crash_in == "tool",
+                    effect=effect,
+                )
+                if case == "opaque_provider":
+                    provider1 = _OpaqueProvider(_tool_call_events(), crash=crash_in == "model")
+                elif crash_in == "model":
+                    provider1 = _DyingVersionedProvider(_tool_call_events())
+                else:
+                    provider1 = VersionedFakeProvider(_tool_call_events())
+                policy1 = _OpaqueToolPolicy() if case == "opaque_policy" else None
+                env1 = _slot() if use_env else None
+                writer = _profile_app(
+                    store,
+                    clock=clock,
+                    tool=tool1,
+                    provider=provider1,
+                    tool_policy=policy1,
+                    environment=env1,
+                )
+
+                request = RunRequest(
+                    session_id=session_id,
+                    agent_name="scanner",
+                    environment_name=_ENVIRONMENT if use_env else None,
+                    messages=[Message.text("user", "go")],
+                )
+                with pytest.raises(_WorkerDied):
+                    async for _ in writer.run(request):
+                        pass
+                assert (await store.load(session_id)).status is SessionStatus.RUNNING, case
+                clock.advance(600)
+                assert (await store.inspect_session_execution(session_id)).state == "owner_lost"
+
+                tool2 = _profile_tool(
+                    identity=(
+                        declared
+                        if case in {"opaque_tool_then_declared", "opaque_provider", "opaque_policy"}
+                        else None
+                    ),
+                    crash=False,
+                    effect=effect,
+                )
+                if case == "opaque_provider":
+                    provider2 = _OpaqueProvider(_tool_call_events())
+                elif case == "opaque_tool_and_declared_provider_changed":
+                    provider2 = _ChangedProvider(_tool_call_events())
+                else:
+                    provider2 = VersionedFakeProvider(_tool_call_events())
+                policy2 = _OpaqueToolPolicy() if case == "opaque_policy" else None
+                env2 = _slot() if use_env else None
+                reader = _profile_app(
+                    store,
+                    clock=clock,
+                    tool=tool2,
+                    provider=provider2,
+                    tool_policy=policy2,
+                    environment=env2,
+                )
+
+                [result] = await reader.reconcile_orphaned_sessions(inactive_for_seconds=0)
+
+                assert result.session_id == session_id, case
+                assert result.status is SessionStatus.FAILED, (case, result.message)
+                expected_action = (
+                    IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT
+                    if crash_in == "tool"
+                    else IncompleteSessionRecoveryAction.ABANDONED_ORPHANED_RUN
+                )
+                assert expected_action in result.actions, (case, result.actions)
+                assert "The session's execution profile changed." in result.message, case
+                payload = await _failure(store, session_id)
+                assert payload["reason"] == "orphaned_session_reconciled", case
+                if crash_in == "tool":
+                    assert [
+                        call["tool_call_id"] for call in payload["tool_effect_outcome_unknown"]
+                    ] == ["call-1"]
+                assert (
+                    await _latest_interaction_event(store, session_id)
+                    is EventType.INTERACTION_FAILED
+                )
+                assert (await store.inspect_session_execution(session_id)).state == "terminal"
+                # A second sweep pass does nothing.
+                assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+                if effect is not ToolEffect.EXTERNAL:
+                    deleted = await reader.delete_session(session_id)
+                    assert deleted is not None, case
+                    assert await store.load(session_id) is None, case
+
+                await reader.aclose()
+                await writer.aclose()
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_reconciliation_leaves_a_lost_run_running_when_only_declared_components_changed(
+    tmp_path,
+) -> None:
+    changes = ("tool_version", "provider_version", "dropped_tool_identity")
+
+    async def scenario() -> None:
+        clock = _ProfileClock(datetime.now(UTC))
+        store = SQLiteSessionStore(tmp_path / "sessions.sqlite", ownership_clock=clock)
+        v1 = _declared_tool_identity("1")
+        v2 = _declared_tool_identity("2")
+        try:
+            for change in changes:
+                session_id = f"declared-{change}"
+                writer = _profile_app(
+                    store,
+                    clock=clock,
+                    tool=_profile_tool(identity=v1, crash=False),
+                    provider=_DyingVersionedProvider(_tool_call_events()),
+                )
+                request = RunRequest(
+                    session_id=session_id,
+                    agent_name="scanner",
+                    messages=[Message.text("user", "go")],
+                )
+                with pytest.raises(_WorkerDied):
+                    async for _ in writer.run(request):
+                        pass
+                assert (await store.load(session_id)).status is SessionStatus.RUNNING, change
+                clock.advance(600)
+                assert (await store.inspect_session_execution(session_id)).state == "owner_lost"
+
+                changed = _profile_app(
+                    store,
+                    clock=clock,
+                    tool=_profile_tool(
+                        identity=(
+                            v2
+                            if change == "tool_version"
+                            else None
+                            if change == "dropped_tool_identity"
+                            else v1
+                        ),
+                        crash=False,
+                    ),
+                    provider=(
+                        _ChangedProvider(_tool_call_events())
+                        if change == "provider_version"
+                        else VersionedFakeProvider(_tool_call_events())
+                    ),
+                )
+                [result] = await changed.reconcile_orphaned_sessions(inactive_for_seconds=0)
+
+                assert result.session_id == session_id, change
+                assert result.status is SessionStatus.RUNNING, change
+                assert result.actions == (IncompleteSessionRecoveryAction.FAILED,), change
+                assert (await store.load(session_id)).status is SessionStatus.RUNNING, change
+                assert "abandoned_session" not in (await store.load_checkpoint(session_id) or {})
+                assert any(
+                    event.type is EventType.SESSION_EXECUTION_PROFILE_REJECTED
+                    for event in await store.load_events(session_id)
+                ), change
+
+                # A process with the original declared registrations can still recover it.
+                original = _profile_app(
+                    store,
+                    clock=clock,
+                    tool=_profile_tool(identity=v1, crash=False),
+                    provider=VersionedFakeProvider(_tool_call_events()),
+                )
+                [recovered] = await original.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert recovered.status is SessionStatus.INTERRUPTED, (change, recovered.message)
+                assert (await store.load(session_id)).status is SessionStatus.INTERRUPTED, change
+
+                await original.aclose()
+                await changed.aclose()
+                await writer.aclose()
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+class _RecoverableSlot(_Slot):
+    """Factory declaring a crash-recoverable allocation that can be reaped on retry."""
+
+    def __init__(self, environment, *, die: bool = False) -> None:
+        super().__init__(environment)
+        self._die = die
+        self.reaped: list[str] = []
+
+    def allocation_scope(self, request):
+        return EnvironmentAllocationScope(provider="test-slot", adapter_generation="v1")
+
+    async def create_recoverable(self, request, allocation):
+        await allocation.prepare({"slot": "1"})
+        await allocation.mark_dispatched()
+        if self._die:
+            raise _WorkerDied
+        return await self.create(request)
+
+    async def reap_allocation(self, request, allocation) -> None:
+        if await allocation.mark_reaping():
+            self.reaped.append(allocation.intent.allocation_id)
+            await allocation.mark_reaped()
+
+
+def test_reconciliation_retries_opaque_abandonment_registered_environment_cleanup(
+    tmp_path, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        clock = _ProfileClock(datetime.now(UTC))
+        store = SQLiteSessionStore(tmp_path / "sessions.sqlite", ownership_clock=clock)
+        try:
+            # 1. Worker dies mid-allocation with an opaque tool, leaving a pending
+            # allocation for the registered environment.
+            identity = ExecutionProfileBehaviorIdentity(
+                name="tests:orphan-environment", behavior_version="1", implementation_version="1"
+            )
+            env_spec = EnvironmentSpec(name=_ENVIRONMENT, execution_profile_identity=identity)
+            writer = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=VersionedFakeProvider(_tool_call_events()),
+                environment=_RecoverableSlot(Environment(env_spec), die=True),
+            )
+            with pytest.raises(_WorkerDied):
+                async for _ in writer.run(_request("opaque-env-retry")):
+                    pass
+            assert (await store.load("opaque-env-retry")).status is SessionStatus.RUNNING
+            clock.advance(600)
+            assert (await store.inspect_session_execution("opaque-env-retry")).state == "owner_lost"
+
+            env2 = _RecoverableSlot(Environment(env_spec), die=False)
+            reader = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=VersionedFakeProvider(_tool_call_events()),
+                environment=env2,
+            )
+            assert await reader._environment_lifecycle.pending_allocation_names(
+                await store.load("opaque-env-retry")
+            ) == (_ENVIRONMENT,)
+
+            # Sweep 1 commits abandonment, publishes session.failed and settles the
+            # interaction, then fails transiently before _finish reaps the allocation.
+            async def transient_finish_error(*args, **kwargs):
+                raise RuntimeError("transient environment cleanup failure")
+
+            with monkeypatch.context() as patched:
+                patched.setattr(reader._session_abandonment, "_finish", transient_finish_error)
+                sweep1 = await reader.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert any(
+                    r.session_id == "opaque-env-retry"
+                    and IncompleteSessionRecoveryAction.FAILED in r.actions
+                    for r in sweep1
+                )
+
+            # Terminal evidence is complete, yet the registered environment still owes cleanup.
+            assert (await store.load("opaque-env-retry")).status is SessionStatus.FAILED
+            assert (await _failure(store, "opaque-env-retry"))[
+                "reason"
+            ] == "orphaned_session_reconciled"
+            assert (
+                await _latest_interaction_event(store, "opaque-env-retry")
+                is EventType.INTERACTION_FAILED
+            )
+            assert env2.reaped == []
+            assert await reader._environment_lifecycle.pending_allocation_names(
+                await store.load("opaque-env-retry")
+            ) == (_ENVIRONMENT,)
+
+            # Sweep 2 retries _finish via the failed-session sweep and reaps the allocation.
+            [sweep2] = await reader.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            assert sweep2.session_id == "opaque-env-retry"
+            assert IncompleteSessionRecoveryAction.FAILED not in sweep2.actions, sweep2.message
+            assert len(env2.reaped) == 1
+            assert (
+                await reader._environment_lifecycle.pending_allocation_names(
+                    await store.load("opaque-env-retry")
+                )
+                == ()
+            )
+            # Sweep 3 has nothing left to do, and deletion succeeds cleanly.
+            assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+            assert await reader.delete_session("opaque-env-retry") is not None
+            assert await store.load("opaque-env-retry") is None
+
+            # 2. A saved terminal binding reported by prepare_terminal_binding_finalization
+            # also causes the failed-session sweep to retry _finish until released.
+            writer2 = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=_DyingVersionedProvider(_tool_call_events()),
+                environment=_slot(),
+            )
+            reader2 = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=VersionedFakeProvider(_tool_call_events()),
+                environment=_slot(),
+            )
+            with pytest.raises(_WorkerDied):
+                async for _ in writer2.run(_request("opaque-binding-retry")):
+                    pass
+            clock.advance(600)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(reader2._session_abandonment, "_finish", transient_finish_error)
+                await reader2.reconcile_orphaned_sessions(inactive_for_seconds=0)
+
+            assert (await store.load("opaque-binding-retry")).status is SessionStatus.FAILED
+            assert (
+                await _latest_interaction_event(store, "opaque-binding-retry")
+                is EventType.INTERACTION_FAILED
+            )
+
+            binding_pending = True
+            real_prepare = reader2._environment_lifecycle.prepare_terminal_binding_finalization
+            real_finish = reader2._session_abandonment._finish
+            finish_calls = 0
+
+            async def fake_prepare(**kwargs):
+                if binding_pending and kwargs["session"].id == "opaque-binding-retry":
+                    return object()
+                return await real_prepare(**kwargs)
+
+            async def finish_and_release(*args, **kwargs):
+                nonlocal binding_pending, finish_calls
+                finish_calls += 1
+                binding_pending = False
+                return await real_finish(*args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    reader2._environment_lifecycle,
+                    "prepare_terminal_binding_finalization",
+                    fake_prepare,
+                )
+                patched.setattr(reader2._session_abandonment, "_finish", finish_and_release)
+                [retried] = await reader2.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert retried.session_id == "opaque-binding-retry"
+                assert finish_calls == 1
+                assert await reader2.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+
+            assert await reader2.delete_session("opaque-binding-retry") is not None
+            await reader2.aclose()
+            await writer2.aclose()
+            await reader.aclose()
+            await writer.aclose()
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_reconciliation_abandons_opaque_orphan_with_positive_inactivity_window(
+    tmp_path, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        clock = _ProfileClock(datetime.now(UTC))
+        store = SQLiteSessionStore(tmp_path / "sessions.sqlite", ownership_clock=clock)
+        try:
+            # 1. Attested store (SQLite): a live owner stays running; an idle-600s lost
+            # owner is abandoned on sweep 1 with inactive_for_seconds=60 even though
+            # profile rejection refreshes last_activity_at.
+            class LiveProvider(_BlockingProvider):
+                started = asyncio.Event()
+                release = asyncio.Event()
+
+            live_writer = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=LiveProvider(_tool_call_events()),
+            )
+
+            async def run_live() -> None:
+                async for _ in live_writer.run(
+                    RunRequest(
+                        session_id="opaque-window-live",
+                        agent_name="scanner",
+                        messages=[Message.text("user", "go")],
+                    )
+                ):
+                    pass
+
+            reader = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=VersionedFakeProvider(_tool_call_events()),
+            )
+            running = asyncio.create_task(run_live())
+            try:
+                await asyncio.wait_for(LiveProvider.started.wait(), 10)
+                assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=60) == ()
+                assert (await store.load("opaque-window-live")).status is SessionStatus.RUNNING
+            finally:
+                LiveProvider.release.set()
+                await asyncio.wait_for(running, 10)
+            await live_writer.aclose()
+
+            writer = _profile_app(
+                store,
+                clock=clock,
+                tool=_profile_tool(identity=None, crash=False),
+                provider=_DyingVersionedProvider(_tool_call_events()),
+            )
+            with pytest.raises(_WorkerDied):
+                async for _ in writer.run(
+                    RunRequest(
+                        session_id="opaque-window-sqlite",
+                        agent_name="scanner",
+                        messages=[Message.text("user", "go")],
+                    )
+                ):
+                    pass
+            clock.advance(600)
+            [result] = await reader.reconcile_orphaned_sessions(inactive_for_seconds=60)
+            assert result.session_id == "opaque-window-sqlite"
+            assert result.status is SessionStatus.FAILED, result.message
+            assert IncompleteSessionRecoveryAction.ABANDONED_ORPHANED_RUN in result.actions
+            assert (await _failure(store, "opaque-window-sqlite"))[
+                "reason"
+            ] == "orphaned_session_reconciled"
+            assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=60) == ()
+            assert await reader.delete_session("opaque-window-sqlite") is not None
+            await reader.aclose()
+            await writer.aclose()
+        finally:
+            await store.close()
+
+        # 2. Unattested store (no execution-presence attestation, terminal task):
+        # owner_gone is True immediately, so the inactivity window alone leaves a
+        # 10s-idle run running and admits it at 600s on the first sweep.
+        mem_clock = _ProfileClock(datetime.now(UTC))
+        mem_store = InMemorySessionStore(ownership_clock=mem_clock)
+        tasks = InMemoryTaskStore()
+        mem_writer = CayuApp(
+            session_store=mem_store, task_store=tasks, enable_logging=False, clock=mem_clock
+        )
+        mem_writer.register_provider(_DyingVersionedProvider(_tool_call_events()), default=True)
+        mem_writer.register_agent(
+            AgentSpec(name="scanner", model="fake-model"),
+            tools=[_profile_tool(identity=None, crash=False)],
+        )
+        with pytest.raises(_WorkerDied):
+            async for _ in mem_writer.run(
+                RunRequest(
+                    session_id="opaque-window-memory",
+                    agent_name="scanner",
+                    messages=[Message.text("user", "go")],
+                )
+            ):
+                pass
+        await tasks.create_task(
+            TaskCreate(task_id="opaque-task", type="scan", session_id="opaque-window-memory")
+        )
+        await tasks.cancel_task("opaque-task")
+        monkeypatch.setattr(mem_store, "supports_session_execution", False)
+
+        mem_reader = CayuApp(
+            session_store=mem_store, task_store=tasks, enable_logging=False, clock=mem_clock
+        )
+        mem_reader.register_provider(VersionedFakeProvider(_tool_call_events()), default=True)
+        mem_reader.register_agent(
+            AgentSpec(name="scanner", model="fake-model"),
+            tools=[_profile_tool(identity=None, crash=False)],
+        )
+
+        mem_clock.advance(10)
+        assert await mem_reader.reconcile_orphaned_sessions(inactive_for_seconds=60) == ()
+        assert (await mem_store.load("opaque-window-memory")).status is SessionStatus.RUNNING
+
+        mem_clock.advance(600)
+        [mem_result] = await mem_reader.reconcile_orphaned_sessions(inactive_for_seconds=60)
+        assert mem_result.session_id == "opaque-window-memory"
+        assert mem_result.status is SessionStatus.FAILED, mem_result.message
+        assert IncompleteSessionRecoveryAction.ABANDONED_ORPHANED_RUN in mem_result.actions
+        assert (await _failure(mem_store, "opaque-window-memory"))[
+            "reason"
+        ] == "orphaned_session_reconciled"
+        assert await mem_reader.reconcile_orphaned_sessions(inactive_for_seconds=60) == ()
+
+        # 3. Intervening worker activity during profile validation on an unattested store:
+        # a remote worker resumes writing in the same epoch after selection, before
+        # abandonment claims the session. The atomic inactivity guard must refuse.
+        with pytest.raises(_WorkerDied):
+            async for _ in mem_writer.run(
+                RunRequest(
+                    session_id="opaque-window-race",
+                    agent_name="scanner",
+                    messages=[Message.text("user", "go")],
+                )
+            ):
+                pass
+        await tasks.create_task(
+            TaskCreate(task_id="opaque-race-task", type="scan", session_id="opaque-window-race")
+        )
+        await tasks.cancel_task("opaque-race-task")
+        mem_clock.advance(600)
+
+        continuation = mem_reader._incomplete_recovery._execution_profile_continuation
+        real_validate = continuation.validate
+        injected_activity = False
+
+        async def validate_with_concurrent_worker_write(*args, **kwargs):
+            nonlocal injected_activity
+            if not injected_activity:
+                injected_activity = True
+                # Remote worker writes an event in the same epoch, refreshing last_activity_at.
+                await mem_store.append_events(
+                    "opaque-window-race",
+                    [
+                        Event(
+                            type=EventType.MODEL_TEXT_DELTA,
+                            session_id="opaque-window-race",
+                            timestamp=mem_clock(),
+                            payload={"delta": "still working"},
+                        )
+                    ],
+                )
+            return await real_validate(*args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(continuation, "validate", validate_with_concurrent_worker_write)
+            [refused] = await mem_reader.reconcile_orphaned_sessions(inactive_for_seconds=60)
+
+        assert injected_activity is True
+        assert refused.session_id == "opaque-window-race"
+        assert refused.status is SessionStatus.RUNNING
+        assert refused.actions == (IncompleteSessionRecoveryAction.FAILED,)
+        assert "activity within the last 60 seconds" in refused.message
+        assert (await mem_store.load("opaque-window-race")).status is SessionStatus.RUNNING
+        assert "abandoned_session" not in (
+            await mem_store.load_checkpoint("opaque-window-race") or {}
+        )
+
+        # Once the worker truly stays quiet past the window, the next sweep abandons it.
+        mem_clock.advance(600)
+        [abandoned_after_quiet] = await mem_reader.reconcile_orphaned_sessions(
+            inactive_for_seconds=60
+        )
+        assert abandoned_after_quiet.session_id == "opaque-window-race"
+        assert abandoned_after_quiet.status is SessionStatus.FAILED, abandoned_after_quiet.message
+        assert IncompleteSessionRecoveryAction.ABANDONED_ORPHANED_RUN in (
+            abandoned_after_quiet.actions
+        )
+        assert (await _failure(mem_store, "opaque-window-race"))[
+            "reason"
+        ] == "orphaned_session_reconciled"
+        assert await mem_reader.reconcile_orphaned_sessions(inactive_for_seconds=60) == ()
+
+        await mem_reader.aclose()
+        await mem_writer.aclose()
+
+    asyncio.run(scenario())
