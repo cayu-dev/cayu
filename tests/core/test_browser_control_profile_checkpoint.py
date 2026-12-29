@@ -42,6 +42,13 @@ def test_profile_checkpoint_consent_survives_tool_and_wire(
             if persistent
             else InMemoryBrowserProfileStore(store_id="profiles")
         )
+        try:
+            await check_consent(store)
+        finally:
+            if isinstance(store, SQLiteBrowserProfileStore):
+                await store.close()
+
+    async def check_consent(store):
         binding = _browser_profile_binding(store, checkpoint_policy=policy)
         await binding.initialize()
         snapshot = None
