@@ -493,6 +493,43 @@ async def _close_out_of_date(workflow: KnowledgeReviewWorkflow, merge: _Merge) -
     await _settle(workflow, merge, decision)
 
 
+async def close_merges_out_of_date(
+    workflow: KnowledgeReviewWorkflow, entries: Sequence[KnowledgeEntry]
+) -> int:
+    """Close the merges among ``entries`` of which a note changed, since nobody can keep them
+    any more, and say how many. Those that can still be kept stay, and so do those that were
+    decided or proposed with another access scope. It reads one record per merge, and the
+    notes of all of them together."""
+
+    waiting = []
+    for entry in entries:
+        _, merge = await _load_readable(workflow, entry)
+        if (
+            merge is not None
+            and not merge.decided
+            and merge.proposal.access_scope == workflow.access_scope
+        ):
+            waiting.append(merge)
+    notes = await _current_notes(workflow, waiting)
+    closed = 0
+    for merge in waiting:
+        if all(note.unchanged for note in notes[merge.proposal.id]):
+            continue
+        try:
+            await _close_out_of_date(workflow, merge)
+        except (
+            KnowledgeMaintenanceConflict,
+            KnowledgeMaintenanceStale,
+            PermissionError,
+            KeyError,
+            ValueError,
+        ):
+            # Someone decided, edited or erased it meanwhile, and that is what counts.
+            continue
+        closed += 1
+    return closed
+
+
 async def drop_merge(
     workflow: KnowledgeReviewWorkflow,
     entry: KnowledgeEntry,

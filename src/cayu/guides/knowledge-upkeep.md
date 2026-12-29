@@ -872,6 +872,104 @@ same text again, keeps both.
 Check it worked: after the model revises an entry, `cayu knowledge show PROPOSAL_ID` prints
 which entry it corrects (or `retires`), why, and how much spoke for and against each text.
 
+## Merge notes that say the same
+
+An agent that remembers things writes the same rule down more than once, in other words.
+`KnowledgeConsolidation` looks for such notes and merges them. You name two agents, one that
+writes the merged note and one that looks for what is wrong with it, and run a pass whenever
+you like. Nothing runs until you do:
+
+```python
+from cayu.knowledge.agent_maintenance import (
+    agent_maintenance_evaluator,
+    agent_maintenance_planner,
+)
+from cayu.knowledge.consolidation import KnowledgeConsolidation
+
+asks = dict(
+    store=knowledge, access_scope=scope, budget="knowledge-merges", timeout_seconds=300, attempts=2
+)
+consolidation = KnowledgeConsolidation(
+    knowledge,
+    access_scope=scope,
+    planner=agent_maintenance_planner(app, "note-merger", **asks),
+    evaluator=agent_maintenance_evaluator(app, "merge-reviewer", **asks),
+)
+report = await consolidation.run(since=last_since)
+last_since = report.since  # Keep it where your schedule keeps its state.
+```
+
+`scope` has to allow active and pending notes. Both agents' runs are sessions charged to the
+causal budget you name, so your limits for it apply.
+
+Each merge waits in the inbox. `cayu inbox show` and `cayu knowledge show` say what it was made
+from. Keep it, and the merged note is kept and the notes it replaces are archived, in one
+write. Drop it, and nothing changes; the same merge isn't proposed again until one of the notes
+changes.
+
+Try it first with `run(dry_run=True)`. That asks the agents, so it costs what a pass costs, and
+writes no knowledge. The real pass then reads the same answers back.
+
+What becomes of a group of notes that look alike (`report.groups`, each with `outcome` and
+`reason`):
+
+| Outcome | What happened |
+| --- | --- |
+| `planned` | A dry run would have proposed this merge |
+| `proposed` | The merge waits for a person |
+| `applied` | Your policy kept it: the notes it replaces are archived |
+| `waiting`, `decided` | The same notes have a merge that waits, or that somebody decided. No model was asked |
+| `declined` | The planner says they aren't one note. When only some of them are, the pass asks about those instead |
+| `refused` | Your `validate` rule, the evaluator, a check of the pipeline or your policy refused it, or the plan didn't replace every note. A pass looks at it again only when something in the store changed |
+| `source_changed` | A note changed after the pass read it. Nothing was merged |
+| `too_many_notes`, `too_large` | More than the 50 notes one merge takes, or more text than the pipeline takes. Nothing is cut |
+| `attempts_used` | The agents' runs failed as often as `attempts` allows. It is asked again when a note changes |
+| `budget_refused` | A budget refused the question. The pass stops there; `report.not_reached` counts the groups it didn't look at |
+| `failed` | It couldn't be finished, and a later pass tries again |
+
+**What a pass costs.** With `since` from the last report, a pass over a store where nothing
+changed reads one number and ends. Otherwise it reads every note in its scope and compares
+them, without a model. It asks the agents only about a group they haven't answered yet, also
+when an earlier pass died in between. The pass's own proposals count as a change, so the next
+one reads the notes once more and finds everything answered. `since` is `None` when something
+is left to finish. Leave `since` out after you change the agents, your rule or the attempts,
+because no note changed then.
+
+**Which notes are compared.** Only notes with the same namespace, visibility and labels, since
+those decide who can read them: a label that holds a user or a job keeps their notes apart. Of
+those, `similarity` says which look alike, by their words unless you give another part. Notes
+that are alike through a third one are one group. If groups grow too large, use a stricter one,
+such as `LexicalKnowledgeSimilarity` with a higher `word_threshold`. `namespace`, `labels` and
+`kinds` narrow the pass.
+
+A new note that looks like the notes of a waiting merge makes a larger group, and so a second
+merge beside the first. Keep one, and the next pass closes the other. The same happens when you
+edit a note that a waiting merge was made from: the next pass closes that merge, which nobody
+could keep any more, and may propose a new one. `report.closed` counts them.
+
+**Your own rule.** `validate` gets the notes and the planned text before the evaluator is
+asked, and returns why it refuses the merge, or `None`:
+
+```python
+def validate(merge):
+    if any("legal" in note.aspects for note in merge.notes):
+        return "Legal notes are merged by hand."
+```
+
+**Letting a policy decide.** Give `policy`, and in `governance` the automatic mode and the
+policy's name and version. It can approve, reject, or leave a merge to a person; see
+`cayu guide docs/memory-foundation#policy-governed-maintenance-authority`.
+A merge that was left to a person stays with them, also when you add a policy later.
+
+Two passes may run at once, and may both propose. Whichever applies second finds the notes
+changed and applies nothing.
+
+A pass only merges. To correct or retire a single note, give an agent on a schedule the tools
+of [the section above](#let-the-model-revise-or-retire-what-it-knows).
+
+Check it worked: write the same rule twice in different words, run a pass, and find the merge
+with `cayu inbox list`.
+
 ## What a call waiting for approval rests on
 
 When a tool call stops for a person's approval in a session that can reach kept knowledge,
@@ -929,6 +1027,7 @@ it when an approved call runs.
 | Rejected work | Nothing counted | The application reports outcomes and sets `RejectedWorkFlags(outcomes=...)` |
 | The model flagging an entry it was told is wrong | Off: no such tool | Register `FlagKnowledgeTool()`; its correction is proposed for review, and one session raises at most 10 flags in any 24 hours (`max_flags_per_window=`, `flag_window=`) |
 | The model changing a kept entry | Off: no such tool | Register `ReviseKnowledgeTool(policy=...)` or `RetireKnowledgeTool(policy=...)`; a person decides, unless the policy's governance asks your `activation_policy`. A revision a person confirmed is only proposed |
+| Merging notes that say the same | Off: nothing runs | Run `KnowledgeConsolidation(...).run()` on a schedule; a person decides each merge, unless you give a `policy` |
 
 Not built yet: pausing a session to ask a person about a flag.
 

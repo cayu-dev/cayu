@@ -4220,6 +4220,38 @@ Run the complete credential-free example:
 PYTHONPATH=src python examples/knowledge_maintenance_governance.py
 ```
 
+### One pass over the notes
+
+`KnowledgeConsolidation` (`cayu.knowledge.consolidation`) runs the parts above in order: it
+groups the active notes that look alike, routes each group, plans, evaluates, publishes and
+governs. [The knowledge upkeep guide](../src/cayu/guides/knowledge-upkeep.md#merge-notes-that-say-the-same)
+shows how to use it and lists the outcomes. What it relies on:
+
+- The store's newest change sequence is read before the notes, and is what the report returns
+  as `since`. A change during the pass is newer, so the next pass sees it. A group that failed,
+  or that a budget refused, makes `since` `None`.
+- A merge of the same notes is found by its sources: their ids, revisions and content digests.
+  Only the entries that merges published are listed for that, and only the proposals made at
+  the time of the group's newest change are loaded. Dropped ones are read with the review
+  scope, which adds archived entries to the scope of the pass.
+- The routing request is the same bytes for the same notes, so a pass that is repeated with the
+  same answers publishes the same proposal. One whose replacement was erased is refused, and
+  the group is reported as `decided`.
+- A proposal that was published and not yet governed, because the pass died, is governed by the
+  next one, under the same operation. Only proposals of the same publisher and access scope are.
+- Every step compares the whole note, not only its id and revision, because an id that was
+  deleted for good can be used again. The pass compares what the router loaded with what it
+  listed, planning reads the notes again around each question, and the store compares their
+  digests when a proposal is published and when it is applied.
+- When the policy approves and a note has changed, the decision is refused and the proposal is
+  closed as out of date, because nobody could keep it any more. A pass that isn't idle also
+  closes such proposals of earlier ones that still wait, which reads one record for each that
+  waits. It leaves those of another publisher or access scope.
+- A plan has to supersede every note of the group. The planning workflow also accepts one that
+  adds a note beside its sources; the pass refuses it before the evaluator is asked.
+- `validate` runs as the first half of the evaluation. A refusal is not remembered, so a changed
+  rule applies on the next pass that looks at the group.
+
 ## Policy-governed semantic watches
 
 `KnowledgeSemanticWatchEvaluator` is an explicit observation-to-route boundary over
