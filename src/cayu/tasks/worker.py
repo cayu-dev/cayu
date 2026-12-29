@@ -2863,6 +2863,10 @@ async def _await_task_handler(
                     deadline = lease_authority.deadline_monotonic
                     if deadline is None or monotonic() >= deadline:
                         raise TaskClaimLost("Event inspection consumed the lease before dispatch.")
+                # Access admission can suspend while the worker delivers a stop.
+                # A continuation may still have cleanup to perform, but a fresh
+                # handler must never start with a stop already in hand.
+                if task.session_id is None and task.interrupted_handoff_id is None:
                     if cancellation.signal.reason not in {None, TaskStopRequest.TIME_LIMIT}:
                         raise _TaskRetryCancellationRequested()
                     if time_limit is not None and time_limit.expired:
