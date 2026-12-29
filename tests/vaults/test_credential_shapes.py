@@ -186,3 +186,94 @@ def test_inspection_hides_ambiguous_json_and_handles_unpaired_surrogates() -> No
     encoded = r'{"password":"placeholder","other":"\ud800"}'
     shown = redact_inspection_value(encoded)
     assert json.loads(shown.encode("utf-8")) == {"password": "[REDACTED]", "other": "\ud800"}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "https://reader:sample%40value@example.invalid:8080/p",
+            "https://reader:***@example.invalid:8080/p",
+        ),
+        ("redis://:example@localhost", "redis://:***@localhost"),
+        ("postgresql://user:a:b@c@host/db", "postgresql://user:***@host/db"),
+        ("postgres://app:a/b@host/db", "postgres://app:***@host/db"),
+        ("postgresql://app:a?b@host/db", "postgresql://app:***@host/db"),
+        ("postgresql://app:a#b@host/db", "postgresql://app:***@host/db"),
+        ("ssh://user@host/path", "ssh://user@host/path"),
+        ("https://host:80/p?to=a@b", "https://host:80/p?to=a@b"),
+        ('["https://host:80","a@b"]', '["https://host:80","a@b"]'),
+    ],
+)
+def test_inspection_masks_url_passwords(text: str, expected: str) -> None:
+    assert redact_inspection_value(text) == expected
+    assert redact_inspection_value(expected) == expected
+
+
+def test_inspection_masks_mapping_keys_without_losing_entries_or_numeric_ratios() -> None:
+    first = "ghp_" + "x" * 16
+    second = "ghp_" + "y" * 16
+    ratios = {"chars_per_token": 3.5, "binary_bytes_per_token": 4, "json_chars_per_token": 2}
+    original = {first: "one", second: "two", "context_pressure": ratios}
+    assert redact_inspection_value(original) == {
+        "[REDACTED]": "one",
+        "[REDACTED]_2": "two",
+        "context_pressure": ratios,
+    }
+    assert original[first] == "one"
+
+
+def test_inspection_preserves_json_boundaries_after_masking_fields() -> None:
+    prompt = '{"note":"password=","status":"ok","prompt":"Enter password:"}'
+    assert redact_inspection_value(prompt) == prompt
+    answer = {**json.loads(prompt), "password": "example"}
+    shown = redact_inspection_value(json.dumps(answer))
+    assert json.loads(shown) == {**answer, "password": "[REDACTED]"}
+
+
+@pytest.mark.parametrize("key", ["HTTP_AUTHORIZATION", "Proxy-Authorization"])
+@pytest.mark.parametrize(
+    "value", ["Basic example", ["Basic example"], ["Basic first", "Basic second"]]
+)
+def test_inspection_masks_authorization_headers_in_structured_and_json_results(key, value) -> None:
+    headers = {key: value}
+    expected = {key: "[REDACTED]"}
+    assert redact_inspection_value(headers) == expected
+    assert json.loads(redact_inspection_value(json.dumps(headers))) == expected
+
+
+def test_inspection_masks_private_keys_across_lines_in_structured_and_json_results() -> None:
+    begin = "-----BEGIN " + "PRIVATE KEY-----"
+    end = "-----END " + "PRIVATE KEY-----"
+    lines = ["before", begin, "example first", "example last", end, "after"]
+    original = {"stdout_lines": lines, "status": "ok"}
+    masked = "[REDACTED PRIVATE KEY]"
+    expected = {"stdout_lines": ["before", masked, masked, masked, masked, "after"], "status": "ok"}
+    assert redact_inspection_value(original) == expected
+    assert json.loads(redact_inspection_value(json.dumps(original))) == expected
+    assert redact_inspection_value(
+        [f"one {begin}sample{end} two {begin}", f"example{end} three"]
+    ) == [f"one {masked} two {masked}", f"{masked} three"]
+    assert redact_inspection_value({"lines": [begin, "example"], "status": "ok"}) == {
+        "lines": [masked, masked],
+        "status": "ok",
+    }
+    assert redact_inspection_value("independent") == "independent"
+
+
+def test_incomplete_private_key_cannot_mask_sibling_fields_or_content_blocks() -> None:
+    begin = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    first = {
+        "content": begin,
+        "type": "tool_result",
+        "tool_call_id": "call-1",
+        "structured": {"exit_code": "0", "path": "example"},
+    }
+    second = {"type": "text", "text": "next block"}
+    payload = {"content": [first, second], "status": "ok"}
+    expected = {
+        "content": [{**first, "content": "[REDACTED PRIVATE KEY]"}, second],
+        "status": "ok",
+    }
+    assert redact_inspection_value(payload) == expected
+    assert json.loads(redact_inspection_value(json.dumps(payload))) == expected

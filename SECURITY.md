@@ -47,6 +47,23 @@ contracts say it must not:
 Ordinary bugs (crashes, wrong results, flaky tests) without a security consequence
 should go through the normal public issue tracker.
 
+## Session inspection and stored data
+
+The HTTP session events and transcript endpoints, including event streams, and
+the corresponding CLI commands mask common credential patterns on read. This
+covers message text, tool arguments and results, and model output. Masking runs
+before display truncation. It recognizes sensitive field names, authorization
+headers, bearer tokens, some token prefixes and passwords in URLs. It can miss
+unfamiliar formats and credentials split across events. Live run and resume
+responses, including reconnects, retain the application's registered-secret
+policy without applying these extra display rules to the answer.
+
+Register secrets with the application so the existing value-based redaction
+rules apply. Display masking leaves stored records and pending tool calls
+unchanged so resuming a call preserves its arguments. Unregistered credentials
+can remain in session data, checkpoints, database journals and backups.
+Restrict access to those files and rotate any exposed credentials.
+
 ## What to expect
 
 - **Acknowledgement within 3 business days.**

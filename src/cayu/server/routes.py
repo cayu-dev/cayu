@@ -398,6 +398,7 @@ from cayu.server.sse import (
     session_follow_end_message,
     sse_message_data_bytes,
 )
+from cayu.sessions._call_inspection import redact_inspection_value
 from cayu.sessions._execution_profile_checkpoint import (
     SessionExecutionProfiles,
     session_execution_profiles,
@@ -2697,9 +2698,8 @@ def _request_interruption_actor(
 def _serialize_event_record(cayu_app: Any, record: EventRecord) -> dict[str, Any]:
     public_record = cayu_app._project_persisted_event_record_for_exposure(record)
     event = public_record.event
-    # The event-domain projector is authoritative. A second generic redaction
-    # pass would corrupt validated controls and sequence aliases under short
-    # secret collisions.
+    # Keep projected controls and aliases intact. Only mask credential shapes
+    # in the payload here, since short registered secrets can overlap controls.
     return copy_json_value(
         {
             "sequence": public_record.sequence,
@@ -2711,7 +2711,7 @@ def _serialize_event_record(cayu_app: Any, record: EventRecord) -> dict[str, Any
             "environment_name": event.environment_name,
             "workflow_name": event.workflow_name,
             "tool_name": event.tool_name,
-            "payload": event.payload,
+            "payload": redact_inspection_value(event.payload),
             "timestamp": event.timestamp.isoformat(),
         },
         "event",
@@ -3964,14 +3964,12 @@ def _serialize_message_part(cayu_app: Any, part: Any) -> dict[str, Any]:
     payload = _inspect_message_part(part)
     if part.type == "peer_content":
         return payload
-    return _redact_control_plane_values(
+    projected = _redact_control_plane_values(
         cayu_app,
         payload,
         "transcript_message.part",
-        # These values belong to validated file-attachment protocol structure,
-        # not caller data. Preserve them so redaction cannot turn a valid
-        # attachment into an uninterpretable shape when a short secret happens
-        # to overlap "image", "document", or a supported MIME type.
+        # Preserve validated attachment kinds and MIME types even when they
+        # overlap a short registered secret.
         preserve_string_fields={"content_type", "kind", "type"},
         untrusted_container_fields={
             "arguments",
@@ -3983,6 +3981,7 @@ def _serialize_message_part(cayu_app: Any, part: Any) -> dict[str, Any]:
             "output",
         },
     )
+    return redact_inspection_value(projected)
 
 
 def _serialize_transcript_message(
@@ -3997,10 +3996,7 @@ def _serialize_transcript_message(
         "interaction_id": (
             None
             if interaction_id is None
-            else cayu_app.project_interaction_id_for_exposure(
-                interaction_id,
-                session_id=session_id,
-            )
+            else cayu_app.project_interaction_id_for_exposure(interaction_id, session_id=session_id)
         ),
         "role": str(message.role),
         "content": [_serialize_message_part(cayu_app, part) for part in message.content],
@@ -5838,6 +5834,7 @@ def create_router(
         marker_record: EventRecord | None,
         include_event: Callable[[Event], bool] | None = None,
         end_on_terminal: bool = False,
+        inspect_payload: bool = False,
     ) -> AsyncIterator[dict[str, str]]:
         """Replay durable events after a boundary and follow until terminal.
 
@@ -5876,9 +5873,12 @@ def create_router(
                 message: dict[str, str] | None = None
                 if include_event is None or include_event(record.event):
                     try:
-                        message = event_to_sse_message(
-                            cayu_app._project_persisted_event_record_for_exposure(record).event
-                        )
+                        event = cayu_app._project_persisted_event_record_for_exposure(record).event
+                        if inspect_payload:
+                            event = event.model_copy(
+                                update={"payload": redact_inspection_value(event.payload)}
+                            )
+                        message = event_to_sse_message(event)
                     except SseEventFrameTooLargeError as exc:
                         yield _stream_error_sse_message(
                             cayu_app,
@@ -9092,6 +9092,7 @@ def create_router(
                 marker_record=marker_record,
                 include_event=include_event,
                 end_on_terminal=True,
+                inspect_payload=True,
             ),
             send_timeout=SSE_SEND_TIMEOUT_SECONDS,
             heartbeat_s=session_follow_heartbeat_s,

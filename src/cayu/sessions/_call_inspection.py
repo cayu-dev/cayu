@@ -23,7 +23,11 @@ from functools import partial
 from typing import Any, Protocol, cast
 
 from cayu._command_summary import stored_command_summary
-from cayu._validation import compact_json_utf8_size, durable_json_object_from_pairs
+from cayu._validation import (
+    collision_safe_json_object,
+    compact_json_utf8_size,
+    durable_json_object_from_pairs,
+)
 from cayu.budgets.aggregates import (
     hosted_tool_cost_metrics_from_event_payload,
     hosted_tool_is_free,
@@ -1641,38 +1645,96 @@ _SECRET_ASSIGNMENT_PATTERN = re.compile(
 )
 
 
+# Stop at the authority boundary. Use the last @ so even an unescaped @ in
+# a password cannot leave a suffix visible. The fixed prefix bounds the scan.
+_URL_PASSWORD_PATTERN = re.compile(r'(?<=://)([^:/@?#\s"]*+:)[^/?#\s"]+(@)')
+
+
+# PostgreSQL connection strings can also contain unescaped /, ? or # in
+# the password. Keep the broader match specific to those schemes.
 _POSTGRES_PASSWORD_PATTERN = re.compile(r"(?i)(postgres(?:ql)?://[^:/\s]+:)([^@\s]+)(@)")
 
 
-_PEM_PRIVATE_KEY_PATTERN = re.compile(
-    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?-----END [^-\r\n]*PRIVATE KEY-----",
-    re.DOTALL,
-)
+_PEM_BOUNDARY = re.compile(r"-----(BEGIN|END) [^-\r\n]*PRIVATE KEY-----")
+
+
+@dataclass
+class _PrivateKeyMask:
+    """Carry a PEM block across consecutive output lines in one list."""
+
+    inside: bool = False
+
+    def mask(self, text: str) -> str:
+        if not self.inside and "-----BEGIN " not in text:
+            return text
+        pieces: list[str] = []
+        start = 0
+        for boundary in _PEM_BOUNDARY.finditer(text):
+            if boundary[1] == "BEGIN" and not self.inside:
+                pieces.append(text[start : boundary.start()])
+                self.inside = True
+            elif boundary[1] == "END" and self.inside:
+                pieces.append("[REDACTED PRIVATE KEY]")
+                start = boundary.end()
+                self.inside = False
+        pieces.append("[REDACTED PRIVATE KEY]" if self.inside else text[start:])
+        return "".join(pieces)
+
+
+def _mask_inspection_text(value: str, pem: _PrivateKeyMask) -> str:
+    redacted = pem.mask(value)
+    # Mask both words of an Authorization value before matching assignments.
+    redacted = mask_credential_shapes(redacted, "[REDACTED]")
+    redacted = _SECRET_ASSIGNMENT_PATTERN.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]",
+        redacted,
+    )
+    redacted = _URL_PASSWORD_PATTERN.sub(r"\1***\2", redacted)
+    return _POSTGRES_PASSWORD_PATTERN.sub(r"\1***\3", redacted)
 
 
 def redact_inspection_value(value: Any, *, key: str | None = None) -> Any:
+    return _inspect_value(value, _PrivateKeyMask(), key=key)
+
+
+def _inspect_value(value: Any, pem: _PrivateKeyMask, *, key: str | None = None) -> Any:
     normalized_key = "" if key is None else _normalize_sensitive_key(key)
+    # Context pressure reports numeric ratios whose names also end in _token.
+    if normalized_key in {
+        "chars_per_token",
+        "json_chars_per_token",
+        "binary_bytes_per_token",
+    } and type(value) in (int, float):
+        return value
     if key is not None and (
         normalized_key in _SENSITIVE_KEYS
-        or normalized_key.endswith(("_api_key", "_password", "_secret", "_credential", "_token"))
+        or normalized_key.endswith(
+            ("_api_key", "_password", "_secret", "_credential", "_token", "_authorization")
+        )
     ):
         return "[REDACTED]"
     if isinstance(value, dict):
-        if value.get("type") == "provider_state":
-            return {
-                item_key: (
-                    "[REDACTED]"
-                    if _normalize_sensitive_key(str(item_key)) == "state"
-                    else redact_inspection_value(item, key=str(item_key))
-                )
-                for item_key, item in value.items()
-            }
-        return {
-            item_key: redact_inspection_value(item, key=str(item_key))
+        provider_state = value.get("type") == "provider_state"
+        items = [
+            (
+                _mask_inspection_text(item_key, _PrivateKeyMask())
+                if isinstance(item_key, str)
+                else item_key,
+                "[REDACTED]"
+                if provider_state and _normalize_sensitive_key(str(item_key)) == "state"
+                else redact_inspection_value(item, key=str(item_key)),
+            )
             for item_key, item in value.items()
-        }
+        ]
+        result = dict(items)
+        if len(result) != len(items):
+            return collision_safe_json_object(items, preserve_input_order=True)
+        return result
     if isinstance(value, list | tuple):
-        return [redact_inspection_value(item) for item in value]
+        # Only strings in the same list share a PEM boundary. An incomplete
+        # line in one output must not hide a sibling field or a later record.
+        lines = _PrivateKeyMask()
+        return [_inspect_value(item, lines) for item in value]
     if isinstance(value, str):
         # A tool can return the same answer as both a structured value and JSON
         # text. Apply the same key rules to both, including escaped JSON keys.
@@ -1698,17 +1760,12 @@ def redact_inspection_value(value: Any, *, key: str | None = None) -> Any:
                             safe, ensure_ascii=False, allow_nan=False, separators=(",", ":")
                         )
                         value = value.encode("utf-8", "backslashreplace").decode("utf-8")
+                    # The fields are already masked. A regex over the serialized
+                    # document can swallow the quotes between adjacent fields.
+                    return value
                 except (RecursionError, ValueError):
                     return "[REDACTED]"
-        redacted = _PEM_PRIVATE_KEY_PATTERN.sub("[REDACTED PRIVATE KEY]", value)
-        # Shapes first: an Authorization value is masked whole (scheme and
-        # credential), before the assignment pattern sees only its first word.
-        redacted = mask_credential_shapes(redacted, "[REDACTED]")
-        redacted = _SECRET_ASSIGNMENT_PATTERN.sub(
-            lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]",
-            redacted,
-        )
-        return _POSTGRES_PASSWORD_PATTERN.sub(r"\1***\3", redacted)
+        return _mask_inspection_text(value, pem)
     return value
 
 
