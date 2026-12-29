@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -278,7 +279,7 @@ async def _allocation_process(root: Path, action: str, metadata: dict):
     from cayu.environments import EnvironmentFactoryOperation, EnvironmentFactoryRequest
 
     request = EnvironmentFactoryRequest(
-        session_id="process-session",
+        session_id=f"process-session-{sha256(str(root).encode()).hexdigest()[:12]}",
         agent_name="worker",
         environment_name="coding",
         operation=EnvironmentFactoryOperation.RECONNECT

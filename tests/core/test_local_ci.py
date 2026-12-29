@@ -50,6 +50,7 @@ def test_workflow_routes_canonical_lanes_and_keeps_release_state_tag_only() -> N
         "python3 scripts/run_ci.py --lane specialist",
         "python3 scripts/run_ci.py --lane postgres-18",
         "python3 scripts/run_ci.py --lane sqlite-cancellation",
+        "python3 scripts/run_ci.py --lane docker-coding",
         "python3 scripts/run_ci.py --lane package",
         "python3 scripts/run_ci.py --lane dashboard",
         "python3 scripts/run_ci.py --lane generated-project",
@@ -659,7 +660,7 @@ def test_proof_distinguishes_publication_policy_and_skipped_commands(
         head_sha="b" * 40,
         merge_base="a" * 40,
         changed_paths=("src/cayu/tasks/base.py",),
-        scope=VerificationScope(True, True, True, True, True),
+        scope=VerificationScope(True, True, True, True, True, True),
         source_untracked=("?? local-proof.md",),
         execution_untracked=("?? generated-output.txt",),
         open_file_limits=(256, 8192),
@@ -783,3 +784,96 @@ def test_pr_gate_keeps_process_regressions_and_release_waits_for_qualification()
 def test_store_mode_default_is_normalized_like_pytest(monkeypatch, value, expected):
     monkeypatch.setenv("CAYU_TEST_STORES", value)
     assert _RUNNER["_parse_args"]([]).stores == expected
+
+
+def test_docker_coding_lane_builds_pinned_image_and_requires_live_containers() -> None:
+    runner = _dry_runner()
+    _RUNNER["_run_docker_coding"](runner)
+
+    dockerfile = _ROOT / "scripts" / "docker-coding-test.Dockerfile"
+    assert dockerfile.is_file()
+    dockerfile_text = dockerfile.read_text(encoding="utf-8")
+    assert "FROM python:3.13-slim-bookworm@sha256:" in dockerfile_text
+    assert "git" in dockerfile_text
+    assert "uv==" in dockerfile_text
+
+    commands = [item.command for item in runner.evidence]
+    assert any(
+        "docker build --file scripts/docker-coding-test.Dockerfile "
+        "--tag cayu-docker-coding-test:local scripts" in cmd
+        for cmd in commands
+    )
+    parallel_cmd, fanout_cmd = commands[-2], commands[-1]
+    assert "CAYU_DOCKER_CODING_IMAGE=cayu-docker-coding-test:local" in parallel_cmd
+    assert "CAYU_REQUIRE_DOCKER_CODING=1" in parallel_cmd
+    assert (
+        f"-n {runner.test_workers} --dist worksteal -m process "
+        "-k 'not test_100_real_docker_environments_share_one_immutable_input'"
+    ) in parallel_cmd
+    for path in (
+        "tests/environments/test_docker_abandoned_session_live.py",
+        "tests/environments/test_docker_allocation_lifetime_live.py",
+        "tests/environments/test_docker_binding_rejection_live.py",
+        "tests/environments/test_docker_coding_cleanup_live.py",
+        "tests/environments/test_docker_coding_live.py",
+        "tests/environments/test_docker_coding_workspace_setup_live.py",
+        "tests/environments/test_docker_finalization_scope_live.py",
+        "tests/environments/test_docker_fork_live.py",
+        "tests/environments/test_docker_late_copy_back.py",
+        "tests/environments/test_docker_orphan_cleanup_live.py",
+        "tests/environments/test_terminal_disposal_retirement_live.py",
+        "tests/evals/test_workflow_eval_target_docker_live.py",
+    ):
+        assert path in parallel_cmd
+    assert "CAYU_DOCKER_CODING_IMAGE=cayu-docker-coding-test:local" in fanout_cmd
+    assert "CAYU_REQUIRE_DOCKER_CODING=1" in fanout_cmd
+    assert (
+        "-n 0 tests/environments/test_docker_coding_live.py::"
+        "test_100_real_docker_environments_share_one_immutable_input"
+    ) in fanout_cmd
+
+    labeled = _dry_runner()
+    _RUNNER["_run_docker_coding"](
+        labeled,
+        image="cayu-docker-coding-test:42-1",
+        label="cayu.docker_coding_run=42-1",
+    )
+    assert any(
+        "docker build --file scripts/docker-coding-test.Dockerfile "
+        "--tag cayu-docker-coding-test:42-1 --label cayu.docker_coding_run=42-1 scripts" in cmd
+        for cmd in (item.command for item in labeled.evidence)
+    )
+    with pytest.raises(ValueError, match="KEY=VALUE"):
+        _RUNNER["_run_docker_coding"](_dry_runner(), label="missing-value")
+
+    parsed = _RUNNER["_parse_args"](
+        [
+            "--lane",
+            "docker-coding",
+            "--docker-coding-image",
+            "cayu-docker-coding-test:42-1",
+            "--docker-coding-label",
+            "cayu.docker_coding_run=42-1",
+        ]
+    )
+    assert parsed.lane == "docker-coding"
+    assert parsed.docker_coding_image == "cayu-docker-coding-test:42-1"
+    assert parsed.docker_coding_label == "cayu.docker_coding_run=42-1"
+
+
+def test_docker_coding_lane_covers_every_docker_coding_image_test_module() -> None:
+    excluded = {
+        # Runs in package and nightly verification against the generated scaffold image.
+        "tests/cli/test_scaffold_docker_live.py",
+        "tests/core/test_local_ci.py",
+    }
+    discovered = {
+        path.relative_to(_ROOT).as_posix()
+        for path in (_ROOT / "tests").rglob("*.py")
+        if path.relative_to(_ROOT).as_posix() not in excluded
+        and any(
+            token in path.read_text(encoding="utf-8")
+            for token in ("CAYU_DOCKER_CODING_IMAGE", "_configuration_or_skip")
+        )
+    }
+    assert discovered == set(_RUNNER["_DOCKER_CODING_TESTS"])

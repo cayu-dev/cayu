@@ -7,6 +7,7 @@ import subprocess
 import time
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from tests.docker_toolchain import docker_toolchain_profile
@@ -86,7 +87,9 @@ def test_real_docker_revision_observation_uses_one_guest_operation(tmp_path: Pat
         docker_path=docker_path,
     )
     request = EnvironmentFactoryRequest(
-        session_id="bulk-revision-test", agent_name="coding-agent", environment_name="coding"
+        session_id=f"bulk-revision-test-{uuid4().hex[:12]}",
+        agent_name="coding-agent",
+        environment_name="coding",
     )
 
     async def run() -> None:
@@ -146,7 +149,7 @@ def test_real_docker_coding_round_trip_is_bounded_and_excludes_host_git(
         docker_path=docker_path,
     )
     request = EnvironmentFactoryRequest(
-        session_id="live-docker-coding",
+        session_id=f"live-docker-coding-{uuid4().hex[:12]}",
         agent_name="coding-agent",
         environment_name="coding",
         execution_requirements=ExecutionRequirements.trusted(
@@ -279,13 +282,15 @@ def test_100_real_docker_environments_share_one_immutable_input(
         docker_path=docker_path,
     )
 
+    run_id = uuid4().hex[:12]
+
     async def run() -> None:
         results: list[EnvironmentFactoryResult] = []
 
         async def create_one(index: int) -> None:
             result = await factory.create(
                 EnvironmentFactoryRequest(
-                    session_id=f"live-immutable-{index}",
+                    session_id=f"live-immutable-{run_id}-{index}",
                     agent_name="coding-agent",
                     environment_name="coding",
                 )
@@ -355,8 +360,9 @@ def test_real_coding_home_initializes_uv_is_private_and_reconstructs(tmp_path: P
         toolchain_profile=profile,
         docker_path=docker_path,
     )
+    run_id = uuid4().hex[:12]
     request = EnvironmentFactoryRequest(
-        session_id="home-contract",
+        session_id=f"home-contract-{run_id}",
         agent_name="agent",
         environment_name="coding",
     )
@@ -392,7 +398,9 @@ assert (pathlib.Path(os.environ['UV_CACHE_DIR']) / 'CACHEDIR.TAG').is_file()
         try:
             result = await runner.exec(ExecCommand.process("python3", "-c", probe))
             assert result.exit_code == 0, result.stderr
-            second = await factory.create(replace(request, session_id="home-other-candidate"))
+            second = await factory.create(
+                replace(request, session_id=f"home-other-candidate-{run_id}")
+            )
             assert second.environment.runner is not None
             result = await second.environment.runner.exec(
                 ExecCommand.process("python3", "-c", probe)
@@ -485,7 +493,7 @@ def test_real_docker_ignored_scratch_obeys_copy_back_policy(
         docker_path=docker_path,
     )
     request = EnvironmentFactoryRequest(
-        session_id="ignored-scratch-policy",
+        session_id=f"ignored-scratch-policy-{uuid4().hex[:12]}",
         agent_name="agent",
         environment_name="coding",
     )
@@ -597,7 +605,7 @@ def test_real_docker_reallocate_after_confirmed_disposal(
 
     async def run() -> None:
         request = EnvironmentFactoryRequest(
-            session_id=f"recreation-{tmp_path.name}",
+            session_id=f"recreation-{uuid4().hex[:12]}",
             agent_name="worker",
             environment_name="coding",
         )

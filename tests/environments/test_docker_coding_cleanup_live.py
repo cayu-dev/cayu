@@ -112,7 +112,9 @@ def test_terminal_docker_cleanup_drain_matches_exact_physical_census(
             binding = result.environment.binding
             assert isinstance(binding, DockerCodingWorkspaceBinding)
             binding.sync_back = (
-                "always" if mode in ("ignored_failure", "copyback_failure", "timeout") else "never"
+                "always"
+                if mode in ("close_failure", "ignored_failure", "copyback_failure", "timeout")
+                else "never"
             )
             results.append(result)
             inspection = json.loads(
@@ -268,7 +270,10 @@ def test_terminal_docker_cleanup_drain_matches_exact_physical_census(
                     assert failure.payload["workspace_output_committed"] is (
                         mode == "close_failure"
                     ), dict(failure.payload)
-                assert await app.drain_environment_cleanups(timeout_s=0.2) is False
+                # Save-failure modes return False as soon as their single save retry fails;
+                # give real Docker exec enough time to settle before changing sync_back.
+                probe_timeout_s = 30 if mode in ("ignored_failure", "copyback_failure") else 0.2
+                assert await app.drain_environment_cleanups(timeout_s=probe_timeout_s) is False
                 assert exists(container_id)
                 checkpoint = await store.load_checkpoint(session_id)
                 assert checkpoint is not None
@@ -294,9 +299,9 @@ def test_terminal_docker_cleanup_drain_matches_exact_physical_census(
                     (event.type, event.payload) for event in events
                 ]
                 assert "environment.binding.finalize_failed" not in event_types
-            assert await app.drain_environment_cleanups(timeout_s=3) is True
+            assert await app.drain_environment_cleanups(timeout_s=30) is True
             assert not exists(container_id)
-            assert await app.drain_environment_cleanups(timeout_s=3) is True
+            assert await app.drain_environment_cleanups(timeout_s=30) is True
             expected = b"external source edit" if mode == "copyback_failure" else b"value = 1\n"
             assert (source / "code.py").read_bytes() == expected
             if sibling is not None:
@@ -320,7 +325,7 @@ def test_terminal_docker_cleanup_drain_matches_exact_physical_census(
             if sibling is not None:
                 assert sibling.release is not None
                 await sibling.release(EnvironmentFactoryReleaseAction.DISCARD)
-            await app.drain_environment_cleanups(timeout_s=3)
+            await app.drain_environment_cleanups(timeout_s=30)
             await store.close()
 
     asyncio.run(run())
@@ -498,7 +503,7 @@ asyncio.run(run())
         env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src") + os.pathsep + str(Path.cwd())},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
     )
     assert result.returncode == 73, result.stderr
     container_id = json.loads((tmp_path / "allocation.json").read_text())["container_id"]
@@ -538,7 +543,7 @@ asyncio.run(run())
             assert recovery.actions == (
                 IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,
             )
-            assert await app.drain_environment_cleanups(timeout_s=3) is True
+            assert await app.drain_environment_cleanups(timeout_s=30) is True
             checkpoint = await store.load_checkpoint("crashed-cleanup")
             assert checkpoint is not None
             assert "pending_completion_finalization" not in checkpoint
@@ -562,7 +567,7 @@ asyncio.run(run())
                 IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION
                 not in repeated.actions
             )
-            assert await app.drain_environment_cleanups(timeout_s=3) is True
+            assert await app.drain_environment_cleanups(timeout_s=30) is True
         finally:
             for result in results:
                 assert result.release is not None

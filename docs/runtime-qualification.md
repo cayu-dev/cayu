@@ -175,6 +175,20 @@ It verifies the three recreation controls, model-step interrupted handoff and
 continuation without a duplicate effect, concurrent fresh-process reconstruction,
 exact container disposal, and immutable reference counts.
 
+To build the minimal digest-pinned test image (Python, Git, and `uv`) used by CI's
+`docker-coding` lane locally:
+
+```sh
+docker build \
+  --file "$RUN/checkout/scripts/docker-coding-test.Dockerfile" \
+  --tag cayu-docker-coding-test:local \
+  "$RUN/checkout/scripts"
+```
+
+Pass `CAYU_DOCKER_CODING_IMAGE=cayu-docker-coding-test:local` and
+`CAYU_REQUIRE_DOCKER_CODING=1` (or run `python3 scripts/run_ci.py --lane docker-coding`
+from a checkout) to fail loudly instead of skipping when the image or daemon is missing.
+
 The explicit stress profile adds 100 concurrent durable sessions/task workers,
 100 concurrent environment operations, a single 100-call model-authored round,
 and 200 empty workers:

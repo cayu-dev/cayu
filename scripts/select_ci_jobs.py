@@ -101,6 +101,33 @@ _GENERATED_PROJECT_EXACT_PATHS = {
     "src/cayu/cli/dev_postgres.py",
     "tests/fixtures/b2b_tree.json",
 }
+_DOCKER_CODING_PREFIXES = (
+    "src/cayu/environments/",
+    "src/cayu/evals/",
+    "src/cayu/runners/",
+    "src/cayu/runtime/",
+    "src/cayu/sessions/",
+    "src/cayu/storage/",
+    "src/cayu/workflows/",
+    "src/cayu/workspaces/",
+    "tests/environments/",
+    "tests/runners/",
+)
+_DOCKER_CODING_EXACT_PATHS = {
+    "scripts/docker-coding-test.Dockerfile",
+    "src/cayu/_application_environment_maintenance.py",
+    "src/cayu/_application_environment_registry.py",
+    "src/cayu/_application_session_abandonment.py",
+    "src/cayu/_coding_product_authority.py",
+    "src/cayu/_filesystem_lock.py",
+    "src/cayu/_workspace_mutation.py",
+    "src/cayu/applications.py",
+    "src/cayu/immutable_inputs.py",
+    "tests/core/late_copy_back_support.py",
+    "tests/core/test_late_copy_back.py",
+    "tests/docker_toolchain.py",
+    "tests/evals/test_workflow_eval_target_docker_live.py",
+}
 _RELEASE_EXACT_PATHS = {
     ".gitattributes",
     "LICENSE",
@@ -148,6 +175,7 @@ class VerificationScope:
     sqlite_cancellation: bool
     fault_injection: bool
     generated_projects: bool
+    docker_coding: bool
 
     def render_github_outputs(self) -> str:
         return "\n".join(
@@ -157,6 +185,7 @@ class VerificationScope:
                 f"sqlite_cancellation={str(self.sqlite_cancellation).lower()}",
                 f"fault_injection={str(self.fault_injection).lower()}",
                 f"generated_projects={str(self.generated_projects).lower()}",
+                f"docker_coding={str(self.docker_coding).lower()}",
             )
         )
 
@@ -180,6 +209,9 @@ def select_pull_request_jobs(changed_paths: Iterable[str]) -> VerificationScope:
         generated_projects=scope_definition_changed
         or dependency_changed
         or any(_affects_generated_projects(path) for path in paths),
+        docker_coding=scope_definition_changed
+        or dependency_changed
+        or any(_affects_docker_coding(path) for path in paths),
     )
 
 
@@ -203,6 +235,14 @@ def _affects_fault_injection(path: str) -> bool:
 
 def _affects_generated_projects(path: str) -> bool:
     return path in _GENERATED_PROJECT_EXACT_PATHS or path.startswith(_GENERATED_PROJECT_PREFIXES)
+
+
+def _affects_docker_coding(path: str) -> bool:
+    return (
+        path in _PUBLIC_EXPORT_PATHS
+        or path in _DOCKER_CODING_EXACT_PATHS
+        or path.startswith(_DOCKER_CODING_PREFIXES)
+    )
 
 
 def _affects_dashboard(path: str) -> bool:

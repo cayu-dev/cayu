@@ -39,6 +39,7 @@ jobs:
       sqlite_cancellation: ${{ steps.scope.outputs.sqlite_cancellation }}
       fault_injection: ${{ steps.scope.outputs.fault_injection }}
       generated_projects: ${{ steps.scope.outputs.generated_projects }}
+      docker_coding: ${{ steps.scope.outputs.docker_coding }}
     steps:
       - name: Check out the compared history
         if: github.event_name == 'pull_request'
@@ -64,6 +65,7 @@ jobs:
               echo "sqlite_cancellation=true"
               echo "fault_injection=true"
               echo "generated_projects=true"
+              echo "docker_coding=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -127,6 +129,32 @@ jobs:
       - run: >-
           python3 scripts/run_ci.py --lane fault-injection
           ${{ (github.event_name != 'pull_request' || needs.verification-scope.outputs.release_candidate == 'true') && '--exhaustive-fault-injection' || '' }}
+
+  docker-coding:
+    name: Docker coding live tests
+    needs: verification-scope
+    if: needs.verification-scope.outputs.docker_coding == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Run real-container Docker coding tests
+        env:
+          # Keep private lock directories separate from other runner users on the host.
+          TMPDIR: ${{ runner.temp }}
+        run: >-
+          python3 scripts/run_ci.py --lane docker-coding
+          --docker-coding-image "cayu-docker-coding-test:${{ github.run_id }}-${{ github.run_attempt }}"
+          --docker-coding-label "cayu.docker_coding_run=${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Remove test Docker containers and image
+        if: always()
+        run: |
+          ids="$(docker ps -aq --filter "label=cayu.docker_coding_run=${{ github.run_id }}-${{ github.run_attempt }}" 2>/dev/null || true)"
+          if [ -n "$ids" ]; then
+            docker rm -f $ids 2>/dev/null || true
+          fi
+          docker image rm -f "cayu-docker-coding-test:${{ github.run_id }}-${{ github.run_attempt }}" 2>/dev/null || true
 
   # The archives are on the release contracts' critical path, so they build
   # beside the verification scope instead of after it; the contracts that
@@ -330,7 +358,7 @@ jobs:
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
       vars.PYPI_PUBLISH_ENABLED == 'true'
-    needs: [static, python-tests, sqlite-cancellation, fault-injection, package-build, package, dashboard, generated-projects, release-qualification]
+    needs: [static, python-tests, sqlite-cancellation, fault-injection, docker-coding, package-build, package, dashboard, generated-projects, release-qualification]
     runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
     timeout-minutes: 10
     environment:

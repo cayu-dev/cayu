@@ -131,8 +131,10 @@ def test_concurrent_workflow_eval_trials_use_isolated_docker_resources_and_remov
 
     async def factory(invocation):
         app = _app()
+        trial_source = source_root / invocation.workflow_run_id
+        trial_source.mkdir(parents=True, exist_ok=True)
         created = await DockerCodingEnvironmentFactory(
-            source_workspace=LocalWorkspace(source_root),
+            source_workspace=LocalWorkspace(trial_source),
             toolchain_profile=docker_toolchain_profile(
                 image_identity=DockerImageIdentity(reference=image, content_digest=image_id),
                 platform_architecture=subprocess.check_output(
@@ -149,17 +151,38 @@ def test_concurrent_workflow_eval_trials_use_isolated_docker_resources_and_remov
             )
         )
         runner = created.environment.runner
-        workspace = created.environment.workspace
-        if not isinstance(runner, DockerRunner) or runner.container_id is None or workspace is None:
+        binding = created.environment.binding
+        if not isinstance(runner, DockerRunner) or runner.container_id is None or binding is None:
             raise RuntimeError("Docker workflow target allocation was incomplete.")
         release = created.release
         if release is None:
             raise RuntimeError("Docker workflow target allocation was not releasable.")
+        bound = None
+        try:
+            bound = await binding.bind(
+                created.environment.workspace,
+                runner,
+                session_id=invocation.workflow_run_id,
+                agent_name="entry",
+                environment_name="coding",
+            )
+            if bound.workspace is None:
+                raise RuntimeError("Docker workflow target workspace binding was incomplete.")
+        except BaseException:
+            try:
+                if bound is not None:
+                    binding.abandon(bound)
+            finally:
+                await release(EnvironmentFactoryReleaseAction.DISCARD)
+            raise
         container_ids.append(runner.container_id)
-        workspace_ids.append(workspace.id)
+        workspace_ids.append(bound.workspace.id)
 
         async def close() -> None:
-            await release(EnvironmentFactoryReleaseAction.DISCARD)
+            try:
+                binding.abandon(bound)
+            finally:
+                await release(EnvironmentFactoryReleaseAction.DISCARD)
 
         return WorkflowEvalExecution(
             app=app,

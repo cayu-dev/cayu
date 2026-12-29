@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from tests.docker_toolchain import docker_toolchain_profile
@@ -63,7 +64,7 @@ def test_real_docker_setup_commands_amend_the_baseline(tmp_path: Path) -> None:
     (tmp_path / "candidate.patch").write_text(_CANDIDATE_PATCH, encoding="utf-8")
     factory = _factory(tmp_path, workspace_setup_commands=_UNPATCHED_BASELINE)
     request = EnvironmentFactoryRequest(
-        session_id="live-docker-setup",
+        session_id=f"live-docker-setup-{uuid4().hex[:12]}",
         agent_name="coding-agent",
         environment_name="coding",
         execution_requirements=ExecutionRequirements.trusted(

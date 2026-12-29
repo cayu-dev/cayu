@@ -66,6 +66,7 @@ def test_release_jobs_pin_every_external_action_to_immutable_commit() -> None:
             "python-tests",
             "sqlite-cancellation",
             "fault-injection",
+            "docker-coding",
             "package-build",
             "package",
             "release-qualification",
@@ -92,6 +93,7 @@ def test_pull_requests_and_manual_runs_keep_selected_high_value_gates() -> None:
         "python-tests",
         "sqlite-cancellation",
         "fault-injection",
+        "docker-coding",
         "package-build",
         "package",
         "release-qualification",
@@ -115,6 +117,7 @@ def test_pull_requests_and_manual_runs_keep_selected_high_value_gates() -> None:
         "sqlite_cancellation",
         "fault_injection",
         "generated_projects",
+        "docker_coding",
     ):
         assert f'echo "{output}=true"' in scope
         assert f"{output}: ${{{{ steps.scope.outputs.{output} }}}}" in scope
@@ -364,8 +367,8 @@ def test_release_workflow_gates_publish_and_reuses_validated_artifact() -> None:
     assert "startsWith(github.ref, 'refs/tags/v')" in publish
     assert "vars.PYPI_PUBLISH_ENABLED == 'true'" in publish
     assert (
-        "needs: [static, python-tests, sqlite-cancellation, fault-injection, package-build, "
-        "package, dashboard, generated-projects, release-qualification]" in publish
+        "needs: [static, python-tests, sqlite-cancellation, fault-injection, docker-coding, "
+        "package-build, package, dashboard, generated-projects, release-qualification]" in publish
     )
     assert (
         "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in github_release
@@ -434,6 +437,7 @@ def test_selected_high_value_jobs_preserve_premerge_and_manual_contracts() -> No
     package_manifest = _PACKAGE_MANIFEST.read_text()
     sqlite = _job_block(workflow, "sqlite-cancellation")
     fault_injection = _job_block(workflow, "fault-injection")
+    docker_coding = _job_block(workflow, "docker-coding")
     package = _job_block(workflow, "package-build")
     dashboard = _job_block(workflow, "dashboard")
 
@@ -442,6 +446,19 @@ def test_selected_high_value_jobs_preserve_premerge_and_manual_contracts() -> No
     assert "needs: verification-scope" in fault_injection
     assert "needs.verification-scope.outputs.fault_injection == 'true'" in fault_injection
     assert "scripts/run_ci.py --lane fault-injection" in fault_injection
+    assert "needs: verification-scope" in docker_coding
+    assert "needs.verification-scope.outputs.docker_coding == 'true'" in docker_coding
+    assert "vars.CI_RUNNER_GENERAL" in docker_coding
+    assert "timeout-minutes: 30" in docker_coding
+    assert "scripts/run_ci.py --lane docker-coding" in docker_coding
+    assert "--docker-coding-image" in docker_coding
+    run_label = "cayu.docker_coding_run=${{ github.run_id }}-${{ github.run_attempt }}"
+    assert f'--docker-coding-label "{run_label}"' in docker_coding
+    cleanup = docker_coding.split("if: always()", 1)[1]
+    assert f'docker ps -aq --filter "label={run_label}"' in cleanup
+    assert "docker rm -f" in cleanup
+    assert "docker image rm -f" in cleanup
+    assert cleanup.index("docker rm -f") < cleanup.index("docker image rm -f")
     # Pull requests run the sample; every other event and release PRs every point.
     assert (
         "(github.event_name != 'pull_request' || "
@@ -543,7 +560,7 @@ def test_draft_prs_skip_every_independent_worker_before_allocation() -> None:
         assert draft_guard in block
         start = block.index("runs-on:") if "runs-on:" in block else block.index("uses:")
         assert block.index(draft_guard) < start
-    for name in ("sqlite-cancellation", "fault-injection", "dashboard"):
+    for name in ("sqlite-cancellation", "fault-injection", "docker-coding", "dashboard"):
         assert "needs: verification-scope" in _job_block(workflow, name)
     assert "needs: [verification-scope, package-build]" in _job_block(workflow, "package")
 
@@ -603,7 +620,7 @@ def test_private_release_prs_force_validation_without_enabling_publication(tmp_p
     scripts.mkdir()
     (scripts / "select_ci_jobs.py").write_text(
         'print("dashboard=false\\nrelease_artifacts=false\\nsqlite_cancellation=false'
-        '\\nfault_injection=false\\ngenerated_projects=false")\n'
+        '\\nfault_injection=false\\ngenerated_projects=false\\ndocker_coding=false")\n'
     )
     for event, candidate, forced in (
         ("pull_request", "true", True),
@@ -632,6 +649,7 @@ def test_private_release_prs_force_validation_without_enabling_publication(tmp_p
             "sqlite_cancellation": str(forced).lower(),
             "fault_injection": str(forced).lower(),
             "generated_projects": str(forced).lower(),
+            "docker_coding": str(forced).lower(),
         }
     tests = _job_block(workflow, "python-tests")
     assert "needs: verification-scope" in tests

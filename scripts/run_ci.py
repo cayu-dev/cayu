@@ -127,6 +127,7 @@ class VerificationScope:
     sqlite_cancellation: bool
     fault_injection: bool
     generated_projects: bool
+    docker_coding: bool
 
 
 _PACKAGE_VERIFICATION_GROUPS = (
@@ -415,6 +416,7 @@ def _resolve_scope(root: Path, base_sha: str, head_sha: str) -> VerificationScop
         "sqlite_cancellation",
         "fault_injection",
         "generated_projects",
+        "docker_coding",
     }
     if values.keys() != expected:
         raise RuntimeError(f"unexpected CI scope keys: {sorted(values)}")
@@ -940,6 +942,97 @@ _FAULT_INJECTION_SAMPLE_MARKER = "fault_injection and not fault_injection_exhaus
 _FAULT_INJECTION_EXHAUSTIVE_MARKER = "fault_injection"
 
 
+_DOCKER_CODING_DOCKERFILE = "scripts/docker-coding-test.Dockerfile"
+_DOCKER_CODING_TEST_IMAGE = "cayu-docker-coding-test:local"
+_DOCKER_CODING_FANOUT_TEST = (
+    "tests/environments/test_docker_coding_live.py::"
+    "test_100_real_docker_environments_share_one_immutable_input"
+)
+_DOCKER_CODING_TESTS = (
+    "tests/environments/test_docker_abandoned_session_live.py",
+    "tests/environments/test_docker_allocation_lifetime_live.py",
+    "tests/environments/test_docker_binding_rejection_live.py",
+    "tests/environments/test_docker_coding_cleanup_live.py",
+    "tests/environments/test_docker_coding_live.py",
+    "tests/environments/test_docker_coding_workspace_setup_live.py",
+    "tests/environments/test_docker_finalization_scope_live.py",
+    "tests/environments/test_docker_fork_live.py",
+    "tests/environments/test_docker_late_copy_back.py",
+    "tests/environments/test_docker_orphan_cleanup_live.py",
+    "tests/environments/test_terminal_disposal_retirement_live.py",
+    "tests/evals/test_workflow_eval_target_docker_live.py",
+)
+
+
+def _run_docker_coding(
+    runner: LocalCiRunner,
+    *,
+    image: str = _DOCKER_CODING_TEST_IMAGE,
+    label: str | None = None,
+) -> None:
+    if label is not None:
+        key, sep, _value = label.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"--docker-coding-label must be KEY=VALUE: {label!r}")
+    _run_docker_prerequisite(runner)
+    _sync_python_test_environment(runner, browser=False)
+    build_command: list[str] = [
+        "docker",
+        "build",
+        "--file",
+        _DOCKER_CODING_DOCKERFILE,
+        "--tag",
+        image,
+    ]
+    if label is not None:
+        build_command.extend(("--label", label))
+    build_command.append("scripts")
+    runner.run(
+        "Build pinned Docker coding test image",
+        tuple(build_command),
+    )
+    docker_env = {
+        "CAYU_DOCKER_CODING_IMAGE": image,
+        "CAYU_REQUIRE_DOCKER_CODING": "1",
+    }
+    runner.run(
+        "Real-container Docker coding tests",
+        (
+            "uv",
+            "run",
+            "--no-sync",
+            "pytest",
+            "-q",
+            "-n",
+            str(runner.test_workers),
+            "--dist",
+            "worksteal",
+            "-m",
+            "process",
+            "-k",
+            "not test_100_real_docker_environments_share_one_immutable_input",
+            *_DOCKER_CODING_TESTS,
+        ),
+        env=docker_env,
+    )
+    # Run the 100-container fan-out test alone so it cannot starve concurrent
+    # workers' Docker timeouts.
+    runner.run(
+        "Real-container Docker coding 100-container fan-out",
+        (
+            "uv",
+            "run",
+            "--no-sync",
+            "pytest",
+            "-q",
+            "-n",
+            "0",
+            _DOCKER_CODING_FANOUT_TEST,
+        ),
+        env=docker_env,
+    )
+
+
 def _run_fault_injection(runner: LocalCiRunner, *, exhaustive: bool) -> None:
     _sync_python_test_environment(runner, browser=False)
     runner.run(
@@ -1247,6 +1340,7 @@ def _write_proof(
         f"- `sqlite_cancellation={str(scope.sqlite_cancellation).lower()}`",
         f"- `fault_injection={str(scope.fault_injection).lower()}`",
         f"- `generated_projects={str(scope.generated_projects).lower()}`",
+        f"- `docker_coding={str(scope.docker_coding).lower()}`",
         f"- `fault_injection_points={'every' if exhaustive_fault_injection else 'sample'}`",
         f"- `publishing={str(publishing).lower()}`",
         "",
@@ -1309,6 +1403,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "postgres-18",
             "sqlite-cancellation",
             "fault-injection",
+            "docker-coding",
             "dashboard",
             "generated-project",
             "package",
@@ -1328,6 +1423,19 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--generated-project",
         help="generated-project lane: the case (scripts/check_generated_project.py --list)",
+    )
+    parser.add_argument(
+        "--docker-coding-image",
+        default=_DOCKER_CODING_TEST_IMAGE,
+        help=(
+            "docker-coding lane: image tag to build and test "
+            f"(default: {_DOCKER_CODING_TEST_IMAGE})"
+        ),
+    )
+    parser.add_argument(
+        "--docker-coding-label",
+        default=None,
+        help="docker-coding lane: optional KEY=VALUE label applied to the built image",
     )
     parser.add_argument("--package-group", choices=_PACKAGE_GROUPS)
     parser.add_argument("--package-artifacts", type=Path)
@@ -1477,6 +1585,12 @@ def _run_ci_lane(args: argparse.Namespace) -> int:
             _run_sqlite_cancellation_version(runner, args.python_version)
         elif args.lane == "fault-injection":
             _run_fault_injection(runner, exhaustive=args.exhaustive_fault_injection)
+        elif args.lane == "docker-coding":
+            _run_docker_coding(
+                runner,
+                image=args.docker_coding_image,
+                label=args.docker_coding_label,
+            )
         elif args.lane == "dashboard":
             _run_dashboard(runner)
         elif args.lane == "generated-project":
@@ -1543,13 +1657,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             if initial_execution_untracked:
                 raise RuntimeError("isolated CI worktree unexpectedly contains untracked paths")
             scope = (
-                VerificationScope(True, True, True, True, True)
+                VerificationScope(True, True, True, True, True, True)
                 if args.all
                 else _resolve_scope(execution_root, base_sha, head_sha)
             )
-            # A release runs every fault-injection point, as tag CI does.
+            # A release runs every fault-injection point and the live Docker coding lane, as tag CI does.
             if args.publishing:
-                scope = replace(scope, release_artifacts=True, fault_injection=True)
+                scope = replace(
+                    scope, release_artifacts=True, fault_injection=True, docker_coding=True
+                )
             exhaustive_fault_injection = args.exhaustive_fault_injection or args.publishing
 
             print(f"Repository: {source_root}")
@@ -1563,6 +1679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"sqlite_cancellation={scope.sqlite_cancellation} "
                 f"fault_injection={scope.fault_injection} "
                 f"generated_projects={scope.generated_projects} "
+                f"docker_coding={scope.docker_coding} "
                 f"fault_injection_points={'every' if exhaustive_fault_injection else 'sample'} "
                 f"publishing={args.publishing} jobs={args.jobs}"
             )
@@ -1594,6 +1711,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         _run_sqlite_cancellation(runner)
                     if scope.fault_injection:
                         _run_fault_injection(runner, exhaustive=exhaustive_fault_injection)
+                    if scope.docker_coding:
+                        _run_docker_coding(runner)
                     if scope.dashboard:
                         _run_dashboard(runner)
                     if scope.generated_projects:
