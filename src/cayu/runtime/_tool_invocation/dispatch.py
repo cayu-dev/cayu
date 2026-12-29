@@ -245,11 +245,22 @@ class ToolInvocationDispatch:
             if child_wait is not None:
                 if self._settle_workspace is not None:
                     await self._settle_workspace()
+                from cayu.runtime._tool_round_recovery import (
+                    assistant_publication_snapshot_transform,
+                )
+
+                snapshot = self._secret_scope.seal_for_publication()
                 await retain_foreground_child_wait(
                     self._session_store,
                     parent=session,
                     effect=self.effect,
                     wait=child_wait,
+                    seal_projection=assistant_publication_snapshot_transform(
+                        tool_round_identity=tool_round_identity,
+                        tool_call_id=effective_tool_call.id,
+                        redactor=snapshot.redactor,
+                        unsafe_output=snapshot.secret_scope_incomplete,
+                    ),
                 )
                 raise ForegroundChildActionRequired(child_wait)
             return await project_current_foreground_child_result(

@@ -6,6 +6,7 @@ Runtime owners authenticate both ends before installing or consuming a wait.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from cayu._validation import (
@@ -101,6 +102,7 @@ async def retain_foreground_child_wait(
     parent: Session,
     effect: ToolEffectRecord,
     wait: foreground_checkpoint.ForegroundChildWait,
+    seal_projection: Callable[[Session, dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> None:
     """Retain the same wait under either live execution or owned recovery.
 
@@ -157,8 +159,13 @@ async def retain_foreground_child_wait(
         or profile.profile.fingerprint != effect.intent.execution_profile_fingerprint
     ):
         raise RuntimeError("Foreground wait has no matching original invocation profile.")
+    # The original call alone can attest what its environment resolved.
+    # Publish that projection in the same mutation that hands the call to recovery.
+    projected = source if seal_projection is None else seal_projection(parent, source)
+    if projected is None:
+        raise RuntimeError("Foreground wait lost its assistant publication checkpoint.")
     target = {
-        **source,
+        **projected,
         foreground_checkpoint.FOREGROUND_CHILD_WAIT_KEY: wait.model_dump(mode="json"),
     }
     target.pop(foreground_checkpoint.FOREGROUND_CHILD_TERMINAL_KEY, None)

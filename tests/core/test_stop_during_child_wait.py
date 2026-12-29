@@ -853,7 +853,19 @@ def test_a_round_whose_message_cannot_be_published_is_archived(
                 default=True,
             )
         try:
-            wait = await _wait_on_child(app, store, gate=gate)
+            # Reconstruct a wait whose original owner left before it could seal
+            # its scope. Recovery cannot supply the missing proof on its behalf.
+            from cayu.runtime import _foreground_child_wait as waits
+
+            retain = waits.retain_foreground_child_wait
+
+            async def without_projection(*args, **kwargs):
+                kwargs.pop("seal_projection", None)
+                await retain(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(waits, "retain_foreground_child_wait", without_projection)
+                wait = await _wait_on_child(app, store, gate=gate)
             if gate == "ordinary":
                 held = [Message.text("user", "held message")]
                 await _collect(app.resume(ResumeRequest(session_id="parent", messages=held)))
@@ -1211,6 +1223,41 @@ def test_a_subagent_left_by_a_stop_sleeps_whatever_its_parent_does_since(
             await _answer(app, wait["child_session_id"], wait["child_action_id"])
             assert "pending_wake" in await store.load_checkpoint(wait["child_session_id"])
             assert await _parent(store) == waiting
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("gate", _GATES)
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_live_wait_seals_its_parent_projection_before_resuming(stores, backend, gate):
+    async def scenario():
+        store, _ = stores
+        provider = _Provider(
+            [
+                _first(gate),
+                _calls(_CHILD_ASKS),
+                _says("child finished"),
+                _says("parent continued"),
+                _says("next turn"),
+            ]
+        )
+        app = _parent_app(store, provider, gate=gate)
+        app.register_environment_factory(
+            EnvironmentSpec(name="place", execution_profile_identity=_identity("place")),
+            IdentityConfiguredEnvironmentFactory(_identity("place-factory")),
+            default=True,
+        )
+        try:
+            wait = await _wait_on_child(app, store, gate=gate)
+            await _answer(app, wait["child_session_id"], wait["child_action_id"])
+            parent = await _parent(store)
+            assert parent["status"] is SessionStatus.COMPLETED
+            assert parent["round"] <= {"foreground_parent_continuation"}
+            assert not parent["pending_actions"] and parent["held"] is None
+            assert "spawn" in _results(parent["transcript"])
+            assert (await _resume(app))[-1].type is EventType.SESSION_COMPLETED
         finally:
             await app.aclose()
 
