@@ -540,6 +540,10 @@ async def prepare_eval_execution_profile(
         undeclared_execution_identity_components(
             registered_agent=prepared.registered_agent,
             registered_provider=prepared.registered_provider,
+            registered_environment=prepared.registered_environment,
+            runtime_hooks=target.app._runtime_hooks,
+            loop_policies=target.app._loop_policies,
+            loop_policy_identities=target.app._loop_policy_execution_profile_identities,
             runtime_version=prepared.session_identity.runtime_version,
             process_identity=target.app._execution_profile_process_identity,
             redactor=target.app._secret_redactor,

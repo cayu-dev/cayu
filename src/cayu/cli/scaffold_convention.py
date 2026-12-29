@@ -1508,14 +1508,10 @@ from cayu.storage import KnowledgeAccessScope, KnowledgeStore
 from configuration.settings import configured_data_volume
 
 _PROJECT_ROOT = Path(__file__).parents[1]
-_LOCAL_ENVIRONMENT_IDENTITY = (
-    ExecutionProfileBehaviorIdentity(
-        name="__PROJECT_NAME__.standard.local_environment",
-        behavior_version="1",
-        implementation_version="1",
-    )
-    if __RECOVERY_ENABLED__
-    else None
+_LOCAL_ENVIRONMENT_IDENTITY = ExecutionProfileBehaviorIdentity(
+    name="__PROJECT_NAME__.standard.local_environment",
+    behavior_version="1",
+    implementation_version="1",
 )
 
 

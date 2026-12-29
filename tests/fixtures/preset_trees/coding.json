@@ -21,7 +21,7 @@
     "policies/retries.py": "5ec70191e5c1aaac6fb5acfc2bcd00fbe06f36ec67cc21acc1025c1ae0b29fb4",
     "environments/__init__.py": "3676dc67dc4fa83dd450063c05e37596b4c385faadc01d2751f3d1954e300251",
     "environments/registration.py": "bc05920ef1f2fa84fa09ea5c3ca47e1a1e7944febc52e7c586eaf7337e454985",
-    "environments/local.py": "ec2a2704a69f551b1b3266eb7afae3cc2b5cea225b27b6036436f117d7ea5a9c",
+    "environments/local.py": "5136cdd2b9129980b6058d9420b4faa7057ef0d3bb6bc0b2b1a4d9ea14ce5108",
     "workflows/__init__.py": "3f3de3b5a3cd62ed9ea90398f9790afa4a37a820e4e88a09f0b7f55dc7f5c9aa",
     "operations/__init__.py": "54c0b74868e63506ae70e6b9f9278da2dea0ed146bf1551a4ec451ee719317a0",
     "operations/tasks.py": "00ce2fb463ec32d8968b506e134f73ce3e89fd4a620d299b01174c50699bcb06",

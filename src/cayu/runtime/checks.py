@@ -190,8 +190,19 @@ def check_manifest(
             severity=DiagnosticSeverity.WARNING,
             subject=component,
             path=f"{component}.execution_profile_identity",
-            message=f"{component} has no stable execution identity; eval baselines cannot be compared across agent restarts or deploys.",
-            hint="Declare execution_profile_identity=ExecutionProfileBehaviorIdentity(name=..., behavior_version=..., implementation_version=...) on ToolSpec, or expose the same identity from the provider execution_profile_identity property. Then run and approve a new baseline.",
+            message=(
+                f"{component} has no stable execution identity; its sessions cannot continue in "
+                "another process (resume, approval, and recovery fail after a restart), and eval "
+                "baselines cannot be compared across agent restarts or deploys."
+            ),
+            hint=(
+                "Declare execution_profile_identity=ExecutionProfileBehaviorIdentity("
+                "name=..., behavior_version=..., implementation_version=...) on ToolSpec or "
+                "EnvironmentSpec, or expose the same identity from the component's "
+                "execution_profile_identity property. Existing sessions stored without an "
+                "identity are not retroactively repaired; for evals, run and approve a new "
+                "baseline."
+            ),
             tags=("authoring", "configuration", "deploy"),
             documentation_anchor="cayu guide diagnostics#eval-execution-identity-process-local",
             verification_command="cayu check --json",

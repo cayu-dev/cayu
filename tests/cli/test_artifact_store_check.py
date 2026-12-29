@@ -26,6 +26,7 @@ from cayu import AgentSpec, CayuApp
 from cayu.artifacts import LocalArtifactStore
 from cayu.environments import Environment, EnvironmentSpec
 from cayu.evals import ScriptedModelProvider
+from cayu.runtime import ExecutionProfileBehaviorIdentity
 
 
 def build_app():
@@ -34,7 +35,18 @@ def build_app():
     app.register_agent(AgentSpec(name="agent", model="scripted-model"))
     store = LocalArtifactStore(Path(__file__).parent / "data" / "artifacts", store_id="files")
     app.register_environment(
-        Environment(EnvironmentSpec(name="local"), artifact_store=store), default=True
+        Environment(
+            EnvironmentSpec(
+                name="local",
+                execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                    name="local-env",
+                    behavior_version="1",
+                    implementation_version="1",
+                ),
+            ),
+            artifact_store=store,
+        ),
+        default=True,
     )
     return app
 """

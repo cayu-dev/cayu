@@ -1262,20 +1262,29 @@ run, is charged to it. Measure idle cost while no agent work is running.
 Timing adds about 15 microseconds of CPU per request (measured on an Apple M1
 Pro with Python 3.14), under 0.1% of one CPU at 50 requests per second.
 
-## EVAL_EXECUTION_IDENTITY_PROCESS_LOCAL
+## eval-execution-identity-process-local
 
-A registered tool or model provider has no stable execution identity. Its eval
-baselines can compare within the same agent instance, but cannot prove unchanged
-behavior after a restart or deploy. The warning names each affected component.
+A registered component (a tool, model provider, tool policy, tool exposure
+policy, command policy, loop policy, runtime hook, context policy, context
+compactor, or environment with its runner and factory) has no stable execution
+identity. Sessions that use it cannot continue in another process: after a
+restart or deploy, resuming, resolving approvals, or recovering incomplete
+sessions fails with `ExecutionProfileMismatchError`. Its eval baselines can
+compare within the same agent instance, but cannot prove unchanged behavior
+after a restart or deploy. The warning names each affected component, and
+registering it on an application with a durable session store logs the same
+warning once per component and application.
 
 For tools, set `ToolSpec(execution_profile_identity=ExecutionProfileBehaviorIdentity(...))`.
-For providers, return that declaration from the provider's
-`execution_profile_identity` property. Import `ExecutionProfileBehaviorIdentity`
-from `cayu.runtime`; supply a stable `name`, `behavior_version`, and
-`implementation_version`. Keep versions stable for identical implementations;
-update them when their respective contracts change. Then run and approve a new
-baseline. Existing undeclared baselines are not retroactively repaired, and
-other compatibility checks still apply.
+For environments, set `EnvironmentSpec(execution_profile_identity=ExecutionProfileBehaviorIdentity(...))`.
+For providers, policies, hooks, compactors, runners, and environment factories,
+return that declaration from the component's `execution_profile_identity`
+property. Import `ExecutionProfileBehaviorIdentity` from `cayu.runtime`; supply
+a stable `name`, `behavior_version`, and `implementation_version`. Keep versions
+stable for identical implementations; update them when their respective
+contracts change. Existing sessions and eval baselines stored without an
+identity are not retroactively repaired; for evals, run and approve a new
+baseline, and other compatibility checks still apply.
 
 Verify with `cayu check --json`. The warning does not block the default check;
 `--fail-on warning` treats it as a failure. Source import-safety checks still run

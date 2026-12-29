@@ -18,7 +18,7 @@ from cayu.environments import (
 from cayu.evals import ScriptedModelProvider
 from cayu.managed_settings import ManagedSetting, ManagedSettingChoice, model_setting
 from cayu.runners import LocalRunner
-from cayu.runtime import ProjectDiagnostic, check_manifest
+from cayu.runtime import ExecutionProfileBehaviorIdentity, ProjectDiagnostic, check_manifest
 from cayu.runtime.checks import (
     BUILTIN_DIAGNOSTIC_CODES,
     ProjectControlPlaneCheckEvidence,
@@ -133,6 +133,12 @@ class _ApplicationSendPolicy(_PermissiveApprovalPolicy):
 
 
 class _UncalledEnvironmentFactory(EnvironmentFactory):
+    execution_profile_identity = ExecutionProfileBehaviorIdentity(
+        name="uncalled-environment-factory",
+        behavior_version="1",
+        implementation_version="1",
+    )
+
     def __init__(self) -> None:
         self.called = False
 
@@ -475,7 +481,14 @@ def test_workflow_environment_checks_accept_static_or_factory_backed_support(
     static.register_provider(ScriptedModelProvider([], name="scripted"), default=True)
     static.register_environment(
         Environment(
-            EnvironmentSpec(name="local"),
+            EnvironmentSpec(
+                name="local",
+                execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                    name="local-env",
+                    behavior_version="1",
+                    implementation_version="1",
+                ),
+            ),
             workspace=LocalWorkspace(tmp_path),
             runner=LocalRunner(tmp_path),
         ),
@@ -503,7 +516,14 @@ def test_workflow_environment_checks_accept_static_or_factory_backed_support(
     dynamic = CayuApp(enable_logging=False)
     dynamic.register_provider(ScriptedModelProvider([], name="scripted"), default=True)
     dynamic.register_environment_factory(
-        EnvironmentSpec(name="dynamic"),
+        EnvironmentSpec(
+            name="dynamic",
+            execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                name="dynamic-env",
+                behavior_version="1",
+                implementation_version="1",
+            ),
+        ),
         factory,
         default=True,
     )
@@ -1084,9 +1104,15 @@ def test_custom_policy_subclasses_are_not_described_as_trusted_builtins() -> Non
     assert [item.code for item in report.diagnostics] == [
         "AGENT_PROVIDER_NOT_FOUND",
         "EVAL_EXECUTION_IDENTITY_PROCESS_LOCAL",
+        "EVAL_EXECUTION_IDENTITY_PROCESS_LOCAL",
         "EXTERNAL_TOOL_COVERAGE_UNKNOWN",
     ]
-    finding = report.diagnostics[2]
+    assert {
+        item.subject
+        for item in report.diagnostics
+        if item.code == "EVAL_EXECUTION_IDENTITY_PROCESS_LOCAL"
+    } == {"tool:sender/send", "tool_policy:sender/_PermissiveApprovalPolicy"}
+    finding = report.diagnostics[3]
     assert finding.severity == "error"
     assert finding.parameters["coverage"] == "unknown"
     assert "statically describable policy" in finding.hint

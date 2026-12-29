@@ -559,6 +559,13 @@ class AppManifest(_ManifestModel):
         default=(), exclude_if=lambda value: not value
     )
 
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        # Ignore booted-only PrivateAttr evidence so a manifest equals its own
+        # serialized round-trip.
+        return self.__dict__ == other.__dict__
+
     @model_validator(mode="before")
     @classmethod
     def _hosted_tools_need_schema_20(cls, value: object) -> object:
@@ -822,13 +829,22 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
     from cayu.runtime._execution_profile_admission import undeclared_execution_identity_components
     from cayu.runtime._execution_profile_continuation import _runtime_version
 
-    identity_components = set()
+    runtime_version = _runtime_version()
+    identity_components = set(
+        undeclared_execution_identity_components(
+            runtime_hooks=app._runtime_hooks,
+            loop_policies=app._loop_policies,
+            loop_policy_identities=app._loop_policy_execution_profile_identities,
+            runtime_version=runtime_version,
+            process_identity=app._execution_profile_process_identity,
+            redactor=app._secret_redactor,
+        )
+    )
     for agent in app._agent_registry.registrations.values():
         identity_components.update(
             undeclared_execution_identity_components(
                 registered_agent=agent,
-                registered_provider=None,
-                runtime_version=_runtime_version(),
+                runtime_version=runtime_version,
                 process_identity=app._execution_profile_process_identity,
                 redactor=app._secret_redactor,
             )
@@ -836,9 +852,17 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
     for provider in app._provider_registry.registrations.values():
         identity_components.update(
             undeclared_execution_identity_components(
-                registered_agent=None,
                 registered_provider=provider,
-                runtime_version=_runtime_version(),
+                runtime_version=runtime_version,
+                process_identity=app._execution_profile_process_identity,
+                redactor=app._secret_redactor,
+            )
+        )
+    for environment in app._environment_registry.registrations.values():
+        identity_components.update(
+            undeclared_execution_identity_components(
+                registered_environment=environment,
+                runtime_version=runtime_version,
                 process_identity=app._execution_profile_process_identity,
                 redactor=app._secret_redactor,
             )

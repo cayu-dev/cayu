@@ -47,7 +47,6 @@ def _wire_extension(project, capability):
                 "environments/local.py": (
                     ("False and selected_artifacts is None", "True and selected_artifacts is None"),
                     ("if not False and artifact_store", "if not True and artifact_store"),
-                    ("    if False\n", "    if True\n"),
                 ),
             },
         )
@@ -80,7 +79,6 @@ def _wire_extension(project, capability):
                 "knowledge/retrieval.py": (("if not False:", "if not True:"),),
                 "environments/local.py": (
                     ("if not False and (knowledge_store", "if not True and (knowledge_store"),
-                    ("    if False\n", "    if True\n"),
                 ),
             },
         )

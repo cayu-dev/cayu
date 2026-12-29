@@ -250,15 +250,19 @@ def test_recovery_opt_out_changes_the_generated_runtime_profile() -> None:
     }
 
     assert {
-        "environments/local.py",
         "policies/tools.py",
     } <= changed
-    # Recovery changes policy/environment guarantees, not the tool's declared
-    # behavior identity, which also supports eval comparison without recovery.
+    # Recovery changes policy pinning, not the tool or environment declared
+    # behavior identities, which also support eval comparison without recovery.
     assert selected["tools/registration.py"] == excluded["tools/registration.py"]
+    assert selected["environments/local.py"] == excluded["environments/local.py"]
     assert (
         "_REMEMBER_KNOWLEDGE_IDENTITY = ExecutionProfileBehaviorIdentity("
         in excluded["tools/registration.py"]
+    )
+    assert (
+        "_LOCAL_ENVIRONMENT_IDENTITY = ExecutionProfileBehaviorIdentity("
+        in excluded["environments/local.py"]
     )
     for path in (
         "environments/local.py",

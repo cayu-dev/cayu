@@ -1,4 +1,4 @@
-"""CayuApp's registration entrances: agents, providers and outside fork controllers.
+"""CayuApp's registration entrances: agents, providers, environments and outside fork controllers.
 
 ``CayuApp`` inherits these; they live here so the application module stays within its size
 limit.
@@ -6,6 +6,7 @@ limit.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from cayu._application_registration import _registration_site
 from cayu.fork_controllers import fork_controller_access
 from cayu.knowledge.scopes import AgentKnowledgeScope, copy_agent_knowledge_scope
+from cayu.sessions.memory import InMemorySessionStore
 from cayu.tasks import session_wakes as _session_wakes
 from cayu.tools.base import Tool
 from cayu.tools.policy import ApprovalFloorToolPolicy, ToolPolicy
@@ -20,21 +22,69 @@ from cayu.tools.policy import ApprovalFloorToolPolicy, ToolPolicy
 if TYPE_CHECKING:
     from cayu.agents import AgentSpec
     from cayu.applications import CayuApp
+    from cayu.artifacts import ArtifactStore
     from cayu.context.base import ContextPolicy
     from cayu.environments.admission import ExecutionRequirements
-    from cayu.environments.base import NoEnvironment
+    from cayu.environments.base import Environment, EnvironmentSpec, NoEnvironment
+    from cayu.environments.factory import EnvironmentFactory
     from cayu.fork_controllers import ForkCapPricing, ForkController, ForkControllerAccess
     from cayu.managed_settings import ManagedSetting
     from cayu.mcp.tools import McpToolset
     from cayu.observability.hooks import RuntimeHook
     from cayu.providers.base import ModelProvider
     from cayu.providers.hosted import HostedTool
+    from cayu.runtime import _runtime_records as runtime_records
+    from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
     from cayu.runtime.loop_policies import LoopPolicy
     from cayu.runtime.tool_effects import ToolEffectReconciliationRegistration
     from cayu.sessions.child_context import ChildSessionContextContributor
     from cayu.tools.discovery import ToolDiscoveryMode
     from cayu.tools.exposure import ToolExposureMode, ToolExposurePolicy
     from cayu.tools.targeted_projection import TargetedToolMode
+
+logger = logging.getLogger(__name__)
+
+
+def _warn_undeclared_execution_identities(
+    app: CayuApp,
+    *,
+    registered_agent: runtime_records.RegisteredAgentState | None = None,
+    registered_provider: runtime_records.RegisteredProvider | None = None,
+    registered_environment: runtime_records.RegisteredEnvironment | None = None,
+    runtime_hooks: tuple[runtime_records.RegisteredRuntimeHook, ...] = (),
+    loop_policies: tuple[Any, ...] = (),
+    loop_policy_identities: tuple[ExecutionProfileBehaviorIdentity | None, ...] = (),
+) -> None:
+    if isinstance(app.session_store, InMemorySessionStore):
+        return
+    from cayu.runtime._execution_profile_admission import _undeclared_execution_identity_entries
+    from cayu.runtime._execution_profile_continuation import _runtime_version
+
+    entries = _undeclared_execution_identity_entries(
+        registered_agent=registered_agent,
+        registered_provider=registered_provider,
+        registered_environment=registered_environment,
+        runtime_hooks=runtime_hooks,
+        loop_policies=loop_policies,
+        loop_policy_identities=loop_policy_identities,
+        runtime_version=_runtime_version(),
+        process_identity=app._execution_profile_process_identity,
+        redactor=app._secret_redactor,
+    )
+    if not entries:
+        return
+    warned = app._warned_undeclared_execution_identities
+    for component, _scope, dedup_key in entries:
+        if dedup_key in warned:
+            continue
+        warned.add(dedup_key)
+        logger.warning(
+            "%s has no stable execution_profile_identity; another process cannot resume, "
+            "approve, or recover sessions that use it. Declare execution_profile_identity="
+            "ExecutionProfileBehaviorIdentity(name=..., behavior_version=..., "
+            "implementation_version=...) on this component.",
+            component,
+        )
 
 
 def _require_servable(app: CayuApp, tool: Tool) -> None:
@@ -117,6 +167,13 @@ class RegistrationEntrances:
         self._add_managed_settings(declared)
         registered_tools = [*(tools or ()), *(proposal_tools or ())]
         self._add_agent_slots(registered.name, setting_slot, kits, registered_tools)
+        _warn_undeclared_execution_identities(
+            self,
+            registered_agent=self._agent_registry.registrations[registered.name],
+            runtime_hooks=self._runtime_hooks,
+            loop_policies=self._loop_policies,
+            loop_policy_identities=self._loop_policy_execution_profile_identities,
+        )
         return registered
 
     def enroll_fork_controller(
@@ -153,6 +210,51 @@ class RegistrationEntrances:
             registration_site=_registration_site(),
         )
         self._add_managed_settings(declared)
+        _warn_undeclared_execution_identities(
+            self,
+            registered_provider=self._provider_registry.registrations[registered.name],
+        )
+        return registered
+
+    def register_environment(
+        self: CayuApp,
+        environment: Environment,
+        *,
+        default: bool = False,
+    ) -> Environment:
+        registered = self._environment_registry.register(
+            environment, default=default, registration_site=_registration_site()
+        )
+        _warn_undeclared_execution_identities(
+            self,
+            registered_environment=self._environment_registry.registrations[environment.spec.name],
+        )
+        return registered
+
+    def register_environment_factory(
+        self: CayuApp,
+        spec: EnvironmentSpec,
+        factory: EnvironmentFactory,
+        *,
+        artifact_store: ArtifactStore | None = None,
+        default: bool = False,
+        settings: Iterable[ManagedSetting] | None = None,
+        allocation_scope: str = "session",
+    ) -> EnvironmentFactory:
+        declared = self._part_managed_settings(settings, part="environment", name=spec.name)
+        registered = self._environment_registry.register_factory(
+            spec,
+            factory,
+            artifact_store=artifact_store,
+            default=default,
+            registration_site=_registration_site(),
+            allocation_scope=allocation_scope,
+        )
+        self._add_managed_settings(declared)
+        _warn_undeclared_execution_identities(
+            self,
+            registered_environment=self._environment_registry.registrations[spec.name],
+        )
         return registered
 
 

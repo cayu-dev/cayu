@@ -50,6 +50,25 @@ EXECUTION_PROFILE_ADOPTION_TEXT_MAX_CHARS = 4096
 EXECUTION_PROFILE_ADOPTION_ID_MAX_CHARS = 256
 
 
+_PROCESS_LOCAL_COMPONENT_PREFIXES = (
+    "tool:",
+    "provider:",
+    "tool_policy:",
+    "tool_exposure_policy:",
+    "command_policy:",
+    "loop_policy:",
+    "runtime_hook:",
+    "context_policy:",
+    "context_overflow_policy:",
+    "context_window_keep:",
+    "context_compactor:",
+    "context_compactor_provider:",
+    "environment:",
+    "runner:",
+    "environment_factory:",
+)
+
+
 class ProcessLocalExecutionIdentity(BaseModel):
     """Public-safe diagnostic evidence for undeclared tool/provider behavior.
 
@@ -66,8 +85,10 @@ class ProcessLocalExecutionIdentity(BaseModel):
     @classmethod
     def validate_component(cls, value: str) -> str:
         value = require_durable_clean_nonblank(value, "component")
-        if not value.startswith(("tool:", "provider:")):
-            raise ValueError("Execution identity diagnostics require a tool or provider name.")
+        if not value.startswith(_PROCESS_LOCAL_COMPONENT_PREFIXES):
+            raise ValueError(
+                "Execution identity diagnostics require a recognized component prefix."
+            )
         return value
 
 

@@ -55,7 +55,7 @@ from cayu._application_managed_settings import ManagedSettingsEntrances
 from cayu._application_model_slots import ModelSlotEntrances
 from cayu._application_notices import NoticeEntrances
 from cayu._application_provider_registry import ApplicationProviderRegistry
-from cayu._application_registration import _registration_site, _validate_runtime_hooks
+from cayu._application_registration import _validate_runtime_hooks
 from cayu._application_registration_entrances import RegistrationEntrances
 from cayu._application_session_abandonment import SessionAbandonmentEntrances
 from cayu._application_session_deletion import (
@@ -118,7 +118,6 @@ from cayu.artifacts._settlement import late_artifact_writes
 from cayu.artifacts.attachments import (
     FileAttachment,
 )
-from cayu.artifacts.base import ArtifactStore
 from cayu.artifacts.resources import (
     LocalArtifactResourceOwner,
     ResourceOwnerUnavailable,
@@ -305,7 +304,6 @@ from cayu.deadlines import (
     resumed_execution_deadline,
 )
 from cayu.egress.transitions import EgressAuthorityAdoptionHandler
-from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.environments.factory import EnvironmentFactory
 from cayu.environments.rebuild import EnvironmentRebuilder
 from cayu.events import (
@@ -337,7 +335,7 @@ from cayu.knowledge.scopes import (
     copy_knowledge_access_scope,
 )
 from cayu.knowledge.similarity import KnowledgeSimilarity, LexicalKnowledgeSimilarity
-from cayu.managed_settings import ManagedSetting, ManagedSettings
+from cayu.managed_settings import ManagedSettings
 from cayu.mcp.tools import (
     McpToolset,
     McpToolsetRefreshResult,
@@ -1236,6 +1234,7 @@ class CayuApp(
         # registration. A new app may carry different behavior behind the same
         # component type and slot, even when it lives in the same OS process.
         self._execution_profile_process_identity = uuid4().hex
+        self._warned_undeclared_execution_identities: set[tuple[str, ...]] = set()
         # Wall-clock seam for time-based approval expiry (tests inject a fake).
         self._clock = _clock_or_utc_now(clock)
         manifest_policy = copy_mcp_manifest_policy(mcp_manifest_policy)
@@ -6447,38 +6446,6 @@ class CayuApp(
             return self._workspace_sources[name]
         except KeyError:
             raise KeyError(f"Workspace source not registered: {name}") from None
-
-    def register_environment(
-        self,
-        environment: Environment,
-        *,
-        default: bool = False,
-    ) -> Environment:
-        return self._environment_registry.register(
-            environment, default=default, registration_site=_registration_site()
-        )
-
-    def register_environment_factory(
-        self,
-        spec: EnvironmentSpec,
-        factory: EnvironmentFactory,
-        *,
-        artifact_store: ArtifactStore | None = None,
-        default: bool = False,
-        settings: Iterable[ManagedSetting] | None = None,
-        allocation_scope: str = "session",
-    ) -> EnvironmentFactory:
-        declared = self._part_managed_settings(settings, part="environment", name=spec.name)
-        registered = self._environment_registry.register_factory(
-            spec,
-            factory,
-            artifact_store=artifact_store,
-            default=default,
-            registration_site=_registration_site(),
-            allocation_scope=allocation_scope,
-        )
-        self._add_managed_settings(declared)
-        return registered
 
     def get_agent(self, name: str) -> runtime_records.RegisteredAgent:
         return self._agent_registry.get_agent(name)

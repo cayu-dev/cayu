@@ -116,7 +116,7 @@ def test_retried_copy_back_leaves_files_newer_than_the_recovery(workers, trigger
                 assert events[-1].type is EventType.SESSION_COMPLETED
                 assert await first.app.drain_environment_cleanups(timeout_s=20)
         assert _files(second) == EDITED
-        [record] = caplog.records
+        [record] = [item for item in caplog.records if item.name == "cayu.runtime._copy_back_claim"]
         assert first.session_id in record.message and "without being" in record.message
         assert not first.lifecycle._active_environment_setups
         assert (await first.close()).settled

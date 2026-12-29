@@ -497,3 +497,47 @@ def test_overlapping_recorded_scopes_never_claim_a_restart_cause():
     assert result.reasons == ("accepted_exposure_contract_mismatch",)
     assert result.process_local_components == ()
     assert result.process_local_components_truncated
+
+
+def test_undeclared_policy_and_environment_surface_in_eval_comparison():
+    from cayu.environments import Environment, EnvironmentSpec
+    from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyResult
+
+    class CustomPolicy(ToolPolicy):
+        async def authorize(self, request):
+            return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+
+    def make_target():
+        app = CayuApp(enable_logging=False)
+        app.register_provider(_provider(trials=1), default=True)
+        app.register_environment(Environment(EnvironmentSpec(name="dev")), default=True)
+        app.register_agent(
+            AgentSpec(name="agent", model="fixture-model"),
+            tool_policy=CustomPolicy(),
+        )
+        return CorpusTarget(
+            key="refund-agent",
+            app=app,
+            request_base=RunRequest(agent_name="agent", messages=[], max_steps=1),
+            application_release_id="release",
+            evidence_policy=EvaluationEvidencePolicySpec.standard(),
+        )
+
+    target, first = prepared(target=make_target())
+    _, restarted = prepared(target=make_target())
+    assert [item.component for item in first.process_local_identities] == [
+        "environment:dev",
+        "tool_policy:agent/CustomPolicy",
+    ]
+    fresh = asyncio.run(run_corpus_suite(target, _corpus(trials=1), "refund-regressions"))
+    projection = eval_result_projection(fresh)
+    comparison = eval_result_compatibility(
+        projection_with_profile(projection, first),
+        projection_with_profile(projection, restarted),
+    )
+    assert not comparison.comparable
+    assert "process_local_execution_identity" in comparison.reasons
+    assert comparison.process_local_components == (
+        "environment:dev",
+        "tool_policy:agent/CustomPolicy",
+    )
