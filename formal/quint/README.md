@@ -51,6 +51,8 @@ The `Protocol models` workflow (`.github/workflows/protocol-models.yml`) runs
 the suite on pull requests that touch `formal/quint/`, `src/cayu/applications.py`
 or `src/cayu/{runtime,sessions,storage,tasks}/`. Its check step is bounded at
 15 minutes, and it caches `~/.quint` by the lockfile.
+It also runs on `main` when the lockfile or the workflow changes, which saves the
+cache every pull request restores.
 
 ## How checks work
 

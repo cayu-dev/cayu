@@ -6,6 +6,14 @@ name: Protocol models
 # beside it, and its author can update the model (formal/quint/README.md).
 on:
   workflow_dispatch:
+  # A cache saved by a pull request is visible only to that pull request; one saved on
+  # main is visible to all of them. This run saves the caches below on main when their
+  # key changes, so pull requests restore them instead of each uploading its own copy.
+  push:
+    branches: [main]
+    paths:
+      - 'formal/quint/package-lock.json'
+      - '.github/workflows/protocol-models.yml'
   pull_request:
     paths:
       - 'formal/quint/**'
