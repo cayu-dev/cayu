@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationAuthority,
@@ -102,6 +102,29 @@ def _entry_existence_hidden() -> bool:
     from cayu.resource_access import current_binding
 
     return current_binding() is not None
+
+
+async def _entries_one_by_one(
+    reader: Any, entry_ids: Sequence[str], **scope: Any
+) -> dict[str, KnowledgeEntry]:
+    found: dict[str, KnowledgeEntry] = {}
+    for entry_id in dict.fromkeys(entry_ids):
+        entry = await reader.get_entry(entry_id, **scope)
+        if entry is not None:
+            found[entry_id] = entry
+    return found
+
+
+async def current_knowledge_entries(
+    reader: Any, entry_ids: Sequence[str], **scope: Any
+) -> dict[str, KnowledgeEntry]:
+    """``KnowledgeStore.get_entries`` of a store or a reader bound to a scope. One that has
+    only ``get_entry`` is read one at a time."""
+
+    batched = getattr(reader, "get_entries", None)
+    if callable(batched):
+        return await batched(entry_ids, **scope)
+    return await _entries_one_by_one(reader, entry_ids, **scope)
 
 
 class KnowledgeStore(ABC):
@@ -287,10 +310,17 @@ class KnowledgeStore(ABC):
         chunks: list[KnowledgeChunk] | None = None,
         *,
         expected_revision: int,
+        expected_sha256: str | None = None,
         evidence: list[KnowledgeEvidence] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeEntry:
-        """Append exactly one revision using compare-and-swap."""
+        """Append exactly one revision using compare-and-swap.
+
+        ``expected_sha256`` (:func:`cayu.knowledge.records.knowledge_revision_sha256`) says
+        which entry ``expected_revision`` is of, since an ID that was deleted for good can be
+        used again. When the current revision has another digest, the write is refused with
+        ``KnowledgeRevisionConflict`` (``recreated``), in the transaction that writes.
+        """
 
     @abstractmethod
     async def get_entry(
@@ -315,12 +345,7 @@ class KnowledgeStore(ABC):
         a time; a native store answers in a bounded number of reads.
         """
 
-        found: dict[str, KnowledgeEntry] = {}
-        for entry_id in dict.fromkeys(entry_ids):
-            entry = await self.get_entry(entry_id, access_scope=access_scope)
-            if entry is not None:
-                found[entry_id] = entry
-        return found
+        return await _entries_one_by_one(self, entry_ids, access_scope=access_scope)
 
     async def load_revision_before_proposal(
         self,
@@ -460,6 +485,7 @@ class KnowledgeStore(ABC):
         access_scope: KnowledgeAccessScope | None = None,
         operation_id: str,
         expected_revision: int | None = None,
+        expected_sha256: str | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
         note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
@@ -470,6 +496,9 @@ class KnowledgeStore(ABC):
         creates revision 1; a positive value appends exactly its successor.
         Use :func:`prepare_knowledge_publication` to copy and bind the canonical
         authority tuple before entering the store transaction.
+
+        ``expected_sha256`` is as for :meth:`append_entry_revision`. It isn't part of what a
+        receipt binds, so a replay is never refused by it.
 
         ``note_rules`` refuses the revision with ``KnowledgeNoteRefused``
         (``cayu.knowledge.note_rules``). A store that sets ``enforces_note_rules`` checks

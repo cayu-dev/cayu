@@ -21369,6 +21369,14 @@ migration ledger or a small column subset. Revision advancement is bounded by
 `MAX_KNOWLEDGE_REVISION`; exhaustion fails before a lifecycle mutation or
 backend write is attempted.
 
+A revision number says which revision a write follows, not whose: an ID that was deleted for
+good can be used again, and its revisions start over. A keep of a proposed edit, correction or
+retirement therefore passes `expected_sha256`, the digest of the revision that was proposed for
+(`cayu.knowledge.records.knowledge_revision_sha256`), to `append_entry_revision` or
+`publish_entry_revision`. A custom store compares it with its current revision in the
+transaction that writes, and refuses another one with
+`KnowledgeRevisionConflict(..., recreated=True)`. A replay is answered from its receipt first.
+
 Revision 43 was the breaking evidence/change boundary. Its historical
 transition preserved revision-42 knowledge and receipts, added no fabricated
 historical changes, and required custom stores to provide bounded evidence

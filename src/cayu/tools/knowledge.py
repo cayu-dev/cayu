@@ -66,7 +66,7 @@ from cayu.knowledge.at_use import (
     knowledge_flag_lines,
     knowledge_use_notes,
 )
-from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.base import KnowledgeStore, current_knowledge_entries
 from cayu.knowledge.checks import KnowledgeCheckSubject, current_knowledge_checks
 from cayu.knowledge.corroboration import (
     MAX_KNOWLEDGE_CORROBORATION_REASON_CHARS,
@@ -4276,6 +4276,10 @@ class _ScopedKnowledgeStoreHandle:
             access_scope=self._access_scope,
             **kwargs,
         )
+
+    async def get_entries(self, entry_ids):
+        scope = {} if self._scope_is_store_bound else {"access_scope": self._access_scope}
+        return await current_knowledge_entries(self._store, entry_ids, **scope)
 
     async def confirm_entry(self, entry_id, **kwargs):
         confirm = getattr(self._store, "confirm_entry", None)

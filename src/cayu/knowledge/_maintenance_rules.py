@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import datetime
-from hashlib import sha256
 
-from cayu._validation import canonical_durable_json_bytes
 from cayu.knowledge import _revision_rules
 from cayu.knowledge._access_rules import (
     _require_knowledge_entry_access,
@@ -25,18 +23,10 @@ from cayu.knowledge.records import (
     KnowledgeRevisionRef,
     KnowledgeStatus,
     _next_knowledge_revision,
+    knowledge_revision_sha256,
 )
 from cayu.knowledge.relations import KnowledgeRelationKind
 from cayu.knowledge.scopes import KnowledgeAccessScope
-
-
-def _maintenance_source_sha256(source: KnowledgeEntry) -> str:
-    """The digest of one exact revision that a proposal's origin evidence records."""
-
-    document = canonical_durable_json_bytes(
-        source.model_dump(mode="json"), "maintenance source revision"
-    )
-    return sha256(document).hexdigest()
 
 
 def _maintenance_source_digests(evidence: Iterable[KnowledgeEvidence]) -> dict[str, str]:
@@ -61,7 +51,7 @@ def _is_reviewed_source(
     if entry.id != reference.entry_id or entry.revision != reference.revision:
         return False
     digest = digests.get(entry.id)
-    return digest is None or digest == _maintenance_source_sha256(entry)
+    return digest is None or digest == knowledge_revision_sha256(entry)
 
 
 def _require_knowledge_maintenance_current_entries(
@@ -173,7 +163,7 @@ def _require_knowledge_maintenance_source_evidence(
         raise ValueError("Maintenance proposal evidence must exactly cover every source revision.")
     for source in sources:
         item = by_source[(source.id, source.revision)]
-        expected_hash = _maintenance_source_sha256(source)
+        expected_hash = knowledge_revision_sha256(source)
         if item.source_hash != expected_hash or item.locator != {
             "entry_id": source.id,
             "revision": source.revision,

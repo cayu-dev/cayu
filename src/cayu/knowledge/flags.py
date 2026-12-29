@@ -110,6 +110,11 @@ class KnowledgeFlag(BaseModel):
         return self.notice.text
 
 
+class UnrecordedKnowledgeFlag(KnowledgeFlag):
+    """A flag for a wrong verdict that no notice store holds: there is none, or it couldn't
+    be written. No store can say later that it was closed."""
+
+
 class NoticeWriter(Protocol):
     """Anything that raises and resolves notices: a ``NoticeStore`` or a ``CayuApp``.
 
@@ -618,11 +623,29 @@ class StoreFlags:
         """The notices for ``ref`` and ``reason`` under the unnamed key and this store's,
         whatever their status, unnamed first."""
 
+        found, failed = await self.notices_found(ref, reason)
+        if failed is not None:
+            raise failed
+        return found
+
+    async def notices_found(
+        self, ref: KnowledgeRevisionRef, reason: str
+    ) -> tuple[list[Notice], Exception | None]:
+        """:meth:`notices_for` as far as the notices could be read, and why one couldn't."""
+
         keys = dict.fromkeys(
             (knowledge_flag_key(ref, reason), knowledge_flag_key(ref, reason, self.store_id))
         )
-        found = [await self.notices.get_notice(key) for key in keys]
-        return [notice for notice in found if notice is not None]
+        found: list[Notice] = []
+        failed: Exception | None = None
+        for key in keys:
+            try:
+                notice = await self.notices.get_notice(key)
+            except Exception as error:
+                failed = failed or error
+            else:
+                found += [] if notice is None else [notice]
+        return found, failed
 
     async def raise_flag(
         self,

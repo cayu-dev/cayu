@@ -31,7 +31,8 @@ An edit is proposed once: its id comes from the revision, the proposer, the reas
 everything else the edit would write, so proposing it again, after a crash or on the next
 pass, writes nothing, whether the first one waits, was kept or was dropped. A different
 wording or reason, or the same edit of a later revision, is a new proposal, so leave out of
-the reason what changes on every pass, such as the time. When the entry changes while an
+the reason what changes on every pass, such as the time. So is the same edit of an entry
+created again under the ID of one that was deleted for good. When the entry changes while an
 edit waits, the edit can only be dropped, as any correction of a replaced revision.
 """
 
@@ -45,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
+from cayu.knowledge._revision_rules import _require_expected_digest
 from cayu.knowledge.corrections import (
     build_revision_proposal,
     proposed_edit_id,
@@ -57,6 +59,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    knowledge_revision_sha256,
 )
 
 if TYPE_CHECKING:
@@ -95,15 +98,16 @@ async def propose_knowledge_edit(
 ) -> KnowledgeEditProposal:
     """Propose ``text`` (and ``title``) as the next revision of kept ``entry``.
 
-    ``entry`` is the revision the edit was written for, as read. It must still be the entry's
-    current, kept revision in this scope, and the edit is kept only while it is. ``proposer``
-    names the part of the application that proposes, and ``reason`` tells the reviewer why, in
-    words; the proposer can't be the person who keeps it. ``basis`` is what the new text rests
-    on (``None`` keeps the revision's sources without their fingerprints, as any edit of the
-    text does). ``metadata`` sets the keys it names on the revision the edit becomes, and
-    removes those it gives ``None``; keys Cayu writes are refused.
+    ``entry`` is the revision the edit was written for, exactly as read. It must still be the
+    entry's current, kept revision in this scope, and the edit is kept only while it is.
+    ``proposer`` names the part of the application that proposes, and ``reason`` tells the
+    reviewer why, in words; the proposer can't be the person who keeps it. ``basis`` is what
+    the new text rests on (``None`` keeps the revision's sources without their fingerprints,
+    as any edit of the text does). ``metadata`` sets the keys it names on the revision the
+    edit becomes, and removes those it gives ``None``; keys Cayu writes are refused.
 
-    Raises ``KnowledgeRevisionConflict`` when the entry changed since it was read,
+    Raises ``KnowledgeRevisionConflict`` when the entry changed since it was read, or was
+    deleted and created again (``recreated``), or when ``entry`` isn't as it was read,
     ``ValueError`` for an entry that isn't kept, or isn't there, and for an edit that can't be
     one revision of it or that a review couldn't keep or drop, and what the store raises for a
     write it refuses (``PermissionError`` for a scope that admits no pending entries,
@@ -142,6 +146,10 @@ async def propose_knowledge_edit(
         raise ValueError(
             f"Knowledge entry {entry.id!r} is {current.status.value}; only a kept entry is edited."
         )
+    # An ID and a revision number also name an entry created again after a hard delete, and
+    # only the whole revision tells the two apart.
+    revision_sha256 = knowledge_revision_sha256(entry)
+    _require_expected_digest(current, revision_sha256)
     if _holds_text(current, edit.text, knowledge_source_hash(edit.text)):
         return KnowledgeEditProposal("unchanged")
     ref = KnowledgeRevisionRef(entry_id=current.id, revision=current.revision)
@@ -152,6 +160,8 @@ async def propose_knowledge_edit(
                 "reason": reason,
                 "edit": edit.model_dump(mode="json"),
                 "metadata": patch,
+                # Another entry created under the same ID is asked about on its own.
+                "revision_sha256": revision_sha256,
             },
             "knowledge_edit",
         )

@@ -111,6 +111,7 @@ import secrets
 import threading
 from collections import Counter, OrderedDict
 from collections.abc import (
+    AsyncIterator,
     Awaitable,
     Callable,
     Collection,
@@ -121,7 +122,7 @@ from collections.abc import (
 )
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
@@ -157,6 +158,7 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeGovernanceConfig,
     KnowledgeGovernanceMode,
 )
+from cayu.knowledge.base import current_knowledge_entries
 from cayu.knowledge.corrections import (
     apply_knowledge_correction,
     check_correction_support,
@@ -177,6 +179,7 @@ from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
     StoreFlags,
+    UnrecordedKnowledgeFlag,
     _checked_knowledge_evidence_audience,
     knowledge_flag_audience,
     knowledge_flag_key,
@@ -1928,6 +1931,9 @@ class _ScopedReader:
     async def get_entry(self, entry_id: str, *, revision: int | None = None) -> Any:
         return await self._store.get_entry(entry_id, revision=revision, access_scope=self._scope)
 
+    async def get_entries(self, entry_ids: Sequence[str]) -> dict[str, KnowledgeEntry]:
+        return await current_knowledge_entries(self._store, entry_ids, access_scope=self._scope)
+
     async def read_confirmation(self, entry_id: str, *, revision: int | None = None) -> Any:
         read = getattr(self._store, "read_confirmation", None)
         if not callable(read):
@@ -1994,12 +2000,20 @@ class _ScopedReader:
 
 class _LimitedReader:
     """A reader whose store calls take turns through ``limit``, so a result makes only a
-    few at once while its checks run outside it."""
+    few at once while its checks run outside it. Every current entry read through it, and
+    every revision published, is added to ``facts``, whatever becomes of the check."""
 
-    def __init__(self, knowledge: Any, limit: asyncio.Semaphore, raises: asyncio.Semaphore) -> None:
+    def __init__(
+        self,
+        knowledge: Any,
+        limit: asyncio.Semaphore,
+        raises: asyncio.Semaphore,
+        facts: KnowledgeAtUseVerdicts,
+    ) -> None:
         self._knowledge = knowledge
         self._limit = limit
         self._raises = raises
+        self._facts = facts
 
     async def read_store_identity(self) -> str:
         async with self._limit:
@@ -2017,7 +2031,14 @@ class _LimitedReader:
 
     async def get_entry(self, entry_id: str, **kwargs: Any) -> Any:
         async with self._limit:
-            return await self._knowledge.get_entry(entry_id, **kwargs)
+            if kwargs:
+                # An older revision, say: not the entry as it is now.
+                return await self._knowledge.get_entry(entry_id, **kwargs)
+            async with self._facts.reading([entry_id]) as found:
+                entry = await self._knowledge.get_entry(entry_id)
+                if isinstance(entry, KnowledgeEntry) and entry.id == entry_id:
+                    found[entry_id] = entry
+            return entry
 
     async def read_confirmation(self, entry_id: str, **kwargs: Any) -> Any:
         read = getattr(self._knowledge, "read_confirmation", None)
@@ -2065,9 +2086,12 @@ class _LimitedReader:
         **_: Any,
     ) -> Any:
         async with self._limit:
-            return await self._knowledge.append_entry_revision(
+            saved = await self._knowledge.append_entry_revision(
                 entry, chunks, expected_revision=expected_revision, evidence=evidence
             )
+        if isinstance(saved, KnowledgeEntry):
+            self._facts.entries[saved.id] = saved
+        return saved
 
     def bound_access_scope(self) -> Any:
         bound = getattr(self._knowledge, "bound_access_scope", None)
@@ -3161,7 +3185,9 @@ def _unrecorded_flag(
         updated_at=at,
         text_audience=bound_text_audience(finding.audience, finding.flag_text),
     )
-    return KnowledgeFlag(ref=finding.ref, reason=finding.reason, notice=notice, store_id=store_id)
+    return UnrecordedKnowledgeFlag(
+        ref=finding.ref, reason=finding.reason, notice=notice, store_id=store_id
+    )
 
 
 async def _raise(
@@ -3405,26 +3431,114 @@ async def _record(
 _ABANDONED: set[asyncio.Future[Any]] = set()
 
 
+@dataclass(frozen=True)
+class _SeenFlag:
+    """One flag as the last successful read that covers it left it."""
+
+    flag: KnowledgeFlag
+    open: bool
+    #: Open at some time in this use: its own check then didn't judge the revision again.
+    was_open: bool
+    #: A question to a person (``ask_on_cannot_tell``) that this use raised.
+    asked_now: bool
+
+
 @dataclass
 class KnowledgeAtUseVerdicts:
-    """What the checks run at use found about the revisions about to be shown.
+    """All that one use knows about the revisions about to be shown.
 
-    ``flags`` are the open flags the checks raised (or found from this session's
-    verdicts); ``unchecked`` the revisions no check could judge just now. ``existing`` is
-    the open and acknowledged flags read before checking, by revision, or ``None`` when
-    that read failed. ``current`` is the entry's current revision as the checks read it,
-    by the revision asked about, for those still current at the end (a revision with a
-    correction to settle in this run is left out, so whoever needs it reads it again).
+    Every read and check of the use only adds to it: a later answer replaces an earlier one,
+    and a read that fails replaces nothing, so a flag known to be open stays open until a
+    later read says it isn't. These are facts, never what is shown, which
+    ``cayu.knowledge.at_use`` decides from them once the checks are done.
+
+    ``unchecked`` are the revisions no check judged just now, one that a check's correction
+    replaced among them.
     """
 
-    flags: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] = field(default_factory=dict)
+    seen: dict[KnowledgeRevisionRef, dict[str, _SeenFlag]] = field(default_factory=dict)
     unchecked: set[KnowledgeRevisionRef] = field(default_factory=set)
-    existing: Mapping[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None
-    current: dict[KnowledgeRevisionRef, KnowledgeEntry] = field(default_factory=dict)
     #: Revisions shown while a check of them runs on in the background.
     rechecking: set[KnowledgeRevisionRef] = field(default_factory=set)
-    #: The flags this use raised to ask a person (``ask_on_cannot_tell``), by revision.
-    asked: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] = field(default_factory=dict)
+    #: The current entries, by ID; ``None`` for one the reader can't see.
+    entries: dict[str, KnowledgeEntry | None] = field(default_factory=dict)
+    #: The revisions the use waited on something outside for: a check that reads more than
+    #: the entry ran, or its time ran out.
+    waited: set[KnowledgeRevisionRef] = field(default_factory=set)
+    #: What reads the flags in the checks' store; ``None`` without one, and until the
+    #: store's identity was read.
+    store_flags: StoreFlags | None = None
+    #: Whether the last read of all the flags failed.
+    flags_unread: bool = False
+
+    def saw(self, flag: KnowledgeFlag, *, asked_now: bool = False) -> None:
+        """Add ``flag`` as a read or a raise just gave it."""
+
+        listed = self.seen.setdefault(flag.ref, {})
+        before = listed.pop(flag.notice.key, None)
+        is_open = flag.status == "open"
+        listed[flag.notice.key] = _SeenFlag(
+            flag,
+            open=is_open,
+            was_open=is_open or (before is not None and before.was_open),
+            asked_now=asked_now or (before is not None and before.asked_now),
+        )
+
+    @contextlib.asynccontextmanager
+    async def reading(self, entry_ids: Iterable[str]) -> AsyncIterator[dict[str, KnowledgeEntry]]:
+        """Add what the block finds of ``entry_ids`` as they are now, unless it raises; one
+        it doesn't find is one the reader can't see. An entry that something else added
+        meanwhile, a correction published during the read say, stays."""
+
+        before = {entry_id: self.entries.get(entry_id) for entry_id in entry_ids}
+        found: dict[str, KnowledgeEntry] = {}
+        yield found
+        for entry_id, known in before.items():
+            if self.entries.get(entry_id) is known:
+                self.entries[entry_id] = found.get(entry_id)
+
+    async def read_flags(
+        self, notices: NoticeStore, knowledge: Any, refs: list[KnowledgeRevisionRef]
+    ) -> None:
+        """Read every open and acknowledged flag on ``refs`` that is ``knowledge``'s store's.
+        One seen before and not found now is closed, but for a flag no store holds."""
+
+        self.flags_unread = True
+        if self.store_flags is None:
+            # This store's flags and unnamed ones, not another store's on the same ids. An
+            # identity the store can't give now is a failed read, not a store with none:
+            # that would hide its own flags and still say they were read.
+            self.store_flags = await StoreFlags.of(notices, knowledge)
+        before = [(ref, key, seen) for ref, of in self.seen.items() for key, seen in of.items()]
+        found = await self.store_flags.current(refs, statuses=("open", "acknowledged"))
+        self.flags_unread = False
+        for ref, key, seen in before:
+            # Not one raised while this read ran, by a check past its deadline say.
+            if self.seen[ref].get(key) is seen and not isinstance(
+                seen.flag, UnrecordedKnowledgeFlag
+            ):
+                self.seen[ref][key] = replace(seen, open=False)
+        for flags in found.values():
+            for flag in flags:
+                self.saw(flag)
+
+    def open_flags(self, ref: KnowledgeRevisionRef) -> list[KnowledgeFlag]:
+        """The flags on ``ref`` known to be open; one that no store holds only when a store
+        holds none for its reason."""
+
+        known = [seen.flag for seen in self.seen.get(ref, {}).values() if seen.open]
+        held = {f.reason for f in known if not isinstance(f, UnrecordedKnowledgeFlag)}
+        return [
+            flag
+            for flag in known
+            if not isinstance(flag, UnrecordedKnowledgeFlag) or flag.reason not in held
+        ]
+
+    @property
+    def flags(self) -> dict[KnowledgeRevisionRef, list[KnowledgeFlag]]:
+        """Every flag known to be open, by revision."""
+
+        return {ref: flags for ref in self.seen if (flags := self.open_flags(ref))}
 
 
 async def _older_revision_unchecked(
@@ -3494,20 +3608,18 @@ async def _check_one_at_use(
     now: datetime,
     deadline: float,
     turns: asyncio.Semaphore | None = None,
-    current: dict[KnowledgeRevisionRef, KnowledgeEntry] | None = None,
     recorder: Any = None,
-    rechecking: set[KnowledgeRevisionRef] | None = None,
-    asked: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None,
+    facts: KnowledgeAtUseVerdicts | None = None,
 ) -> tuple[list[KnowledgeFlag], bool]:
     """The open flags to show for ``ref`` and whether it counts as not checked.
 
-    ``current`` gathers the entry's current revision as read here, so what is shown for
-    ``ref`` can follow its record (a check's published correction of it) without reading
-    it again; a revision with a correction to settle is left out of it, so it is read again.
+    Both say what is known of exactly ``ref``, not what is shown for it: whoever shows it
+    reads the entry and its flags once every check is done.
 
     The checks that proceed (``while_rechecking="proceed"``) are left running in the
     background, which records their verdicts through ``recorder`` (the caller's store,
-    ``knowledge`` when ``None``); ``ref`` is then added to ``rechecking``.
+    ``knowledge`` when ``None``); ``ref`` is then added to ``facts.rechecking``. What else
+    is learned on the way (the entry read, a question asked, a wait) goes into ``facts``.
 
     ``existing`` is the open and acknowledged flags already raised, or ``None`` when there
     is no notice store or it couldn't be read.
@@ -3528,15 +3640,15 @@ async def _check_one_at_use(
     """
 
     checks = binding.checks
+    facts = KnowledgeAtUseVerdicts() if facts is None else facts
     # Read under the caller's scope: a revision it can't read is neither checked nor told.
     try:
         entry = await knowledge.get_entry(ref.entry_id)
     except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
-        return [], False
+        entry = None
     if not isinstance(entry, KnowledgeEntry) or entry.id != ref.entry_id:
+        facts.entries[ref.entry_id] = None
         return [], False
-    if current is not None:
-        current[ref] = entry
     if entry.revision != ref.revision:
         applied = knowledge_correction_applied(entry)
         if (
@@ -3544,8 +3656,9 @@ async def _check_one_at_use(
             and applied is not None
             and applied.corrected == ref
         ):
-            # A check's correction replaced it; its text is shown in its place.
-            return [], False
+            # A check's correction replaced it. Nothing judges it; the correction's text is
+            # shown in its place if it still stands by then.
+            return [], True
         # Only the current revision is checked: flags or confirmations on an older one,
         # which a model could ask to read, would only add noise for whoever answers them.
         return [], await _older_revision_unchecked(checks, knowledge, ref)
@@ -3723,6 +3836,8 @@ async def _check_one_at_use(
         waiting = [check for check in to_run if check not in go]
         if not waiting:
             return
+        if any(not isinstance(check.run, _DatePassed) for check in waiting):
+            facts.waited.add(ref)
         verdicts = await _run_checks(
             checks, waiting, subject, reader=knowledge, deadline=deadline, turns=turns
         )
@@ -3747,6 +3862,7 @@ async def _check_one_at_use(
                     # keeps it, as for a check left running, so every later use shows it.
                     checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
                 blockers.add(check.id)
+                facts.saw(flag)
                 if flag.status == "open":
                     shown.append(flag)
                     # A person's "still correct" on this reason (an acknowledged flag)
@@ -3770,16 +3886,15 @@ async def _check_one_at_use(
                 # A check that never ran says nothing about the source.
                 news = news or verdict is not _NOT_RUN
                 if asks(checks, check, verdict):
-                    flag = await ask_about_cannot_tell(
+                    await ask_about_cannot_tell(
                         binding.writer,
                         binding.notices,
                         ref,
                         verdict,
                         knowledge=knowledge,
                         known=None if existing is None else existing.get(ref, ()),
+                        saw=facts.saw,
                     )
-                    if flag is not None and asked is not None:
-                        asked[ref] = [flag]
 
     # Checks a change withheld earlier waits on: due now, whatever would spare them.
     owed = checks._owed_checks(here, ref)
@@ -3884,10 +3999,6 @@ async def _check_one_at_use(
         # flags) lands in the result rather than racing its cut-off.
         left = deadline - loop.time() - MIN_KNOWLEDGE_CHECK_SECONDS
         await asyncio.wait({settling}, timeout=max(0.0, left))
-        if current is not None:
-            # Whatever became of it, another run may have published meanwhile: what is
-            # shown for the revision follows the entry as it is read again.
-            current.pop(ref, None)
     # Confirmed when every applicable check ran now and found it still correct (or has a
     # person's "still correct" for its reason, or stands because nothing changed),
     # EVERY_USE checks included: they are never skipped, but what they find is recorded.
@@ -3917,8 +4028,8 @@ async def _check_one_at_use(
             flagged=frozenset(showing),
             view=view,
         )
-        if started and rechecking is not None:
-            rechecking.add(ref)
+        if started:
+            facts.rechecking.add(ref)
         return shown, unsure or not started
     if judged and ran:
         await _record_use(
@@ -4212,7 +4323,7 @@ async def check_knowledge_at_use(
 
     checks = binding.checks
     wanted = list(dict.fromkeys(refs))
-    result = KnowledgeAtUseVerdicts(existing={})
+    result = KnowledgeAtUseVerdicts()
     if not wanted:
         return result
     loop = asyncio.get_running_loop()
@@ -4220,15 +4331,10 @@ async def check_knowledge_at_use(
     checked, beyond = wanted[:MAX_KNOWLEDGE_CHECKS_PER_USE], wanted[MAX_KNOWLEDGE_CHECKS_PER_USE:]
     result.unchecked.update(beyond)
     existing: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None
-    result.existing = None
     if binding.notices is not None:
         try:
             async with asyncio.timeout(flag_timeout_seconds):
-                # This store's flags and unnamed ones, not another store's on the same ids.
-                # An identity the store can't give now is a failed read, not a store
-                # with none: that would hide its own flags and still say they were read.
-                store_flags = await StoreFlags.of(binding.notices, knowledge)
-                existing = await store_flags.current(wanted, statuses=("open", "acknowledged"))
+                await result.read_flags(binding.notices, knowledge, wanted)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -4238,7 +4344,9 @@ async def check_knowledge_at_use(
                 "Knowledge flags could not be read before checking: %s", type(error).__name__
             )
         else:
-            result.existing = existing
+            existing = {
+                ref: [seen.flag for seen in listed.values()] for ref, listed in result.seen.items()
+            }
     if not binding.active:
         # No check runs at use (``at_use=False``); what the checks recorded, the flags
         # just read, is still shown.
@@ -4253,6 +4361,7 @@ async def check_knowledge_at_use(
         knowledge,
         asyncio.Semaphore(checks.max_concurrency),
         asyncio.Semaphore(checks.max_concurrency),
+        result,
     )
     # At most this many of the result's checks wait for or hold a slot at once.
     turns = asyncio.Semaphore(checks.max_concurrency)
@@ -4268,10 +4377,8 @@ async def check_knowledge_at_use(
                 now=now,
                 deadline=deadline,
                 turns=turns,
-                current=result.current,
                 recorder=knowledge,
-                rechecking=result.rechecking,
-                asked=result.asked,
+                facts=result,
             )
         except asyncio.CancelledError:
             raise
@@ -4309,13 +4416,15 @@ async def check_knowledge_at_use(
         _ABANDONED.add(task)
         task.add_done_callback(_ABANDONED.discard)
         result.unchecked.add(tasks[task])
+        result.waited.add(tasks[task])
     if pending:
         _LOG.warning("Knowledge checks on %d revisions passed their deadline.", len(pending))
     for task in done:
         ref = tasks[task]
         flags, unsure = task.result()
-        if flags:
-            result.flags[ref] = flags
+        for flag in flags:
+            # Among them what this session or registry remembers.
+            result.saw(flag)
         if unsure:
             result.unchecked.add(ref)
     # Not checked wins: some check on it could not be started or didn't finish.
@@ -4847,6 +4956,25 @@ async def _scan_entry(
 # ---------------------------------------------------------------------------
 
 
+class _DatePassed:
+    """The shipped check's run: it decides from the entry alone and reads nothing."""
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    async def __call__(self, subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+        until = subject.validity.valid_until
+        assert until is not None
+        return KnowledgeCheckVerdict.wrong(
+            self._reason,
+            KnowledgeContradictionEvidence(
+                source="valid_until",
+                summary=f"It was expected to hold until {until.isoformat()}, which has passed.",
+            ),
+            title="Its valid-until date has passed",
+        )
+
+
 def valid_until_check(
     *,
     reason: str = VALID_UNTIL_PASSED_REASON,
@@ -4866,22 +4994,10 @@ def valid_until_check(
         until = subject.validity.valid_until
         return until is not None and until <= subject.checked_at
 
-    async def run(subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
-        until = subject.validity.valid_until
-        assert until is not None
-        return KnowledgeCheckVerdict.wrong(
-            reason,
-            KnowledgeContradictionEvidence(
-                source="valid_until",
-                summary=f"It was expected to hold until {until.isoformat()}, which has passed.",
-            ),
-            title="Its valid-until date has passed",
-        )
-
     return KnowledgeCheck(
         id=id,
         reasons=frozenset({reason}),
-        run=run,
+        run=_DatePassed(reason),
         applies=passed,
         without_basis=True,
         fresh_for=EVERY_USE,

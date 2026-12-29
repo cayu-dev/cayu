@@ -495,6 +495,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         chunks: list[KnowledgeChunk] | None = None,
         *,
         expected_revision: int,
+        expected_sha256: str | None = None,
         evidence: list[KnowledgeEvidence] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeEntry:
@@ -505,6 +506,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             chunks=chunks,
             evidence=evidence,
             expected_revision=expected_revision,
+            expected_sha256=expected_sha256,
             access_scope=scope,
             operation="append_entry_revision",
             change_kind=KnowledgeChangeKind.REVISION_APPENDED,
@@ -822,6 +824,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         access_scope: KnowledgeAccessScope | None = None,
         operation_id: str,
         expected_revision: int | None = None,
+        expected_sha256: str | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
         note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
@@ -961,6 +964,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 actual_revision=actual_revision,
             )
         if existing_entry is not None:
+            _revision_rules._require_expected_digest(existing_entry, expected_sha256)
             self._require_maintenance_replacement_mutation_allowed(
                 existing_entry,
                 successor=copied_entry,
@@ -1562,6 +1566,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         operation: str,
         change_kind: KnowledgeChangeKind,
         inherit_evidence: bool,
+        expected_sha256: str | None = None,
         change_operation_id: str | None = None,
         committed_at: datetime | None = None,
         allow_pending_maintenance_replacement: bool = False,
@@ -1582,6 +1587,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 actual_revision=current.revision,
             )
+        _revision_rules._require_expected_digest(current, expected_sha256)
         if not allow_pending_maintenance_replacement:
             self._require_maintenance_replacement_mutation_allowed(
                 current,

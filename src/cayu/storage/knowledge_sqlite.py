@@ -92,6 +92,7 @@ from cayu.knowledge._relation_queries import (
 from cayu.knowledge._revision_rules import (
     _copy_chunks_for_revision,
     _copy_evidence_for_revision,
+    _require_expected_digest,
     _validate_revision_successor,
 )
 from cayu.knowledge.access import runtime_knowledge_operation
@@ -455,6 +456,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         chunks: list[KnowledgeChunk] | None = None,
         *,
         expected_revision: int,
+        expected_sha256: str | None = None,
         evidence: list[KnowledgeEvidence] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeEntry:
@@ -466,6 +468,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 self._append_revision_unlocked(
                     entry,
                     expected_revision=expected_revision,
+                    expected_sha256=expected_sha256,
                     chunks=chunks,
                     evidence=evidence,
                     access_scope=scope,
@@ -885,6 +888,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         access_scope: KnowledgeAccessScope | None = None,
         operation_id: str,
         expected_revision: int | None = None,
+        expected_sha256: str | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
         note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
@@ -1006,6 +1010,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         actual_revision=actual_revision,
                     )
                 if existing_entry is not None:
+                    _require_expected_digest(existing_entry, expected_sha256)
                     self._require_maintenance_replacement_mutation_allowed_unlocked(
                         current=existing_entry,
                         successor=copied_entry,
@@ -4351,6 +4356,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         operation: str,
         change_kind: KnowledgeChangeKind,
         inherit_evidence: bool,
+        expected_sha256: str | None = None,
         change_operation_id: str | None = None,
         committed_at: datetime | None = None,
         allow_pending_maintenance_replacement: bool = False,
@@ -4371,6 +4377,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 actual_revision=current.revision,
             )
+        _require_expected_digest(current, expected_sha256)
         if not allow_pending_maintenance_replacement:
             self._require_maintenance_replacement_mutation_allowed_unlocked(
                 current=current,

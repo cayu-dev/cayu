@@ -120,6 +120,7 @@ from cayu.knowledge._retrieval_results import (
 from cayu.knowledge._revision_rules import (
     _copy_chunks_for_revision,
     _copy_evidence_for_revision,
+    _require_expected_digest,
     _validate_revision_successor,
 )
 from cayu.knowledge.activation_contracts import (
@@ -641,6 +642,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         chunks: list[KnowledgeChunk] | None = None,
         *,
         expected_revision: int,
+        expected_sha256: str | None = None,
         evidence: list[KnowledgeEvidence] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeEntry:
@@ -656,6 +658,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         cur,
                         entry,
                         expected_revision=expected_revision,
+                        expected_sha256=expected_sha256,
                         chunks=chunks,
                         evidence=evidence,
                         access_scope=scope,
@@ -1105,6 +1108,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         access_scope: KnowledgeAccessScope | None = None,
         operation_id: str,
         expected_revision: int | None = None,
+        expected_sha256: str | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
         note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
@@ -1244,6 +1248,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             actual_revision=actual_revision,
                         )
                     if existing_entry is not None:
+                        _require_expected_digest(existing_entry, expected_sha256)
                         await self._require_maintenance_replacement_mutation_allowed(
                             cur,
                             current=existing_entry,
@@ -4729,6 +4734,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         operation: str,
         change_kind: KnowledgeChangeKind,
         inherit_evidence: bool,
+        expected_sha256: str | None = None,
         change_operation_id: str | None = None,
         committed_at: datetime | None = None,
         allow_pending_maintenance_replacement: bool = False,
@@ -4749,6 +4755,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 expected_revision=expected_revision,
                 actual_revision=current.revision,
             )
+        _require_expected_digest(current, expected_sha256)
         if not allow_pending_maintenance_replacement:
             await self._require_maintenance_replacement_mutation_allowed(
                 cur,

@@ -9,8 +9,10 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeEvidence,
+    KnowledgeRevisionConflict,
     KnowledgeStatus,
     _copy_entry_evidence,
+    knowledge_revision_sha256,
 )
 
 #: Where an archived revision records the reviewer who turned the proposal down, and the one
@@ -84,6 +86,19 @@ def _validate_revision_successor(
         raise ValueError("Knowledge revision `updated_at` cannot move backwards.")
     if successor.status is KnowledgeStatus.ACTIVE:
         _refuse_active_retirement(successor)
+
+
+def _require_expected_digest(current: KnowledgeEntry, expected_sha256: str | None) -> None:
+    """Refuse a write meant for the revision ``expected_sha256`` names when ``current`` is
+    another entry's, created under the same ID. Asked in the transaction that writes."""
+
+    if expected_sha256 is not None and expected_sha256 != knowledge_revision_sha256(current):
+        raise KnowledgeRevisionConflict(
+            current.id,
+            expected_revision=current.revision,
+            actual_revision=current.revision,
+            recreated=True,
+        )
 
 
 def _refuse_active_retirement(entry: KnowledgeEntry) -> None:

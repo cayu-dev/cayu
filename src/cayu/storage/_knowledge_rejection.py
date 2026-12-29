@@ -311,10 +311,13 @@ async def archive_reviewed(
     revision: int,
     operation_id: str,
     decision: KnowledgeRejectionDecision,
+    expected_sha256: str | None = None,
 ) -> KnowledgeReviewRejection:
     """Archive kept revision ``revision`` with the reviewer's decision bound to it."""
 
-    return await _publish_reviewed(workflow, entry_id, revision, operation_id, decision, _ARCHIVE)
+    return await _publish_reviewed(
+        workflow, entry_id, revision, operation_id, decision, _ARCHIVE, expected_sha256
+    )
 
 
 async def reject(
@@ -348,6 +351,7 @@ async def _publish_reviewed(
     operation_id: str,
     decision: KnowledgeRejectionDecision,
     kind: _ReviewedKind,
+    expected_sha256: str | None = None,
 ) -> KnowledgeReviewRejection:
     # Revalidate before serialization: post-construction mutation must not be
     # serialized into warnings or alter the exact request behind the caller.
@@ -377,6 +381,7 @@ async def _publish_reviewed(
             access_scope=workflow.access_scope,
             operation_id=operation_id,
             expected_revision=revision,
+            **({} if expected_sha256 is None else {"expected_sha256": expected_sha256}),
         )
     except (KnowledgePublicationConflict, KnowledgeAccessDenied):
         # Concurrent identical decisions can choose different server timestamps, and the

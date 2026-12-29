@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from tests.core.test_knowledge_agent_checks import (
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.evals.testing import ScriptedModelProvider
+from cayu.knowledge import at_use as at_use_module
 from cayu.knowledge._flag_settlement import confirm_knowledge_entry
 from cayu.knowledge.agent_checks import AgentRecheck
 from cayu.knowledge.at_use import knowledge_use_notes
@@ -223,6 +225,44 @@ async def test_asking_never_changes_what_unchecked_shows(unchecked) -> None:
         )
     # What unchecked shows is the same on both uses, asked or not.
     assert seen[0] == seen[1]
+
+
+async def test_a_question_open_already_shows_when_the_recheck_cannot_tell_again() -> None:
+    knowledge, notices = await _memory()
+    app = _app(_cannot_tell(3))
+    assert not (await _use(_registry(app), knowledge, notices, "first")).flags
+    # Another process: nothing holds the recheck there, so it runs again.
+    again = await _use(_registry(app), knowledge, notices, "again")
+    assert [flag.reason for flag in again.flags[REF]] == [RECHECK_CANNOT_TELL_REASON]
+    assert again.unchecked == {REF} and (await _state(notices)) == ("open", 1)
+
+
+@pytest.mark.parametrize("asked_before", [True, False])
+@pytest.mark.parametrize("answer", ["none", "acknowledged", "resolved"])
+async def test_a_question_answered_while_the_recheck_runs_is_waited_for_no_more(
+    monkeypatch, asked_before, answer
+) -> None:
+    knowledge, notices = await _memory()
+    app = _app(_cannot_tell(2))
+    options = {"ask_wait": timedelta(hours=1)}
+    if asked_before:
+        assert REF in (await _use(_registry(app, **options), knowledge, notices, "a")).awaiting
+    look = at_use_module.check_knowledge_at_use
+
+    async def then_answer(*args: Any, **kwargs: Any) -> Any:
+        found = await look(*args, **kwargs)
+        [flag] = await _asked(notices)
+        if answer == "acknowledged":
+            await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="person")
+        elif answer == "resolved":
+            await notices.resolve_notice(flag.notice.key)
+        return found
+
+    monkeypatch.setattr(at_use_module, "check_knowledge_at_use", then_answer)
+    notes = await _use(_registry(app, **options), knowledge, notices, "b")
+    assert (REF in notes.awaiting) is (answer == "none")
+    assert (REF in notes.flags) is (asked_before and answer == "none")
+    assert (REF in notes.unchecked) is (answer != "none")
 
 
 async def test_a_timeout_a_failure_or_an_unanswered_run_asks_nobody() -> None:

@@ -45,8 +45,10 @@ from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
     kept_revision,
     knowledge_correction_target,
+    proposed_revision_sha256,
     proposes_retirement,
     require_publishable,
+    still_proposed_revision,
 )
 from cayu.knowledge.maintenance_contracts import (
     KnowledgeMaintenanceDecision,
@@ -113,6 +115,7 @@ from cayu.storage._knowledge_rejection import (
 from cayu.storage._knowledge_retirement import (
     APPLIED_REVISION_ANNOTATION,
     KeptRetirement,
+    created_again,
     keep_retirement,
     kept_retirement,
     refuse_drop_of_kept,
@@ -302,6 +305,7 @@ class _KnowledgeReviewStore(Protocol):
         access_scope: KnowledgeAccessScope,
         operation_id: str,
         expected_revision: int | None = None,
+        expected_sha256: str | None = None,
     ) -> KnowledgePublicationReceipt: ...
 
     async def list_entries(
@@ -790,11 +794,7 @@ class KnowledgeReviewWorkflow:
         except PermissionError:
             current = None
         still = (
-            current
-            if current is not None
-            and current.revision == ref.revision
-            and current.status is KnowledgeStatus.ACTIVE
-            else None
+            current if current is not None and still_proposed_revision(proposal, current) else None
         )
         return ref, still, current
 
@@ -821,6 +821,11 @@ class KnowledgeReviewWorkflow:
                     f"{ref.entry_id!r}, which {proposal.id!r} corrects, isn't among the notes "
                     "you review any more, so nothing was corrected; drop the proposal."
                 )
+            if (corrected[2].revision, corrected[2].status) == (
+                ref.revision,
+                KnowledgeStatus.ACTIVE,
+            ):
+                raise ValueError(created_again(proposal, ref, "correct"))
             raise ValueError(
                 f"Knowledge entry {proposal.id!r} corrects revision {ref.revision} of "
                 f"{ref.entry_id!r}, which is no longer its current, kept revision; drop the "
@@ -871,6 +876,7 @@ class KnowledgeReviewWorkflow:
                     cast("KnowledgeStore", self.store),
                     still,
                     expected_revision=ref.revision,
+                    expected_sha256=proposed_revision_sha256(kept),
                     by=reviewer_identity,
                     access_scope=self.access_scope,
                     evidence=await evidence_of(self.store, kept, access_scope=self.access_scope)
@@ -1218,6 +1224,7 @@ class KnowledgeReviewWorkflow:
         reviewer_version: str,
         reason: str | None = None,
         annotations: dict[str, object] | None = None,
+        expected_sha256: str | None = None,
     ) -> KnowledgeReviewRejection:
         """Archive one exact kept (active) revision with the reviewer's decision bound to it.
 
@@ -1225,6 +1232,10 @@ class KnowledgeReviewWorkflow:
         the reviewer, the reason and the annotations in its metadata, authenticated by the
         publication receipt ``operation_id`` names. Repeating the same decision under the
         same ``operation_id`` replays it; a different decision under it conflicts.
+
+        ``expected_sha256`` (``cayu.knowledge.records.knowledge_revision_sha256``) is the digest
+        of the revision that was judged: with it, another entry created since under the same ID
+        isn't archived (``KnowledgeRevisionConflict``).
         """
         decision = KnowledgeRejectionDecision(
             reviewer_identity=reviewer_identity,
@@ -1232,7 +1243,9 @@ class KnowledgeReviewWorkflow:
             reason=reason,
             annotations={} if annotations is None else annotations,
         )
-        return await archive_reviewed(self, entry_id, expected_revision, operation_id, decision)
+        return await archive_reviewed(
+            self, entry_id, expected_revision, operation_id, decision, expected_sha256
+        )
 
     async def load_review_archive(
         self,

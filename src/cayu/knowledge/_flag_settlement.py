@@ -405,6 +405,7 @@ async def revise_knowledge_entry(
     entry: KnowledgeEntry,
     *,
     expected_revision: int,
+    expected_sha256: str | None = None,
     by: str,
     text: str | None = None,
     title: str | None = None,
@@ -443,6 +444,9 @@ async def revise_knowledge_entry(
     ``valid_until`` is until when the revision holds, and ``remove_valid_until`` leaves it
     without a date; without either it keeps the current one. A date that has passed is taken,
     as it is on a new entry.
+
+    ``expected_sha256`` is the digest of the revision the edit was proposed for: the store
+    refuses it for another entry created since under the same ID.
 
     ``correction`` records the keep of the correction the edit applies (the proposal's
     ``entry_id``, the operation id, the decision's annotations), beside who edited.
@@ -596,6 +600,8 @@ async def revise_knowledge_entry(
             expected_revision=entry.revision,
             evidence=written,
             access_scope=access_scope,
+            # Only a kept proposal names it, so other edits keep the call they always made.
+            **({} if expected_sha256 is None else {"expected_sha256": expected_sha256}),
         )
     except NotImplementedError:
         raise KnowledgeSettlementRefused(

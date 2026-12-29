@@ -63,6 +63,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    knowledge_revision_sha256,
     validity_for_new_text,
 )
 
@@ -79,6 +80,8 @@ if TYPE_CHECKING:
 
 #: Where a proposed correction records what it corrects.
 KNOWLEDGE_CORRECTION_METADATA_KEY = "cayu:correction"
+#: Where that record keeps the digest of the revision it was made for.
+_REVISION_SHA256 = "revision_sha256"
 #: The annotation on the archive of a kept correction naming the entry it was applied to.
 KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION = "applied_to"
 #: What a model's proposal asks for when it came with no flag, in its record's ``change``:
@@ -225,6 +228,29 @@ def knowledge_correction_target(entry: KnowledgeEntry) -> tuple[KnowledgeRevisio
     return ref, reason
 
 
+def proposed_revision_sha256(proposal: KnowledgeEntry) -> str | None:
+    """The digest of the revision that ``proposal``, a proposed change, was made for;
+    ``None`` for one written before proposals recorded it."""
+
+    recorded = proposal.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY)
+    digest = recorded.get(_REVISION_SHA256) if isinstance(recorded, dict) else None
+    return digest if type(digest) is str else None
+
+
+def still_proposed_revision(proposal: KnowledgeEntry, current: KnowledgeEntry) -> bool:
+    """Whether ``current`` is the kept revision that ``proposal`` asks to change, and not
+    another entry's, created under the same ID after that one was deleted for good. A
+    proposal without the digest is held to the ID and the revision number alone."""
+
+    target = knowledge_correction_target(proposal)
+    return (
+        target is not None
+        and (current.id, current.revision) == (target[0].entry_id, target[0].revision)
+        and current.status is KnowledgeStatus.ACTIVE
+        and proposed_revision_sha256(proposal) in (None, knowledge_revision_sha256(current))
+    )
+
+
 def proposes_retirement(entry: KnowledgeEntry) -> bool:
     """Whether keeping ``entry``, a proposed change, archives the revision it names."""
 
@@ -368,6 +394,7 @@ def build_revision_proposal(
                 KNOWLEDGE_CORRECTION_METADATA_KEY: {
                     "entry_id": entry.id,
                     "revision": entry.revision,
+                    _REVISION_SHA256: knowledge_revision_sha256(entry),
                     "reason": reason,
                     "proposed_at": at.isoformat(),
                     **record,
@@ -1163,14 +1190,13 @@ async def revision_proposed(
     return target is not None and target[0] == ref
 
 
-async def pending_knowledge_correction(
-    knowledge: Any, ref: KnowledgeRevisionRef, reason: str
+def pending_knowledge_correction(
+    found: Any, ref: KnowledgeRevisionRef, reason: str
 ) -> KnowledgeEntry | None:
-    """The correction proposed for ``ref`` for ``reason`` while it waits for review, read
-    through ``knowledge`` in the reader's scope; ``None`` when there is none, it was kept or
-    dropped, or the reader can't see it."""
+    """``found``, what the reader's scope has under ``knowledge_correction_id(ref, reason)``,
+    if it is that correction and waits for review; ``None`` when there is none, it was kept
+    or dropped, or the reader can't see it."""
 
-    found = await knowledge.get_entry(knowledge_correction_id(ref, reason))
     if not isinstance(found, KnowledgeEntry) or found.status is not KnowledgeStatus.PENDING:
         return None
     if knowledge_correction_target(found) != (ref, reason):

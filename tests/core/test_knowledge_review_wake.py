@@ -15,12 +15,15 @@ from tests.core.test_sleep_until_children import _child, _results, _sleep, _spaw
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.knowledge import at_use as at_use_module
+from cayu.knowledge import checks as checks_module
 from cayu.knowledge._flag_settlement import confirm_knowledge_entry
 from cayu.knowledge._review_wait import review_token
 from cayu.knowledge.checks import RECHECK_CANNOT_TELL_REASON, KnowledgeChecks
 from cayu.knowledge.flags import knowledge_flag_key
 from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.providers.base import ModelStreamEvent
+from cayu.runtime._tool_round_executor import ToolRoundExecutor
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import InterruptSessionRequest
@@ -231,6 +234,78 @@ async def _settle(world: _World, how: str) -> None:
         # Elsewhere, as by another process: no fast path, the worker's pass finds it.
         await world.notices.acknowledge_notice(KEY, 1, by="person")
     await _swept(world.app)
+
+
+# When a person answers a question that was open before the session read the entry.
+_ANSWERED = (
+    "before the first read",
+    "during a check",
+    "during a held recheck",
+    "after the last look",
+    "before the wait is stored",
+    "before its wake is",
+)
+
+
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("how", ["acknowledge", "resolve", "elsewhere"])
+@pytest.mark.parametrize("when", _ANSWERED)
+def test_no_session_stays_asleep_on_an_answered_question(
+    when, how, owned, tmp_path, monkeypatch
+) -> None:
+    async def run() -> None:
+        async with _World("sqlite" if owned else "memory", tmp_path) as world:
+            answered = []
+
+            def answers_around(target, name, *, after=False):
+                """A person answers just before the first call of ``name``, or after it."""
+
+                original = getattr(target, name)
+
+                async def answering(*args, **kwargs):
+                    if after:
+                        result = await original(*args, **kwargs)
+                    if not answered:
+                        answered.append(when)
+                        await _settle(world, how)
+                    return result if after else await original(*args, **kwargs)
+
+                monkeypatch.setattr(target, name, answering)
+
+            if when == "before the first read":
+                answered.append(when)
+                await _settle(world, how)
+            elif when == "during a check":
+                answers_around(checks_module, "_run_checks")
+            elif when == "during a held recheck":
+                monkeypatch.setattr(KnowledgeChecks, "_recheck_held", lambda *_: not answered)
+                answers_around(checks_module, "_validity")
+            elif when == "after the last look":
+                answers_around(at_use_module, "_last_look", after=True)
+            elif when == "before the wait is stored":
+                answers_around(ToolRoundExecutor, "checkpoint_pending_user_input")
+            else:
+                answers_around(session_wakes, "_publish_session_wake")
+            if owned:
+                job = {"session_id": "s", "agent": "reader"}
+                await world.tasks.create_task(TaskCreate(task_id="own", type="job", input=job))
+                await world.work()
+            else:
+                await world.run()
+            assert answered == [when]
+            offered = when in _ANSWERED[3:]
+            transcript = await world.sessions.load_transcript("s")
+            assert bool(_REVIEW.findall(_results(transcript, "read_1")[0].content)) is offered
+            if offered:
+                if not owned:
+                    # Nothing swept or reconciled since: storing the wait found the answer.
+                    assert await world.wake_ids() == ["1", _EARLY_ID]
+                    assert await world.work() == 1
+                await world.woke()
+            assert (await world.sessions.load("s")).status is SessionStatus.COMPLETED
+            assert world.clock.now < world.end
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])

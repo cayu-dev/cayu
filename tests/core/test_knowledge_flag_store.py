@@ -339,6 +339,6 @@ def test_a_store_that_cant_give_its_identity_at_use_reads_no_flags_rather_than_n
         )
         # The flags couldn't be read: the use says so rather than reporting this store
         # as having none.
-        assert result.existing is None
+        assert result.flags_unread and not result.flags
 
     asyncio.run(run())

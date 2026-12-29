@@ -216,7 +216,8 @@ def _successor(previous: Task) -> TaskCreate | None:
 
 
 async def _publish_session_wake(app: CayuApp, pending: PendingUserInput) -> None:
-    """Create the first wake attempt for a committed pause; a replay converges on it."""
+    """Create the first wake attempt for a committed pause; a replay converges on it. A call
+    that may wake already gets its early attempt too, so it goes on at once."""
 
     wake = pending.wake
     if wake is None:
@@ -224,6 +225,16 @@ async def _publish_session_wake(app: CayuApp, pending: PendingUserInput) -> None
     await app.create_task(
         _attempt_task(pending.session_id, pending.input_id, wake.deadline, 1, wake.deadline)
     )
+    try:
+        # What the call waits on may have ended before the pause was committed, when there was
+        # no sleeping call to wake. Asked now, after the commit, it is seen here; ended later,
+        # it finds this call asleep.
+        await _ensure_early_attempt(app, pending, asleep=True)
+    except Exception as exc:
+        # Reconciliation on the worker's cadence asks again.
+        _logger.warning(
+            "Could not ask whether %s may wake early (%s).", pending.session_id, type(exc).__name__
+        )
 
 
 async def _open_wake(app: CayuApp, session: Session) -> tuple[PendingUserInput | None, bool]:

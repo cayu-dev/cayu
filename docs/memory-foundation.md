@@ -1936,11 +1936,13 @@ the use waited, one racing it, later ones), in the knowledge tools and automatic
 checking or showing flags or not. Before offering a wait, the use checks that the entry
 is still active at that revision. Without an entry reader it checks the open flags again
 in the notice store. An unresolved notice alone can still offer a wait on an old revision.
-If the last read fails, the text stays withheld without a wait. A revision no check judged
+A question known to be open counts until a later read says it isn't: when a read fails,
+the text stays withheld. Without an entry read there is no wait to offer. A revision no
+check judged
 in a use (held, timed out, no free slot, can't tell) has its flags read again once the
 checks finish. That bounded read also catches a question another use asked meanwhile.
-A revision this use judged still correct is shown on that judgement, and so is one whose
-question is asked after the use read its flags. Without
+A revision this use judged still correct is shown on that judgement, unless one of its
+reads found an open question on it. Without
 bound checks or their notice store, nothing is withheld, and a use that cannot read
 that store shows the revision as the rest of the use decides. A person's answer ends it
 at once; after the window the revision shows as `unchecked` says. So one question holds
@@ -1968,15 +1970,19 @@ by default), and an app that acknowledges or resolves the flag itself starts the
 at once in its own process (one background sweep at a time; other notices start none).
 Either way it is the wake the deadline would deliver, with the same result, and reads
 one notice per question asked, again just before it wakes.
+An answer can also come after the wait was offered and before the session sleeps. Once the
+session's pause is stored the question is read once more, and if it isn't open any more the
+wake starts at once. If that read fails, the worker's next pass starts it.
 Editing the entry, retiring it, or keeping a correction of it resolves the old revision's
 question as soon as the change is stored (one notice read, a write only when there is a
 question; acknowledged ones too, as the flag maintenance pass does). The server's edit,
 retire and keep routes resolve it through the app, and so do a check's or the model's
 correction and the model's archive where the app's checks are bound. The app starts an
 early wake for a session already asleep. The revision is checked when the wait is offered.
-If the change lands after the offer and the session starts waiting after the app's sweep,
-the next worker reconciliation finds the settled question. A local `cayu knowledge edit`
-also relies on that reconciliation. The flag maintenance pass still settles questions
+If the change lands after the offer, the read once the session's pause is stored finds the
+settled question. A local `cayu knowledge edit`
+for a session already asleep relies on the worker's reconciliation. The flag
+maintenance pass still settles questions
 left by a scheduled correction, a maintenance decision, deletion, pruning or a failed
 resolve. A failed resolve never fails the change.
 
@@ -2061,8 +2067,9 @@ the flag every wrong verdict raises:
   Its metadata (`cayu:correction`) says which revision it corrects, for which reason,
   which check proposed it and the check's evidence; `cayu knowledge show` prints them. While it
   waits, the model is shown the proposed text in place of the old revision's, marked as
-  unreviewed. A wrong verdict without a correction raises its flag and nothing more, as
-  before.
+  unreviewed. A wrong verdict without a correction raises its flag, and while the flag is
+  open the revision doesn't count as checked: it is shown with the flag, or, where flags are
+  hidden or with `unchecked="withhold"`, as `unchecked` says.
   Where the application's rule for new knowledge keeps it without review, it is published
   as `"correct"` does instead (below).
 - `"withhold"`: no correction is written. The revision is listed without its text, with
@@ -2138,8 +2145,8 @@ the older revision, a recall projection frozen before the correction, or a searc
 not caught up yet all get the corrected text. Once a later revision replaces the
 correction (a person's edit), the older revision is shown as it was: the current text is
 no longer the check's. With checks registered, each read looks at the current revision of
-the entries it shows: the checks at use read it anyway; with checks off at use, that is
-one more bounded read, within the flag lookup's deadline.
+the entries it shows once the checks are done, also with checks off at use, within the flag
+lookup's deadline.
 
 When several checks find one revision wrong, each raises its flag on it; then at most one
 correction replaces it, the first in the checks' order that is published. The other
@@ -2177,9 +2184,8 @@ no pending entries can neither write a proposal nor see one: it sees the flag as
 and the scheduled pass, given a scope that admits them, proposes instead. A proposal that
 can't be written (that scope, or a store with a `KnowledgeBasisRequirement` when neither
 the correction nor the wrong revision says what it rests on) is logged, and the flag
-stands alone. Reading the proposals adds at most one more bounded read to a result that
-has an open flag a check raised: within the flag lookup's deadline, and never failing the
-result.
+stands alone. The proposals are read together with the current entries once the checks are
+done, within the flag lookup's deadline, and never failing the result.
 
 Application code proposes an edit of its own with
 `propose_knowledge_edit(store, entry, text=..., proposer=..., reason=..., metadata=...)`
@@ -2190,7 +2196,9 @@ an application that mirrors a source of its own can read there which wording was
 Its id comes from the revision, the proposer, the reason and the whole edit, so the same
 edit of one revision is proposed once, whatever became of it. An edit changes the text;
 one that leaves it as it is writes nothing (`unchanged`). One of a revision that is no
-longer current is refused to the proposer.
+longer current is refused to the proposer. So is one whose `entry` differs from the stored
+revision, since the same ID and revision number may by then belong to an entry created again:
+pass the entry as it was read, not a shortened or changed copy.
 
 A proposal of either kind that a person could neither keep nor drop isn't written: its
 review request must fit one activation request, its metadata must leave room for a drop's
@@ -2231,6 +2239,11 @@ proposal is stale: keeping it is refused, saying the revision it corrects is no 
 current, and it can only be dropped. If the check still finds the new revision wrong, it
 proposes again for that revision. An edit that lands between the keep's check and its
 own edit stands, and is logged; the kept proposal then stays as an entry of its own.
+
+A proposal holds a digest of the revision it was made for, and the store compares it when the
+keep writes: an entry created under the id of one that was deleted for good isn't that entry,
+though its revisions start over, so the keep is refused and changes nothing there. A proposal
+without the digest, written by an earlier release, is compared by id and revision number.
 
 `cayu knowledge flags show ENTRY_ID` names each flag's proposed correction, if the
 reader can see one, with whether it waits for review, was kept or was dropped, and how to
@@ -2293,11 +2306,26 @@ then the model waits for the verdicts, each check bounded by `check_timeout_seco
 (1 s) and the whole result by `deadline_seconds` (2 s). Revisions not settled by the
 deadline count as can't tell, and a slow store is cut off rather than waited for. At most
 100 revisions are checked per result. A tool given its own flag store, other than the
-application's, reads it once, alongside the checks. So one result waits at most the flag
-lookup's deadline plus the check deadline (4 s with the defaults), and never more.
-A result with an open flag a check raised, under `wrong="propose"`, also reads the
-corrections proposed for it, within the flag lookup's deadline once more (see "When the
-fix is known").
+application's, reads it once, alongside the checks.
+
+What is shown is decided once the checks are done, from the flags, the current entries and
+the corrections proposed for them as they are then. A result that waited for a check (or ran
+out of time) reads the flags once more, then every entry with one `get_entries`. One that
+waited for none (nothing to check, or verdicts that still stand) uses what the checks read,
+and reads together only the flagged entries and their corrections, and any entry past the
+100. The shipped valid-until check reads nothing but the entry, so nothing waits for it. With
+`ask_wait`, a revision left unjudged, or a question already open, counts as a wait too.
+All this has the flag lookup's
+deadline once more, so one result waits at most twice that deadline plus the check deadline
+(6 s with the defaults). Whatever the use learned holds until a later read says otherwise,
+also when a read fails: a question known to be open withholds the text, and a correction
+that a check of this use published is shown. A revision shows as it is only when the checks judged
+exactly that revision and found it right, or none applies to it. Otherwise a correction that
+stands at that moment is shown in its place, or it counts as not checked. An entry edited,
+archived or deleted while its checks ran, or a correction dropped then, never leaves a text
+that was found wrong looking checked; only `unchecked="silent"` says nothing about it.
+A flag a person closed meanwhile isn't shown, and a question answered meanwhile isn't
+waited for; the revision then counts as not checked until its next use.
 
 `max_concurrency` (8) bounds the checks one registry runs at once in the whole process,
 across every result, session and event loop. At use a check waits for a free slot until
@@ -2518,6 +2546,9 @@ they aren't covered, so their flags stay as they are. Reading past them is bound
 pass deadline, which then leaves the scan incomplete. The change trigger reports them as
 `skipped`. At use, a revision past the 100 checked per result, or one whose entry wasn't
 read by the deadline, counts as not checked before its exemption is known.
+Which corrections stand in at use has no such number: the current entries and the
+corrections are read with one `KnowledgeStore.get_entries`. A store of your own that doesn't
+override it is read one entry at a time.
 
 ### Not waiting for a recheck
 
@@ -3743,7 +3774,8 @@ publishes it as the entry's next revision; keeping a retirement archives the ent
 knowledge archive` does, with the model's reason, in the reviewer's name. A proposed
 retirement never becomes active itself: the entry is archived first, then the proposal. When
 the entry changes while a proposal waits, a keep is refused and the proposal can only be
-dropped. A keep that stops after the entry was archived leaves the proposal waiting; the next
+dropped, also when it was deleted for good and another was created under its id. A keep that
+stops after the entry was archived leaves the proposal waiting; the next
 keep or drop of it ends it as kept, in the name of whoever kept it. A direct change resolves
 the open flags on the replaced revision; after a keep, a flag pass does.
 

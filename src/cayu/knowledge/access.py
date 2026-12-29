@@ -481,7 +481,9 @@ class ScopedKnowledgeAccess:
             ),
         )
 
-    async def append_entry_revision(self, entry, chunks=None, *, expected_revision, evidence=None):
+    async def append_entry_revision(
+        self, entry, chunks=None, *, expected_revision, expected_sha256=None, evidence=None
+    ):
         return await self._call(
             "modify",
             lambda: self.__store.append_entry_revision(
@@ -490,6 +492,7 @@ class ScopedKnowledgeAccess:
                 expected_revision=expected_revision,
                 evidence=evidence,
                 access_scope=self.__scope,
+                **({} if expected_sha256 is None else {"expected_sha256": expected_sha256}),
             ),
         )
 

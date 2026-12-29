@@ -117,11 +117,11 @@ async def _store(
     return store
 
 
-async def _notes(store, checks, notices, *, session_id="session_1", scope=_SCOPE):
+async def _notes(store, checks, notices, *, session_id="session_1", scope=_SCOPE, refs=(NOTE,)):
     from cayu.knowledge.checks import scoped_knowledge_reader
 
     return await knowledge_use_notes(
-        [NOTE],
+        list(refs),
         flags=notices,
         knowledge=scoped_knowledge_reader(store, scope),
         session_id=session_id,

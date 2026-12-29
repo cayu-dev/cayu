@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import itertools
 import re
 from datetime import UTC, datetime, timedelta
 
@@ -43,6 +44,7 @@ from cayu.evals.runtime_replay import (
     _require_candidate_boundary,
 )
 from cayu.knowledge import at_use
+from cayu.knowledge import checks as checks_module
 from cayu.knowledge._review_wait import read_review_token, review_token
 from cayu.knowledge.at_use import (
     KNOWLEDGE_REVIEW_PREFIX,
@@ -56,13 +58,18 @@ from cayu.knowledge.checks import (
     KnowledgeCheckBinding,
     KnowledgeChecks,
     KnowledgeCheckVerdict,
+    KnowledgeCorrection,
     knowledge_checks_scope,
+    scoped_knowledge_reader,
 )
+from cayu.knowledge.corrections import apply_knowledge_correction
 from cayu.knowledge.flags import (
     knowledge_evidence_audience,
+    knowledge_flag_key,
     list_knowledge_flags,
     raise_knowledge_flag,
 )
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.notices import InMemoryNoticeStore
 from cayu.providers.base import ModelStreamEvent
@@ -275,21 +282,364 @@ def test_a_use_whose_recheck_another_use_held_and_asked_is_withheld() -> None:
     asyncio.run(run())
 
 
-def test_nothing_is_read_again_unless_a_revision_is_left_unjudged() -> None:
+@pytest.mark.parametrize("then", ["answered", "resolved", "unreadable", "still open"])
+def test_a_question_answered_while_a_held_use_reads_the_store_is_waited_for_no_more(
+    then: str,
+) -> None:
+    class Failing(InMemoryNoticeStore):
+        fails = False
+
+        async def list_notices_with_prefixes(self, *args, **kwargs):
+            if self.fails:
+                raise RuntimeError("not now")
+            return await super().list_notices_with_prefixes(*args, **kwargs)
+
+    async def run() -> None:
+        knowledge, notices = _Gated(), Failing()
+        knowledge.waiting.set()
+        await knowledge.create_entry(_entry(), access_scope=SCOPE)
+        app = _checker_app(_cannot_tell(1))
+        checks = _registry(app, ask_wait=WAIT)
+        try:
+            assert REF in (await _use(checks, knowledge, notices, "a")).awaiting
+            # B reads the open question, its recheck is held, and it waits on the store.
+            knowledge.waiting.clear()
+            knowledge.release.clear()
+            second = asyncio.create_task(_use(checks, knowledge, notices, "b"))
+            await knowledge.waiting.wait()
+            key = await _asked_key(notices)
+            if then == "answered":
+                await notices.acknowledge_notice(key, 1, by="person")
+            elif then == "resolved":
+                await notices.resolve_notice(key)
+            notices.fails = then == "unreadable"
+            knowledge.release.set()
+            notes = await second
+            # Known to be open until a read says otherwise; the wait asks again as it starts.
+            known_open = then in ("still open", "unreadable")
+            assert (REF in notes.awaiting) is known_open and (REF in notes.withheld) is known_open
+            assert (REF in notes.flags) is known_open
+        finally:
+            await app.aclose()
+
+    asyncio.run(run())
+
+
+# The reads of one use that can say something about a question: every flag before the checks,
+# the recheck's own lookup, every flag after the checks, and the entries then.
+_READS = ("first flags", "lookup", "last flags", "last entries")
+
+
+@pytest.mark.parametrize(
+    ("how", "unchecked"), [("raises", "mark"), ("raises", "silent"), ("hangs", "mark")]
+)
+@pytest.mark.parametrize(
+    "failing", [(), *itertools.combinations(_READS, 1), *itertools.combinations(_READS, 2)]
+)
+@pytest.mark.parametrize("asked", ["before", "now", "answered at the lookup", "answered after it"])
+def test_a_question_known_to_be_open_withholds_the_text_whatever_reads_fail(
+    monkeypatch, asked, failing, how, unchecked
+) -> None:
+    """Whatever a read of this use said last about the question holds: open, and the text is
+    withheld; closed, and no wait is offered."""
+
+    said: list[bool] = []
+    failed: list[str] = []
+    counting = False
+
+    async def read(name: str) -> None:
+        if name in failing and counting:
+            failed.append(name)
+            if how == "raises":
+                raise RuntimeError("not now")
+            await asyncio.sleep(60)
+
+    class Notices(InMemoryNoticeStore):
+        lists = 0
+
+        async def list_notices_with_prefixes(self, *args, **kwargs):
+            if not counting:
+                return await super().list_notices_with_prefixes(*args, **kwargs)
+            self.lists += 1
+            await read("first flags" if self.lists == 1 else "last flags")
+            found = await super().list_notices_with_prefixes(*args, **kwargs)
+            said.append(any(notice.status == "open" for notice in found))
+            return found
+
+        async def get_notice(self, key):
+            await read("lookup")
+            found = await super().get_notice(key)
+            if counting and found is not None:
+                said.append(found.status == "open")
+            return found
+
+        async def raise_notice(self, *args, **kwargs):
+            found = await super().raise_notice(*args, **kwargs)
+            said.append(found.status == "open")
+            return found
+
+    class Knowledge(InMemoryKnowledgeStore):
+        async def get_entries(self, *args, **kwargs):
+            await read("last entries")
+            return await super().get_entries(*args, **kwargs)
+
+    async def run() -> None:
+        nonlocal counting
+        knowledge, notices = Knowledge(), Notices()
+        await knowledge.create_entry(_entry(), access_scope=SCOPE)
+        app = _checker_app(_cannot_tell(2))
+        options = {"ask_wait": WAIT, "unchecked": unchecked}
+
+        async def answer() -> None:
+            nonlocal counting
+            counting = False
+            await notices.acknowledge_notice(await _asked_key(notices), 1, by="person")
+            counting = True
+
+        if asked == "answered at the lookup":
+            ask = checks_module.ask_about_cannot_tell
+
+            async def answered(*args, **kwargs):
+                await answer()
+                return await ask(*args, **kwargs)
+
+            monkeypatch.setattr(checks_module, "ask_about_cannot_tell", answered)
+        elif asked == "answered after it":
+            look = at_use.check_knowledge_at_use
+
+            async def then_answered(*args, **kwargs):
+                found = await look(*args, **kwargs)
+                if counting:
+                    await answer()
+                return found
+
+            monkeypatch.setattr(at_use, "check_knowledge_at_use", then_answered)
+        try:
+            if asked != "now":
+                await _ask(notices)
+            said.clear()
+            counting = True
+            notes = await knowledge_use_notes(
+                [REF],
+                flags=notices,
+                knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+                session_id="s",
+                checks=KnowledgeCheckBinding(_registry(app, **options), notices=notices),
+                timeout_seconds=2 if how == "raises" else 0.5,
+            )
+        finally:
+            counting = False
+            await app.aclose()
+        is_open = bool(said) and said[-1]
+        assert (REF in notes.withheld) is is_open
+        assert (REF in notes.awaiting) is is_open
+        if unchecked == "mark" and not is_open:
+            assert REF in notes.unchecked
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fails", ["the lookup under the other key", "the read after asking"])
+def test_a_question_found_or_asked_holds_when_the_read_beside_it_fails(monkeypatch, fails) -> None:
+    class Notices(InMemoryNoticeStore):
+        lists = 0
+
+        async def list_notices_with_prefixes(self, *args, **kwargs):
+            self.lists += 1
+            if self.lists > 1:
+                raise RuntimeError("not now")
+            return await super().list_notices_with_prefixes(*args, **kwargs)
+
+        async def get_notice(self, key):
+            if fails == "the lookup under the other key" and key == unnamed:
+                raise RuntimeError("not now")
+            return await super().get_notice(key)
+
+    unnamed = knowledge_flag_key(REF, RECHECK_CANNOT_TELL_REASON)
+
+    async def run() -> None:
+        knowledge, notices = await _memory(Notices())
+        store_id = await knowledge.read_store_identity()
+        reader = scoped_knowledge_reader(knowledge, SCOPE)
+        get_entry = reader.get_entry
+
+        async def read(entry_id, **kwargs):
+            if await InMemoryNoticeStore.get_notice(
+                notices, knowledge_flag_key(REF, RECHECK_CANNOT_TELL_REASON, store_id)
+            ):
+                raise RuntimeError("not now")
+            return await get_entry(entry_id, **kwargs)
+
+        if fails == "the read after asking":
+            monkeypatch.setattr(reader, "get_entry", read)
+        else:
+            ask = checks_module.ask_about_cannot_tell
+
+            async def asked_elsewhere(*args, **kwargs):
+                await notices.raise_notice(
+                    knowledge_flag_key(REF, RECHECK_CANNOT_TELL_REASON, store_id), "Asked"
+                )
+                return await ask(*args, **kwargs)
+
+            monkeypatch.setattr(checks_module, "ask_about_cannot_tell", asked_elsewhere)
+        app = _checker_app(_cannot_tell(1))
+        try:
+            notes = await knowledge_use_notes(
+                [REF],
+                flags=notices,
+                knowledge=reader,
+                session_id="s",
+                checks=KnowledgeCheckBinding(_registry(app, ask_wait=WAIT), notices=notices),
+            )
+        finally:
+            await app.aclose()
+        assert notices.lists == 2
+        assert REF in notes.withheld and REF in notes.awaiting
+
+    asyncio.run(run())
+
+
+class _Told:
+    """A reader that notes which revision of ``REF`` it last gave or wrote, and fails or hangs
+    where ``before`` does."""
+
+    def __init__(self, knowledge, before) -> None:
+        self._reader = scoped_knowledge_reader(knowledge, SCOPE)
+        self._before = before
+        self.current = None
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+    async def get_entry(self, entry_id, **kwargs):
+        await self._before("entry")
+        found = await self._reader.get_entry(entry_id, **kwargs)
+        if entry_id == REF.entry_id and not kwargs:
+            self.current = found
+        return found
+
+    async def get_entries(self, entry_ids):
+        await self._before("last entries")
+        found = await self._reader.get_entries(entry_ids)
+        if REF.entry_id in entry_ids:
+            self.current = found.get(REF.entry_id)
+        return found
+
+    async def append_entry_revision(self, *args, **kwargs):
+        self.current = await self._reader.append_entry_revision(*args, **kwargs)
+        return self.current
+
+
+_KNOWN_BY = ("first flags", "entry", "last flags", "last entries")
+_CORRECTED = "What the note should say."
+
+
+@pytest.mark.parametrize("how", ["raises", "hangs"])
+@pytest.mark.parametrize(
+    "failing",
+    [(), *itertools.combinations(_KNOWN_BY, 1), *itertools.combinations(_KNOWN_BY, 2)],
+)
+@pytest.mark.parametrize("by", ["this check", "another use"])
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_correction_known_to_be_published_is_shown_whatever_reads_fail(
+    monkeypatch, asked, by, failing, how
+) -> None:
+    """Whatever a read or a write of this use said last about the note holds: a correction
+    published in its place is shown, and no wait is offered for the revision it replaced."""
+
+    said: list[bool] = []
+    evidence = KnowledgeContradictionEvidence(source="files", summary="It moved.")
+    correction = KnowledgeCorrection(text=_CORRECTED)
+
+    async def before(name: str) -> None:
+        if name in failing:
+            if how == "raises":
+                raise RuntimeError("not now")
+            await asyncio.sleep(60)
+
+    class Notices(InMemoryNoticeStore):
+        lists = 0
+
+        async def list_notices_with_prefixes(self, *args, **kwargs):
+            self.lists += 1
+            await before("first flags" if self.lists == 1 else "last flags")
+            found = await super().list_notices_with_prefixes(*args, **kwargs)
+            asks = [n for n in found if n.key.startswith(KEY) and n.status == "open"]
+            said.append(bool(asks))
+            return found
+
+    async def run() -> None:
+        knowledge, notices = InMemoryKnowledgeStore(), Notices()
+        await knowledge.create_entry(_entry(), access_scope=SCOPE)
+        reader = _Told(knowledge, before)
+        wrong = KnowledgeCheckVerdict.wrong("plain_gone", evidence, correction=correction)
+        verdict = wrong if by == "this check" else KnowledgeCheckVerdict.still_correct()
+        if by == "another use":
+            look = at_use.check_knowledge_at_use
+
+            async def then_published(*args, **kwargs):
+                found = await look(*args, **kwargs)
+                other = scoped_knowledge_reader(knowledge, SCOPE)
+                assert await apply_knowledge_correction(
+                    other,
+                    await other.get_entry(REF.entry_id),
+                    correction,
+                    reason="plain_gone",
+                    check_id="plain",
+                    evidence=evidence,
+                    at=datetime.now(UTC),
+                )
+                return found
+
+            monkeypatch.setattr(at_use, "check_knowledge_at_use", then_published)
+        if asked:
+            await _ask(notices)
+        checks = _checks(
+            lambda: datetime.now(UTC), verdict, ask_wait=WAIT, wrong="correct", deadline_seconds=1
+        )
+        notes = await knowledge_use_notes(
+            [REF],
+            flags=notices,
+            knowledge=reader,
+            session_id="s",
+            checks=KnowledgeCheckBinding(checks, notices=notices),
+            timeout_seconds=2 if how == "raises" else 0.5,
+        )
+        published = reader.current is not None and reader.current.revision == 2
+        shown = notes.wrong.get(REF)
+        assert (shown is not None and shown.correction == _CORRECTED) is published
+        if by == "this check":
+            assert published or "entry" in failing
+        else:
+            # Both reads of the last look share one deadline. After a flag read that used it
+            # up, only a store that answers at once is still heard.
+            if not (how == "hangs" and "last flags" in failing):
+                assert published is ("last entries" not in failing)
+        is_open = bool(said) and said[-1]
+        assert (REF in notes.withheld) is (published or is_open)
+        # Offered only where the use knows the note as it was asked about.
+        known = reader.current is not None and not published
+        assert (REF in notes.awaiting) is (is_open and known)
+
+    asyncio.run(run())
+
+
+def test_only_a_use_that_ran_a_check_reads_the_flags_again_whoever_is_asked() -> None:
     async def run() -> None:
         knowledge, notices = await _memory(_Listing())
         clock = _Clock(datetime.now(UTC))
         # Judged still correct last: its confirmation spares the plain check after it.
-        for verdict, ask_wait, again in (
-            (CANNOT_TELL, None, 0),
-            (CANNOT_TELL, WAIT, 1),
-            (None, WAIT, 0),
+        for verdict, ask_wait, reads in (
+            (CANNOT_TELL, None, 2),
+            (CANNOT_TELL, WAIT, 2),
+            (None, WAIT, 1),
         ):
             lists = notices.lists
             main = await _use(_checks(clock, verdict), knowledge, notices)
-            once, notices.lists = notices.lists - lists, lists
+            assert notices.lists - lists == 2
+            lists = notices.lists
             notes = await _use(_checks(clock, verdict, ask_wait=ask_wait), knowledge, notices)
-            assert notices.lists - lists == once + again and _view(notes) == _view(main)
+            assert notices.lists - lists == reads and _view(notes) == _view(main)
 
     asyncio.run(run())
 
@@ -574,3 +924,32 @@ async def _asked_key(notices) -> str:
         if flag.ref == REF and flag.reason == RECHECK_CANNOT_TELL_REASON
     ]
     return asked.notice.key
+
+
+def test_without_checks_a_note_that_cannot_be_read_keeps_no_other_from_its_wait() -> None:
+    other = KnowledgeRevisionRef(entry_id="other-note", revision=1)
+
+    async def run() -> None:
+        knowledge, notices = await _memory()
+        await knowledge.create_entry(_entry(other.entry_id), access_scope=SCOPE)
+        for ref in (REF, other):
+            await _ask(notices, ref)
+        reader = scoped_knowledge_reader(knowledge, SCOPE)
+        get_entry = reader.get_entry
+
+        async def read(entry_id, **kwargs):
+            if entry_id == REF.entry_id:
+                raise RuntimeError("not now")
+            return await get_entry(entry_id, **kwargs)
+
+        reader.get_entry = read
+        checks = KnowledgeChecks([], ask_on_cannot_tell=True, ask_wait=WAIT)
+        notes = await knowledge_use_notes(
+            [REF, other],
+            flags=notices,
+            knowledge=reader,
+            checks=KnowledgeCheckBinding(checks, notices=notices),
+        )
+        assert notes.withheld == {REF, other} and set(notes.awaiting) == {other}
+
+    asyncio.run(run())

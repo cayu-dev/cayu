@@ -108,17 +108,24 @@ def reviewable(entry: object, ref: KnowledgeRevisionRef) -> bool:
     )
 
 
+def _nothing(flag: KnowledgeFlag, *, asked_now: bool) -> None:
+    pass
+
+
 async def publish_question(
     flags: StoreFlags,
     finding: KnowledgeFlagFinding,
     read: Callable[[str], Awaitable[Any]],
     review: Callable[[str], Awaitable[Any]] | None = None,
+    *,
+    saw: Callable[..., None] = _nothing,
 ) -> KnowledgeFlag | None:
     """The knowledge reader and notice writer may be in different stores or processes.
 
     Skip a verdict already out of date. If the edit's settlement ran before the write
     committed, the read after it sees the change and settles the question here. A later
     edit sees the committed question itself. A writer may commit even when cancelled.
+    ``saw`` is told of the question as soon as it is written, and when it is settled here.
     """
     ref = finding.ref
     if not reviewable(await read(ref.entry_id), ref):
@@ -133,7 +140,9 @@ async def publish_question(
         # An inaccessible entry isn't proof it changed. Don't settle another reader's
         # question on that evidence. The maintenance pass can also check for deletion.
         if not current and isinstance(entry, KnowledgeEntry) and entry.id == ref.entry_id:
-            await flags.resolve(ref, finding.reason)
+            settled = await flags.resolve(ref, finding.reason)
+            if settled is not None:
+                saw(settled, asked_now=True)
         return current
 
     async def finish(write_error: BaseException | None = None) -> bool:
@@ -167,7 +176,14 @@ async def publish_question(
         if outcome.cancellation is not None:
             raise outcome.cancellation
         if outcome.error is not None:
-            raise outcome.error
+            # The question is written, and nothing says that the entry changed since.
+            _LOG.warning(
+                "The question about %s@%d was asked but the entry couldn't be read again: %s",
+                ref.entry_id,
+                ref.revision,
+                type(outcome.error).__name__,
+            )
+            return True
         return bool(outcome.result)
 
     try:
@@ -184,6 +200,7 @@ async def publish_question(
         # even if the follow-up read fails too.
         await finish(error)
         raise
+    saw(flag, asked_now=True)
     return flag if await finish() else None
 
 
@@ -195,14 +212,16 @@ async def ask_about_cannot_tell(
     *,
     knowledge: Any,
     known: Iterable[KnowledgeFlag] | None = None,
-) -> KnowledgeFlag | None:
+    saw: Callable[..., None] = _nothing,
+) -> None:
     """Ask a person about ``ref`` when :func:`may_ask`, through ``writer`` (the notice
-    store when ``None``); the flag raised, or the one already open (as read, nothing
-    written), or ``None``. Nothing without a notice store to decide by; a failure is
-    logged. Text and audience are written together."""
+    store when ``None``). ``saw`` is told of the open question as soon as it is known, and
+    whether this call raised it (``asked_now``); one that was open already is not written
+    again. Nothing without a notice store to decide by; a failure is logged. Text and
+    audience are written together."""
 
     if notices is None:
-        return None
+        return
     try:
         flags = await StoreFlags.of(notices, knowledge, writer=writer)
         listed = [
@@ -211,19 +230,28 @@ async def ask_about_cannot_tell(
             if flag.reason == RECHECK_CANNOT_TELL_REASON and flags.owns(flag)
         ]
         if listed:
-            return listed[0] if listed[0].status == "open" else None
-        questions = await flags.notices_for(ref, RECHECK_CANNOT_TELL_REASON)
+            if listed[0].status == "open":
+                saw(listed[0], asked_now=False)
+            return
+        # An open one that was found holds, even if another key couldn't be read.
+        questions, failed = await flags.notices_found(ref, RECHECK_CANNOT_TELL_REASON)
         for current in questions:
             if current.status == "open":
                 # Asked by another use since this one read its flags: already open.
-                return knowledge_flag(current)
+                already = knowledge_flag(current)
+                if already is not None:
+                    saw(already, asked_now=False)
+                return
+        if failed is not None:
+            raise failed
         if not all(_askable(current) for current in questions):
-            return None
-        return await publish_question(
+            return
+        await publish_question(
             flags,
             cannot_tell_finding(ref, verdict),
             knowledge.get_entry,
             getattr(knowledge, "get_review_entry", None),
+            saw=saw,
         )
     except asyncio.CancelledError:
         raise
@@ -234,7 +262,6 @@ async def ask_about_cannot_tell(
             ref.revision,
             type(error).__name__,
         )
-        return None
 
 
 @dataclass(frozen=True)

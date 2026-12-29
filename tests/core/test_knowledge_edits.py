@@ -334,12 +334,15 @@ async def test_a_keep_that_could_not_be_published_decides_nothing(store) -> None
     assert (await _entry(store)).revision == 3
 
 
-async def test_the_edit_is_built_on_the_stored_revision_not_the_callers_copy(store) -> None:
+async def test_an_edit_needs_the_revision_as_it_was_read(store) -> None:
     entry = await _entry(store)
-    copy = entry.model_copy(update={"labels": {"team": "other"}, "text": "Cut short."})
-    proposed = await propose_knowledge_edit(store, copy, access_scope=ALL, **EDIT)
-    proposal = await store.get_entry(proposed.proposal_id or "", access_scope=ALL)
-    assert proposal.labels == {"team": "billing"}
+    for changed in ({"labels": {"team": "other"}}, {"text": "Cut short."}):
+        with pytest.raises(KnowledgeRevisionConflict, match="isn't the one that was read"):
+            await propose_knowledge_edit(
+                store, entry.model_copy(update=changed), access_scope=ALL, **EDIT
+            )
+    proposed = await propose_knowledge_edit(store, entry, access_scope=ALL, **EDIT)
+    assert proposed.outcome == "proposed"
 
 
 async def test_a_keep_cut_off_before_it_published_is_finished_by_its_retry(store) -> None:
