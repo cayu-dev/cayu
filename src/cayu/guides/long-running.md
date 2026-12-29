@@ -35,8 +35,13 @@ approval_policy = AlwaysRequireApprovalToolPolicy(
 ```
 
 Register the tool with `tool_policy=approval_policy`. Each call pauses the
-session durably until `app.resolve_tool_approval(...)` or the Developer dashboard's
-Pending page resolves it; resolving after the expiry denies the call.
+session durably until the approval is resolved; resolving after the expiry
+denies the call. A page of the application's own shows and settles the approval
+with the dashboard's Inbox parts (`cayu guide app-ui#use-the-dashboards-inbox-parts`)
+or `client.js` (`cayu guide app-ui#show-the-agents-inbox`), as the signed-in person
+and with no decision route of its own. The Developer dashboard's Pending page
+resolves it too, and `app.resolve_tool_approval(...)` is for a trusted caller that
+settles the approval itself.
 `ctx.idempotency_key` is stable for the call, including Cayu's one replay after
 a crash, so pass it to your provider. Deep guides: `cayu guide durable-operations`
 and `cayu guide tool-effects`.
@@ -99,6 +104,15 @@ Pass it as `CayuApp(human_review_policy=review_policy, ...)`, in every process o
 durable store needs a key for it: `cayu keys generate --review-key --env-file .env` writes
 `CAYU_HUMAN_REVIEW_KEY`, and Cayu Cloud sets one for you. With a policy, a decision has to
 carry the `reference` of the review the person saw.
+
+A page of the application's own can use the dashboard's Inbox parts
+(`cayu guide app-ui#use-the-dashboards-inbox-parts`) or `client.js`
+(`cayu guide app-ui#show-the-agents-inbox`). With this policy, configure
+`ProtectedReviewPart` or fetch the review and send its `reference` as
+`review_reference` (`cayu guide docs/human-review#in-an-agents-own-app`).
+The page settles the approval as the signed-in person without a decision route
+of its own. `app.resolve_tool_approval(...)` is for a trusted caller that
+settles the approval itself.
 
 This is a whole approval queue for the terminal, with no table of its own:
 
@@ -208,8 +222,12 @@ When your workflow already knows the exact call, use `app.propose_tool_call(...)
 No model is called, so the text can't drift. The agent's tool policy decides
 whether to ask for approval, just as for a model-raised call. Guards apply
 even to an approver's edits. If approval is required, the session pauses as
-usual. The Pending page or `app.resolve_tool_approval(...)` resolves the
-approval, and a restarted worker can resume the session. Use
+usual. A page of the application's own shows and settles the approval with the
+dashboard's Inbox parts (`cayu guide app-ui#use-the-dashboards-inbox-parts`) or
+`client.js` (`cayu guide app-ui#show-the-agents-inbox`), as the signed-in person
+and with no decision route of its own. The Pending page resolves it too,
+`app.resolve_tool_approval(...)` is for a trusted caller that settles the
+approval itself, and a restarted worker can resume the session. Use
 `ToolCallProposalOutcome.from_events(...)` to check the proposal's status. Pass
 `task_id`, `task_worker_id` and `task_lease_expires_at` to attach a task, or
 run `cayu.approvals.tool_call_proposal_request(...)` yourself. The arguments

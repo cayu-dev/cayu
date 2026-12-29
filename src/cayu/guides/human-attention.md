@@ -292,7 +292,15 @@ inbox (`cayu guide docs/inbox`) lists the same
 actions with their `attention_id` and settles an approval or question in one
 non-streaming call, recording the authenticated person. From a terminal,
 `cayu inbox list`, `show`, `approve`, `deny` and `dismiss` use those routes, locally or
-for a Cayu Cloud Agent with `--application`; each takes an item id or `--session ID`. In code:
+for a Cayu Cloud Agent with `--application`; each takes an item id or `--session ID`.
+
+A page of the application's own shows and settles the approval with the
+dashboard's Inbox parts (`cayu guide app-ui#use-the-dashboards-inbox-parts`) or
+`client.js` (`cayu guide app-ui#show-the-agents-inbox`), as the signed-in person
+and with no decision route of its own. `app.resolve_tool_approval(...)` is for a
+trusted caller that settles the approval itself.
+
+In code:
 
 - Question: `app.resolve_user_input(UserInputResponse(...))` or
   `POST /api/user-input/resolve`.

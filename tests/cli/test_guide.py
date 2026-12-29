@@ -1245,6 +1245,39 @@ def test_shipped_guides_and_skills_address_docs_via_cayu_guide_and_commands_run(
         len(tokens) == 2 and tokens[1].startswith("docs/") and "#" in tokens[1]
         for tokens in commands_run
     )
+    assert ("guide", "app-ui#use-the-dashboards-inbox-parts") in commands_run
+    assert ("guide", "app-ui#show-the-agents-inbox") in commands_run
+
+
+def test_approval_guides_point_to_inbox_parts_before_sdk_resolver(capsys) -> None:
+    targets = (
+        "app-ui#use-the-dashboards-inbox-parts",
+        "app-ui#show-the-agents-inbox",
+    )
+    for target in targets:
+        assert main(["guide", target]) == 0, target
+        assert capsys.readouterr().out
+
+    sections = (
+        "human-attention#answer-through-runtime",
+        "long-running#approval-before-a-side-effect",
+        "long-running#show-a-person-what-they-approve",
+        "long-running#approval-without-a-model-turn",
+    )
+    for section_ref in sections:
+        assert main(["guide", section_ref]) == 0, section_ref
+        section = capsys.readouterr().out
+        resolver_pos = section.index("app.resolve_tool_approval")
+        for target in targets:
+            link = f"`cayu guide {target}`"
+            assert link in section, f"{section_ref} missing {link}"
+            assert section.index(link) < resolver_pos, (
+                f"{section_ref} must name {link} before app.resolve_tool_approval"
+            )
+        if section_ref == "long-running#show-a-person-what-they-approve":
+            queue_pos = section.index("# approval_queue.py")
+            for target in targets:
+                assert section.index(f"`cayu guide {target}`") < queue_pos
 
 
 def test_restart_tests_guide_example_runs_across_a_restart(capsys, tmp_path: Path) -> None:
