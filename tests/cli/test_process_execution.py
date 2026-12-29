@@ -356,9 +356,13 @@ def test_embedded_supervisor_stops_on_caller_event_without_taking_signals(tmp_pa
 
     async def scenario():
         stop = asyncio.Event()
+        # Publish readiness only after the index is on disk. The supervisor
+        # can stop the child as soon as it sees the final name.
         script = (
             "import os,sys,time; from pathlib import Path; "
-            "Path(sys.argv[1]).write_text(os.environ['CAYU_WORKER_INDEX']); time.sleep(60)"
+            "ready = Path(sys.argv[1]); pending = ready.with_suffix('.tmp'); "
+            "pending.write_text(os.environ['CAYU_WORKER_INDEX']); "
+            "pending.replace(ready); time.sleep(60)"
         )
         commands = [
             ProcessWorkerCommand(
@@ -412,7 +416,11 @@ def test_startup_failure_reaps_already_started_children(tmp_path, failure):
     from cayu.runtime._process_workers import ProcessWorkerCommand, supervise_process_workers
 
     async def scenario():
-        script = "import os,time; from pathlib import Path; Path('child').write_text(str(os.getpid())); time.sleep(60)"
+        script = (
+            "import os,time; from pathlib import Path; "
+            "pending = Path('child.tmp'); pending.write_text(str(os.getpid())); "
+            "pending.replace('child'); time.sleep(60)"
+        )
         commands = [
             ProcessWorkerCommand((sys.executable, "-c", script), tmp_path, os.environ.copy())
         ]
