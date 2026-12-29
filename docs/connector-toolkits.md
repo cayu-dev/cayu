@@ -59,6 +59,13 @@ carries some is refused.
 A package's own toolkit declares its slots the same way: set `Tool.connection_slots` to a
 `cayu.connections.ConnectionSlot` on each tool it returns.
 
+## Restarting with pending work
+
+The built-in toolkit tools and their approval policies declare stable behavior identities.
+Keep the same tools, connection slots and options when restarting a worker with pending
+approvals. A session saved before its tools had stable identities can still be refused
+after an upgrade. Finish those approvals with the original worker before replacing it.
+
 ## Connector package tools
 
 Provisional ([stability](stability.md)). A connector package in Cayu Cloud can define its Agent

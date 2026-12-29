@@ -182,6 +182,11 @@ def tools(
             connectors=CONNECTORS,
             scopes=(METADATA_SCOPE, *tool.SCOPES),
             description="GitHub repositories, pull requests and issues",
+            behavior={
+                "repositories": allowed,
+                "reviewer_app": reviewer_app,
+                "plain_comments": plain_comments if tool.NAME == COMMENT else None,
+            },
         )
         for tool in made
     ]
@@ -229,7 +234,7 @@ def _merge_reason(arguments: Mapping[str, Any]) -> str:
     return f"Merge {_target(arguments)} at head {_head(arguments)}{how}."
 
 
-_REASONS: dict[str, Callable[[Mapping[str, Any]], str]] = {
+_REASON_FUNCTIONS: dict[str, Callable[[Mapping[str, Any]], str]] = {
     COMMENT: lambda arguments: f"Comment on {_target(arguments)}.",
     RERUN_FAILED_JOBS: lambda arguments: (
         f"Rerun the failed jobs of workflow run {_common.reason_argument(arguments.get('run_id'))}"
@@ -240,6 +245,10 @@ _REASONS: dict[str, Callable[[Mapping[str, Any]], str]] = {
         f"Update the branch of {_target(arguments)} at head {_head(arguments)}."
     ),
     MERGE_PULL: _merge_reason,
+}
+_REASONS = {
+    name: _common.IdentifiedReason(f"cayu:github:{name}:reason", reason)
+    for name, reason in _REASON_FUNCTIONS.items()
 }
 
 

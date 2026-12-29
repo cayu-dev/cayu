@@ -3,6 +3,7 @@ the approval wrapper."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping
@@ -92,11 +93,30 @@ _RATE_LIMITED = "Too many calls; retry after {delay}."
 
 
 def declaring(
-    tool: _T, slot: str, *, connectors: tuple[str, ...], scopes: tuple[str, ...], description: str
+    tool: _T,
+    slot: str,
+    *,
+    connectors: tuple[str, ...],
+    scopes: tuple[str, ...],
+    description: str,
+    behavior: Mapping[str, Any] | None = None,
 ) -> _T:
     """``tool``, declaring the slot it calls through: the toolkit's connectors, the scopes the
     tool needs and the toolkit's description (``Tool.connection_slots``)."""
 
+    if tool.execution_profile_identity is None:
+        # Slot and toolkit options can change what an approved call does.
+        # Do not put connection clients or raw configuration into the profile.
+        material = json.dumps(
+            [slot, behavior], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+        version = "1-" + hashlib.sha256(material.encode()).hexdigest()
+        identity = ExecutionProfileBehaviorIdentity(
+            name=f"cayu:connector:{tool.name}",
+            behavior_version=version,
+            implementation_version="1",
+        )
+        tool.spec = tool.spec.model_copy(update={"execution_profile_identity": identity})
     tool.connection_slots = (
         ConnectionSlot(name=slot, connectors=connectors, scopes=scopes, description=description),
     )
