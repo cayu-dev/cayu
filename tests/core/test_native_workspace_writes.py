@@ -187,6 +187,9 @@ def start(tmp_path):
     for process in started:
         process.kill()
         process.wait()
+    if (tmp_path / "work").exists():
+        # A command whose supervisor was killed goes on until this.
+        (tmp_path / "work" / "end").touch()
     if _runs(tmp_path / "work"):
         os.kill(int((tmp_path / "work" / "grandchild").read_text()), signal.SIGKILL)
 
