@@ -4135,139 +4135,142 @@ class SessionCompaction:
                 raise SessionCompactionAttemptSuperseded(
                     "Session compaction operation claim expired before renewal."
                 )
-            try:
-                await asyncio.wait_for(
-                    stop.wait(),
-                    timeout=min(sleep_seconds, remaining_claim_seconds),
-                )
-            except TimeoutError:
-                confirmed_claim_expires_at = state.confirmed_claim_expires_at
-                if (
-                    confirmed_claim_expires_at is not None
-                    and confirmed_claim_expires_at > claim_expires_at
-                ):
-                    claim_expires_at = confirmed_claim_expires_at
+            if sleep_seconds > 0:
                 try:
-                    claim_expires_at = (
-                        await self._reconcile_compaction_operation_claim_before_deadline(
-                            session_id=session.id,
-                            idempotency_key=request.idempotency_key,
-                            operation_id=operation_id,
-                            attempt_id=attempt_id,
-                            state=state,
-                        )
+                    await asyncio.wait_for(
+                        stop.wait(),
+                        timeout=min(sleep_seconds, remaining_claim_seconds / 2),
                     )
-                except SessionCompactionAttemptSuperseded:
-                    raise
-                except Exception:
-                    # The renewal transaction below revalidates the exact claim
-                    # against store time. A failed read cannot make a worker
-                    # clock authoritative for lease ownership.
+                except TimeoutError:
                     pass
-                remaining_seconds = state.remaining_claim_seconds()
-                if remaining_seconds <= 0:
-                    raise SessionCompactionAttemptSuperseded(
-                        "Session compaction operation claim expired before renewal."
-                    ) from None
-                renewal_started_monotonic = time.monotonic()
-                renewal_task = asyncio.create_task(
-                    self._renew_compaction_operation_claim(
-                        session=session,
-                        request=request,
-                        operation_id=operation_id,
-                        attempt_id=attempt_id,
-                        claim_expires_at=claim_expires_at,
-                        commit_started=(renewal_commit_started := threading.Event()),
-                    )
+                else:
+                    return
+            if stop.is_set():
+                return
+            confirmed_claim_expires_at = state.confirmed_claim_expires_at
+            if (
+                confirmed_claim_expires_at is not None
+                and confirmed_claim_expires_at > claim_expires_at
+            ):
+                claim_expires_at = confirmed_claim_expires_at
+            try:
+                claim_expires_at = await self._reconcile_compaction_operation_claim_before_deadline(
+                    session_id=session.id,
+                    idempotency_key=request.idempotency_key,
+                    operation_id=operation_id,
+                    attempt_id=attempt_id,
+                    state=state,
                 )
-                state.pending_store_task = renewal_task
-                renewal_task.add_done_callback(state.observe_store_task)
-                try:
-                    done, _pending = await asyncio.wait(
-                        {renewal_task},
-                        timeout=remaining_seconds,
-                    )
-                    if renewal_task not in done:
-                        if not renewal_commit_started.is_set():
-                            renewal_task.cancel()
-                        confirmed_claim_expires_at = state.confirmed_claim_expires_at
-                        if (
-                            confirmed_claim_expires_at is not None
-                            and confirmed_claim_expires_at > claim_expires_at
-                        ):
-                            claim_expires_at = (
-                                await self._reconcile_compaction_operation_claim_before_deadline(
-                                    session_id=session.id,
-                                    idempotency_key=request.idempotency_key,
-                                    operation_id=operation_id,
-                                    attempt_id=attempt_id,
-                                    state=state,
-                                )
-                            )
-                            sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS
-                            continue
-                        raise SessionCompactionAttemptSuperseded(
-                            "Session compaction operation claim renewal was not confirmed "
-                            "before its lease deadline."
-                        )
-                    claim_expires_at = renewal_task.result()
-                    state.confirm_claim(
-                        claim_expires_at,
-                        claim_deadline_monotonic=(
-                            renewal_started_monotonic
-                            + _SESSION_OPERATION_CLAIM_LEASE.total_seconds()
-                        ),
-                    )
-                except asyncio.CancelledError as cancellation:
-                    renewal_failure: BaseException | None = None
-                    if renewal_task.done():
-                        renewal_failure = _completed_session_operation_child_failure(
-                            renewal_task,
-                            operation="Session compaction claim renewal",
-                        )
-                    elif not renewal_commit_started.is_set():
+            except SessionCompactionAttemptSuperseded:
+                raise
+            except Exception:
+                # The renewal transaction below revalidates the exact claim
+                # against store time. A failed read cannot make a worker
+                # clock authoritative for lease ownership.
+                pass
+            remaining_seconds = state.remaining_claim_seconds()
+            if remaining_seconds <= 0:
+                raise SessionCompactionAttemptSuperseded(
+                    "Session compaction operation claim expired before renewal."
+                )
+            renewal_started_monotonic = time.monotonic()
+            renewal_task = asyncio.create_task(
+                self._renew_compaction_operation_claim(
+                    session=session,
+                    request=request,
+                    operation_id=operation_id,
+                    attempt_id=attempt_id,
+                    claim_expires_at=claim_expires_at,
+                    commit_started=(renewal_commit_started := threading.Event()),
+                )
+            )
+            state.pending_store_task = renewal_task
+            renewal_task.add_done_callback(state.observe_store_task)
+            try:
+                done, _pending = await asyncio.wait(
+                    {renewal_task},
+                    timeout=remaining_seconds,
+                )
+                if renewal_task not in done:
+                    if not renewal_commit_started.is_set():
                         renewal_task.cancel()
-                    if renewal_failure is not None:
-                        cancellation.add_note(
-                            "Session compaction claim renewal also failed during "
-                            f"cancellation: {type(renewal_failure).__name__}: "
-                            f"{renewal_failure}"
-                        )
-                        raise cancellation from renewal_failure
-                    raise
-                except SessionCompactionAttemptSuperseded:
-                    raise
-                except Exception as exc:
-                    try:
-                        durable_claim_expires_at = (
+                    confirmed_claim_expires_at = state.confirmed_claim_expires_at
+                    if (
+                        confirmed_claim_expires_at is not None
+                        and confirmed_claim_expires_at > claim_expires_at
+                    ):
+                        claim_expires_at = (
                             await self._reconcile_compaction_operation_claim_before_deadline(
                                 session_id=session.id,
                                 idempotency_key=request.idempotency_key,
                                 operation_id=operation_id,
                                 attempt_id=attempt_id,
                                 state=state,
-                                candidate_claim_deadline_monotonic=(
-                                    renewal_started_monotonic
-                                    + _SESSION_OPERATION_CLAIM_LEASE.total_seconds()
-                                ),
                             )
                         )
-                    except SessionCompactionAttemptSuperseded as ownership_failure:
-                        raise ownership_failure from exc
-                    except Exception as reconciliation_failure:
-                        exc.add_note(
-                            "Session compaction claim renewal reconciliation also failed: "
-                            f"{type(reconciliation_failure).__name__}: "
-                            f"{reconciliation_failure}"
+                        sleep_seconds = 0.0
+                        continue
+                    raise SessionCompactionAttemptSuperseded(
+                        "Session compaction operation claim renewal was not confirmed "
+                        "before its lease deadline."
+                    )
+                claim_expires_at = renewal_task.result()
+                state.confirm_claim(
+                    claim_expires_at,
+                    claim_deadline_monotonic=(
+                        renewal_started_monotonic + _SESSION_OPERATION_CLAIM_LEASE.total_seconds()
+                    ),
+                )
+            except asyncio.CancelledError as cancellation:
+                renewal_failure: BaseException | None = None
+                if renewal_task.done():
+                    renewal_failure = _completed_session_operation_child_failure(
+                        renewal_task,
+                        operation="Session compaction claim renewal",
+                    )
+                elif not renewal_commit_started.is_set():
+                    renewal_task.cancel()
+                if renewal_failure is not None:
+                    cancellation.add_note(
+                        "Session compaction claim renewal also failed during "
+                        f"cancellation: {type(renewal_failure).__name__}: "
+                        f"{renewal_failure}"
+                    )
+                    raise cancellation from renewal_failure
+                raise
+            except SessionCompactionAttemptSuperseded:
+                raise
+            except Exception as exc:
+                try:
+                    durable_claim_expires_at = (
+                        await self._reconcile_compaction_operation_claim_before_deadline(
+                            session_id=session.id,
+                            idempotency_key=request.idempotency_key,
+                            operation_id=operation_id,
+                            attempt_id=attempt_id,
+                            state=state,
+                            candidate_claim_deadline_monotonic=(
+                                renewal_started_monotonic
+                                + _SESSION_OPERATION_CLAIM_LEASE.total_seconds()
+                            ),
                         )
-                    else:
-                        if durable_claim_expires_at > claim_expires_at:
-                            claim_expires_at = durable_claim_expires_at
-                            sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS
-                            continue
-                    sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_RETRY_SECONDS
-                    continue
-                sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS
+                    )
+                except SessionCompactionAttemptSuperseded as ownership_failure:
+                    raise ownership_failure from exc
+                except Exception as reconciliation_failure:
+                    exc.add_note(
+                        "Session compaction claim renewal reconciliation also failed: "
+                        f"{type(reconciliation_failure).__name__}: "
+                        f"{reconciliation_failure}"
+                    )
+                else:
+                    if durable_claim_expires_at > claim_expires_at:
+                        claim_expires_at = durable_claim_expires_at
+                        sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS
+                        continue
+                sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_RETRY_SECONDS
+                continue
+            sleep_seconds = _SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS
 
     async def _persist_compaction_attempt_events(
         self,

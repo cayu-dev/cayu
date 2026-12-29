@@ -21,7 +21,6 @@ from tests.core._explicit_compaction_fixtures import (
 from tests.lost_worker_lease import StoreTime
 from tests.worker_thread_waits import WORKER_WAIT_LIMIT_S, worker_reaches
 
-import cayu.runtime._session_engine as session_engine_module
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.budgets.base import BudgetLimit, BudgetPolicy, BudgetReservation, InMemoryBudgetLedger
@@ -2868,11 +2867,18 @@ def test_compact_session_heartbeat_timeout_honors_concurrent_publication_renewal
     class StalledFirstHeartbeatStore(InMemorySessionStore):
         invocation_lifecycle_command_version = 1
 
-        def __init__(self, *, ownership_clock: Callable[[], datetime]) -> None:
+        def __init__(
+            self,
+            *,
+            ownership_clock: Callable[[], datetime],
+            expected_second_expiry: datetime,
+        ) -> None:
             super().__init__(ownership_clock=ownership_clock)
+            self._expected_second_expiry = expected_second_expiry
             self.heartbeat_started = asyncio.Event()
             self.release_heartbeat = asyncio.Event()
             self.heartbeat_retried = asyncio.Event()
+            self.second_deadline_observed = asyncio.Event()
             self.stalled = False
 
         async def publish_session_operation_guarded_with_store_time(
@@ -2884,9 +2890,22 @@ def test_compact_session_heartbeat_timeout_honors_concurrent_publication_renewal
                 await self.release_heartbeat.wait()
             elif kwargs.get("events") == []:
                 self.heartbeat_retried.set()
-            return await super().publish_session_operation_guarded_with_store_time(
+            result = await super().publish_session_operation_guarded_with_store_time(
                 session_id, **kwargs
             )
+            if kwargs.get("events") and not self.release_heartbeat.is_set():
+                checkpoint = await self.load_checkpoint(session_id)
+                if isinstance(checkpoint, dict):
+                    record = (
+                        checkpoint.get("session_operations", {})
+                        .get("records", {})
+                        .get("compact-concurrent-publication-renewal")
+                    )
+                    if isinstance(record, dict) and isinstance(record.get("claim_expires_at"), str):
+                        expiry = datetime.fromisoformat(record["claim_expires_at"])
+                        if expiry >= self._expected_second_expiry:
+                            self.second_deadline_observed.set()
+            return result
 
     class PublishWhileHeartbeatStalledProvider(ModelProvider):
         name = "compaction-provider"
@@ -2926,7 +2945,7 @@ def test_compact_session_heartbeat_timeout_honors_concurrent_publication_renewal
         now = {"value": accepted_at}
         monotonic_now = {"value": 0.0}
         monkeypatch.setattr(
-            session_engine_module,
+            _session_compaction,
             "time",
             SimpleNamespace(monotonic=lambda: monotonic_now["value"]),
         )
@@ -2945,7 +2964,10 @@ def test_compact_session_heartbeat_timeout_honors_concurrent_publication_renewal
             now["value"] = accepted_at + timedelta(seconds=1)
             monotonic_now["value"] = 1.0
 
-        store = StalledFirstHeartbeatStore(ownership_clock=lambda: now["value"])
+        store = StalledFirstHeartbeatStore(
+            ownership_clock=lambda: now["value"],
+            expected_second_expiry=accepted_at + timedelta(seconds=4),
+        )
         provider = PublishWhileHeartbeatStalledProvider(
             store=store,
             advance_clock=advance_publication_clock,
@@ -3002,6 +3024,8 @@ def test_compact_session_heartbeat_timeout_honors_concurrent_publication_renewal
             # This is past the original two-second deadline, but remains
             # inside the two-second lease measured from event publication.
             monotonic_now["value"] = 2.1
+            await asyncio.sleep(0.1)
+            assert _session_compaction.time.monotonic() == 2.1
             # Wait for the stalled renewal to time out and a new heartbeat to
             # start, with the runtime clock fixed inside the renewed lease.
             await asyncio.wait_for(store.heartbeat_retried.wait(), timeout=10)
@@ -3022,24 +3046,389 @@ def test_compact_session_heartbeat_timeout_honors_concurrent_publication_renewal
             # own dispatch point establishes the next conservative deadline.
             now["value"] = accepted_at + timedelta(seconds=2)
             provider.release_second_dispatch.set()
-            async with asyncio.timeout(5):
-                while True:
-                    checkpoint = await store.load_checkpoint(created.id)
-                    assert checkpoint is not None
-                    record = checkpoint["session_operations"]["records"][
-                        "compact-concurrent-publication-renewal"
-                    ]
-                    if datetime.fromisoformat(record["claim_expires_at"]) >= (
-                        accepted_at + timedelta(seconds=4)
-                    ):
-                        break
-                    await asyncio.sleep(0)
+            await asyncio.wait_for(store.second_deadline_observed.wait(), timeout=5)
             store.release_heartbeat.set()
             events = await asyncio.wait_for(task, timeout=5)
             assert events[-1].type == EventType.SESSION_CHECKPOINTED
         finally:
             store.release_heartbeat.set()
             provider.release_second_dispatch.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+class _HeartbeatAsyncioProxy:
+    """Delegate asyncio calls while letting a test intercept heartbeat waits."""
+
+    def __init__(self, *, wait_for=None, wait=None) -> None:
+        self._wait_for = wait_for or asyncio.wait_for
+        self._wait = wait or asyncio.wait
+
+    def wait_for(self, *args, **kwargs):
+        return self._wait_for(*args, **kwargs)
+
+    def wait(self, *args, **kwargs):
+        return self._wait(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+
+def test_compact_session_heartbeat_renews_immediately_after_stalled_timeout_with_short_margin(
+    monkeypatch,
+) -> None:
+    class StalledFirstHeartbeatStore(InMemorySessionStore):
+        invocation_lifecycle_command_version = 1
+
+        def __init__(self, *, ownership_clock: Callable[[], datetime]) -> None:
+            super().__init__(ownership_clock=ownership_clock)
+            self.heartbeat_started = asyncio.Event()
+            self.release_heartbeat = asyncio.Event()
+            self.heartbeat_retried = asyncio.Event()
+            self.stalled = False
+
+        async def publish_session_operation_guarded_with_store_time(
+            self, session_id: str, **kwargs
+        ):
+            if not self.stalled and kwargs.get("events") == []:
+                self.stalled = True
+                self.heartbeat_started.set()
+                await self.release_heartbeat.wait()
+            elif kwargs.get("events") == []:
+                result = await super().publish_session_operation_guarded_with_store_time(
+                    session_id, **kwargs
+                )
+                self.heartbeat_retried.set()
+                return result
+            return await super().publish_session_operation_guarded_with_store_time(
+                session_id, **kwargs
+            )
+
+    class EarlyPublicationProvider(ModelProvider):
+        name = "compaction-provider"
+
+        def __init__(
+            self,
+            *,
+            store: StalledFirstHeartbeatStore,
+            on_first_publish: Callable[[], None],
+        ) -> None:
+            self._store = store
+            self._on_first_publish = on_first_publish
+            self.calls = 0
+            self.second_dispatch_started = asyncio.Event()
+            self.release_second_dispatch = asyncio.Event()
+
+        async def stream(self, request: ModelRequest):
+            self.calls += 1
+            if self.calls == 1:
+                await self._store.heartbeat_started.wait()
+                self._on_first_publish()
+            else:
+                self.second_dispatch_started.set()
+                await self.release_second_dispatch.wait()
+            yield ModelStreamEvent.text_delta(f"summary {self.calls}")
+            yield ModelStreamEvent.completed(
+                {
+                    "model": request.model,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
+            )
+
+    async def run() -> None:
+        accepted_at = datetime(2026, 7, 21, 12, 0, tzinfo=UTC)
+        now = {"value": accepted_at}
+        monotonic_now = {"value": 0.0}
+        observed_sleeps: list[float] = []
+        allow_heartbeat_timeout = asyncio.Event()
+        timed_out_first_heartbeat = {"done": False}
+        real_wait_for = asyncio.wait_for
+        real_wait = asyncio.wait
+
+        store = StalledFirstHeartbeatStore(ownership_clock=lambda: now["value"])
+
+        async def fake_wait_for(aw, timeout):
+            if store.heartbeat_retried.is_set():
+                return await real_wait_for(aw, timeout=timeout)
+            assert timeout is not None
+            observed_sleeps.append(timeout)
+            try:
+                return await real_wait_for(aw, timeout=0)
+            except TimeoutError:
+                monotonic_now["value"] += timeout
+                raise
+
+        async def fake_wait(fs, *, timeout=None, **kwargs):
+            if timeout is not None and len(fs) == 1:
+                await asyncio.sleep(0)
+                task_item = next(iter(fs))
+                if task_item.done():
+                    return {task_item}, set()
+                if store.heartbeat_started.is_set() and not timed_out_first_heartbeat["done"]:
+                    await allow_heartbeat_timeout.wait()
+                    timed_out_first_heartbeat["done"] = True
+                    return set(), set(fs)
+            return await real_wait(fs, timeout=timeout, **kwargs)
+
+        monkeypatch.setattr(
+            _session_compaction,
+            "time",
+            SimpleNamespace(monotonic=lambda: monotonic_now["value"]),
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "asyncio",
+            _HeartbeatAsyncioProxy(wait_for=fake_wait_for, wait=fake_wait),
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "_SESSION_OPERATION_CLAIM_LEASE",
+            timedelta(seconds=2),
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "_SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS",
+            1.0,
+        )
+
+        def advance_to_early_publication() -> None:
+            now["value"] = accepted_at + timedelta(seconds=0.5)
+            monotonic_now["value"] = 0.5
+
+        provider = EarlyPublicationProvider(
+            store=store,
+            on_first_publish=advance_to_early_publication,
+        )
+        app = CayuApp(
+            session_store=store,
+            enable_logging=False,
+            clock=lambda: now["value"],
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            context_policy=CheckpointCompactionContextPolicy(
+                compactor=ModelCompactor(
+                    provider=provider,
+                    model="summary-model",
+                    max_input_chars=1000,
+                ),
+                max_user_turns=1,
+            ),
+        )
+        created = await _create_profiled_session(
+            app,
+            store,
+            RunRequest(
+                agent_name="assistant",
+                session_id="sess_compact_stalled_short_margin",
+                messages=[],
+            ),
+            identity=SessionIdentity(provider_name="fake", model="fake-model"),
+        )
+        transcript = [
+            Message.text("user", "oversized " + "x" * 5000),
+            Message.text("user", "current"),
+        ]
+        await store.append_transcript_messages(created.id, transcript)
+        completed = await store.update_status(created.id, SessionStatus.COMPLETED)
+
+        async def collect() -> list[Event]:
+            return [
+                event
+                async for event in app.compact_session(
+                    CompactSessionRequest(
+                        session_id=created.id,
+                        idempotency_key="compact-stalled-short-margin",
+                        expected_run_epoch=completed.run_epoch,
+                        expected_transcript_cursor=len(transcript),
+                    )
+                )
+            ]
+
+        task = asyncio.create_task(collect())
+        try:
+            await asyncio.wait_for(provider.second_dispatch_started.wait(), timeout=5)
+            # First publication set claim_deadline_monotonic = 2.5. Advance to
+            # 2.0 so remaining (0.5s) is shorter than the heartbeat interval (1.0s).
+            now["value"] = accepted_at + timedelta(seconds=2)
+            monotonic_now["value"] = 2.0
+            allow_heartbeat_timeout.set()
+
+            retried_wait = asyncio.create_task(store.heartbeat_retried.wait())
+            done, _ = await asyncio.wait(
+                {task, retried_wait},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not retried_wait.done():
+                retried_wait.cancel()
+                await asyncio.gather(retried_wait, return_exceptions=True)
+            if task in done:
+                task.result()
+            assert store.heartbeat_retried.is_set()
+            assert observed_sleeps == [1.0]
+
+            provider.release_second_dispatch.set()
+            store.release_heartbeat.set()
+            events = await asyncio.wait_for(task, timeout=5)
+            assert events[-1].type == EventType.SESSION_CHECKPOINTED
+        finally:
+            allow_heartbeat_timeout.set()
+            store.release_heartbeat.set()
+            provider.release_second_dispatch.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_compact_session_heartbeat_retries_before_expiry_after_transient_error(
+    monkeypatch,
+) -> None:
+    accepted_at = datetime(2026, 7, 21, 12, 0, tzinfo=UTC)
+    now = {"value": accepted_at}
+    monotonic_now = {"value": 0.0}
+
+    class TransientLateHeartbeatStore(InMemorySessionStore):
+        invocation_lifecycle_command_version = 1
+
+        def __init__(self) -> None:
+            super().__init__(ownership_clock=lambda: now["value"])
+            self.heartbeat_attempts = 0
+            self.heartbeat_succeeded = asyncio.Event()
+
+        async def publish_session_operation_guarded_with_store_time(
+            self, session_id: str, **kwargs
+        ):
+            if kwargs.get("events") == []:
+                self.heartbeat_attempts += 1
+                if self.heartbeat_attempts == 1:
+                    # Leave only 2.0s before the 10.0s deadline, which is less
+                    # than the 5.0s retry delay.
+                    now["value"] = accepted_at + timedelta(seconds=8)
+                    monotonic_now["value"] = 8.0
+                    raise ConnectionError("transient compaction renewal failure")
+                result = await super().publish_session_operation_guarded_with_store_time(
+                    session_id, **kwargs
+                )
+                self.heartbeat_succeeded.set()
+                return result
+            return await super().publish_session_operation_guarded_with_store_time(
+                session_id, **kwargs
+            )
+
+    async def run() -> None:
+        observed_sleeps: list[float] = []
+        real_wait_for = asyncio.wait_for
+        store = TransientLateHeartbeatStore()
+
+        async def fake_wait_for(aw, timeout):
+            if store.heartbeat_succeeded.is_set():
+                return await real_wait_for(aw, timeout=timeout)
+            assert timeout is not None
+            observed_sleeps.append(timeout)
+            try:
+                return await real_wait_for(aw, timeout=0)
+            except TimeoutError:
+                monotonic_now["value"] += timeout
+                raise
+
+        monkeypatch.setattr(
+            _session_compaction,
+            "time",
+            SimpleNamespace(monotonic=lambda: monotonic_now["value"]),
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "asyncio",
+            _HeartbeatAsyncioProxy(wait_for=fake_wait_for),
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "_SESSION_OPERATION_CLAIM_LEASE",
+            timedelta(seconds=10),
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "_SESSION_OPERATION_CLAIM_HEARTBEAT_INTERVAL_SECONDS",
+            1.0,
+        )
+        monkeypatch.setattr(
+            _session_compaction,
+            "_SESSION_OPERATION_CLAIM_HEARTBEAT_RETRY_SECONDS",
+            5.0,
+        )
+
+        provider = BlockingCompactionProvider()
+        app = CayuApp(
+            session_store=store,
+            enable_logging=False,
+            clock=lambda: now["value"],
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            context_policy=CheckpointCompactionContextPolicy(
+                compactor=ModelCompactor(provider=provider, model="summary-model"),
+                max_user_turns=1,
+            ),
+        )
+        created = await _create_profiled_session(
+            app,
+            store,
+            RunRequest(
+                agent_name="assistant",
+                session_id="sess_compact_transient_retry_before_expiry",
+                messages=[],
+            ),
+            identity=SessionIdentity(provider_name="fake", model="fake-model"),
+        )
+        transcript = [
+            Message.text("user", "old request"),
+            Message.text("assistant", "old answer"),
+            Message.text("user", "current request"),
+        ]
+        await store.append_transcript_messages(created.id, transcript)
+        completed = await store.update_status(created.id, SessionStatus.COMPLETED)
+
+        async def collect() -> list[Event]:
+            return [
+                event
+                async for event in app.compact_session(
+                    CompactSessionRequest(
+                        session_id=created.id,
+                        idempotency_key="compact-transient-retry-before-expiry",
+                        expected_run_epoch=completed.run_epoch,
+                        expected_transcript_cursor=len(transcript),
+                    )
+                )
+            ]
+
+        task = asyncio.create_task(collect())
+        try:
+            await asyncio.wait_for(provider.started.wait(), timeout=5)
+            succeeded_wait = asyncio.create_task(store.heartbeat_succeeded.wait())
+            done, _ = await asyncio.wait(
+                {task, succeeded_wait},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not succeeded_wait.done():
+                succeeded_wait.cancel()
+                await asyncio.gather(succeeded_wait, return_exceptions=True)
+            if task in done:
+                task.result()
+            assert store.heartbeat_succeeded.is_set()
+            assert observed_sleeps == [1.0, 1.0]
+
+            provider.release.set()
+            events = await asyncio.wait_for(task, timeout=5)
+            assert events[-1].type == EventType.SESSION_CHECKPOINTED
+        finally:
+            provider.release.set()
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
