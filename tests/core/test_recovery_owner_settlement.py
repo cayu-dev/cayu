@@ -157,20 +157,22 @@ async def _paused(app: CayuApp) -> list:
 
 
 async def _user_input_recovery(store: _Store, hook: InterruptionHook):
-    store.fail_tool_completion = True
     app = _app(
         store, hook, _calls("ask_user", "side_effect"), [UserInputTool(), PureRecordingTool()]
     )
     paused = await _paused(app)
     awaiting = next(e for e in paused if e.type is EventType.SESSION_AWAITING_USER_INPUT)
-    resolved = [
-        event
-        async for event in app.resolve_user_input(
-            UserInputResponse(
-                session_id=_SESSION, input_id=awaiting.payload["input_id"], answer="yes"
+    from tests.runtime.runtime_recovery_support import fail_before_tool_result_stage
+
+    with fail_before_tool_result_stage("call_side_effect"):
+        resolved = [
+            event
+            async for event in app.resolve_user_input(
+                UserInputResponse(
+                    session_id=_SESSION, input_id=awaiting.payload["input_id"], answer="yes"
+                )
             )
-        )
-    ]
+        ]
     assert EventType.SESSION_INTERRUPTED in {event.type for event in resolved}
     return app, app.recover_user_input(
         UserInputRecoveryRequest(

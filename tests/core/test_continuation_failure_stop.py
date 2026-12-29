@@ -422,15 +422,9 @@ async def _supersede_an_answer(sessions, monkeypatch, *, start: str, waits: bool
             message="recorded outside",
         )
         if start == "recovery":
-            append = sessions.append_events
+            from tests.runtime.runtime_recovery_support import fail_before_tool_result_stage
 
-            async def lose_the_result(appended_id, events):
-                if any(e.type is EventType.TOOL_CALL_COMPLETED for e in events):
-                    raise RuntimeError("The tool's event was not stored.")
-                await append(appended_id, events)
-
-            with monkeypatch.context() as patch:
-                patch.setattr(sessions, "append_events", lose_the_result)
+            with fail_before_tool_result_stage("act"):
                 await _collect(app.resolve_user_input(answer))
         earlier = await _count(sessions, session_id)
         hook.seen.clear()

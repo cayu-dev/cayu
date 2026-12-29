@@ -902,7 +902,9 @@ async def _collect(entrance, request) -> list:
 
 
 def test_user_input_recovery_is_an_answer_and_a_recover():
-    store = FailingTerminalToolEventStore()
+    from tests.runtime.runtime_recovery_support import fail_before_tool_result_stage
+
+    store = InMemorySessionStore()
     app = CayuApp(session_store=store)
     app.register_provider(
         FakeProvider(
@@ -943,7 +945,8 @@ def test_user_input_recovery_is_an_answer_and_a_recover():
             answer="yes",
             resolved_by=_reviewer_actor(),
         )
-        crashed = await collect_user_input_events(app, response)
+        with fail_before_tool_result_stage("call_1"):
+            crashed = await collect_user_input_events(app, response)
         assert crashed[-1].type == EventType.SESSION_INTERRUPTED
         await _collect(
             app.recover_user_input,

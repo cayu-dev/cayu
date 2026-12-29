@@ -352,7 +352,7 @@ def test_a_user_input_answer_records_the_release(monkeypatch):
 
 
 def test_a_user_input_manual_recovery_records_the_release(monkeypatch):
-    store = FailingTerminalToolEventStore()
+    store = InMemorySessionStore()
     app = _stated_app(
         monkeypatch,
         store,
@@ -362,7 +362,10 @@ def test_a_user_input_manual_recovery_records_the_release(monkeypatch):
 
     async def run():
         response = await _pause_for_input(app, "sess_release_input_recovery")
-        crashed = await collect_user_input_events(app, response)
+        from tests.runtime.runtime_recovery_support import fail_before_tool_result_stage
+
+        with fail_before_tool_result_stage("call_1"):
+            crashed = await collect_user_input_events(app, response)
         assert crashed[-1].type == EventType.SESSION_INTERRUPTED
         _ = [
             event

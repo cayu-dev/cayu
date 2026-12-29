@@ -1443,6 +1443,7 @@ def validate_round_recovery_target(
     tool_call_id: str,
     input_id: str,
     tool_round_identity: ToolRoundIdentity,
+    staged_terminals: list[tool_round_recovery.StagedToolCallTerminal] | None = None,
 ) -> None:
     # Round terminal events carry no approval_id (user-input rounds) and tool-call ids are not
     # unique across the session, so scope to the pause's resume window (matching
@@ -1451,6 +1452,10 @@ def validate_round_recovery_target(
         pending_calls=pending_calls,
         tool_call_id=tool_call_id,
     )
+    if any(stage.tool_call_id == tool_call_id for stage in staged_terminals or ()):
+        raise RuntimeError(
+            "Tool call already has a staged terminal result. Retry the original user input."
+        )
     identity = copy_tool_round_identity(tool_round_identity)
     state = resume_ledger.tool_call_recovery_state(
         events=user_input_resume_events(events, input_id),

@@ -1961,6 +1961,7 @@ class RecoveryCoordinator:
         if expired_replay is None:
             approval_support.validate_round_recovery_target(
                 events=await self._session_store.load_events(loaded_session.id),
+                staged_terminals=pending.staged_terminals,
                 pending_calls=pending.tool_calls,
                 tool_call_id=request.tool_call_id,
                 input_id=pending.input_id,
@@ -6637,6 +6638,7 @@ class RecoveryCoordinator:
             events = await self._session_store.load_events(session.id)
             approval_support.validate_round_recovery_target(
                 events=events,
+                staged_terminals=pending.staged_terminals,
                 pending_calls=pending.tool_calls,
                 tool_call_id=request.tool_call_id,
                 input_id=pending.input_id,

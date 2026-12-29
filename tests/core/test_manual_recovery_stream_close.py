@@ -3,7 +3,10 @@
 import asyncio
 
 from tests.runtime.runtime_provider_support import FakeProvider
-from tests.runtime.runtime_recovery_support import FailingTerminalToolEventStore
+from tests.runtime.runtime_recovery_support import (
+    FailingTerminalToolEventStore,
+    fail_before_tool_result_stage,
+)
 from tests.runtime.runtime_session_support import (
     _approval_pause_app,
     collect_events,
@@ -119,7 +122,9 @@ async def _user_input_scenario():
     response = UserInputResponse(
         session_id="closed-input-recovery", input_id=awaiting.payload["input_id"], answer="Sep"
     )
-    crashed = await collect_user_input_events(app, response)
+    store.failed_terminal_once = True
+    with fail_before_tool_result_stage("call_1"):
+        crashed = await collect_user_input_events(app, response)
     assert crashed[-1].type is EventType.SESSION_INTERRUPTED
     releases = store.release_calls
     stream = app.recover_user_input(

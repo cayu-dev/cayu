@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -206,3 +207,21 @@ def _crashed_tool_round_app(
     assert checkpoint is not None and "pending_tool_round" in checkpoint
     assert tool.calls == [{}]
     return app, store, tool, checkpoint
+
+
+@contextmanager
+def fail_before_tool_result_stage(call_id: str):
+    """Leave a started call with no durable outcome for manual recovery tests."""
+    from unittest.mock import patch
+
+    from cayu.runtime._tool_round_staging import _ToolRoundPublicationCoordinator
+
+    stage = _ToolRoundPublicationCoordinator.stage_terminal
+
+    async def fail_before_stage(owner, **kwargs):
+        if kwargs["tool_call_id"] == call_id:
+            raise RuntimeError("tool result storage unavailable")
+        return await stage(owner, **kwargs)
+
+    with patch.object(_ToolRoundPublicationCoordinator, "stage_terminal", fail_before_stage):
+        yield
