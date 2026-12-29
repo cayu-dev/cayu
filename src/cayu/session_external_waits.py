@@ -7,6 +7,7 @@ from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
+from cayu.collaboration._ownership import _MutationOwners
 from cayu.external_wait_tasks import (
     CHILD_SESSION_REFUSAL,
     closed_with_open_wait,
@@ -73,6 +74,9 @@ class SessionExternalWaitAdapter:
         self._request_loop_policies = validate_loop_policies(
             request_loop_policies, field_name="request_loop_policies"
         )
+        # Share one observation owner across retries on this adapter so a slow
+        # continuation joins its in-flight task rather than starting a second one.
+        self._continuation_owners = _MutationOwners()
 
     def _require_task_parking(
         self, task_worker_id: str | None, registration: ExternalWaitRegistration
@@ -148,6 +152,7 @@ class SessionExternalWaitAdapter:
             context,
             invocation_store=self.app._session_engine.session_store,
             request_loop_policies=self._request_loop_policies,
+            continuation_owners=self._continuation_owners,
         )
         if await boundary.recovery_is_settled(retained):
             return SessionExternalWaitReceipt(
@@ -320,6 +325,7 @@ class SessionExternalWaitAdapter:
             context,
             invocation_store=self.app._session_engine.session_store,
             request_loop_policies=self._request_loop_policies,
+            continuation_owners=self._continuation_owners,
         )
 
         async def read() -> ExternalWaitRecord:
@@ -487,6 +493,7 @@ class SessionExternalWaitAdapter:
                 source_request_sha256=source_digest,
                 request_loop_policies=self._request_loop_policies,
                 task_id=task_id,
+                continuation_owners=self._continuation_owners,
             )
             stream = (
                 self.app._run_private(request, execution_to_wait=boundary)
@@ -550,6 +557,7 @@ class SessionExternalWaitAdapter:
             context,
             invocation_store=self.app._session_engine.session_store,
             request_loop_policies=self._request_loop_policies,
+            continuation_owners=self._continuation_owners,
         )
         receiver = boundary.owner.receiver
         assert isinstance(receiver, ExternalWaitLatchReceiver)
@@ -794,6 +802,7 @@ class SessionExternalWaitAdapter:
             retained.registration,
             context,
             invocation_store=self.app._session_engine.session_store,
+            continuation_owners=self._continuation_owners,
         )
         return await boundary.service_task_id(retained, stage_id)
 

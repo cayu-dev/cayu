@@ -177,6 +177,7 @@ class SessionContinuationOwner:
         temporary_permits: TemporaryServicePermitAuthority | None = None,
         track: Callable[[asyncio.Task[Any]], None] | None = None,
         observation_timeout: float | None = None,
+        owners: _MutationOwners | None = None,
     ) -> None:
         if not store._supports_session_continuation_protocol():
             raise ContinuationUnavailable("Session store does not qualify continuation ownership.")
@@ -195,10 +196,16 @@ class SessionContinuationOwner:
             access="readback",
             redactor=redactor,
         )
-        self.owners = _MutationOwners()
-        # The collaboration operations it waits on follow the application's setting.
-        if observation_timeout is not None:
-            self.owners.observation_timeout = observation_timeout
+        if owners is None:
+            self.owners = _MutationOwners()
+            # The collaboration operations it waits on follow the application's setting.
+            if observation_timeout is not None:
+                self.owners.observation_timeout = observation_timeout
+            self._observation_timeout: float | None = None
+        else:
+            self.owners = owners
+            # Preserve a shared owner's timeout; apply any override per call instead.
+            self._observation_timeout = observation_timeout
         # Lets the owning application's shutdown wait for work this owner retains;
         # None when the owner is used on its own, outside an application.
         self._track = track
@@ -262,6 +269,7 @@ class SessionContinuationOwner:
                     result.failure if type(result) is _ContinuationServiceReadFailure else None
                 ),
                 wait_for_settlement=wait_for_settlement,
+                observation_timeout=self._observation_timeout,
             )
         except CollaborationConflict:
             failure = ContinuationConflict("An owned continuation operation has different intent.")
@@ -1306,44 +1314,48 @@ class SessionContinuationOwner:
             # representation that consume_continuation retains, while the original
             # service digest continues to bind the caller's exact request.
             native_service = service.model_copy(update={"latch": retained.latch})
+
+            async def admission_decided(candidate_consumption: ContinuationConsumption) -> bool:
+                from cayu.runtime._checkpoint_store import runtime_checkpoint_session_store
+                from cayu.sessions._invocation_lifecycle import (
+                    reconcile_invocation_admission_from_state,
+                    superseding_invocation_admission_digest_from_state,
+                )
+
+                session = await self.store.load(service.ticket.session_id)
+                checkpoint = await runtime_checkpoint_session_store(self.store).load_checkpoint(
+                    service.ticket.session_id
+                )
+                if session is None:
+                    raise ContinuationUnavailable("Continuation session is unavailable.")
+                return (
+                    superseding_invocation_admission_digest_from_state(
+                        session,
+                        checkpoint,
+                        session_id=service.ticket.session_id,
+                        session_instance_id=service.ticket.session_instance_id,
+                        expected_run_epoch=candidate_consumption.admission_expected_run_epoch,
+                        command_sha256=candidate_consumption.admission_command_digest,
+                    )
+                    is not None
+                    or reconcile_invocation_admission_from_state(
+                        session,
+                        checkpoint,
+                        session_id=service.ticket.session_id,
+                        session_instance_id=service.ticket.session_instance_id,
+                        expected_run_epoch=candidate_consumption.admission_expected_run_epoch,
+                        command_sha256=candidate_consumption.admission_command_digest,
+                        profile_sha256=candidate_consumption.profile_digest,
+                    )
+                    is not None
+                )
+
             if retained.consumption is not None:
                 consumption = retained.consumption
                 if consumption.receipt_stage in {"admitted", "excluded"}:
                     return _ContinuationServiceResult(retained, False)
                 if consumption.receipt_stage == "prepared":
-                    from cayu.runtime._checkpoint_store import runtime_checkpoint_session_store
-                    from cayu.sessions._invocation_lifecycle import (
-                        reconcile_invocation_admission_from_state,
-                        superseding_invocation_admission_digest_from_state,
-                    )
-
-                    session = await self.store.load(service.ticket.session_id)
-                    checkpoint = await runtime_checkpoint_session_store(self.store).load_checkpoint(
-                        service.ticket.session_id
-                    )
-                    if session is None:
-                        raise ContinuationUnavailable("Continuation session is unavailable.")
-                    if (
-                        superseding_invocation_admission_digest_from_state(
-                            session,
-                            checkpoint,
-                            session_id=service.ticket.session_id,
-                            session_instance_id=service.ticket.session_instance_id,
-                            expected_run_epoch=consumption.admission_expected_run_epoch,
-                            command_sha256=consumption.admission_command_digest,
-                        )
-                        is not None
-                        or reconcile_invocation_admission_from_state(
-                            session,
-                            checkpoint,
-                            session_id=service.ticket.session_id,
-                            session_instance_id=service.ticket.session_instance_id,
-                            expected_run_epoch=consumption.admission_expected_run_epoch,
-                            command_sha256=consumption.admission_command_digest,
-                            profile_sha256=consumption.profile_digest,
-                        )
-                        is not None
-                    ):
+                    if await admission_decided(consumption):
                         return _ContinuationServiceResult(
                             await self.reconcile_admission(
                                 consumption.model_copy(update={"receipt_stage": "prepared"})
@@ -1354,8 +1366,38 @@ class SessionContinuationOwner:
                     # Late dispatches check this exact claim ID and are fenced;
                     # absence alone is not being used as proof of worker death.
                     if consumption.admission_claimed:
-                        with consumption_scope(consumption):
-                            await self.store._release_continuation_admission_claim(consumption)
+                        try:
+                            with consumption_scope(consumption):
+                                await self.store._release_continuation_admission_claim(consumption)
+                        except ContinuationConflict as error:
+                            latest = await self._read_service_record(service, service_digest)
+                            latest_consumption = latest.consumption
+                            if latest_consumption is None:
+                                raise
+                            if latest_consumption.receipt_stage in {"admitted", "excluded"}:
+                                return _ContinuationServiceResult(latest, False)
+                            if latest_consumption.receipt_stage == "prepared":
+                                if await admission_decided(latest_consumption):
+                                    return _ContinuationServiceResult(
+                                        await self.reconcile_admission(
+                                            latest_consumption.model_copy(
+                                                update={"receipt_stage": "prepared"}
+                                            )
+                                        ),
+                                        False,
+                                    )
+                                if (
+                                    latest_consumption.admission_claimed
+                                    and latest_consumption.admission_claim_id
+                                    != consumption.admission_claim_id
+                                ):
+                                    raise ContinuationUnavailable(
+                                        "Continuation admission is pending reconciliation."
+                                    ) from error
+                                if latest_consumption.admission_claimed:
+                                    raise
+                            else:
+                                raise
             elif (
                 retained.ticket.state != "WAITING"
                 or retained.ticket.revision != service.ticket.revision
@@ -1363,7 +1405,18 @@ class SessionContinuationOwner:
                 raise ContinuationConflict("Continuation is no longer eligible for service.")
             # Fresh service and a retained, unclaimed handoff enter the same gates.
             # A refusal leaves responsibility available for explicit exclusion.
-            handoff = _ContinuationResumeHandoff(self, native_service, service_digest)
+            admitted_locally = False
+
+            def mark_fresh_admission() -> None:
+                nonlocal admitted_locally
+                admitted_locally = True
+
+            handoff = _ContinuationResumeHandoff(
+                self,
+                native_service,
+                service_digest,
+                on_fresh_admission=mark_fresh_admission,
+            )
             stream = app._resume_private(
                 copied_request,
                 store_resolved_session_id=service.ticket.session_id,
@@ -1373,6 +1426,25 @@ class SessionContinuationOwner:
             try:
                 async for _ in stream:
                     pass
+            except ContinuationConflict:
+                if not admitted_locally:
+                    latest = await self._read_service_record(service, service_digest)
+                    latest_consumption = latest.consumption
+                    if latest_consumption is not None:
+                        if latest_consumption.receipt_stage in {"admitted", "excluded"}:
+                            return _ContinuationServiceResult(latest, False)
+                        if latest_consumption.receipt_stage == "prepared" and (
+                            await admission_decided(latest_consumption)
+                        ):
+                            return _ContinuationServiceResult(
+                                await self.reconcile_admission(
+                                    latest_consumption.model_copy(
+                                        update={"receipt_stage": "prepared"}
+                                    )
+                                ),
+                                False,
+                            )
+                raise
             finally:
                 await stream.aclose()
             result = await self.store.load_continuation_ticket(
@@ -1382,7 +1454,7 @@ class SessionContinuationOwner:
             )
             if result is None:
                 raise ContinuationUnavailable("Continuation service readback is unavailable.")
-            return _ContinuationServiceResult(result, True)
+            return _ContinuationServiceResult(result, admitted_locally)
 
         observed = await self._observe(
             receive,

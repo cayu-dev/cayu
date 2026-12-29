@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 from typing import TYPE_CHECKING
 
 # Preserve established imports and historical pickle paths.
@@ -121,6 +120,60 @@ if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
 
 
+def _consumption_matches(
+    record_consumption: ContinuationConsumption | None,
+    expected: ContinuationConsumption,
+) -> bool:
+    if record_consumption is None:
+        return False
+    comparable = record_consumption.model_copy(
+        update={
+            "ticket": expected.ticket,
+            "receipt_stage": "prepared",
+            "admission_claimed": False,
+            "admission_claim_id": None,
+        }
+    )
+    return comparable == expected
+
+
+def _require_matching_consumption(
+    record_consumption: ContinuationConsumption | None,
+    expected: ContinuationConsumption,
+) -> ContinuationConsumption:
+    if not _consumption_matches(record_consumption, expected):
+        raise ContinuationConflict("Prepared continuation readback changed before admission.")
+    assert record_consumption is not None
+    return record_consumption
+
+
+async def _reconcile_admitted(
+    store: SessionStore,
+    consumption: ContinuationConsumption,
+    record: ContinuationRecord,
+) -> tuple[InvocationMutationResult, ContinuationRecord]:
+    from cayu.sessions._invocation_lifecycle import reconcile_invocation_admission_from_state
+
+    session = await store.load(consumption.ticket.session_id)
+    checkpoint = await store.load_checkpoint(consumption.ticket.session_id)
+    result = (
+        None
+        if session is None
+        else reconcile_invocation_admission_from_state(
+            session,
+            checkpoint,
+            session_id=consumption.ticket.session_id,
+            session_instance_id=consumption.ticket.session_instance_id,
+            expected_run_epoch=consumption.admission_expected_run_epoch,
+            command_sha256=consumption.admission_command_digest,
+            profile_sha256=consumption.profile_digest,
+        )
+    )
+    if result is None:
+        raise ContinuationUnavailable("Continuation admission is pending reconciliation.")
+    return result, record
+
+
 async def admit_continuation(
     store: SessionStore,
     consumption: ContinuationConsumption,
@@ -148,50 +201,23 @@ async def admit_continuation(
             "Invocation admission epoch does not match its retained receipt."
         )
     prepared = await store.consume_continuation(consumption)
-    retained = prepared.consumption
-    if retained is None:
-        raise ContinuationConflict("Prepared continuation readback changed before admission.")
-    comparable = retained.model_copy(
-        update={
-            "ticket": consumption.ticket,
-            "receipt_stage": "prepared",
-            "admission_claimed": False,
-            "admission_claim_id": None,
-        }
-    )
-    if comparable != consumption:
-        raise ContinuationConflict("Prepared continuation readback changed before admission.")
+    retained = _require_matching_consumption(prepared.consumption, consumption)
     if retained.receipt_stage == "admitted":
-        from cayu.sessions._invocation_lifecycle import (
-            reconcile_invocation_admission_from_state,
-        )
-
-        session = await store.load(consumption.ticket.session_id)
-        checkpoint = await store.load_checkpoint(consumption.ticket.session_id)
-        result = (
-            None
-            if session is None
-            else reconcile_invocation_admission_from_state(
-                session,
-                checkpoint,
-                session_id=consumption.ticket.session_id,
-                session_instance_id=consumption.ticket.session_instance_id,
-                expected_run_epoch=consumption.admission_expected_run_epoch,
-                command_sha256=consumption.admission_command_digest,
-                profile_sha256=consumption.profile_digest,
-            )
-        )
-        if result is None:
-            raise ContinuationUnavailable("Continuation admission is pending reconciliation.")
-        return result, prepared
+        return await _reconcile_admitted(store, consumption, prepared)
     if retained.receipt_stage != "prepared":
         raise ContinuationConflict("Continuation responsibility is no longer admissible.")
     from cayu.sessions._session_continuation_scope import admission_claim_scope
 
     claimed, _ = await store._claim_continuation_admission(consumption)
-    claim_consumption = claimed.consumption
-    if claim_consumption is None or not claim_consumption.admission_claimed:
-        raise ContinuationConflict("Continuation admission claim was not retained.")
+    claim_consumption = _require_matching_consumption(claimed.consumption, consumption)
+    if claim_consumption.receipt_stage == "admitted":
+        return await _reconcile_admitted(store, consumption, claimed)
+    if claim_consumption.receipt_stage != "prepared":
+        raise ContinuationConflict("Continuation responsibility is no longer admissible.")
+    if not claim_consumption.admission_claimed:
+        raise ContinuationUnavailable("Continuation admission claim is pending reconciliation.")
+    if claim_consumption.ticket != consumption.ticket:
+        raise ContinuationConflict("Prepared continuation readback changed before admission.")
     # Exact retries share the claim. The lifecycle transaction verifies its
     # ID atomically; release fences every still-pending dispatch with that ID.
     admitted = claim_consumption.model_copy(
@@ -200,13 +226,40 @@ async def admit_continuation(
     try:
         with admission_claim_scope(claim_consumption):
             result = await store.apply_invocation_lifecycle_command(command)
-    except Exception:
+    except Exception as error:
         # Failed reconciliation retains the claim and the original error.
-        with suppress(Exception):
+        released_own_claim = False
+        try:
             # The transaction distinguishes exact commitment, positive
             # supersession, and a still-uncommitted claim. No pre-read grants
             # exclusion authority or permits a late dispatch after release.
-            await store._release_continuation_admission_claim(claim_consumption)
+            released = await store._release_continuation_admission_claim(claim_consumption)
+            released_own_claim = (
+                released.consumption is not None
+                and released.consumption.receipt_stage == "prepared"
+                and not released.consumption.admission_claimed
+            )
+        except Exception:
+            pass
+        if isinstance(error, ContinuationConflict) and not released_own_claim:
+            latest = await store.load_continuation_ticket(
+                consumption.ticket.session_id,
+                registration_key=consumption.ticket.registration_key,
+                session_instance_id=consumption.ticket.session_instance_id,
+            )
+            if latest is not None and _consumption_matches(latest.consumption, consumption):
+                assert latest.consumption is not None
+                if latest.consumption.receipt_stage == "admitted":
+                    return await _reconcile_admitted(store, consumption, latest)
+                if (
+                    latest.ticket.state == "WAITING"
+                    and latest.consumption.receipt_stage == "prepared"
+                    and latest.consumption.admission_claim_id
+                    != claim_consumption.admission_claim_id
+                ):
+                    raise ContinuationUnavailable(
+                        "Continuation admission claim is pending reconciliation."
+                    ) from error
         raise
     settled = await store._finalize_continuation_admission(admitted, command)
     return result, settled

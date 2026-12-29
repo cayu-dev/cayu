@@ -3680,20 +3680,20 @@ class SessionStore(ABC):
             if current is None:
                 raise ContinuationConflict("Continuation ticket is not durably armed.")
             record = ContinuationRecord.model_validate(current)
-            require_record_writer_generation(
-                record,
-                current_session.run_epoch,
-                allow_released_next_generation=_continuation_writer_was_released(
-                    current_session, checkpoint
-                ),
-            )
             require_ticket_identity(ticket, record.ticket)
             if record.latch is not None:
                 require_latch_identity(record.latch, latch)
                 updated = record
-            elif record.ticket.state in {"CONSUMED", "RETIRED"}:
-                raise ContinuationConflict("A terminal continuation cannot accept a latch.")
             else:
+                require_record_writer_generation(
+                    record,
+                    current_session.run_epoch,
+                    allow_released_next_generation=_continuation_writer_was_released(
+                        current_session, checkpoint
+                    ),
+                )
+                if record.ticket.state in {"CONSUMED", "RETIRED"}:
+                    raise ContinuationConflict("A terminal continuation cannot accept a latch.")
                 updated = record.model_copy(update={"latch": latch})
             return SessionOperationPublication(
                 checkpoint={} if checkpoint is None else checkpoint,
@@ -3776,19 +3776,26 @@ class SessionStore(ABC):
             existing = record.consumption
             require_ticket_identity(existing.ticket, ticket)
             require_latch_identity(existing.latch, consumption.latch)
-            if existing.receipt_stage != "prepared":
+            if existing.receipt_stage not in {"prepared", "admitted"}:
                 raise ContinuationConflict("Continuation responsibility is no longer prepared.")
             base_update = {
                 "admission_claimed": False,
                 "admission_claim_id": None,
             }
-            comparable_existing = existing.model_copy(update=base_update)
+            comparable_existing = existing.model_copy(
+                update={
+                    "ticket": ticket,
+                    "latch": consumption.latch,
+                    "receipt_stage": "prepared",
+                    **base_update,
+                }
+            )
             comparable_consumption = consumption.model_copy(update=base_update)
             if comparable_existing.model_dump(mode="json") != comparable_consumption.model_dump(
                 mode="json"
             ):
                 raise ContinuationConflict("Continuation admission differs from its receipt.")
-            if existing.admission_claimed:
+            if existing.receipt_stage == "admitted" or existing.admission_claimed:
                 updated = record
             else:
                 acquired = True
@@ -4074,35 +4081,48 @@ class SessionStore(ABC):
                 replay = existing.model_copy(
                     update={"ticket": consumption.ticket, "latch": consumption.latch}
                 )
-                if replay == consumption or (
-                    existing.receipt_stage in {"prepared", "admitted"}
-                    and consumption.receipt_stage == "prepared"
-                    and replay.model_copy(
-                        update={
-                            "receipt_stage": "prepared",
-                            "admission_claimed": False,
-                            "admission_claim_id": None,
-                        }
+                if (
+                    replay == consumption
+                    or (
+                        existing.receipt_stage in {"prepared", "admitted"}
+                        and consumption.receipt_stage == "prepared"
+                        and replay.model_copy(
+                            update={
+                                "receipt_stage": "prepared",
+                                "admission_claimed": False,
+                                "admission_claim_id": None,
+                            }
+                        )
+                        == consumption.model_copy(
+                            update={
+                                "admission_claimed": False,
+                                "admission_claim_id": None,
+                            }
+                        )
                     )
-                    == consumption.model_copy(
-                        update={
-                            "admission_claimed": False,
-                            "admission_claim_id": None,
-                        }
+                    or (
+                        admission_boundary
+                        and existing.receipt_stage == "admitted"
+                        and consumption.receipt_stage == "admitted"
+                        and replay.model_copy(
+                            update={"admission_claim_id": consumption.admission_claim_id}
+                        )
+                        == consumption
                     )
                 ):
                     updated = record
                 elif (
-                    existing.receipt_stage == "prepared"
+                    admission_boundary
+                    and existing.receipt_stage == "prepared"
                     and consumption.receipt_stage == "admitted"
                     and existing.admission_claimed
-                    and existing.admission_claim_id == consumption.admission_claim_id
                     and existing.model_copy(
                         update={
                             "ticket": consumption.ticket,
                             "latch": consumption.latch,
                             "receipt_stage": "admitted",
                             "admission_claimed": True,
+                            "admission_claim_id": consumption.admission_claim_id,
                         }
                     ).model_dump(mode="json")
                     == consumption.model_dump(mode="json")
@@ -4115,7 +4135,7 @@ class SessionStore(ABC):
                             "ticket": consumed_ticket,
                             "latch": record.latch,
                             "admission_claimed": True,
-                            "admission_claim_id": consumption.admission_claim_id,
+                            "admission_claim_id": existing.admission_claim_id,
                         }
                     )
                     updated = record.model_copy(

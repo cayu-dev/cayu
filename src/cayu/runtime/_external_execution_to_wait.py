@@ -30,6 +30,7 @@ from cayu.sessions.external_waits import (
 from cayu.sessions.records import SessionStatus
 
 if TYPE_CHECKING:
+    from cayu.collaboration._ownership import _MutationOwners
     from cayu.runtime._model_completion_contracts import ModelCompletionRecoveryContext
 
 
@@ -75,6 +76,7 @@ class _ExternalExecutionToWait:
         source_request_sha256: str | None = None,
         request_loop_policies=(),
         task_id: str | None = None,
+        continuation_owners: _MutationOwners | None = None,
     ):
         self.waits = waits
         self.registration = _snapshot(registration, ExternalWaitRegistration)
@@ -105,6 +107,7 @@ class _ExternalExecutionToWait:
             ),
             redactor=waits.redactor,
             track=external_wait_tracker(),
+            owners=continuation_owners,
         )
 
     async def prepare_initial(self, request, profile, *, request_sha256):

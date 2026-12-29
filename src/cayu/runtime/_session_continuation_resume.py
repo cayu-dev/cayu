@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -57,6 +58,7 @@ class _ContinuationResumeHandoff:
     owner: SessionContinuationOwner
     service: ContinuationService
     service_digest: str
+    on_fresh_admission: Callable[[], None] | None = None
 
     async def after_admission(self, invocation: InvocationContext) -> None:
         invocation.require_runtime_authority()
@@ -114,6 +116,8 @@ class _ContinuationResumeHandoff:
             receipt_stage="prepared",
         )
         result, _ = await self.owner._admit_owned(consumption, command, invocation=invocation)
+        if not result.replayed and self.on_fresh_admission is not None:
+            self.on_fresh_admission()
         return result
 
 
