@@ -5533,3 +5533,157 @@ def test_runner_cancellation_observation_retains_execution_identity() -> None:
     assert observations[0][1]["execution_id"] == observations[1][1]["execution_id"]
     assert observations[1][1]["cancelled"] is True
     assert "exit_code" not in observations[1][1]
+
+
+def test_invocation_runner_handle_forwards_observe_egress_requests(tmp_path: Path) -> None:
+    from tests.runtime.test_egress_event_settlement import _managed
+
+    async def scenario() -> None:
+        plain = LocalRunner(tmp_path, inherit_env=False)
+        plain_handle = InvocationRunnerHandle(
+            plain,
+            redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                revision=0, redactor=SecretRedactor()
+            ),
+        )
+        assert plain_handle.observe_egress_requests() is None
+
+        managed, request = await _managed(None)
+        try:
+            managed_handle = InvocationRunnerHandle(
+                managed,
+                redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                    revision=0, redactor=SecretRedactor()
+                ),
+            )
+            observing = managed_handle.observe_egress_requests()
+            assert observing is not None
+            with observing as requests:
+                await request("/v1/customers")
+            assert [event.payload["path"] for event in requests] == ["/v1/customers"]
+        finally:
+            await managed.close()
+
+    asyncio.run(scenario())
+
+
+def test_invocation_runner_handle_runs_sandbox_script_and_refuses_after_settlement(
+    tmp_path: Path,
+) -> None:
+    import base64
+
+    from cayu.workspaces import SandboxScript, run_sandbox_script
+
+    secret = "handle-sandbox-script-secret-canary"
+    secret_b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+    binary = bytes(range(256)) * 12
+    (tmp_path / "data.bin").write_bytes(binary)
+
+    class _CountingLocalRunner(LocalRunner):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root, inherit_env=False)
+            self.calls = 0
+
+        async def exec(self, command: ExecCommand, **kwargs: Any) -> ExecResult:
+            self.calls += 1
+            return await super().exec(command, **kwargs)
+
+    observations: list[tuple[str, dict[str, Any]]] = []
+
+    async def observe(phase: str, payload: dict[str, Any], revision: int) -> None:
+        del revision
+        observations.append((phase, payload))
+
+    async def scenario() -> None:
+        runner = _CountingLocalRunner(tmp_path)
+        owner = InvocationWorkspaceMutationOwner()
+        redactor = SecretRedactor(secret).with_base64_forms()
+        handle = InvocationRunnerHandle(
+            runner,
+            redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                revision=0, redactor=redactor
+            ),
+            mutation_owner=owner,
+            execution_observer=observe,
+        )
+        # Private output path is not reachable from the handle directly.
+        assert not isinstance(handle, Runner)
+        with pytest.raises(RuntimeError, match="Private browser-profile runner I/O is unavailable"):
+            await handle._InvocationRunnerHandle__exec(
+                ExecCommand.process("echo", "x"),
+                publish_execution_arguments=False,
+                private_output=True,
+            )
+
+        script = SandboxScript(
+            "import json, shutil, sys\n"
+            "params, out = json.load(open(sys.argv[1])), sys.argv[2]\n"
+            "print(params['secret'])\n"
+            "open(out + '/secret.txt', 'w').write('v=' + params['secret'])\n"
+            "open(out + '/b64.txt', 'w').write('b=' + params['b64'])\n"
+            "shutil.copy('../data.bin', out + '/data.bin')\n"
+        )
+        result = await run_sandbox_script(
+            handle,
+            script,
+            parameters={"secret": secret, "b64": secret_b64},
+            python_executable=sys.executable,
+        )
+        assert result.execution.exit_code == 0
+        assert result.execution.stdout == f"{REDACTED_SECRET}\n"
+        assert result.files["secret.txt"] == f"v={REDACTED_SECRET}".encode()
+        assert result.files["b64.txt"] == f"b={REDACTED_SECRET}".encode()
+        assert result.files["data.bin"] == binary
+        assert result.redacted_files == ("b64.txt", "secret.txt")
+        assert not runner.is_closed
+        assert [p.name for p in tmp_path.iterdir()] == ["data.bin"]
+
+        # Every command was recorded through the handle.
+        assert any(phase == "started" for phase, _ in observations)
+        assert any(phase == "completed" for phase, _ in observations)
+        assert secret not in repr(observations)
+        assert secret_b64 not in repr(observations)
+
+        # Once the invocation settles, the handle refuses to run another script.
+        await owner.seal_and_wait()
+        calls_before = runner.calls
+        with pytest.raises(RunnerExecutionError):
+            await run_sandbox_script(
+                handle,
+                SandboxScript("print('after')\n"),
+                python_executable=sys.executable,
+            )
+        assert runner.calls == calls_before
+
+    asyncio.run(scenario())
+
+
+def test_sandbox_script_cleanup_tolerates_settled_handle(tmp_path: Path) -> None:
+    from cayu.workspaces import SandboxScript, run_sandbox_script
+
+    async def scenario() -> None:
+        owner = InvocationWorkspaceMutationOwner()
+
+        class _SealingBeforeCleanupRunner(LocalRunner):
+            def preflight_exec(self, command: ExecCommand, **kwargs: Any) -> None:
+                super().preflight_exec(command, **kwargs)
+                if (command.argv or [""])[0] == "rm":
+                    # Simulate the invocation settling before the run directory could be removed.
+                    owner.seal_and_transfer_pending()
+
+        sealing = _SealingBeforeCleanupRunner(tmp_path, inherit_env=False)
+        handle = InvocationRunnerHandle(
+            sealing,
+            redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                revision=0, redactor=SecretRedactor()
+            ),
+            mutation_owner=owner,
+        )
+        script = SandboxScript("import sys\nopen(sys.argv[2] + '/a', 'w').write('x')\n")
+        result = await run_sandbox_script(handle, script, python_executable=sys.executable)
+        assert result.execution.exit_code == 0
+        assert dict(result.files) == {"a": b"x"}
+        # Cleanup was refused by the settled handle, so the run directory stays until sandbox close.
+        assert list(tmp_path.glob(".cayu-script-*"))
+
+    asyncio.run(scenario())

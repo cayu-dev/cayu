@@ -329,6 +329,23 @@ class SecretRedactor:
             secret_patterns=self._secret_byte_patterns(),
         ).decode("utf-8", "surrogatepass")
 
+    def redact_bytes(self, value: bytes) -> bytes:
+        """Redact registered secrets from a complete byte value."""
+
+        if type(value) is not bytes:
+            raise TypeError("SecretRedactor.redact_bytes expects bytes.")
+        if not self.has_values or not value:
+            return value
+        pieces = _source_redaction_pieces(
+            value,
+            ordered_patterns=self._ordered_byte_patterns(),
+        )
+        pieces = _stabilize_redacted_piece_sequence(
+            pieces,
+            secret_patterns=self._secret_byte_patterns(),
+        )
+        return b"".join(piece.value for piece in pieces)
+
     def redact_text_bounded(self, value: str, *, max_bytes: int) -> str:
         """Redact a diagnostic string before applying its UTF-8 byte bound."""
 

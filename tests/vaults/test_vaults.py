@@ -1451,3 +1451,25 @@ def test_base64_forms_do_not_encode_line_fragments_in_diagnostic_mask() -> None:
     assert (
         redactor.with_line_forms().with_secret(line_value).redact_text(line_b64) == REDACTED_SECRET
     )
+
+
+def test_redact_bytes_redacts_secrets_and_preserves_binary_bytes() -> None:
+    secret = "secret-canary-value-for-bytes"
+    encoded = base64.b64encode(secret.encode("utf-8"))
+    redactor = SecretRedactor(secret).with_base64_forms()
+
+    binary = bytes(range(256)) * 4
+    assert redactor.redact_bytes(binary) == binary
+    assert redactor.redact_bytes(b"") == b""
+    assert SecretRedactor().redact_bytes(secret.encode("utf-8")) == secret.encode("utf-8")
+
+    payload = b"\x00\xff" + secret.encode("utf-8") + b":" + encoded + b"\xfe"
+    assert redactor.redact_bytes(payload) == (
+        b"\x00\xff"
+        + REDACTED_SECRET.encode("utf-8")
+        + b":"
+        + REDACTED_SECRET.encode("utf-8")
+        + b"\xfe"
+    )
+    with pytest.raises(TypeError, match="expects bytes"):
+        redactor.redact_bytes("not-bytes")  # type: ignore[arg-type]

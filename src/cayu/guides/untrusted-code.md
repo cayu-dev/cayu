@@ -240,9 +240,24 @@ result = await run_sandbox_script(
 - Each run has its own directory, removed afterwards. Runs in one sandbox still share
   its processes and file system, so this separates their files, not their trust.
 
-`runner` is any `Runner`: the one a `VirtualEgressEnvironmentFactory` environment
-holds, a brokered sandbox's, or a Docker one, but not the handle a tool gets as
-`ctx.runner`. It needs Python 3 and `sh` in the image.
+Inside a tool whose session runs in a registered sandbox environment, pass
+`ctx.runner` directly:
+
+```python
+async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    assert ctx.runner is not None
+    result = await run_sandbox_script(
+        ctx.runner, script, parameters={"account": args["account"], "days": 30}, timeout_s=300
+    )
+    return ToolResult(content=result.files["summary.json"].decode("utf-8"))
+```
+
+With `ctx.runner`, every command belongs to the tool call, `result.execution`
+and each decoded file in `result.files` are redacted with the invocation's
+secrets, and `result.redacted_files` names any file whose bytes redaction
+changed. Outside a tool, `runner` is any `Runner`: the one a
+`VirtualEgressEnvironmentFactory` environment holds, a brokered sandbox's, or
+a Docker one. It needs Python 3 and `sh` in the image.
 Give the script its credential through virtual egress, not in `parameters`.
 
 ## Test code that uses a sandbox

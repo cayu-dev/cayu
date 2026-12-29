@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext, suppress
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
@@ -96,11 +102,14 @@ from cayu.vaults import REDACTED_SECRET, SecretRedactor
 from cayu.workspaces import LocalWorkspace, RunnerBoundWorkspace
 
 if TYPE_CHECKING:
+    from cayu._work_areas import WorkArea
     from cayu.environments._dependency_install import CodingDependencyInstaller
+    from cayu.events import Event
 
 _KNOWN_PROBE_STATUSES = frozenset({"failed", "timed_out"})
 _CURRENT_CANCELLATION_GROUP_ATTRIBUTE = "_cayu_current_runner_cancellation_group"
 _CURRENT_CANCELLATION_GROUP_TOKEN = object()
+_SANDBOX_SCRIPT_PRIVATE_OUTPUT_TOKEN = object()
 _SAFE_RUNNER_CANCELLATION_MESSAGE = "Runner command was cancelled."
 _MAX_RUNNER_CANCELLATION_REASON_BYTES = 2048
 _RUNNER_MUTATION_SETTLEMENT_FOREGROUND_TIMEOUT_SECONDS = 30.0
@@ -418,6 +427,11 @@ class InvocationRunnerHandle:
 
         await self.__runner.egress_events_settled()
 
+    def observe_egress_requests(self) -> AbstractContextManager[list[Event]] | None:
+        """Collect the request events of the egress requests that complete meanwhile."""
+
+        return self.__runner.observe_egress_requests()
+
     def durable_resource_identity(self) -> str | None:
         """Return a privacy-safe identity for the exact hidden runner allocation."""
 
@@ -531,10 +545,15 @@ class InvocationRunnerHandle:
         output_limit_bytes: int | None = DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
         publish_execution_arguments: bool,
         private_output: bool,
+        _private_output_token: object = None,
     ) -> ExecResult | _PrivateRunnerExecResult:
         """Dispatch with the invocation registry current at the call boundary."""
 
-        if private_output and type(self) is not _BrowserProfileInvocationRunnerHandle:
+        allow_private = (
+            type(self) is _BrowserProfileInvocationRunnerHandle
+            or _private_output_token is _SANDBOX_SCRIPT_PRIVATE_OUTPUT_TOKEN
+        )
+        if private_output and not allow_private:
             raise RuntimeError("Private browser-profile runner I/O is unavailable.")
         if private_output and self.__durable_operation_identity is not None:
             raise RuntimeError(
@@ -1047,6 +1066,152 @@ class _BrowserProfileInvocationRunnerHandle(InvocationRunnerHandle):
             del operation
 
     _exec_private_browser_control = _exec_private_browser_profile
+
+
+@dataclass(frozen=True, slots=True)
+class _SandboxScriptRunnerBridge:
+    """Private Runner adapter and invocation redaction helpers for ``run_sandbox_script``."""
+
+    workspace_runner: Runner
+    redact_files: Callable[[Mapping[str, bytes]], tuple[dict[str, bytes], tuple[str, ...]]]
+    redact_text: Callable[[str], str]
+
+
+class _InvocationRunnerAdapter(Runner):
+    """Private Runner adapter dispatching through an ``InvocationRunnerHandle``.
+
+    Every command runs through the handle's private output path so internal
+    base64/JSON workspace transport is not corrupted by output redaction while
+    remaining recorded, fenced and bound to the invocation's lifetime.
+    Lifecycle methods on the underlying runner are never exposed.
+    """
+
+    def __init__(self, handle: InvocationRunnerHandle) -> None:
+        self.__handle = handle
+
+    @property
+    def isolation(self) -> str:  # type: ignore[override]
+        return _safe_runner_adapter(
+            self.__handle._InvocationRunnerHandle__runner  # ty: ignore[unresolved-attribute]
+        )
+
+    @property
+    def max_exec_output_bytes(self) -> int | None:  # type: ignore[override]
+        return self.__handle._InvocationRunnerHandle__runner.max_exec_output_bytes  # ty: ignore[unresolved-attribute]
+
+    @property
+    def max_exec_stdin_bytes(self) -> int | None:  # type: ignore[override]
+        return self.__handle._InvocationRunnerHandle__runner.max_exec_stdin_bytes  # ty: ignore[unresolved-attribute]
+
+    def _work_areas(self) -> tuple[WorkArea, ...]:
+        return self.__handle._InvocationRunnerHandle__runner._work_areas()  # ty: ignore[unresolved-attribute]
+
+    def resolve_cwd(self, cwd: str | None = None) -> str:
+        return self.__handle.resolve_cwd(cwd)
+
+    def preflight_exec(
+        self,
+        command: ExecCommand,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        env_remove: tuple[str, ...] = (),
+        timeout_s: int | None = None,
+        stdin: str | None = None,
+        output_limit_bytes: int | None = DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
+    ) -> None:
+        self.__handle._InvocationRunnerHandle__runner.preflight_exec(  # ty: ignore[unresolved-attribute]
+            command,
+            cwd=cwd,
+            env=env,
+            env_remove=env_remove,
+            timeout_s=timeout_s,
+            stdin=stdin,
+            output_limit_bytes=output_limit_bytes,
+        )
+
+    async def exec(
+        self,
+        command: ExecCommand,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        env_remove: tuple[str, ...] = (),
+        timeout_s: int | None = None,
+        stdin: str | None = None,
+        output_limit_bytes: int | None = DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
+    ) -> ExecResult:
+        try:
+            raw = cast(
+                "_PrivateRunnerExecResult",
+                await self.__handle._InvocationRunnerHandle__exec(  # ty: ignore[unresolved-attribute]
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    env_remove=env_remove,
+                    timeout_s=timeout_s,
+                    stdin=stdin,
+                    output_limit_bytes=output_limit_bytes,
+                    publish_execution_arguments=False,
+                    private_output=True,
+                    _private_output_token=_SANDBOX_SCRIPT_PRIVATE_OUTPUT_TOKEN,
+                ),
+            )
+        except RunnerExecutionError as error:
+            bound = self.max_exec_stdin_bytes
+            if error.diagnostic.get("error_type") == "ValueError" and _stdin_exceeds_bound(
+                stdin, bound
+            ):
+                raise ValueError(f"Command stdin exceeds runner limit of {bound} bytes.") from None
+            raise
+        stdout = raw.stdout
+        if raw.exit_code != 0 and stdout:
+            redactor = _current_runner_redactor(
+                self.__handle._InvocationRunnerHandle__redactor_snapshot_provider  # ty: ignore[unresolved-attribute]
+            )
+            stdout = redactor.redact_text(stdout) if redactor is not None else ""
+        return ExecResult(
+            exit_code=raw.exit_code,
+            stdout=stdout,
+            stderr="",
+            timed_out=raw.timed_out,
+            cancelled=raw.cancelled,
+            stdout_truncated=raw.stdout_truncated,
+        )
+
+    async def close(self) -> None:
+        raise RuntimeError("Invocation runner adapter does not own runner lifecycle.")
+
+
+def sandbox_script_runner_bridge(handle: InvocationRunnerHandle) -> _SandboxScriptRunnerBridge:
+    """Build the private adapter and redaction callbacks ``run_sandbox_script`` uses."""
+
+    if not isinstance(handle, InvocationRunnerHandle):
+        raise TypeError("sandbox_script_runner_bridge requires an InvocationRunnerHandle.")
+    provider = handle._InvocationRunnerHandle__redactor_snapshot_provider  # ty: ignore[unresolved-attribute]
+
+    def redact_files(files: Mapping[str, bytes]) -> tuple[dict[str, bytes], tuple[str, ...]]:
+        redactor = resolve_invocation_redactor_snapshot(provider).redactor
+        redacted: dict[str, bytes] = {}
+        changed: list[str] = []
+        for name, content in files.items():
+            projected = redactor.redact_bytes(content)
+            redacted[name] = projected
+            if projected != content:
+                changed.append(name)
+        return redacted, tuple(changed)
+
+    def redact_text(message: str) -> str:
+        redactor = _current_runner_redactor(provider)
+        if redactor is None:
+            return "Output files could not be returned."
+        return redactor.redact_text(message)
+
+    return _SandboxScriptRunnerBridge(
+        workspace_runner=_InvocationRunnerAdapter(handle),
+        redact_files=redact_files,
+        redact_text=redact_text,
+    )
 
 
 class _InvocationInteractiveProcesses:
@@ -1686,11 +1851,14 @@ async def _capture_runner_dispatch_outcome(
     settlement_error = None
     if capture_settlement:
         try:
-            settlement = _invocation_runner_mutation_settlement(
-                operation_started=True,
-                result=result,
-                error=error,
-            )
+            if private_output and _is_stdin_bound_refusal(runner, error, kwargs.get("stdin")):
+                settlement = "runner_quiescent"
+            else:
+                settlement = _invocation_runner_mutation_settlement(
+                    operation_started=True,
+                    result=result,
+                    error=error,
+                )
         except BaseException as exc:
             settlement_error = exc
 
@@ -1761,6 +1929,23 @@ def _runner_command_record_evidence(record: RunnerCommandRecord) -> dict[str, st
             )
         },
     }
+
+
+def _stdin_exceeds_bound(stdin: object, bound: object) -> bool:
+    if type(stdin) is not str or type(bound) is not int or bound <= 0:
+        return False
+    size = len(stdin) if stdin.isascii() else len(stdin.encode("utf-8"))
+    return size > bound
+
+
+def _is_stdin_bound_refusal(
+    runner: Runner,
+    error: BaseException | None,
+    stdin: object,
+) -> bool:
+    """Return whether ``error`` is a pre-dispatch refusal for exceeding ``max_exec_stdin_bytes``."""
+
+    return type(error) is ValueError and _stdin_exceeds_bound(stdin, runner.max_exec_stdin_bytes)
 
 
 def _private_runner_exec_result(

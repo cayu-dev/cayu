@@ -30,6 +30,8 @@ from cayu.workspaces.runner import RunnerWorkspace
 
 if TYPE_CHECKING:
     from cayu.events import Event
+    from cayu.tools._runner import InvocationRunnerHandle
+    from cayu.tools.base import RunnerHandle
 
 _SCRIPT_DIRECTORY = "script"
 _PARAMETERS_FILE = "parameters.json"
@@ -93,11 +95,16 @@ class SandboxScriptResult:
     requests. A request the proxy refused before the broker, such as plain HTTP, has
     no event. A runner can't tell which command sent a request, so one sent by
     another command running at the same time is among them.
+
+    ``redacted_files`` names the files in ``files`` whose bytes secret
+    redaction changed when run through a tool's ``ctx.runner``. With a plain
+    ``Runner``, nothing is redacted and it is empty.
     """
 
     execution: ExecResult
     files: Mapping[str, bytes]
     egress_requests: tuple[Event, ...] | None
+    redacted_files: tuple[str, ...] = ()
 
 
 class SandboxScriptOutputError(RuntimeError):
@@ -113,7 +120,7 @@ class SandboxScriptOutputError(RuntimeError):
 
 
 async def run_sandbox_script(
-    runner: Runner,
+    runner: Runner | RunnerHandle,
     script: SandboxScript,
     *,
     parameters: Mapping[str, Any] | None = None,
@@ -124,6 +131,12 @@ async def run_sandbox_script(
     python_executable: str = "python3",
 ) -> SandboxScriptResult:
     """Run ``script`` in ``runner``'s sandbox and return its files, exit code and requests.
+
+    ``runner`` may be a plain ``Runner`` or the handle a tool receives as
+    ``ctx.runner``. With ``ctx.runner``, every command is recorded and bound to
+    the tool call, ``execution`` is redacted, and each decoded output file is
+    redacted once with the invocation's secrets after its full transfer and
+    digest check; ``redacted_files`` names any file whose bytes changed.
 
     The script, its modules and ``parameters`` (as a JSON file) go into a new
     directory under the runner's default directory. The script runs there with
@@ -146,13 +159,25 @@ async def run_sandbox_script(
         raise TypeError("script must be a SandboxScript.")
     if max_files_bytes is not None and (type(max_files_bytes) is not int or max_files_bytes < 0):
         raise ValueError("max_files_bytes must be a non-negative integer or None.")
+    bridge = None
+    if isinstance(runner, Runner):
+        workspace_runner: Runner = runner
+        exec_runner: Runner | InvocationRunnerHandle = runner
+    else:
+        from cayu.tools._runner import InvocationRunnerHandle, sandbox_script_runner_bridge
+
+        if not isinstance(runner, InvocationRunnerHandle):
+            raise TypeError("runner must be a Runner or a tool's ctx.runner.")
+        bridge = sandbox_script_runner_bridge(runner)
+        workspace_runner = bridge.workspace_runner
+        exec_runner = runner
     parameters_json = json.dumps(
         copy_json_object(dict(parameters or {}), "parameters"), ensure_ascii=False
     )
     run_directory = f".cayu-script-{secrets.token_hex(12)}"
-    root = posixpath.join(runner.resolve_cwd(None), run_directory)
+    root = posixpath.join(exec_runner.resolve_cwd(None), run_directory)
     workspace = RunnerWorkspace(
-        runner, workspace_id="sandbox-script", python_executable=python_executable
+        workspace_runner, workspace_id="sandbox-script", python_executable=python_executable
     )
     files = {
         _PARAMETERS_FILE: parameters_json,
@@ -167,9 +192,9 @@ async def run_sandbox_script(
                 posixpath.join(run_directory, path), content.encode("utf-8")
             )
         # Asked only now: a deferred runner exists once it has run something.
-        observing = runner.observe_egress_requests()
+        observing = exec_runner.observe_egress_requests()
         with observing or contextlib.nullcontext() as requests:
-            execution = await runner.exec(
+            execution = await exec_runner.exec(
                 ExecCommand.process(
                     "sh",
                     "-c",
@@ -195,39 +220,53 @@ async def run_sandbox_script(
         try:
             # Rooted at this run's directory, so nothing else in the sandbox is walked.
             run = RunnerWorkspace(
-                runner,
+                workspace_runner,
                 cwd=run_directory,
                 workspace_id="sandbox-script-run",
                 python_executable=python_executable,
             )
 
             async def digest(path: str) -> str:
-                checked = await runner.exec(
+                checked = await workspace_runner.exec(
                     ExecCommand.process(
                         python_executable, "-c", _DIGEST, posixpath.join(root, path)
                     ),
                     cwd=root,
                 )
                 if checked.exit_code != 0:
-                    raise RuntimeError(f"{path} could not be checked: {checked.stderr.strip()}")
+                    detail = checked.stderr.strip() or checked.stdout.strip()
+                    raise RuntimeError(f"{path} could not be checked: {detail}")
                 return checked.stdout.strip()
 
             outputs = await _read_output(run, max_files_bytes, digest)
+            if bridge is not None:
+                outputs, redacted_files = bridge.redact_files(outputs)
+            else:
+                redacted_files = ()
         except Exception as error:
-            raise SandboxScriptOutputError(
+            message = (
                 f"The script exited with code {execution.exit_code}, but its output files "
-                f"could not be returned: {error}",
-                result=result,
-            ) from error
+                f"could not be returned: {error}"
+            )
+            cause: Exception | None = error
+            if bridge is not None:
+                redacted_message = bridge.redact_text(message)
+                if redacted_message != message:
+                    cause = None
+                message = redacted_message
+            raise SandboxScriptOutputError(message, result=result) from cause
         return SandboxScriptResult(
             execution=execution,
             files=MappingProxyType(outputs),
             egress_requests=egress_requests,
+            redacted_files=redacted_files,
         )
     finally:
         # Best effort: a sandbox that can't run this is closed or about to be. In a
         # task of its own, so a cancellation that arrives now doesn't stop it.
-        cleanup = asyncio.create_task(runner.exec(ExecCommand.process("rm", "-rf", "--", root)))
+        cleanup = asyncio.create_task(
+            exec_runner.exec(ExecCommand.process("rm", "-rf", "--", root))
+        )
         await join_tasks((cleanup,))
 
 

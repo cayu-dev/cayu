@@ -39,6 +39,7 @@ from cayu.runners.launched import LaunchedRunner
 from cayu.runners.local import LocalRunner
 from cayu.sandbox_broker.runner import BrokeredSandboxRunner, BrokeredSandboxWorkspace
 from cayu.tools._resources import InvocationWorkspaceHandle
+from cayu.tools._runner import InvocationRunnerHandle, _InvocationRunnerAdapter
 from cayu.workspaces._local_branch import LocalWorkspaceBranch
 from cayu.workspaces._runner_branch import RunnerWorkspaceBranch
 from cayu.workspaces.e2b import E2BWorkspace
@@ -207,6 +208,9 @@ RUNNER_WRAPPERS: dict[type, Callable[[Any], Any]] = {
     _EgressManagedRunner: lambda runner: _bare(_EgressManagedRunner, _runner=runner),
     DeferredRunner: lambda runner: _bare(
         DeferredRunner, _deferred=SimpleNamespace(materialized_runner=runner)
+    ),
+    _InvocationRunnerAdapter: lambda runner: _InvocationRunnerAdapter(
+        InvocationRunnerHandle(runner, redactor_snapshot_provider=lambda: None)
     ),
 }
 
