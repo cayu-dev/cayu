@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import _thread
 import contextlib
 import json
 import re
@@ -1416,23 +1415,33 @@ def test_a_second_opener_of_the_start_page_stops_the_command() -> None:
     assert [type(failure) for failure in failures] == [_cloud_sign_in.SignInLinkReused]
 
 
-def test_ctrl_c_on_the_way_to_the_done_page_keeps_the_completed_sign_in() -> None:
+def test_ctrl_c_on_the_way_to_the_done_page_keeps_the_completed_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with _cloud_sign_in.SignInReturn() as listener:
         base = f"http://127.0.0.1:{listener.port}"
         opened = listener.opening(_APPROVAL)
 
+        interrupted = False
+
+        def interrupt_at_done_page(_timeout: float) -> bool:
+            nonlocal interrupted
+            assert listener.finished.is_set()
+            interrupted = True
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(listener.shown, "wait", interrupt_at_done_page)
+
         def come_back() -> None:
-            # Completes, but never comes back for the done page; then Ctrl-C.
             _state, cookie = _begin(opened)
             _status(_NOT_FOLLOWING, f"{base}{_RETURN}?state=the-state&code=c", cookie)
-            listener.finished.wait(5)
-            _thread.interrupt_main()
 
         thread = threading.Thread(target=come_back, daemon=True)
         thread.start()
         result = listener.wait(state="the-state", finish=lambda _r: _READY, seconds=10)
         thread.join(timeout=10)
         assert not thread.is_alive()
+    assert interrupted
     assert result == _READY
 
 
@@ -1633,11 +1642,23 @@ def test_a_flood_of_connections_is_closed_quietly_and_the_approval_still_complet
 def test_ctrl_c_while_the_sign_in_is_being_completed_says_it_may_have_connected(
     cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    completing = threading.Event()
     stopped = threading.Event()
 
+    def interrupt_during_completion(_timeout: float) -> bool:
+        assert completing.wait(timeout=10)
+        raise KeyboardInterrupt
+
+    def listen(port: int) -> _cloud_sign_in.SignInReturn:
+        listener = _cloud_sign_in.SignInReturn(port)
+        monkeypatch.setattr(listener.finished, "wait", interrupt_during_completion)
+        return listener
+
+    monkeypatch.setattr(_cloud_connections, "SignInReturn", listen)
+
     def interrupted(_request: httpx.Request) -> httpx.Response:
-        _thread.interrupt_main()
-        stopped.wait(timeout=5)
+        completing.set()
+        assert stopped.wait(timeout=15)
         return httpx.Response(200, json=_READY)
 
     cloud(
