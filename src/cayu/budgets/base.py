@@ -56,6 +56,7 @@ from cayu.budgets._pending_charges import (
     kept_correction,
 )
 from cayu.budgets._price_book_identity import price_book_for_identity
+from cayu.budgets.amounts import StoredSetAmount
 from cayu.budgets.billing import (
     UNRESOLVED_BILLING_IDENTITY,
     BillingIdentity,
@@ -1422,6 +1423,8 @@ class _EffectiveBudgetLimit(BudgetLimit):
     identity_occurrence: StrictInt = Field(ge=0, exclude=True, repr=False)
     # What this process knows of the amount Cayu Cloud manages, for a ledger to compare.
     managed_amount: ManagedAmount | None = Field(default=None, exclude=True, repr=False)
+    # Unique name of a reserving app-policy limit within its policy snapshot (e.g. "app-month").
+    policy_limit_name: str | None = Field(default=None, exclude=True, repr=False)
 
     @field_validator("budget_limit_id", "definition_id")
     @classmethod
@@ -2159,7 +2162,13 @@ class BudgetLedger(ABC):
                 "_reads_managed_amounts"
             )
             is True
-            for name in ("reserve", "reserve_batch", "_learn_managed_amounts")
+            for name in (
+                "reserve",
+                "reserve_batch",
+                "_learn_managed_amounts",
+                "_read_set_amount",
+                "_write_set_amount",
+            )
         )
 
     def _keeps_opening_spend(self) -> bool:
@@ -2182,6 +2191,30 @@ class BudgetLedger(ABC):
         """
 
         raise NotImplementedError("This BudgetLedger does not keep managed amounts.")
+
+    async def _read_set_amount(
+        self, application_name: str, limit_name: str
+    ) -> StoredSetAmount | None:
+        """Read the stored self-hosted amount for ``(application_name, limit_name)``."""
+
+        raise NotImplementedError("This BudgetLedger does not keep set budget amounts.")
+
+    async def _write_set_amount(
+        self,
+        application_name: str,
+        limit_name: str,
+        amount: Decimal | None,
+        *,
+        expected_revision: int,
+        set_by: str,
+    ) -> tuple[bool, StoredSetAmount | None]:
+        """Compare-and-swap one self-hosted amount row.
+
+        Returns ``(True, stored)`` when ``expected_revision`` matched and the write
+        committed, or ``(False, current)`` when another revision stands.
+        """
+
+        raise NotImplementedError("This BudgetLedger does not keep set budget amounts.")
 
     async def _record_opening_spend(
         self, *, limit: _EffectiveBudgetLimit, window_start: datetime, amount: Decimal
@@ -2924,6 +2957,8 @@ class InMemoryBudgetLedger(BudgetLedger):
         self._reservation_ids_by_session: dict[str, list[str]] = {}
         # The latest amount given for a managed limit, by application and limit.
         self._managed_amounts: dict[tuple[str, str], tuple[ManagedAmountAnswer, ...]] = {}
+        # Self-hosted amounts keyed by (application_name, limit_name).
+        self._set_amounts: dict[tuple[str, str], StoredSetAmount] = {}
         self._settlements: dict[str, BudgetSettlementRecord] = {}
         # A settled call's requests whose charge came, or comes, after its answer.
         self._charges: dict[str, dict[str, KeptCharge]] = {}
@@ -3651,12 +3686,46 @@ class InMemoryBudgetLedger(BudgetLedger):
                     self._managed_amounts.get(key, ()), managed.answer, now=now
                 )
 
+    async def _read_set_amount(
+        self, application_name: str, limit_name: str
+    ) -> StoredSetAmount | None:
+        async with self._lock:
+            return self._set_amounts.get((application_name, limit_name))
+
+    async def _write_set_amount(
+        self,
+        application_name: str,
+        limit_name: str,
+        amount: Decimal | None,
+        *,
+        expected_revision: int,
+        set_by: str,
+    ) -> tuple[bool, StoredSetAmount | None]:
+        key = (application_name, limit_name)
+        async with self._lock:
+            current = self._set_amounts.get(key)
+            current_revision = 0 if current is None else current.revision
+            if current_revision != expected_revision:
+                return False, current
+            stored = StoredSetAmount(
+                amount=amount,
+                revision=current_revision + 1,
+                set_by=set_by,
+                set_at=self._clock(),
+            )
+            self._set_amounts[key] = stored
+            return True, stored
+
     def _at_stored_amount_unlocked(
         self, limit: _EffectiveBudgetLimit, now: datetime
     ) -> _EffectiveBudgetLimit:
         managed = limit.managed_amount
         if managed is None:
             return limit
+        if managed.limit_name is not None:
+            return _limit_at_set_amount(
+                limit, self._set_amounts.get((managed.application_id, managed.limit_name))
+            )
         key = (managed.application_id, limit.budget_limit_id)
         return _limit_at_stored_amount(limit, self._managed_amounts.get(key, ()), now=now)
 
@@ -4421,6 +4490,18 @@ def inherited_causal_budget_limits(
     )
 
 
+def _budget_limit_name(limit: BudgetLimit) -> str:
+    """A budget limit's canonical name from its scope, optional key, and window."""
+
+    parts: list[str] = [limit.scope] if limit.key is None else [limit.scope, limit.key]
+    window = limit.window
+    if window.kind == "calendar":
+        parts.append(str(window.period))
+    elif window.kind == "rolling":
+        parts.append(f"{window.duration_seconds}s")
+    return "-".join(parts)
+
+
 def _copy_effective_budget_limit(limit: _EffectiveBudgetLimit) -> _EffectiveBudgetLimit:
     if type(limit) is not _EffectiveBudgetLimit:
         raise TypeError("Effective budget limits must be runtime-owned limit instances.")
@@ -4434,6 +4515,7 @@ def _copy_effective_budget_limit(limit: _EffectiveBudgetLimit) -> _EffectiveBudg
         identity_occurrences=limit.identity_occurrences,
         identity_occurrence=limit.identity_occurrence,
         managed_amount=limit.managed_amount,
+        policy_limit_name=limit.policy_limit_name,
     )
 
 
@@ -4457,6 +4539,7 @@ def _with_managed_amount(
         identity_occurrences=limit.identity_occurrences,
         identity_occurrence=limit.identity_occurrence,
         managed_amount=managed,
+        policy_limit_name=limit.policy_limit_name,
     )
 
 
@@ -4481,6 +4564,22 @@ def _limit_at_stored_amount(
     if managed is None:
         return limit
     amount = managed.amount(holding_answer(stored, now=now) or managed.answer)
+    return (
+        limit
+        if amount == limit.max_estimated_cost
+        else _with_managed_amount(limit, managed, amount)
+    )
+
+
+def _limit_at_set_amount(
+    limit: _EffectiveBudgetLimit, stored: StoredSetAmount | None
+) -> _EffectiveBudgetLimit:
+    """The limit at its self-hosted stored amount, or else its code amount."""
+
+    managed = limit.managed_amount
+    if managed is None:
+        return limit
+    amount = managed.code_amount if stored is None or stored.amount is None else stored.amount
     return (
         limit
         if amount == limit.max_estimated_cost
@@ -4543,6 +4642,12 @@ def _effective_budget_limits(
 
     definitions = Counter(digests.definition for _, digests in prepared if digests is not None)
     definitions_seen: Counter[str] = Counter()
+    policy_names = (
+        [_budget_limit_name(item) for item, _ in prepared]
+        if namespace == _APP_POLICY_NAMESPACE
+        else []
+    )
+    policy_name_counts = Counter(policy_names)
     effective: list[_EffectiveBudgetLimit] = []
     seen_ids: set[str] = set()
     for index, (limit, digests) in enumerate(prepared):
@@ -4553,6 +4658,15 @@ def _effective_budget_limits(
                 raise AssertionError("Configured budget limit is missing its digests.")
             indexes = siblings[digests.ledger]
             occurrence = indexes.index(index)
+            policy_limit_name = (
+                policy_names[index]
+                if (
+                    namespace == _APP_POLICY_NAMESPACE
+                    and limit.reservation is not None
+                    and policy_name_counts[policy_names[index]] == 1
+                )
+                else None
+            )
             copied = _EffectiveBudgetLimit(
                 **_copy_budget_limit_fields(limit),
                 budget_limit_id=_budget_limit_ledger_id(
@@ -4571,6 +4685,7 @@ def _effective_budget_limits(
                 identity_definition_sha256=digests.definition,
                 identity_occurrences=len(indexes),
                 identity_occurrence=occurrence,
+                policy_limit_name=policy_limit_name,
             )
             definitions_seen[digests.definition] += 1
         if copied.budget_limit_id in seen_ids:

@@ -12,6 +12,11 @@ import sys
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, get_args
 
+from cayu.cli._budget_amounts import (
+    AMOUNT_COMMANDS,
+    add_budget_amount_parsers,
+    run_budget_amount_command,
+)
 from cayu.cli._output import add_output_options, print_table, terminal_safe
 from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
 
@@ -26,14 +31,14 @@ def add_budget_parser(subparsers: Any) -> None:
 
     parser = subparsers.add_parser(
         "budget",
-        help="See calls whose charge isn't known yet, and settle one by hand.",
+        help="Manage self-hosted budget amounts and settle late provider charges.",
         description=(
-            "Under a budget that settles at the provider's charge, a call whose charge isn't "
-            "known counts at its whole reservation. List those calls, and say what one was "
-            "charged when the provider can't."
+            "List, set, and clear self-hosted BudgetPolicy amounts on the project's application, "
+            "or inspect and settle calls under a budget that settles at the provider's charge."
         ),
     )
     commands = parser.add_subparsers(dest="budget_command", required=True)
+    add_budget_amount_parsers(commands)
     listing = commands.add_parser(
         "pending",
         help="List the calls under a budget that count in full.",
@@ -105,6 +110,8 @@ def _amount(value: str) -> Decimal:
 
 
 def run_budget(args: argparse.Namespace) -> int:
+    if args.budget_command in AMOUNT_COMMANDS:
+        return run_budget_amount_command(args)
     run = {"pending": _pending, "settle": _settle, "ask": _ask_provider}[args.budget_command]
     return run_read_command(args, run, error_code="BUDGET_FAILED", schema_version=SCHEMA_VERSION)
 

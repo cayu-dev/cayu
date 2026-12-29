@@ -26,6 +26,7 @@ from cayu.budgets._batch import (
 from cayu.budgets._managed_amounts import ManagedAmountAnswer, kept_answers
 from cayu.budgets._opening_spend import opening_spend_record, validate_existing_opening_spend
 from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge, correction
+from cayu.budgets.amounts import StoredSetAmount
 from cayu.budgets.base import (
     DEFAULT_RESERVATION_TTL_SECONDS,
     BudgetBindingAllowanceExhausted,
@@ -51,6 +52,7 @@ from cayu.budgets.base import (
     _exact_sum,
     _expired_before,
     _expired_reservation_reason,
+    _limit_at_set_amount,
     _limit_at_stored_amount,
     _reconciled_record,
     _reconciliation_from_record,
@@ -85,9 +87,15 @@ from cayu.storage._budget_amount_schema import (
     READ_SQL,
     stored_answer,
 )
+from cayu.storage._budget_set_amount_schema import (
+    INSERT_SET_AMOUNT_SQL,
+    READ_SET_AMOUNT_SQL,
+    SET_BUDGET_AMOUNT_REVISION,
+    UPDATE_SET_AMOUNT_SQL,
+    stored_set_amount,
+)
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._request_charge_schema import (
-    CHARGE_BY_HAND_REVISION,
     CHARGES_SQL,
     ESTIMATED_SQL,
     KEEP_SQL,
@@ -111,7 +119,7 @@ from . import migrations as schema
 _WINDOW_SQL = (
     "AND (? IS NULL OR reservation.updated_at >= ?) AND (? IS NULL OR reservation.updated_at < ?)"
 )
-_SQLITE_MIN_REQUIRED_REVISION = CHARGE_BY_HAND_REVISION
+_SQLITE_MIN_REQUIRED_REVISION = SET_BUDGET_AMOUNT_REVISION
 _RECORD_COLUMNS = """
     reservation_id, budget_limit_id, model_step_id, model_attempt_id,
     scope, budget_key, budget_window, currency, session_id,
@@ -477,12 +485,80 @@ class SQLiteBudgetLedger(BudgetLedger):
         rows = self._connection.execute(READ_SQL, key).fetchall()
         return tuple(stored_answer(row) for row in rows)
 
+    def _read_set_amount_unlocked(self, key: tuple[str, str]) -> StoredSetAmount | None:
+        row = self._connection.execute(READ_SET_AMOUNT_SQL, key).fetchone()
+        return None if row is None else stored_set_amount(row)
+
+    async def _read_set_amount(
+        self, application_name: str, limit_name: str
+    ) -> StoredSetAmount | None:
+        async with self._lock:
+            if self._has_no_tables_unlocked():
+                return None
+            return self._read_set_amount_unlocked((application_name, limit_name))
+
+    async def _write_set_amount(
+        self,
+        application_name: str,
+        limit_name: str,
+        amount: Decimal | None,
+        *,
+        expected_revision: int,
+        set_by: str,
+    ) -> tuple[bool, StoredSetAmount | None]:
+        key = (application_name, limit_name)
+        async with self._lock:
+            try:
+                self._connection.execute("BEGIN IMMEDIATE")
+                current = self._read_set_amount_unlocked(key)
+                current_revision = 0 if current is None else current.revision
+                if current_revision != expected_revision:
+                    self._connection.rollback()
+                    return False, current
+                now = self._clock()
+                new_revision = current_revision + 1
+                amount_text = None if amount is None else str(amount)
+                if current is None:
+                    self._connection.execute(
+                        INSERT_SET_AMOUNT_SQL,
+                        (*key, amount_text, new_revision, set_by, now.isoformat()),
+                    )
+                else:
+                    cursor = self._connection.execute(
+                        UPDATE_SET_AMOUNT_SQL,
+                        (
+                            amount_text,
+                            new_revision,
+                            set_by,
+                            now.isoformat(),
+                            *key,
+                            current_revision,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise RuntimeError("Budget set amount row changed during write.")
+                self._connection.commit()
+                return True, StoredSetAmount(
+                    amount=amount,
+                    revision=new_revision,
+                    set_by=set_by,
+                    set_at=now,
+                )
+            except BaseException:
+                self._connection.rollback()
+                raise
+
     def _at_stored_amount_unlocked(
         self, limit: _EffectiveBudgetLimit, now: datetime
     ) -> _EffectiveBudgetLimit:
         managed = limit.managed_amount
         if managed is None:
             return limit
+        if managed.limit_name is not None:
+            return _limit_at_set_amount(
+                limit,
+                self._read_set_amount_unlocked((managed.application_id, managed.limit_name)),
+            )
         key = (managed.application_id, limit.budget_limit_id)
         return _limit_at_stored_amount(limit, self._stored_amounts_unlocked(key), now=now)
 

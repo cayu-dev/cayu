@@ -27,6 +27,10 @@ from cayu.storage._budget_amount_schema import (
     BUDGET_AMOUNT_REVISION,
     POSTGRES_BUDGET_AMOUNT_DDL,
 )
+from cayu.storage._budget_set_amount_schema import (
+    POSTGRES_SET_BUDGET_AMOUNT_DDL,
+    SET_BUDGET_AMOUNT_REVISION,
+)
 from cayu.storage._collaboration_schema import (
     POSTGRES_COLLABORATION_CLARIFICATION_DDL,
     POSTGRES_COLLABORATION_DDL,
@@ -1196,6 +1200,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),
     # The latest amount Cayu Cloud gave a limit that reserves.
     BUDGET_AMOUNT_REVISION: POSTGRES_BUDGET_AMOUNT_DDL,
+    # The amount a self-hosted application set for a limit that reserves.
+    SET_BUDGET_AMOUNT_REVISION: POSTGRES_SET_BUDGET_AMOUNT_DDL,
     # The index is built concurrently, below.
     DISPATCH_ORDER_REVISION: (),
     # What stays of a maintenance proposal erased with its replacement.

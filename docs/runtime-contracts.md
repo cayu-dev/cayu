@@ -14529,6 +14529,22 @@ For an application limit whose amount Cayu Cloud manages, the bundled ledgers ad
 latest amount any process gave them and report that one as the result's `maximum`; a ledger
 of your own receives the amount its process read last
 ([Managed settings](managed-settings.md#change-a-budget-while-work-runs)).
+Off Cayu Cloud, a self-hosted application may opt in with `CayuApp(..., budget_application=...)`
+to read, set, and clear amounts for unique reserving `BudgetPolicy` limits by limit name
+(`read_budget_amount`, `set_budget_amount`, and `clear_budget_amount`). Amounts are persisted
+in `cayu_budget_set_amounts` keyed by `(application_name, limit_name)` with a monotonic
+`revision`, `set_by`, and `set_at`, so a changed price book preserves an operator-set cap
+and clearing retains the row with a null amount while incrementing `revision` and falling
+back to the limit's code amount. Writes require `expected_revision` (`0` before the first
+write) and raise `BudgetAmountConflict` carrying `current` on mismatch; amounts must be
+finite positive `Decimal` values. Enforcement reads by primary key in the pre-call check
+and inside the `reserve` / `reserve_batch` transaction under the same lock, including
+retries, with no background polling; earlier spend and open reservations keep counting.
+Without `budget_application`, no extra ledger reads occur and the three methods fail closed.
+Calls are also refused when `managed_settings` is active (Cloud owns the amount and
+`budget_application` is ignored), when the configured `BudgetLedger` does not keep managed
+amounts, or when the limit name matches zero limits, matches multiple limits, or names a
+limit without a `reservation`.
 Custom `reserve()` implementations must use the provided `effective_at` value
 when selecting a price schedule.
 Reservation limits require matching pricing and cannot use

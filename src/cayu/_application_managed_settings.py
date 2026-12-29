@@ -27,6 +27,7 @@ from cayu.budgets.base import (
     BudgetLimit,
     BudgetPolicy,
     BudgetWindow,
+    _budget_limit_name,
     _effective_budget_limit_id,
     _effective_budget_limits,
     _EffectiveBudgetLimit,
@@ -208,13 +209,7 @@ def config_settings(config: CayuConfig) -> tuple[ManagedSetting, ...]:
 def budget_limit_name(limit: BudgetLimit) -> str:
     """A budget limit's name in setting keys: its scope, key and window (``app-month``)."""
 
-    parts: list[str] = [limit.scope] if limit.key is None else [limit.scope, limit.key]
-    window = limit.window
-    if window.kind == "calendar":
-        parts.append(str(window.period))
-    elif window.kind == "rolling":
-        parts.append(f"{window.duration_seconds}s")
-    return "-".join(parts)
+    return _budget_limit_name(limit)
 
 
 def budget_settings(policy: BudgetPolicy | None) -> tuple[ManagedSetting, ...]:
@@ -542,21 +537,49 @@ class ManagedSettingsEntrances:
             self._budget_policy = self._managed_budget(self._managed_code_budget[0])
 
     def _managed_budget_amount(self: CayuApp, limit: BudgetLimit) -> ManagedAmount | None:
-        """What this process knows now of a policy limit's amount, when Cloud manages it.
+        """What this process knows now of a policy limit's amount.
 
-        A ledger compares it with the latest answer any process gave it.
+        When Cayu Cloud manages settings, returns Cloud's latest answer for a ledger to
+        compare. Otherwise, when ``budget_application`` opts into self-hosted budget
+        amounts, returns the ``(application_name, limit_name)`` key the ledger reads.
         """
 
         controller = self._managed_settings_controller
-        live = self._managed_live_budget.get(_effective_budget_limit_id(limit))
-        application_id = None if controller is None else controller.application_id
-        if controller is None or live is None or application_id is None:
+        if controller is not None:
+            live = self._managed_live_budget.get(_effective_budget_limit_id(limit))
+            application_id = controller.application_id
+            if live is None or application_id is None:
+                return None
+            setting, code_amount = live
+            return ManagedAmount(
+                application_id=application_id,
+                code_amount=code_amount,
+                answer=_managed_answer(setting, controller.snapshot),
+            )
+        application_name = self._budget_application
+        if application_name is None:
             return None
-        setting, code_amount = live
+        if isinstance(limit, _EffectiveBudgetLimit):
+            if (
+                limit.managed_amount is not None
+                and limit.managed_amount.limit_name is not None
+                and limit.managed_amount.application_id == application_name
+            ):
+                return limit.managed_amount
+            if limit.policy_limit_name is not None and limit.reservation is not None:
+                return ManagedAmount(
+                    application_id=application_name,
+                    limit_name=limit.policy_limit_name,
+                    code_amount=limit.max_estimated_cost,
+                )
+        settable = self._self_hosted_budget_limits.get(_effective_budget_limit_id(limit))
+        if settable is None:
+            return None
+        limit_name, code_amount = settable
         return ManagedAmount(
-            application_id=application_id,
+            application_id=application_name,
+            limit_name=limit_name,
             code_amount=code_amount,
-            answer=_managed_answer(setting, controller.snapshot),
         )
 
     def _with_application_run_defaults(
@@ -649,7 +672,9 @@ class ManagedSettingsEntrances:
 
         if self._managed_settings_controller is None:
             _serve_gateway_prices(self, policy)
+            self._self_hosted_budget_limits = self._refresh_self_hosted_budget_limits(policy)
             return policy
+        self._self_hosted_budget_limits = MappingProxyType({})
         self._managed_code_budget = (policy,)
         live = self._managed_values(restart=False)
         managed, refused = managed_budget_policy(policy, self._managed_values(restart=True), live)

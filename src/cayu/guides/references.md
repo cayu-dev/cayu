@@ -796,6 +796,92 @@ session resumes under the amount of then. In Cayu Cloud, its setting
 Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 
+Off Cayu Cloud, opt in by giving the application a stable `budget_application` name on
+`CayuApp`. Any unique `BudgetPolicy` limit with a `reservation` can then change while work
+runs through `read_budget_amount`, `set_budget_amount`, and `clear_budget_amount`, keyed by
+the limit's name (`app-month` for `scope="app"` and a calendar month window). Every worker
+sharing the ledger reads the stored amount on its next check and inside its next
+reservation transaction, without polling or a restart; an updated price book keeps the
+stored cap, and `expected_revision` prevents two operators from overwriting each other:
+
+```python
+from decimal import Decimal
+from fastapi import Depends, FastAPI, HTTPException
+
+from cayu import CayuApp
+from cayu.budgets import (
+    BudgetAmountConflict,
+    BudgetLimit,
+    BudgetPolicy,
+    BudgetReservation,
+    BudgetWindow,
+)
+
+app = CayuApp(
+    budget_application="orders",
+    budget_policy=BudgetPolicy(
+        limits=(
+            BudgetLimit.usd(
+                50,
+                scope="app",
+                window=BudgetWindow.calendar(period="month"),
+                reservation=BudgetReservation(max_input_tokens=200_000, max_output_tokens=32_000),
+            ),
+        )
+    ),
+    # Pass a shared SQLiteBudgetLedger or PostgresBudgetLedger across workers.
+)
+
+web = FastAPI()
+
+@web.put("/admin/budget/app-month")
+async def update_monthly_cap(
+    amount: str,
+    expected_revision: int,
+    operator: str = Depends(require_admin),  # your operator auth dependency
+) -> dict[str, object]:
+    try:
+        updated = await app.set_budget_amount(
+            "app-month",
+            Decimal(amount),
+            expected_revision=expected_revision,
+            set_by=operator,
+        )
+    except BudgetAmountConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": str(exc),
+                "current_amount": str(exc.current.amount),
+                "current_revision": exc.current.revision,
+            },
+        ) from None
+    return {
+        "amount": str(updated.amount),
+        "code_amount": str(updated.code_amount),
+        "revision": updated.revision,
+        "set_by": updated.set_by,
+    }
+```
+
+Protect any route that changes a budget behind operator authentication, and take `set_by`
+from the authenticated principal rather than from a request parameter.
+Read the current state with `await app.read_budget_amount("app-month")` (revision `0`
+before any write) and restore the code default with
+`await app.clear_budget_amount("app-month", expected_revision=..., set_by=...)`. From a
+shell against the project's application:
+
+```sh
+cayu budget list
+cayu budget set app-month 25 --expected-revision 0 --as ada
+cayu budget clear app-month --expected-revision 1 --as ada
+```
+
+Without `--expected-revision`, `set` and `clear` show the current amount and ask in an
+interactive terminal; without a terminal, `--expected-revision` is required. When Cayu
+Cloud manages the application's settings (`managed_settings`), Cloud owns the amount,
+`budget_application` is ignored, and these calls are refused.
+
 To see what a shared budget has spent and still holds, ask the ledger, not its tables:
 `await app.budget_ledger.total_reservations(scope="causal", key=budget_id)` gives the
 settled, reserved and expired amounts of each limit under the key, and

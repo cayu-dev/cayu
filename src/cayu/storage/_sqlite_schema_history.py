@@ -21,6 +21,10 @@ from cayu.storage._budget_amount_schema import (
     BUDGET_AMOUNT_REVISION,
     SQLITE_BUDGET_AMOUNT_DDL,
 )
+from cayu.storage._budget_set_amount_schema import (
+    SET_BUDGET_AMOUNT_REVISION,
+    SQLITE_SET_BUDGET_AMOUNT_DDL,
+)
 from cayu.storage._collaboration_schema import (
     SQLITE_COLLABORATION_CLARIFICATION_DDL,
     SQLITE_COLLABORATION_DDL,
@@ -979,6 +983,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",
     # The latest amount Cayu Cloud gave a limit that reserves.
     BUDGET_AMOUNT_REVISION: SQLITE_BUDGET_AMOUNT_DDL,
+    # The amount a self-hosted application set for a limit that reserves.
+    SET_BUDGET_AMOUNT_REVISION: SQLITE_SET_BUDGET_AMOUNT_DDL,
     DISPATCH_ORDER_REVISION: SQLITE_DISPATCH_ORDER_DDL,
     # What stays of a maintenance proposal erased with its replacement.
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: SQLITE_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,

@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -1222,8 +1223,67 @@ def test_cost_control_reference_states_spend_cap_behavior(capsys) -> None:
         "profile_adoption=...",
         "is a deployment-wide cap",
         "is not a hard cap across processes",
+        'budget_application="orders"',
+        "set_budget_amount",
+        "read_budget_amount",
+        "clear_budget_amount",
+        "cayu budget set app-month",
     ):
         assert rule in content, rule
+
+
+def test_cost_control_self_hosted_budget_amount_example_runs(capsys) -> None:
+    from fastapi.testclient import TestClient
+
+    assert main(["guide", "references#cost-control"]) == 0
+    text = capsys.readouterr().out
+    marker = 'budget_application="orders"'
+    blocks = re.findall(r"```python\n(.*?)```", text, re.DOTALL)
+    matching = [block for block in blocks if marker in block]
+    assert len(matching) == 1
+    assert "Depends(require_admin)" in matching[0]
+    assert "operator authentication" in text
+
+    def require_admin() -> str:
+        return "ada"
+
+    namespace: dict[str, Any] = {"require_admin": require_admin}
+    exec(compile(matching[0], "<references#cost-control>", "exec"), namespace)
+    app = namespace["app"]
+    web = namespace["web"]
+
+    with TestClient(web) as client:
+        # Caller-supplied operator query param is ignored; set_by comes from require_admin.
+        ok = client.put(
+            "/admin/budget/app-month",
+            params={"amount": "25", "expected_revision": 0, "operator": "spoofed"},
+        )
+        assert ok.status_code == 200
+        assert ok.json() == {
+            "amount": "25",
+            "code_amount": "50",
+            "revision": 1,
+            "set_by": "ada",
+        }
+
+        conflict = client.put(
+            "/admin/budget/app-month",
+            params={"amount": "30", "expected_revision": 0},
+        )
+        assert conflict.status_code == 409
+        detail = conflict.json()["detail"]
+        assert detail["current_revision"] == 1
+        assert detail["current_amount"] == "25"
+
+    async def cleanup() -> None:
+        try:
+            cleared = await app.clear_budget_amount("app-month", expected_revision=1, set_by="ada")
+            assert cleared.amount == Decimal("50")
+            assert cleared.revision == 2
+        finally:
+            await app.aclose()
+
+    asyncio.run(cleanup())
 
 
 def test_guide_accepts_the_file_name_a_topic_is_published_under(capsys) -> None:

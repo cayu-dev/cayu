@@ -35,6 +35,7 @@ from enum import StrEnum
 from cayu.storage._accounting_schema import INTERRUPTED_ACCOUNTING_REVISION
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._budget_amount_schema import BUDGET_AMOUNT_REVISION
+from cayu.storage._budget_set_amount_schema import SET_BUDGET_AMOUNT_REVISION
 from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
@@ -1011,6 +1012,15 @@ REVISIONS: tuple[Revision, ...] = (
     # session readers can still use the same indexes with their narrower predicate.
     Revision(
         revision=INTERRUPTED_ACCOUNTING_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_budget_set_amounts keeps the amounts a self-hosted application sets for its
+    # reserving limits, keyed by application name and limit name. A table of its own:
+    # older binaries never read or write it and keep the code's amounts. The floor stays
+    # at revision 161's. Budget ledgers require it.
+    Revision(
+        revision=SET_BUDGET_AMOUNT_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

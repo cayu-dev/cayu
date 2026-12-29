@@ -42,6 +42,9 @@ class ManagedAmount(BaseModel):
     code_amount: Decimal = Field(gt=0)
     # None while the process has no usable answer.
     answer: ManagedAmountAnswer | None = None
+    # Set for self-hosted budget amounts keyed by (application_id, limit_name) in
+    # cayu_budget_set_amounts rather than Cloud's cayu_budget_managed_amounts.
+    limit_name: str | None = None
 
     def amount(self, answer: ManagedAmountAnswer | None) -> Decimal:
         return self.code_amount if answer is None or answer.amount is None else answer.amount

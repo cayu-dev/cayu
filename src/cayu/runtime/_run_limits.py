@@ -3430,20 +3430,32 @@ class RunLimitController:
         for limit in limits:
             managed = lookup(limit)
             if managed is not None:
-                limit = _with_managed_amount(
-                    limit, managed if shared else None, managed.amount(managed.answer)
-                )
-                key = (managed.application_id, limit.budget_limit_id)
-                answer = managed.answer
-                told = self._managed_amounts_told.get(key)
-                same = (
-                    answer is not None
-                    and told is not None
-                    and (told.revision, told.amount) == (answer.revision, answer.amount)
-                )
-                if shared and answer is not None and told != answer and (renew or not same):
-                    news[key] = answer
-                    untold.append(limit)
+                if managed.limit_name is not None:
+                    if shared:
+                        stored = await self._budget_ledger._read_set_amount(
+                            managed.application_id, managed.limit_name
+                        )
+                        amount = (
+                            managed.code_amount
+                            if stored is None or stored.amount is None
+                            else stored.amount
+                        )
+                        limit = _with_managed_amount(limit, managed, amount)
+                else:
+                    limit = _with_managed_amount(
+                        limit, managed if shared else None, managed.amount(managed.answer)
+                    )
+                    key = (managed.application_id, limit.budget_limit_id)
+                    answer = managed.answer
+                    told = self._managed_amounts_told.get(key)
+                    same = (
+                        answer is not None
+                        and told is not None
+                        and (told.revision, told.amount) == (answer.revision, answer.amount)
+                    )
+                    if shared and answer is not None and told != answer and (renew or not same):
+                        news[key] = answer
+                        untold.append(limit)
             current.append(limit)
         if untold:
             await self._budget_ledger._learn_managed_amounts(tuple(untold))

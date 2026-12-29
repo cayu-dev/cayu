@@ -80,7 +80,7 @@ _COMMANDS: dict[str, _Command] = {
         "cayu.cli.budget",
         "add_budget_parser",
         "run_budget",
-        "See calls whose charge isn't known yet, and settle one by hand.",
+        "Manage self-hosted budget amounts and settle late provider charges.",
     ),
     "check": _Command(
         "cayu.cli.check",

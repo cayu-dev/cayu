@@ -33,6 +33,7 @@ from cayu import _application_event_batches as event_batches
 from cayu import _application_task_creation as task_creation
 from cayu import external_wait_tasks as _external_wait_tasks
 from cayu._application_agent_registry import ApplicationAgentRegistry
+from cayu._application_budget_amounts import BudgetAmountEntrances, validate_budget_application
 from cayu._application_collaboration_peer_content import PeerContentEntrances
 from cayu._application_connection_slots import ConnectionSlotEntrances
 from cayu._application_egress_parking import (
@@ -1001,6 +1002,7 @@ class CayuApp(
     ExecutionSnapshotEntrances,
     PeerContentEntrances,
     ManagedSettingsEntrances,
+    BudgetAmountEntrances,
     ModelSlotEntrances,
     ConnectionSlotEntrances,
     RegistrationEntrances,
@@ -1033,6 +1035,7 @@ class CayuApp(
         knowledge_similarity: KnowledgeSimilarity | None = None,
         dispatcher: Dispatcher | None = None,
         budget_policy: BudgetPolicy | None = None,
+        budget_application: str | None = None,
         budget_store: BudgetStore | None = None,
         budget_ledger: BudgetLedger | None = None,
         budget_binding_receiver: BudgetBindingReceiver | None = None,
@@ -1410,6 +1413,7 @@ class CayuApp(
         )
         self.dispatcher = dispatcher if dispatcher is not None else InlineDispatcher()
         self._policy_prices = PolicyPrices(self)
+        self._budget_application = validate_budget_application(budget_application)
         self.budget_policy = budget_policy
         self.budget_store = (
             budget_store if budget_store is not None else SessionBudgetStore(self.session_store)
