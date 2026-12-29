@@ -47,6 +47,7 @@ from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISI
 from cayu.storage._knowledge_maintenance_erasure_schema import (
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION,
 )
+from cayu.storage._knowledge_session_index_schema import KNOWLEDGE_SESSION_INDEX_REVISION
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
     KNOWLEDGE_CONFIRMER_REVISION,
@@ -1021,6 +1022,14 @@ REVISIONS: tuple[Revision, ...] = (
     # at revision 161's. Budget ledgers require it.
     Revision(
         revision=SET_BUDGET_AMOUNT_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Two partial indexes over cayu_sessions find the sessions that a knowledge recheck or a
+    # proposed merge ran for an entry, for an erasure's preview. PostgreSQL builds them
+    # concurrently. Session stores require them. An older binary doesn't use them.
+    Revision(
+        revision=KNOWLEDGE_SESSION_INDEX_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

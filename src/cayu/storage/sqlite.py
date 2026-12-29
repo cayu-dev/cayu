@@ -120,6 +120,7 @@ from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_sqlite import SQLiteExternalWaitMixin
+from cayu.storage._knowledge_session_index_schema import KNOWLEDGE_SESSION_INDEX_REVISION
 from cayu.storage._phase_timing import TimedStoreLock, TimedStoreReadQueue
 from cayu.storage._read_lanes import ReadLane, current_read_lane
 from cayu.storage._session_execution import SQLiteSessionExecutionMixin
@@ -130,6 +131,7 @@ from cayu.storage.targets import require_sqlite_store_allowed
 
 if TYPE_CHECKING:
     from cayu.budgets.usage import SessionUsageSummary
+    from cayu.knowledge.records import KnowledgeRevisionRef
     from cayu.knowledge.usage import KnowledgeLookupTotal
     from cayu.runtime._zero_work_interruption import (
         ZeroWorkInterruptionPublication,
@@ -513,6 +515,7 @@ _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     EXTERNAL_CONTENT_REVISION,
     EVENT_WATCHER_QUERY_REVISION,
     INTERRUPTED_ACCOUNTING_REVISION,
+    KNOWLEDGE_SESSION_INDEX_REVISION,
 )
 _T = TypeVar("_T")
 # Read-only connections per file-backed session store. Interactive reads (one
@@ -7313,6 +7316,26 @@ class SQLiteSessionStore(
         self,
     ) -> dict[tuple[str, str], KnowledgeLookupTotal]:
         return await session_queries.stored_knowledge_lookup_totals(self._run_read)
+
+    async def knowledge_reader_sessions(
+        self,
+        entry_id: str,
+        *,
+        store_id: str | None = None,
+        merged_from: Collection[Collection[KnowledgeRevisionRef]] = (),
+        written_by: Collection[str] = (),
+        limit: int,
+        after: str | None = None,
+    ) -> list[str]:
+        return await session_queries.knowledge_reader_sessions(
+            self._run_read,
+            entry_id,
+            store_id=store_id,
+            merged_from=merged_from,
+            written_by=written_by,
+            limit=limit,
+            after=after,
+        )
 
     async def tool_usage_totals(
         self, *, from_events: bool = False

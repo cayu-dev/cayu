@@ -280,6 +280,31 @@
     "valid_until?",
     "last_confirmed_at?"
   ],
+  "KnowledgeErasureFootprint": [
+    "entry",
+    "removal_sequence",
+    "revisions",
+    "chunks",
+    "evidence",
+    "relations",
+    "activation_receipts",
+    "linked_entry_ids",
+    "change_entry_ids",
+    "derived_entry_ids",
+    "source_session_ids",
+    "source_of"
+  ],
+  "KnowledgeErasurePreview": [
+    "entry_id",
+    "revision",
+    "sha256",
+    "footprint",
+    "flags",
+    "proposals",
+    "erased_proposals",
+    "removals",
+    "old_copies_may_remain"
+  ],
   "KnowledgeEvidence": [
     "id",
     "entry_id",
@@ -779,6 +804,14 @@
     "state",
     "current_revision",
     "flags"
+  ],
+  "KnowledgeRemoval": [
+    "entry_id",
+    "entry_revision",
+    "kind",
+    "removed_at",
+    "erased_by",
+    "reason"
   ],
   "KnowledgeRevisionRef": [
     "entry_id",

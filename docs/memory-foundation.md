@@ -849,12 +849,14 @@ accessible change through `read_changes`.
 from another store. `erase_knowledge_entry` (`cayu.knowledge.erasure`) removes both:
 
 ```python
-from cayu.knowledge.erasure import erase_knowledge_entry
+from cayu.knowledge.erasure import erase_knowledge_entry, preview_knowledge_erasure
 
+preview = await preview_knowledge_erasure(store, "customer-note", notices=app.notice_store)
 result = await erase_knowledge_entry(
     store,
     "customer-note",
-    expected_revision=3,  # the revision whoever decided this saw
+    expected_revision=preview.revision,  # what whoever decided this saw
+    expected_sha256=preview.sha256,
     notices=app.notice_store,
     erased_by="ana",
     reason="The customer asked for it.",
@@ -865,7 +867,21 @@ The entry goes first with every revision, chunk, evidence record and relation, t
 about it, settled ones included. The two stores share no transaction: if the call is cut short
 in between, calling it again with the same arguments removes the flags that are left. An entry
 that changed since `expected_revision` stays, with its flags, and raises
-`KnowledgeRevisionConflict`.
+`KnowledgeRevisionConflict`. So does another entry that was created under the ID after the first
+was erased: its revisions start over, so the revision alone could name it, and `expected_sha256`,
+the digest of the whole revision, tells the two apart. Two entries with the same ID, revision and
+content have the same digest, and here that is right, since erasing either erases the same text.
+For an entry that is already gone, `preview.sha256` names the removal that took it, so what a
+later entry under the ID left behind isn't erased for it. The digest of an entry that was still
+there finishes only an erasure: when the latest entry under the ID expired and was pruned, its
+flags stay until you preview it.
+
+A store often sees more than one reviewer looks after. `namespace` and `labels`, on both calls,
+limit an erasure to entries in them, and the store checks that in the transaction that deletes.
+Only the latest entry under an ID counts: one that was in your namespace before doesn't let you
+erase what is under the ID elsewhere now. Entries and maintenance proposals outside the limit
+aren't named. Sessions and flags go by the ID alone, so an earlier entry under the same ID can
+have some that are named, and its flags go too.
 
 A maintenance proposal repeats the text of the replacement entry it is about, in its plan and
 often in its rationale and the reviewer's reason. Erasing that entry erases the proposal, its
@@ -885,9 +901,14 @@ you erase. An entry erased by a release from before this record has nobody named
 
 What stays:
 
-- the sessions that wrote the entry or read it, which hold its text; delete those too if it must
-  be gone, and a session that is running keeps it in its context;
+- the sessions that wrote the entry, vouched for it or were shown it, which hold its text; delete
+  those too if it must be gone, and a session that is running keeps it in its context. A session
+  that an agent's recheck or a proposed merge ran holds it too, and so does a fork of any of these;
+- other entries: a proposal to change or retire it (kept, dropped or waiting) is an entry with
+  the new text or this one, a merge made from it repeats it, and an entry that cites it or is
+  linked to it may quote it;
 - flags and maintenance proposals about other entries that quote it;
+- recall deliveries staged for an agent (`cayu_agent_recall_deliveries`), which can hold the text;
 - the names in `erased_by`, `proposed_by` and `reviewer`, which the application sets: give
   them an identifier, never a text;
 - receipts and the change line. They hold no text, but they can hold hashes made from it, and
@@ -896,6 +917,27 @@ What stays:
 
 A model that still has the text may propose it again, since the memory of a rejected entry is
 erased with it.
+
+`preview_knowledge_erasure(store, entry_id, notices=app.notice_store)` says beforehand what goes:
+how many revisions, chunks, evidence records, relations, flags and activation receipts (each
+receipt repeats the whole entry), and which maintenance proposals, because it is their
+replacement. It names the entries, proposals and sessions above that the knowledge store knows of,
+and changes nothing. For an entry that is already gone it says what is left: a pruned one leaves
+its activation receipts, which erasing it removes. Which sessions wrote such an entry, and what it
+was linked to, went with it. A store bound to the default access scope sees active entries only,
+and an archived or dropped entry keeps its text too: host code passes `every_status=True` to both
+calls to reach those as well. It is refused inside an agent's run.
+
+`SessionStore.knowledge_reader_sessions(entry_id)` names the sessions that were shown the entry:
+by a search, a read, a listing or recall, or because a recheck or a proposed merge of it ran them,
+with the sessions forked or started from them. It reads every retained lookup, so ask when a
+person wants to know, not on a schedule. It can't know of a session whose tool took the store
+without recording what it showed (`record_knowledge_lookup`), or of a fork whose parent was
+deleted.
+
+From a terminal, `cayu knowledge delete ENTRY_ID --hard` shows all this, with what it can't look
+up, asks for the entry's id, and erases it, on a running agent or a local store
+(see the [control plane](control-plane.md)).
 
 **Old bytes in the database's files.** `result.old_copies_may_remain` is true for SQLite and
 PostgreSQL. On SQLite the erasure overwrites what it deletes and merges the full-text index, but

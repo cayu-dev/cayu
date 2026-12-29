@@ -8502,6 +8502,29 @@ export type EnvironmentsResponse = {
 };
 
 /**
+ * EraseKnowledgeRequest
+ *
+ * Which revision of which entry to erase, both as the preview named them (``revision``
+ * and ``sha256``), and optionally why.
+ *
+ * The reason is kept with the record of the erasure, so it must not repeat what is erased.
+ */
+export type EraseKnowledgeRequest = {
+    /**
+     * Expected Revision
+     */
+    expected_revision: number;
+    /**
+     * Expected Sha256
+     */
+    expected_sha256: string;
+    /**
+     * Reason
+     */
+    reason?: string | null;
+};
+
+/**
  * EvalAdditionCommitRequest
  */
 export type EvalAdditionCommitRequest = {
@@ -34707,6 +34730,79 @@ export type ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostResponses = {
      */
     200: unknown;
 };
+
+export type EraseApiKnowledgeEntryIdErasePostData = {
+    body: EraseKnowledgeRequest;
+    path: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+    };
+    query?: never;
+    url: '/api/knowledge/{entry_id}/erase';
+};
+
+export type EraseApiKnowledgeEntryIdErasePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type EraseApiKnowledgeEntryIdErasePostError = EraseApiKnowledgeEntryIdErasePostErrors[keyof EraseApiKnowledgeEntryIdErasePostErrors];
+
+export type EraseApiKnowledgeEntryIdErasePostResponses = {
+    /**
+     * Response Erase Api Knowledge  Entry Id  Erase Post
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type EraseApiKnowledgeEntryIdErasePostResponse = EraseApiKnowledgeEntryIdErasePostResponses[keyof EraseApiKnowledgeEntryIdErasePostResponses];
+
+export type PreviewErasureApiKnowledgeEntryIdErasureGetData = {
+    body?: never;
+    path: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+    };
+    query?: {
+        /**
+         * Sessions After
+         */
+        sessions_after?: string | null;
+    };
+    url: '/api/knowledge/{entry_id}/erasure';
+};
+
+export type PreviewErasureApiKnowledgeEntryIdErasureGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewErasureApiKnowledgeEntryIdErasureGetError = PreviewErasureApiKnowledgeEntryIdErasureGetErrors[keyof PreviewErasureApiKnowledgeEntryIdErasureGetErrors];
+
+export type PreviewErasureApiKnowledgeEntryIdErasureGetResponses = {
+    /**
+     * Response Preview Erasure Api Knowledge  Entry Id  Erasure Get
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type PreviewErasureApiKnowledgeEntryIdErasureGetResponse = PreviewErasureApiKnowledgeEntryIdErasureGetResponses[keyof PreviewErasureApiKnowledgeEntryIdErasureGetResponses];
 
 export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetData = {
     body?: never;

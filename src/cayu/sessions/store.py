@@ -15,6 +15,7 @@ from cayu.session_metadata import SummaryTone
 
 if TYPE_CHECKING:
     from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineRenewal
+    from cayu.knowledge.records import KnowledgeRevisionRef
     from cayu.sessions._decided_approvals import DecidedApproval
     from cayu.sessions._invocation_lifecycle import InvocationLifecycleCommand
     from cayu.sessions._source_ending import SourceEnding
@@ -5173,6 +5174,44 @@ class SessionStore(ABC):
         from cayu.sessions.knowledge_usage import fold_knowledge_lookup_totals
 
         return await fold_knowledge_lookup_totals(self, identities)
+
+    async def knowledge_reader_sessions(
+        self,
+        entry_id: str,
+        *,
+        store_id: str | None = None,
+        merged_from: Collection[Collection[KnowledgeRevisionRef]] = (),
+        written_by: Collection[str] = (),
+        limit: int,
+        after: str | None = None,
+    ) -> list[str]:
+        """One page of the sessions that were shown this entry, by id, after the session id
+        ``after``. Page until a page is short. Their transcripts can hold the entry's text.
+
+        These are the sessions whose retained ``knowledge.lookup`` events showed it (a
+        lookup from before they said what they showed counts as showing what it returned),
+        those an agent's recheck of it ran, and those a proposed merge of it ran, with every
+        session forked or started from one of them, or from one of ``written_by``. Not all
+        of the latter were given the text, and one whose parent was deleted isn't found.
+
+        ``store_id`` is the identity of the knowledge store: a lookup in another store is
+        left out. What names no store may be about another store's entry of the same id.
+        ``merged_from`` gives the sources of each proposal that made the entry: the sessions
+        that were asked about all of one proposal's sources wrote or judged its text.
+
+        This reads every retained lookup, so it is for a person's question, not for a loop.
+        """
+        from cayu.sessions.knowledge_usage import fold_knowledge_reader_sessions
+
+        return await fold_knowledge_reader_sessions(
+            self,
+            entry_id,
+            store_id=store_id,
+            merged_from=merged_from,
+            written_by=written_by,
+            limit=limit,
+            after=after,
+        )
 
     async def stored_knowledge_lookup_totals(
         self,

@@ -16,6 +16,7 @@ from cayu.knowledge.changes import (
     KnowledgeChangeBatch,
     KnowledgeChangeClaim,
     KnowledgeChangeConsumerState,
+    KnowledgeErasureFootprint,
     KnowledgeRemoval,
 )
 from cayu.knowledge.indexing import (
@@ -62,6 +63,7 @@ from cayu.knowledge.relations import (
 from cayu.knowledge.scopes import (
     KnowledgeAccessDenied,
     KnowledgeAccessScope,
+    _narrowed_scope,
     copy_knowledge_access_scope,
     knowledge_review_scope,
 )
@@ -249,6 +251,29 @@ class KnowledgeStore(ABC):
         if not admit_expired or scope.include_expired:
             return scope
         return scope.model_copy(update={"include_expired": True})
+
+    def _erasure_access_scope(
+        self,
+        access_scope: KnowledgeAccessScope | None,
+        *,
+        every_status: bool,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> KnowledgeAccessScope:
+        """The scope an erasure and what is read around it take (``delete_entry``)."""
+
+        scope = _narrowed_scope(self._operation_access_scope(access_scope), namespace, labels)
+        if not every_status:
+            return scope
+        from cayu.resource_access import _active
+
+        if _active.get() is not None:
+            raise KnowledgeAccessDenied(
+                "delete_entry", reason="every_status is for host maintenance, not agent runs."
+            )
+        return scope.model_copy(
+            update={"include_expired": True, "allowed_statuses": list(KnowledgeStatus)}
+        )
 
     def _presented_access_scope(
         self,
@@ -438,6 +463,10 @@ class KnowledgeStore(ABC):
         erased_by: str | None = None,
         reason: str | None = None,
         merge_index: bool = True,
+        every_status: bool = False,
+        expected_sha256: str | None = None,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> KnowledgeEntry | None:
         """Append a tombstone by default, or physically erase after a CAS check.
 
@@ -462,16 +491,86 @@ class KnowledgeStore(ABC):
         other writers wait, seconds for a large one. When erasing several entries, pass
         ``merge_index=False`` for all but the last: that merge covers them all, and until
         then the index still holds their text. Other stores have nothing to merge.
+
+        ``every_status``, allowed with ``hard`` only, also admits an entry the scope hides
+        because it is archived, pending, deleted or expired, and nothing else: namespaces,
+        labels, visibility and sources stay the scope's. That is a host's act, so inside an
+        agent run it is refused.
+
+        ``namespace`` and ``labels``, allowed with ``hard`` only, limit the scope further, for
+        a caller that looks at less than its scope sees. The entry must be in them, or for one
+        that is gone, the latest that was removed under the ID; otherwise nothing is erased and
+        ``KnowledgeAccessDenied`` is raised. The scope decides the same way, in the
+        transaction that deletes.
+
+        ``expected_sha256`` (:func:`cayu.knowledge.records.knowledge_revision_sha256`) says
+        which entry ``expected_revision`` is of, since an ID that was erased can be used
+        again. An entry with another digest stays, and ``KnowledgeRevisionConflict``
+        (``recreated``) is raised, in the transaction that deletes. For an entry that is
+        gone it is ``gone-`` and that removal's sequence
+        (``KnowledgeErasurePreview.sha256``), and a later removal under the ID is refused the
+        same way. A revision's digest finishes an erasure of an entry that is gone since, but
+        erases no activation history or proposal that a prune left: nobody was shown that.
         """
 
+    async def read_erasure_footprint(
+        self,
+        entry_id: str,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> KnowledgeErasureFootprint | None:
+        """What erasing the entry would remove and which records may quote it. For an entry
+        that is gone, what is left; ``None`` when the scope sees no such entry or removal.
+        ``read_proposals_to_erase`` says which maintenance proposals go with it.
+
+        ``every_status``, ``namespace`` and ``labels`` are ``delete_entry``'s, and limit the
+        other entries and proposals that are named too.
+        """
+
+        raise NotImplementedError("This KnowledgeStore does not say what an erasure removes.")
+
+    async def read_proposals_to_erase(
+        self,
+        entry_id: str,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> list[KnowledgeMaintenanceErasure]:
+        """What would be kept of the maintenance proposals that go when ``entry_id`` is
+        erased, because it is their replacement: also of one that outlived a pruned entry.
+
+        Changes nothing; ``erased_at`` is the time of this call. A proposal whose sources
+        the scope can't see goes with the entry too, and isn't listed. For an entry that is
+        gone, one that keeps the erasure from being finished raises ``KnowledgeAccessDenied``.
+        ``every_status``, ``namespace`` and ``labels`` are ``delete_entry``'s.
+        """
+
+        raise NotImplementedError(
+            "This KnowledgeStore does not support reviewed knowledge maintenance."
+        )
+
     async def read_removals(
-        self, entry_id: str, *, access_scope: KnowledgeAccessScope | None = None
+        self,
+        entry_id: str,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> list[KnowledgeRemoval]:
         """When the entry was hard deleted or pruned as expired, oldest first, with who
         erased it and why. An id can be used again, so there may be several.
 
         ``access_scope`` sees the removals its change feed shows. The feed leaves out who and
         why, so a caller that shows these to people decides who may read them.
+        ``every_status`` is ``delete_entry``'s. ``namespace`` and ``labels`` leave out the
+        removals of entries that weren't in them, for a caller that looks at less than its
+        scope sees.
         """
 
         raise NotImplementedError("This KnowledgeStore does not record removals.")
@@ -785,11 +884,15 @@ class KnowledgeStore(ABC):
         entry_id: str | None = None,
         proposal_id: str | None = None,
         access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> list[KnowledgeMaintenanceErasure]:
         """What is kept of the maintenance proposals that were erased with their
         replacement ``entry_id``, or of the one that was ``proposal_id``, oldest first.
 
         ``access_scope`` sees those whose replacement and sources it could see.
+        ``every_status``, ``namespace`` and ``labels`` are ``delete_entry``'s.
         """
 
         raise NotImplementedError(

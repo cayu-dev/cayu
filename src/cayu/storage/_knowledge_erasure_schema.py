@@ -37,7 +37,7 @@ REMOVALS_SQL = (
 
 #: An entry's latest removal, whoever may see it, up to the condition on ``entry_id``.
 LATEST_REMOVAL_SQL = (
-    "SELECT sequence, entry_revision FROM cayu_knowledge_changes "
+    "SELECT sequence, entry_revision, kind FROM cayu_knowledge_changes "
     "WHERE kind IN ('hard_deleted', 'expired') AND"
 )
 

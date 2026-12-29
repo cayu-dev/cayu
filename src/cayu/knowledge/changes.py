@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cayu._validation import canonical_durable_json_bytes, require_finite
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.knowledge.records import (
+    KnowledgeEntry,
     _knowledge_entry_id,
     _validate_knowledge_revision,
     _validate_nonnegative_int,
@@ -127,6 +128,41 @@ class KnowledgeRemoval(BaseModel):
     removed_at: datetime
     erased_by: str | None = None
     reason: str | None = None
+
+
+class KnowledgeErasureFootprint(BaseModel):
+    """What a store holds about one entry, and so what erasing it removes there, and which
+    other records of the store hold its text or may quote it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    #: The current revision; ``None`` when the entry is gone. What it was linked to and which
+    #: sessions wrote it went with it, so those lists are empty then and say nothing.
+    entry: KnowledgeEntry | None
+    #: Which removal took it, when the entry is gone: its sequence in the change feed.
+    removal_sequence: int | None = None
+    #: How many revisions, chunks, evidence records and relations, over all its revisions.
+    revisions: int
+    chunks: int
+    evidence: int
+    relations: int
+    #: The receipts of its activations, each with the whole entry as it was activated. They
+    #: outlive an entry that was pruned as expired.
+    activation_receipts: int
+    #: The entries at the other end of those relations that the scope can see. They stay, as
+    #: do the entries below.
+    linked_entry_ids: list[str]
+    #: The entries that propose to change or retire it, and the entry it proposed to change.
+    #: One that was pruned is listed while the receipt of its activation keeps its text; it is
+    #: erased as any other.
+    change_entry_ids: list[str]
+    #: The entries a merge made from it, and those that cite it as evidence.
+    derived_entry_ids: list[str]
+    #: The sessions that wrote a revision of it or vouched for one. Their transcripts keep
+    #: the text.
+    source_session_ids: list[str]
+    #: The maintenance proposals that name it as a source, and may quote it. They stay.
+    source_of: list[str]
 
 
 def _erasure_note(

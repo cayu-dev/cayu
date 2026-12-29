@@ -80,6 +80,13 @@ from cayu.storage._knowledge_maintenance_erasure_schema import (
     POSTGRES_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
 )
 from cayu.storage._knowledge_order_schema import POSTGRES_KNOWLEDGE_ORDER_DDL
+from cayu.storage._knowledge_session_index_schema import (
+    KNOWLEDGE_SESSION_INDEX_REVISION,
+    MAINTENANCE_SESSIONS_INDEX,
+    POSTGRES_MAINTENANCE_SESSIONS_DDL,
+    POSTGRES_RECHECK_SESSIONS_DDL,
+    RECHECK_SESSIONS_INDEX,
+)
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
     KNOWLEDGE_CONFIRMER_REVISION,
@@ -1206,6 +1213,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     DISPATCH_ORDER_REVISION: (),
     # What stays of a maintenance proposal erased with its replacement.
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: POSTGRES_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
+    # The indexes are built concurrently, below.
+    KNOWLEDGE_SESSION_INDEX_REVISION: (),
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,
@@ -5124,6 +5133,29 @@ _CONCURRENT_INDEX_MIGRATIONS: dict[int, tuple[_ConcurrentIndexMigration, ...]] =
             ),
             create_statement=POSTGRES_DISPATCH_ORDER_DDL,
             drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {DISPATCH_ORDER_INDEX}",
+        ),
+    ),
+    # An erasure's preview finds the sessions of rechecks and proposed merges on these.
+    KNOWLEDGE_SESSION_INDEX_REVISION: (
+        _ConcurrentIndexMigration(
+            index_name=RECHECK_SESSIONS_INDEX,
+            table_name="cayu_sessions",
+            key_definitions=("md5((metadata #>> '{knowledge_recheck,entry_id}'::text[]))", "id"),
+            predicate_definition="(metadata #>> '{knowledge_recheck,entry_id}'::text[]) IS NOT NULL",
+            create_statement=POSTGRES_RECHECK_SESSIONS_DDL,
+            drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {RECHECK_SESSIONS_INDEX}",
+            required_key_collations=(None, "C"),
+        ),
+        _ConcurrentIndexMigration(
+            index_name=MAINTENANCE_SESSIONS_INDEX,
+            table_name="cayu_sessions",
+            key_definitions=("(metadata #> '{cayu:knowledge_maintenance_run,sources}'::text[])",),
+            predicate_definition=(
+                "(metadata #> '{cayu:knowledge_maintenance_run,sources}'::text[]) IS NOT NULL"
+            ),
+            create_statement=POSTGRES_MAINTENANCE_SESSIONS_DDL,
+            drop_statement=f"DROP INDEX CONCURRENTLY IF EXISTS {MAINTENANCE_SESSIONS_INDEX}",
+            access_method="gin",
         ),
     ),
     # Recovery lists the sessions whose checkpoint holds an unsettled invocation

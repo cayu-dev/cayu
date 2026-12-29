@@ -23,7 +23,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
 )
-from cayu.knowledge.scopes import KnowledgeAccessScope
+from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
 from cayu.notices import (
     NOTICE_STATUSES,
     InMemoryNoticeStore,
@@ -160,7 +160,7 @@ def test_an_expired_entrys_flags_go_and_a_reader_sees_only_its_removals(
         assert await store.prune_expired(access_scope=_SCOPE) == 1
         outside = KnowledgeAccessScope(allowed_namespaces=["b"], include_expired=True)
         assert await store.read_removals("note", access_scope=outside) == []
-        with pytest.raises(KeyError):
+        with pytest.raises(KnowledgeAccessDenied):
             await erase_knowledge_entry(
                 store, "note", expected_revision=1, notices=notices, access_scope=outside
             )

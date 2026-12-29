@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -583,3 +584,21 @@ def _parse_knowledge_access_snapshot_json(value: str) -> _KnowledgeAccessSnapsho
     if type(value) is not str:
         raise TypeError("Knowledge access snapshot must be JSON text.")
     return _KnowledgeAccessSnapshot.model_validate_json(value)
+
+
+def _narrowed_scope(
+    scope: KnowledgeAccessScope, namespace: str | None, labels: Mapping[str, str] | None
+) -> KnowledgeAccessScope:
+    """``scope`` limited further to one namespace and these labels."""
+
+    update: dict[str, Any] = {}
+    if namespace is not None:
+        if not scope.allow_all_namespaces and namespace not in scope.allowed_namespaces:
+            raise KnowledgeAccessDenied("namespace")
+        update = {"allow_all_namespaces": False, "allowed_namespaces": [namespace]}
+    if labels:
+        for key, value in labels.items():
+            if scope.required_labels.get(key, value) != value:
+                raise KnowledgeAccessDenied("labels")
+        update["required_labels"] = {**scope.required_labels, **labels}
+    return scope.model_copy(update=update) if update else scope

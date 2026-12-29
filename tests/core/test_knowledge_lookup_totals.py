@@ -27,6 +27,7 @@ from cayu import Event, EventType, Message, RunRequest
 from cayu.sessions.knowledge_usage import (
     check_knowledge_lookup_totals,
     fold_knowledge_lookup_totals,
+    fold_knowledge_reader_sessions,
     recompute_knowledge_lookup_totals,
 )
 from cayu.sessions.records import SessionIdentity
@@ -170,6 +171,17 @@ def test_stored_totals_equal_a_recompute_for_random_histories(backend, history) 
             wanted = {(namespace, entry) for namespace in namespaces for entry in _ENTRIES}
             native, _ = await store.knowledge_lookup_totals(wanted)
             folded, _ = await fold_knowledge_lookup_totals(store, wanted)
+            for entry_id in _ENTRIES:
+                everyone = await fold_knowledge_reader_sessions(
+                    store, entry_id, limit=99, after=None
+                )
+                paged, page = [], [""]
+                while page:
+                    page = await store.knowledge_reader_sessions(
+                        entry_id, limit=1, after=paged[-1] if paged else None
+                    )
+                    paged += page
+                assert paged == everyone
             for session_id in live:
                 await store.delete_session(session_id)
             leftover = _scoped(await store.stored_knowledge_lookup_totals(), set(namespaces))

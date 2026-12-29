@@ -74,6 +74,10 @@ from cayu.storage._knowledge_maintenance_erasure_schema import (
     SQLITE_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
 )
 from cayu.storage._knowledge_order_schema import SQLITE_KNOWLEDGE_ORDER_DDL
+from cayu.storage._knowledge_session_index_schema import (
+    KNOWLEDGE_SESSION_INDEX_REVISION,
+    SQLITE_KNOWLEDGE_SESSION_INDEX_DDL,
+)
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
     KNOWLEDGE_CONFIRMER_REVISION,
@@ -988,6 +992,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     DISPATCH_ORDER_REVISION: SQLITE_DISPATCH_ORDER_DDL,
     # What stays of a maintenance proposal erased with its replacement.
     KNOWLEDGE_MAINTENANCE_ERASURE_REVISION: SQLITE_KNOWLEDGE_MAINTENANCE_ERASURE_DDL,
+    # The sessions that a recheck or a proposed merge ran for an entry.
+    KNOWLEDGE_SESSION_INDEX_REVISION: SQLITE_KNOWLEDGE_SESSION_INDEX_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

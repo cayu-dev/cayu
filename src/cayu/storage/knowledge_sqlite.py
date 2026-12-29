@@ -121,6 +121,7 @@ from cayu.knowledge.changes import (
     KnowledgeChangeConsumerConflict,
     KnowledgeChangeConsumerState,
     KnowledgeChangeKind,
+    KnowledgeErasureFootprint,
     KnowledgeRemoval,
     _erasure_note,
     _initialize_knowledge_change_consumer_state,
@@ -170,10 +171,12 @@ from cayu.knowledge.maintenance_contracts import (
 from cayu.knowledge.maintenance_erasure import (
     PROPOSAL_ERASED,
     KnowledgeMaintenanceErasure,
+    LatestRemoval,
     erased_maintenance_proposal_from_json,
     erasures_in_order,
     may_erase_left_proposals,
     require_one_erasure_key,
+    require_shown_removal,
 )
 from cayu.knowledge.note_rules import (
     KnowledgeNoteRules,
@@ -277,7 +280,15 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
-from cayu.storage._knowledge_erasure_schema import LATEST_REMOVAL_SQL, REMOVALS_SQL
+from cayu.storage._knowledge_erasure_footprint import (
+    ENTRY_IDS,
+    SQLITE_FOOTPRINT_SQL,
+    erasure_footprint,
+)
+from cayu.storage._knowledge_erasure_schema import (
+    LATEST_REMOVAL_SQL,
+    REMOVALS_SQL,
+)
 from cayu.storage._knowledge_evidence_schema import (
     SQLITE_ALL_EVIDENCE,
     evidence_by_table,
@@ -674,8 +685,18 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         erased_by: str | None = None,
         reason: str | None = None,
         merge_index: bool = True,
+        every_status: bool = False,
+        expected_sha256: str | None = None,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> KnowledgeEntry | None:
-        scope = self._operation_access_scope(access_scope)
+        if every_status and not hard:
+            raise ValueError("`every_status` is allowed only with `hard=True`.")
+        if not hard and (namespace is not None or labels):
+            raise ValueError("`namespace` and `labels` are allowed only with `hard=True`.")
+        scope = self._erasure_access_scope(
+            access_scope, every_status=every_status, namespace=namespace, labels=labels
+        )
         clean_id = _knowledge_entry_id(entry_id)
         _validate_knowledge_revision(expected_revision, "expected_revision")
         if type(hard) is not bool:
@@ -684,7 +705,12 @@ class SQLiteKnowledgeStore(KnowledgeStore):
 
         def delete() -> KnowledgeEntry | None:
             return self._delete_entry_unlocked(
-                clean_id, expected_revision=expected_revision, scope=scope, hard=hard, note=note
+                clean_id,
+                expected_revision=expected_revision,
+                expected_sha256=expected_sha256,
+                scope=scope,
+                hard=hard,
+                note=note,
             )
 
         if not hard:
@@ -718,6 +744,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         clean_id: str,
         *,
         expected_revision: int,
+        expected_sha256: str | None,
         scope: KnowledgeAccessScope,
         hard: bool,
         note: tuple[str | None, str | None] | None,
@@ -726,11 +753,18 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         if entry is None:
             if not hard:
                 return None
+            removed = self._latest_removal_unlocked(clean_id, scope)
+            if removed is None:
+                return None
+            if not removed.visible:
+                raise KnowledgeAccessDenied("delete_entry")
             retirement = self._load_activation_retirement_unlocked(clean_id)
             if retirement is None:
-                if self._may_erase_left_proposals_unlocked(
-                    clean_id, expected_revision=expected_revision, scope=scope
-                ):
+                left = self._may_erase_left_proposals_unlocked(
+                    clean_id, removed, expected_revision=expected_revision, scope=scope
+                )
+                require_shown_removal(clean_id, removed, expected_sha256, left=left)
+                if left:
                     self._erase_maintenance_proposals_unlocked(clean_id)
                     self._insert_erasure_unlocked(clean_id, note)
                 return None
@@ -745,6 +779,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     expected_revision=expected_revision,
                     actual_revision=retirement.entry_revision,
                 )
+            require_shown_removal(clean_id, removed, expected_sha256, left=True)
             receipt_count = int(
                 self._connection.execute(
                     "SELECT COUNT(*) FROM cayu_knowledge_activation_receipts WHERE entry_id = ?",
@@ -773,6 +808,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 actual_revision=entry.revision,
             )
+        _require_expected_digest(entry, expected_sha256)
         if hard:
             self._erase_maintenance_proposals_unlocked(entry.id)
             self._insert_change_unlocked(
@@ -2985,10 +3021,135 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         )
 
     @runtime_knowledge_operation("read")
+    async def read_erasure_footprint(
+        self,
+        entry_id: str,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> KnowledgeErasureFootprint | None:
+        scope = self._erasure_access_scope(
+            access_scope, every_status=every_status, namespace=namespace, labels=labels
+        )
+        entry_id = _knowledge_entry_id(entry_id)
+
+        def read(connection: sqlite3.Connection) -> KnowledgeErasureFootprint | None:
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                entry = self._load_entry_unlocked(entry_id)
+                removed = None
+                if entry is None:
+                    removed = self._latest_removal_unlocked(entry_id, scope)
+                    if removed is None or not removed.visible:
+                        return None
+                    retirement = self._load_activation_retirement_unlocked(entry_id)
+                    if retirement is not None:
+                        _require_knowledge_activation_retirement_access(
+                            scope, retirement, operation="delete_entry"
+                        )
+                elif not _knowledge_scope_allows_entry(scope, entry):
+                    return None
+                found = {
+                    name: [
+                        tuple(row) for row in connection.execute(sql, (entry_id,) * sql.count("?"))
+                    ]
+                    for name, sql in SQLITE_FOOTPRINT_SQL.items()
+                }
+                others = {str(row[0]) for name in ENTRY_IDS for row in found[name] if row[0]}
+                return erasure_footprint(
+                    entry_id,
+                    entry,
+                    found,
+                    [other for other in others if self._told_of_unlocked(other, scope)],
+                    scope=scope,
+                    removed=removed,
+                )
+
+        # It reads every revision's metadata, which the event loop must not wait for.
+        return await sqlite_connection._run_off_thread_with_connection_ownership(
+            self._lock, self._connection, read
+        )
+
+    def _told_of_unlocked(self, entry_id: str, scope: KnowledgeAccessScope) -> bool:
+        """Whether the scope may be told of this entry, or of its removal if it was pruned."""
+
+        entry = self._load_entry_unlocked(entry_id)
+        if entry is not None:
+            return _knowledge_scope_allows_entry(scope, entry)
+        if self._load_activation_retirement_unlocked(entry_id) is None:
+            return False
+        removed = self._latest_removal_unlocked(entry_id, scope)
+        return removed is not None and removed.visible
+
+    def _latest_removal_unlocked(
+        self, entry_id: str, scope: KnowledgeAccessScope
+    ) -> LatestRemoval | None:
+        row = self._connection.execute(
+            f"{LATEST_REMOVAL_SQL} entry_id = ? ORDER BY sequence DESC LIMIT 1", (entry_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        sequence = int(row["sequence"])
+        return LatestRemoval(
+            sequence,
+            int(row["entry_revision"]),
+            row["kind"] == KnowledgeChangeKind.EXPIRED.value,
+            self._load_change_in_scope_unlocked(sequence, scope) is not None,
+        )
+
+    @runtime_knowledge_operation("read")
+    async def read_proposals_to_erase(
+        self,
+        entry_id: str,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> list[KnowledgeMaintenanceErasure]:
+        scope = self._erasure_access_scope(
+            access_scope, every_status=every_status, namespace=namespace, labels=labels
+        )
+        entry_id = _knowledge_entry_id(entry_id)
+        async with self._lock:
+            with sqlite_connection._transaction(self._connection, begin_immediate=False):
+                entry = self._load_entry_unlocked(entry_id)
+                if entry is not None:
+                    if not _knowledge_scope_allows_entry(scope, entry):
+                        return []
+                else:
+                    removed = self._latest_removal_unlocked(entry_id, scope)
+                    pruned = self._load_activation_retirement_unlocked(entry_id) is not None
+                    if not (
+                        (pruned and removed is not None and removed.visible)
+                        or self._may_erase_left_proposals_unlocked(
+                            entry_id, removed, expected_revision=None, scope=scope
+                        )
+                    ):
+                        return []
+                erased = self._maintenance_erasures_of_unlocked(entry_id)
+        return erasures_in_order(
+            erasure
+            for erasure, snapshot in erased
+            if _knowledge_scope_allows_maintenance_access_snapshot(
+                scope, _parse_knowledge_maintenance_access_snapshot_json(snapshot)
+            )
+        )
+
+    @runtime_knowledge_operation("read")
     async def read_removals(
-        self, entry_id: str, *, access_scope: KnowledgeAccessScope | None = None
+        self,
+        entry_id: str,
+        *,
+        access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> list[KnowledgeRemoval]:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._erasure_access_scope(
+            access_scope, every_status=every_status, namespace=namespace, labels=labels
+        )
         entry_id = _knowledge_entry_id(entry_id)
         access_sql, access_params = _sqlite_change_access_scope_filter_sql(
             scope, alias="change_record"
@@ -5003,37 +5164,49 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         ).fetchall()
 
     def _may_erase_left_proposals_unlocked(
-        self, entry_id: str, *, expected_revision: int, scope: KnowledgeAccessScope
+        self,
+        entry_id: str,
+        removed: LatestRemoval | None,
+        *,
+        expected_revision: int | None,
+        scope: KnowledgeAccessScope,
     ) -> bool:
-        removed = self._connection.execute(
-            f"{LATEST_REMOVAL_SQL} entry_id = ? ORDER BY sequence DESC LIMIT 1", (entry_id,)
-        ).fetchone()
         return may_erase_left_proposals(
             entry_id,
             (
                 _parse_knowledge_maintenance_access_snapshot_json(row["access_snapshot_json"])
                 for row in self._maintenance_proposals_of_unlocked(entry_id)
             ),
-            removed_revision=None if removed is None else int(removed["entry_revision"]),
-            removal_visible=removed is not None
-            and self._load_change_in_scope_unlocked(int(removed["sequence"]), scope) is not None,
+            removed=removed,
             expected_revision=expected_revision,
             scope=scope,
         )
 
-    def _erase_maintenance_proposals_unlocked(self, entry_id: str) -> None:
-        """Erase every proposal whose replacement is ``entry_id``, and keep that it existed."""
+    def _maintenance_erasures_of_unlocked(
+        self, entry_id: str
+    ) -> list[tuple[KnowledgeMaintenanceErasure, str]]:
+        """What stays of each proposal whose replacement is ``entry_id``, and who may see it."""
 
         rows = self._maintenance_proposals_of_unlocked(entry_id)
         erased_at = self._clock()
-        # The decision of a published proposal comes after it and has more to say.
-        for row in {str(row["proposal_id"]): row for row in rows}.values():
-            erasure = erased_maintenance_proposal_from_json(
-                row["proposal_json"],
-                row["decision_json"],
-                row["receipt_json"],
-                erased_at=erased_at,
+        return [
+            (
+                erased_maintenance_proposal_from_json(
+                    row["proposal_json"],
+                    row["decision_json"],
+                    row["receipt_json"],
+                    erased_at=erased_at,
+                ),
+                row["access_snapshot_json"],
             )
+            # The decision of a published proposal comes after it and has more to say.
+            for row in {str(row["proposal_id"]): row for row in rows}.values()
+        ]
+
+    def _erase_maintenance_proposals_unlocked(self, entry_id: str) -> None:
+        """Erase every proposal whose replacement is ``entry_id``, and keep that it existed."""
+
+        for erasure, snapshot in self._maintenance_erasures_of_unlocked(entry_id):
             for table in PROPOSAL_TABLES:
                 self._connection.execute(
                     f"DELETE FROM {table} WHERE proposal_id = ?", (erasure.proposal_id,)
@@ -5049,7 +5222,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     erasure.proposal_id,
                     entry_id,
                     erasure.model_dump_json(),
-                    row["access_snapshot_json"],
+                    snapshot,
                 ),
             )
 
@@ -5074,8 +5247,13 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         entry_id: str | None = None,
         proposal_id: str | None = None,
         access_scope: KnowledgeAccessScope | None = None,
+        every_status: bool = False,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> list[KnowledgeMaintenanceErasure]:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._erasure_access_scope(
+            access_scope, every_status=every_status, namespace=namespace, labels=labels
+        )
         column, value = require_one_erasure_key(entry_id=entry_id, proposal_id=proposal_id)
         async with self._lock:
             rows = self._connection.execute(

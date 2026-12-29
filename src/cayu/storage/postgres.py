@@ -123,6 +123,7 @@ from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._event_watcher_schema import EVENT_WATCHER_QUERY_REVISION
 from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_postgres import PostgresExternalWaitMixin
+from cayu.storage._knowledge_session_index_schema import KNOWLEDGE_SESSION_INDEX_REVISION
 from cayu.storage._receipt_ledger_rows import join_receipt_ledger
 from cayu.storage._session_execution import PostgresSessionExecutionMixin
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
@@ -143,6 +144,7 @@ from cayu.storage.work_context_postgres import (
 
 if TYPE_CHECKING:
     from cayu.budgets.usage import SessionUsageSummary
+    from cayu.knowledge.records import KnowledgeRevisionRef
     from cayu.knowledge.usage import KnowledgeLookupTotal
     from cayu.runtime._zero_work_interruption import (
         ZeroWorkInterruptionPublication,
@@ -517,6 +519,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     EXTERNAL_CONTENT_REVISION,
     EVENT_WATCHER_QUERY_REVISION,
     INTERRUPTED_ACCOUNTING_REVISION,
+    KNOWLEDGE_SESSION_INDEX_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY
@@ -7050,6 +7053,26 @@ class PostgresSessionStore(
         self,
     ) -> dict[tuple[str, str], KnowledgeLookupTotal]:
         return await session_queries.stored_knowledge_lookup_totals(self._ready_connection)
+
+    async def knowledge_reader_sessions(
+        self,
+        entry_id: str,
+        *,
+        store_id: str | None = None,
+        merged_from: Collection[Collection[KnowledgeRevisionRef]] = (),
+        written_by: Collection[str] = (),
+        limit: int,
+        after: str | None = None,
+    ) -> list[str]:
+        return await session_queries.knowledge_reader_sessions(
+            self._ready_connection,
+            entry_id,
+            store_id=store_id,
+            merged_from=merged_from,
+            written_by=written_by,
+            limit=limit,
+            after=after,
+        )
 
     async def tool_usage_totals(
         self, *, from_events: bool = False

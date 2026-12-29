@@ -88,7 +88,8 @@ async def _held(store: Any) -> list[str]:
         async with store._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "SELECT tablename FROM pg_tables "
-                "WHERE schemaname = current_schema() AND tablename LIKE 'cayu_%'"
+                "WHERE schemaname = current_schema() AND tablename LIKE 'cayu_%' "
+                "ORDER BY tablename"
             )
             for (name,) in await cur.fetchall():
                 await cur.execute(f"SELECT to_jsonb(t)::text FROM {name} AS t")
@@ -466,9 +467,12 @@ def test_an_erasure_of_what_the_scope_cannot_know_changes_nothing(with_store) ->
             maintenance_entry("gone", status=KnowledgeStatus.ARCHIVED), access_scope=_SCOPE
         )
         await _erase(store, "gone")
-        for entry_id, scope in (("never", _SCOPE), ("gone", _seeing(KnowledgeStatus.ACTIVE))):
+        for entry_id, scope, refusal in (
+            ("never", _SCOPE, KeyError),
+            ("gone", _seeing(KnowledgeStatus.ACTIVE), KnowledgeAccessDenied),
+        ):
             before = await _held(store)
-            with pytest.raises(KeyError):
+            with pytest.raises(refusal):
                 await erase_knowledge_entry(
                     store,
                     entry_id,

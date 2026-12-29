@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime
+from typing import NamedTuple
 
 from pydantic import BaseModel, ConfigDict
 
@@ -108,33 +109,72 @@ def erased_maintenance_proposal_from_json(
         raise KnowledgeMaintenanceConflict("malformed_proposal_publication") from None
 
 
+class LatestRemoval(NamedTuple):
+    """The last time an entry under some ID was erased or pruned."""
+
+    #: Its place in the store's change feed, which no other removal has.
+    sequence: int
+    revision: int
+    #: It was pruned as expired; nobody erased it.
+    pruned: bool
+    #: Whether the scope of the call may see it.
+    visible: bool
+
+
+def removal_token(sequence: int) -> str:
+    """What stands in ``expected_sha256`` for an entry that is gone: that removal of it."""
+
+    return f"gone-{sequence}"
+
+
+def require_shown_removal(
+    entry_id: str, removed: LatestRemoval, expected_sha256: str | None, *, left: bool
+) -> None:
+    """Refuse to erase what is ``left`` of an entry when the caller was shown another one:
+    a later removal under the same ID, or the entry while it was still there.
+
+    The digest of an entry that was there is still taken when the latest removal is an
+    erasure and nothing is ``left`` here: that finishes the erasure, whose flags go after it.
+    A prune is no erasure to finish, so its flags stay until somebody is shown them.
+    """
+
+    if expected_sha256 is None or expected_sha256 == removal_token(removed.sequence):
+        return
+    if left or removed.pruned or expected_sha256.startswith("gone-"):
+        raise KnowledgeRevisionConflict(
+            entry_id,
+            expected_revision=removed.revision,
+            actual_revision=removed.revision,
+            recreated=True,
+        )
+
+
 def may_erase_left_proposals(
     entry_id: str,
     snapshots: Iterable[_KnowledgeMaintenanceAccessSnapshot],
     *,
-    removed_revision: int | None,
-    removal_visible: bool,
-    expected_revision: int,
+    removed: LatestRemoval | None,
+    expected_revision: int | None,
     scope: KnowledgeAccessScope,
 ) -> bool:
     """Whether a hard delete of an entry that is already gone erases its proposals now.
 
     They outlive an entry that was pruned as expired. The caller needs a scope that sees
     them and the entry as it was when it was removed, which may have changed since they were
-    recorded, and the revision that was removed.
+    recorded, and the revision that was removed. ``None`` only looks, at any revision.
     """
 
     snapshots = tuple(snapshots)
-    if not snapshots or removed_revision is None:
+    if not snapshots or removed is None:
         return False
-    if not removal_visible or not all(
+    if not removed.visible or not all(
         _knowledge_scope_allows_maintenance_access_snapshot(scope, snapshot)
         for snapshot in snapshots
     ):
         raise KnowledgeAccessDenied("delete_entry")
-    if removed_revision != expected_revision:
+    if expected_revision is not None and removed.revision != expected_revision:
         raise KnowledgeRevisionConflict(
-            entry_id, expected_revision=expected_revision, actual_revision=removed_revision
+            entry_id, expected_revision=expected_revision, actual_revision=removed.revision
         )
     return True
 

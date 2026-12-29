@@ -102,10 +102,15 @@ from cayu.storage import _session_store_sql as session_store_sql
 from cayu.storage import _sqlite_aggregates as sqlite_aggregates
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _tool_usage_sql as tool_usage_sql
+from cayu.storage._knowledge_session_index_schema import (
+    SQLITE_MAINTENANCE_SOURCES,
+    SQLITE_RECHECK_ENTRY,
+)
 from cayu.storage._sqlite_connection import SQLiteOperationRunner
 
 if TYPE_CHECKING:
     from cayu.budgets.usage import SessionUsageSummary
+    from cayu.knowledge.records import KnowledgeRevisionRef
     from cayu.knowledge.usage import KnowledgeLookupTotal
     from cayu.runtime._cost_accounting_refresh import CostAccountingAuthority
     from cayu.runtime._usage_accounting import SessionUsageCache
@@ -985,6 +990,79 @@ async def stored_knowledge_lookup_totals(
             )
             for row in rows
         }
+
+    return await run_read(read)
+
+
+# Which merge sessions were asked about all of one group of ``merge_source_groups``.
+_MERGE_SESSION_HAS_A_GROUP = f"""EXISTS (
+    SELECT 1 FROM json_each(:groups) AS one WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(one.value) AS wanted WHERE NOT EXISTS (
+            SELECT 1 FROM json_each({SQLITE_MAINTENANCE_SOURCES}) AS source
+            WHERE json_extract(source.value, '$.entry_id')
+                = json_extract(wanted.value, '$.entry_id')
+            AND json_extract(source.value, '$.revision') = coalesce(
+                json_extract(wanted.value, '$.revision'),
+                json_extract(source.value, '$.revision')
+            )
+        )
+    )
+)"""
+# ``holds`` is 0 for the sessions that wrote the entry, which the preview names itself. CROSS
+# JOIN keeps the lineage outside, so that the children come from the index on their parent.
+KNOWLEDGE_READER_SESSIONS_SQL = f"""
+WITH RECURSIVE shown(id) AS (
+    SELECT session_id FROM cayu_events
+    WHERE event_type = '{EventType.KNOWLEDGE_LOOKUP}'
+    AND coalesce(json_extract(payload_json, '$.store_id') = :store_id, 1)
+    AND EXISTS (
+        SELECT 1 FROM json_each(payload_json, CASE
+            WHEN json_type(payload_json, '$.shown_ids') IS NULL THEN '$.entry_ids'
+            ELSE '$.shown_ids' END) AS one
+        WHERE one.value = :entry_id AND typeof(one.key) = 'integer'
+    )
+    UNION
+    SELECT id FROM cayu_sessions WHERE {SQLITE_RECHECK_ENTRY} = :entry_id
+    UNION
+    SELECT id FROM cayu_sessions
+    WHERE {SQLITE_MAINTENANCE_SOURCES} IS NOT NULL AND {_MERGE_SESSION_HAS_A_GROUP}
+),
+lineage(id, holds) AS (
+    SELECT id, 1 FROM shown
+    UNION SELECT value, 0 FROM json_each(:written_by)
+    UNION SELECT child.id, 1 FROM lineage
+    CROSS JOIN cayu_sessions AS child ON child.parent_session_id = lineage.id
+)
+SELECT DISTINCT id FROM lineage WHERE holds AND id > :after ORDER BY id LIMIT :limit
+"""
+
+
+async def knowledge_reader_sessions(
+    run_read: SQLiteOperationRunner,
+    entry_id: str,
+    *,
+    store_id: str | None,
+    merged_from: Collection[Collection[KnowledgeRevisionRef]],
+    written_by: Collection[str],
+    limit: int,
+    after: str | None,
+) -> list[str]:
+    """One page of the sessions that were shown the entry, by id."""
+
+    from cayu.sessions.knowledge_usage import merge_source_groups
+
+    wanted = {
+        "entry_id": entry_id,
+        "store_id": store_id,
+        "groups": json.dumps(merge_source_groups(entry_id, merged_from)),
+        "written_by": json.dumps(list(written_by)),
+        "after": "" if after is None else after,
+        "limit": limit,
+    }
+
+    def read(connection: sqlite3.Connection) -> list[str]:
+        rows = connection.execute(KNOWLEDGE_READER_SESSIONS_SQL, wanted).fetchall()
+        return [str(row["id"]) for row in rows]
 
     return await run_read(read)
 

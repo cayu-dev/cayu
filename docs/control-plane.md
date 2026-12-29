@@ -1414,6 +1414,19 @@ the entry is now archived; another reason under that key, or a different revisio
 returns 409. Members cannot retire entries. Retirement does not replace Keep or Drop
 for pending proposals: a pending entry returns 409.
 
+Retiring keeps the text. Full-access callers erase an entry for good, whatever its status, with
+`POST /api/knowledge/{entry_id}/erase` and `{"expected_revision": N, "reason": "..."}` (the
+reason is optional). `GET /api/knowledge/{entry_id}/erasure` first says what would go
+(`removes`) and what stays (`leaves`); it changes nothing.
+It names the sessions that were shown the entry a page at a time: pass `next_reader_session` as
+`sessions_after` until it is null. The erasure answers `entry_erased`, `flags_erased` and
+`old_copies_may_remain`, with what is kept of the maintenance proposals that went with the entry
+(`proposals`), and repeating it finishes one that was cut short. An entry that changed
+since answers 409. An entry outside the
+review scope answers 404, as one that doesn't exist does.
+[Erasing an entry for good](memory-foundation.md#erasing-an-entry-for-good) says what an
+erasure can't reach.
+
 Entries past their `expires_at` stop showing up in reads, but stay stored until they are
 pruned. Full-access callers remove them with `POST /api/knowledge/prune` and
 `{"dry_run": false}`; `{"dry_run": true}` only counts them. Either way the response is
@@ -1514,6 +1527,8 @@ cayu knowledge list --status pending --server-url http://127.0.0.1:8000 --json
 cayu knowledge keep ENTRY_ID --operation-id review-2026-10-29 --reason "Matches the runbook" --json
 cayu knowledge drop ENTRY_ID --operation-id drop-2026-10-29 --reason "Duplicates ENTRY_ID2" --json
 cayu knowledge archive ENTRY_ID --reason "The worker now runs three processes" --json
+cayu knowledge delete ENTRY_ID --hard --dry-run --application acme-agent
+cayu knowledge delete ENTRY_ID --hard --application acme-agent
 cayu knowledge prune --dry-run --application acme-agent
 cayu knowledge prune --apply --application acme-agent
 ```
@@ -1581,6 +1596,15 @@ revision the session was shown, and returns the `outcome`; it answers 404 for an
 session and raises no flag itself. `GET /api/knowledge/{entry_id}/outcomes` (optional
 `revision`) lists the retained outcomes on an entry, oldest first, reading the entry
 through the review scope and the inbox access rule.
+
+Delete erases an entry for good, and needs `--hard` to say so. It shows what goes and what stays,
+then asks you to type the entry's id; `--yes` skips the question, and without a terminal it
+refuses unless you pass it. `--dry-run` only shows. It erases the revision it showed, or with
+`--revision N` only that one. An erased id can be used again, so in a script that may run twice
+give `--sha256` with the digest `--dry-run` shows: another entry under the id then stays.
+When the database's files can still hold the old text, the result says so
+(`old_copies_may_remain` with `--json`). It works on a local store too, with `--sqlite` or
+`--postgres`. If it is cut short, run it again.
 
 Prune removes the entries whose `expires_at` has passed, through `POST /api/knowledge/prune`.
 It needs `--dry-run`, which prints how many it would remove and changes nothing, or

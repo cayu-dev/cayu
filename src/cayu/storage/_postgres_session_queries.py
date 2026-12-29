@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
@@ -112,9 +113,14 @@ from cayu.storage import _postgres_stored_events as pg_stored_events
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage import _session_store_sql as session_store_sql
 from cayu.storage import _tool_usage_sql as tool_usage_sql
+from cayu.storage._knowledge_session_index_schema import (
+    POSTGRES_MAINTENANCE_SOURCES,
+    POSTGRES_RECHECK_ENTRY,
+)
 
 if TYPE_CHECKING:
     from cayu.budgets.usage import SessionUsageSummary
+    from cayu.knowledge.records import KnowledgeRevisionRef
     from cayu.knowledge.usage import KnowledgeLookupTotal
     from cayu.runtime._cost_accounting_refresh import CostAccountingAuthority
     from cayu.runtime._usage_accounting import SessionUsageCache
@@ -920,6 +926,76 @@ async def fold_event_snapshot(
             )
 
         return await fold_snapshot_async(fold, read, consume)
+
+
+def knowledge_reader_sessions_sql(groups: int) -> LiteralString:
+    """The read of ``knowledge_reader_sessions`` for this many source groups, each its own
+    condition so that the index over the merge sessions' sources answers it."""
+
+    asked = " OR ".join(
+        f"({POSTGRES_MAINTENANCE_SOURCES}) @> %(group_{at})s::jsonb" for at in range(groups)
+    )
+    return cast(
+        "LiteralString",
+        f"""
+WITH RECURSIVE shown AS (
+    SELECT session_id AS id FROM cayu_events
+    WHERE event_type = '{EventType.KNOWLEDGE_LOOKUP}'
+    AND coalesce(payload ->> 'store_id' = %(store_id)s::text, TRUE)
+    AND (CASE WHEN payload ? 'shown_ids' THEN payload -> 'shown_ids'
+         ELSE payload -> 'entry_ids' END) @> jsonb_build_array(%(entry_id)s::text)
+    UNION
+    SELECT id FROM cayu_sessions
+    WHERE ({POSTGRES_RECHECK_ENTRY}) IS NOT NULL
+    AND md5({POSTGRES_RECHECK_ENTRY}) = md5(%(entry_id)s)
+    AND {POSTGRES_RECHECK_ENTRY} = %(entry_id)s
+    UNION
+    SELECT id FROM cayu_sessions
+    WHERE ({POSTGRES_MAINTENANCE_SOURCES}) IS NOT NULL AND ({asked})
+),
+lineage(id, holds) AS (
+    (SELECT id, TRUE FROM shown UNION SELECT unnest(%(written_by)s::text[]), FALSE)
+    UNION SELECT child.id, TRUE FROM lineage CROSS JOIN LATERAL (
+        -- OFFSET 0 keeps this a lookup per session, on the index on the parent. Joined
+        -- freely, every step of the recursion may read all sessions.
+        SELECT id FROM cayu_sessions WHERE parent_session_id = lineage.id OFFSET 0
+    ) AS child
+)
+SELECT id FROM (SELECT DISTINCT id FROM lineage WHERE holds) AS found
+WHERE id COLLATE "C" > %(after)s ORDER BY id COLLATE "C" LIMIT %(limit)s
+""",
+    )
+
+
+@runtime_session_query
+async def knowledge_reader_sessions(
+    connect: PostgresConnection,
+    entry_id: str,
+    *,
+    store_id: str | None,
+    merged_from: Collection[Collection[KnowledgeRevisionRef]],
+    written_by: Collection[str],
+    limit: int,
+    after: str | None,
+) -> list[str]:
+    """One page of the sessions that were shown the entry, by id."""
+
+    from cayu.sessions.knowledge_usage import merge_source_groups
+
+    groups = merge_source_groups(entry_id, merged_from)
+    async with connect() as conn, conn.cursor() as cur:
+        await cur.execute(
+            knowledge_reader_sessions_sql(len(groups)),
+            {
+                "entry_id": entry_id,
+                "store_id": store_id,
+                "written_by": list(written_by),
+                "after": "" if after is None else after,
+                "limit": limit,
+                **{f"group_{at}": json.dumps(group) for at, group in enumerate(groups)},
+            },
+        )
+        return [row[0] for row in await cur.fetchall()]
 
 
 @runtime_session_query
