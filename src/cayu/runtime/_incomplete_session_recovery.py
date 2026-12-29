@@ -3812,14 +3812,15 @@ class IncompleteSessionRecovery:
                     async with _close_delegated_event_stream(stream) as owned:
                         async for event in owned:
                             events.append(event)
-                    current = await self._recovery_ownership.require_session(session.id)
-                    return IncompleteSessionRecoveryResult(
-                        session_id=session.id,
+                    return await self._continued_run_recovery_result(
+                        session=session,
                         previous_status=previous_status,
-                        status=current.status,
-                        actions=(IncompleteSessionRecoveryAction.INTERRUPTED_ABANDONED,),
-                        events=tuple(events),
-                        message="Recovered the external wait's committed whole-turn result.",
+                        actions=(),
+                        events=events,
+                        completed_action=IncompleteSessionRecoveryAction.INTERRUPTED_ABANDONED,
+                        completed_message="Recovered the external wait's committed whole-turn result.",
+                        interrupted_action=IncompleteSessionRecoveryAction.INTERRUPTED_ABANDONED,
+                        interrupted_message="Recovered the external wait's committed whole-turn result.",
                     )
                 if (
                     not external_cleanup
@@ -3869,14 +3870,15 @@ class IncompleteSessionRecovery:
                         return updated
 
                     await self._session_store.transform_checkpoint(session.id, retire_close_marker)
-                    current_session = await self._recovery_ownership.require_session(session.id)
-                    return IncompleteSessionRecoveryResult(
-                        session_id=session.id,
+                    return await self._continued_run_recovery_result(
+                        session=session,
                         previous_status=previous_status,
-                        status=current_session.status,
-                        actions=(IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND,),
-                        events=tuple(events),
-                        message="Continued the foreground child after its committed action close.",
+                        actions=(),
+                        events=events,
+                        completed_action=IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND,
+                        completed_message="Continued the foreground child after its committed action close.",
+                        interrupted_action=IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND,
+                        interrupted_message="Continued the foreground child after its committed action close.",
                     )
                 if pending_allocations:
                     if (
@@ -6138,21 +6140,15 @@ class IncompleteSessionRecovery:
                 async with _close_delegated_event_stream(stream) as owned:
                     async for event in owned:
                         events.append(event)
-                current = await self._recovery_ownership.require_session(session.id)
-                return IncompleteSessionRecoveryResult(
-                    session_id=session.id,
+                return await self._continued_run_recovery_result(
+                    session=session,
                     previous_status=previous_status,
-                    status=current.status,
-                    actions=(
-                        *actions,
-                        IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE
-                        if current.status is SessionStatus.COMPLETED
-                        else IncompleteSessionRecoveryAction.INTERRUPTED_ABANDONED
-                        if current.status is SessionStatus.INTERRUPTED
-                        else IncompleteSessionRecoveryAction.FAILED,
+                    actions=actions,
+                    events=events,
+                    completed_action=IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
+                    completed_message=(
+                        "Replayed the retained producer model result without provider redispatch."
                     ),
-                    events=tuple(events),
-                    message="Replayed the retained producer model result without provider redispatch.",
                 )
 
         if (
@@ -6325,17 +6321,19 @@ class IncompleteSessionRecovery:
                     async with _close_delegated_event_stream(stream) as owned:
                         async for event in owned:
                             events.append(event)
-                    current = await self._recovery_ownership.require_session(session.id)
-                    return IncompleteSessionRecoveryResult(
-                        session_id=session.id,
+                    return await self._continued_run_recovery_result(
+                        session=session,
                         previous_status=previous_status,
-                        status=current.status,
-                        actions=(
-                            *actions,
-                            IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
+                        actions=actions,
+                        events=events,
+                        completed_action=IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
+                        completed_message=(
+                            "Completed from the recorded final tool without another tool or "
+                            "provider dispatch."
                         ),
-                        events=tuple(events),
-                        message="Completed from the recorded final tool without another tool or provider dispatch.",
+                        interrupted_message=(
+                            "Interrupted while completing from the recorded final tool."
+                        ),
                     )
 
         failed_with_recoverable_tool_round = (
@@ -9326,3 +9324,96 @@ class IncompleteSessionRecovery:
             if record is not None and record.state == "outcome_unknown":
                 return False
         return True
+
+    async def _continued_run_recovery_result(
+        self,
+        *,
+        session: Session,
+        previous_status: SessionStatus,
+        actions: Sequence[IncompleteSessionRecoveryAction],
+        events: Sequence[Event],
+        completed_action: IncompleteSessionRecoveryAction,
+        completed_message: str,
+        interrupted_action: IncompleteSessionRecoveryAction = (
+            IncompleteSessionRecoveryAction.INTERRUPTED_ABANDONED
+        ),
+        interrupted_message: str | None = None,
+    ) -> IncompleteSessionRecoveryResult:
+        current = await self._recovery_ownership.require_session(session.id)
+        if current.status is SessionStatus.FAILED:
+            error_type, error = _failed_continuation_diagnostic(events)
+            way_on = await _owed_copy_back.way_on_after_failed_recovery(
+                self._session_store, session.id
+            )
+            failure_text = (
+                bound_diagnostic_text(f"Recovery failed: {error_type}: {error}")
+                if error_type is not None and error is not None
+                else "Recovery failed."
+            )
+            return IncompleteSessionRecoveryResult(
+                session_id=session.id,
+                previous_status=previous_status,
+                status=current.status,
+                actions=(*actions, IncompleteSessionRecoveryAction.FAILED),
+                events=tuple(events),
+                message=failure_text + (f" {way_on}" if way_on else ""),
+            )
+        if current.status is SessionStatus.INTERRUPTED:
+            error_type, error = _failed_continuation_diagnostic(events)
+            way_on = await _owed_copy_back.way_on_after_failed_recovery(
+                self._session_store, session.id
+            )
+            base_message = interrupted_message or completed_message
+            if error_type is not None and error is not None:
+                diagnostic_text = bound_diagnostic_text(
+                    f"Workspace copy-back failed: {error_type}: {error}"
+                )
+                message = f"{base_message} {diagnostic_text}" + (f" {way_on}" if way_on else "")
+            else:
+                message = base_message + (f" {way_on}" if way_on else "")
+            return IncompleteSessionRecoveryResult(
+                session_id=session.id,
+                previous_status=previous_status,
+                status=current.status,
+                actions=(*actions, interrupted_action),
+                events=tuple(events),
+                message=message,
+            )
+        return IncompleteSessionRecoveryResult(
+            session_id=session.id,
+            previous_status=previous_status,
+            status=current.status,
+            actions=(*actions, completed_action),
+            events=tuple(events),
+            message=completed_message,
+        )
+
+
+def _failed_continuation_diagnostic(events: Sequence[Event]) -> tuple[str | None, str | None]:
+    for event in reversed(events):
+        if event.type not in {
+            EventType.SESSION_FAILED,
+            EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED,
+        }:
+            continue
+        error_type = event.payload.get("error_type")
+        error = event.payload.get("error")
+        if (
+            isinstance(error_type, str)
+            and error_type.strip()
+            and isinstance(error, str)
+            and error.strip()
+        ):
+            return error_type, error
+        finalize_error = event.payload.get("binding_finalize_error")
+        if isinstance(finalize_error, dict):
+            nested_type = finalize_error.get("error_type")
+            nested_error = finalize_error.get("error")
+            if (
+                isinstance(nested_type, str)
+                and nested_type.strip()
+                and isinstance(nested_error, str)
+                and nested_error.strip()
+            ):
+                return nested_type, nested_error
+    return None, None

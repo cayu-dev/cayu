@@ -1379,6 +1379,11 @@ class SessionRecovery:
             if latest_records[0].event.type is not expected_terminal_type:
                 if await self._terminal_evidence.has_completed_queued_predecessor(
                     session, latest_records[0].event
+                ) or (
+                    session.status is result.status
+                    and await self._terminal_evidence.has_completed_pending_finalization_outcome(
+                        session, latest_records[0].event
+                    )
                 ):
                     return result
                 raise RuntimeError(

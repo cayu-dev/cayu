@@ -39,6 +39,9 @@ from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflic
 from cayu.sessions._checkpoint_preservation import (
     _invocation_lifecycle_authority_read_scope,
 )
+from cayu.sessions._completion_finalization import (
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
@@ -350,6 +353,7 @@ class TerminalEvidenceReader:
             active is None
             or active.session_id != session.id
             or active.interaction_id != event.interaction_id
+            or active.run_epoch >= session.run_epoch
         ):
             return False
         receipt = await self._session_store.load_historical_interaction_settlement(
@@ -389,3 +393,98 @@ class TerminalEvidenceReader:
             and inspection.pending_interrupt_payload is None
             and inspection.run_operation is None
         )
+
+    async def has_completed_pending_finalization_outcome(
+        self, session: Session, event: Event
+    ) -> bool:
+        """Authenticate a completed interaction whose workspace finalization failed or was stopped."""
+        if (
+            session.status not in {SessionStatus.FAILED, SessionStatus.INTERRUPTED}
+            or event.type is not EventType.INTERACTION_COMPLETED
+        ):
+            return False
+        with _invocation_lifecycle_authority_read_scope():
+            checkpoint = await self._session_store.load_checkpoint(session.id)
+        active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if (
+            active is None
+            or active.session_id != session.id
+            or active.interaction_id != event.interaction_id
+        ):
+            return False
+        try:
+            if session.run_epoch == active.run_epoch:
+                receipt = (
+                    await self._session_store._load_interaction_transition_receipt_by_event_id(
+                        session.id,
+                        event_id=event.id,
+                        expected_session_instance_id=session.instance_id,
+                        expected_active_invocation_profile=active,
+                    )
+                )
+            elif active.run_epoch < session.run_epoch:
+                receipt = await self._session_store.load_historical_interaction_settlement(
+                    session.id,
+                    expected_session_instance_id=session.instance_id,
+                    expected_event=event,
+                    expected_profile=active.profile,
+                )
+            else:
+                return False
+        except NotImplementedError:
+            return False
+        if (
+            receipt is None
+            or not receipt.transition.only_if_no_queued_messages
+            or receipt.transition.to_status is not SessionStatus.RUNNING
+            or not _mutation_sets_pending_completion_finalization(
+                receipt.transition.checkpoint_mutation
+            )
+            or receipt.session.status is not SessionStatus.RUNNING
+            or receipt.session.run_epoch != active.run_epoch
+        ):
+            return False
+        if active.run_epoch < session.run_epoch:
+            from cayu.sessions._invocation_lifecycle import (
+                _require_released_invocation_command_receipt,
+            )
+
+            _require_released_invocation_command_receipt(
+                session,
+                checkpoint,
+                session_id=session.id,
+                session_instance_id=session.instance_id,
+                active_profile=active,
+            )
+        inspection = await self.inspect(session=session, checkpoint=checkpoint)
+        if (
+            inspection.event is None
+            or inspection.event.interaction_id is not None
+            or inspection.run_operation is not None
+        ):
+            return False
+        if session.status is SessionStatus.FAILED:
+            return (
+                inspection.event.type is EventType.SESSION_FAILED
+                and inspection.event.payload.get("failure_phase") == "workspace_finalize"
+            )
+        return (
+            inspection.event.type is EventType.SESSION_INTERRUPTED
+            and inspection.pending_interrupt_payload is None
+        )
+
+
+def _mutation_sets_pending_completion_finalization(
+    checkpoint_mutation: dict[str, Any] | None,
+) -> bool:
+    if not isinstance(checkpoint_mutation, dict):
+        return False
+    operations = checkpoint_mutation.get("operations")
+    if not isinstance(operations, list):
+        return False
+    return any(
+        isinstance(operation, dict)
+        and operation.get("key") == PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+        and operation.get("action") == "set"
+        for operation in operations
+    )
