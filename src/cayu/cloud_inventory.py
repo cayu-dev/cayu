@@ -32,8 +32,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from cayu._knowledge_tool_supply import application_knowledge_sources
+from cayu._store_identity import _store_identity
 from cayu._version import __version__
-from cayu.cloud_reporting import _store_identity
 from cayu.events import EventType
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationDisposition,

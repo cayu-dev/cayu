@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Response
 
-from cayu.cloud_reporting import _store_identity
+from cayu._store_identity import _store_identity
 from cayu.runtime.public_authority import PublicSessionAliasNotFound
 from cayu.server.contracts import SessionDisplaysResponse
 from cayu.sessions._run_identity import session_run_id

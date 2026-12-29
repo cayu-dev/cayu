@@ -34,6 +34,8 @@ from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, ConfigDict
 
+from cayu._store_identity import _STORE_IDENTITY as _STORE_IDENTITY
+from cayu._store_identity import _store_identity
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, canonical_durable_json_bytes
 from cayu._version import __version__
 from cayu.approvals.actors import ResolutionActorSource
@@ -92,7 +94,6 @@ _SCAN_BATCH = 200
 _SCAN_BUDGET = 2_000
 # A cursor is ``{store_id}.0`` before any event, else ``{store_id}.{sequence}.{mark}``,
 # the mark naming the exact event at that sequence.
-_STORE_IDENTITY = re.compile(r"[0-9a-f]{32}")
 _CURSOR = re.compile(r"([0-9a-f]{32})\.(?:0|([1-9][0-9]{0,15})\.([0-9a-f]{32}))")
 # Cursors issued before they named their store: a bare sequence.
 _STORELESS_CURSOR = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -429,13 +430,6 @@ async def read_cloud_contract(app: CayuApp) -> CloudContract:
     except NotImplementedError:
         store_id = None
     return CloudContract(store_id=store_id)
-
-
-async def _store_identity(app: CayuApp) -> str:
-    identity = await app.session_store.read_store_identity()
-    if type(identity) is not str or _STORE_IDENTITY.fullmatch(identity) is None:
-        raise ValueError("The session store returned an invalid store identity.")
-    return identity
 
 
 def _event_mark(head: EventHead) -> str:

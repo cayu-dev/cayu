@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -2163,5 +2165,55 @@ def test_a_store_change_sequence_moves_with_every_write_any_scope_makes(backend,
         for store in [writer] if reader is writer else [writer, reader]:
             if hasattr(store, "close"):
                 await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_importing_cloud_inventory_does_not_load_evals() -> None:
+    src = Path(__file__).resolve().parents[2] / "src"
+    program = f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+import cayu.cloud_inventory
+eval_modules = sorted(
+    name for name in sys.modules if name == "cayu.evals" or name.startswith("cayu.evals.")
+)
+assert not eval_modules, eval_modules
+assert "cayu.cloud_reporting" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_store_identity_helper_is_shared_and_validates_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu import _store_identity as identity_module
+    from cayu import cloud_inventory, cloud_reporting
+
+    assert cloud_inventory._store_identity is identity_module._store_identity
+    assert cloud_reporting._store_identity is identity_module._store_identity
+    assert cloud_reporting._STORE_IDENTITY is identity_module._STORE_IDENTITY
+
+    async def scenario() -> None:
+        app = _app()
+        try:
+            valid = await identity_module._store_identity(app)
+            assert identity_module._STORE_IDENTITY.fullmatch(valid) is not None
+            for bad in ("not-hex", "A" * 32, "a" * 31, "a" * 33, "", None, 123):
+
+                async def bad_identity(value=bad):
+                    return value
+
+                monkeypatch.setattr(app.session_store, "read_store_identity", bad_identity)
+                with pytest.raises(ValueError, match="invalid store identity"):
+                    await identity_module._store_identity(app)
+        finally:
+            await app.aclose()
 
     asyncio.run(scenario())
