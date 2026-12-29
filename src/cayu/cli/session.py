@@ -709,7 +709,9 @@ def add_session_parser(subparsers: Any) -> None:
             "is required, and at most 1,000 sessions go per run (has_more says to run it "
             "again). With --application NAME it deletes a Cayu Cloud Agent's sessions "
             "through the Agent's API; without it, it opens the project's application in "
-            "this process, as `cayu session close` does."
+            "this process, as `cayu session close` does. Deleting an external-agent "
+            "session does not remove worker-local `keep_in` directories on disk; inspect "
+            "and drop them with `cayu kept-runs`."
         ),
     )
     delete_parser.add_argument(
@@ -1130,6 +1132,11 @@ def _delete_sessions(args: argparse.Namespace) -> int:
                 f"  {terminal_safe(str(refusal.get('session_id')))}: "
                 f"{terminal_safe(str(refusal.get('reason')))}"
             )
+        if answer.get("deleted_external_agent") is True:
+            print(
+                "Note: deleting external-agent sessions does not remove worker-local keep_in "
+                "directories on disk; list and drop them with `cayu kept-runs`."
+            )
         if has_more:
             print("More sessions match; run it again for the rest.")
     return 0 if not refused and not has_more else 1
@@ -1229,6 +1236,8 @@ async def _delete_local_sessions(args: argparse.Namespace, body: dict[str, Any])
                 page = result.model_dump(mode="json")
                 for key in ("deleted", "closed", "refused"):
                     answer[key].extend(page[key])
+                if result._deleted_external_agent:
+                    answer["deleted_external_agent"] = True
                 after = result.next_after
                 if not result.has_more or after is None:
                     break

@@ -1190,6 +1190,38 @@ else deletes them. They stay when the store can't confirm at that moment that th
 ended; recovering the run then deletes them. A run that nobody comes back to stays on disk after its deadline, so when your
 service starts, rejoin or recover every run it finds in `KEEP_IN`.
 
+#### List and drop kept directories nobody comes back to
+
+When a service was removed or moved, stopped using `keep_in`, or its session was deleted, inspect
+and clean up leftover directories on demand with `list_kept_runs` and `drop_kept_run` from
+`cayu.external_agents`, or from the CLI:
+
+```bash
+cayu kept-runs list /var/lib/my-service/claude-runs --sqlite sessions.db
+cayu kept-runs drop /var/lib/my-service/claude-runs SESSION_ID --sqlite sessions.db
+```
+
+- **Read-only listing.** `list_kept_runs(keep_in, session_store=...)` scans `keep_in` once without
+  taking the controller lock, so live controllers, `rejoin_external_agent_run` and
+  `continue_kept_runs` never contend with it. It reports each run's session ID, age, deadline,
+  whether a CLI or controller still runs, whether the session still exists in the store, and
+  whether it can be dropped. It never exposes prompts, tool outputs, log contents or control
+  nonces.
+- **Safe removal.** `drop_kept_run(keep_in, session_id, session_store=..., task_store=...)`
+  removes the run directory and its companion `state-*` directory inside `keep_in`. Unrelated
+  subdirectories with no kept-run files are ignored by listing and refused without modifying them.
+  It refuses while a controller or keeper/guard holds the directory, while the matching session is
+  still open in the store, or while `task_store` still has an unsettled worker task needing the
+  kept run (settle those with `continue_kept_runs`, `rejoin_external_agent_run`, or
+  `recover_external_agent_run` instead). There is no background timer or automatic sweep.
+- **Orphaned volumes without a store.** When the database is gone, pass
+  `allow_without_session_store=True` (or `--no-store` on the CLI). Both the controller lock and
+  the keeper/guard lock must still be free.
+- **Deleting a session.** `CayuApp.delete_session` and `cayu session delete` remove stored session
+  records, not worker-local `keep_in` directories on disk. Once the session is deleted,
+  `drop_kept_run` and `cayu kept-runs drop` allow dropping its leftover directory (provided no
+  controller or keeper/guard still holds it).
+
 Not covered:
 
 - another machine, a rebooted one or a replaced container. The CLI is gone there;

@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import logging
+import math
 import os
+import re
+import shutil
+import socket
+import stat
+import sys
+import time
 from collections.abc import Coroutine
-from pathlib import Path
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from cayu._validation import require_clean_nonblank, require_unicode_scalar_text
+from cayu.deadlines import ExecutionDeadline
 from cayu.events import EventType
 from cayu.external_agents._kept import (
     _ENDED,
     RunClaim,
     RunHeld,
     RunRecord,
+    _identity,
     discard_kept_run,
     ended,
     in_hand,
@@ -31,9 +46,10 @@ from cayu.external_agents.recovery import (
     recover_external_agent_run,
 )
 from cayu.runtime.application_lifecycle import _admitted_entrance
-from cayu.sessions._process_liveness import current_process_identity
+from cayu.sessions._process_liveness import current_process_identity, process_liveness
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.store import SessionStore
 from cayu.tasks import (
     Task,
     TaskHandlerOutcome,
@@ -51,6 +67,7 @@ from cayu.tasks.parked_continuation import (
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.tasks.store import TaskStore
     from cayu.tasks.worker import RecoveredInterruptedTaskHandler
 
 _LOGGER = logging.getLogger(__name__)
@@ -419,3 +436,945 @@ class _KeptWork:
                 "its task can't be claimed now, for example because another task with the same "
                 "concurrency key runs"
             )
+
+
+@dataclass(frozen=True)
+class KeptRunInfo:
+    """What is known about one kept run directory in ``keep_in``.
+
+    Never exposes prompts, tool outputs, log contents, or the keeper's control nonce.
+    """
+
+    session_id: str
+    instance_id: str | None
+    directory: Path
+    state_directory: Path | None
+    age_seconds: float
+    created_at: datetime
+    expires_at: datetime | None
+    deadline_passed: bool | None
+    same_host: bool | None
+    cli_running: bool | None
+    controller_pid: int | None
+    controller_alive: bool | None
+    session_exists: bool | None
+    session_status: SessionStatus | None
+    session_matches_instance: bool | None
+    corrupt: bool
+    can_drop: bool
+    drop_refusal: str | None
+
+
+# Derived from the keeper's 20ms lock-wait step (_keeper.py); long enough to outlast a
+# single synchronous LOCK_SH probe from concurrent list_kept_runs without delaying a real
+# keeper/guard refusal.
+_LOCK_PROBE_RETRY_S = 0.2
+_LOCK_PROBE_STEP_S = 0.01
+_KEEPER_RUNNING_REFUSAL = (
+    "The kept run's CLI keeper or guard is still running; use "
+    "rejoin_external_agent_run or recover_external_agent_run, or wait for its deadline."
+)
+_KEPT_RUN_EXACT_MARKERS = frozenset({"run.json", "run.new", "controller", "lock", "log", "control"})
+_KEPT_RUN_PREFIX_MARKER = re.compile(r"^(?:cli|joined|read)-[0-9]+\Z")
+
+
+@dataclass(frozen=True)
+class _ScannedKeptRun:
+    session_id: str
+    instance_id: str | None
+    directory: Path
+    state_directory: Path | None
+    age_seconds: float
+    created_at: datetime
+    expires_at: datetime | None
+    deadline_passed: bool | None
+    same_host: bool | None
+    cli_running: bool | None
+    controller_pid: int | None
+    controller_alive: bool | None
+    corrupt: bool
+    unsafe_reason: str | None
+
+
+def _require_posix() -> None:
+    if os.name != "posix":
+        raise ExternalAgentError("keep_in is POSIX only.")
+
+
+def _open_keep_in_root(keep_in: str | os.PathLike[str]) -> tuple[int, Path] | None:
+    """Open ``keep_in`` without following a leaf symlink and verify ownership and mode.
+
+    Returns ``None`` when ``keep_in`` does not exist.
+    """
+
+    _require_posix()
+    raw = os.fspath(keep_in)
+    if not raw or "\x00" in raw:
+        raise ValueError("keep_in must be a non-empty path.")
+    trimmed = raw.rstrip("/") or "/"
+    try:
+        root_fd = os.open(trimmed, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("keep_in must be a directory, not a symbolic link.") from None
+        raise
+    try:
+        found = os.fstat(root_fd)
+        if found.st_uid != os.geteuid() or found.st_mode & 0o022:
+            raise ExternalAgentError(
+                "keep_in must be a directory that only the current user can write."
+            )
+        root = Path(raw).resolve(strict=True)
+        if not os.path.samestat(found, os.lstat(root)):
+            raise ValueError("keep_in changed while it was being opened.")
+    except BaseException:
+        os.close(root_fd)
+        raise
+    return root_fd, root
+
+
+def _validate_session_dir_name(session_id: str) -> str:
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id in {".", ".."}
+        or "/" in session_id
+        or "\\" in session_id
+        or "\x00" in session_id
+        or session_id.startswith("state-")
+    ):
+        raise ValueError("session_id must be a single kept run directory name.")
+    return session_id
+
+
+def _has_kept_run_marker(run_fd: int) -> bool:
+    """Whether ``run_fd`` contains at least one non-directory kept-run file."""
+
+    try:
+        entries = os.listdir(run_fd)
+    except OSError:
+        return False
+    for entry in entries:
+        if entry in _KEPT_RUN_EXACT_MARKERS or _KEPT_RUN_PREFIX_MARKER.match(entry):
+            try:
+                found = os.lstat(entry, dir_fd=run_fd)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(found.st_mode):
+                return True
+    return False
+
+
+def _companion_state_names(run_data: dict[str, Any] | None) -> tuple[str, ...]:
+    """Extract safe sibling ``state-*`` basenames from ``run.json['directories']``."""
+
+    if run_data is None:
+        return ()
+    raw_dirs = run_data.get("directories")
+    if not isinstance(raw_dirs, list):
+        return ()
+    names: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_dirs:
+        if not isinstance(entry, str) or not entry or "\\" in entry or "\x00" in entry:
+            continue
+        parsed = PurePosixPath(entry)
+        if ".." in parsed.parts:
+            continue
+        name = parsed.name
+        if (
+            not name.startswith("state-")
+            or len(name) <= len("state-")
+            or "/" in name
+            or name in {".", ".."}
+            or name in seen
+        ):
+            continue
+        seen.add(name)
+        names.append(name)
+    return tuple(names)
+
+
+def _resolve_companion_state_dir(
+    root_fd: int, root: Path, name: str, *, strict_symlink: bool
+) -> Path | None:
+    """Verify ``root / name`` is a direct non-symlink directory owned by this user."""
+
+    try:
+        state_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            if strict_symlink:
+                raise ValueError(
+                    f"Companion state entry {name!r} is a symbolic link or not a directory."
+                ) from None
+            return None
+        raise
+    try:
+        found = os.fstat(state_fd)
+        if found.st_uid != os.geteuid() or found.st_mode & 0o022:
+            if strict_symlink:
+                raise ValueError(
+                    f"Companion state directory {name!r} must belong to this user and not be "
+                    "writable by others."
+                )
+            return None
+        candidate = root / name
+        if not os.path.samestat(found, os.lstat(candidate)):
+            if strict_symlink:
+                raise ValueError(f"Companion state directory {name!r} changed while verified.")
+            return None
+        return candidate
+    finally:
+        os.close(state_fd)
+
+
+def _read_run_json(run_fd: int) -> tuple[dict[str, Any] | None, float | None, bool]:
+    """Read ``run.json`` via ``O_NOFOLLOW``. Returns ``(data, mtime, corrupt)``."""
+
+    try:
+        fd = os.open("run.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run_fd)
+    except FileNotFoundError:
+        return None, None, True
+    except OSError:
+        return None, None, True
+    try:
+        mtime = os.fstat(fd).st_mtime
+        with os.fdopen(fd, "rb") as file:
+            raw = file.read()
+    except OSError:
+        return None, None, True
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, mtime, True
+    if not isinstance(parsed, dict):
+        return None, mtime, True
+    corrupt = not (
+        isinstance(parsed.get("instance_id"), str)
+        and isinstance(parsed.get("host"), str)
+        and isinstance(parsed.get("nonce"), str)
+    )
+    return parsed, mtime, corrupt
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        try:
+            return datetime.fromtimestamp(float(value), tz=UTC)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return None
+
+
+def _parse_expires_at(run_data: dict[str, Any] | None) -> datetime | None:
+    if run_data is None:
+        return None
+    parsed = _parse_timestamp(run_data.get("expires_at"))
+    if parsed is not None:
+        return parsed
+    raw_deadline = run_data.get("deadline")
+    if isinstance(raw_deadline, dict):
+        try:
+            deadline = ExecutionDeadline.model_validate(raw_deadline)
+        except ValueError:
+            return None
+        return deadline.expires_at
+    return None
+
+
+def _read_controller_state(
+    run_fd: int, current_host: str | None
+) -> tuple[int | None, bool | None, bool, str | None]:
+    """Inspect ``controller`` without taking ``flock`` so ``RunClaim`` never contends."""
+
+    try:
+        fd = os.open("controller", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run_fd)
+    except FileNotFoundError:
+        return None, False, False, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, None, True, "The run's controller file is a symbolic link."
+        return None, None, True, None
+    try:
+        data = os.pread(fd, 4096, 0)
+    except OSError:
+        return None, None, True, None
+    finally:
+        os.close(fd)
+    if not data:
+        return None, False, False, None
+    holder = _identity(data)
+    if holder is None:
+        return None, None, True, None
+    if current_host is None or holder.host_boot_id != current_host:
+        return holder.pid, None, False, None
+    liveness = process_liveness(holder)
+    if liveness == "alive":
+        return holder.pid, True, False, None
+    if liveness == "dead":
+        return holder.pid, False, False, None
+    return holder.pid, None, False, None
+
+
+def _inspect_log(run_fd: int) -> tuple[bool, bool, bool]:
+    """Inspect ``log`` frames without exposing content. Returns ``(exists, has_end, corrupt)``."""
+
+    from cayu.external_agents import _keeper
+
+    try:
+        fd = os.open("log", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run_fd)
+    except FileNotFoundError:
+        return False, False, False
+    except OSError:
+        return False, False, True
+    try:
+        with os.fdopen(fd, "rb") as log_file:
+            for kind, _ in _keeper.frames(log_file):
+                if kind == _keeper.END:
+                    return True, True, False
+            return True, False, False
+    except _keeper.UnreadableRun:
+        return True, False, True
+    except OSError:
+        return True, False, True
+
+
+def _probe_control_socket(run_fd: int, directory: Path, nonce: str) -> bool:
+    """Connect to the keeper's ``control`` socket, verify ``nonce``, and close immediately."""
+
+    if sys.platform == "linux":
+        target = f"/proc/self/fd/{run_fd}/control"
+    else:
+        candidate = str(directory / "control")
+        if len(os.fsencode(candidate)) >= 104:
+            return False
+        target = candidate
+    nonce_bytes = nonce.encode("utf-8")
+    if not nonce_bytes:
+        return False
+    connection = socket.socket(socket.AF_UNIX)
+    connection.settimeout(0.5)
+    try:
+        connection.connect(target)
+        greeting = b""
+        while len(greeting) < len(nonce_bytes):
+            piece = connection.recv(len(nonce_bytes) - len(greeting))
+            if not piece:
+                break
+            greeting += piece
+        return greeting == nonce_bytes
+    except OSError:
+        return False
+    finally:
+        connection.close()
+
+
+def _lock_entry_unsafe_reason(run_fd: int) -> str | None:
+    """Check whether ``lock`` is a symbolic link without taking any lock."""
+
+    try:
+        found = os.lstat("lock", dir_fd=run_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    if stat.S_ISLNK(found.st_mode):
+        return "The run's lock file is a symbolic link."
+    return None
+
+
+def _probe_lock_held(run_fd: int) -> bool:
+    """Check whether a keeper or guard currently holds ``lock`` on this kernel."""
+
+    import fcntl
+
+    try:
+        fd = os.open("lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run_fd)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
+def _scan_kept_runs_sync(keep_in: str | os.PathLike[str]) -> list[_ScannedKeptRun]:
+    opened = _open_keep_in_root(keep_in)
+    if opened is None:
+        return []
+    root_fd, root = opened
+    now = datetime.now(UTC)
+    current_identity = current_process_identity()
+    current_host = None if current_identity is None else current_identity.host_boot_id
+    results: list[_ScannedKeptRun] = []
+    try:
+        entries = sorted(os.listdir(root_fd))
+        for name in entries:
+            if name.startswith("state-"):
+                continue
+            try:
+                entry_stat = os.lstat(name, dir_fd=root_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(entry_stat.st_mode):
+                continue
+            try:
+                run_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            except OSError:
+                continue
+            try:
+                if not _has_kept_run_marker(run_fd):
+                    continue
+                run_stat = os.fstat(run_fd)
+                directory = root / name
+                dir_mtime = datetime.fromtimestamp(run_stat.st_mtime, tz=UTC)
+                if run_stat.st_uid != os.geteuid() or run_stat.st_mode & 0o022:
+                    results.append(
+                        _ScannedKeptRun(
+                            session_id=name,
+                            instance_id=None,
+                            directory=directory,
+                            state_directory=None,
+                            age_seconds=max(0.0, (now - dir_mtime).total_seconds()),
+                            created_at=dir_mtime,
+                            expires_at=None,
+                            deadline_passed=None,
+                            same_host=None,
+                            cli_running=None,
+                            controller_pid=None,
+                            controller_alive=None,
+                            corrupt=True,
+                            unsafe_reason=(
+                                "The run directory must belong to this user and not be "
+                                "writable by others."
+                            ),
+                        )
+                    )
+                    continue
+
+                run_data, run_mtime, run_corrupt = _read_run_json(run_fd)
+                instance_id = (
+                    run_data["instance_id"]
+                    if run_data is not None and isinstance(run_data.get("instance_id"), str)
+                    else None
+                )
+                run_host = (
+                    run_data["host"]
+                    if run_data is not None and isinstance(run_data.get("host"), str)
+                    else None
+                )
+                nonce = (
+                    run_data["nonce"]
+                    if run_data is not None and isinstance(run_data.get("nonce"), str)
+                    else None
+                )
+                same_host = (
+                    None if run_host is None or current_host is None else (run_host == current_host)
+                )
+
+                created_at = (
+                    _parse_timestamp(run_data.get("created_at")) if run_data is not None else None
+                )
+                if created_at is None:
+                    created_at = (
+                        datetime.fromtimestamp(run_mtime, tz=UTC)
+                        if run_mtime is not None
+                        else dir_mtime
+                    )
+                age_seconds = max(0.0, (now - created_at).total_seconds())
+                expires_at = _parse_expires_at(run_data)
+                deadline_passed = None if expires_at is None else (now >= expires_at)
+
+                state_directory: Path | None = None
+                unsafe_reason: str | None = None
+                state_corrupt = False
+                for state_name in _companion_state_names(run_data):
+                    try:
+                        found_state = _resolve_companion_state_dir(
+                            root_fd, root, state_name, strict_symlink=True
+                        )
+                    except ValueError as exc:
+                        state_corrupt = True
+                        if unsafe_reason is None:
+                            unsafe_reason = str(exc)
+                        continue
+                    if found_state is not None and state_directory is None:
+                        state_directory = found_state
+
+                (
+                    controller_pid,
+                    controller_alive,
+                    controller_corrupt,
+                    controller_unsafe,
+                ) = _read_controller_state(run_fd, current_host)
+                lock_unsafe = _lock_entry_unsafe_reason(run_fd)
+                if unsafe_reason is None:
+                    unsafe_reason = controller_unsafe or lock_unsafe
+                log_exists, has_end, log_corrupt = _inspect_log(run_fd)
+                if has_end:
+                    cli_running: bool | None = False
+                elif (
+                    same_host is True and nonce and _probe_control_socket(run_fd, directory, nonce)
+                ) or (log_exists and _probe_lock_held(run_fd)):
+                    cli_running = True
+                elif same_host is True:
+                    cli_running = False
+                else:
+                    cli_running = None
+
+                results.append(
+                    _ScannedKeptRun(
+                        session_id=name,
+                        instance_id=instance_id,
+                        directory=directory,
+                        state_directory=state_directory,
+                        age_seconds=age_seconds,
+                        created_at=created_at,
+                        expires_at=expires_at,
+                        deadline_passed=deadline_passed,
+                        same_host=same_host,
+                        cli_running=cli_running,
+                        controller_pid=controller_pid,
+                        controller_alive=controller_alive,
+                        corrupt=(
+                            run_corrupt
+                            or controller_corrupt
+                            or log_corrupt
+                            or state_corrupt
+                            or unsafe_reason is not None
+                        ),
+                        unsafe_reason=unsafe_reason,
+                    )
+                )
+            finally:
+                os.close(run_fd)
+    finally:
+        os.close(root_fd)
+    return results
+
+
+def _drop_assessment(
+    scanned: _ScannedKeptRun,
+    *,
+    session_store_checked: bool,
+    session_exists: bool | None,
+    session_status: SessionStatus | None,
+    session_matches_instance: bool | None,
+    task_refusal: str | None = None,
+) -> tuple[bool, str | None]:
+    if scanned.unsafe_reason is not None:
+        return False, scanned.unsafe_reason
+    if scanned.controller_alive is True:
+        named = "" if scanned.controller_pid is None else f" (process {scanned.controller_pid})"
+        return False, f"controller is still running{named}"
+    if scanned.cli_running is True:
+        return (
+            False,
+            "CLI keeper or guard is still running; use rejoin_external_agent_run or "
+            "recover_external_agent_run, or wait for its deadline",
+        )
+    if (
+        session_exists is True
+        and session_matches_instance is not False
+        and session_status is not None
+        and session_status not in _ENDED
+    ):
+        return (
+            False,
+            f"session is still {session_status.value}; use rejoin_external_agent_run or "
+            "recover_external_agent_run",
+        )
+    if task_refusal is not None:
+        return False, task_refusal
+    if not session_store_checked:
+        return (
+            False,
+            "no session store was checked; supply session_store or allow_without_session_store=True",
+        )
+    return True, None
+
+
+async def _load_session_for_kept_run(
+    session_store: SessionStore, session_id: str
+) -> Session | None:
+    """Load ``session_id`` from ``session_store``, failing closed on store errors."""
+
+    try:
+        require_clean_nonblank(session_id, "session_id")
+        require_unicode_scalar_text(session_id, "session_id")
+    except ValueError:
+        return None
+    return await session_store.load(session_id)
+
+
+async def _missing_terminal_event_refusal(
+    session_store: SessionStore,
+    session: Session | None,
+    *,
+    run_instance_id: str | None,
+) -> str | None:
+    """Return a refusal reason when a matching ended session lacks its terminal event."""
+
+    if session is None:
+        return None
+    if run_instance_id is not None and session.instance_id != run_instance_id:
+        return None
+    terminal_event = _TERMINAL_EVENTS.get(session.status)
+    if terminal_event is None:
+        return None
+    if await session_store.event_exists(
+        EventQuery(session_id=session.id, event_type=terminal_event, limit=1)
+    ):
+        return None
+    return (
+        f"session {session.id!r} is {session.status.value} but is missing its "
+        f"{terminal_event.value} event; use continue_kept_runs or "
+        "recover_external_agent_run to repair it"
+    )
+
+
+async def _unsettled_task_refusal(
+    task_store: TaskStore,
+    session_id: str,
+    *,
+    session: Session | None,
+    run_instance_id: str | None,
+) -> str | None:
+    """Return a refusal reason when an unsettled worker task still needs this kept run."""
+
+    if session is None:
+        return None
+    if run_instance_id is not None and session.instance_id != run_instance_id:
+        return None
+    try:
+        require_clean_nonblank(session_id, "session_id")
+        require_unicode_scalar_text(session_id, "session_id")
+    except ValueError:
+        return None
+    tasks = await task_store.list_tasks(TaskQuery(session_id=session_id))
+    for task in tasks:
+        if task.session_instance_id is not None and task.session_instance_id != session.instance_id:
+            continue
+        if task.status in TERMINAL_TASK_STATUSES:
+            continue
+        if session.status is not SessionStatus.INTERRUPTED or task.worker_id is not None:
+            return (
+                f"task {task.id!r} for this session is still {task.status.value}; use "
+                "continue_kept_runs or recover_external_agent_run to settle it"
+            )
+        if task.interrupted_handoff_id is not None:
+            if not declares_parked_handoffs(task_store):
+                return (
+                    f"task {task.id!r} for this session has an unsettled handoff; use "
+                    "continue_kept_runs or recover_external_agent_run to settle it"
+                )
+            receipt = await task_store.load_interrupted_task_handoff_receipt(
+                task.id, task.interrupted_handoff_id
+            )
+            if receipt is not None and receipt.request.parked == kept_run_wait(session):
+                return (
+                    f"task {task.id!r} is still parked on this kept run; use "
+                    "continue_kept_runs or recover_external_agent_run to settle it"
+                )
+    return None
+
+
+async def list_kept_runs(
+    keep_in: str | os.PathLike[str],
+    *,
+    session_store: SessionStore | None = None,
+    task_store: TaskStore | None = None,
+) -> list[KeptRunInfo]:
+    """List the kept run directories currently in ``keep_in`` in a single on-demand scan.
+
+    Ignores unrelated subdirectories that contain no kept-run files. Reads ``controller``
+    without taking ``flock`` so concurrent controllers, ``rejoin_external_agent_run``,
+    ``continue_kept_runs``, and ``recover_external_agent_run`` never contend on the claim
+    lock. Never exposes prompts, tool outputs, log contents, or the keeper's control nonce.
+    """
+
+    scanned_runs = await asyncio.to_thread(_scan_kept_runs_sync, keep_in)
+    infos: list[KeptRunInfo] = []
+    for scanned in scanned_runs:
+        session_exists: bool | None = None
+        session_status: SessionStatus | None = None
+        session_matches_instance: bool | None = None
+        current: Session | None = None
+        if session_store is not None:
+            current = await _load_session_for_kept_run(session_store, scanned.session_id)
+            if current is None:
+                session_exists = False
+            else:
+                session_exists = True
+                session_status = current.status
+                session_matches_instance = (
+                    None
+                    if scanned.instance_id is None
+                    else (current.instance_id == scanned.instance_id)
+                )
+        settlement_refusal: str | None = None
+        if session_store is not None and current is not None:
+            settlement_refusal = await _missing_terminal_event_refusal(
+                session_store,
+                current,
+                run_instance_id=scanned.instance_id,
+            )
+        if settlement_refusal is None and task_store is not None and current is not None:
+            settlement_refusal = await _unsettled_task_refusal(
+                task_store,
+                scanned.session_id,
+                session=current,
+                run_instance_id=scanned.instance_id,
+            )
+        can_drop, drop_refusal = _drop_assessment(
+            scanned,
+            session_store_checked=session_store is not None,
+            session_exists=session_exists,
+            session_status=session_status,
+            session_matches_instance=session_matches_instance,
+            task_refusal=settlement_refusal,
+        )
+        infos.append(
+            KeptRunInfo(
+                session_id=scanned.session_id,
+                instance_id=scanned.instance_id,
+                directory=scanned.directory,
+                state_directory=scanned.state_directory,
+                age_seconds=scanned.age_seconds,
+                created_at=scanned.created_at,
+                expires_at=scanned.expires_at,
+                deadline_passed=scanned.deadline_passed,
+                same_host=scanned.same_host,
+                cli_running=scanned.cli_running,
+                controller_pid=scanned.controller_pid,
+                controller_alive=scanned.controller_alive,
+                session_exists=session_exists,
+                session_status=session_status,
+                session_matches_instance=session_matches_instance,
+                corrupt=scanned.corrupt,
+                can_drop=can_drop,
+                drop_refusal=drop_refusal,
+            )
+        )
+    return infos
+
+
+def _remove_tree(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError("Refusing to remove a symbolic link.")
+    with suppress(FileNotFoundError):
+        shutil.rmtree(path)
+
+
+async def drop_kept_run(
+    keep_in: str | os.PathLike[str],
+    session_id: str,
+    *,
+    session_store: SessionStore | None = None,
+    task_store: TaskStore | None = None,
+    allow_without_session_store: bool = False,
+) -> bool:
+    """Remove one kept run directory and its companion ``state-*`` directory from ``keep_in``.
+
+    Returns ``True`` when the directory was removed and ``False`` when no run directory existed
+    for ``session_id``. Refuses directories that contain no kept-run files (without creating a
+    claim file), refuses while a controller holds ``controller`` (``RunHeld``) or a keeper or
+    guard holds ``lock``, refuses while the matching session is still open in ``session_store``,
+    and when ``task_store`` is supplied refuses while an unsettled worker task still needs the
+    kept run. When ``session_store`` is ``None``, requires ``allow_without_session_store=True``.
+    """
+
+    import fcntl
+
+    _require_posix()
+    session_id = _validate_session_dir_name(session_id)
+    if type(allow_without_session_store) is not bool:
+        raise TypeError("allow_without_session_store must be a bool.")
+    if session_store is None and not allow_without_session_store:
+        raise ValueError(
+            "Dropping a kept run requires session_store, or allow_without_session_store=True "
+            "when no session store is available."
+        )
+
+    opened = _open_keep_in_root(keep_in)
+    if opened is None:
+        return False
+    root_fd, root = opened
+    run_fd: int | None = None
+    claim: RunClaim | None = None
+    lock_fd: int | None = None
+    try:
+        try:
+            run_fd = os.open(
+                session_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd
+            )
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError("The run directory is a link or not a directory.") from None
+            raise
+
+        run_stat = os.fstat(run_fd)
+        if run_stat.st_uid != os.geteuid() or run_stat.st_mode & 0o022:
+            raise ValueError(
+                "The run directory must belong to this user and not be writable by others."
+            )
+        directory = root / session_id
+        try:
+            if not os.path.samestat(run_stat, os.lstat(directory)):
+                raise ValueError("The run directory changed while it was being verified.")
+        except FileNotFoundError:
+            return False
+
+        # Refuse unrelated directories BEFORE RunClaim creates a `controller` file in them.
+        if not _has_kept_run_marker(run_fd):
+            raise ValueError(f"{session_id!r} does not appear to be a kept run directory.")
+
+        try:
+            claim = RunClaim(directory)
+        except RunHeld:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("The run's controller file is a symbolic link.") from None
+            raise
+        except ValueError:
+            if not directory.exists():
+                return False
+            raise
+
+        # Re-verify that the directory was not swapped after acquiring RunClaim.
+        try:
+            if not os.path.samestat(run_stat, os.lstat(directory)):
+                raise ValueError("The run directory changed while claiming it.")
+        except FileNotFoundError:
+            return False
+
+        run_data, _, _ = _read_run_json(run_fd)
+        run_instance_id = (
+            run_data["instance_id"]
+            if run_data is not None and isinstance(run_data.get("instance_id"), str)
+            else None
+        )
+        run_host = (
+            run_data["host"]
+            if run_data is not None and isinstance(run_data.get("host"), str)
+            else None
+        )
+        nonce = (
+            run_data["nonce"]
+            if run_data is not None and isinstance(run_data.get("nonce"), str)
+            else None
+        )
+        current_identity = current_process_identity()
+        current_host = None if current_identity is None else current_identity.host_boot_id
+        same_host = run_host is not None and current_host is not None and run_host == current_host
+
+        # Defense-in-depth probe: catches a live keeper even if ``lock`` was unlinked, and
+        # refuses immediately without waiting on the lock-probe retry window.
+        if same_host and nonce and _probe_control_socket(run_fd, directory, nonce):
+            raise ValueError(_KEEPER_RUNNING_REFUSAL)
+
+        # Open an existing ``lock`` without O_CREAT so a refused drop leaves no new file on
+        # disk; holding RunClaim already prevents any controller from starting a new keeper.
+        try:
+            lock_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=run_fd)
+        except FileNotFoundError:
+            lock_fd = None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("The run's lock file is a symbolic link.") from None
+            if exc.errno == errno.EACCES:
+                lock_fd = os.open("lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=run_fd)
+            else:
+                raise
+
+        if lock_fd is not None:
+            retry_until = time.monotonic() + _LOCK_PROBE_RETRY_S
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if same_host and nonce and _probe_control_socket(run_fd, directory, nonce):
+                        raise ValueError(_KEEPER_RUNNING_REFUSAL) from None
+                    if time.monotonic() >= retry_until:
+                        raise ValueError(_KEEPER_RUNNING_REFUSAL) from None
+                    await asyncio.sleep(_LOCK_PROBE_STEP_S)
+
+        companion_dirs: list[Path] = []
+        for state_name in _companion_state_names(run_data):
+            resolved_state = _resolve_companion_state_dir(
+                root_fd, root, state_name, strict_symlink=True
+            )
+            if resolved_state is not None:
+                companion_dirs.append(resolved_state)
+
+        current: Session | None = None
+        if session_store is not None:
+            current = await _load_session_for_kept_run(session_store, session_id)
+            if (
+                current is not None
+                and current.status not in _ENDED
+                and (run_instance_id is None or current.instance_id == run_instance_id)
+            ):
+                raise ValueError(
+                    f"Session {session_id!r} is still {current.status.value}; use "
+                    "rejoin_external_agent_run or recover_external_agent_run instead of "
+                    "dropping its kept run."
+                )
+
+        if session_store is not None and current is not None:
+            missing_event_refusal = await _missing_terminal_event_refusal(
+                session_store,
+                current,
+                run_instance_id=run_instance_id,
+            )
+            if missing_event_refusal is not None:
+                raise ValueError(missing_event_refusal)
+
+        if task_store is not None and current is not None:
+            task_refusal = await _unsettled_task_refusal(
+                task_store,
+                session_id,
+                session=current,
+                run_instance_id=run_instance_id,
+            )
+            if task_refusal is not None:
+                raise ValueError(task_refusal)
+
+        # Delete companion state-* directories first while holding both locks so a crash
+        # mid-drop leaves the run directory visible in list_kept_runs for an idempotent retry.
+        for state_dir in companion_dirs:
+            await asyncio.to_thread(_remove_tree, state_dir)
+        with suppress(FileNotFoundError):
+            os.unlink("run.json", dir_fd=run_fd)
+        await asyncio.to_thread(_remove_tree, directory)
+        return True
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if claim is not None:
+            claim.release()
+        if run_fd is not None:
+            os.close(run_fd)
+        os.close(root_fd)

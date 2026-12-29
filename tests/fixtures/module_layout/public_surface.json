@@ -2889,6 +2889,11 @@
           "runner_agent_launch",
           "runner_port_forward"
         ],
+        "cayu.external_agents.kept_runs": [
+          "KeptRunInfo",
+          "drop_kept_run",
+          "list_kept_runs"
+        ],
         "cayu.external_agents.linux": [
           "linux_agent_launch"
         ],

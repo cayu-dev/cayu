@@ -9,8 +9,9 @@ import os
 import shlex
 import shutil
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
@@ -124,6 +125,8 @@ class RunClaim:
     def release(self) -> None:
         if self._file is not None:
             _held.discard(self._file)
+            with suppress(OSError):
+                os.ftruncate(self._file, 0)
             os.close(self._file)
             self._file = None
 
@@ -543,6 +546,7 @@ class Keep:
             "nonce": nonce,
             "host": _host(),
             "instance_id": session.instance_id,
+            "created_at": time.time(),
             "expires_at": expires_at.timestamp(),
             "deadline": context.execution_deadline.model_dump(mode="json"),
             "budget_limits": [limit.model_dump(mode="json") for limit in kept.budget_limits],

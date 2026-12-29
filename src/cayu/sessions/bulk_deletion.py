@@ -20,7 +20,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from cayu.runtime.session_closure import SessionClosureChildPolicy
 from cayu.sessions.invocation import SessionExecutionSource
@@ -68,6 +68,7 @@ class SessionBulkDeletion(BaseModel):
     has_more: bool = False
     #: The position after the last session this call examined, or ``None``.
     next_after: str | None = None
+    _deleted_external_agent: bool = PrivateAttr(default=False)
 
     @property
     def done(self) -> bool:
@@ -193,7 +194,7 @@ async def delete_sessions(
                     session_id=session.id, reason="A matching session above it was not deleted."
                 )
             )
-    return SessionBulkDeletion(
+    bulk = SessionBulkDeletion(
         deleted=tuple(deleted),
         closed=tuple(closed),
         refused=tuple(refused),
@@ -204,6 +205,12 @@ async def delete_sessions(
             else None
         ),
     )
+    bulk._deleted_external_agent = any(
+        matched[session_id].runtime_name == "external_agent"
+        for session_id in deleted
+        if session_id in matched
+    )
+    return bulk
 
 
 async def _ancestor_matches(app: CayuApp, session, query: SessionQuery) -> bool:

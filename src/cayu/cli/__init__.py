@@ -173,6 +173,12 @@ _COMMANDS: dict[str, _Command] = {
         "run_inspect",
         "Describe a booted Cayu project without running it.",
     ),
+    "kept-runs": _Command(
+        "cayu.cli.kept_runs",
+        "add_kept_runs_parser",
+        "run_kept_runs",
+        "List and drop kept coding CLI run directories.",
+    ),
     "keys": _Command(
         "cayu.cli.keys",
         "add_keys_parser",

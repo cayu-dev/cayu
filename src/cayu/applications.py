@@ -4899,6 +4899,9 @@ class CayuApp(
         Deleting a session asleep in ``sleep_until`` cancels its wake task; one
         whose owning task still runs is refused until that task is cancelled, as is
         one that waits on an external event inside a running task.
+        Deleting an external-agent session does not remove worker-local ``keep_in``
+        directories on disk; inspect and drop them with ``list_kept_runs`` /
+        ``drop_kept_run`` or ``cayu kept-runs``.
         See ``cayu guide anatomy#process-scoped-application-graph``.
         """
         await _session_wakes._require_deletable(self, session_id)
