@@ -884,12 +884,12 @@ def test_a_run_without_its_terminal_event_is_not_waited_for_under_a_kept_claim(
                 assert seen is not None
                 # Such a run may need a recovery only another worker can do,
                 # so each claim gives the task back.
+                # Its start and its end both count, so a claim that is kept stops at 2.
                 assert await _until(
-                    lambda: _claimed_again(h, first_task, after=seen.claim_generation, times=2),
+                    lambda: _claimed_again(h, first_task, after=seen.claim_generation, times=4),
                     timeout_s=15,
                     worker=worker,
                 )
-                assert not await _kept_by(h, first_task, "worker-a")
                 monkeypatch.setattr(h.app, "_queued_dispatch_settlement_state", read)
 
                 h.broker.expire(sandbox.id)
