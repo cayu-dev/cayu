@@ -14,7 +14,7 @@ from cayu import CayuApp
 from cayu.cli import main
 from cayu.cli.scaffold import project_files
 from cayu.knowledge.agent_checks import agent_knowledge_check
-from cayu.knowledge.checks import MAX_KNOWLEDGE_CHECKS_PER_USE, KnowledgeChecks
+from cayu.knowledge.checks import KnowledgeChecks
 from cayu.knowledge.records import KnowledgeEntry
 from cayu.knowledge.upkeep import (
     KNOWLEDGE_REMEMBER_PROMPT,
@@ -128,8 +128,8 @@ def test_the_guide_says_what_the_ready_made_upkeep_does(capsys) -> None:
     assert "Nothing changes for an app that adds neither." in guide
     assert "Sessions already running keep the prompt they started with" in guide
     assert "What it costs: no model run." in guide
-    assert "One result has at most 100 entries checked" in guide
-    assert MAX_KNOWLEDGE_CHECKS_PER_USE == 100
+    assert "One result has at most 100 entries checked" not in guide
+    assert "MAX_KNOWLEDGE_CHECKS_PER_USE" not in guide
     assert "longer than two seconds for a result" in guide
     assert KnowledgeChecks().deadline_seconds == 2.0
     # tests/core/test_knowledge_upkeep.py runs what these say.
@@ -280,7 +280,6 @@ def test_the_guide_shows_how_to_use_knowledge_use_notes_for_prompts(capsys) -> N
         "notes.check_state(ref) is None",
         "flags_unavailable",
         'KnowledgeChecks(unchecked="mark")',
-        "MAX_KNOWLEDGE_CHECKS_PER_USE",
         "entry.metadata",
     ):
         assert phrase in words
@@ -652,12 +651,7 @@ def test_the_guide_shows_a_scheduled_page_scan_with_reviewed_knowledge(capsys) -
             assert reports_2[terms_url].flagged == 0
 
             # Exercise cursor pagination across multiple pages of facts for one URL.
-            original_limit = namespace["MAX_KNOWLEDGE_CHECKS_PER_USE"]
-            namespace["MAX_KNOWLEDGE_CHECKS_PER_USE"] = 1
-            try:
-                paged_support = await approved_facts_for_page(app, support_url)
-            finally:
-                namespace["MAX_KNOWLEDGE_CHECKS_PER_USE"] = original_limit
+            paged_support = await approved_facts_for_page(app, support_url, page_size=1)
             assert set(paged_support) == {
                 "Support hours: 9 to 5",
                 "Support email: help@example.test",

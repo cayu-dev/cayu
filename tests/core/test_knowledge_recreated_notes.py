@@ -39,7 +39,6 @@ from tests.core.test_knowledge_retirements import _PROPOSAL, _before_publish, _d
 from cayu.knowledge import at_use
 from cayu.knowledge._flag_views import knowledge_flag_detail
 from cayu.knowledge.checks import (
-    MAX_KNOWLEDGE_CHECKS_PER_USE,
     KnowledgeChecks,
     KnowledgeCorrection,
     scoped_knowledge_reader,
@@ -188,7 +187,7 @@ async def test_a_retirement_is_not_kept_on_a_note_created_again(
     assert (await _drop(proposed)).entry.status is KnowledgeStatus.ARCHIVED
 
 
-@pytest.mark.parametrize("others", [0, MAX_KNOWLEDGE_CHECKS_PER_USE])
+@pytest.mark.parametrize("others", [0, 100])
 async def test_a_correction_of_the_old_note_does_not_stand_in_for_the_new_one(others) -> None:
     knowledge, notices = await _checked_store(), InMemoryNoticeStore()
     found = await _notes(knowledge, KnowledgeChecks([Renamed().check()]), notices)

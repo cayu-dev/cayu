@@ -25,7 +25,6 @@ from cayu.knowledge.at_use import (
     knowledge_use_notes,
 )
 from cayu.knowledge.checks import (
-    MAX_KNOWLEDGE_CHECKS_PER_USE,
     KnowledgeCheck,
     KnowledgeCheckBinding,
     KnowledgeChecks,
@@ -727,11 +726,11 @@ def test_a_store_too_slow_to_check_marks_entries_without_a_date_too(backend, tmp
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_a_result_past_the_checks_bound_leaves_the_rest_not_checked(backend, tmp_path) -> None:
+def test_a_result_of_200_revisions_checks_every_one_within_deadline(backend, tmp_path) -> None:
     async def run():
         store, notices = _stores(backend, tmp_path)
         refs = []
-        for index in range(MAX_KNOWLEDGE_CHECKS_PER_USE + 2):
+        for index in range(200):
             entry = await store.create_entry(KnowledgeEntry(id=f"e{index}", text="A fact."))
             refs.append(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision))
         app = CayuApp(enable_logging=False, knowledge_checks=KnowledgeChecks(deadline_seconds=30))
@@ -744,12 +743,12 @@ def test_a_result_past_the_checks_bound_leaves_the_rest_not_checked(backend, tmp
                 session_id="s",
                 checks=KnowledgeCheckBinding(app.knowledge_checks, notices=notices),
             )
-            return refs, notes.unchecked
+            return notes.unchecked
         finally:
             await _close(store)
 
-    refs, unchecked = asyncio.run(run())
-    assert unchecked == frozenset(refs[MAX_KNOWLEDGE_CHECKS_PER_USE:])
+    unchecked = asyncio.run(run())
+    assert unchecked == frozenset()
 
 
 # --- In an app that runs an agent -----------------------------------------------------

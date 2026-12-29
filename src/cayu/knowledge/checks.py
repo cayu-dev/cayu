@@ -275,8 +275,6 @@ DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS = 2.0
 DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS = 1.0
 #: How many revisions are checked at once.
 DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY = 8
-#: Most revisions one result checks; the rest are treated as not checked.
-MAX_KNOWLEDGE_CHECKS_PER_USE = 100
 #: Most verdicts kept per process for "already checked in this session".
 MAX_REMEMBERED_SESSION_VERDICTS = 4096
 #: Bounds on what a check is and says.
@@ -2213,6 +2211,35 @@ def _finished(release: Callable[[], None], check_id: str, task: asyncio.Task[Any
         )
 
 
+@contextlib.asynccontextmanager
+async def _take_turn(turn: asyncio.Semaphore | None, until: float) -> AsyncIterator[bool]:
+    """Take one turn from ``turn`` before ``until`` (loop time), yielding whether it was
+    taken. With no ``turn`` (``None``) yields ``True`` at once."""
+
+    if turn is None:
+        yield True
+        return
+    loop = asyncio.get_running_loop()
+    if until - loop.time() < MIN_KNOWLEDGE_CHECK_SECONDS:
+        yield False
+        return
+    acquired = False
+    try:
+        try:
+            async with asyncio.timeout_at(until - MIN_KNOWLEDGE_CHECK_SECONDS):
+                await turn.acquire()
+                acquired = True
+        except TimeoutError:
+            pass
+        if acquired and until - loop.time() < MIN_KNOWLEDGE_CHECK_SECONDS:
+            turn.release()
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            turn.release()
+
+
 async def _run_group(
     checks: KnowledgeChecks,
     group: Sequence[KnowledgeCheck],
@@ -2229,9 +2256,9 @@ async def _run_group(
     can't tell without having run. Each is can't tell, logged, when it fails, times out,
     returns something else or names a reason it doesn't own.
 
-    At use (``deadline`` given, loop time) it waits for the slots until the deadline.
-    Scheduled (no ``deadline``) it first takes as many of the scheduled slots, at most
-    half of all, then shared ones, waiting at most
+    At use (``deadline`` given, loop time) it waits for a turn and the slots until the
+    deadline. Scheduled (no ``deadline``) it first takes as many of the scheduled slots,
+    at most half of all, then shared ones, waiting at most
     ``SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS`` and never past ``wait_until``. Each
     check's own timeout starts when it gets its turn in the slots (at once, unless the
     group takes turns in fewer slots than checks), cut at use to what is left before
@@ -2244,7 +2271,8 @@ async def _run_group(
     result's checks started in place of the registry's ``deadline_seconds``, and its
     group takes scheduled slots first, as scheduled work does, so checks that take that
     long hold at most the scheduled share and the other checks at use find room. Such a
-    group takes none of the result's ``turns``; any other takes one.
+    group takes none of the result's ``turns`` and waits directly on the scheduled slots;
+    any other takes one from ``turns``.
     """
 
     loop = asyncio.get_running_loop()
@@ -2263,10 +2291,10 @@ async def _run_group(
     if wait_until is not None:
         until = min(until, wait_until)
     size = checks._group_slots(len(group), share)
-    turn = turns if turns is not None and (scheduled or not share) else contextlib.nullcontext()
+    turn = turns if scheduled or not share else None
     names = ", ".join(repr(check.id) for check in group)
-    async with turn:
-        got = await _take_slots(checks, share, until, size)
+    async with _take_turn(turn, until) as took:
+        got = await _take_slots(checks, share, until, size) if took else False
         left = None if deadline is None else deadline - loop.time()
         if got and left is not None and left < MIN_KNOWLEDGE_CHECK_SECONDS:
             _give_slots(checks, share, size)
@@ -2542,10 +2570,10 @@ async def _run_checks(
     that many of them wait on the shared slots at once. ``reader`` is what the caller
     reads and records through, which says which runs are the same work.
 
-    At use, a group with a check with its own ``at_use_wait_seconds`` takes no turn: the
-    scheduled slots bound how many of those run, and their waiters hold nothing, so they
-    never use up the turns the result's other checks need. Their number is bounded by the
-    revisions one result checks (``MAX_KNOWLEDGE_CHECKS_PER_USE``) times such checks."""
+    At use, a group with a check with its own ``at_use_wait_seconds`` takes no turn and
+    waits directly on the scheduled slots: the scheduled slots bound how many run and wake
+    only eligible waiters up to the free slots, so slow rechecks neither use up the turns
+    plain checks need nor head-of-line block smaller groups."""
 
     groups = _groups(checks, to_run)
     found = await asyncio.gather(
@@ -4489,8 +4517,6 @@ async def check_knowledge_at_use(
         return result
     loop = asyncio.get_running_loop()
     now = checks.now()
-    checked, beyond = wanted[:MAX_KNOWLEDGE_CHECKS_PER_USE], wanted[MAX_KNOWLEDGE_CHECKS_PER_USE:]
-    result.unchecked.update(beyond)
     existing: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None
     if binding.notices is not None:
         try:
@@ -4511,7 +4537,6 @@ async def check_knowledge_at_use(
     if not binding.active:
         # No check runs at use (``at_use=False``); what the checks recorded, the flags
         # just read, is still shown.
-        result.unchecked.clear()
         return result
     deadline = loop.time() + checks.deadline_seconds
     # Store calls go a few at a time; the checks are bounded across the whole process by
@@ -4564,7 +4589,7 @@ async def check_knowledge_at_use(
             ),
         ]
     )
-    tasks = {asyncio.ensure_future(one(ref)): ref for ref in checked}
+    tasks = {asyncio.ensure_future(one(ref)): ref for ref in wanted}
     try:
         done, pending = await asyncio.wait(tasks, timeout=max(0.0, until - loop.time()))
     except asyncio.CancelledError:
@@ -5238,7 +5263,6 @@ __all__ = [
     "DEFAULT_RECHECK_FLOOR",
     "DEFAULT_UNWATCHED_FLOOR",
     "EVERY_USE",
-    "MAX_KNOWLEDGE_CHECKS_PER_USE",
     "MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS",
     "MAX_REMEMBERED_SESSION_VERDICTS",
     "MIN_KNOWLEDGE_CHECK_SECONDS",

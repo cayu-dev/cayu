@@ -110,8 +110,7 @@ If those reads take longer than two seconds for a result
 marked "Not checked", those without a date too. Entries are read side by side, eight reads
 at a time, so on a slow store that can be every entry in the result, not only the last ones.
 For example, with 100 entries shown, a store that took 0.05 seconds per read left a few not
-checked, and one that took 0.1 seconds left all 100. One result has at most 100 entries
-checked; any beyond that are marked "Not checked" as well.
+checked, and one that took 0.1 seconds left all 100.
 
 To see how often entries record a basis and a date, count them:
 
@@ -708,7 +707,6 @@ revision.
 from cayu import Message, RunRequest, run_to_completion
 from cayu.knowledge.at_use import knowledge_use_notes
 from cayu.knowledge.checks import (
-    MAX_KNOWLEDGE_CHECKS_PER_USE,
     KnowledgeCheckBinding,
     scoped_knowledge_reader,
 )
@@ -716,7 +714,7 @@ from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 
 
-async def approved_facts_for_page(app, url: str) -> list[str]:
+async def approved_facts_for_page(app, url: str, *, page_size: int | None = None) -> list[str]:
     store, scope = app.knowledge_store, app.knowledge_access_scope
     reader = scoped_knowledge_reader(store, scope)
     checks = KnowledgeCheckBinding(
@@ -726,8 +724,9 @@ async def approved_facts_for_page(app, url: str) -> list[str]:
         statuses=[KnowledgeStatus.ACTIVE],
         basis_kind="docs_page",
         basis_reference=url,
-        limit=MAX_KNOWLEDGE_CHECKS_PER_USE,
     )
+    if page_size is not None:
+        query = query.model_copy(update={"limit": page_size})
     approved: list[str] = []
     seen: set[str] = set()
     while True:
@@ -1023,7 +1022,6 @@ name what couldn't be checked:
 from cayu import Message, RunRequest, run_to_completion
 from cayu.knowledge.at_use import knowledge_use_notes
 from cayu.knowledge.checks import (
-    MAX_KNOWLEDGE_CHECKS_PER_USE,
     KnowledgeCheckBinding,
     scoped_knowledge_reader,
 )
@@ -1035,7 +1033,7 @@ from cayu.tasks import complete_managed_task, fail_managed_task
 async def handle_order_check(app, task, worker_id):
     store, scope = app.knowledge_store, app.knowledge_access_scope
     page = await store.list_entries(
-        KnowledgeListQuery(statuses=[KnowledgeStatus.ACTIVE], limit=MAX_KNOWLEDGE_CHECKS_PER_USE),
+        KnowledgeListQuery(statuses=[KnowledgeStatus.ACTIVE], limit=100),
         access_scope=scope,
     )
     entries = [item.entry for item in page.entries]
@@ -1076,8 +1074,8 @@ async def handle_order_check(app, task, worker_id):
     )
 ```
 
-One call checks at most `MAX_KNOWLEDGE_CHECKS_PER_USE` revisions (100) and marks the rest
-as not checked, so pass more than that in several calls. The notes carry only flags and
+One call checks every revision passed within the registry's deadline; pass a large list a
+page at a time when it won't fit in one deadline. The notes carry only flags and
 check state: anything else your application keeps on an entry, such as a reviewer's remark
 in `entry.metadata`, is yours to add when you format the prompt.
 

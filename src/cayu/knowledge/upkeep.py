@@ -81,7 +81,7 @@ def knowledge_upkeep(app: CayuApp) -> None:
     a lookup in the notice store and the flag's write. Entries whose reads don't finish
     within the registry's deadline (two seconds unless you set another) are marked "Not
     checked", whether or not they have a date; on a slow store that can be every entry
-    shown. So are the entries past the first 100 in one result.
+    shown.
 
     Only entries that record a date can be flagged, so also add
     :data:`KNOWLEDGE_UPKEEP_PROMPT` to the prompt of each agent that remembers things, and

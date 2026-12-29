@@ -28,7 +28,6 @@ from cayu.knowledge.at_use import (
     knowledge_use_notes,
 )
 from cayu.knowledge.checks import (
-    MAX_KNOWLEDGE_CHECKS_PER_USE,
     KnowledgeBasisRefresh,
     KnowledgeCheck,
     KnowledgeCheckBinding,
@@ -1006,10 +1005,7 @@ async def test_a_waiting_correction_past_the_bound_leaves_a_published_one_in_pla
     # Only the waiting one has an open flag; the published one's is settled.
     flags = await list_knowledge_flags(env.notices, statuses=("open", "resolved"))
     assert {flag.ref: flag.notice.status for flag in flags} == {NOTE: "resolved", later: "open"}
-    others = [
-        KnowledgeRevisionRef(entry_id=f"other-{number}", revision=1)
-        for number in range(MAX_KNOWLEDGE_CHECKS_PER_USE - 1)
-    ]
+    others = [KnowledgeRevisionRef(entry_id=f"other-{number}", revision=1) for number in range(100)]
     notes = await env.notes(_checks(wrong="propose", at_use=at_use), [*others, NOTE, later])
     assert notes.wrong[NOTE].corrected_revision == 2
     assert notes.wrong[later].correction == _NEW

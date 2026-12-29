@@ -42,6 +42,7 @@ from cayu.knowledge._flag_settlement import revise_knowledge_entry
 from cayu.knowledge.at_use import KNOWLEDGE_UNCHECKED_LINE, knowledge_use_notes
 from cayu.knowledge.checks import (
     MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS,
+    UNTIL_CHANGED,
     KnowledgeCheck,
     KnowledgeCheckBinding,
     KnowledgeChecks,
@@ -867,3 +868,195 @@ async def test_the_agent_looks_once_at_the_revision_an_edit_makes(change, confir
     edited = KnowledgeRevisionRef(entry_id=entry.id, revision=2)
     await _use(checks, knowledge, _reader(session_id="second"), edited)
     assert len(provider.requests) - before == 1
+
+
+async def test_multi_check_until_changed_group_does_not_head_of_line_block_smaller_group() -> None:
+    """With ``max_concurrency=4`` (``max_scheduled=2``), a 2-check ``UNTIL_CHANGED`` group
+    waiting for 2 scheduled slots must not block a 1-check group with a shorter
+    ``at_use_wait_seconds`` from taking the 1 free slot left by an earlier group's fast
+    check finishing."""
+
+    knowledge = InMemoryKnowledgeStore()
+    group1_entry = _entry("group-1").model_copy(update={"kind": "g1"})
+    group2_entry = _entry("group-2").model_copy(update={"kind": "g2"})
+    group3_entry = _entry("group-3").model_copy(update={"kind": "g3"})
+    for entry in (group1_entry, group2_entry, group3_entry):
+        await knowledge.create_entry(entry, access_scope=SCOPE)
+    ref1 = KnowledgeRevisionRef(entry_id=group1_entry.id, revision=1)
+    ref2 = KnowledgeRevisionRef(entry_id=group2_entry.id, revision=1)
+    ref3 = KnowledgeRevisionRef(entry_id=group3_entry.id, revision=1)
+
+    g1_slow_started = asyncio.Event()
+    g1_fast_release = asyncio.Event()
+    g1_slow_release = asyncio.Event()
+    g3_ran = asyncio.Event()
+
+    async def g1_fast(_subject: Any) -> KnowledgeCheckVerdict:
+        await g1_fast_release.wait()
+        return KnowledgeCheckVerdict.still_correct()
+
+    async def g1_slow(_subject: Any) -> KnowledgeCheckVerdict:
+        g1_slow_started.set()
+        await g1_slow_release.wait()
+        return KnowledgeCheckVerdict.still_correct()
+
+    async def g2_check(_subject: Any) -> KnowledgeCheckVerdict:
+        return KnowledgeCheckVerdict.still_correct()
+
+    async def g3_check(_subject: Any) -> KnowledgeCheckVerdict:
+        g3_ran.set()
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="g1-fast",
+                reasons=frozenset({"g1_fast"}),
+                run=g1_fast,
+                entry_kinds=frozenset({"g1"}),
+                fresh_for=UNTIL_CHANGED,
+                timeout_seconds=5.0,
+                at_use_wait_seconds=5.0,
+            ),
+            KnowledgeCheck(
+                id="g1-slow",
+                reasons=frozenset({"g1_slow"}),
+                run=g1_slow,
+                entry_kinds=frozenset({"g1"}),
+                fresh_for=UNTIL_CHANGED,
+                timeout_seconds=5.0,
+                at_use_wait_seconds=5.0,
+            ),
+            KnowledgeCheck(
+                id="g2-a",
+                reasons=frozenset({"g2_a"}),
+                run=g2_check,
+                entry_kinds=frozenset({"g2"}),
+                fresh_for=UNTIL_CHANGED,
+                timeout_seconds=5.0,
+                at_use_wait_seconds=5.0,
+            ),
+            KnowledgeCheck(
+                id="g2-b",
+                reasons=frozenset({"g2_b"}),
+                run=g2_check,
+                entry_kinds=frozenset({"g2"}),
+                fresh_for=UNTIL_CHANGED,
+                timeout_seconds=5.0,
+                at_use_wait_seconds=5.0,
+            ),
+            KnowledgeCheck(
+                id="g3-only",
+                reasons=frozenset({"g3_only"}),
+                run=g3_check,
+                entry_kinds=frozenset({"g3"}),
+                timeout_seconds=5.0,
+                at_use_wait_seconds=0.5,
+            ),
+        ],
+        max_concurrency=4,
+    )
+    assert checks._scheduled_slots.limit == 2
+
+    task = asyncio.create_task(
+        knowledge_use_notes(
+            [ref1, ref2, ref3],
+            flags=None,
+            knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+            session_id="no-hol-blocking",
+            checks=KnowledgeCheckBinding(checks),
+        )
+    )
+    await g1_slow_started.wait()
+    # Let group-2 and group-3 both queue on the scheduled slots while group-1 holds both.
+    for _ in range(10):
+        await asyncio.sleep(0.01)
+    # Release group-1's fast check so 1 scheduled slot becomes free while g1-slow holds the other.
+    g1_fast_release.set()
+    # Group-3 (needs 1 slot) must run immediately rather than waiting behind group-2 (needs 2).
+    try:
+        await asyncio.wait_for(g3_ran.wait(), timeout=1.0)
+    finally:
+        g1_slow_release.set()
+    notes = await task
+    assert notes.unchecked == frozenset()
+
+
+async def test_short_at_use_wait_seconds_leaves_slot_wait_at_its_deadline() -> None:
+    """A check whose ``at_use_wait_seconds`` expires while waiting on scheduled slots
+    leaves the wait at its own deadline and never runs once the earlier check finishes."""
+
+    knowledge = InMemoryKnowledgeStore()
+    slow_entry = _entry("slow-first").model_copy(update={"kind": "slow"})
+    short_entry = _entry("short-wait").model_copy(update={"kind": "short"})
+    after_entry = _entry("long-after").model_copy(update={"kind": "after"})
+    for entry in (slow_entry, short_entry, after_entry):
+        await knowledge.create_entry(entry, access_scope=SCOPE)
+    slow_ref = KnowledgeRevisionRef(entry_id=slow_entry.id, revision=1)
+    short_ref = KnowledgeRevisionRef(entry_id=short_entry.id, revision=1)
+    after_ref = KnowledgeRevisionRef(entry_id=after_entry.id, revision=1)
+
+    slow_started = asyncio.Event()
+    slow_release = asyncio.Event()
+    ran: list[str] = []
+
+    async def run_slow(subject: Any) -> KnowledgeCheckVerdict:
+        ran.append(subject.entry.id)
+        slow_started.set()
+        await slow_release.wait()
+        return KnowledgeCheckVerdict.still_correct()
+
+    async def run_fast(subject: Any) -> KnowledgeCheckVerdict:
+        ran.append(subject.entry.id)
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="slow-first",
+                reasons=frozenset({"slow_changed"}),
+                run=run_slow,
+                entry_kinds=frozenset({"slow"}),
+                timeout_seconds=5.0,
+                at_use_wait_seconds=5.0,
+            ),
+            KnowledgeCheck(
+                id="short-wait",
+                reasons=frozenset({"short_changed"}),
+                run=run_fast,
+                entry_kinds=frozenset({"short"}),
+                timeout_seconds=5.0,
+                at_use_wait_seconds=0.15,
+            ),
+            KnowledgeCheck(
+                id="long-after",
+                reasons=frozenset({"after_changed"}),
+                run=run_fast,
+                entry_kinds=frozenset({"after"}),
+                timeout_seconds=5.0,
+                at_use_wait_seconds=5.0,
+            ),
+        ],
+        max_concurrency=2,
+    )
+
+    task = asyncio.create_task(
+        knowledge_use_notes(
+            [slow_ref, short_ref, after_ref],
+            flags=None,
+            knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+            session_id="mixed-waits",
+            checks=KnowledgeCheckBinding(checks),
+        )
+    )
+    await slow_started.wait()
+    # Wait past short-wait's 0.15s deadline while slow-first still holds the sole turn.
+    await asyncio.sleep(0.25)
+    slow_release.set()
+    notes = await task
+
+    assert slow_ref not in notes.unchecked
+    assert after_ref not in notes.unchecked
+    assert short_ref in notes.unchecked
+    assert "short-wait" not in ran
+    assert set(ran) == {"slow-first", "long-after"}

@@ -1,9 +1,10 @@
 """What stands in for a revision at use, wherever it is in the result: a published correction,
-else one that waits for review. Only the checks themselves run on a bounded number, and a
-revision they left out counts as not checked."""
+else one that waits for review. Checks run on every revision in the result, and only
+what a deadline or failed read missed counts as not checked."""
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import inspect
 from datetime import timedelta
@@ -24,10 +25,11 @@ from tests.core.test_knowledge_direct_corrections import (
 )
 
 from cayu.knowledge import at_use as at_use_module
+from cayu.knowledge import checks as checks_module
 from cayu.knowledge._flag_settlement import revise_knowledge_entry
 from cayu.knowledge.at_use import KNOWLEDGE_UNCHECKED_LINE, knowledge_use_notes
 from cayu.knowledge.checks import (
-    MAX_KNOWLEDGE_CHECKS_PER_USE,
+    EVERY_USE,
     RECHECK_CANNOT_TELL_REASON,
     KnowledgeCheck,
     KnowledgeCheckBinding,
@@ -52,7 +54,7 @@ _KINDS = ("flagged", "corrected", "waiting", "plain")
 _BOTH = "both"
 _OTHER_CHECK, _OTHER_REASON = "function-places", "function_moved"
 _UNREVIEWED = "Refunds are computed elsewhere."
-_BOUND = MAX_KNOWLEDGE_CHECKS_PER_USE
+_BOUND = 100
 
 
 class _ByKind(Renamed):
@@ -149,13 +151,11 @@ async def _assert_said(
                 note = notes.wrong.get(ref)
                 if kind in ("flagged", "plain"):
                     assert note is None, where
-                    # Without checks at use there is nothing one could be left out of.
-                    left_out = at_use and place >= _BOUND
                     # One found wrong is never shown as if it were fine: its flag says so,
                     # or it counts as not checked.
                     flag_says_so = show_flags and unchecked == "mark"
                     unvouched = kind == "flagged" and not flag_says_so
-                    assert (ref in said) is (left_out or unvouched), where
+                    assert (ref in said) is unvouched, where
                     assert bool(notes.flags_for(ref)) is (kind == "flagged" and show_flags), where
                 else:
                     assert note is not None and ref in notes.withheld, where
@@ -461,3 +461,115 @@ async def test_only_a_use_that_waited_for_a_check_reads_all_again(kind, ask_wait
     # A verdict that stands: only a flagged entry is read again, with its correction.
     held = {**_LOOK, **_CHECKED} | ({"get_entries": 1} if kind == "flagged" else {})
     assert await use(registry) == held and ran == 1
+
+
+async def test_max_knowledge_checks_per_use_constant_is_removed() -> None:
+    assert not hasattr(checks_module, "MAX_KNOWLEDGE_CHECKS_PER_USE")
+
+
+async def test_200_revisions_unchecked_only_on_deadline_or_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With 200 revisions, every revision is checked when time and reads succeed; only
+    a failed store read or an expired deadline marks revisions as not checked."""
+
+    total = 2 * _BOUND
+    store, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    refs = [KnowledgeRevisionRef(entry_id=f"plain-{number}", revision=1) for number in range(total)]
+    for ref in refs:
+        await _keep(store, _PRIVILEGED, entry_id=ref.entry_id)
+
+    # All 200 revisions are checked within the deadline.
+    checked_ids: set[str] = set()
+
+    async def record_ok(subject: Any) -> KnowledgeCheckVerdict:
+        checked_ids.add(subject.entry.id)
+        return KnowledgeCheckVerdict.still_correct()
+
+    all_ok = KnowledgeChecks(
+        [KnowledgeCheck(id="all-ok", reasons=frozenset({"changed"}), run=record_ok)],
+        clock=lambda: _NOW,
+        deadline_seconds=60,
+    )
+    notes = await knowledge_use_notes(
+        refs,
+        flags=notices,
+        knowledge=scoped_knowledge_reader(store, _PRIVILEGED),
+        session_id=None,
+        timeout_seconds=60,
+        checks=KnowledgeCheckBinding(all_ok, notices=notices),
+    )
+    assert notes.unchecked == frozenset()
+    assert checked_ids == {ref.entry_id for ref in refs}
+
+    # A single failed store read marks only that revision unchecked.
+    broken = refs[150]
+    original_get_entry = store.get_entry
+
+    async def fail_one(entry_id: str, *args: Any, **kwargs: Any) -> Any:
+        if entry_id == broken.entry_id:
+            raise RuntimeError("store read failed")
+        return await original_get_entry(entry_id, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "get_entry", fail_one)
+        one_fail_checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="one-fail",
+                    reasons=frozenset({"changed"}),
+                    run=record_ok,
+                    fresh_for=EVERY_USE,
+                )
+            ],
+            clock=lambda: _NOW,
+            deadline_seconds=60,
+        )
+        failed_notes = await knowledge_use_notes(
+            refs,
+            flags=notices,
+            knowledge=scoped_knowledge_reader(store, _PRIVILEGED),
+            session_id="read-failure",
+            timeout_seconds=60,
+            checks=KnowledgeCheckBinding(one_fail_checks, notices=notices),
+        )
+    assert failed_notes.unchecked == frozenset({broken})
+
+    # Revisions that miss the deadline are marked unchecked; revisions that finished are not.
+    # Only 10 of 200 block while max_concurrency=16, leaving 6 slots free for the other 190.
+    hold = asyncio.Event()
+    finished: set[str] = set()
+
+    async def block_tail(subject: Any) -> KnowledgeCheckVerdict:
+        if int(subject.entry.id.removeprefix("plain-")) >= 190:
+            await hold.wait()
+        finished.add(subject.entry.id)
+        return KnowledgeCheckVerdict.still_correct()
+
+    deadline_checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="deadline-tail",
+                reasons=frozenset({"changed"}),
+                run=block_tail,
+                timeout_seconds=10.0,
+                fresh_for=EVERY_USE,
+            )
+        ],
+        clock=lambda: _NOW,
+        deadline_seconds=3.0,
+        max_concurrency=16,
+    )
+    try:
+        timed_notes = await knowledge_use_notes(
+            refs,
+            flags=notices,
+            knowledge=scoped_knowledge_reader(store, _PRIVILEGED),
+            session_id="deadline-cut",
+            timeout_seconds=60,
+            checks=KnowledgeCheckBinding(deadline_checks, notices=notices),
+        )
+    finally:
+        hold.set()
+    assert finished == {ref.entry_id for ref in refs[:190]}
+    assert timed_notes.unchecked == frozenset(refs[190:])

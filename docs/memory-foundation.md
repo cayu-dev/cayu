@@ -2410,16 +2410,15 @@ The flags already on the revisions are read first, within the flag lookup's own 
 (`DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS`), so flags are as reliable as without checks;
 then the model waits for the verdicts, each check bounded by `check_timeout_seconds`
 (1 s) and the whole result by `deadline_seconds` (2 s). Revisions not settled by the
-deadline count as can't tell, and a slow store is cut off rather than waited for. At most
-100 revisions are checked per result. A tool given its own flag store, other than the
+deadline count as can't tell, and a slow store is cut off rather than waited for. A tool given its own flag store, other than the
 application's, reads it once, alongside the checks.
 
 What is shown is decided once the checks are done, from the flags, the current entries and
 the corrections proposed for them as they are then. A result that waited for a check (or ran
 out of time) reads the flags once more, then every entry with one `get_entries`. One that
 waited for none (nothing to check, or verdicts that still stand) uses what the checks read,
-and reads together only the flagged entries and their corrections, and any entry past the
-100. The shipped valid-until check reads nothing but the entry, so nothing waits for it. With
+and reads together only the flagged entries and their corrections, and any entry the checks
+didn't read. The shipped valid-until check reads nothing but the entry, so nothing waits for it. With
 `ask_wait`, a revision left unjudged, or a question already open, counts as a wait too.
 All this has the flag lookup's
 deadline once more, so one result waits at most twice that deadline plus the check deadline
@@ -2652,9 +2651,9 @@ The scheduled pass passes over entries exempt on a schedule as it lists them: th
 count against `max_entries`, so they never take the place of an entry a check judges, and
 they aren't covered, so their flags stay as they are. Reading past them is bounded by the
 pass deadline, which then leaves the scan incomplete. The change trigger reports them as
-`skipped`. At use, a revision past the 100 checked per result, or one whose entry wasn't
-read by the deadline, counts as not checked before its exemption is known.
-Which corrections stand in at use has no such number: the current entries and the
+`skipped`. At use, a revision whose entry wasn't read by the deadline counts as not checked
+before its exemption is known.
+Which corrections stand in at use has no per-result count limit: the current entries and the
 corrections are read with one `KnowledgeStore.get_entries`. A store of your own that doesn't
 override it is read one entry at a time.
 
@@ -3294,11 +3293,12 @@ so keep the wait under it.
 
 Slots. A check with its own wait at use takes its slot from the scheduled share (half the
 registry's `max_concurrency`) first, as scheduled work does, then a shared one, and it
-takes none of the result's own turns (the per-result bound on checks waiting for or
+takes none of the result's own turns (the per-result bound on plain checks waiting for or
 holding a slot), so agent rechecks hold neither the slots nor the turns plain checks at
-use need. When that share is full, a recheck waits for a slot only within its own wait,
-holding nothing, and is then can't tell, unstarted. How many wait is bounded by the
-revisions one result checks (`MAX_KNOWLEDGE_CHECKS_PER_USE`).
+use need. When that share is full, a recheck waits directly on the scheduled slots only
+within its own wait, holding nothing, and is then can't tell, unstarted; releasing slots
+wakes only eligible waiters up to the free slots on each waiting event loop rather than
+waking every waiter.
 
 Many readers of one revision. Callers in one process that would start the same run at
 once wait for one. "The same run" is everything the run is given and runs with: the agent,

@@ -1567,6 +1567,209 @@ def test_the_slot_counter_holds_its_bound_across_loops() -> None:
     assert asyncio.run(after_close()) is False
 
 
+def test_check_slots_wakes_only_eligible_waiters_in_o1(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cayu.knowledge import _check_slots as slots_module
+    from cayu.knowledge._check_slots import CheckSlots
+
+    async def run() -> None:
+        slots = CheckSlots(limit=2)
+        assert slots.try_acquire(2) is True
+
+        # Enqueue 100 waiters needing 2 slots and 100 waiters needing 1 slot.
+        waiters_2 = [asyncio.create_task(slots.acquire(5.0, count=2)) for _ in range(100)]
+        waiters_1 = [asyncio.create_task(slots.acquire(5.0, count=1)) for _ in range(100)]
+        while slots.waiting < 200:
+            await asyncio.sleep(0.005)
+
+        loop = asyncio.get_running_loop()
+        woken_calls = 0
+        original_call = loop.call_soon_threadsafe
+
+        def count_wakes(callback, *args, **kwargs):
+            nonlocal woken_calls
+            if callback is slots_module._notify:
+                woken_calls += 1
+            return original_call(callback, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(loop, "call_soon_threadsafe", count_wakes)
+                # Releasing 1 slot (free=1) must wake only 1 count=1 waiter, never count=2 or all 200.
+                slots.release(1)
+                assert woken_calls == 1
+                # Let that 1 waiter acquire its slot and confirm it is from waiters_1.
+                done, _ = await asyncio.wait(
+                    waiters_1, return_when=asyncio.FIRST_COMPLETED, timeout=1.0
+                )
+                assert len(done) == 1 and next(iter(done)).result() is True
+                assert all(not task.done() for task in waiters_2)
+
+                # Release both slots (free=2): must wake at most 2 waiters (here 1 count=2 waiter).
+                woken_calls = 0
+                slots.release(2)
+                assert woken_calls <= 2
+                done2, _ = await asyncio.wait(
+                    waiters_2, return_when=asyncio.FIRST_COMPLETED, timeout=1.0
+                )
+                assert len(done2) == 1 and next(iter(done2)).result() is True
+                slots.release(2)
+        finally:
+            slots.close()
+            await asyncio.gather(*waiters_2, *waiters_1)
+        assert slots.held == 0 and slots.waiting == 0
+
+    asyncio.run(run())
+
+
+def test_check_slots_cascades_wakeup_on_cancel_closed_loop_and_stolen_slot() -> None:
+    from cayu.knowledge._check_slots import CheckSlots
+
+    async def run() -> None:
+        # 1. Cancelled woken waiter cascades its wakeup to the next waiter.
+        slots = CheckSlots(limit=1)
+        assert slots.try_acquire(1) is True
+        first = asyncio.create_task(slots.acquire(5.0, count=1))
+        second = asyncio.create_task(slots.acquire(5.0, count=1))
+        while slots.waiting < 2:
+            await asyncio.sleep(0.005)
+        # Release pops `first` and schedules `_notify`; cancelling `first` before it runs
+        # must still wake `second`.
+        slots.release(1)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await asyncio.wait_for(second, timeout=1.0) is True
+        slots.release(1)
+        assert slots.held == 0 and slots.waiting == 0
+
+        # 2. A woken count=2 waiter that finds only 1 slot free re-enqueues and cascades
+        #    to a waiting count=1 waiter instead of stranding the free slot.
+        slots3 = CheckSlots(limit=2)
+        assert slots3.try_acquire(2) is True
+        big = asyncio.create_task(slots3.acquire(5.0, count=2))
+        while slots3.waiting < 1:
+            await asyncio.sleep(0.005)
+        small = asyncio.create_task(slots3.acquire(5.0, count=1))
+        while slots3.waiting < 2:
+            await asyncio.sleep(0.005)
+        # Release 2 slots (wakes `big` first because it arrived first), then steal 1 slot
+        # before `big` resumes: `big` cannot take 2 slots and must cascade to `small`.
+        slots3.release(2)
+        assert slots3.try_acquire(1) is True
+        assert await asyncio.wait_for(small, timeout=1.0) is True
+        assert not big.done()
+        slots3.release(2)
+        assert await asyncio.wait_for(big, timeout=1.0) is True
+        slots3.release(2)
+        assert slots3.held == 0 and slots3.waiting == 0
+
+    asyncio.run(run())
+
+    # 3. Closed event loop on earlier waiters is dropped and never blocks a live loop.
+    slots2 = CheckSlots(limit=1)
+    assert slots2.try_acquire(1) is True
+    dead_loop = asyncio.new_event_loop()
+
+    dead_tasks: list[asyncio.Task[bool]] = []
+
+    async def queue_dead() -> None:
+        dead_tasks.append(dead_loop.create_task(slots2.acquire(5.0, count=1)))
+        dead_tasks.append(dead_loop.create_task(slots2.acquire(5.0, count=1)))
+        while slots2.waiting < 2:
+            await asyncio.sleep(0)
+
+    dead_loop.run_until_complete(queue_dead())
+    dead_loop.close()
+    assert len(dead_tasks) == 2
+
+    async def run_with_live() -> None:
+        live = asyncio.create_task(slots2.acquire(5.0, count=1))
+        while slots2.waiting < 3:
+            await asyncio.sleep(0.005)
+        slots2.release(1)
+        assert await asyncio.wait_for(live, timeout=1.0) is True
+        slots2.release(1)
+
+    asyncio.run(run_with_live())
+    assert slots2.held == 0 and slots2.waiting == 0
+
+
+def test_check_slots_stalled_loop_does_not_strand_waiter_on_another_loop() -> None:
+    """An event loop that stops running callbacks (without being closed) must never
+    consume the only wakeup and strand eligible waiters on another live loop."""
+    from cayu.knowledge._check_slots import CheckSlots
+
+    def queue_on_stalled_loop(
+        slots: CheckSlots, count: int
+    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Task[bool]]:
+        stalled_loop = asyncio.new_event_loop()
+
+        async def start() -> asyncio.Task[bool]:
+            task = asyncio.create_task(slots.acquire(5.0, count=count))
+            before = slots.waiting
+            while slots.waiting == before:
+                await asyncio.sleep(0)
+            return task
+
+        task = stalled_loop.run_until_complete(start())
+        assert not stalled_loop.is_closed()
+        return stalled_loop, task
+
+    def drain_and_close(loop: asyncio.AbstractEventLoop, task: asyncio.Task[bool]) -> None:
+        async def finish() -> None:
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        try:
+            loop.run_until_complete(finish())
+        finally:
+            loop.close()
+
+    # 1. Single slot: waiter on stalled loop A queues before waiter on live loop B.
+    slots = CheckSlots(limit=1)
+    assert slots.try_acquire(1) is True
+    stalled_a, task_a = queue_on_stalled_loop(slots, count=1)
+    try:
+
+        async def run_live() -> None:
+            live_b = asyncio.create_task(slots.acquire(1.0, count=1))
+            while slots.waiting < 2:
+                await asyncio.sleep(0.005)
+            # Releasing the slot must wake loop B even though loop A is stalled (unclosed).
+            slots.release(1)
+            assert await asyncio.wait_for(live_b, timeout=0.5) is True
+            slots.release(1)
+
+        asyncio.run(run_live())
+    finally:
+        drain_and_close(stalled_a, task_a)
+    assert slots.held == 0 and slots.waiting == 0
+
+    # 2. Mixed count=1 and count=2 across stalled loop A and live loop B: both free slots
+    #    are usable by loop B even when loop A queued count=2 first and stalled.
+    slots2 = CheckSlots(limit=2)
+    assert slots2.try_acquire(2) is True
+    stalled_2, task_2 = queue_on_stalled_loop(slots2, count=2)
+    try:
+
+        async def run_live_mixed() -> None:
+            live_1a = asyncio.create_task(slots2.acquire(1.0, count=1))
+            live_1b = asyncio.create_task(slots2.acquire(1.0, count=1))
+            while slots2.waiting < 3:
+                await asyncio.sleep(0.005)
+            slots2.release(2)
+            got_a, got_b = await asyncio.wait_for(asyncio.gather(live_1a, live_1b), timeout=0.5)
+            assert got_a is True and got_b is True
+            slots2.release(2)
+
+        asyncio.run(run_live_mixed())
+    finally:
+        drain_and_close(stalled_2, task_2)
+    assert slots2.held == 0 and slots2.waiting == 0
+
+
 def test_timeouts_below_the_floor_are_refused() -> None:
     from cayu.knowledge.checks import MIN_KNOWLEDGE_CHECK_SECONDS
 
