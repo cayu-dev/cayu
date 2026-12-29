@@ -734,10 +734,11 @@ def _check_selected_plan_source(
         )
         drift("preset", "build_coding_app", observed_factory, "app.py")
     elif plan.preset in ("agent", "b2b"):
-        observed_factory = (
-            "register_agents" if _source_contains_name(app_path, "register_agents") else None
-        )
-        drift("preset", "register_agents", observed_factory, "app.py")
+        if cayu.get("model_agents") is not False:
+            observed_factory = (
+                "register_agents" if _source_contains_name(app_path, "register_agents") else None
+            )
+            drift("preset", "register_agents", observed_factory, "app.py")
         hosted = _source_contains_name(app_path, "host_remembered_approvals")
         drift(
             REMEMBERED_APPROVALS,

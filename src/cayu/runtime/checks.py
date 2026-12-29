@@ -165,6 +165,7 @@ def check_manifest(
     project_control_plane: ProjectControlPlaneCheckEvidence | None = None,
     tags: frozenset[str] | None = None,
     deploy_only: bool = False,
+    model_agents: bool = True,
 ) -> ProjectCheckReport:
     """Run deterministic, side-effect-free checks over an application manifest."""
 
@@ -175,6 +176,8 @@ def check_manifest(
         and type(project_control_plane) is not ProjectControlPlaneCheckEvidence
     ):
         raise TypeError("project_control_plane must be ProjectControlPlaneCheckEvidence or None.")
+    if type(model_agents) is not bool:
+        raise TypeError("model_agents must be a bool.")
     requested_tags = frozenset() if tags is None else frozenset(tags)
     unknown = requested_tags - AVAILABLE_CHECK_TAGS
     if unknown:
@@ -197,7 +200,7 @@ def check_manifest(
     ]
     if service_manifest is not None:
         diagnostics.extend(_check_public_service(service_manifest, deploy=deploy_only))
-    if not manifest.agents:
+    if model_agents and not manifest.agents:
         diagnostics.append(
             ProjectDiagnostic(
                 code="APP_NO_AGENTS",
@@ -205,7 +208,11 @@ def check_manifest(
                 subject="application",
                 path="agents",
                 message="The application does not register an agent.",
-                hint="Register at least one AgentSpec with CayuApp.register_agent().",
+                hint=(
+                    "Register at least one AgentSpec with CayuApp.register_agent(), or set "
+                    "[tool.cayu].model_agents = false in pyproject.toml when nothing in the "
+                    "application calls a model."
+                ),
                 tags=("authoring", "configuration"),
                 documentation_anchor="cayu guide diagnostics#app-no-agents",
                 verification_command="cayu check --json",
@@ -269,12 +276,18 @@ def check_manifest(
                     verification_command="cayu check --fail-on warning --json",
                 )
             )
-        if agent.provider_resolution == "missing":
+        if agent.provider_resolution == "missing" and (
+            model_agents or agent.configured_provider is not None
+        ):
             provider_name = agent.configured_provider or "<default>"
             hint = (
                 f"Register provider '{provider_name}' or change {agent.name}.provider_name."
                 if agent.configured_provider is not None
-                else "Register a default provider or configure this agent's provider_name."
+                else (
+                    "Register a default provider or configure this agent's provider_name, "
+                    "or set [tool.cayu].model_agents = false in pyproject.toml when nothing "
+                    "in the application calls a model."
+                )
             )
             diagnostics.append(
                 ProjectDiagnostic(

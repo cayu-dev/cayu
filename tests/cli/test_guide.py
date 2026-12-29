@@ -257,7 +257,15 @@ def test_guide_accepts_emitted_section_anchors(capsys) -> None:
 
     assert section.startswith("## app-no-agents")
     assert "APP_NO_AGENTS" in section
+    assert "model_agents" in section
     assert "agent-provider-not-found" not in section
+
+    assert main(["guide", "diagnostics#agent-provider-not-found"]) == 0
+    provider_section = capsys.readouterr().out
+
+    assert provider_section.startswith("## agent-provider-not-found")
+    assert "AGENT_PROVIDER_NOT_FOUND" in provider_section
+    assert "model_agents" in provider_section
 
 
 def test_package_shipped_authoring_and_diagnostic_guides_are_discoverable(capsys) -> None:

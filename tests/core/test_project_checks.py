@@ -1466,3 +1466,55 @@ def test_an_approval_floor_a_preauthorization_can_lift_does_not_count() -> None:
         ),
     )
     assert _untainted(outer) == []
+
+
+def test_check_manifest_model_agents_false_accepts_applications_without_model_providers() -> None:
+    empty_app = CayuApp(enable_logging=False)
+    default_report = check_manifest(empty_app.describe())
+    assert [item.code for item in default_report.diagnostics] == ["APP_NO_AGENTS"]
+    assert default_report.diagnostics[0].hint is not None
+    assert "model_agents" in default_report.diagnostics[0].hint
+
+    assert check_manifest(empty_app.describe(), model_agents=False).diagnostics == ()
+
+    proposal_app = CayuApp(enable_logging=False)
+    proposal_app.register_agent(
+        AgentSpec(name="dispatcher", model="none", system_prompt="x"),
+        proposal_tools=[_ExternalTool()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["send"]),
+    )
+    proposal_default = check_manifest(proposal_app.describe())
+    provider_finding = next(
+        item for item in proposal_default.diagnostics if item.code == "AGENT_PROVIDER_NOT_FOUND"
+    )
+    assert provider_finding.hint is not None
+    assert "model_agents" in provider_finding.hint
+
+    proposal_disabled = check_manifest(proposal_app.describe(), model_agents=False)
+    assert "AGENT_PROVIDER_NOT_FOUND" not in {item.code for item in proposal_disabled.diagnostics}
+
+    unguarded_app = CayuApp(enable_logging=False)
+    unguarded_app.register_agent(
+        AgentSpec(name="dispatcher", model="none", system_prompt="x"),
+        proposal_tools=[_ExternalTool()],
+    )
+    unguarded_codes = {
+        item.code
+        for item in check_manifest(unguarded_app.describe(), model_agents=False).diagnostics
+    }
+    assert "AGENT_PROVIDER_NOT_FOUND" not in unguarded_codes
+    assert "EXTERNAL_TOOL_UNGUARDED" in unguarded_codes
+
+    named_provider_app = CayuApp(enable_logging=False)
+    named_provider_app.register_agent(
+        AgentSpec(name="caller", model="gpt-5", provider_name="unregistered", system_prompt="x"),
+    )
+    named_report = check_manifest(named_provider_app.describe(), model_agents=False)
+    assert [item.code for item in named_report.diagnostics] == ["AGENT_PROVIDER_NOT_FOUND"]
+    assert named_report.diagnostics[0].parameters == {
+        "agent": "caller",
+        "provider": "unregistered",
+    }
+
+    with pytest.raises(TypeError, match="model_agents must be a bool"):
+        check_manifest(empty_app.describe(), model_agents="false")  # type: ignore[arg-type]

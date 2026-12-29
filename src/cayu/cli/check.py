@@ -14,6 +14,7 @@ from cayu.cli.project import (
     build_project_app,
     build_project_service,
     project_context,
+    project_model_agents,
     resolve_project,
 )
 
@@ -405,6 +406,7 @@ def check_project(
     from cayu.runtime.checks import DiagnosticSeverity, ProjectControlPlaneCheckEvidence
     from cayu.runtime.public_authority import _AliasStoreKeyringRequired
 
+    model_agents = project_model_agents(project.root)
     source_errors = False
     try:
         all_source_diagnostics = check_declared_scaffold_source(
@@ -492,6 +494,7 @@ def check_project(
                 entry_targets=project.factory_targets,
                 tags=tags,
                 deploy_only=deploy_only,
+                model_agents=model_agents,
             )
             if deploy_only:
                 from cayu.cli._artifact_store_check import local_artifact_store_findings
@@ -560,6 +563,7 @@ def build_project_check_report(
     entry_targets: tuple[str, ...] = (),
     tags: frozenset[str] = frozenset(),
     deploy_only: bool = False,
+    model_agents: bool | None = None,
 ) -> ProjectCheckReport:
     """Build the exact structured check report shared by check and doctor.
 
@@ -570,12 +574,16 @@ def build_project_check_report(
     from cayu.cli.scaffold_check import check_declared_scaffold
     from cayu.runtime.checks import check_manifest
 
+    effective_model_agents = (
+        project_model_agents(project_root) if model_agents is None else model_agents
+    )
     report = check_manifest(
         manifest,
         service_manifest=service_manifest,
         project_control_plane=project_control_plane,
         tags=tags,
         deploy_only=deploy_only,
+        model_agents=effective_model_agents,
     )
     scaffold_diagnostics = check_declared_scaffold(
         project_root,

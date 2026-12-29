@@ -51,7 +51,9 @@ def test_check_prints_the_readable_report_by_default(
 
     assert capsys.readouterr().out.startswith(
         "ERROR APP_NO_AGENTS agents: The application does not register an agent.\n"
-        "  Fix: Register at least one AgentSpec with CayuApp.register_agent().\n"
+        "  Fix: Register at least one AgentSpec with CayuApp.register_agent(), or set "
+        "[tool.cayu].model_agents = false in pyproject.toml when nothing in the "
+        "application calls a model.\n"
     )
 
 
@@ -554,3 +556,325 @@ def test_check_distinguishes_factory_failure_from_findings(
     readable = capsys.readouterr()
     assert readable.out == ""
     assert "error: Application factory failed (RuntimeError): boot exploded" in readable.err
+
+
+def test_check_model_agents_false_accepts_task_only_application(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    base_pyproject = (
+        '[project]\nname = "task-only-app"\n\n'
+        '[tool.cayu]\nfactory = "task_only_app:build_app"\n'
+        "{model_agents}"
+        '\n[tool.cayu.session_store]\nbackend = "sqlite"\npath = "data/cayu.db"\n'
+        '\n[tool.cayu.workers]\nmain = "task_only_app:run_worker"\n'
+    )
+    (tmp_path / "task_only_app.py").write_text(
+        """from cayu import CayuApp
+from cayu.sessions import InMemorySessionStore
+from cayu.tasks import InMemoryTaskStore, TaskQuery, TaskTypeSpec, complete_managed_task, run_task_worker
+
+
+async def _handle(app, task, worker_id):
+    await complete_managed_task(app.task_store, task, worker_id, {"ok": True})
+
+
+async def run_worker(app, stop):
+    await run_task_worker(
+        app,
+        app.task_store,
+        _handle,
+        worker_id="worker-1",
+        query=TaskQuery(type="sum"),
+        stop=stop,
+    )
+
+
+def build_app():
+    app = CayuApp(
+        session_store=InMemorySessionStore(),
+        task_store=InMemoryTaskStore(),
+        enable_logging=False,
+    )
+    app.register_task_type(
+        TaskTypeSpec(
+            name="sum",
+            input_schema={
+                "type": "object",
+                "properties": {"n": {"type": "array", "items": {"type": "integer"}}},
+                "required": ["n"],
+                "additionalProperties": False,
+            },
+        )
+    )
+    return app
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("task_only_app", None)
+
+    pyproject.write_text(base_pyproject.format(model_agents=""), encoding="utf-8")
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    without_key = json.loads(capsys.readouterr().out)
+    assert [item["code"] for item in without_key["diagnostics"]] == ["APP_NO_AGENTS"]
+    assert "model_agents" in without_key["diagnostics"][0]["hint"]
+
+    pyproject.write_text(
+        base_pyproject.format(model_agents="model_agents = true\n"),
+        encoding="utf-8",
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    with_true = json.loads(capsys.readouterr().out)
+    assert [item["code"] for item in with_true["diagnostics"]] == ["APP_NO_AGENTS"]
+
+    pyproject.write_text(
+        base_pyproject.format(model_agents="model_agents = false\n"),
+        encoding="utf-8",
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    with_key = json.loads(capsys.readouterr().out)
+    assert with_key["diagnostics"] == []
+
+
+def test_check_model_agents_false_accepts_proposal_only_agent_and_rejects_named_missing_provider(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    base_pyproject = (
+        '[project]\nname = "proposal-only-app"\n\n'
+        '[tool.cayu]\nfactory = "proposal_only_app:build_app"\n'
+        "{model_agents}"
+        '\n[tool.cayu.session_store]\nbackend = "sqlite"\npath = "data/cayu.db"\n'
+    )
+    (tmp_path / "proposal_only_app.py").write_text(
+        """from cayu import AgentSpec, CayuApp, Tool, ToolEffect, ToolResult, ToolSpec
+from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.sessions import InMemorySessionStore
+from cayu.tools import AlwaysRequireApprovalToolPolicy
+
+
+class PayTool(Tool):
+    spec = ToolSpec(
+        name="pay",
+        description="Submit a payment.",
+        effect=ToolEffect.EXTERNAL,
+        input_schema={
+            "type": "object",
+            "properties": {"amount": {"type": "integer"}},
+            "required": ["amount"],
+            "additionalProperties": False,
+        },
+        max_terminal_payload_bytes=1024,
+        execution_profile_identity=ExecutionProfileBehaviorIdentity(
+            name="example.pay",
+            behavior_version="1",
+            implementation_version="1",
+        ),
+    )
+
+    async def run(self, ctx, args):
+        return ToolResult(content="paid")
+
+
+def build_app():
+    app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="dispatcher", model="none", system_prompt="x"),
+        proposal_tools=[PayTool()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["pay"]),
+    )
+    return app
+
+
+def build_named_provider_app():
+    app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="dispatcher", model="gpt-5", provider_name="missing", system_prompt="x"),
+        proposal_tools=[PayTool()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["pay"]),
+    )
+    return app
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("proposal_only_app", None)
+
+    pyproject.write_text(base_pyproject.format(model_agents=""), encoding="utf-8")
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    without_key = json.loads(capsys.readouterr().out)
+    assert [item["code"] for item in without_key["diagnostics"]] == ["AGENT_PROVIDER_NOT_FOUND"]
+    assert "model_agents" in without_key["diagnostics"][0]["hint"]
+
+    pyproject.write_text(
+        base_pyproject.format(model_agents="model_agents = true\n"),
+        encoding="utf-8",
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    with_true = json.loads(capsys.readouterr().out)
+    assert [item["code"] for item in with_true["diagnostics"]] == ["AGENT_PROVIDER_NOT_FOUND"]
+
+    pyproject.write_text(
+        base_pyproject.format(model_agents="model_agents = false\n"),
+        encoding="utf-8",
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    with_key = json.loads(capsys.readouterr().out)
+    assert with_key["diagnostics"] == []
+
+    # An agent that explicitly names an unregistered provider is still an error.
+    assert main(["check", "proposal_only_app:build_named_provider_app", "--json"]) == 1
+    named_provider = json.loads(capsys.readouterr().out)
+    assert [item["code"] for item in named_provider["diagnostics"]] == ["AGENT_PROVIDER_NOT_FOUND"]
+    assert named_provider["diagnostics"][0]["parameters"] == {
+        "agent": "dispatcher",
+        "provider": "missing",
+    }
+
+
+def _strip_register_agents(app_py: Path) -> None:
+    source = app_py.read_text(encoding="utf-8")
+    source = source.replace("from agents.registration import register_agents\n", "")
+    call_block = "        register_agents(\n            app,\n            provider_override=provider,\n        )\n"
+    assert call_block in source
+    app_py.write_text(source.replace(call_block, ""), encoding="utf-8")
+
+
+def test_check_model_agents_false_accepts_scaffolded_project_without_register_agents(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    assert (
+        main(
+            [
+                "new",
+                "taskapp",
+                "--dir",
+                str(tmp_path),
+                "--without",
+                "artifacts,evals,human-input,knowledge,memory,web-app,approvals",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    project = tmp_path / "taskapp"
+    _strip_register_agents(project / "app.py")
+    monkeypatch.chdir(project)
+
+    assert main(["check", "--fail-on", "warning", "--json"]) == 1
+    without_key = json.loads(capsys.readouterr().out)
+    assert sorted(item["code"] for item in without_key["diagnostics"]) == [
+        "APP_NO_AGENTS",
+        "SCAFFOLD_PLAN_DRIFT",
+    ]
+
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace(
+            'factory = "app:build_app"\n',
+            'factory = "app:build_app"\nmodel_agents = false\n',
+        ),
+        encoding="utf-8",
+    )
+    assert main(["check", "--fail-on", "warning", "--json"]) == 0
+    with_key = json.loads(capsys.readouterr().out)
+    assert with_key["diagnostics"] == []
+
+
+def test_check_rejects_non_boolean_model_agents_configuration(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    (tmp_path / "bad_flag_app.py").write_text(
+        "from cayu import CayuApp\n\n\ndef build_app():\n    return CayuApp(enable_logging=False)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.cayu]\nfactory = "bad_flag_app:build_app"\nmodel_agents = "false"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("bad_flag_app", None)
+
+    assert main(["check", "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "PROJECT_CHECK_FAILED"
+    assert "[tool.cayu].model_agents must be a boolean." in payload["error"]["message"]
+
+    assert main(["check", "bad_flag_app:build_app", "--json"]) == 2
+    explicit_payload = json.loads(capsys.readouterr().out)
+    assert explicit_payload["error"]["code"] == "PROJECT_CHECK_FAILED"
+    assert "[tool.cayu].model_agents must be a boolean." in explicit_payload["error"]["message"]
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.cayu]\nfactory = "bad_flag_app:build_app"\nmodel_agents = 0\n',
+        encoding="utf-8",
+    )
+    assert main(["check", "--json"]) == 2
+    int_payload = json.loads(capsys.readouterr().out)
+    assert int_payload["error"]["code"] == "PROJECT_CHECK_FAILED"
+    assert "[tool.cayu].model_agents must be a boolean." in int_payload["error"]["message"]
+
+
+def test_doctor_honors_model_agents_false(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import zipfile
+
+    assert (
+        main(
+            [
+                "new",
+                "taskapp",
+                "--dir",
+                str(tmp_path),
+                "--without",
+                "artifacts,evals,human-input,knowledge,memory,web-app,approvals",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    project = tmp_path / "taskapp"
+    _strip_register_agents(project / "app.py")
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace(
+            'factory = "app:build_app"\n',
+            'factory = "app:build_app"\nmodel_agents = false\n',
+        ),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "doctor.zip"
+    monkeypatch.chdir(project)
+
+    assert main(["doctor", "--bundle", str(bundle), "--json"]) in (0, 1)
+    result = json.loads(capsys.readouterr().out)
+    assert result["outcome"] in {"clean", "partial"}
+    assert result["bundle_written"] is True
+
+    with zipfile.ZipFile(bundle) as archive:
+        report = json.loads(archive.read("report.json").decode("utf-8"))
+    check_collector = next(item for item in report["collectors"] if item["name"] == "check")
+    assert check_collector["disposition"] == "collected"
+    assert check_collector["evidence"]["report"]["diagnostics"] == []
+
+    # Without model_agents = false, doctor still sees SCAFFOLD_PLAN_DRIFT and refuses to boot.
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("model_agents = false\n", ""),
+        encoding="utf-8",
+    )
+    without_bundle = tmp_path / "doctor-without.zip"
+    assert main(["doctor", "--bundle", str(without_bundle), "--json"]) == 2
+    without_result = json.loads(capsys.readouterr().out)
+    assert without_result["outcome"] == "boot_failed"

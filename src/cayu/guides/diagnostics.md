@@ -371,6 +371,10 @@ still passes, and `cayu cloud deploy` doesn't block on it.
 `APP_NO_AGENTS` means the factory returned an app with no registered specialist.
 Register an `AgentSpec` with `CayuApp.register_agent()`.
 
+When nothing in the application calls a model (for example, an application that
+only runs task workers), set `model_agents = false` under `[tool.cayu]` in
+`pyproject.toml`.
+
 ## agent-generated-tracer-bullet-unfinished
 
 `AGENT_GENERATED_TRACER_BULLET_UNFINISHED` means a generator left the agent's
@@ -405,6 +409,11 @@ with `cayu check --fail-on warning --json`.
 `AGENT_PROVIDER_NOT_FOUND` means an agent's explicit provider is absent, or no
 model-pattern/default provider can resolve the agent. Register the named
 provider, correct `provider_name`, or define an unambiguous default route.
+
+When nothing in the application calls a model (for example, an agent registered
+only for `app.propose_tool_call(...)`), set `model_agents = false` under
+`[tool.cayu]` in `pyproject.toml`. An agent that sets `provider_name` explicitly
+still requires that provider to be registered.
 
 ## agent-provider-ambiguous
 

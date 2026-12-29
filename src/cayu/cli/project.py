@@ -6,7 +6,7 @@ import os
 import stat
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.abc import MetaPathFinder
@@ -29,6 +29,7 @@ class CayuProject:
     root: Path
     target: str
     service_target: str | None = None
+    model_agents: bool = True
 
     @property
     def factory_targets(self) -> tuple[str, ...]:
@@ -53,6 +54,7 @@ class _ConfiguredCayuProject:
     factory_target: str
     service_factory_target: str | None
     config: dict[str, Any]
+    model_agents: bool = True
 
 
 class ProjectError(Exception):
@@ -151,6 +153,34 @@ def _configured_target(value: object, *, pyproject: Path, key: str) -> str:
     return value.strip()
 
 
+def _configured_model_agents(config: Mapping[str, object], *, pyproject: Path) -> bool:
+    if "model_agents" not in config:
+        return True
+    value = config["model_agents"]
+    if type(value) is not bool:
+        raise ProjectError(f"{pyproject}: [tool.cayu].model_agents must be a boolean.")
+    return value
+
+
+def project_model_agents(root: Path) -> bool:
+    """Return ``[tool.cayu].model_agents`` from ``root/pyproject.toml``, defaulting to ``True``."""
+
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return True
+    try:
+        document = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ProjectError(f"Could not read {pyproject}: {exc}") from exc
+    except RecursionError as exc:
+        raise ProjectError(f"{pyproject} exceeds the supported TOML nesting.") from exc
+    tool_config = document.get("tool", {})
+    cayu_config = tool_config.get("cayu", {}) if isinstance(tool_config, dict) else {}
+    if not isinstance(cayu_config, dict):
+        return True
+    return _configured_model_agents(cayu_config, pyproject=pyproject)
+
+
 def discover_cayu_project_configuration(
     *,
     discovery_keys: tuple[str, ...],
@@ -243,6 +273,10 @@ def _discover_configured_project(
                 )
             ),
             config=discovered.config,
+            model_agents=_configured_model_agents(
+                discovered.config,
+                pyproject=discovered.pyproject,
+            ),
         )
 
     message = f"No Cayu project found. Add {configuration_example} to pyproject.toml."
@@ -277,6 +311,7 @@ def resolve_project(
         root=configured.root,
         target=configured.factory_target,
         service_target=configured.service_factory_target,
+        model_agents=configured.model_agents,
     )
 
 
