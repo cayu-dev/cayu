@@ -37,7 +37,7 @@ Required:
 | `local_agent_launch` | On this host, as the current user. Not a sandbox: use it for trusted code and tests. | Nothing else |
 | `linux_agent_launch` | On this Linux host, with Landlock and seccomp confinement | Landlock ABI 6 and seccomp; no Docker, root or namespaces |
 | `docker_agent_launch` | In a container on an internal Docker network | Docker, an image with the CLI, an internal network |
-| `runner_agent_launch` | In a runner that can open interactive processes, such as `LambdaMicroVMRunner` | That runner |
+| `runner_agent_launch` | In a runner that can open interactive processes, such as `BrokeredSandboxRunner` or `LambdaMicroVMRunner` ([Run the CLI in a Cayu runner](#run-the-cli-in-a-cayu-runner)) | An Agent on a Cayu Cloud whose sandboxes support interactive commands, or another runner that does |
 
 Choose the launcher for the host you actually have. `local_agent_launch` does
 not confine untrusted code. If Docker and a suitable remote runner are unavailable,
@@ -780,7 +780,9 @@ and the next claim invokes this handler from the beginning. A process crash need
 supervisor evidence that the old process and sandbox are stopped before ordinary
 task recovery; lease expiry alone is not that evidence. Queue restart policy is
 separate from vendor session resumption; a new run never adopts an old CLI session. Only
-[a run you kept](#go-on-with-a-run-after-a-restart) goes on with its own CLI. Ordinary
+[a run you kept](#go-on-with-a-run-after-a-restart) goes on with its own CLI; for a run
+in a brokered sandbox, see
+[Collect a command after a restart](#collect-a-command-after-a-restart). Ordinary
 retry-series and verified-work execution are not supported.
 
 When an adapter, a launcher or `runner_port_forward` can't confirm that a guest
@@ -1505,6 +1507,119 @@ async def launch(context):
         yield prepared
 
 adapter = ClaudeAgentAdapter(model=model, launch=launch)
+```
+
+To open a brokered sandbox on Cayu Cloud for your own code, use
+`open_brokered_sandbox` with `SandboxBrokerClient.from_env()`. It creates the
+sandbox, waits until it is ready, renews its lease while the block runs, and
+destroys the sandbox when the block ends:
+
+```python
+from cayu.sandbox_broker import SandboxBrokerClient, open_brokered_sandbox
+
+
+async def run_in_brokered_sandbox(work):
+    async with (
+        SandboxBrokerClient.from_env() as client,
+        open_brokered_sandbox(
+            client,
+            egress_mode="public_web",  # or "allowlist" with egress_hosts=[...], or "none"
+            image="coding-agents",
+        ) as runner,
+    ):
+        # Pass `runner` to `runner_agent_launch`, or run commands with `runner.exec(...)`.
+        return await work(runner)
+```
+
+#### Collect a command after a restart
+
+To keep a non-interactive run (such as `claude -p` or `codex exec`) going in a
+brokered sandbox across a worker restart, name the command with
+`runner.exec(..., command_id=..., timeout_s=...)`:
+
+- Calling `exec` again with the same `command_id` and the same command waits for
+  the first run and returns its result, from this process or another; it never
+  runs twice. The same command means the same argv, `cwd`, environment, `stdin`
+  and `timeout_s`, and `timeout_s` is required. Keep `output_limit_bytes` the
+  same too: changing the limit sent to the broker or any other command field
+  under a used id is refused (`SandboxBrokerRefusedError`, code
+  `command_id_conflict`).
+- Store `runner.sandbox_id` and the command id before starting the command.
+  Cancelling the caller of a named command leaves it running in the sandbox. The
+  next process opens the sandbox with `sandbox = await client.get(sandbox_id)`
+  and `BrokeredSandboxRunner(client, sandbox, lease_keeper=...)`, with a started
+  `SandboxLeaseKeeper`, and calls `exec` again.
+- Nobody renews the lease while no process is there. The sandbox and the command
+  are gone if the lease (`lease_seconds`, 15 minutes by default) runs out before
+  the next process takes over, so choose `lease_seconds` to outlast a restart. A
+  worker that is stopped in an orderly way calls `runner.detach()` inside the
+  block (and stops the returned lease keeper), or leaving the block destroys the
+  sandbox.
+- A command that a broker handover stopped stays stopped: run it again under
+  another id.
+- Such a run is an ordinary command. It has none of the adapter's session, usage
+  records, approvals or budget checks.
+
+```python
+import asyncio
+
+from cayu.runners import ExecCommand
+from cayu.sandbox_broker import (
+    BrokeredSandboxRunner,
+    SandboxBrokerClient,
+    SandboxLeaseKeeper,
+    open_brokered_sandbox,
+)
+
+
+async def start_command(
+    client: SandboxBrokerClient,
+    command: ExecCommand,
+    command_id: str,
+    *,
+    save_ref,
+    timeout_s: int = 600,
+    lease_seconds: int = 900,
+):
+    async with open_brokered_sandbox(
+        client,
+        egress_mode="public_web",
+        image="coding-agents",
+        lease_seconds=lease_seconds,
+    ) as runner:
+        await save_ref(runner.sandbox_id, command_id)
+        try:
+            return await runner.exec(command, command_id=command_id, timeout_s=timeout_s)
+        except asyncio.CancelledError:
+            # Orderly stop: leave the sandbox and running command for the next process.
+            keeper = runner.detach()
+            if keeper is not None:
+                await keeper.stop()
+            raise
+
+
+async def collect_command(
+    client: SandboxBrokerClient,
+    sandbox_id: str,
+    command: ExecCommand,
+    command_id: str,
+    *,
+    timeout_s: int = 600,
+    lease_seconds: int = 900,
+):
+    sandbox = await client.get(sandbox_id)
+    keeper = SandboxLeaseKeeper(client, sandbox, lease_seconds=lease_seconds)
+    runner = BrokeredSandboxRunner(client, sandbox, lease_keeper=keeper)
+    keeper.start()
+    try:
+        return await runner.exec(command, command_id=command_id, timeout_s=timeout_s)
+    except asyncio.CancelledError:
+        detached = runner.detach()
+        if detached is not None:
+            await detached.stop()
+        raise
+    finally:
+        await runner.close()
 ```
 
 ### Run the CLI from a tool

@@ -2104,6 +2104,122 @@ def test_external_agents_guide_is_indexed_and_its_extras_are_listed(capsys) -> N
         assert "cayu guide external-agents" in capsys.readouterr().out
 
 
+def test_external_agents_guide_brokered_sandbox_and_named_command_collection(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from cayu.runners import ExecCommand
+    from cayu.testing import FakeSandboxBroker
+
+    assert main(["guide", "external-agents"]) == 0
+    guide = capsys.readouterr().out
+    assert main(["guide", "external-agents#what-you-need"]) == 0
+    what_you_need = capsys.readouterr().out
+    [runner_row] = [
+        line for line in what_you_need.splitlines() if line.startswith("| `runner_agent_launch` |")
+    ]
+    assert "`BrokeredSandboxRunner`" in runner_row
+    assert "`LambdaMicroVMRunner`" in runner_row
+    assert "[Run the CLI in a Cayu runner](#run-the-cli-in-a-cayu-runner)" in runner_row
+    assert "an agent on a cayu cloud whose sandboxes support interactive commands" in (
+        runner_row.casefold()
+    )
+
+    assert main(["guide", "external-agents#sessions-tasks-and-deadlines"]) == 0
+    sessions_section = capsys.readouterr().out
+    assert "[Collect a command after a restart](#collect-a-command-after-a-restart)" in (
+        sessions_section
+    )
+
+    assert main(["guide", "external-agents#run-the-cli-in-a-cayu-runner"]) == 0
+    runner_section = capsys.readouterr().out
+    assert runner_section.startswith("### Run the CLI in a Cayu runner")
+    assert "open_brokered_sandbox" in runner_section
+    assert "SandboxBrokerClient.from_env()" in runner_section
+    for anchor in ("run-the-cli-in-a-cayu-runner", "collect-a-command-after-a-restart"):
+        assert _guide_section(guide, anchor) is not None, anchor
+
+    broker_snippets = [
+        snippet
+        for snippet in re.findall(r"```python\n(.*?)```", runner_section, re.DOTALL)
+        if "SandboxBrokerClient.from_env()" in snippet
+    ]
+    assert len(broker_snippets) == 1
+    compile(broker_snippets[0], "external-agents#run-the-cli-in-a-cayu-runner", "exec")
+
+    assert main(["guide", "external-agents#collect-a-command-after-a-restart"]) == 0
+    collect_section = capsys.readouterr().out
+    assert collect_section.startswith("#### Collect a command after a restart")
+    for expected in (
+        "command_id_conflict",
+        "output_limit_bytes",
+        'image="coding-agents"',
+        "runner.detach()",
+        "lease_seconds",
+        "SandboxLeaseKeeper",
+        "broker handover",
+    ):
+        assert expected in collect_section, expected
+
+    snippets = re.findall(r"```python\n(.*?)```", collect_section, re.DOTALL)
+    assert len(snippets) == 1
+    namespace: dict[str, Any] = {}
+    exec(
+        compile(snippets[0], "external-agents#collect-a-command-after-a-restart", "exec"),
+        namespace,
+    )
+
+    async def scenario() -> None:
+        broker = FakeSandboxBroker(tmp_path)
+        broker.catalog.add("coding-agents")
+        command = ExecCommand.process("sh", "-c", "echo once >> ran.txt; sleep 1; echo finished")
+        saved: list[tuple[str, str]] = []
+
+        async def save_ref(sandbox_id: str, command_id: str) -> None:
+            saved.append((sandbox_id, command_id))
+
+        async with broker.client() as first_client, broker.client() as second_client:
+            first = asyncio.create_task(
+                namespace["start_command"](
+                    first_client,
+                    command,
+                    "run-1",
+                    save_ref=save_ref,
+                    timeout_s=30,
+                )
+            )
+            async with asyncio.timeout(10):
+                while not broker.running():
+                    await asyncio.sleep(0.01)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            assert len(saved) == 1
+            sandbox_id, command_id = saved[0]
+            assert command_id == "run-1"
+            assert len(broker.live()) == 1
+            assert len(broker.running()) == 1
+
+            async with asyncio.timeout(10):
+                result = await namespace["collect_command"](
+                    second_client,
+                    sandbox_id,
+                    command,
+                    command_id,
+                    timeout_s=30,
+                )
+
+            assert (result.exit_code, result.stdout) == (0, "finished\n")
+            assert result.runner_command is not None and result.runner_command.id == "run-1"
+            [sandbox] = broker.sandboxes.values()
+            assert sandbox.body["image"] == "coding-agents"
+            assert (sandbox.root / "ran.txt").read_text(encoding="utf-8") == "once\n"
+            assert len(broker.started) == 1
+            assert broker.live() == []
+
+    asyncio.run(scenario())
+
+
 def test_external_agents_guide_run_many_serializes_logins_retries_quota_and_dedupes_artifacts(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
