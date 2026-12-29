@@ -2236,6 +2236,17 @@ Invalid calls produce `tool.call.blocked` with a field/constraint repair message
 they never request approval or execute. Reauthorization after argument-changing
 hooks and dispatch of retained approved calls enforce the same check.
 
+Tool calls whose streamed arguments are not valid JSON or do not decode to a JSON
+object are emitted by provider adapters with empty arguments and
+`arguments_state="unavailable"`, without storing or publishing the raw text. The
+runtime answers them the same way before any hook or policy runs—`tool.call.blocked`
+with `metadata.reason="invalid_arguments"`, an error tool result asking the model to
+correct the call, and `arguments_state="unavailable"`—including on crash recovery
+and for built-in or schema-free tools. In history sent back to providers, the call
+uses `ToolCallPart.continuation_arguments()`. A reserved structured-output tool call
+with unavailable arguments counts as a schema validation failure against
+`StructuredOutputSpec.max_retries`.
+
 Parameter validity violations take precedence over authority rules regardless of
 rule order. Custom parameter rules retain authority semantics unless they override
 `is_validity_violation(arguments)`. Schema validation does not grant authorization.

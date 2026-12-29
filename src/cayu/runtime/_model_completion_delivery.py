@@ -159,6 +159,7 @@ def _durable_assistant_step_result(
                 id=call.id,
                 name=call.name,
                 arguments=projected_arguments,
+                arguments_state=call.arguments_state,
                 targeted_tool_grant_id=targeted_tool_grant_id,
                 # A marker that redaction left unchanged is one the application
                 # quoted (the request keeps the flag only while the arguments

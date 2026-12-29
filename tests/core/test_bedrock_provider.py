@@ -1905,16 +1905,10 @@ def test_bedrock_provider_completes_malformed_tool_turn_without_usage_metadata()
     [
         ([], "before messageStop"),
         ([{"metadata": {"usage": {"inputTokens": 10, "outputTokens": 5}}}], "before messageStop"),
-        (_terminal("tool_use"), "not a JSON object"),
-        (_terminal("end_turn"), "not a JSON object"),
-        (_terminal("tool_use")[::-1], "not a JSON object"),
     ],
     ids=[
         "no_terminal",
         "metadata_without_message_stop",
-        "tool_use_stop",
-        "end_turn_stop",
-        "metadata_before_tool_use_stop",
     ],
 )
 async def test_bedrock_stream_fails_malformed_tool_input_without_truncation_terminal(
@@ -1934,6 +1928,46 @@ async def test_bedrock_stream_fails_malformed_tool_input_without_truncation_term
     assert _MALFORMED_TOOL_CANARY not in str(raised.value)
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_input",
+    [f'{{"path":"{_MALFORMED_TOOL_CANARY}', f'["{_MALFORMED_TOOL_CANARY}"]'],
+    ids=["invalid_json", "json_array"],
+)
+@pytest.mark.parametrize(
+    ("tail_events", "expected_stop_reason"),
+    [
+        (_terminal("tool_use"), "tool_use"),
+        (_terminal("end_turn"), "end_turn"),
+        (_terminal("tool_use")[::-1], "tool_use"),
+    ],
+    ids=["tool_use_stop", "end_turn_stop", "metadata_before_tool_use_stop"],
+)
+async def test_bedrock_stream_marks_malformed_tool_input_unavailable_on_other_stops(
+    raw_input: str,
+    tail_events: list[dict[str, Any]],
+    expected_stop_reason: str,
+) -> None:
+    async def raw_events():
+        for raw in [*_tool_block(0, "tool-bad", raw_input), *tail_events]:
+            yield raw
+
+    events = [event async for event in bedrock_module.bedrock_converse_stream_events(raw_events())]
+
+    assert [event.type for event in events] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert events[0].payload == {
+        "id": "tool-bad",
+        "name": "read_file",
+        "arguments": {},
+        "arguments_state": "unavailable",
+    }
+    assert events[1].payload["stop_reason"] == expected_stop_reason
+    assert _MALFORMED_TOOL_CANARY not in repr(events)
 
 
 def test_bedrock_provider_reports_protocol_error_for_malformed_tool_without_terminal() -> None:

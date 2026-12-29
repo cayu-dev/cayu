@@ -120,6 +120,7 @@ from cayu.runtime._tool_effect_state import (
     ToolEffectStateOwner,
 )
 from cayu.runtime._tool_invocation.admission import (
+    _UNAVAILABLE_TOOL_ARGUMENTS_ERROR,
     ToolApprovalRequired,
     ToolInvocationAdmission,
     _registered_mcp_tool_authority_is_unavailable,
@@ -808,8 +809,13 @@ class ToolInvocation:
         )
         if fork_refused:
             emit_started = False
-        argument_error = _registered_tool_argument_error(
-            registered_tool, execution_tool_call.arguments
+        argument_error = (
+            _UNAVAILABLE_TOOL_ARGUMENTS_ERROR
+            if registered_tool is not None and execution_tool_call.arguments_state == "unavailable"
+            else _registered_tool_argument_error(
+                registered_tool,
+                execution_tool_call.arguments,
+            )
         )
         # A controller's fork may simulate this tool: answered here, before its
         # policy, hooks and body, by the runtime-owned record fixed with the fork.
@@ -825,6 +831,7 @@ class ToolInvocation:
         if (
             emit_started
             and argument_error is None
+            and tool_call.arguments_state != "unavailable"
             and not limit_applies
             and not (check_policy and is_held(policy_result))
         ):
@@ -916,6 +923,7 @@ class ToolInvocation:
                 redactor=invocation_redactor,
                 output_redactor=provisional_output_redactor,
                 deferred_terminal_stager=deferred_terminal_stager,
+                hooks_already_completed=tool_call.arguments_state == "unavailable",
                 publication_snapshot=publication_snapshot,
             ):
                 yield event
@@ -977,7 +985,8 @@ class ToolInvocation:
             return
 
         if (
-            registered_tool.workspace_mutation
+            argument_error is None
+            and registered_tool.workspace_mutation
             and registered_environment is not None
             and _workspace(registered_environment) is not None
             and invocation_secrets.registered_environment_secret_resolution_scope(
@@ -1057,6 +1066,7 @@ class ToolInvocation:
                     refusal.metadata.get("reason") == "invalid_arguments"
                     and policy_output_secret_resolution_scope == "static"
                     and registered_tool.publish_arguments
+                    and tool_call.arguments_state == "finalized"
                 ):
                     argument_projection = tool_argument_publication.finalized_argument_projection(
                         tool_call.arguments,
@@ -1181,6 +1191,7 @@ class ToolInvocation:
                         secret_resolution_scope=policy_output_secret_resolution_scope,
                         registered_tool=registered_tool,
                         arguments=tool_call.arguments,
+                        arguments_state=tool_call.arguments_state,
                     )
                 reason = tool_execution.policy_denial_reason(public_policy_result)
                 result = tool_execution.blocked_tool_result(public_policy_result, reason=reason)
@@ -1229,10 +1240,12 @@ class ToolInvocation:
                             scope_finalized=True,
                         )
                         if argument_error is not None
+                        and tool_call.arguments_state == "finalized"
                         and policy_output_secret_resolution_scope == "static"
                         and registered_tool.publish_arguments
                         else None
                     ),
+                    hooks_already_completed=tool_call.arguments_state == "unavailable",
                     publication_snapshot=publication_snapshot,
                 ):
                     yield event
@@ -1403,7 +1416,9 @@ class ToolInvocation:
                     public_reauthorization = (
                         reauthorization
                         if _registered_tool_argument_error(
-                            registered_tool, effective_tool_call.arguments
+                            registered_tool,
+                            effective_tool_call.arguments,
+                            arguments_state=effective_tool_call.arguments_state,
                         )
                         is not None
                         else approval_support.public_policy_denial_result(

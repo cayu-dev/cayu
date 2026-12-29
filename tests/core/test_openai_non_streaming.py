@@ -184,7 +184,7 @@ async def test_final_response_owned_body_preserves_http_decoding(tmp_path, compr
     [
         "null_output",
         "invalid_tail",
-        "bad_arguments",
+        "non_string_arguments",
         "incomplete_function",
         "duplicate_call",
         "duplicate_item",
@@ -197,8 +197,8 @@ async def test_invalid_final_response_cannot_partially_dispatch_tools(tmp_path, 
         raw["output"] = None
     elif malformation == "invalid_tail":
         raw["output"].append("not-an-item")
-    elif malformation == "bad_arguments":
-        raw["output"][0]["arguments"] = "not-json"
+    elif malformation == "non_string_arguments":
+        raw["output"][0]["arguments"] = 123
     elif malformation == "incomplete_function":
         raw["output"][0]["status"] = "in_progress"
     elif malformation == "duplicate_call":
@@ -215,6 +215,23 @@ async def test_invalid_final_response_cannot_partially_dispatch_tools(tmp_path, 
     assert len(errors) == 2
     assert errors[-1]["effective_max_attempts"] == 2
     assert errors[-1]["retry_disposition"] == "unknown_provider_attempt_cap"
+
+
+@pytest.mark.anyio
+async def test_malformed_json_arguments_in_final_response_blocks_without_dispatch(tmp_path):
+    raw = response({**function(), "arguments": "not-json"})
+    events, durable, requests, executed = await run_responses(
+        tmp_path,
+        [raw, response(message("Recovered."), identity="resp_recovered")],
+    )
+    assert events[-1].type == EventType.SESSION_COMPLETED
+    assert executed == []
+    assert len(requests) == 2
+    blocked = [e for e in durable if e.type == EventType.TOOL_CALL_BLOCKED]
+    assert len(blocked) == 1
+    assert blocked[0].payload["metadata"] == {"reason": "invalid_arguments"}
+    assert blocked[0].payload["arguments_state"] == "unavailable"
+    assert "arguments" not in blocked[0].payload
 
 
 @pytest.mark.anyio

@@ -97,7 +97,7 @@ def capture_arguments(
         return None
     retained: dict[str, Any] = {}
     for call in tool_calls:
-        if call.name not in names:
+        if call.name not in names or call.arguments_state == "unavailable":
             continue
         # Targeted gateways have a distinct outer model envelope and grant
         # authority. Never substitute their resolved inner execution arguments

@@ -491,7 +491,11 @@ async def revalidate_paused_tool_calls(
             if gating_arguments is not None:
                 arguments = gating_arguments
         tool_call = runtime_records.ToolCallRequest(
-            id=call.tool_call_id, name=name, arguments=arguments, planned_runs=call.planned_runs
+            id=call.tool_call_id,
+            name=name,
+            arguments=arguments,
+            arguments_state=call.arguments_state if arguments is call.arguments else "finalized",
+            planned_runs=call.planned_runs,
         )
         result = await admission.authorize(
             session=session,

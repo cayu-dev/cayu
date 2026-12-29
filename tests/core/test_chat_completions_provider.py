@@ -1911,12 +1911,8 @@ async def test_chat_completions_stream_events_rejects_duplicate_function_names()
             "missing an id",
         ),
         (
-            {
-                "index": 0,
-                "id": "call_a",
-                "function": {"name": "alpha", "arguments": "{"},
-            },
-            "not valid JSON",
+            {"index": 0, "id": "call_a", "function": {"arguments": "{}"}},
+            "missing a name",
         ),
     ],
 )
@@ -1929,6 +1925,46 @@ async def test_chat_completions_stream_events_preserves_terminal_tool_call_valid
 
     with pytest.raises(ChatCompletionsProtocolError, match=message):
         [event async for event in chat_completions_stream_events(raw_events())]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_arguments",
+    [
+        '{"reason": "raw-canary"',
+        '["raw-canary"]',
+        "42",
+    ],
+    ids=["invalid_json", "json_array", "json_scalar"],
+)
+async def test_chat_completions_stream_events_marks_malformed_tool_arguments_unavailable(
+    raw_arguments: str,
+) -> None:
+    async def raw_events():
+        yield _tool_call_chunk(
+            [
+                {
+                    "index": 0,
+                    "id": "call_a",
+                    "function": {"name": "alpha", "arguments": raw_arguments},
+                }
+            ],
+            finish_reason="tool_calls",
+        )
+
+    events = [event async for event in chat_completions_stream_events(raw_events())]
+
+    assert [event.type for event in events] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert events[0].payload == {
+        "id": "call_a",
+        "name": "alpha",
+        "arguments": {},
+        "arguments_state": "unavailable",
+    }
+    assert "raw-canary" not in repr(events)
 
 
 @pytest.mark.anyio

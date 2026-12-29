@@ -203,7 +203,11 @@ async def test_postterminal_function_arguments_fail_before_another_tool_event():
 def extra_failures():
     cases = [
         (
-            [created(), added(), arguments_done(value="")],
+            [
+                created(),
+                added(),
+                {k: v for k, v in arguments_done().items() if k != "arguments"},
+            ],
             "streaming_function_call_is_missing_arguments",
         )
     ]

@@ -1526,6 +1526,11 @@ class ModelCompletionRecovery:
                 tool_call_id=part.tool_call_id,
                 tool_name=part.tool_name,
                 arguments=part.arguments,
+                arguments_state=(
+                    "finalized"
+                    if part.tool_name == CALL_TOOL_NAME and part.arguments
+                    else part.arguments_state
+                ),
             )
             for part in assistant_call_parts
         ]

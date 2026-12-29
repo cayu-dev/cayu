@@ -195,6 +195,7 @@ class PausedToolRound:
             deferred_terminal_stager=(
                 None if not self.round.defers_terminals else self.round.stage_terminal
             ),
+            hooks_already_completed=tool_call.arguments_state == "unavailable",
             publication_snapshot=self.publication_snapshot(),
         )
 
@@ -415,6 +416,7 @@ class PausedToolRound:
             deferred_terminal_stager=(
                 self.round.stage_terminal if self.round.defers_terminals else None
             ),
+            hooks_already_completed=tool_call.arguments_state == "unavailable",
             publication_snapshot=self.publication_snapshot(),
         ):
             yield event, outcome

@@ -4324,20 +4324,279 @@ async def test_openai_provider_replays_streamed_text_when_completed_lacks_output
     ]
 
 
-def test_openai_response_events_rejects_malformed_function_call() -> None:
-    with pytest.raises(OpenAIProtocolError, match="arguments were not valid JSON"):
-        openai_response_events(
+@pytest.mark.parametrize(
+    "raw_arguments",
+    ['{"text": "raw-canary"', '["raw-canary"]'],
+    ids=["invalid_json", "json_array"],
+)
+def test_openai_response_events_rejects_malformed_function_call(raw_arguments: str) -> None:
+    events = openai_response_events(
+        {
+            "id": "resp_malformed",
+            "model": "gpt-test",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "echo",
+                    "arguments": raw_arguments,
+                }
+            ],
+        }
+    )
+
+    assert [event.type for event in events] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert events[0].payload == {
+        "id": "call_1",
+        "name": "echo",
+        "arguments": {},
+        "arguments_state": "unavailable",
+    }
+    assert "raw-canary" not in repr(events)
+    state_items = events[1].payload["provider_state"]
+    assert state_items[0]["state"]["arguments"] == json.dumps(
+        ToolCallPart(
+            tool_call_id="call_1",
+            tool_name="echo",
+            arguments={},
+            arguments_state="unavailable",
+        ).continuation_arguments(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_arguments", "include_delta"),
+    [
+        ('{"text": "raw-canary"', True),
+        ('["raw-canary"]', True),
+        (' {"text": "raw-canary" ', True),
+        ("", False),
+        ("   ", False),
+        ("   ", True),
+    ],
+    ids=[
+        "invalid_json",
+        "json_array",
+        "whitespace_padded_invalid_json",
+        "empty_without_delta",
+        "whitespace_without_delta",
+        "whitespace_with_delta",
+    ],
+)
+async def test_openai_stream_events_marks_malformed_function_call_unavailable(
+    raw_arguments: str,
+    include_delta: bool,
+) -> None:
+    raw_stream: list[dict[str, Any]] = [
+        {"type": "response.created", "response": {"id": "resp_stream_bad", "model": "gpt-test"}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "echo",
+                "arguments": "",
+            },
+        },
+    ]
+    if include_delta:
+        raw_stream.append(
             {
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "echo",
-                        "arguments": "{",
-                    }
-                ]
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "delta": raw_arguments,
             }
         )
+    raw_stream.extend(
+        [
+            {
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "arguments": raw_arguments,
+            },
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "echo",
+                    "arguments": raw_arguments,
+                    "status": "completed",
+                },
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_stream_bad",
+                    "model": "gpt-test",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "fc_1",
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "echo",
+                            "arguments": raw_arguments,
+                            "status": "completed",
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+
+    async def stream():
+        for item in raw_stream:
+            yield item
+
+    events = [event async for event in openai_stream_events(stream())]
+
+    assert [event.type for event in events] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert events[0].payload == {
+        "id": "call_1",
+        "name": "echo",
+        "arguments": {},
+        "arguments_state": "unavailable",
+    }
+    assert "raw-canary" not in repr(events)
+
+
+def test_openai_server_chain_rebuilds_neutrally_after_malformed_function_call() -> None:
+    from cayu.messages import ProviderStatePart, ToolCallPart, ToolResultPart
+    from cayu.providers.openai import _event_with_server_dynamic_tool_ownership
+
+    call_event, done_event = openai_response_events(
+        {
+            "id": "resp_bad_args",
+            "model": "gpt-test",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "fc_bad",
+                    "call_id": "call_bad",
+                    "name": "ping",
+                    "arguments": "{",
+                    "status": "completed",
+                }
+            ],
+        },
+        reasoning_state="server",
+    )
+    assert call_event.payload["arguments_state"] == "unavailable"
+    owned_done = _event_with_server_dynamic_tool_ownership(
+        done_event,
+        reasoning_state="server",
+        marker_id=None,
+        discovery_loaded_tool_names=None,
+    )
+    assistant_bad = Message(
+        role="assistant",
+        content=[
+            ToolCallPart(
+                tool_name="ping",
+                tool_call_id="call_bad",
+                arguments_state="unavailable",
+            ),
+            *[ProviderStatePart(**item) for item in owned_done.payload["provider_state"]],
+        ],
+    )
+    tool_blocked = Message(
+        role="tool",
+        content=[
+            ToolResultPart(
+                tool_name="ping",
+                tool_call_id="call_bad",
+                content="Invalid arguments",
+                is_error=True,
+            )
+        ],
+    )
+    repair_payload = build_openai_payload(
+        ModelRequest(
+            model="gpt-test",
+            messages=[Message.text("user", "ping"), assistant_bad, tool_blocked],
+        ),
+        reasoning_state="server",
+    )
+    assert "previous_response_id" not in repair_payload
+    function_calls = [
+        item for item in repair_payload["input"] if item.get("type") == "function_call"
+    ]
+    assert len(function_calls) == 1
+    assert "__cayu_arguments_unavailable__" in json.loads(function_calls[0]["arguments"])
+    assert function_calls[0]["arguments"] != "{"
+
+    # After neutral replay produces a clean server response, chaining resumes normally.
+    _, clean_done = openai_response_events(
+        {
+            "id": "resp_clean",
+            "model": "gpt-test",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "fc_good",
+                    "call_id": "call_good",
+                    "name": "ping",
+                    "arguments": "{}",
+                    "status": "completed",
+                }
+            ],
+        },
+        reasoning_state="server",
+    )
+    owned_clean = _event_with_server_dynamic_tool_ownership(
+        clean_done,
+        reasoning_state="server",
+        marker_id=None,
+        discovery_loaded_tool_names=None,
+    )
+    assistant_good = Message(
+        role="assistant",
+        content=[
+            ToolCallPart(tool_name="ping", tool_call_id="call_good", arguments={}),
+            *[ProviderStatePart(**item) for item in owned_clean.payload["provider_state"]],
+        ],
+    )
+    tool_ok = Message(
+        role="tool",
+        content=[ToolResultPart(tool_name="ping", tool_call_id="call_good", content="pong")],
+    )
+    chained_payload = build_openai_payload(
+        ModelRequest(
+            model="gpt-test",
+            messages=[
+                Message.text("user", "ping"),
+                assistant_bad,
+                tool_blocked,
+                assistant_good,
+                tool_ok,
+            ],
+        ),
+        reasoning_state="server",
+    )
+    assert chained_payload["previous_response_id"] == "resp_clean"
+    assert chained_payload["input"] == [
+        {"type": "function_call_output", "call_id": "call_good", "output": "pong"}
+    ]
 
 
 @pytest.mark.parametrize("end_turn", [True, False, None])

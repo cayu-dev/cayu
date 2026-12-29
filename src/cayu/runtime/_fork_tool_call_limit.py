@@ -141,6 +141,7 @@ def planned_denial_publication(
     secret_resolution_scope: Literal["static", "dynamic", "unknown"],
     registered_tool: RegisteredTool | None,
     arguments: dict[str, Any],
+    arguments_state: Literal["finalized", "unavailable"] = "finalized",
 ) -> tuple[ToolPolicyResult, str]:
     """How a planned denial is published, and its ``denied_by``, on every path.
 
@@ -162,7 +163,11 @@ def planned_denial_publication(
     if (denied_by := runtime_hold_denial(result)) is not None:
         return result, denied_by
     if result.metadata.get("reason") == "invalid_arguments":
-        error = _registered_tool_argument_error(registered_tool, arguments)
+        error = _registered_tool_argument_error(
+            registered_tool,
+            arguments,
+            arguments_state=arguments_state,
+        )
         if error is not None:
             invalid = ToolPolicyResult(
                 decision=ToolPolicyDecision.DENY,
@@ -321,7 +326,9 @@ async def continuation_limit_refusals(
             or registered_agent.executable_tool(tool_call.name) is None
             or simulated_call(session, registered_agent, tool_call) is not None
             or _registered_tool_argument_error(
-                registered_agent.executable_tool(tool_call.name), tool_call.arguments
+                registered_agent.executable_tool(tool_call.name),
+                tool_call.arguments,
+                arguments_state=tool_call.arguments_state,
             )
             is not None
             or await lineage_or_allowance_refuses(tool_call.name)

@@ -513,7 +513,9 @@ class ToolRoundExecutor:
                 and simulated is None
                 and tool_call.name not in registered_agent.runtime_tools
                 and _registered_tool_argument_error(
-                    registered_agent.executable_tool(tool_call.name), tool_call.arguments
+                    registered_agent.executable_tool(tool_call.name),
+                    tool_call.arguments,
+                    arguments_state=tool_call.arguments_state,
                 )
                 is None
             )
@@ -2951,6 +2953,7 @@ class ToolRoundRun:
             invocation_context=self._invocation_context,
             redactor=None if publication_snapshot is None else publication_snapshot.redactor,
             allow_modification=False,
+            hooks_already_completed=tool_call.arguments_state == "unavailable",
         )
         async with aclosing(stream) as owned_stream:
             async for item in owned_stream:

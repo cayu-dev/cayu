@@ -285,7 +285,13 @@ class ToolRoundContinuation:
         if coordinator is None:
             raise AssertionError("Continuation terminal staging has no coordinator.")
         prepared_event = self._event_writer.prepare(event)
-        never_ran = terminal_never_ran(prepared_event)
+        original_call = next(
+            (call for call in self._tool_calls if call.id == outcome.call.id),
+            None,
+        )
+        never_ran = terminal_never_ran(prepared_event) or (
+            original_call is not None and original_call.arguments_state == "unavailable"
+        )
         staged = await coordinator.stage_terminal(
             tool_call_id=outcome.call.id,
             event=prepared_event,

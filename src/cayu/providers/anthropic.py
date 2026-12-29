@@ -108,6 +108,7 @@ from cayu.providers.base import (
     ModelStreamEvent,
     ModelStreamEventType,
     UsageDialect,
+    _decode_json_object_arguments,
     _preflight_provider_portable_messages,
     _terminal_preserving_provider_stream,
     privacy_safe_provider_option_projection,
@@ -1205,6 +1206,7 @@ def anthropic_response_events(
         results=results,
     )
     recorder.started()
+    stop_reason = _optional_string(response, "stop_reason")
     for index, block in enumerate(content):
         if not isinstance(block, Mapping):
             raise AnthropicProtocolError(f"Anthropic content block {index} must be an object.")
@@ -1262,15 +1264,23 @@ def anthropic_response_events(
                 raise AnthropicProtocolError(
                     f"Anthropic tool_use block {index} requires nonblank name."
                 )
-            if type(tool_input) is not dict:
-                raise AnthropicProtocolError(
-                    f"Anthropic tool_use block {index} input must be an object."
-                )
+            decoded_input: dict[str, Any] | None = None
+            if type(tool_input) is dict:
+                try:
+                    decoded_input = copy_json_value(tool_input, "tool_input")
+                except (ValueError, RecursionError):
+                    decoded_input = None
+            if decoded_input is None and stop_reason in {
+                "max_tokens",
+                "model_context_window_exceeded",
+            }:
+                continue
             events.append(
                 ModelStreamEvent.tool_call(
                     id=tool_id,
                     name=name,
-                    arguments=copy_json_value(tool_input, "tool_input"),
+                    arguments={} if decoded_input is None else decoded_input,
+                    arguments_state="unavailable" if decoded_input is None else "finalized",
                 )
             )
             recorder.tool_use(tool_id)
@@ -1392,6 +1402,10 @@ async def _translated_stream_events(
 ) -> AsyncIterator[ModelStreamEvent]:
     blocks: dict[int, _PendingContentBlock] = {}
     started_block_indexes: set[int] = set()
+    # Hold tool_use blocks starting from the first undecodable one so a
+    # max_tokens or model_context_window_exceeded stop can drop truncated calls
+    # while keeping exact call order.
+    held_tool_calls: list[tuple[str, ModelStreamEvent]] = []
     stop_reason: str | None = None
     stop_sequence: str | None = None
     usage: dict[str, Any] | None = None
@@ -1523,6 +1537,8 @@ async def _translated_stream_events(
                 pending = _PendingContentBlock("tool_use")
                 pending.tool_id = required_string(content_block, "id", "tool_use block")
                 pending.tool_name = required_string(content_block, "name", "tool_use block")
+                if "input" in content_block:
+                    pending.block = {"input": content_block["input"]}
                 blocks[index] = pending
                 observe_provider_semantic_progress(ProviderProgressKind.TOOL_CALL)
             elif block_type in {"server_tool_use", "web_search_tool_result"}:
@@ -1625,7 +1641,7 @@ async def _translated_stream_events(
                         "data": pending.data,
                     }
                 )
-            elif pending.type in {"tool_use", "server_tool_use"}:
+            elif pending.type == "server_tool_use":
                 joined = "".join(pending.json_parts)
                 if joined:
                     try:
@@ -1640,19 +1656,35 @@ async def _translated_stream_events(
                     raise protocol_error(
                         f"{provider_label} {pending.type} input must decode to an object."
                     )
-                if pending.type == "server_tool_use":
-                    recorder.search_called(
-                        pending.block, copy_json_value(arguments, "server_tool_use")
-                    )
-                    continue
+                recorder.search_called(pending.block, copy_json_value(arguments, "server_tool_use"))
+                continue
+            elif pending.type == "tool_use":
                 if pending.tool_name is None or pending.tool_id is None:
                     raise protocol_error(f"{provider_label} tool_use block is missing a name.")
-                recorder.tool_use(pending.tool_id)
-                yield ModelStreamEvent.tool_call(
+                joined = "".join(pending.json_parts)
+                if joined:
+                    decoded_arguments = _decode_json_object_arguments(
+                        joined, field_name="tool_input"
+                    )
+                else:
+                    raw_input = pending.block.get("input", {})
+                    decoded_arguments = None
+                    if type(raw_input) is dict:
+                        try:
+                            decoded_arguments = copy_json_value(raw_input, "tool_input")
+                        except (ValueError, RecursionError):
+                            decoded_arguments = None
+                tool_event = ModelStreamEvent.tool_call(
                     id=pending.tool_id,
                     name=pending.tool_name,
-                    arguments=copy_json_value(arguments, "tool_input"),
+                    arguments={} if decoded_arguments is None else decoded_arguments,
+                    arguments_state="unavailable" if decoded_arguments is None else "finalized",
                 )
+                if decoded_arguments is None or held_tool_calls:
+                    held_tool_calls.append((pending.tool_id, tool_event))
+                else:
+                    recorder.tool_use(pending.tool_id)
+                    yield tool_event
             continue
         if event_type == "message_delta":
             delta = event.get("delta")
@@ -1680,6 +1712,15 @@ async def _translated_stream_events(
                 )
             )
             observe_provider_semantic_progress(ProviderProgressKind.TERMINAL)
+            for held_id, held_event in held_tool_calls:
+                if (
+                    stop_reason in {"max_tokens", "model_context_window_exceeded"}
+                    and held_event.payload.get("arguments_state") == "unavailable"
+                ):
+                    continue
+                recorder.tool_use(held_id)
+                yield held_event
+            held_tool_calls.clear()
             closing, search_completion = recorder.finish(stop_reason=stop_reason, usage=usage)
             for closing_event in closing:
                 yield closing_event

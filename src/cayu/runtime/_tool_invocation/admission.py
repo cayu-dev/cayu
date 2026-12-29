@@ -318,9 +318,32 @@ _STOPPED_BEFORE_ASKED = (
 # selector/process denial codes and their repair instructions.
 _SELF_VALIDATING_TOOLS = (ExecCommandTool, RunCommandTool, ApplyPatchTool)
 
+_UNAVAILABLE_TOOL_ARGUMENTS_ERROR = (
+    "Invalid arguments: the arguments were not a valid JSON object. "
+    "Correct the call; approval cannot repair invalid arguments."
+)
 
-def _registered_tool_argument_error(registered_tool, arguments):
-    if registered_tool is None or isinstance(registered_tool.tool, _SELF_VALIDATING_TOOLS):
+
+def unavailable_arguments_policy_result() -> ToolPolicyResult:
+    """Return a fresh policy denial for a call whose wire arguments could not be decoded."""
+    return ToolPolicyResult(
+        decision=ToolPolicyDecision.DENY,
+        reason=_UNAVAILABLE_TOOL_ARGUMENTS_ERROR,
+        metadata={"reason": "invalid_arguments"},
+    )
+
+
+def _registered_tool_argument_error(
+    registered_tool,
+    arguments,
+    *,
+    arguments_state: Literal["finalized", "unavailable"] = "finalized",
+):
+    if registered_tool is None:
+        return None
+    if arguments_state == "unavailable":
+        return _UNAVAILABLE_TOOL_ARGUMENTS_ERROR
+    if isinstance(registered_tool.tool, _SELF_VALIDATING_TOOLS):
         return None
     error = tool_argument_validation_error(arguments, registered_tool.schema)
     return registered_tool.tool._argument_error(arguments) if error is None else error
@@ -533,6 +556,7 @@ class ToolInvocationAdmission:
                 id=call.id,
                 name=model_tool_name,
                 arguments=copy_durable_json_value(call.transcript_arguments, "arguments"),
+                arguments_state=call.arguments_state,
                 targeted_tool_grant_id=call.targeted_tool_grant_id,
                 model_tool_name=model_tool_name,
                 targeted_tool_rejection=rejected_targeted_tool_invocation(
@@ -772,7 +796,7 @@ class ToolInvocationAdmission:
                     )
                 ):
                     rejection_reason = TargetedToolUseRejectionReason.CATALOGUE_DRIFT
-                elif not validate_effective_tool_arguments(
+                elif call.arguments_state == "unavailable" or not validate_effective_tool_arguments(
                     effective_arguments,
                     descriptor.input_schema_copy(),
                 ):
@@ -962,7 +986,7 @@ class ToolInvocationAdmission:
                 continue
             if descriptor is None:  # pragma: no cover - explicit rejection above
                 raise AssertionError("Callable targeted grant lost its registered descriptor.")
-            if not validate_effective_tool_arguments(
+            if call.arguments_state == "unavailable" or not validate_effective_tool_arguments(
                 effective_arguments,
                 descriptor.input_schema_copy(),
             ):
@@ -1340,7 +1364,11 @@ class ToolInvocationAdmission:
         registered_tool = (
             registered_agent.executable_tool(tool_call.name) if inner_tool is None else inner_tool
         )
-        error = _registered_tool_argument_error(registered_tool, tool_call.arguments)
+        error = _registered_tool_argument_error(
+            registered_tool,
+            tool_call.arguments,
+            arguments_state=tool_call.arguments_state,
+        )
         if error is not None:
             return ToolPolicyResult(
                 decision=ToolPolicyDecision.DENY,
@@ -1939,8 +1967,11 @@ class ToolInvocationAdmission:
 
         if durable_tool_calls is not None:
             if [
-                (call.tool_call_id, call.tool_name, call.arguments) for call in durable_tool_calls
-            ] != [(call.id, call.name, call.arguments) for call in tool_calls]:
+                (call.tool_call_id, call.tool_name, call.arguments, call.arguments_state)
+                for call in durable_tool_calls
+            ] != [
+                (call.id, call.name, call.arguments, call.arguments_state) for call in tool_calls
+            ]:
                 raise RuntimeError(
                     "Durable recovery policy calls do not match the pending tool round."
                 )
@@ -2009,6 +2040,12 @@ class ToolInvocationAdmission:
                 policy_result = restored
                 policy_evidence = ToolPolicyEvidence.AUTHORITATIVE
                 active_taint_labels[tool_call.id] = durable_taint_labels[tool_call.id]
+            elif tool_call.arguments_state == "unavailable":
+                # Calls whose wire arguments could not be decoded are always
+                # refused before any policy runs, so recovery never has an
+                # ambiguous policy outcome for them.
+                policy_result = unavailable_arguments_policy_result()
+                policy_evidence = ToolPolicyEvidence.AUTHORITATIVE
             else:
                 policy_result = None
                 policy_evidence = ToolPolicyEvidence.AMBIGUOUS

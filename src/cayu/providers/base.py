@@ -1270,16 +1270,23 @@ class ModelStreamEvent(BaseModel):
         name: str,
         arguments: dict[str, Any],
         id: str | None = None,
+        arguments_state: Literal["finalized", "unavailable"] = "finalized",
         recovery_metadata: ProviderOperationRecoveryMetadata | dict[str, Any] | None = None,
     ) -> ModelStreamEvent:
         if not isinstance(arguments, dict):
             raise ValueError("`arguments` must be a dictionary.")
+        if arguments_state not in {"finalized", "unavailable"}:
+            raise ValueError("`arguments_state` must be 'finalized' or 'unavailable'.")
+        if arguments_state == "unavailable" and arguments:
+            raise ValueError("Unavailable tool-call arguments must be empty.")
         payload: dict[str, Any] = {
             "name": require_clean_nonblank(name, "name"),
             "arguments": copy_json_value(arguments, "arguments"),
         }
         if id is not None:
             payload["id"] = require_clean_nonblank(id, "id")
+        if arguments_state == "unavailable":
+            payload["arguments_state"] = "unavailable"
         return cls(
             type=ModelStreamEventType.TOOL_CALL,
             payload=payload,
@@ -1397,6 +1404,21 @@ def copy_model_stream_event(event: ModelStreamEvent) -> ModelStreamEvent:
         ),
         provider_operation_status=event.provider_operation_status,
     )
+
+
+def _decode_json_object_arguments(
+    raw_arguments: str,
+    *,
+    field_name: str = "arguments",
+) -> dict[str, Any] | None:
+    """Decode a JSON object argument string, or return None when undecodable or non-object."""
+    try:
+        decoded = json.loads(raw_arguments)
+        if type(decoded) is dict:
+            return copy_json_value(decoded, field_name)
+    except (ValueError, RecursionError):
+        return None
+    return None
 
 
 def copy_model_completion(completion: ModelCompletion | None) -> ModelCompletion | None:

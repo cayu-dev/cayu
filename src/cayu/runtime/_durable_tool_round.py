@@ -134,6 +134,7 @@ from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools import _terminal_controls as tool_terminal_controls
 from cayu.tools._redaction import InvocationRedactorSnapshot
 from cayu.tools.base import (
+    _TOOL_POLICY_DENIAL_SOURCE,
     ToolEffect,
     ToolResult,
 )
@@ -1305,6 +1306,31 @@ class DurableToolRound:
                     )
                 )
                 continue
+            if (
+                pending_tool_call.arguments_state == "unavailable"
+                and pending_tool_call.tool_call_id not in effective_started_ids
+                and pending_approval_reader.effective_tool_policy_evidence(pending_tool_call)
+                is ToolPolicyEvidence.AUTHORITATIVE
+                and registered_agent.executable_tool(pending_tool_call.tool_name) is not None
+                and simulated_call(self._session, registered_agent, tool_call) is None
+            ):
+                from cayu.runtime._tool_invocation.admission import (
+                    unavailable_arguments_policy_result,
+                )
+
+                invalid_policy = unavailable_arguments_policy_result()
+                reason = tool_execution.policy_denial_reason(invalid_policy)
+                synthesized_outcomes.append(
+                    runtime_records.ToolCallOutcome(
+                        call=runtime_records.copy_tool_call_request(
+                            tool_call,
+                            arguments={},
+                            arguments_state="unavailable",
+                        ),
+                        result=tool_execution.blocked_tool_result(invalid_policy, reason=reason),
+                    )
+                )
+                continue
             limit_refusal = held_answers.get(pending_tool_call.tool_call_id) or (
                 recovered_limit_refusal(pending_tool_call)
                 if limit_applies and pending_tool_call.tool_call_id not in effective_started_ids
@@ -1526,7 +1552,11 @@ class DurableToolRound:
                     )
                 planned_terminal_events.append(interrupted_event)
                 planned_outcomes.append(outcome)
-                planned_hook_states.append("completed" if simulated is not None else "finalized")
+                planned_hook_states.append(
+                    "completed"
+                    if simulated is not None or pending_call.arguments_state == "unavailable"
+                    else "finalized"
+                )
                 continue
             policy_evidence = pending_approval_reader.effective_tool_policy_evidence(pending_call)
             is_unexposed = policy_evidence is ToolPolicyEvidence.UNEXPOSED
@@ -1554,11 +1584,37 @@ class DurableToolRound:
                 and pending_call.tool_call_id not in effective_started_ids
                 else None
             )
+            is_unavailable_arguments = (
+                not is_unexposed
+                and not is_fork_refused
+                and limit_refusal is None
+                and simulated_fields is None
+                and pending_call.arguments_state == "unavailable"
+                and pending_call.tool_call_id not in effective_started_ids
+                and policy_evidence is ToolPolicyEvidence.AUTHORITATIVE
+                and registered_agent.executable_tool(pending_call.tool_name) is not None
+            )
+            unavailable_argument_fields: dict[str, Any] = {}
+            if is_unavailable_arguments:
+                from cayu.runtime._tool_invocation.admission import (
+                    policy_denial_payload_fields,
+                    unavailable_arguments_policy_result,
+                )
+
+                invalid_policy = unavailable_arguments_policy_result()
+                unavailable_argument_fields = policy_denial_payload_fields(
+                    tool_name=outcome.call.name,
+                    denied_by=_TOOL_POLICY_DENIAL_SOURCE,
+                    decision=invalid_policy.decision.value,
+                    reason=tool_execution.policy_denial_reason(invalid_policy),
+                    metadata=invalid_policy.metadata,
+                )
             event_type = (
                 EventType.TOOL_CALL_BLOCKED
                 if is_unexposed
                 or limit_refusal is not None
                 or is_fork_refused
+                or is_unavailable_arguments
                 or (
                     simulated_fields is not None
                     and simulated_fields.get(SIMULATED_BY_FIELD) == BLOCKED
@@ -1593,6 +1649,7 @@ class DurableToolRound:
                         "recovered": True,
                         **({} if simulated_fields is None else dict(simulated_fields)),
                         **({} if limit_refusal is None else limit_refusal[1]),
+                        **unavailable_argument_fields,
                         **(
                             {}
                             if exposure is None
@@ -1613,7 +1670,7 @@ class DurableToolRound:
                         ),
                         **(
                             tool_argument_publication.unavailable_argument_projection().payload_fields()
-                            if is_unexposed or is_fork_refused
+                            if is_unexposed or is_fork_refused or is_unavailable_arguments
                             else {}
                         ),
                         "result": outcome.result.model_dump(),
@@ -1622,7 +1679,10 @@ class DurableToolRound:
             )
             planned_outcomes.append(outcome)
             planned_hook_states.append(
-                "completed" if terminal_never_ran(planned_terminal_events[-1]) else "finalized"
+                "completed"
+                if pending_call.arguments_state == "unavailable"
+                or terminal_never_ran(planned_terminal_events[-1])
+                else "finalized"
             )
         tool_round_publication.collect_tool_round_publication_evidence(
             session_id=session.id,
@@ -1962,7 +2022,13 @@ class DurableToolRound:
             raise AssertionError("Terminal staging requires a publication coordinator.")
         prepared_event = self._event_writer.prepare_candidate(event)
         interrupted_terminal = prepared_event.payload.get("interrupted") is True
-        never_ran = terminal_never_ran(prepared_event)
+        original_call = next(
+            (call for call in execution.tool_calls if call.id == outcome.call.id),
+            None,
+        )
+        never_ran = terminal_never_ran(prepared_event) or (
+            original_call is not None and original_call.arguments_state == "unavailable"
+        )
         staged_event = await execution.coordinator.stage_terminal(
             tool_call_id=outcome.call.id,
             event=prepared_event,
@@ -2145,6 +2211,7 @@ class DurableToolRound:
             registered_tool = execution.registered_agent.executable_tool(tool_call.name)
             arguments_finalized_here = (
                 len(execution.tool_calls) > 1
+                and tool_call.arguments_state != "unavailable"
                 and registered_tool is not None
                 and registered_tool.publish_arguments
                 and staged_event.type in {EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED}

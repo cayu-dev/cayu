@@ -105,6 +105,10 @@ def _validate_structured_output_tool_round(
         return _structured_output_tool_error(
             "Call the structured-output tool by itself, not in the same tool round as other tools."
         )
+    if internal_calls[0].arguments_state == "unavailable":
+        return _structured_output_tool_error(
+            "Structured-output tool arguments were not a valid JSON object."
+        )
     return validate_structured_output_tool_arguments(internal_calls[0].arguments, spec)
 
 

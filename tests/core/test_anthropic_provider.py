@@ -789,15 +789,50 @@ async def test_anthropic_provider_round_trips_runtime_tool_results() -> None:
     ]
 
 
-def test_anthropic_response_events_rejects_malformed_tool_use() -> None:
+@pytest.mark.parametrize(
+    "raw_input",
+    [["raw-canary"], '{"text": "raw-canary"'],
+    ids=["json_array", "non_object_string"],
+)
+def test_anthropic_response_events_rejects_malformed_tool_use(raw_input: object) -> None:
+    events = anthropic_response_events(
+        {
+            "id": "msg_bad_tool",
+            "model": "claude-test",
+            "stop_reason": "tool_use",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "echo",
+                    "input": raw_input,
+                }
+            ],
+        }
+    )
+
+    assert [event.type for event in events] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert events[0].payload == {
+        "id": "toolu_1",
+        "name": "echo",
+        "arguments": {},
+        "arguments_state": "unavailable",
+    }
+    assert "raw-canary" not in repr(events)
+
+
+def test_anthropic_response_events_still_rejects_malformed_server_tool_use() -> None:
     with pytest.raises(AnthropicProtocolError, match="input must be an object"):
         anthropic_response_events(
             {
                 "content": [
                     {
-                        "type": "tool_use",
-                        "id": "toolu_1",
-                        "name": "echo",
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_1",
+                        "name": "web_search",
                         "input": [],
                     }
                 ]
@@ -2055,6 +2090,88 @@ async def test_anthropic_stream_events_emits_redacted_thinking_and_empty_tool_in
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "partial_json",
+    ['{"text": "raw-canary"', '["raw-canary"]'],
+    ids=["invalid_json", "json_array"],
+)
+async def test_anthropic_stream_events_marks_malformed_tool_use_unavailable(
+    partial_json: str,
+) -> None:
+    events = [
+        {
+            "type": "message_start",
+            "message": {"id": "msg_s_bad", "model": "claude-test", "usage": {"input_tokens": 3}},
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}},
+        {"type": "message_stop"},
+    ]
+
+    translated = [event async for event in anthropic_stream_events(_aiter_events(events))]
+
+    assert [event.type for event in translated] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert translated[0].payload == {
+        "id": "toolu_1",
+        "name": "echo",
+        "arguments": {},
+        "arguments_state": "unavailable",
+    }
+    assert "raw-canary" not in repr(translated)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("partial_json", "match"),
+    [('{"query": "broken', "not valid JSON"), ('["broken"]', "decode to an object")],
+)
+async def test_anthropic_stream_events_still_rejects_malformed_server_tool_use(
+    partial_json: str,
+    match: str,
+) -> None:
+    events = [
+        {
+            "type": "message_start",
+            "message": {"id": "msg_s_srv", "model": "claude-test", "usage": {"input_tokens": 3}},
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+        {"type": "message_stop"},
+    ]
+
+    with pytest.raises(AnthropicProtocolError, match=match):
+        [event async for event in anthropic_stream_events(_aiter_events(events))]
+
+
+@pytest.mark.anyio
 async def test_anthropic_provider_stream_error_event_yields_typed_error() -> None:
     secret = "workload-secret-canary-ABCDEFGHIJKLMNOP"
     events = [
@@ -2610,3 +2727,111 @@ async def test_anthropic_stream_validates_tail_before_synthesizing_completion() 
         async for event in anthropic_stream_events(failing_tail()):
             emitted.append(event)
     assert [event.type for event in emitted] == [ModelStreamEventType.COMPLETED]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stop_reason", "expected_finish_reason"),
+    [
+        ("max_tokens", "length"),
+        ("model_context_window_exceeded", "length"),
+    ],
+)
+async def test_anthropic_stream_truncation_drops_truncated_tool_use_call(
+    stop_reason: str,
+    expected_finish_reason: str,
+) -> None:
+    from cayu.providers.base import ModelFinishReason
+
+    raw = [
+        {"type": "message_start", "message": {"id": "msg_cut", "model": "claude-test"}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_cut",
+                "name": "write_file",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": '{"path": "a.txt", "content": "long text cut',
+            },
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 128},
+        },
+        {"type": "message_stop"},
+    ]
+    events = [event async for event in anthropic_stream_events(_aiter_events(raw))]
+    assert [event.type for event in events] == [ModelStreamEventType.COMPLETED]
+    assert events[0].completion is not None
+    assert events[0].completion.finish_reason is ModelFinishReason(expected_finish_reason)
+    assert events[0].completion.raw_finish_reason == stop_reason
+
+    # A complete tool_use block before the truncated one is preserved while the cut call is dropped.
+    raw_mixed = [
+        {"type": "message_start", "message": {"id": "msg_mixed", "model": "claude-test"}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_ok", "name": "ping", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"ok": true}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_cut2",
+                "name": "write_file",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"path": "b.txt"'},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 128},
+        },
+        {"type": "message_stop"},
+    ]
+    mixed_events = [event async for event in anthropic_stream_events(_aiter_events(raw_mixed))]
+    assert [event.type for event in mixed_events] == [
+        ModelStreamEventType.TOOL_CALL,
+        ModelStreamEventType.COMPLETED,
+    ]
+    assert mixed_events[0].payload == {
+        "id": "toolu_ok",
+        "name": "ping",
+        "arguments": {"ok": True},
+    }
+
+    # Non-streaming response with the same stop reason also drops a non-object truncated call.
+    non_streaming = anthropic_response_events(
+        {
+            "id": "msg_ns_cut",
+            "model": "claude-test",
+            "stop_reason": stop_reason,
+            "content": [{"type": "tool_use", "id": "toolu_cut", "name": "write_file", "input": []}],
+        }
+    )
+    assert [event.type for event in non_streaming] == [ModelStreamEventType.COMPLETED]

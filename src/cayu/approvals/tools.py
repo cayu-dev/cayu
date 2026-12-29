@@ -491,6 +491,10 @@ class PendingToolCallApproval(BaseModel):
     tool_call_id: str
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    arguments_state: Literal["finalized", "unavailable"] = Field(
+        default="finalized",
+        exclude_if=lambda value: value == "finalized",
+    )
     targeted_tool_grant_id: str | None = Field(
         default=None,
         pattern=TARGETED_TOOL_DIGEST_PATTERN,
@@ -589,6 +593,8 @@ class PendingToolCallApproval(BaseModel):
 
     @model_validator(mode="after")
     def validate_policy_evidence(self) -> PendingToolCallApproval:
+        if self.arguments_state == "unavailable" and self.arguments:
+            raise ValueError("Unavailable pending tool-call arguments must be empty.")
         recognized_decisions = {
             "allow",
             "deny",
@@ -1341,6 +1347,7 @@ def copy_pending_tool_call_approval(
         tool_call_id=call.tool_call_id,
         tool_name=call.tool_name,
         arguments=copy_durable_json_value(call.arguments, "arguments"),
+        arguments_state=call.arguments_state,
         targeted_tool_grant_id=call.targeted_tool_grant_id,
         model_tool_name=call.model_tool_name,
         targeted_tool_invocation=call.targeted_tool_invocation,

@@ -113,7 +113,11 @@ def simulated_call(
     coverage = _tool_policy_coverage(
         registered_agent.tool_policy, tool_call.name, registered.schema
     )
-    argument_error = _registered_tool_argument_error(registered, tool_call.arguments)
+    argument_error = _registered_tool_argument_error(
+        registered,
+        tool_call.arguments,
+        arguments_state=tool_call.arguments_state,
+    )
     refusal: ToolPolicyResult | None = None
     if argument_error is not None:
         refusal = ToolPolicyResult(

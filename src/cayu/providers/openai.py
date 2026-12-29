@@ -154,6 +154,7 @@ from cayu.providers.base import (
     ToolDiscoveryProjectionRequest,
     ToolDiscoveryProjectionResult,
     UsageDialect,
+    _decode_json_object_arguments,
     _guard_normalized_provider_stream,
     _preflight_provider_portable_messages,
     _terminal_preserving_provider_stream,
@@ -2365,7 +2366,7 @@ def openai_response_events(
             events.append(call_event)
             completion_output_items.append(item)
             provider_state_items.append(
-                {"provider": "openai", "state": copy_json_value(item, "output_item")}
+                {"provider": "openai", "state": _provider_state_output_item(item)}
             )
         elif item_type == "tool_search_call":
             tool_search_call_count += 1
@@ -4491,6 +4492,29 @@ def _url_citation_event(
     return ModelStreamEvent.citation(payload)
 
 
+def _provider_state_output_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    copied = copy_json_value(item, "output_item")
+    if (
+        type(copied) is dict
+        and copied.get("type") == "function_call"
+        and isinstance(copied.get("arguments"), str)
+        and _decode_json_object_arguments(copied["arguments"]) is None
+        and isinstance(copied.get("call_id"), str)
+        and copied["call_id"].strip()
+        and isinstance(copied.get("name"), str)
+        and copied["name"].strip()
+    ):
+        copied["arguments"] = _json_arguments(
+            ToolCallPart(
+                tool_call_id=copied["call_id"],
+                tool_name=copied["name"],
+                arguments={},
+                arguments_state="unavailable",
+            ).continuation_arguments()
+        )
+    return copied
+
+
 def _function_call_event(
     item: Mapping[str, Any],
     item_index: int,
@@ -4513,22 +4537,12 @@ def _function_call_event(
             f"OpenAI function_call item {item_index} requires string arguments.",
             reason_code="function_call_item_requires_string_arguments",
         )
-    try:
-        decoded_arguments = json.loads(arguments)
-    except ValueError as exc:
-        raise OpenAIProtocolError(
-            f"OpenAI function_call item {item_index} arguments were not valid JSON.",
-            reason_code="function_call_item_arguments_were_not_valid_json",
-        ) from exc
-    if type(decoded_arguments) is not dict:
-        raise OpenAIProtocolError(
-            f"OpenAI function_call item {item_index} arguments must decode to an object.",
-            reason_code="function_call_item_arguments_must_decode_to_an_object",
-        )
+    decoded_arguments = _decode_json_object_arguments(arguments)
     return ModelStreamEvent.tool_call(
         id=call_id,
         name=name,
-        arguments=copy_json_value(decoded_arguments, "arguments"),
+        arguments={} if decoded_arguments is None else decoded_arguments,
+        arguments_state="unavailable" if decoded_arguments is None else "finalized",
     )
 
 
@@ -4903,12 +4917,26 @@ def _completed_event_from_response(
 ) -> ModelStreamEvent:
     if provider_state_items is None:
         provider_state_items = _provider_state_items_from_response(response)
+    usage_output = completion_output_items
+    if usage_output is None:
+        raw_output = response.get("output")
+        usage_output = raw_output if isinstance(raw_output, list) else []
+    arguments_replaced = any(
+        isinstance(item, Mapping)
+        and item.get("type") == "function_call"
+        and isinstance(item.get("arguments"), str)
+        and _decode_json_object_arguments(item["arguments"]) is None
+        for item in usage_output
+    )
     if reasoning_state == "server":
         response_id = _optional_string(response, "id")
         if response_id:
+            ref_state: dict[str, Any] = {"type": "response_ref", "id": response_id}
+            if arguments_replaced:
+                ref_state["arguments_replaced"] = True
             provider_state_items = [
                 *provider_state_items,
-                {"provider": "openai", "state": {"type": "response_ref", "id": response_id}},
+                {"provider": "openai", "state": ref_state},
             ]
     usage = response.get("usage")
     if usage is not None and not isinstance(usage, Mapping):
@@ -4927,10 +4955,6 @@ def _completed_event_from_response(
             "incomplete_details",
         ),
     }
-    usage_output = completion_output_items
-    if usage_output is None:
-        raw_output = response.get("output")
-        usage_output = raw_output if isinstance(raw_output, list) else []
     web_search_calls = sum(
         1
         for item in usage_output
@@ -5274,7 +5298,7 @@ def _provider_state_items_from_response(response: Mapping[str, Any]) -> list[dic
         item_type = item.get("type")
         if item_type in {"reasoning", "message", "function_call"}:
             provider_state_items.append(
-                {"provider": "openai", "state": copy_json_value(item, "output_item")}
+                {"provider": "openai", "state": _provider_state_output_item(item)}
             )
             continue
         if item_type == "tool_search_call":
@@ -5345,7 +5369,7 @@ def _provider_state_items_from_output_items(
                 reason_code="unsupported_openai_fallback_output_item_type",
             )
         provider_state_items.append(
-            {"provider": "openai", "state": copy_json_value(item, "output_item")}
+            {"provider": "openai", "state": _provider_state_output_item(item)}
         )
     return provider_state_items
 
@@ -5794,6 +5818,11 @@ def _stream_function_call_event(
                 reason_code=f"function_call_arguments_done_{field}_mismatch",
             )
     completed_arguments = event.get("arguments")
+    if completed_arguments is not None and not isinstance(completed_arguments, str):
+        raise OpenAIProtocolError(
+            "OpenAI stream field arguments must be a string.",
+            reason_code="stream_field_must_be_a_string",
+        )
     streamed_arguments = pending.arguments
     if (
         isinstance(completed_arguments, str)
@@ -5810,7 +5839,7 @@ def _stream_function_call_event(
         pending.name,
     )
     arguments = _first_string(
-        _mapping_optional_string(event, "arguments"),
+        completed_arguments,
         pending.arguments if pending.arguments else None,
     )
     output_item = {
@@ -6974,6 +7003,10 @@ def _server_prefix_has_unsafe_dynamic_tools(
     if latest_response_state is None or "targeted_tool_marker_id" not in latest_response_state:
         # A chained response without explicit ownership evidence cannot prove
         # that its provider-side prefix is safe to reuse. Rebuild neutrally.
+        return True
+    if latest_response_state.get("arguments_replaced") is True:
+        # A response whose malformed tool arguments were replaced locally must
+        # not chain from the server's raw copy. Rebuild neutrally with the placeholder.
         return True
     owned_marker_id = latest_response_state["targeted_tool_marker_id"]
     if owned_marker_id is None:

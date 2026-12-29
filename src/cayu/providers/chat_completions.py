@@ -94,6 +94,7 @@ from cayu.providers.base import (
     ModelStreamEvent,
     ModelStreamEventType,
     UsageDialect,
+    _decode_json_object_arguments,
     _preflight_provider_portable_messages,
     _terminal_preserving_provider_stream,
     copy_usage_dialect,
@@ -1882,21 +1883,13 @@ class _ToolCallAccumulator:
                     f"Chat Completions tool_call {position} is missing a name."
                 )
             raw_arguments = pending.arguments or "{}"
-            try:
-                decoded_arguments = json.loads(raw_arguments)
-            except ValueError as exc:
-                raise ChatCompletionsProtocolError(
-                    f"Chat Completions tool_call {position} arguments were not valid JSON."
-                ) from exc
-            if type(decoded_arguments) is not dict:
-                raise ChatCompletionsProtocolError(
-                    f"Chat Completions tool_call {position} arguments must decode to an object."
-                )
+            decoded_arguments = _decode_json_object_arguments(raw_arguments)
             tool_call_events.append(
                 ModelStreamEvent.tool_call(
                     id=pending.call_id,
                     name=pending.name,
-                    arguments=copy_json_value(decoded_arguments, "arguments"),
+                    arguments={} if decoded_arguments is None else decoded_arguments,
+                    arguments_state="unavailable" if decoded_arguments is None else "finalized",
                 )
             )
         return tool_call_events

@@ -1171,12 +1171,6 @@ def _chat_unfinished_events() -> Iterable[dict[str, Any]]:
             }
         ],
     }
-    yield {
-        "id": "chat-unfinished",
-        "object": "chat.completion.chunk",
-        "model": "chat-conformance",
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-    }
 
 
 def _chat_unfinished_reasoning_events() -> Iterable[dict[str, Any]]:

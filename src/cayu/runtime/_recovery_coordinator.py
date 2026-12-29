@@ -4517,6 +4517,7 @@ class RecoveryCoordinator:
                         secret_resolution_scope=pause_secret_resolution_scope,
                         registered_tool=registered_tool,
                         arguments=tool_call.arguments,
+                        arguments_state=tool_call.arguments_state,
                     )
                     reason = tool_execution.policy_denial_reason(public_policy_result)
                     blocked_result = tool_execution.blocked_tool_result(
@@ -5603,6 +5604,7 @@ class RecoveryCoordinator:
                         secret_resolution_scope=pause_secret_resolution_scope,
                         registered_tool=registered_tool,
                         arguments=tool_call.arguments,
+                        arguments_state=tool_call.arguments_state,
                     )
                     reason = tool_execution.policy_denial_reason(public_policy_result)
                     result = tool_execution.blocked_tool_result(

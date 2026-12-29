@@ -1305,7 +1305,6 @@ async def bedrock_converse_stream_events(
     tool_blocks: dict[int, _PendingToolUse] = {}
     reasoning_blocks: dict[int, _PendingReasoning] = {}
     started_block_indexes: set[int] = set()
-    malformed_tool_input = False
     # From the turn's first tool call, output is held until messageStop so that a
     # malformed_tool_use stop can withhold every call while keeping event order.
     held_events: list[ModelStreamEvent] = []
@@ -1483,8 +1482,16 @@ async def bedrock_converse_stream_events(
                 arguments = _model_tool_arguments(tool.input_json)
                 if arguments is None:
                     # Bedrock still ends the turn with its stop reason and usage;
-                    # messageStop decides whether that terminal admits it.
-                    malformed_tool_input = True
+                    # messageStop drops it on truncation or malformed_tool_use, and
+                    # yields it marked unavailable otherwise so the model can repair it.
+                    hold(
+                        ModelStreamEvent.tool_call(
+                            id=tool.id,
+                            name=tool.name,
+                            arguments={},
+                            arguments_state="unavailable",
+                        )
+                    )
                 else:
                     hold(
                         ModelStreamEvent.tool_call(id=tool.id, name=tool.name, arguments=arguments)
@@ -1527,8 +1534,6 @@ async def bedrock_converse_stream_events(
             if candidate_stop_reason in _BEDROCK_MALFORMED_TOOL_STOP_REASONS:
                 # A tool block still open at this stop holds cut-off input.
                 tool_blocks.clear()
-            elif malformed_tool_input:
-                raise BedrockProtocolError("Bedrock tool input was not a JSON object.")
             validate_terminal_assembly()
             accepted = lifecycle.accept(
                 StreamTransition(
@@ -1543,10 +1548,15 @@ async def bedrock_converse_stream_events(
                 continue
             for held_event in held_events:
                 if (
-                    candidate_stop_reason != _BEDROCK_MALFORMED_TOOL_USE
-                    or held_event.type is not ModelStreamEventType.TOOL_CALL
+                    held_event.type is ModelStreamEventType.TOOL_CALL
+                    and candidate_stop_reason in _BEDROCK_MALFORMED_TOOL_STOP_REASONS
+                    and (
+                        candidate_stop_reason == _BEDROCK_MALFORMED_TOOL_USE
+                        or held_event.payload.get("arguments_state") == "unavailable"
+                    )
                 ):
-                    yield held_event
+                    continue
+                yield held_event
             stop_reason = candidate_stop_reason
             observe_provider_semantic_progress(ProviderProgressKind.TERMINAL)
             if lifecycle.metadata_received:

@@ -209,8 +209,10 @@ reports the turn's stop reason and billed usage. On `malformed_tool_use` it
 drops every tool call of the turn, so none of them runs and the step is
 classified as failed. On `max_tokens` or `model_context_window_exceeded` it
 keeps the complete calls before the cut. Bedrock tool calls arrive when the
-turn ends rather than as each block finishes. Any other stop reason after
-malformed tool input is a protocol error.
+turn ends rather than as each block finishes. For any other stop reason, a
+call whose input isn't a JSON object is emitted with unavailable arguments so
+the runtime returns a blocked `invalid_arguments` result to the model instead
+of failing the run.
 
 ## OpenAI subscription
 

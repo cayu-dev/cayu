@@ -172,7 +172,12 @@ class ToolRoundPolicyRun:
         """
 
         keys = {
-            call.id: tool_call_key(call.transcript_tool_name, call.arguments) for call in tool_calls
+            call.id: (
+                object()
+                if call.arguments_state != "finalized"
+                else tool_call_key(call.transcript_tool_name, call.arguments)
+            )
+            for call in tool_calls
         }
         if self._asked and set(self._asked[-1].values()) != set(keys.values()):
             self._asked.clear()
