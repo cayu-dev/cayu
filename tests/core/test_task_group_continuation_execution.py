@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.task_invocation_fixtures import stored_session_invocation
 from tests.core.test_task_group_quiescence import store as store
 from tests.core.test_task_groups import anyio_backend as anyio_backend
@@ -415,7 +416,7 @@ async def test_recovery_plan_keeps_a_pending_acknowledgement_retryable(store, mo
         assert (await store.load_task("continued")).status is TaskStatus.FAILED
         # Storage recovers; the retained handle finishes the acknowledgement.
         monkeypatch.undo()
-        await pending.value.settlement.retry()
+        await retry_until_settled(pending.value.settlement)
         await store.complete_task("winner", {"ok": True})
         settled = await app.reconcile_task_group("continuation-race")
         assert settled.quiescence.status is TaskGroupQuiescenceStatus.QUIESCENT

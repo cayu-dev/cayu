@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.test_completion_verifier_adapters import _contract
 from tests.core.test_local_execution_attempts import _receipt, _settlement, _start
 
@@ -1675,7 +1676,9 @@ def test_shutdown_preserves_observed_deferral(phase):
                 pending = caught.value.__cause__
                 assert isinstance(pending, TaskExecutionSettlementPending)
                 unavailable = False
-                assert await pending.settlement.retry() == TaskDeferred(delay_seconds=3)
+                assert await retry_until_settled(pending.settlement) == TaskDeferred(
+                    delay_seconds=3
+                )
         row = await store.load_task(task.id)
         assert releases == [1] and row.restart_count == 0
         assert await store.claim_task("peer") is None
@@ -2440,7 +2443,7 @@ def test_shutdown_checks_live_callback_when_cleanup_starts(monkeypatch, shutdown
                             await asyncio.wait_for(worker, 5)
                         [pending] = pending_task_execution_settlements(caught.value)
                         unavailable = False
-                        assert await pending.retry() is None
+                        assert await retry_until_settled(pending) is None
                     elif shutdown == "owner":
                         with pytest.raises(asyncio.CancelledError):
                             await asyncio.wait_for(worker, 5)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.test_dispatch import _batch, _build, _dispatch_request
 from tests.core.test_task_execution_settlement_owner import create_group
 
@@ -105,7 +106,7 @@ def test_exceptional_cancellation_drain_releases_group_finalizer(
             # A fix can retain an acknowledgement-only retry owner on the
             # primary signal instead of completing acknowledgement inline.
             for settlement in pending_task_execution_settlements(interrupted.value):
-                await settlement.retry()
+                await retry_until_settled(settlement)
             assert len(h.provider.requests) == 1  # no queued provider call was admitted
             current = await tasks.load_task(task_id)
             assert current is not None

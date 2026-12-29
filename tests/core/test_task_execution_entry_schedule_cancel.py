@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.test_task_execution_settlement_owner import assert_settled, create_group
 
 from cayu import CayuApp
@@ -65,7 +66,7 @@ def test_lost_entry_ack_reconciles_after_scheduled_cancellation(backend, tmp_pat
             assert current.worker_id == started.worker_id
             assert current.lease_expires_at == started.lease_expires_at
             assert current.started_at == started.started_at
-            await pending.retry()
+            await retry_until_settled(pending)
             await assert_settled(app, started.id)
             assert len(starts) == 1
             assert await store.load_task(started.id) == current

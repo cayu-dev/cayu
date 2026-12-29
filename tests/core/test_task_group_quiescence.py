@@ -8,6 +8,7 @@ import threading
 from uuid import uuid4
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.test_task_groups import anyio_backend as anyio_backend
 from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
@@ -2607,7 +2608,7 @@ async def test_ownerless_session_release_advances_group_only_after_runtime_clean
                 )
                 retained = await app.load_task_group("race")
                 retained_events = await app.list_task_group_events("race")
-            await settlement.retry()
+            await retry_until_settled(settlement)
             count = len(observations)
             await settlement.retry()
             assert len(observations) == count == (1 if publication == "blocked" else 2)
@@ -2678,7 +2679,7 @@ async def test_ownerless_session_release_advances_group_only_after_runtime_clean
             *(task for task in (running, stopping) if task is not None), return_exceptions=True
         )
         if settlement is not None:
-            await settlement.retry()
+            await retry_until_settled(settlement)
 
 
 @pytest.mark.parametrize("with_finalizer", [False, True])

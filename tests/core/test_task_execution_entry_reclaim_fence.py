@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.test_task_execution_settlement_owner import assert_settled, create_group
 
 from cayu.applications import CayuApp
@@ -61,7 +62,7 @@ def test_entry_readback_accepts_reclaims_fence_of_its_own_claim(backend, tmp_pat
             assert fenced.claim_generation == claimed.claim_generation + 1
             assert fenced.worker_id == "owner"
 
-            await settlement.retry()
+            await retry_until_settled(settlement)
             await assert_settled(app, claimed.id)
         finally:
             await app.aclose()

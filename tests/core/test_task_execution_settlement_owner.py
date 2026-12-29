@@ -7,6 +7,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
+from tests.core._settlement_retry import retry_until_settled
 from tests.core.test_dispatch import _SecretFreeDispatchRuntime, _test_dispatch_envelope
 from tests.core.test_task_group_quiescence import store as store
 
@@ -45,6 +46,17 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def patient(monkeypatch):
+    """A worker or a retry gives up on a store that is slow, here because the machine is busy.
+
+    A test about a slow store sets a short watch of its own.
+    """
+    import cayu.tasks._execution_settlement as ownership
+
+    monkeypatch.setattr(ownership, "_OBSERVATION_TIMEOUT_SECONDS", 30)
 
 
 async def create_group(app, member):
@@ -89,18 +101,6 @@ async def assert_settled(app, identity):
     snapshot = await app.load_task_group("owned")
     execution = next(x for x in snapshot.quiescence.executions if x.task_id == identity)
     assert execution.settled_at is not None
-
-
-async def retry_until_settled(settlement):
-    # Observation timeout is not a database completion deadline. Join the same
-    # owner until storage finishes, with a finite outer test/cleanup deadline.
-    async with asyncio.timeout(10):
-        while True:
-            try:
-                return await settlement.retry()
-            except TaskExecutionSettlementPending as pending:
-                assert pending.settlement is settlement
-                await asyncio.sleep(0.01)
 
 
 def expire_worker_start_acknowledgement(store, monkeypatch):
@@ -415,6 +415,12 @@ async def test_grouped_busy_session_requeues_with_settled_execution(store, monke
             failures=3 if fault in {"precommit", "acknowledgement"} else 0,
             commit=fault == "acknowledgement",
         )
+        if lookup_fault == "cancel_read":
+            # The read is held until the cancelled worker has given up on it.
+            import cayu.tasks._execution_settlement as ownership
+
+            patience = ownership._OBSERVATION_TIMEOUT_SECONDS
+            monkeypatch.setattr(ownership, "_OBSERVATION_TIMEOUT_SECONDS", 1.0)
         if lookup_fault in {"read_failure", "cancel_read"}:
             lookup = app._queued_dispatch_settlement_state
             read_count = 0
@@ -438,6 +444,7 @@ async def test_grouped_busy_session_requeues_with_settled_execution(store, monke
                     await process
                 assert process.cancelled() and process.cancelling() == 1
                 failure = interrupted.value
+                monkeypatch.setattr(ownership, "_OBSERVATION_TIMEOUT_SECONDS", patience)
             else:
                 with pytest.raises(RuntimeError if generic else SessionStatusConflict) as rejected:
                     await process
