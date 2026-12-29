@@ -475,6 +475,9 @@ from cayu.sessions.records import SessionClosedConflict as SessionClosedConflict
 from cayu.sessions.records import SessionIdentity as SessionIdentity
 from cayu.sessions.records import SessionIdRetired as SessionIdRetired
 from cayu.sessions.records import SessionInputCheckpointPending as SessionInputCheckpointPending
+from cayu.sessions.records import (
+    SessionInterruptionCascadePending as SessionInterruptionCascadePending,
+)
 from cayu.sessions.records import SessionInvocationSnapshot as SessionInvocationSnapshot
 from cayu.sessions.records import SessionStateSnapshot as SessionStateSnapshot
 from cayu.sessions.records import SessionStatus as SessionStatus
@@ -919,6 +922,7 @@ __all__ = [
     "SessionInspectionIdentity",
     "SessionInspectionSummary",
     "SessionInspectionUsageSummary",
+    "SessionInterruptionCascadePending",
     "SessionInvocation",
     "SessionInvocationAdmission",
     "SessionInvocationBinding",

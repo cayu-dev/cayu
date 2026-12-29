@@ -794,6 +794,17 @@ class SessionWakeCheckpointPending(RuntimeError):
     """
 
 
+class SessionInterruptionCascadePending(RuntimeError):
+    """Admission was blocked by an unfinished ``pending_interruption_cascade`` checkpoint.
+
+    An interruption cascade stops background and durable subagent descendants
+    after an operator interruption. Continuation waits while a cascade is in
+    progress, and raises this refusal when the cascade failed (or cannot be
+    waited on without deadlocking), requiring an explicit retry via
+    ``interrupt_session(...)``.
+    """
+
+
 class SessionToolEffectPending(RuntimeError):
     """A new message was refused because a tool call's outside effect is unknown.
 

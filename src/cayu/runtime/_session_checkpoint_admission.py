@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from cayu.approvals.user_input import (
     user_input_lifecycle_authority_from_checkpoint,
 )
 from cayu.approvals.wakes import require_no_pending_wake
+from cayu.deadlines import (
+    ExecutionDeadline,
+    current_execution_deadline,
+    deadline_from_metadata,
+    effective_deadline,
+)
 from cayu.egress.transitions import (
     EgressAuthorityTransitionConflict,
     SessionCheckpointEgressAuthorityTransitionStore,
@@ -47,6 +54,7 @@ from cayu.sessions.records import (
     Session,
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
+    SessionInterruptionCascadePending,
     SessionStatus,
     SessionToolEffectPending,
     SessionWakeCheckpointPending,
@@ -334,9 +342,51 @@ def _reject_unresumable_session_checkpoint(
     ):
         raise RuntimeError("Session has a pending tool round.")
     if checkpoint is not None and _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in checkpoint:
-        raise RuntimeError("Session has an incomplete background interruption cascade.")
+        raise SessionInterruptionCascadePending(
+            "Session has an incomplete background interruption cascade."
+        )
     if checkpoint is not None and not allow_active_operation:
         operations = _session_operation_state._session_operation_state(checkpoint)
         active_operation_id = operations.get("active_operation_id")
         if active_operation_id is not None:
             raise RuntimeError(f"Session has an active durable operation: {active_operation_id}")
+
+
+def _resume_cascade_wait_deadline(
+    loaded_session: Session,
+    preparation: _ResumePreparation,
+) -> ExecutionDeadline:
+    if preparation.deadline_admission is not None:
+        target_deadline = deadline_from_metadata(preparation.deadline_admission.target_metadata)
+    elif preparation.request.execution_deadline is not None:
+        target_deadline = preparation.request.execution_deadline
+    else:
+        target_deadline = loaded_session.execution_deadline
+    return effective_deadline(current_execution_deadline(), target_deadline)
+
+
+async def _load_resume_checkpoint(
+    engine: SessionEngine,
+    preparation: _ResumePreparation,
+    loaded_session: Session,
+    check_resume_owner: Callable[[dict[str, Any] | None], Awaitable[Event | None]],
+) -> tuple[dict[str, Any] | None, Event | None]:
+    """Load the resume checkpoint, waiting for any in-flight interruption cascade."""
+    checkpoint = await engine.session_store.load_checkpoint(loaded_session.id)
+    if (replay := await check_resume_owner(checkpoint)) is not None:
+        return checkpoint, replay
+    if checkpoint is not None and _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in checkpoint:
+        coordinator = engine._session_finalization._background_interruption_coordinator
+        cascade_state = await coordinator.wait_for_pending_interruption_cascade(
+            loaded_session.id,
+            deadline=_resume_cascade_wait_deadline(loaded_session, preparation),
+        )
+        if cascade_state == "pending":
+            raise SessionInterruptionCascadePending(
+                "Session has an incomplete background interruption cascade still in progress."
+            )
+        if cascade_state == "none":
+            checkpoint = await engine.session_store.load_checkpoint(loaded_session.id)
+            if (replay := await check_resume_owner(checkpoint)) is not None:
+                return checkpoint, replay
+    return checkpoint, None

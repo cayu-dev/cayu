@@ -10,7 +10,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from cayu._task_wait import (
@@ -26,6 +26,7 @@ from cayu.approvals.tools import (
     ResolutionActor,
     resolution_actor_payload,
 )
+from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
 from cayu.events import (
     Event,
     EventType,
@@ -87,6 +88,15 @@ _BACKGROUND_INTERRUPTION_COORDINATOR_STOP: ContextVar[asyncio.Event | None] = Co
 _BACKGROUND_CASCADE_INTERRUPTION: ContextVar[bool] = ContextVar(
     "cayu_background_cascade_interruption", default=False
 )
+_BACKGROUND_CASCADE_WAIT_REENTRANT: ContextVar[bool] = ContextVar(
+    "cayu_background_cascade_wait_reentrant", default=False
+)
+_BACKGROUND_CASCADE_ALLOW_FAILED_RETRY: ContextVar[bool] = ContextVar(
+    "cayu_background_cascade_allow_failed_retry", default=True
+)
+_BACKGROUND_CASCADE_RECLAIM_UNSTARTED_CLAIM: ContextVar[tuple[str, int, str] | None] = ContextVar(
+    "cayu_background_cascade_reclaim_unstarted_claim", default=None
+)
 
 
 def interruption_cascade_suppressed() -> bool:
@@ -137,6 +147,16 @@ def _background_cascade_interruption() -> Iterator[None]:
             _BACKGROUND_CASCADE_INTERRUPTION.reset(token)
 
 
+@contextmanager
+def _background_cascade_wait_reentrant() -> Iterator[None]:
+    token = _BACKGROUND_CASCADE_WAIT_REENTRANT.set(True)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):
+            _BACKGROUND_CASCADE_WAIT_REENTRANT.reset(token)
+
+
 def _is_background_subagent_session(session: Session) -> bool:
     subagent = session.metadata.get("subagent")
     return isinstance(subagent, dict) and subagent.get("mode") in {
@@ -167,6 +187,119 @@ def _interruption_cascade_marker_datetime(marker: dict[str, Any], key: str) -> d
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"Pending interruption cascade {key} must be timezone-aware.")
     return parsed.astimezone(UTC)
+
+
+def _parse_interruption_cascade_marker_fields(
+    marker: Any,
+) -> (
+    tuple[
+        str,
+        int,
+        bool,
+        str | None,
+        datetime | None,
+        datetime | None,
+        tuple[Any, ...],
+    ]
+    | None
+):
+    if type(marker) is not dict:
+        return None
+    attempt_id = marker.get("attempt_id")
+    interrupt_payload = marker.get("interrupt_payload")
+    generation = marker.get("generation", 0)
+    if (
+        type(attempt_id) is not str
+        or not attempt_id.strip()
+        or type(interrupt_payload) is not dict
+        or type(generation) is not int
+        or generation < 0
+    ):
+        return None
+    failure_recorded = marker.get("failure_recorded", False)
+    if type(failure_recorded) is not bool:
+        return None
+    try:
+        claim_id = marker.get("claim_id")
+        claim_expires_at = _interruption_cascade_marker_datetime(
+            marker,
+            "claim_expires_at",
+        )
+        if claim_id is not None:
+            if (
+                type(claim_id) is not str
+                or not claim_id.strip()
+                or claim_expires_at is None
+                or generation < 1
+            ):
+                return None
+        elif claim_expires_at is not None:
+            return None
+        created_at = _interruption_cascade_marker_datetime(marker, "created_at")
+    except ValueError:
+        return None
+    fingerprint = (
+        attempt_id,
+        generation,
+        claim_id,
+        marker.get("claim_expires_at"),
+        marker.get("created_at"),
+        failure_recorded,
+    )
+    return (
+        attempt_id,
+        generation,
+        failure_recorded,
+        claim_id,
+        claim_expires_at,
+        created_at,
+        fingerprint,
+    )
+
+
+def _classify_interruption_cascade_marker(
+    marker: Any,
+    *,
+    store_now: datetime,
+) -> tuple[Literal["none", "pending", "failed"], tuple[Any, ...] | None, float | None]:
+    if marker is None:
+        return "none", None, None
+    parsed = _parse_interruption_cascade_marker_fields(marker)
+    if parsed is None:
+        return "failed", None, None
+    _, _, failure_recorded, claim_id, claim_expires_at, created_at, fingerprint = parsed
+    if claim_id is not None:
+        assert claim_expires_at is not None
+        remaining_s = (claim_expires_at - store_now).total_seconds()
+        if remaining_s > 0:
+            return "pending", fingerprint, remaining_s
+        return "failed", None, None
+    if failure_recorded or created_at is None:
+        return "failed", None, None
+    unclaimed_grace = timedelta(seconds=interruption_cascade_lease_seconds())
+    remaining_s = (created_at + unclaimed_grace - store_now).total_seconds()
+    if remaining_s > 0:
+        return "pending", fingerprint, remaining_s
+    return "failed", None, None
+
+
+def _inspect_projected_interruption_cascade_marker(
+    projected: dict[str, Any] | None,
+) -> tuple[Literal["none", "maybe_pending", "failed"], tuple[Any, ...] | None]:
+    if projected is None:
+        return "none", None
+    parsed = _parse_interruption_cascade_marker_fields(projected)
+    if parsed is None:
+        return "failed", None
+    _, _, failure_recorded, claim_id, _, created_at, fingerprint = parsed
+    if claim_id is None and (failure_recorded or created_at is None):
+        return "failed", None
+    return "maybe_pending", fingerprint
+
+
+def _require_cascade_wait_deadline(deadline: ExecutionDeadline | None) -> None:
+    if deadline is not None and deadline.expired:
+        raise ExecutionDeadlineExceeded(deadline, "interruption_cascade")
 
 
 def _copy_interruption_cascade_retry_request(value: Any) -> dict[str, Any] | None:
@@ -251,6 +384,8 @@ class _DeferredBackgroundInterruption:
     retry_at_monotonic: float
     drain_required: bool
     retry_request: dict[str, Any] | None = None
+    allow_failed_retry: bool = True
+    reclaim_unstarted_claim: tuple[str, int, str] | None = None
 
 
 class BackgroundInterruptionCoordinator:
@@ -286,10 +421,26 @@ class BackgroundInterruptionCoordinator:
         self._worker_stop = asyncio.Event()
         self._states: dict[str, _BackgroundInterruptionCascadeState] = {}
         self._cascade_completions: set[asyncio.Future[None]] = set()
+        self._waiters: dict[str, set[asyncio.Event]] = {}
         self._draining = False
         self._sealed = False
         self._shutdown_active = False
         self._workers_stopped = asyncio.Event()
+
+    def _notify_waiters(self, parent_session_id: str) -> None:
+        waiters = self._waiters.get(parent_session_id)
+        if not waiters:
+            return
+        for waiter in tuple(waiters):
+            waiter.set()
+
+    def _notify_all_waiters(self) -> None:
+        for waiters in tuple(self._waiters.values()):
+            for waiter in tuple(waiters):
+                waiter.set()
+
+    def _has_local_cascade_activity(self, parent_session_id: str) -> bool:
+        return self.is_pending(parent_session_id) or parent_session_id in self._states
 
     def _safe_exception_message(self, error: BaseException) -> str:
         return self._secret_redactor.redact_text_bounded(
@@ -350,6 +501,7 @@ class BackgroundInterruptionCoordinator:
             self._deferred.clear()
             self._deferred_task = None
             self._draining = False
+            self._notify_all_waiters()
 
     async def _drain_background_interruptions_started(self, timeout_s: float) -> bool:
         self._deferred = {
@@ -437,6 +589,7 @@ class BackgroundInterruptionCoordinator:
             self._worker_stop = asyncio.Event()
             self._shutdown_active = False
             self._workers_stopped.clear()
+            self._notify_all_waiters()
 
     async def _finish_background_interruption_work(self) -> None:
         deferred_task = self._deferred_task
@@ -477,6 +630,8 @@ class BackgroundInterruptionCoordinator:
         create_if_missing: bool,
         retry_request: dict[str, Any] | None = None,
         allow_during_drain: bool = False,
+        allow_failed_retry: bool = True,
+        reclaim_unstarted_claim: tuple[str, int, str] | None = None,
     ) -> asyncio.Task[None] | None:
         retry_request = _copy_interruption_cascade_retry_request(retry_request)
         existing = self._tasks_by_parent.get(parent_session_id)
@@ -484,10 +639,25 @@ class BackgroundInterruptionCoordinator:
             return existing
         deferred = self._deferred.get(parent_session_id)
         if deferred is not None:
-            if retry_request is not None:
+            if (
+                retry_request is not None
+                or (allow_failed_retry and not deferred.allow_failed_retry)
+                or (
+                    reclaim_unstarted_claim is not None
+                    and reclaim_unstarted_claim != deferred.reclaim_unstarted_claim
+                )
+            ):
                 self._deferred[parent_session_id] = replace(
                     deferred,
-                    retry_request=retry_request,
+                    retry_request=(
+                        retry_request if retry_request is not None else deferred.retry_request
+                    ),
+                    allow_failed_retry=deferred.allow_failed_retry or allow_failed_retry,
+                    reclaim_unstarted_claim=(
+                        reclaim_unstarted_claim
+                        if reclaim_unstarted_claim is not None
+                        else deferred.reclaim_unstarted_claim
+                    ),
                 )
             return None
         if (self._draining or self._sealed) and not allow_during_drain:
@@ -499,6 +669,8 @@ class BackgroundInterruptionCoordinator:
                 retry_after_seconds=0.0,
                 drain_required=True,
                 retry_request=retry_request,
+                allow_failed_retry=allow_failed_retry,
+                reclaim_unstarted_claim=reclaim_unstarted_claim,
             )
             return None
         # The cascade outlives its run/request task. Preserve tracing and other
@@ -509,6 +681,14 @@ class BackgroundInterruptionCoordinator:
         task_context.run(
             _BACKGROUND_INTERRUPTION_COORDINATOR_STOP.set,
             self._stop,
+        )
+        task_context.run(
+            _BACKGROUND_CASCADE_ALLOW_FAILED_RETRY.set,
+            allow_failed_retry,
+        )
+        task_context.run(
+            _BACKGROUND_CASCADE_RECLAIM_UNSTARTED_CLAIM.set,
+            reclaim_unstarted_claim,
         )
         if create_if_missing and retry_request is None:
             cascade = self.run_cascade(
@@ -537,6 +717,7 @@ class BackgroundInterruptionCoordinator:
             if self._tasks_by_parent.get(parent_session_id) is completed:
                 self._tasks_by_parent.pop(parent_session_id, None)
             self._deferred_wakeup.set()
+            self._notify_waiters(parent_session_id)
             if completed.cancelled():
                 return
             exception = completed.exception()
@@ -560,6 +741,8 @@ class BackgroundInterruptionCoordinator:
         retry_after_seconds: float,
         drain_required: bool,
         retry_request: dict[str, Any] | None,
+        allow_failed_retry: bool = True,
+        reclaim_unstarted_claim: tuple[str, int, str] | None = None,
     ) -> None:
         if (self._draining or self._sealed) and not drain_required:
             return
@@ -574,6 +757,8 @@ class BackgroundInterruptionCoordinator:
                 retry_at_monotonic=retry_at_monotonic,
                 drain_required=drain_required,
                 retry_request=_copy_interruption_cascade_retry_request(retry_request),
+                allow_failed_retry=allow_failed_retry,
+                reclaim_unstarted_claim=reclaim_unstarted_claim,
             )
         else:
             self._deferred[parent_session_id] = _DeferredBackgroundInterruption(
@@ -587,6 +772,12 @@ class BackgroundInterruptionCoordinator:
                     _copy_interruption_cascade_retry_request(retry_request)
                     if retry_request is not None
                     else existing.retry_request
+                ),
+                allow_failed_retry=existing.allow_failed_retry or allow_failed_retry,
+                reclaim_unstarted_claim=(
+                    reclaim_unstarted_claim
+                    if reclaim_unstarted_claim is not None
+                    else existing.reclaim_unstarted_claim
                 ),
             )
         self._deferred_wakeup.set()
@@ -621,7 +812,11 @@ class BackgroundInterruptionCoordinator:
                         create_if_missing=False,
                         retry_request=deferred.retry_request,
                         allow_during_drain=True,
+                        allow_failed_retry=deferred.allow_failed_retry,
+                        reclaim_unstarted_claim=deferred.reclaim_unstarted_claim,
                     )
+                    if not self._has_local_cascade_activity(parent_session_id):
+                        self._notify_waiters(parent_session_id)
                 if not self._deferred:
                     return
                 if due:
@@ -683,7 +878,19 @@ class BackgroundInterruptionCoordinator:
         interrupt_payload: dict[str, Any],
         create_if_missing: bool = True,
         retry_request: dict[str, Any] | None = None,
+        allow_failed_retry: bool | None = None,
+        reclaim_unstarted_claim: tuple[str, int, str] | None = None,
     ) -> None:
+        effective_allow_failed_retry = (
+            _BACKGROUND_CASCADE_ALLOW_FAILED_RETRY.get()
+            if allow_failed_retry is None
+            else allow_failed_retry
+        )
+        effective_reclaim_unstarted_claim = (
+            _BACKGROUND_CASCADE_RECLAIM_UNSTARTED_CLAIM.get()
+            if reclaim_unstarted_claim is None
+            else reclaim_unstarted_claim
+        )
         if _SUPPRESS_BACKGROUND_INTERRUPTION_CASCADE.get():
             return
         coordinator_stop = _BACKGROUND_INTERRUPTION_COORDINATOR_STOP.get()
@@ -719,19 +926,18 @@ class BackgroundInterruptionCoordinator:
             return
 
         claim_started_monotonic = time.monotonic()
-        if retry_request is None:
-            marker = await self.claim_pending_interruption_cascade(
-                parent_session_id,
-                interrupt_payload,
-                create_if_missing=create_if_missing,
-            )
-        else:
-            marker = await self.claim_pending_interruption_cascade(
-                parent_session_id,
-                interrupt_payload,
-                create_if_missing=create_if_missing,
-                retry_request=retry_request,
-            )
+        claim_kwargs: dict[str, Any] = {"create_if_missing": create_if_missing}
+        if retry_request is not None:
+            claim_kwargs["retry_request"] = retry_request
+        if not effective_allow_failed_retry:
+            claim_kwargs["allow_failed_retry"] = False
+        if effective_reclaim_unstarted_claim is not None:
+            claim_kwargs["reclaim_unstarted_claim"] = effective_reclaim_unstarted_claim
+        marker = await self.claim_pending_interruption_cascade(
+            parent_session_id,
+            interrupt_payload,
+            **claim_kwargs,
+        )
         # A storage implementation may delay or suppress task cancellation.
         # The captured generation event remains set after hard cleanup even
         # after the application has installed a fresh event for future work.
@@ -743,6 +949,25 @@ class BackgroundInterruptionCoordinator:
                 return
             if current_marker is None:
                 return
+            matches_unstarted_reclaim = (
+                effective_reclaim_unstarted_claim is not None
+                and not current_marker.get("failure_recorded", False)
+                and (
+                    current_marker.get("attempt_id"),
+                    current_marker.get("generation", 0),
+                    current_marker.get("claim_id"),
+                )
+                == effective_reclaim_unstarted_claim
+            )
+            if (
+                not effective_allow_failed_retry
+                and not matches_unstarted_reclaim
+                and (
+                    current_marker.get("failure_recorded", False)
+                    or current_marker.get("generation", 0) >= 1
+                )
+            ):
+                return
             self.defer(
                 parent_session_id=parent_session_id,
                 interrupt_payload=current_marker["interrupt_payload"],
@@ -753,6 +978,10 @@ class BackgroundInterruptionCoordinator:
                 retry_after_seconds=_BACKGROUND_INTERRUPTION_HEARTBEAT_RETRY_SECONDS,
                 drain_required=False,
                 retry_request=retry_request,
+                allow_failed_retry=effective_allow_failed_retry,
+                reclaim_unstarted_claim=(
+                    effective_reclaim_unstarted_claim if matches_unstarted_reclaim else None
+                ),
             )
             return
         claim_deadline_monotonic = claim_started_monotonic + _BACKGROUND_INTERRUPTION_LEASE_SECONDS
@@ -768,6 +997,12 @@ class BackgroundInterruptionCoordinator:
                 retry_after_seconds=_BACKGROUND_INTERRUPTION_HEARTBEAT_RETRY_SECONDS,
                 drain_required=False,
                 retry_request=retry_request,
+                allow_failed_retry=effective_allow_failed_retry,
+                reclaim_unstarted_claim=(
+                    marker["attempt_id"],
+                    marker["generation"],
+                    marker["claim_id"],
+                ),
             )
             return
         state = _BackgroundInterruptionCascadeState(
@@ -789,7 +1024,8 @@ class BackgroundInterruptionCoordinator:
         self._cascade_completions.add(completion)
         heartbeat = asyncio.create_task(self._heartbeat_background_interruption_claim(state))
         try:
-            await self._run_claimed_background_interruption_cascade(state)
+            with _background_cascade_wait_reentrant():
+                await self._run_claimed_background_interruption_cascade(state)
         finally:
             try:
                 heartbeat.cancel()
@@ -808,6 +1044,7 @@ class BackgroundInterruptionCoordinator:
                     self._states.pop(parent_session_id, None)
                 self._cascade_completions.discard(completion)
                 completion.set_result(None)
+                self._notify_waiters(parent_session_id)
 
     async def _run_claimed_background_interruption_cascade(
         self,
@@ -1052,7 +1289,8 @@ class BackgroundInterruptionCoordinator:
         while not stop.is_set():
             node = await self._queue.get()
             try:
-                await self._process_background_interruption_node(node)
+                with _background_cascade_wait_reentrant():
+                    await self._process_background_interruption_node(node)
             except asyncio.CancelledError:
                 node.state.claim_lost.set()
                 raise
@@ -1403,6 +1641,8 @@ class BackgroundInterruptionCoordinator:
         *,
         create_if_missing: bool = True,
         retry_request: dict[str, Any] | None = None,
+        allow_failed_retry: bool = True,
+        reclaim_unstarted_claim: tuple[str, int, str] | None = None,
     ) -> dict[str, Any] | None:
         retry_request = _copy_interruption_cascade_retry_request(retry_request)
         resolved_marker: dict[str, Any] | None = None
@@ -1450,6 +1690,17 @@ class BackgroundInterruptionCoordinator:
             if type(generation) is not int or generation < 0:
                 raise ValueError("Pending interruption cascade generation must be non-negative.")
             claim_id = marker.get("claim_id")
+            is_unstarted_reclaim = (
+                reclaim_unstarted_claim is not None
+                and not failure_recorded
+                and (attempt_id, generation, claim_id) == reclaim_unstarted_claim
+            )
+            if (
+                not allow_failed_retry
+                and not is_unstarted_reclaim
+                and (failure_recorded or generation >= 1)
+            ):
+                return None
             claim_expires_at = _interruption_cascade_marker_datetime(
                 marker,
                 "claim_expires_at",
@@ -1635,71 +1886,165 @@ class BackgroundInterruptionCoordinator:
 
         await self._session_store.transform_checkpoint_with_store_time(session_id, transform)
 
-    async def cascade_status(self, session_id: str) -> str:
-        """Return the public control-plane state of a session's durable cascade."""
-        durable_status = "none"
+    async def _inspect_durable_cascade_with_store_time(
+        self,
+        session_id: str,
+    ) -> tuple[Literal["none", "pending", "failed"], tuple[Any, ...] | None, float | None]:
+        durable_status: Literal["none", "pending", "failed"] = "none"
+        fingerprint: tuple[Any, ...] | None = None
+        remaining_s: float | None = None
 
         def inspect(
             _session: Session,
             checkpoint: dict[str, Any] | None,
             store_now: datetime,
         ) -> None:
-            nonlocal durable_status
-            if checkpoint is None:
-                return None
-            marker = checkpoint.get(_PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY)
-            if marker is None:
-                return None
-            durable_status = "failed"
-            if type(marker) is not dict:
-                return None
-            attempt_id = marker.get("attempt_id")
-            interrupt_payload = marker.get("interrupt_payload")
-            generation = marker.get("generation", 0)
-            if (
-                type(attempt_id) is not str
-                or not attempt_id.strip()
-                or type(interrupt_payload) is not dict
-                or type(generation) is not int
-                or generation < 0
-            ):
-                return None
-            failure_recorded = marker.get("failure_recorded", False)
-            if type(failure_recorded) is not bool:
-                return None
-            try:
-                claim_id = marker.get("claim_id")
-                claim_expires_at = _interruption_cascade_marker_datetime(
-                    marker,
-                    "claim_expires_at",
-                )
-                if claim_id is not None:
-                    if (
-                        type(claim_id) is not str
-                        or not claim_id.strip()
-                        or claim_expires_at is None
-                        or generation < 1
-                    ):
-                        return None
-                elif claim_expires_at is not None:
-                    return None
-                created_at = _interruption_cascade_marker_datetime(marker, "created_at")
-            except ValueError:
-                return None
-            if claim_id is not None:
-                assert claim_expires_at is not None
-                durable_status = "pending" if claim_expires_at > store_now else "failed"
-                return None
-            if failure_recorded or created_at is None:
-                return None
-            unclaimed_grace = timedelta(seconds=interruption_cascade_lease_seconds())
-            durable_status = "pending" if created_at + unclaimed_grace > store_now else "failed"
+            nonlocal durable_status, fingerprint, remaining_s
+            marker = (
+                None
+                if checkpoint is None
+                else checkpoint.get(_PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY)
+            )
+            durable_status, fingerprint, remaining_s = _classify_interruption_cascade_marker(
+                marker,
+                store_now=store_now,
+            )
             return None
 
         await self._session_store.transform_checkpoint_with_store_time(session_id, inspect)
+        return durable_status, fingerprint, remaining_s
+
+    async def cascade_status(self, session_id: str) -> str:
+        """Return the public control-plane state of a session's durable cascade."""
+        durable_status, _, _ = await self._inspect_durable_cascade_with_store_time(session_id)
         if self.is_pending(session_id):
             return "pending"
         return durable_status
+
+    async def wait_for_pending_interruption_cascade(
+        self,
+        session_id: str,
+        *,
+        deadline: ExecutionDeadline | None = None,
+    ) -> Literal["none", "pending", "failed"]:
+        """Observe an in-progress cascade until it settles, fails, or expires.
+
+        Strictly read-only: never claims or retries a cascade, and returns
+        ``"pending"`` immediately when invoked from inside a running cascade
+        hook or event sink so coordinator-owned callbacks cannot deadlock
+        against their own parent.
+        """
+        if background_cascade_interruption_active() or _BACKGROUND_CASCADE_WAIT_REENTRANT.get():
+            return "pending"
+        _require_cascade_wait_deadline(deadline)
+        remaining = None if deadline is None else deadline.remaining_seconds()
+        if remaining is not None and remaining <= 0:
+            assert deadline is not None
+            raise ExecutionDeadlineExceeded(deadline, "interruption_cascade")
+        try:
+            async with asyncio.timeout(remaining) as timer:
+                result = await self._wait_for_pending_interruption_cascade_body(
+                    session_id,
+                    deadline=deadline,
+                )
+        except TimeoutError:
+            if not timer.expired() or deadline is None:
+                raise
+            raise ExecutionDeadlineExceeded(deadline, "interruption_cascade") from None
+        _require_cascade_wait_deadline(deadline)
+        return result
+
+    async def _wait_for_pending_interruption_cascade_body(
+        self,
+        session_id: str,
+        *,
+        deadline: ExecutionDeadline | None,
+    ) -> Literal["none", "pending", "failed"]:
+        while True:
+            _require_cascade_wait_deadline(deadline)
+            while self._has_local_cascade_activity(session_id):
+                _require_cascade_wait_deadline(deadline)
+                waiter = asyncio.Event()
+                waiters = self._waiters.setdefault(session_id, set())
+                waiters.add(waiter)
+                try:
+                    if not self._has_local_cascade_activity(session_id):
+                        break
+                    await waiter.wait()
+                finally:
+                    waiters.discard(waiter)
+                    if not waiters:
+                        self._waiters.pop(session_id, None)
+
+            _require_cascade_wait_deadline(deadline)
+            projected = await self._session_store.load_interruption_cascade_marker(session_id)
+            _require_cascade_wait_deadline(deadline)
+            proj_state, _ = _inspect_projected_interruption_cascade_marker(projected)
+            if proj_state == "none":
+                return "none"
+            if proj_state == "failed":
+                if self._has_local_cascade_activity(session_id):
+                    continue
+                return "failed"
+
+            try:
+                (
+                    durable_status,
+                    fingerprint,
+                    remaining_s,
+                ) = await self._inspect_durable_cascade_with_store_time(session_id)
+            except KeyError:
+                _require_cascade_wait_deadline(deadline)
+                return "none"
+            _require_cascade_wait_deadline(deadline)
+            if durable_status == "none":
+                return "none"
+            if durable_status == "failed":
+                if self._has_local_cascade_activity(session_id):
+                    continue
+                return "failed"
+
+            assert remaining_s is not None
+            recheck_window = min(
+                max(remaining_s, _ACTIVE_INTERRUPTED_EVENT_WAIT_INTERVAL_S),
+                _BACKGROUND_INTERRUPTION_HEARTBEAT_RETRY_SECONDS,
+            )
+            recheck_at = time.monotonic() + recheck_window
+            poll_interval = _ACTIVE_INTERRUPTED_EVENT_WAIT_INTERVAL_S
+            while True:
+                if self._has_local_cascade_activity(session_id):
+                    break
+                _require_cascade_wait_deadline(deadline)
+                until_recheck = max(0.0, recheck_at - time.monotonic())
+                sleep_s = min(poll_interval, until_recheck)
+                if deadline is not None:
+                    deadline_remaining = deadline.remaining_seconds()
+                    if deadline_remaining is not None:
+                        if deadline_remaining <= 0:
+                            raise ExecutionDeadlineExceeded(deadline, "interruption_cascade")
+                        sleep_s = min(sleep_s, deadline_remaining)
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+                if self._has_local_cascade_activity(session_id):
+                    break
+                _require_cascade_wait_deadline(deadline)
+                projected = await self._session_store.load_interruption_cascade_marker(session_id)
+                _require_cascade_wait_deadline(deadline)
+                proj_state, proj_fingerprint = _inspect_projected_interruption_cascade_marker(
+                    projected
+                )
+                if proj_state == "none":
+                    return "none"
+                if proj_state == "failed":
+                    if self._has_local_cascade_activity(session_id):
+                        break
+                    return "failed"
+                if proj_fingerprint != fingerprint or time.monotonic() >= recheck_at:
+                    break
+                poll_interval = min(
+                    poll_interval * 2.0,
+                    _BACKGROUND_INTERRUPTION_HEARTBEAT_RETRY_SECONDS,
+                )
 
     async def clear_pending_interruption_cascade(self, session_id: str) -> str | None:
         cleared_attempt_id: str | None = None

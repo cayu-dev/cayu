@@ -1233,6 +1233,9 @@ hasn't ended. It then has that one successor and never starts again. Close it fi
 (`app.close_session`) when it was interrupted and still keeps a sandbox, or when nobody knows
 whether one of its calls took effect: the successor then starts with the names of those calls,
 and `unknown_tool_calls` lists them.
+If the session was just interrupted, rolling it over waits for any in-progress background
+subagent stop cascade to finish (bounded by the execution deadline), and refuses only if
+that cascade failed until it is retried with `interrupt_session(...)`.
 Deep guide: `cayu guide docs/session-forks`.
 
 ## Recurring work on a schedule

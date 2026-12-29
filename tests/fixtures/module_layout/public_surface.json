@@ -4366,6 +4366,7 @@
           "SessionIdRetired",
           "SessionIdentity",
           "SessionInputCheckpointPending",
+          "SessionInterruptionCascadePending",
           "SessionInvocationSnapshot",
           "SessionStateSnapshot",
           "SessionStatus",

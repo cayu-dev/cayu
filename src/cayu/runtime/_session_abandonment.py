@@ -18,6 +18,7 @@ from cayu.approvals.user_input import (
     pending_user_input_from_checkpoint,
 )
 from cayu.approvals.wakes import PENDING_WAKE_CHECKPOINT_KEY
+from cayu.deadlines import current_execution_deadline
 from cayu.events import (
     Event,
     EventType,
@@ -36,7 +37,10 @@ from cayu.runtime._failed_session_debts import (
 )
 from cayu.runtime._held_tool_call_stop import taken_calls
 from cayu.runtime._inline_dispatch import nothing_pruned_since
-from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
+from cayu.runtime._interruption_coordinator import (
+    _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
+    _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
+)
 from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
 from cayu.runtime._terminal_evidence_reader import ended_before_pruning
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
@@ -2059,6 +2063,33 @@ class SessionAbandonment:
                 session, await self._session_store.load_checkpoint(session_id)
             )
 
+    async def _wait_for_interruption_cascade(
+        self,
+        session: Session,
+        checkpoint: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if (
+            session.status is not SessionStatus.INTERRUPTED
+            or checkpoint is None
+            or _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY not in checkpoint
+        ):
+            return checkpoint
+        coordinator = self._session_recovery._background_interruption_coordinator
+        cascade_state = await coordinator.wait_for_pending_interruption_cascade(
+            session.id,
+            deadline=current_execution_deadline(),
+        )
+        if cascade_state == "pending":
+            raise SessionStatusConflict(
+                "Session has an incomplete background interruption cascade still in progress."
+            )
+        if cascade_state == "failed":
+            raise SessionStatusConflict(
+                "Session has an incomplete background interruption cascade. "
+                "Retry the interruption before closing it."
+            )
+        return await self._session_store.load_checkpoint(session.id)
+
     async def _require_all_closable(
         self,
         session: Session,
@@ -2075,6 +2106,7 @@ class SessionAbandonment:
         stopped by the time of the checks.
         """
 
+        checkpoint = await self._wait_for_interruption_cascade(session, checkpoint)
         found, running = await self._found_below(session.id)
         external_wait = await self._require_closable(
             session, checkpoint, from_parent=False, waiting_on=waiting_on
@@ -2126,6 +2158,7 @@ class SessionAbandonment:
         Returns the external wait that the session holds in ``checkpoint``.
         """
 
+        checkpoint = await self._wait_for_interruption_cascade(session, checkpoint)
         if PENDING_WAKE_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict(
                 "Session is asleep until its wake; interrupt it first, which cancels the "

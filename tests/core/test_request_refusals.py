@@ -54,6 +54,7 @@ WALKED = {
     ),
     "runtime/_session_checkpoint_admission.py": (
         "_check_resume_owner",
+        "_load_resume_checkpoint",
         "_require_predecessor_let_go",
         "_refuse_message_behind_unknown_effect",
         "_reject_pending_provider_operation_disposition",
@@ -100,8 +101,6 @@ KNOWN = {
         "session state before resuming it.",
         "Session has an accepted provider-operation resolution pending. Recover that disposition "
         "before starting other session work.",
-        "Session has an incomplete background interruption cascade. Retry the interruption "
-        "before resuming with new messages.",
     ),
     # What is stored for the session can't be used. Any other request is refused as well, so
     # this one holds up nothing that could run.
@@ -176,6 +175,7 @@ KNOWN_TYPES = {
     "waits for a worker that fits": ("_QueuedDispatchNeedsAnotherWorker",),
     "ends when somebody acts on the session, or its claim is gone": (
         "SessionApprovalCheckpointPending",
+        "SessionInterruptionCascadePending",
         "TaskClaimLost",
     ),
     "the application's cutover handler or its backend did not do it": (

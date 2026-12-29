@@ -6,6 +6,7 @@ import asyncio
 import traceback as traceback_module
 from typing import Any
 
+from cayu.deadlines import ExecutionDeadlineExceeded
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime._fork_source_snapshot import (
     fork_source_checkpoint_projection,
@@ -76,6 +77,12 @@ def _detached_fork_source_snapshot_failure(
     if isinstance(error, asyncio.CancelledError):
         return asyncio.CancelledError()
     message = _render_fork_source_snapshot_failure(error, redactor=redactor)
+    if isinstance(error, ExecutionDeadlineExceeded):
+        detached = ExecutionDeadlineExceeded.__new__(ExecutionDeadlineExceeded)
+        TimeoutError.__init__(detached, message or "Execution deadline expired.")
+        detached.diagnostics = dict(error.diagnostics)
+        detached.time_limit = error.time_limit
+        return detached
     if isinstance(error, SessionRunFenced):
         return SessionRunFenced(message or "Fork source changed during exact snapshot capture.")
     if isinstance(error, session_request_boundary.ForkActiveModelStageError):

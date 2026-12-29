@@ -583,6 +583,7 @@ from cayu.sessions.records import (
     Session,
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
+    SessionInterruptionCascadePending,
     SessionRuntimeIdentity,
     SessionStatus,
     SessionStatusConflict,
@@ -4257,7 +4258,7 @@ class SessionEngine(BeforeStopPolicies):
                 updated_checkpoint is not None
                 and _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in updated_checkpoint
             ):
-                raise RuntimeError(
+                raise SessionInterruptionCascadePending(
                     "Session has an incomplete background interruption cascade. "
                     "Retry the interruption before resuming with new messages."
                 )
@@ -4360,8 +4361,10 @@ class SessionEngine(BeforeStopPolicies):
                 )
         await require_no_incomplete_recovery_claim()
         await settle_expired_session_operation()
-        checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
-        if (replay := await check_resume_owner(checkpoint)) is not None:
+        checkpoint, replay = await _session_checkpoint_admission._load_resume_checkpoint(
+            self, preparation, loaded_session, check_resume_owner
+        )
+        if replay is not None:
             yield replay
             return
         checkpoint = await reconcile_prompts(checkpoint, persist=False)

@@ -99,6 +99,7 @@ from cayu.sessions.records import (
     EventRecord,
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
+    SessionInterruptionCascadePending,
     SessionStatus,
     SessionStatusConflict,
     SessionToolEffectPending,
@@ -406,6 +407,12 @@ def _answer(error: Exception) -> HTTPException | None:
             "session_awaiting_settlement",
             "The fork waits on an approval, an answer, a wake or a tool call of unknown "
             "outcome; it can be resumed once that is settled. No work was admitted.",
+        )
+    if isinstance(error, SessionInterruptionCascadePending):
+        return _conflict(
+            "interruption_cascade_pending",
+            "The fork has an incomplete background interruption cascade; retry the "
+            "interruption before resuming. No work was admitted.",
         )
     if isinstance(error, ForkWorkspaceUnavailable):
         return _conflict(

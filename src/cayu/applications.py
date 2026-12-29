@@ -380,7 +380,6 @@ from cayu.runtime._assistant_model_publication import AssistantModelPublication
 from cayu.runtime._auxiliary_inference import AuxiliaryInferenceOwner
 from cayu.runtime._browser_control_runtime import BrowserControlRuntime
 from cayu.runtime._checkpoint_store import (
-    load_runtime_session_checkpoint_snapshot,
     runtime_checkpoint_session_store,
 )
 from cayu.runtime._closed_refusals import says_closed
@@ -439,7 +438,6 @@ from cayu.runtime._foreground_child_delivery import ForegroundChildDeliveryOwner
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._fork_source_capture import (
     _detached_fork_source_snapshot_failure,
-    _fork_source_snapshot_from_material,
 )
 from cayu.runtime._fork_workspaces import scoped_event_stream
 from cayu.runtime._held_tool_calls import HeldToolCalls
@@ -612,7 +610,6 @@ from cayu.sessions._terminal_evidence import (
     QueuedDispatchTerminalReceipt,
     QueuedDispatchTerminalReceiptQuery,
 )
-from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.cleanup import (
     RecoveryCleanupOwner,
     RecoveryCleanupSessionSnapshot,
@@ -713,7 +710,6 @@ from cayu.sessions.requests import (
 )
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_input import system_prompt_messages_sha256
-from cayu.sessions.transcript_queries import TranscriptSnapshot
 from cayu.tasks import session_wakes as _session_wakes
 from cayu.tasks.admission import (
     WorkAttemptAdmission,
@@ -1849,6 +1845,7 @@ class CayuApp(
             get_registered_provider=self._get_registered_provider,
             get_registered_environment_for_session=self._get_registered_environment_for_session,
             execution_profile_process_identity=self._execution_profile_process_identity,
+            background_interruption_coordinator=self._background_interruption_coordinator,
         )
 
         self._execution_profile_classifier = ExecutionProfileClassifier(
@@ -1881,6 +1878,7 @@ class CayuApp(
             effective_retry_policy=self._effective_retry_policy,
             application_run_defaults=resolved_config.run,
             execution_profile_process_identity=self._execution_profile_process_identity,
+            background_interruption_coordinator=self._background_interruption_coordinator,
         )
 
         self._session_preparation = SessionPreparation(
@@ -8624,54 +8622,17 @@ class CayuApp(
         """Return exact public authority for one currently safe fork source."""
 
         private_session_id = ""
-        source: Session | None = None
-        checkpoint: dict[str, Any] | None = None
-        transcript: TranscriptSnapshot | None = None
         snapshot: ForkSourceSnapshot | None = None
-        current_source: Session | None = None
-        current_checkpoint: dict[str, Any] | None = None
-        current_transcript: TranscriptSnapshot | None = None
-        current: ForkSourceSnapshot | None = None
         result: ForkSourceSnapshot | None = None
         public_source_session_id = ""
         public_causal_budget_id = ""
         failure: BaseException | None = None
         try:
             private_session_id, _ = await self._resolve_public_session_authority(source_session_id)
-            await self._session_fork.preflight_source(private_session_id)
-            source, checkpoint = await load_runtime_session_checkpoint_snapshot(
-                self._runtime_session_store,
+            snapshot = await self._session_fork.capture_fork_source_snapshot(
                 private_session_id,
+                transcript_store=self.session_store,
             )
-            await self._session_fork.preflight_fork_source_checkpoint_state(source, checkpoint)
-            transcript = await self.session_store.load_transcript_snapshot(private_session_id)
-            snapshot = _fork_source_snapshot_from_material(
-                source,
-                checkpoint,
-                transcript,
-                redactor=self._secret_redactor,
-            )
-            # A terminal source may be resumed concurrently with inspection. Re-read all
-            # asserted material and fail closed instead of returning a mixed snapshot.
-            current_source, current_checkpoint = await load_runtime_session_checkpoint_snapshot(
-                self._runtime_session_store,
-                private_session_id,
-            )
-            await self._session_fork.preflight_fork_source_checkpoint_state(
-                current_source,
-                current_checkpoint,
-            )
-            current_transcript = await self.session_store.load_transcript_snapshot(
-                private_session_id
-            )
-            current = _fork_source_snapshot_from_material(
-                current_source,
-                current_checkpoint,
-                current_transcript,
-                redactor=self._secret_redactor,
-            )
-            if current != snapshot:
-                raise SessionRunFenced("Fork source changed while its exact snapshot was captured.")
             (
                 public_source_session_id,
                 public_causal_budget_id,
@@ -8693,15 +8654,7 @@ class CayuApp(
             )
         finally:
             source_session_id = private_session_id = ""
-            source = current_source = None
-            if type(checkpoint) is dict:
-                checkpoint.clear()
-            checkpoint = None
-            if type(current_checkpoint) is dict:
-                current_checkpoint.clear()
-            current_checkpoint = None
-            transcript = current_transcript = None
-            snapshot = current = None
+            snapshot = None
             public_source_session_id = public_causal_budget_id = ""
         if failure is not None:
             raise failure from None

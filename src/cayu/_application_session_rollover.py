@@ -14,11 +14,13 @@ from cayu.context._rollover_seed import (
     successor_context_seed,
 )
 from cayu.context.base import ContextBuildError
+from cayu.deadlines import current_execution_deadline, effective_deadline
 from cayu.events import EventType
 from cayu.messages import Message
 from cayu.providers.base import ModelRequest
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
 from cayu.runtime._context_request import agent_request_options, runtime_context_request
+from cayu.runtime._interruption_coordinator import _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY
 from cayu.runtime._model_execution_selection import _session_agent_spec
 from cayu.runtime._own_ending import superseded_record
 from cayu.runtime._rollover_source import (
@@ -380,6 +382,35 @@ class SessionRolloverEntrances:
                 f"{source.status.value}. Resume or settle it first."
             )
         await self._session_fork.preflight_source(source_id)
+        if checkpoint is not None and _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in checkpoint:
+            rollover_deadline = effective_deadline(
+                current_execution_deadline(), source.execution_deadline
+            )
+            cascade_state = await self._session_fork.wait_for_source_interruption_cascade(
+                source_id, deadline=rollover_deadline
+            )
+            if cascade_state == "none":
+                latest = await self.session_store.query_events(
+                    EventQuery(session_id=source_id, order_by=EventOrder.SEQUENCE_DESC, limit=1)
+                )
+                source, checkpoint = await load_runtime_session_checkpoint_snapshot(
+                    self._runtime_session_store, source_id
+                )
+                if (
+                    source.status in ENDED_FOR_ANOTHER_STATUSES
+                    and not self.session_store.supports_fork_source_ending
+                ):
+                    raise ValueError(
+                        "This SessionStore can only roll over a completed session: it can't end "
+                        "the source in the write that starts the successor "
+                        "(supports_fork_source_ending)."
+                    )
+                if source.status not in ROLLOVER_SOURCE_STATUSES:
+                    endings = " or ".join(status.value for status in ROLLOVER_SOURCE_STATUSES)
+                    raise ValueError(
+                        f"Only a {endings} session can be rolled over; this one is "
+                        f"{source.status.value}. Resume or settle it first."
+                    )
         await self._session_fork.preflight_fork_source_checkpoint_state(source, checkpoint)
         transcript = await self.session_store.load_transcript_snapshot(source_id)
         # The summary ends at a model position; the fork still fences the durable cursor.

@@ -142,7 +142,10 @@ from cayu.runtime._failure_ownership import live_failure_owner, recovering_now
 from cayu.runtime._foreground_child_stop import round_outlived_interaction
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
 from cayu.runtime._held_tool_call_stop import TakenRounds, taken_calls
-from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
+from cayu.runtime._interruption_coordinator import (
+    _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
+    _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
+)
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
     reconstruct_invocation_context,
@@ -7397,6 +7400,11 @@ class IncompleteSessionRecovery:
             raise SessionStatusConflict("Session was already abandoned.")
         if PENDING_WAKE_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict("A sleeping session is interrupted, not closed.")
+        if _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in (checkpoint or {}):
+            raise SessionStatusConflict(
+                "Session has an incomplete background interruption cascade. "
+                "Retry the interruption before closing it."
+            )
         self._require_no_owed_copy_back(checkpoint)
         if (
             not publishes_owed_outcome
@@ -7502,6 +7510,11 @@ class IncompleteSessionRecovery:
                 copied, durable_round = copy_durable_record(current or {}, "checkpoint"), {}
             if ABANDONED_SESSION_CHECKPOINT_KEY in copied:
                 raise SessionStatusConflict("Session was already abandoned.")
+            if _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in copied:
+                raise SessionStatusConflict(
+                    "Session has an incomplete background interruption cascade. "
+                    "Retry the interruption before closing it."
+                )
             if owes_interruption(copied):
                 raise InterruptionUnfinished
             self._require_no_owed_copy_back(copied)

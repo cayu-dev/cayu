@@ -361,6 +361,7 @@ class SessionInterruption:
                         parent_session_id=loaded_session.id,
                         interrupt_payload=repaired_event.payload,
                         create_if_missing=False,
+                        allow_failed_retry=False,
                     )
                 yield repaired_event
                 return
@@ -422,6 +423,7 @@ class SessionInterruption:
                             interrupt_payload=existing_interrupt_event.payload,
                             create_if_missing=False,
                             retry_request=retry_request,
+                            allow_failed_retry=retry_request is not None,
                         )
                 yield existing_interrupt_event
                 if retry_event is not None:
@@ -476,6 +478,7 @@ class SessionInterruption:
                         parent_session_id=loaded_session.id,
                         interrupt_payload=existing_interrupt_event.payload,
                         create_if_missing=False,
+                        allow_failed_retry=False,
                     )
                 yield existing_interrupt_event
                 return
@@ -901,6 +904,7 @@ class SessionInterruption:
                             parent_session_id=session.id,
                             interrupt_payload=repaired_event.payload,
                             create_if_missing=False,
+                            allow_failed_retry=False,
                         )
                     yield repaired_event
                     return
@@ -934,6 +938,13 @@ class SessionInterruption:
                 if existing_interrupt_event is not None:
                     await clear_locally_claimed_adopted_interrupt(existing_interrupt_event)
                     await finalization.finish_preparation(None)
+                    if not interruption_cascade_suppressed():
+                        self._session_finalization.schedule_background_interruption_cascade(
+                            parent_session_id=session.id,
+                            interrupt_payload=existing_interrupt_event.payload,
+                            create_if_missing=False,
+                            allow_failed_retry=False,
+                        )
                     yield existing_interrupt_event
                     return
                 raise TimeoutError(f"Session interruption is still finalizing: {session.id}")
@@ -1043,6 +1054,7 @@ class SessionInterruption:
                                 parent_session_id=reloaded_session.id,
                                 interrupt_payload=existing_interrupt_event.payload,
                                 create_if_missing=False,
+                                allow_failed_retry=False,
                             )
                         await finalization.finish_preparation(None)
                         yield existing_interrupt_event
@@ -1327,6 +1339,7 @@ class SessionInterruption:
                             parent_session_id=session.id,
                             interrupt_payload=existing_interrupt_event.payload,
                             create_if_missing=False,
+                            allow_failed_retry=False,
                         )
                     yield existing_interrupt_event
                     return
@@ -1400,6 +1413,7 @@ class SessionInterruption:
                         parent_session_id=session.id,
                         interrupt_payload=interrupted_event.payload,
                         create_if_missing=False,
+                        allow_failed_retry=False,
                     )
                 for event in terminal_prefix:
                     yield event

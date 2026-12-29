@@ -52,6 +52,7 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import (
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
+    SessionInterruptionCascadePending,
     SessionStatusConflict,
     SessionToolEffectPending,
     SessionWakeCheckpointPending,
@@ -543,6 +544,7 @@ _ROUTES: dict[str, dict[str, Any]] = {
             409,
             "session_awaiting_settlement",
         ),
+        (SessionInterruptionCascadePending("private"), 409, "interruption_cascade_pending"),
         (ForkWorkspaceUnavailable("private"), 409, "fork_workspace_unavailable"),
         (ApplicationAdmissionsSealed("private"), 503, "shutting_down"),
         (RuntimeError("private"), None, None),

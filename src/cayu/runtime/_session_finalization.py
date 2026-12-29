@@ -1474,6 +1474,7 @@ class SessionFinalization:
         create_if_missing: bool,
         retry_request: dict[str, Any] | None = None,
         allow_during_drain: bool = False,
+        allow_failed_retry: bool = True,
     ) -> asyncio.Task[None] | None:
         return self._background_interruption_coordinator.schedule(
             parent_session_id=parent_session_id,
@@ -1481,6 +1482,7 @@ class SessionFinalization:
             create_if_missing=create_if_missing,
             retry_request=retry_request,
             allow_during_drain=allow_during_drain,
+            allow_failed_retry=allow_failed_retry,
         )
 
     def supports_terminal_interaction_publication_protocol(self) -> bool:
@@ -5344,6 +5346,7 @@ class SessionFinalization:
                         parent_session_id=session.id,
                         interrupt_payload=prepared_terminal_event.payload,
                         create_if_missing=False,
+                        allow_failed_retry=False,
                     )
                 async for emitted in self.emit_atomically_persisted_terminal_event_with_hooks(
                     finalize_result=terminal_finalize_result,
@@ -5470,6 +5473,7 @@ class SessionFinalization:
                             parent_session_id=session.id,
                             interrupt_payload=existing_interrupt_event.payload,
                             create_if_missing=False,
+                            allow_failed_retry=False,
                         )
                     turn_completed_event = (
                         active_run.turn_completed_event
@@ -5565,6 +5569,7 @@ class SessionFinalization:
                         parent_session_id=session.id,
                         interrupt_payload=interrupted_event.payload,
                         create_if_missing=False,
+                        allow_failed_retry=False,
                     )
                 for event in terminal_prefix:
                     yield event

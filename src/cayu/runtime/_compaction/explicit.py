@@ -86,6 +86,7 @@ from cayu.context.footprints import (
     analyze_request_footprint,
     copy_request_footprint_config,
 )
+from cayu.deadlines import current_execution_deadline, effective_deadline
 from cayu.events import (
     Event,
     EventType,
@@ -135,6 +136,10 @@ from cayu.runtime._event_writer import (
 )
 from cayu.runtime._fork_cap_requests import call_size, require_fork_cap_request
 from cayu.runtime._fork_simulation import session_simulated_tools, session_stand_in_tools
+from cayu.runtime._interruption_coordinator import (
+    _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
+    BackgroundInterruptionCoordinator,
+)
 from cayu.runtime._model_execution_selection import _session_agent_spec
 from cayu.runtime._recovery_ownership import (
     RecoveryOwnership,
@@ -173,6 +178,7 @@ from cayu.sessions._operation_records import SessionOperationPublication
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import (
     Session,
+    SessionInterruptionCascadePending,
 )
 from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
 from cayu.sessions.requests import (
@@ -905,8 +911,10 @@ class SessionCompaction:
             [str | None], runtime_records.RegisteredEnvironment | None
         ],
         execution_profile_process_identity: str,
+        background_interruption_coordinator: BackgroundInterruptionCoordinator | None = None,
     ) -> None:
         self.session_store = session_store
+        self._background_interruption_coordinator = background_interruption_coordinator
         self._task_store = task_store
         self._get_budget_policy = get_budget_policy
         self._event_writer = event_writer
@@ -1159,6 +1167,31 @@ class SessionCompaction:
                     ):
                         yield event
                     return
+        if (
+            loaded_session.status in _session_checkpoint_admission._RESUMABLE_SESSION_STATUSES
+            and loaded_session.run_epoch == request.expected_run_epoch
+            and checkpoint_before_claim is not None
+            and _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY in checkpoint_before_claim
+            and self._background_interruption_coordinator is not None
+        ):
+            compaction_deadline = effective_deadline(
+                current_execution_deadline(),
+                loaded_session.execution_deadline,
+            )
+            cascade_state = await (
+                self._background_interruption_coordinator.wait_for_pending_interruption_cascade(
+                    loaded_session.id,
+                    deadline=compaction_deadline,
+                )
+            )
+            if cascade_state == "pending":
+                raise SessionInterruptionCascadePending(
+                    "Session has an incomplete background interruption cascade still in progress."
+                )
+            if cascade_state == "none":
+                checkpoint_before_claim = await self.session_store.load_checkpoint(
+                    loaded_session.id
+                )
         _session_checkpoint_admission._reject_unresumable_session_checkpoint(
             loaded_session,
             checkpoint_before_claim,

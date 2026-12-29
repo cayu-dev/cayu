@@ -298,6 +298,7 @@ session the controller may not read. Anything else unexpected stays a 500.
 | `execution_profile_adoption_rejected` | 409 | The host's policy rejected the request's `profile_adoption`. |
 | `session_status_conflict` | 422 | The session's status doesn't allow the request, such as a resume of a fork that is still running. |
 | `session_awaiting_settlement` | 409 | The fork waits on an approval, an answer, a wake or a tool call of unknown outcome; resume it once that is settled. |
+| `interruption_cascade_pending` | 409 | The fork has an incomplete background interruption cascade; retry the interruption before resuming. |
 | `fork_workspace_unavailable` | 409 | The fork's isolated workspace is gone, so it can't run again; make a new fork. |
 | `execution_deadline_expired` | 422 | The session's execution deadline has passed. A fork takes its source's deadline, except a controller's fork of a completed or failed source, which is bounded as a new run and by the controller's caps. |
 | `shutting_down` | 503 | The host is shutting down. |

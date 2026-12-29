@@ -517,6 +517,10 @@ EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "SessionInputCheckpointPending": ("cayu.sessions.records", "SessionInputCheckpointPending"),
     "SessionWakeCheckpointPending": ("cayu.sessions.records", "SessionWakeCheckpointPending"),
+    "SessionInterruptionCascadePending": (
+        "cayu.sessions.records",
+        "SessionInterruptionCascadePending",
+    ),
     "SessionClosedConflict": ("cayu.sessions.records", "SessionClosedConflict"),
     "SessionStatusConflict": ("cayu.sessions.records", "SessionStatusConflict"),
     "SessionStatusCounts": ("cayu.sessions.queries", "SessionStatusCounts"),
@@ -1061,6 +1065,7 @@ PUBLIC_NAMES = [
     "SessionApprovalCheckpointPending",
     "SessionInputCheckpointPending",
     "SessionWakeCheckpointPending",
+    "SessionInterruptionCascadePending",
     "SessionClosedConflict",
     "SessionStatusConflict",
     "SessionStatusCounts",
