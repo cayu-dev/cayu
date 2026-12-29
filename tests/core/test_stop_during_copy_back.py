@@ -543,6 +543,8 @@ async def _lost(
             hold.go.set()
             await _until(published)
         later = world.copy("later")
+        seal_path = root / "target" / ".cayu-bind-seal"
+        saved_seal = seal_path.read_bytes() if seal_path.is_file() else None
         for task in (stop, run):
             task.cancel()
         hold.go.set()
@@ -557,6 +559,8 @@ async def _lost(
         assert checkpoint[_MARKER]["outcome"] == outcome
     if left in ("completed", "interrupted"):
         _kill_before_copy_back(root)
+    if saved_seal is not None and left != "half":
+        seal_path.write_bytes(saved_seal)
     _work_in(root)()
     return later, session_id
 
@@ -638,6 +642,8 @@ def test_a_recovery_that_dies_after_any_write_leaves_the_rest_to_the_next(
     async def scenario() -> None:
         world, session_id = await _lost(tmp_path, left=left, kind="static", sync_back="always")
         source = tmp_path / "source" / "work.txt"
+        seal_path = tmp_path / "target" / ".cayu-bind-seal"
+        saved_seal = seal_path.read_bytes() if seal_path.is_file() else None
         with _another_process():
             app, hook = world.app(_place(tmp_path, "always"))
             copies = await _copies_after_each_write(world, app, hook, session_id, None)
@@ -657,6 +663,8 @@ def test_a_recovery_that_dies_after_any_write_leaves_the_rest_to_the_next(
             source.unlink(missing_ok=True)
             if copied:
                 source.write_text("a person's later edit")
+            elif saved_seal is not None:
+                seal_path.write_bytes(saved_seal)
             with _another_process():
                 app, _ = copy.app(_place(tmp_path, "always"))
                 await _finish(app, session_id, "recover")
@@ -827,12 +835,16 @@ def test_a_stop_that_beats_a_recovery_of_the_completed_turn_is_finished_by_the_n
             run = asyncio.create_task(_collect(app.run(_run(session_id))))
             await _until(hold.reached)
             later = world.copy("later")
+            seal_path = tmp_path / "target" / ".cayu-bind-seal"
+            saved_seal = seal_path.read_bytes() if seal_path.is_file() else None
             run.cancel()
             hold.go.set()
             await asyncio.gather(run, return_exceptions=True)
             await app.aclose(timeout_s=0.1)
         await world.close()
         _kill_before_copy_back(tmp_path)
+        if saved_seal is not None:
+            seal_path.write_bytes(saved_seal)
         _work_in(tmp_path)()
         store = type(later.sessions)
         settle = store.transition_status_and_checkpoint

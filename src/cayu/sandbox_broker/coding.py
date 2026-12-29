@@ -2035,7 +2035,12 @@ async def _ignore_generated_paths(runner: BrokeredSandboxRunner, target: RunnerW
     been published.
     """
 
-    lines = generated_path_ignores(target.excluded_directory_names, target.excluded_path_patterns)
+    from cayu.workspaces.base import _SYNC_BIND_SEAL_FILENAME
+
+    lines = (
+        f"/{_SYNC_BIND_SEAL_FILENAME}",
+        *generated_path_ignores(target.excluded_directory_names, target.excluded_path_patterns),
+    )
     result = await runner.exec_system(
         ExecCommand.process(
             "/bin/sh",

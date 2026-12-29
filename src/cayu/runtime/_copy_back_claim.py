@@ -73,6 +73,8 @@ class CopyBackClaim:
     next_run: InvocationBinding | None = None
     # The epoch at which the last check found it owed. The rest of the cleanup holds to it.
     owed_in_epoch: int | None = None
+    # Whether an aborted setup durably recorded (or confirmed unneeded) its copy-back.
+    abort_recorded: bool = False
 
 
 @dataclass
@@ -296,7 +298,9 @@ async def finish_disposal(store: SessionStore, session_id: str, owner: Any) -> A
 
 @contextlib.asynccontextmanager
 async def claiming_copy_back(
-    store: SessionStore, session_id: str, owner: Any
+    lifecycle: EnvironmentLifecycle,
+    session_id: str,
+    owner: Any,
 ) -> AsyncIterator[None]:
     """Finalize ``owner``'s binding inside. It writes nothing if the copy-back is settled."""
 
@@ -304,7 +308,11 @@ async def claiming_copy_back(
         # Nothing names the invocation, so there is nothing to compare the session with.
         yield
         return
-    guard = CopyBackGuard(lambda: _require_owed(store, session_id, owner))
+    claims = lifecycle.workspace_claims
+    guard = CopyBackGuard(
+        lambda: _require_owed(lifecycle._session_store, session_id, owner),
+        on_after_settlement=lambda cleanup: claims.defer_after_settlement(session_id, cleanup),
+    )
     token = copy_back_guard.set(guard)
     try:
         yield

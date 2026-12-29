@@ -5941,6 +5941,7 @@ class _EgressTeardownBinding(WorkspaceBinding):
             and not finalization_state.inner_retired
         ):
             try:
+                await self._inner._clear_deferred_target_seal(bound)
                 if self._inner.abandon(bound) is False:
                     raise RuntimeError(
                         "Inner workspace binding retained ownership after managed cleanup."

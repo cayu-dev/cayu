@@ -3174,26 +3174,37 @@ sandbox's own error, and `resume` and `close_session` stay refused. A note on th
 of `recover_incomplete_sessions` and the refusal of `close_session` name the way on.
 
 A target directory can also be there and no longer hold what it held: its disk went with the lost
-machine, or it was made anew. That looks like a run that deleted every file. So when a recovery
-finds none of the files that were copied into the target, `SyncBinding` refuses the copy-back,
-whatever `delete_missing` says, and the source stays as it is. The files stay owed until the target
-is back and the session is recovered again, or a person discards the sandbox as below. A run that
-really deleted or renamed all of them is refused as well when a recovery has to save its files.
-Cayu can't keep that result for you: make the change in the source by hand, copy what the run made
-out of the target, and then discard the sandbox. The error names one of the other files it found, or
-says that it found none. It only looks for files that the binding's patterns match, so look through
-the target yourself before you discard it.
+machine, it was made anew, it was restored in place from an older copy, another bind took it over,
+or recovery points at a different directory that shares the same workspace id. Without a proof of
+the bound target, that looks like a run that deleted files or made no edits. At bind time,
+`SyncBinding` records the target's underlying resource identity (and, for local directories, the
+directory's device and inode within the same host and boot) and, on built-in `LocalWorkspace` and
+`RunnerWorkspace` targets, writes an internal bind seal into the target itself. The seal is hidden
+from workspace listings, tools, Git baselines, and copy-back, stays in place across failed
+copy-back retries and crashes before settlement, and is removed only after durable settlement.
 
-With a `copy_back_pattern`, every file that went in counts here, not only those that come back. If
-the target holds more files than one listing of `max_files` shows, recovery asks for the files that
-went in one by one, so a run that made many files elsewhere is still copied back. If
-nothing went in because the source was empty, nothing can show whether the target is the same one.
-Recovery then copies back what it finds. It can't delete anything in the source that way, but
-files that were lost with the target are not reported.
+Before copying anything back — both on a live worker and during recovery — `SyncBinding` verifies
+that proof. If the target's resource identity differs, the directory is missing or was replaced, or
+the bind seal belongs to another bind — or is missing during recovery — `SyncBinding` refuses the
+copy-back whatever `delete_missing` says, leaves the source untouched, and keeps the files owed
+until the original target is back or a person discards the sandbox as below. A run that legitimately
+deletes or renames every workspace file through the workspace keeps its bind seal intact, so
+copy-back still succeeds.
 
-Recovery can't see that a target lost only some of its files, for example because its disk was
-restored from an older copy. It takes the missing ones for deleted. Put the target on storage that
-lives as long as the source, or set `delete_missing=False`.
+On a live, non-recovered worker whose target still has the same resource and directory identity, if
+the bind seal itself was removed (for example by an in-sandbox `git clean -fdx`), `SyncBinding`
+falls back to requiring that at least one copied-in file (or a file/directory swap at one of those
+paths) still exists in the target and refuses to delete any copied-in file from the source under
+`delete_missing=True`, so an emptied target or an older copy missing copied-in files is still
+refused; an older snapshot that retains every copied-in path with stale contents can still overwrite
+source files. For custom `Workspace`
+implementations without internal bind seals, or when recovering an older marker recorded before
+target proofs existed, recovery uses that same copied-file check. With a `copy_back_pattern`, every
+file that went in counts, and if the target holds more files than one listing of `max_files` shows,
+the check asks for the copied-in files one by one. In that fallback mode, a run that deleted or
+renamed every copied-in file is refused until a person copies any needed work out by hand and
+discards the sandbox; when nothing went in because the source was empty, copy-back takes what it
+finds without deleting anything in the source.
 
 A person gives the files up with `cayu session discard-sandbox SESSION_ID --reason "..."`, or with
 `CayuApp.discard_session_sandbox(session_id, reason=...)`. The files are lost, also when the sandbox

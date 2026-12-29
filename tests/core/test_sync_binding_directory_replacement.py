@@ -128,6 +128,8 @@ def test_the_file_limit_does_not_bound_replaced_directories(tmp_path: Path, poli
 
 
 def test_a_completed_directory_to_file_publication_can_be_replayed(tmp_path: Path) -> None:
+    from cayu.environments._copy_back_guard import CopyBackGuard, copy_back_guard
+
     sync = Sync(tmp_path, "require_revision", {"package/__init__.py": b"old\n"})
 
     async def run() -> None:
@@ -137,7 +139,16 @@ def test_a_completed_directory_to_file_publication_can_be_replayed(tmp_path: Pat
         (sync.target_root / "package").write_bytes(b"new\n")
         saved = original._completion_finalization_recovery_state(bound)
         assert saved is not None
-        assert await original.finalize(bound, outcome="completed") is not None
+
+        async def still_owed() -> None:
+            return None
+
+        deferred: list[object] = []
+        token = copy_back_guard.set(CopyBackGuard(still_owed, on_after_settlement=deferred.append))
+        try:
+            assert await original.finalize(bound, outcome="completed") is not None
+        finally:
+            copy_back_guard.reset(token)
 
         binding = sync.binding()
         recovered = await binding._recover_completion_finalization(

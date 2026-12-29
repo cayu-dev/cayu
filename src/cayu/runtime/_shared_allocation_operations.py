@@ -41,7 +41,7 @@ import contextlib
 import logging
 import secrets
 import weakref
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -244,10 +244,21 @@ async def release_shared_allocation(
             "releasing it). List the allocations again.",
         )
     async with keeping_disposal_lease(records, held) as hold:
+        post_settlement: list[Callable[[], Awaitable[None]]] = []
         message = await _release_held(
-            registry, allocation_id, records, record_id, hold, factory, mode=mode
+            registry,
+            allocation_id,
+            records,
+            record_id,
+            hold,
+            factory,
+            mode=mode,
+            post_settlement=post_settlement,
         )
         await hold.remove_record(records)
+        for cleanup in post_settlement:
+            with contextlib.suppress(Exception):
+                await cleanup()
         await registry.forget_workspace_claim(record)
     forced = force and run_state == "running"
     _LOGGER.warning(
@@ -269,16 +280,19 @@ async def _release_held(
     factory: EnvironmentFactory,
     *,
     mode: SharedAllocationReleaseMode,
+    post_settlement: list[Callable[[], Awaitable[None]]],
 ) -> str:
     """Copy back or discard the allocation this release holds the lease on."""
 
     environment = hold.record.environment_name
     owner_id = hold.record.owner_session_id
     try:
-        message = await _settle_retained(registry, allocation_id, records, record_id, hold)
+        message = await _settle_retained(
+            registry, allocation_id, records, record_id, hold, post_settlement
+        )
         if mode is SharedAllocationReleaseMode.COPY_BACK and message is None:
             assert record_id is not None
-            message = await _copy_back(registry, records, factory, record_id, hold)
+            message = await _copy_back(registry, records, factory, record_id, hold, post_settlement)
         elif message is None:
             if not await _dispose_recorded(factory, hold.record, records):
                 raise RuntimeError(
@@ -313,6 +327,7 @@ async def _settle_retained(
     records: SharedAllocationRecords,
     record_id: str | None,
     hold: DisposalHold,
+    post_settlement: list[Callable[[], Awaitable[None]]],
 ) -> str | None:
     """Finish an earlier release's finalization that this process still holds.
 
@@ -328,7 +343,7 @@ async def _settle_retained(
     if retained is None:
         return None
     binding, bound = retained
-    await _finalize(records, record_id, hold, binding, bound)
+    await _finalize(records, record_id, hold, binding, bound, post_settlement)
     _retained(registry).pop(allocation_id, None)
     if record_id is None:
         # Nothing was copied back, and the binding may have left the sandbox: discard it.
@@ -346,6 +361,7 @@ async def _finalize(
     hold: DisposalHold,
     binding: Any,
     bound: Any,
+    post_settlement: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> None:
     async def checkpoint_disposal(state: dict[str, Any]) -> None:
         if record_id is not None:
@@ -361,7 +377,12 @@ async def _finalize(
         hold.check_active()
 
     token = finalization_disposal_checkpoint.set(checkpoint_disposal)
-    guard = copy_back_guard.set(CopyBackGuard(require_current))
+    guard = copy_back_guard.set(
+        CopyBackGuard(
+            require_current,
+            on_after_settlement=None if post_settlement is None else post_settlement.append,
+        )
+    )
     try:
         await binding.finalize(bound, outcome="completed")
     finally:
@@ -533,6 +554,7 @@ async def _copy_back(
     factory: EnvironmentFactory,
     record_id: str,
     hold: DisposalHold,
+    post_settlement: list[Callable[[], Awaitable[None]]],
 ) -> str:
     """Reconnect, rebuild the binding from its recorded state, and finalize it as completed."""
 
@@ -584,7 +606,7 @@ async def _copy_back(
         ),
     )
     try:
-        await _finalize(records, record_id, hold, binding, bound)
+        await _finalize(records, record_id, hold, binding, bound, post_settlement)
     except BaseException:
         # The allocation, and its fenced record, stay for another try. A binding
         # that keeps its finalization state (and its workspace reservations)

@@ -43,6 +43,8 @@ from cayu.workspaces._transfer_processes import (
     transfers_use_helpers,
 )
 from cayu.workspaces.base import (
+    _SYNC_BIND_SEAL_FILENAME,
+    _SYNC_BIND_SEAL_MAX_BYTES,
     Workspace,
     WorkspaceDirectoryPruner,
     WorkspaceFileIdentity,
@@ -58,7 +60,11 @@ from cayu.workspaces.base import (
     WorkspacePathExcludedError,
     WorkspaceReadOffsetError,
     WorkspaceReadResult,
+    WorkspaceRevisionMismatchError,
+    _format_sync_bind_seal,
+    _is_sync_bind_seal_path,
     _local_resource_key,
+    _parse_sync_bind_seal,
     _validate_workspace_relative_path,
     _WorkspaceListCollector,
     matches_list_pattern,
@@ -659,10 +665,27 @@ class LocalWorkspace(Workspace, WorkspaceGitModeMutator, WorkspaceDirectoryPrune
         return current
 
     def _require_path_allowed(self, relative_path: str) -> None:
+        if _is_sync_bind_seal_path(relative_path):
+            raise WorkspacePathExcludedError(
+                "Workspace path is reserved for internal sync metadata."
+            )
         if _path_has_excluded_directory(relative_path, self._excluded_directory_keys):
             raise WorkspacePathExcludedError("Workspace path is inside an excluded directory.")
         if _path_matches_excluded_pattern(relative_path, self._excluded_path_pattern_keys):
             raise WorkspacePathExcludedError("Workspace path matches an excluded path pattern.")
+
+    def _supports_sync_bind_seal(self) -> bool:
+        return True
+
+    async def _write_sync_bind_seal(self, token: str) -> None:
+        content = _format_sync_bind_seal(token)
+        await asyncio.to_thread(_write_file, self.root, _SYNC_BIND_SEAL_FILENAME, content)
+
+    async def _read_sync_bind_seal(self) -> str | None:
+        return await asyncio.to_thread(_read_bind_seal, self.root)
+
+    async def _clear_sync_bind_seal(self, expected_token: str) -> None:
+        await asyncio.to_thread(_clear_bind_seal, self.root, expected_token)
 
     @property
     def _has_path_exclusions(self) -> bool:
@@ -858,6 +881,58 @@ def _git_mode_bits(git_mode: WorkspaceGitMode) -> int:
     if git_mode == "100755":
         return 0o755
     raise ValueError("Workspace git_mode must be 100644 or 100755.")
+
+
+def _bind_seal_is_regular(root: Path) -> bool:
+    try:
+        root_fd = os.open(root, _LIST_SEARCH_FLAGS)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EMLINK):
+            return False
+        raise
+    try:
+        info = os.stat(_SYNC_BIND_SEAL_FILENAME, dir_fd=root_fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    finally:
+        os.close(root_fd)
+    return stat.S_ISREG(info.st_mode)
+
+
+def _read_bind_seal(root: Path) -> str | None:
+    if not _bind_seal_is_regular(root):
+        return None
+    try:
+        result = _read_file_locked(root, _SYNC_BIND_SEAL_FILENAME, 0, _SYNC_BIND_SEAL_MAX_BYTES)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError, ValueError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            return None
+        raise
+    if result.truncated:
+        return None
+    return _parse_sync_bind_seal(result.content)
+
+
+def _clear_bind_seal(root: Path, expected_token: str) -> None:
+    if not _bind_seal_is_regular(root):
+        return
+    expected_revision, _ = content_identity(_format_sync_bind_seal(expected_token))
+    try:
+        _delete_file_if_revision(root, _SYNC_BIND_SEAL_FILENAME, expected_revision)
+    except (
+        FileNotFoundError,
+        NotADirectoryError,
+        IsADirectoryError,
+        ValueError,
+        WorkspaceRevisionMismatchError,
+    ):
+        return
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            return
+        raise
 
 
 def _delete_file_if_revision(
@@ -1277,6 +1352,8 @@ def _read_list_directory(
                     # I/O error must not look like a missing file.
                     if not skip_unreadable or exc.errno not in _LIST_UNREADABLE_ERRNOS:
                         raise
+                    continue
+                if prefix == "" and _is_sync_bind_seal_path(entry_name):
                     continue
                 if _path_has_excluded_directory(entry_name, excluded_directory_keys):
                     continue

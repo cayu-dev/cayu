@@ -19,7 +19,7 @@ from cayu.environments._sync_staging import SyncBindingStagingCapacity
 from cayu.environments.bindings import SyncBinding, SyncBindingSourceConflictError
 from cayu.runners import LocalRunner
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace
-from cayu.workspaces.base import WorkspacePathExcludedError
+from cayu.workspaces.base import _SYNC_BIND_SEAL_FILENAME, WorkspacePathExcludedError
 
 POLICIES = ("overwrite", "writes_win", "require_revision")
 # Either policy sends "a.txt", which the run changed too, before any of these.
@@ -135,7 +135,11 @@ class _Run:
 
     @staticmethod
     def files(root: Path) -> dict[str, str]:
-        return {path.name: path.read_text() for path in sorted(root.iterdir())}
+        return {
+            path.name: path.read_text()
+            for path in sorted(root.iterdir())
+            if path.name != _SYNC_BIND_SEAL_FILENAME
+        }
 
     def arrived(self) -> bool:
         return self.files(self.source_root) == self.files(self.target_root)

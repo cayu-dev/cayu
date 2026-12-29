@@ -4549,7 +4549,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         try:
             snapshot = None
             async with (
-                claiming_copy_back(self._session_store, session_id, setup_owner),
+                claiming_copy_back(self, session_id, setup_owner),
                 copying_back(turn, binding, bound_workspace),
             ):
                 snapshot = await _finalize_binding_after_mutation_quiescence(
@@ -4993,7 +4993,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             )
 
         await self._session_store.transform_checkpoint(session_id, clear_marker)
-        await self.workspace_claims.let_go(session_id)
+        await self.workspace_claims.let_go(session_id, settled=True)
 
     async def complete_completion_finalization(
         self,
@@ -5044,7 +5044,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 to_status=SessionStatus.COMPLETED,
                 checkpoint_transform=complete_and_clear,
             )
-        await self.workspace_claims.let_go(session.id)
+        await self.workspace_claims.let_go(session.id, settled=True)
         return completed
 
     def checkpoint_transform_preserving_runtime_state(
@@ -7864,7 +7864,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         finally:
             self.fork_workspaces.unbind(session_id)
             self._signal_environment_cleanup_state_changed(session_id)
-            await self.workspace_claims.let_go(session_id)
+            await self.workspace_claims.let_go(session_id, owner=setup_owner, from_abort=True)
 
     def retire_failed_recovery_bind(self, session_id: str) -> None:
         """Drop what a failed bind left for a terminal event that recovery won't publish."""

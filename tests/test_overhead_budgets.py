@@ -97,30 +97,32 @@ BUDGETS: dict[str, dict[str, int]] = {
     "search_text": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 1},
     "search_text with path": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 2},
     "search_text with glob": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 2},
-    "list_files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 55},
+    "list_files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 56},
     "exec_command": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 1},
     # Setup of the generated source tree (_SOURCE_FILES files, _SOURCE_BYTES bytes),
     # then copy-back of the two files the tool calls changed. A copy in is two broker
     # requests, its start and its commit, beside the upload to storage; a copy out is one
     # and the download. The fake answers each finished copy at once, so none is polled.
+    # Setup writes an in-target bind seal (+1 command); copy-back verifies it before
+    # copying and removes it conditionally after settlement (+2 commands).
     "sandbox allocation": {"sandbox_commands": 0, "broker_requests": 2},
     "sandbox setup": {
-        "sandbox_commands": 3,
-        "broker_requests": 8,
-        "command_kib": 111,
+        "sandbox_commands": 4,
+        "broker_requests": 10,
+        "command_kib": 120,
         "archive_uploads": 1,
         "upload_kib": 460,
         "target_cleans": 1,
     },
-    "sandbox copy-back": {"sandbox_commands": 3, "broker_requests": 8, "command_kib": 165},
+    "sandbox copy-back": {"sandbox_commands": 5, "broker_requests": 12, "command_kib": 180},
     # The next session on the same factory with BrokeredSandboxReuse, after one
     # source file changed: it takes the sandbox the first session left, resets
     # its workspace to the source and copies in only the changed file.
     "reused sandbox allocation": {"sandbox_commands": 0, "broker_requests": 1},
     "reused sandbox setup": {
-        "sandbox_commands": 4,
-        "broker_requests": 10,
-        "command_kib": 118,
+        "sandbox_commands": 5,
+        "broker_requests": 12,
+        "command_kib": 127,
         "archive_uploads": 1,
         "upload_kib": 10,
         "target_cleans": 1,

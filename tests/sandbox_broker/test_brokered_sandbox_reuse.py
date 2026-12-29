@@ -126,7 +126,10 @@ def test_the_next_session_reuses_the_sandbox_with_nothing_of_the_last_one(
         first, _ = await _session(factory, "one", outcome="failed", work=leave_traces)
         second = await factory.create(_request("two"))
         bound = await _bind(second, "two")
-        listing = await _shell(bound.runner, "find . -path ./.git -prune -o -print | sort")
+        listing = await _shell(
+            bound.runner,
+            "find . \\( -path ./.git -o -path ./.cayu-bind-seal \\) -prune -o -print | sort",
+        )
         calc = (await bound.workspace.read_bytes("calc.py")).content
         await second.environment.binding.finalize(bound, outcome="completed")
         await factory.close_idle_resources()

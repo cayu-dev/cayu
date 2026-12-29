@@ -16,8 +16,14 @@ from cayu.environments._copy_back_attempt import CopyBackSettled, asked_of_sessi
 class CopyBackGuard:
     """One finalization's check, and whether it found the copy-back settled."""
 
-    def __init__(self, check: Callable[[], Awaitable[None]]) -> None:
+    def __init__(
+        self,
+        check: Callable[[], Awaitable[None]],
+        *,
+        on_after_settlement: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
+    ) -> None:
         self._check = asked_of_session(check)
+        self._on_after_settlement = on_after_settlement
         self.settled = False
 
     async def require_owed(self) -> None:
@@ -27,8 +33,23 @@ class CopyBackGuard:
             self.settled = True
             raise
 
+    def defer_after_settlement(self, cleanup: Callable[[], Awaitable[None]]) -> bool:
+        if self._on_after_settlement is None:
+            return False
+        self._on_after_settlement(cleanup)
+        return True
+
 
 copy_back_guard: ContextVar[CopyBackGuard | None] = ContextVar("copy_back_guard", default=None)
+
+
+def defer_after_copy_back_settlement(cleanup: Callable[[], Awaitable[None]]) -> bool:
+    """Queue post-settlement cleanup when a runtime durable settlement step follows finalize."""
+
+    guard = copy_back_guard.get()
+    if guard is None:
+        return False
+    return guard.defer_after_settlement(cleanup)
 
 
 async def require_copy_back_owed() -> None:

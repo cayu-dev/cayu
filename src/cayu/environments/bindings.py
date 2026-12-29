@@ -46,7 +46,11 @@ from cayu._validation import (
     require_durable_nonblank,
 )
 from cayu.environments._completed_turn_copy_back import copy_back_outcome, note_workspace_saved
-from cayu.environments._copy_back_guard import copy_back_settled, require_copy_back_owed
+from cayu.environments._copy_back_guard import (
+    copy_back_settled,
+    defer_after_copy_back_settlement,
+    require_copy_back_owed,
+)
 from cayu.environments._phase_timing import observe_environment_phase
 from cayu.environments._sync_publication import (
     FileMatch,
@@ -66,6 +70,13 @@ from cayu.environments._sync_staging import (
     SyncBindingStagingSnapshot,
     _CapacityLease,
     _SealedTarArchive,
+)
+from cayu.environments._sync_target_proof import (
+    SyncTargetProof,
+    capture_sync_target_proof,
+    clear_sync_target_seal_best_effort,
+    require_matching_target_resource,
+    verify_sync_target_proof,
 )
 from cayu.environments._workspace_claiming import WorkspaceInUse, claim_workspaces
 from cayu.environments.lifecycle import (
@@ -232,6 +243,8 @@ class _SyncBindingState:
     target_resource_key: tuple[object, ...]
     phase: Literal["active", "finalizing"] = "active"
     defer_finalize_release: bool = False
+    copy_back_while_bound: bool = False
+    seal_pending_cleanup: bool = False
     recovered: bool = False
     # The target's content for source paths it still holds as copied in (or as
     # last published), measured in the target. A path is skipped at copy-back
@@ -247,6 +260,8 @@ class _SyncBindingState:
     unsettled: SentFiles = field(default_factory=dict)
     # Those of ``unsettled`` with an earlier write of other content that had no answer either.
     sent_twice: frozenset[str] = frozenset()
+    # Target resource/filesystem identity and optional in-target bind seal captured at bind.
+    target_proof: SyncTargetProof | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -888,6 +903,12 @@ class WorkspaceBinding(ABC):
 
         if type(bound) is not BoundWorkspace:
             raise TypeError("WorkspaceBinding deferred release requires a BoundWorkspace.")
+
+    async def _clear_deferred_target_seal(self, bound: BoundWorkspace) -> None:
+        """Clear a deferred target bind seal when a composite owner retires ``bound``."""
+
+        if type(bound) is not BoundWorkspace:
+            raise TypeError("WorkspaceBinding deferred seal cleanup requires a BoundWorkspace.")
 
     def _retained_release_end(self, bound: BoundWorkspace) -> Awaitable[str] | None:
         """Return an awaitable that ends once ``bound``'s environment is gone for good.
@@ -2052,6 +2073,7 @@ class SyncBinding(WorkspaceBinding):
         target_resource_key: tuple[object, ...] | None = None
         target: Workspace | None = None
         target_provision: SyncTargetWorkspaceProvisioner | None = None
+        written_target_seal: str | None = None
         factory_source_claimed = self.target_workspace_plan_factory is not None
         try:
             await _report_sync_lifecycle(
@@ -2358,6 +2380,21 @@ class SyncBinding(WorkspaceBinding):
                 _require_completion_marker_capacity(
                     source_paths, target_baseline_paths, source_revisions
                 )
+            target_proof: SyncTargetProof | None = None
+            if self.sync_back != "never":
+                seal: str | None = None
+                if target._supports_sync_bind_seal():
+                    seal = uuid4().hex
+                    await _await_sync_mutation(
+                        lambda: target._write_sync_bind_seal(seal),
+                        operation="SyncBinding target bind seal",
+                    )
+                    written_target_seal = seal
+                target_proof = await capture_sync_target_proof(
+                    target,
+                    target_resource_key,
+                    seal=seal,
+                )
             bound = BoundWorkspace(
                 workspace=target,
                 source_workspace=workspace,
@@ -2386,10 +2423,17 @@ class SyncBinding(WorkspaceBinding):
                     target_id=target.id,
                     target_resource_key=target_resource_key,
                     target_digests=target_digests,
+                    target_proof=target_proof,
                 ),
             )
             return bound
         except BaseException as bind_error:
+            if (
+                written_target_seal is not None
+                and target is not None
+                and not isinstance(bind_error, asyncio.CancelledError)
+            ):
+                await clear_sync_target_seal_best_effort(target, written_target_seal)
             # A failed bind must not leak either a provisional source claim or a promoted pair (the
             # state that would release it was never stored). Success keeps both resources until the
             # bind's state is dropped.
@@ -2500,6 +2544,7 @@ class SyncBinding(WorkspaceBinding):
                 source_revisions=state.source_revisions,
             )
             note_workspace_saved()
+            await self._finish_target_seal_cleanup(state_key, state, bound)
             return None
         outcome = copy_back_outcome(outcome)
         if outcome == _PARKED_COMPLETED_OUTCOME:
@@ -2534,6 +2579,20 @@ class SyncBinding(WorkspaceBinding):
                 bytes_total=staging_after.max_staged_bytes,
             )
             await require_copy_back_owed()
+            seal_verified = False
+            if state.target_proof is not None:
+                try:
+                    seal_verified = await verify_sync_target_proof(
+                        bound.workspace,
+                        state.target_resource_key,
+                        state.target_proof,
+                        recovered=state.recovered,
+                    )
+                except Exception:
+                    # Another worker may have settled this copy-back and removed, replaced,
+                    # or closed the target since the check above.
+                    await require_copy_back_owed()
+                    raise
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.FINAL_TARGET_OBSERVATION,
                 EnvironmentLifecycleProgressStatus.STARTED,
@@ -2544,8 +2603,15 @@ class SyncBinding(WorkspaceBinding):
                 limit=self.max_files,
                 role="target",
             )
-            if state.recovered:
-                await self._require_target_of_the_bind(bound.workspace, state, target_paths)
+            if not seal_verified and (
+                state.recovered
+                or (state.target_proof is not None and state.target_proof.seal is not None)
+            ):
+                try:
+                    await self._require_target_of_the_bind(bound.workspace, state, target_paths)
+                except Exception:
+                    await require_copy_back_owed()
+                    raise
             settled = await self._settle_failed_copy_back(
                 state_key, state, source_workspace, target_paths
             )
@@ -2574,6 +2640,25 @@ class SyncBinding(WorkspaceBinding):
             if self.copy_back_pattern is not None:
                 pattern = self.copy_back_pattern
                 deleted_paths = tuple(p for p in deleted_paths if matches_list_pattern(p, pattern))
+            if (
+                not state.recovered
+                and not seal_verified
+                and state.target_proof is not None
+                and state.target_proof.seal is not None
+                and deleted_paths
+            ):
+                await require_copy_back_owed()
+                raise RuntimeError(
+                    f"The target workspace {bound.workspace.id!r} no longer carries the bind "
+                    f"proof of this run (the bind seal is missing), and {len(deleted_paths)} "
+                    f"copied-in file(s) such as {deleted_paths[0]!r} are missing from it. "
+                    "SyncBinding cannot tell whether the target was restored from an older copy "
+                    "or the run deleted those files, so this copy-back changed nothing in the "
+                    "source workspace. Inspect the target, copy any needed work out by hand, "
+                    "or discard the sandbox."
+                )
+            if self.copy_back_pattern is not None:
+                pattern = self.copy_back_pattern
                 left = [p for p in state.source_paths if not matches_list_pattern(p, pattern)]
                 if in_the_way := _sync_replaced_directories(copy_back_paths, left)[0]:
                     raise RuntimeError(
@@ -2809,6 +2894,7 @@ class SyncBinding(WorkspaceBinding):
             source_revisions=source_revisions,
         )
         note_workspace_saved()
+        await self._finish_target_seal_cleanup(state_key, state, bound)
         return final_snapshot
 
     def _carried(self, digest: _SyncTargetDigest) -> SentFile:
@@ -3707,14 +3793,67 @@ class SyncBinding(WorkspaceBinding):
             if state.phase != "active":
                 raise RuntimeError("SyncBinding can't copy back while it is finalizing.")
             deferred = state.defer_finalize_release
-            self._states[state_key] = replace(state, defer_finalize_release=True)
+            while_bound = state.copy_back_while_bound
+            self._states[state_key] = replace(
+                state, defer_finalize_release=True, copy_back_while_bound=True
+            )
         try:
             return await SyncBinding.finalize(self, bound, outcome=outcome)
         finally:
             with self._state_lock:
                 state = self._states.get(state_key)
-                if state is not None and not deferred:
-                    self._states[state_key] = replace(state, defer_finalize_release=False)
+                if state is not None:
+                    self._states[state_key] = replace(
+                        state,
+                        defer_finalize_release=deferred,
+                        copy_back_while_bound=while_bound,
+                    )
+
+    async def _finish_target_seal_cleanup(
+        self, state_key: str, state: _SyncBindingState, bound: BoundWorkspace
+    ) -> None:
+        if (
+            state.copy_back_while_bound
+            or bound.workspace is None
+            or state.target_proof is None
+            or state.target_proof.seal is None
+        ):
+            return
+        target_to_clear = bound.workspace
+        seal_to_clear = state.target_proof.seal
+        if defer_after_copy_back_settlement(
+            lambda: clear_sync_target_seal_best_effort(target_to_clear, seal_to_clear)
+        ):
+            return
+        if state.defer_finalize_release:
+            # A wrapper holds retry ownership until its own teardown completes;
+            # keep the seal intact until it retires the inner binding cleanly.
+            with self._state_lock:
+                current = self._states.get(state_key)
+                if current is not None:
+                    self._states[state_key] = replace(current, seal_pending_cleanup=True)
+            return
+        await clear_sync_target_seal_best_effort(target_to_clear, seal_to_clear)
+
+    async def _clear_deferred_target_seal(self, bound: BoundWorkspace) -> None:
+        if type(bound) is not BoundWorkspace:
+            raise TypeError("SyncBinding deferred seal cleanup requires a BoundWorkspace.")
+        state_key = bound.state_key
+        if state_key is None or bound.workspace is None:
+            return
+        with self._state_lock:
+            state = self._states.get(state_key)
+            if (
+                state is None
+                or not state.seal_pending_cleanup
+                or state.target_proof is None
+                or state.target_proof.seal is None
+            ):
+                return
+            _validate_sync_generation_ownership(bound, state)
+            seal_to_clear = state.target_proof.seal
+            self._states[state_key] = replace(state, seal_pending_cleanup=False)
+        await clear_sync_target_seal_best_effort(bound.workspace, seal_to_clear)
 
     def _completion_finalization_recovery_state(
         self,
@@ -3745,6 +3884,7 @@ class SyncBinding(WorkspaceBinding):
                 }
                 for item in state.source_revisions
             ]
+            target_proof = state.target_proof
         if bound.source_workspace is None or bound.workspace is None:
             raise ValueError("SyncBinding recovery requires source and target workspaces.")
         snapshot = (
@@ -3771,6 +3911,7 @@ class SyncBinding(WorkspaceBinding):
                 "replaced_directories": replaced_directories,
                 "unsettled": unsettled_to_json(state.unsettled),
                 "sent_twice": sorted(state.sent_twice),
+                "target_proof": None if target_proof is None else target_proof.to_json(),
                 "path": bound.path,
                 "metadata": copy_json_value(bound.metadata, "binding metadata"),
                 "snapshot": snapshot,
@@ -3860,6 +4001,12 @@ class SyncBinding(WorkspaceBinding):
             workspace,
             target,
         )
+        raw_target_proof = state.get("target_proof")
+        target_proof = (
+            None if raw_target_proof is None else SyncTargetProof.from_json(raw_target_proof)
+        )
+        if target_proof is not None:
+            require_matching_target_resource(target, target_resource_key, target_proof)
 
         def paths(field_name: str) -> tuple[str, ...]:
             raw = state.get(field_name)
@@ -3965,6 +4112,7 @@ class SyncBinding(WorkspaceBinding):
             replaced_directories=frozenset(replaced_directories),
             unsettled=unsettled,
             sent_twice=sent_twice,
+            target_proof=target_proof,
         )
         with self._state_lock:
             existing = self._states.get(generation)

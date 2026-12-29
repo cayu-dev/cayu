@@ -51,6 +51,10 @@ class _SharedContainer(_LocalContainer):
 
     close = DockerRunner.close
 
+    def resolve_cwd(self, cwd: str | None = None) -> str:
+        del cwd
+        return "/workspace"
+
 
 class _Fake:
     def __init__(self, root, monkeypatch):

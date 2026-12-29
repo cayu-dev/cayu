@@ -25,7 +25,7 @@ import hashlib
 import logging
 import os
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -334,6 +334,15 @@ class WorkspaceClaims:
         self._store = store
         # What this application took, by session and claim, until its release is stored.
         self._taken: dict[str, dict[str, WorkspaceClaim]] = {}
+        # Best-effort target cleanups (such as removing bind seals) deferred until durable settlement.
+        self._post_settlement_cleanups: dict[str, list[Callable[[], Awaitable[None]]]] = {}
+
+    def defer_after_settlement(
+        self, session_id: str, cleanup: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Queue a best-effort cleanup to run only after ``session_id`` durably settles."""
+
+        self._post_settlement_cleanups.setdefault(session_id, []).append(cleanup)
 
     async def require_free(
         self, session: Session, registered_environment: RegisteredEnvironment | None
@@ -696,7 +705,13 @@ class WorkspaceClaims:
         return latest is not None and latest.type in ends
 
     async def let_go(
-        self, session_id: str, *, owner: Any = None, allocation_session_id: str | None = None
+        self,
+        session_id: str,
+        *,
+        owner: Any = None,
+        allocation_session_id: str | None = None,
+        settled: bool = False,
+        from_abort: bool = False,
     ) -> None:
         """Release what this application took for ``session_id``, once its binding let go of it.
 
@@ -709,8 +724,38 @@ class WorkspaceClaims:
 
         if allocation_session_id is None:
             await self._end_writes(session_id)
+        if owner is not None and owner.copy_back_claim.settled:
+            # Another worker already settled this bind; drop any stale cleanup without touching
+            # the target, which another turn may now own.
+            self._post_settlement_cleanups.pop(session_id, None)
         if owner is not None and owner.copy_back_claim.recorded:
             return
+        can_flush_cleanups = allocation_session_id is None and (
+            settled
+            or (
+                owner is not None
+                and (not from_abort or owner.copy_back_claim.abort_recorded)
+                and owner.copy_back_claim.unsaved_bind is None
+                and owner.pending_completion_marker_clear is None
+                and not owner.cleanup_requires_finalize_retry
+            )
+        )
+        if can_flush_cleanups:
+            cleanups = self._post_settlement_cleanups.pop(session_id, ())
+            for cleanup in cleanups:
+                with suppress(Exception):
+                    await cleanup()
+        elif (
+            from_abort
+            and allocation_session_id is None
+            and owner is not None
+            and not owner.copy_back_claim.abort_recorded
+            and owner.pending_completion_marker_clear is None
+            and not owner.cleanup_requires_finalize_retry
+        ):
+            # An aborted setup retiring without recording durable settlement must keep the
+            # target's bind seal intact for recovery while not leaking the callback in memory.
+            self._post_settlement_cleanups.pop(session_id, None)
         ended = [
             claim
             for claim in self._taken.get(session_id, {}).values()

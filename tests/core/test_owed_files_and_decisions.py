@@ -259,15 +259,62 @@ def _made(root, session_id, asks):
     return _worker(lambda: Worker(str(root / "sessions.sqlite"), root, session_id), asks)
 
 
+def _relocate_target_proof(value, new_digest: str, dev: int, ino: int) -> bool:
+    changed = False
+    if isinstance(value, dict):
+        proof = value.get("target_proof")
+        if isinstance(proof, dict) and proof.get("version") == 1:
+            proof["resource_key_digest"] = new_digest
+            local = proof.get("local")
+            if isinstance(local, dict):
+                local["dev"] = dev
+                local["ino"] = ino
+            changed = True
+        for child in value.values():
+            if _relocate_target_proof(child, new_digest, dev, ino):
+                changed = True
+    elif isinstance(value, list):
+        for child in value:
+            if _relocate_target_proof(child, new_digest, dev, ino):
+                changed = True
+    return changed
+
+
 def _copy(root, target):
+    import json
+
+    from cayu.environments._sync_target_proof import resource_key_digest
+    from cayu.workspaces import LocalWorkspace
+
     target.mkdir()
+    for name in ("source", "target"):
+        shutil.copytree(root / name, target / name)
+    relocated = target / "target"
+    info = os.stat(relocated, follow_symlinks=False)
+    new_digest = resource_key_digest(LocalWorkspace(relocated, workspace_id="target").resource_key)
     with (
         contextlib.closing(sqlite3.connect(root / "sessions.sqlite")) as source,
         contextlib.closing(sqlite3.connect(target / "sessions.sqlite")) as copied,
     ):
         source.backup(copied)
-    for name in ("source", "target"):
-        shutil.copytree(root / name, target / name)
+        for table, column, key_cols in (
+            ("cayu_checkpoints", "state_json", ("session_id",)),
+            ("cayu_session_operations", "record_json", ("session_id", "idempotency_key")),
+        ):
+            cols = ", ".join((*key_cols, column))
+            rows = copied.execute(f"SELECT {cols} FROM {table}").fetchall()
+            for row in rows:
+                raw = row[-1]
+                if not raw or "target_proof" not in raw:
+                    continue
+                payload = json.loads(raw)
+                if _relocate_target_proof(payload, new_digest, info.st_dev, info.st_ino):
+                    where = " AND ".join(f"{col} = ?" for col in key_cols)
+                    copied.execute(
+                        f"UPDATE {table} SET {column} = ? WHERE {where}",
+                        (json.dumps(payload), *row[:-1]),
+                    )
+        copied.commit()
 
 
 @contextlib.contextmanager

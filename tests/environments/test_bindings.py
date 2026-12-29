@@ -3917,13 +3917,14 @@ def test_sync_binding_bulk_transfers_runner_workspace_files(tmp_path) -> None:
 
     bind_execs, final_snapshot = asyncio.run(run())
 
-    # Bind costs one exec to list the target for cleaning, one bulk tar write
-    # and one in-target hash of what was copied in, independent of how many
-    # files are copied in.
-    assert bind_execs == 3
-    # Two manual writes plus finalize's list, in-target hash, size measurement
-    # for the staging reservation, and bulk tar read.
-    assert runner.exec_calls == 9
+    # Bind costs one exec to list the target for cleaning, one bulk tar write,
+    # one in-target hash of what was copied in, and one bind-seal write,
+    # independent of how many files are copied in.
+    assert bind_execs == 4
+    # Two manual writes plus finalize's bind-seal verification, list, in-target
+    # hash, size measurement for the staging reservation, bulk tar read, and
+    # bind-seal cleanup.
+    assert runner.exec_calls == 12
     assert (target_root / "nested" / "c.txt").read_text(encoding="utf-8") == "charlie"
     assert (source_root / "a.txt").read_text(encoding="utf-8") == "changed"
     assert (source_root / "new.txt").read_text(encoding="utf-8") == "created"

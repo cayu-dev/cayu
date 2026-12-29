@@ -603,6 +603,49 @@ def _literal_regex_class(value: str) -> str:
     return escaped
 
 
+_SYNC_BIND_SEAL_FILENAME = ".cayu-bind-seal"
+_SYNC_BIND_SEAL_KEY = _SYNC_BIND_SEAL_FILENAME.casefold()
+_SYNC_BIND_SEAL_PREFIX = "cayu-bind-seal:v1:"
+_SYNC_BIND_SEAL_MAX_BYTES = 256
+
+
+def _is_sync_bind_seal_path(relative_path: str) -> bool:
+    """Whether ``relative_path`` addresses or descends through the root-level internal bind seal."""
+
+    for part in relative_path.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        return part.rstrip(" .").casefold() == _SYNC_BIND_SEAL_KEY
+    return False
+
+
+def _format_sync_bind_seal(token: str) -> bytes:
+    """Serialize one bind-seal token into its on-disk file bytes."""
+
+    cleaned = require_clean_nonblank(token, "sync bind seal token")
+    encoded = f"{_SYNC_BIND_SEAL_PREFIX}{cleaned}\n".encode("ascii")
+    if len(encoded) > _SYNC_BIND_SEAL_MAX_BYTES:
+        raise ValueError("Sync bind seal token exceeds its maximum size.")
+    return encoded
+
+
+def _parse_sync_bind_seal(content: bytes) -> str | None:
+    """Parse on-disk bind-seal bytes into their token, or None when invalid."""
+
+    if len(content) > _SYNC_BIND_SEAL_MAX_BYTES:
+        return None
+    try:
+        text = content.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if not text.startswith(_SYNC_BIND_SEAL_PREFIX):
+        return None
+    token = text[len(_SYNC_BIND_SEAL_PREFIX) :].rstrip("\r\n")
+    if not token or any(ch.isspace() for ch in token):
+        return None
+    return token
+
+
 class Workspace(ABC):
     """Filesystem/artifact area an agent can work in."""
 
@@ -796,6 +839,27 @@ class Workspace(ABC):
         """What this workspace reads and writes, for telling two workspaces apart."""
 
         return areas_of_key(self.resource_key, self)
+
+    def _supports_sync_bind_seal(self) -> bool:
+        """Whether this workspace can store an internal bind-proof seal invisible to tools."""
+
+        return False
+
+    async def _write_sync_bind_seal(self, token: str) -> None:
+        """Store an internal bind-proof seal inside this workspace's backing storage."""
+
+        del token
+        raise NotImplementedError(f"{type(self).__name__} does not support sync bind seals.")
+
+    async def _read_sync_bind_seal(self) -> str | None:
+        """Read the current internal bind-proof seal, or None if missing or invalid."""
+
+        return None
+
+    async def _clear_sync_bind_seal(self, expected_token: str) -> None:
+        """Remove the internal bind-proof seal only if it still matches ``expected_token``."""
+
+        del expected_token
 
     def tar_copy_policy_identity(self) -> tuple[object, ...] | None:
         """Return an exact, content-free identity for tar copy security policy.

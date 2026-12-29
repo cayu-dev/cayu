@@ -356,6 +356,7 @@ async def record_retried_copy_back(
         required=required,
     )
     owner.unrecorded_copy_back = None
+    owner.copy_back_claim.abort_recorded = True
 
 
 async def record_aborted_setup_copy_back(
@@ -407,6 +408,7 @@ async def record_aborted_setup_copy_back(
             await lifecycle.clear_completion_finalization(
                 session_id=session_id, expected_marker=marker
             )
+        owner.copy_back_claim.abort_recorded = True
     except Exception as error:
         logger.warning(
             "Session %s: the copy-back of its aborted setup could not be recorded (%s).",

@@ -44,6 +44,9 @@ from cayu.workspaces._guest_guard import (
 )
 from cayu.workspaces._tar import tar_archive_size_bound
 from cayu.workspaces.base import (
+    _SYNC_BIND_SEAL_FILENAME,
+    _SYNC_BIND_SEAL_KEY,
+    _SYNC_BIND_SEAL_MAX_BYTES,
     BoundedTarReader,
     BoundedTarStreamReader,
     RunnerBoundWorkspace,
@@ -70,7 +73,10 @@ from cayu.workspaces.base import (
     WorkspaceTextEditor,
     WorkspaceTextEditResult,
     WorkspaceTextReplacement,
+    _format_sync_bind_seal,
+    _is_sync_bind_seal_path,
     _local_resource_key,
+    _parse_sync_bind_seal,
     _runner_resource_key,
     _validate_workspace_offset,
     _validate_workspace_positive_limit,
@@ -117,6 +123,7 @@ _RUNNER_WORKSPACE_PROGRAM = (
     GUEST_DESCRIPTOR_GUARD_SOURCE
     + f"""
 MEMORY_TAR_STAGING_LIMIT_BYTES = {RUNNER_WORKSPACE_TAR_MEMORY_STAGING_LIMIT_BYTES}
+SYNC_BIND_SEAL_KEY = {_SYNC_BIND_SEAL_KEY!r}
 """
     + r"""
 import base64
@@ -174,6 +181,14 @@ def path_matches_excluded_pattern(path, excluded_path_regexes):
 
 def directory_name_key(value):
     return value.rstrip(" .").casefold()
+
+
+def is_sync_bind_seal_path(path):
+    for part in path.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        return directory_name_key(part) == SYNC_BIND_SEAL_KEY
+    return False
 
 
 def fail_guard(exc, path=None):
@@ -282,6 +297,8 @@ def collect_files(
     try:
         for name in os.listdir(dir_fd):
             rel_path = name if not prefix else prefix + "/" + name
+            if not prefix and directory_name_key(name) == SYNC_BIND_SEAL_KEY:
+                continue
             if directory_name_key(name) in excluded_directory_names:
                 continue
             if path_matches_excluded_pattern(rel_path, excluded_path_regexes):
@@ -388,6 +405,8 @@ def collect_git_entries(
     try:
         for name in sorted(os.listdir(dir_fd)):
             rel_path = name if not prefix else prefix + "/" + name
+            if not prefix and directory_name_key(name) == SYNC_BIND_SEAL_KEY:
+                continue
             if directory_name_key(name) in excluded_directory_names:
                 continue
             if path_matches_excluded_pattern(rel_path, excluded_path_regexes):
@@ -784,6 +803,11 @@ def write_tar_file(
         for member in archive:
             validate_tar_member(member, member_paths, member_parent_paths)
             tar_member_git_mode(member)
+            if is_sync_bind_seal_path(member.name):
+                fail(
+                    "invalid_path",
+                    f"Workspace tar member is reserved for internal sync metadata: {member.name}",
+                )
             if any(
                 directory_name_key(part) in excluded_directory_names
                 for part in member.name.split("/")
@@ -987,6 +1011,8 @@ def exclusion_check(names, patterns):
     excluded_patterns = tuple(map(re.compile, patterns))
 
     def require_allowed(relative):
+        if is_sync_bind_seal_path(relative):
+            raise ValueError("Workspace restore refuses reserved sync metadata.")
         if any(directory_name_key(part) in excluded_names for part in relative.split("/")):
             raise ValueError("Workspace restore refuses excluded directories.")
         if path_matches_excluded_pattern(relative, excluded_patterns):
@@ -1424,6 +1450,190 @@ def write_obstacle_main():
 
 write_obstacle_main()
 """
+
+_SYNC_BIND_SEAL_OPERATIONS = frozenset({"write_bind_seal", "read_bind_seal", "clear_bind_seal"})
+_SYNC_BIND_SEAL_PROGRAM = (
+    f"""import base64, contextlib, errno, fcntl, hashlib, json, os, secrets, stat, sys, tempfile
+NAME = {_SYNC_BIND_SEAL_FILENAME!r}
+MAX_BYTES = {_SYNC_BIND_SEAL_MAX_BYTES}
+"""
+    + r"""
+OPEN_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+OPEN_RO = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+OPEN_TMP = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+OPEN_LOCK = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+
+
+def fail(error_type, message):
+    print(json.dumps({"ok": False, "error_type": error_type, "message": message}))
+    sys.exit(1)
+
+
+def lock_parent():
+    for path in (*map(os.environ.get, ("TMPDIR", "TEMP", "TMP")), "/tmp", "/var/tmp"):
+        if path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+            return path
+    return tempfile.gettempdir()
+
+
+def lock_file_is_path(lock_fd, lock_path):
+    opened = os.fstat(lock_fd)
+    try:
+        current = os.stat(lock_path)
+    except FileNotFoundError:
+        return False
+    return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+
+
+@contextlib.contextmanager
+def seal_lock(root_fd):
+    info = os.fstat(root_fd)
+    lock_name = hashlib.sha256(f"{info.st_dev}:{info.st_ino}\0{NAME.casefold()}".encode()).hexdigest()
+    lock_root = os.path.join(lock_parent(), "cayu-workspace-locks")
+    os.makedirs(lock_root, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(lock_root, lock_name)
+    lock_fd = os.open(lock_path, OPEN_LOCK, 0o600)
+    acquired = False
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        while not lock_file_is_path(lock_fd, lock_path):
+            stale_fd = lock_fd
+            lock_fd = os.open(lock_path, OPEN_LOCK, 0o600)
+            os.close(stale_fd)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            try:
+                if lock_file_is_path(lock_fd, lock_path):
+                    os.unlink(lock_path)
+            except OSError:
+                pass
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def read_seal(root_fd):
+    try:
+        linfo = os.stat(NAME, dir_fd=root_fd, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None
+        raise
+    if not stat.S_ISREG(linfo.st_mode) or linfo.st_size > MAX_BYTES:
+        return None
+    fd = None
+    try:
+        fd = os.open(NAME, OPEN_RO, dir_fd=root_fd)
+        finfo = os.fstat(fd)
+        if not stat.S_ISREG(finfo.st_mode) or (finfo.st_dev, finfo.st_ino) != (
+            linfo.st_dev,
+            linfo.st_ino,
+        ):
+            return None
+        chunks = []
+        remaining = MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
+        return None if len(content) > MAX_BYTES else content
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP, errno.ENXIO):
+            return None
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def write_seal(root_fd, content):
+    tmp = f".cayu-bind-seal.tmp.{secrets.token_hex(8)}"
+    fd = os.open(tmp, OPEN_TMP, 0o600, dir_fd=root_fd)
+    try:
+        view = memoryview(content)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp, dir_fd=root_fd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=root_fd)
+        except OSError:
+            pass
+        raise
+
+
+def main():
+    operation = sys.argv[1]
+    root_fd = None
+    try:
+        try:
+            root_fd = os.open(".", OPEN_DIR)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                if operation == "read_bind_seal":
+                    print(json.dumps({"ok": True, "content_base64": None}))
+                    return
+                if operation == "clear_bind_seal":
+                    print(json.dumps({"ok": True, "deleted": False}))
+                    return
+            raise
+        if operation == "write_bind_seal":
+            payload = json.loads(sys.stdin.read())
+            content = base64.b64decode(payload["content_base64"], validate=True)
+            with seal_lock(root_fd):
+                write_seal(root_fd, content)
+            print(json.dumps({"ok": True}))
+        elif operation == "read_bind_seal":
+            with seal_lock(root_fd):
+                content = read_seal(root_fd)
+            encoded = None if content is None else base64.b64encode(content).decode("ascii")
+            print(json.dumps({"ok": True, "content_base64": encoded}))
+        elif operation == "clear_bind_seal":
+            payload = json.loads(sys.stdin.read())
+            expected = base64.b64decode(payload["expected_base64"], validate=True)
+            deleted = False
+            with seal_lock(root_fd):
+                if read_seal(root_fd) == expected:
+                    try:
+                        os.unlink(NAME, dir_fd=root_fd)
+                        deleted = True
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                            raise
+            print(json.dumps({"ok": True, "deleted": deleted}))
+        else:
+            raise ValueError("Unknown sync bind seal operation: " + operation)
+    except Exception as exc:
+        fail("workspace_error", str(exc))
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+
+
+main()
+"""
+)
 
 
 class RunnerWorkspace(
@@ -2314,10 +2524,51 @@ class RunnerWorkspace(
         return manifest
 
     def _require_path_allowed(self, path: str) -> None:
+        if _is_sync_bind_seal_path(path):
+            raise WorkspacePathExcludedError(
+                "Workspace path is reserved for internal sync metadata."
+            )
         if _path_has_excluded_directory(path, self._excluded_directory_keys):
             raise WorkspacePathExcludedError("Workspace path is inside an excluded directory.")
         if _path_matches_excluded_pattern(path, self._excluded_path_pattern_keys):
             raise WorkspacePathExcludedError("Workspace path matches an excluded path pattern.")
+
+    def _supports_sync_bind_seal(self) -> bool:
+        return True
+
+    async def _write_sync_bind_seal(self, token: str) -> None:
+        content = _format_sync_bind_seal(token)
+        await self._run_json_operation(
+            "write_bind_seal",
+            stdin=json.dumps({"content_base64": base64.b64encode(content).decode("ascii")}),
+            output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+        )
+
+    async def _read_sync_bind_seal(self) -> str | None:
+        result = await self._run_json_operation(
+            "read_bind_seal",
+            output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+        )
+        encoded = result.get("content_base64")
+        if encoded is None:
+            return None
+        if type(encoded) is not str:
+            return None
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except Exception:
+            return None
+        return _parse_sync_bind_seal(content)
+
+    async def _clear_sync_bind_seal(self, expected_token: str) -> None:
+        if getattr(self._runner, "is_closed", False):
+            return
+        expected = _format_sync_bind_seal(expected_token)
+        await self._run_json_operation(
+            "clear_bind_seal",
+            stdin=json.dumps({"expected_base64": base64.b64encode(expected).decode("ascii")}),
+            output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+        )
 
     def tar_copy_policy_identity(self) -> tuple[object, ...]:
         return (
@@ -2639,6 +2890,8 @@ def _runner_workspace_command(
         program = _split_write_program(program)
     elif args[0] == _WRITE_OBSTACLE_OPERATION:
         program = _program_with(program, _WRITE_OBSTACLE_SOURCE)
+    elif args[0] in _SYNC_BIND_SEAL_OPERATIONS:
+        program = _SYNC_BIND_SEAL_PROGRAM
     python_flags = ("-I", "-c") if isolated_python else ("-c",)
     command = ExecCommand.process(
         python_executable,

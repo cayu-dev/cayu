@@ -18,6 +18,7 @@ from typing import Any
 
 from cayu._host_git import GIT_ENV_REMOVE
 from cayu.runners.base import ExecCommand, Runner
+from cayu.workspaces.base import _SYNC_BIND_SEAL_FILENAME
 
 __all__ = [
     "BASELINE_STEP_TIMEOUT_SECONDS",
@@ -53,6 +54,13 @@ _QUERY_ENVIRONMENT = {"GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
 _BASELINE_STEPS = (
     ("rm", "-rf", "--", ".git"),
     ("git", "init", "-q"),
+    (
+        "/bin/sh",
+        "-c",
+        'mkdir -p .git/info && printf "%s\\n" "$1" >> .git/info/exclude',
+        "cayu-git-exclude",
+        f"/{_SYNC_BIND_SEAL_FILENAME}",
+    ),
     ("git", "config", "--local", "core.hooksPath", "/dev/null"),
     ("git", "config", "--local", "core.fsmonitor", "false"),
     ("git", "config", "--local", "core.pager", "cat"),

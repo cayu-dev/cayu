@@ -28,7 +28,11 @@ import pytest
 from cayu.environments.bindings import SyncBinding, SyncBindingSourceConflictError
 from cayu.runners import LocalRunner
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace
-from cayu.workspaces.base import WorkspaceContentManifest, matches_list_pattern
+from cayu.workspaces.base import (
+    _SYNC_BIND_SEAL_FILENAME,
+    WorkspaceContentManifest,
+    matches_list_pattern,
+)
 
 SEQUENCES = int(os.environ.get("CAYU_SYNC_SEQUENCES", "60"))
 FIRST = int(os.environ.get("CAYU_SYNC_FIRST_SEED", "0"))
@@ -50,6 +54,8 @@ def _tree(root: Path) -> Tree:
     found: Tree = {}
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root).as_posix()
+        if name == _SYNC_BIND_SEAL_FILENAME:
+            continue
         if path.is_symlink():
             found[name] = ("link", os.readlink(path))
         elif path.is_file():

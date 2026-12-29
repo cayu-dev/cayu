@@ -2413,6 +2413,8 @@ def test_the_work_survives_a_recovery_that_died_at_any_write(first, part, tmp_pa
         world.during_turn = _work_in(tmp_path)
         session_id, _ = await _lose_worker(world, factory=_syncing(tmp_path))
         world.during_turn = lambda: None
+        seal_path = tmp_path / "target" / ".cayu-bind-seal"
+        saved_seal = seal_path.read_bytes() if seal_path.is_file() else None
         app, hook = world.app(_syncing(tmp_path))
         copies = await _copies_after_each_write(
             world, app, hook, session_id, None, wanted=lambda index: index % 8 == part
@@ -2434,6 +2436,8 @@ def test_the_work_survives_a_recovery_that_died_at_any_write(first, part, tmp_pa
                 source.write_text("a later edit")
             else:
                 _kill_before_copy_back(tmp_path)
+                if saved_seal is not None:
+                    seal_path.write_bytes(saved_seal)
             _work_in(tmp_path)()
             with _another_process():
                 app, _ = copy.app(_syncing(tmp_path))

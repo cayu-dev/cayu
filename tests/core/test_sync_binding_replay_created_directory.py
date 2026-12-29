@@ -33,6 +33,8 @@ def test_completed_file_to_directory_publication_can_be_replayed(
         )
 
     async def run() -> None:
+        from cayu.environments._copy_back_guard import CopyBackGuard, copy_back_guard
+
         original = make_binding()
         bound = await original.bind(source, None, session_id="file-to-directory")
         await target.delete("package")
@@ -42,7 +44,16 @@ def test_completed_file_to_directory_publication_can_be_replayed(
         # before the completion marker is cleared.
         saved = original._completion_finalization_recovery_state(bound)
         assert saved is not None
-        first = await original.finalize(bound, outcome="completed")
+
+        async def still_owed() -> None:
+            return None
+
+        deferred: list[object] = []
+        token = copy_back_guard.set(CopyBackGuard(still_owed, on_after_settlement=deferred.append))
+        try:
+            first = await original.finalize(bound, outcome="completed")
+        finally:
+            copy_back_guard.reset(token)
         assert first is not None
         assert (source_root / "package/__init__.py").read_bytes() == b"VALUE = 1\n"
 

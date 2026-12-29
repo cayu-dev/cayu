@@ -25,7 +25,7 @@ from cayu.environments._ephemeral_git import (
 )
 from cayu.environments.coding_toolchains import _fingerprint
 from cayu.runners.base import ExecCommand, Runner
-from cayu.workspaces.base import matches_list_pattern
+from cayu.workspaces.base import _is_sync_bind_seal_path, matches_list_pattern
 from cayu.workspaces.revisions import (
     WorkspaceRevisionDeltaStatus,
     WorkspaceRevisionObservation,
@@ -468,7 +468,8 @@ async def require_no_publishable_ignored_paths(
         path
         for path in ignored_paths
         if not (
-            any(
+            _is_sync_bind_seal_path(path.rstrip("/"))
+            or any(
                 part.rstrip(" .").casefold() in excluded
                 for part in path.rstrip("/").replace("\\", "/").split("/")
                 if part

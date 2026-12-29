@@ -261,6 +261,7 @@ class _CopyBackHold:
     """What this process could still do with the allocation when its files were to be written."""
 
     standing: AllocationStanding = "current"
+    post_settlement: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
 
 
 def _taken_over(entry: _SharedAllocation) -> SharedAllocationClaimLost:
@@ -1825,11 +1826,19 @@ class SharedEnvironmentAllocations:
                 # an orphan, starts a fresh allocation instead.
                 await self._orphan_record(entry)
                 return
+            post_settlement = claim.post_settlement
         elif entry.result.release is not None:
+            post_settlement = []
             await entry.result.release(EnvironmentFactoryReleaseAction.DISCARD)
         elif (runner := entry.environment.runner) is not None:
+            post_settlement = []
             await runner.close()
-        await self._forget_record(entry)
+        else:
+            post_settlement = []
+        if await self._forget_record(entry):
+            for cleanup in post_settlement:
+                with contextlib.suppress(Exception):
+                    await cleanup()
 
     async def _let_go(self, entry: _SharedAllocation, standing: AllocationStanding) -> None:
         """Release an allocation that isn't its scope's current one, without copying it back."""
@@ -1994,7 +2003,9 @@ class SharedEnvironmentAllocations:
             if hold.standing == "lost":
                 raise _taken_over(entry)
 
-        token = copy_back_guard.set(CopyBackGuard(require_current))
+        token = copy_back_guard.set(
+            CopyBackGuard(require_current, on_after_settlement=hold.post_settlement.append)
+        )
         try:
             yield hold
         except Exception:
@@ -2003,15 +2014,15 @@ class SharedEnvironmentAllocations:
         finally:
             copy_back_guard.reset(token)
 
-    async def _forget_record(self, entry: _SharedAllocation) -> None:
-        """Drop a disposed allocation's record; a record left behind is reaped later."""
+    async def _forget_record(self, entry: _SharedAllocation) -> bool:
+        """Drop a disposed allocation's record; returns whether the record is durably gone."""
 
         await self._workspace_claims.let_go(
             entry.key.owner_session_id, allocation_session_id=entry.allocation_session_id
         )
         record = entry.record
         if record is None or self._records is None:
-            return
+            return True
         try:
             await self._records.remove(
                 record.owner_session_id, record.allocation_session_id, entry.attempts
@@ -2023,6 +2034,8 @@ class SharedEnvironmentAllocations:
                 entry.key.environment_name,
                 type(error).__name__,
             )
+            return False
+        return True
 
     def _forget(self, entry: _SharedAllocation) -> None:
         """Drop this process's hold on an allocation without touching the allocation."""

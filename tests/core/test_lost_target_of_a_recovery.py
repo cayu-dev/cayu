@@ -105,7 +105,7 @@ def test_the_source_stays_as_it_is(workers, owed_by, lose):
 @sqlite
 @pytest.mark.parametrize("left", ["one", "a directory", "none"])
 def test_a_run_that_deleted_files_itself(workers, left):
-    """Nothing tells a run that deleted them all from a lost target, so a person decides."""
+    """With a target bind seal, a run that legitimately deleted every file still copies back."""
 
     async def scenario():
         opening = workers()
@@ -122,19 +122,52 @@ def test_a_run_that_deleted_files_itself(workers, left):
         second = workers()
         result = await _recover(second)
         names = {path.name for path in second.source.iterdir()}
+        assert result.status is SessionStatus.INTERRUPTED
         if left != "none":
-            assert result.status is SessionStatus.INTERRUPTED
             assert names == {"kept.txt", "answer.txt"}
         else:
-            assert result.actions == (IncompleteSessionRecoveryAction.FAILED,)
-            assert names == {"kept.txt", "other.txt"}
-            assert (second.target / "answer.txt").read_text() == "saved answer"
-            events = await second.store.load_events(second.session_id)
-            assert any(
-                event.type is EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED
-                and "deleted or renamed them all" in str(event.payload)
-                for event in events
-            )
+            assert names == {"answer.txt"}
+        await first.close()
+        await second.close()
+
+    asyncio.run(scenario())
+
+
+@sqlite
+def test_legacy_marker_refuses_when_no_copied_file_remains(workers):
+    """Without a target bind seal (legacy marker), deleting every copied file is refused."""
+
+    async def scenario():
+        opening = workers()
+        (opening.source / "other.txt").write_text("other")
+        await opening.close()
+        first = workers()
+        await first.interrupt_with_copy_back_owed()
+
+        def strip_proof(_session, checkpoint):
+            copied = dict(checkpoint)
+            marker = dict(copied[MARKER])
+            binding_state = dict(marker["binding_state"])
+            binding_state.pop("target_proof", None)
+            marker["binding_state"] = binding_state
+            copied[MARKER] = marker
+            return copied
+
+        await first.store.transform_checkpoint(first.session_id, strip_proof)
+        (first.target / "other.txt").unlink()
+        (first.target / "kept.txt").unlink()
+        second = workers()
+        result = await _recover(second)
+        names = {path.name for path in second.source.iterdir()}
+        assert result.actions == (IncompleteSessionRecoveryAction.FAILED,)
+        assert names == {"kept.txt", "other.txt"}
+        assert (second.target / "answer.txt").read_text() == "saved answer"
+        events = await second.store.load_events(second.session_id)
+        assert any(
+            event.type is EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED
+            and "deleted or renamed them all" in str(event.payload)
+            for event in events
+        )
         await first.close()
         await second.close()
 
@@ -188,6 +221,8 @@ def test_every_file_that_went_in_shows_the_target(tmp_path, patterns, given, los
         bound = await first.bind(source, None, session_id="reports")
         (tmp_path / "target" / "reports" / "old.csv").unlink(missing_ok=True)
         saved = first._completion_finalization_recovery_state(bound)
+        # Exercise the copied-file fallback used when recovering a legacy marker without target_proof.
+        saved.pop("target_proof", None)
         first.abandon(bound)
         if lost:
             _emptied(tmp_path / "target")
@@ -216,8 +251,8 @@ def test_every_file_that_went_in_shows_the_target(tmp_path, patterns, given, los
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("recovered", [False, True])
-def test_the_target_is_listed_again_only_if_a_recovery_needs_it(tmp_path, monkeypatch, recovered):
+@pytest.mark.parametrize("mode", ["live", "recovered_sealed", "recovered_legacy"])
+def test_the_target_is_listed_again_only_if_a_recovery_needs_it(tmp_path, monkeypatch, mode):
     for name in ("source", "target"):
         (tmp_path / name).mkdir()
     (tmp_path / "source" / "code.py").write_text("given")
@@ -233,8 +268,10 @@ def test_the_target_is_listed_again_only_if_a_recovery_needs_it(tmp_path, monkey
         first = SyncBinding(target_workspace=target, **REPORTS)
         second = SyncBinding(target_workspace=target, **REPORTS)
         bound, binding = await first.bind(source, None, session_id="listed"), first
-        if recovered:
+        if mode != "live":
             saved = first._completion_finalization_recovery_state(bound)
+            if mode == "recovered_legacy":
+                saved.pop("target_proof", None)
             first.abandon(bound)
             binding = second
             bound = await second._recover_completion_finalization(
@@ -249,7 +286,7 @@ def test_the_target_is_listed_again_only_if_a_recovery_needs_it(tmp_path, monkey
         await binding.finalize(bound, outcome="completed")
 
     asyncio.run(scenario())
-    assert listed == (["reports/**", "**/*"] if recovered else ["reports/**"])
+    assert listed == (["reports/**", "**/*"] if mode == "recovered_legacy" else ["reports/**"])
 
 
 async def _taken_over(binding, source, saved):
@@ -276,6 +313,8 @@ def test_a_target_with_more_files_than_one_listing_holds(tmp_path, lost):
         )
         bound = await first.bind(source, None, session_id="built")
         saved = first._completion_finalization_recovery_state(bound)
+        # Exercise the copied-file fallback used when recovering a legacy marker without target_proof.
+        saved.pop("target_proof", None)
         first.abandon(bound)
         for number in range(9):
             await target.write_bytes(f"build/{number}.o", b"built")
@@ -307,6 +346,8 @@ def test_the_error_says_only_what_was_looked_at(tmp_path):
         first, second = (SyncBinding(target_workspace=target, pattern="**/*.py") for _ in range(2))
         bound = await first.bind(source, None, session_id="renamed")
         saved = first._completion_finalization_recovery_state(bound)
+        # Exercise the copied-file fallback used when recovering a legacy marker without target_proof.
+        saved.pop("target_proof", None)
         first.abandon(bound)
         (tmp_path / "target" / "main.py").rename(tmp_path / "target" / "main.txt")
         recovered = await _taken_over(second, source, saved)
