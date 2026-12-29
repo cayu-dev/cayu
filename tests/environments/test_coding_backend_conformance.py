@@ -446,7 +446,7 @@ _REFUSED_CALLS: tuple[tuple[str, dict[str, Any], str, str | None], ...] = (
             "edits": [{"old_text": "VALUE = 9", "new_text": "VALUE = 2"}],
         },
         "refused_by_tool",
-        None,
+        "replacement_count_mismatch",
     ),
     (
         "edit_file",

@@ -85,6 +85,8 @@ _RUNTIME_TERMINAL_CONTROL_FIELDS = frozenset(
         "durable_value_error_observed_lower_bound",
         "isolated_tool_failure_code",
         "isolated_tool_cleanup_failure_code",
+        "stopped_after_seconds",
+        "stopped_by",
         "tool_execution_boundary",
         "tool_timeout_strength",
     }

@@ -875,6 +875,7 @@ def test_apply_patch_terminal_journal_failure_requires_fresh_read(tmp_path: Path
         "outcome": "ambiguous",
         "workspace_outcome": "applied",
         "failure_category": "durable_terminal_unavailable",
+        "error": "durable_terminal_unavailable",
         "workspace_may_have_changed": True,
         "requires_fresh_read": True,
     }

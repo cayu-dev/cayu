@@ -536,6 +536,19 @@ def durable_output_limit_failure(
     return _execution_outcome(failed, controls)
 
 
+def _timeout_stop_controls(
+    *,
+    timeout_seconds: float | None,
+    run_time_limited: bool,
+) -> dict[str, Any]:
+    if timeout_seconds is None:
+        return {}
+    return {
+        "stopped_by": "run_time_limit" if run_time_limited else "tool_timeout",
+        "stopped_after_seconds": round(timeout_seconds, 3),
+    }
+
+
 def _isolated_failure_outcome(
     *,
     terminal_outcome: str,
@@ -544,6 +557,7 @@ def _isolated_failure_outcome(
     failure_code: str,
     redactor: SecretRedactor,
     cleanup_failure_code: str | None = None,
+    timeout_controls: dict[str, Any] | None = None,
 ) -> ToolExecutionOutcome:
     result, controls = tool_results.terminal_failure_result(
         terminal_outcome=terminal_outcome,
@@ -552,13 +566,15 @@ def _isolated_failure_outcome(
         redactor=redactor,
     )
     structured = dict(result.structured or {})
-    isolated_controls = {
+    isolated_controls: dict[str, Any] = {
         "isolated_tool_failure_code": failure_code,
         "tool_execution_boundary": "posix_process",
         "tool_timeout_strength": "hard_process_deadline",
     }
     if cleanup_failure_code is not None:
         isolated_controls["isolated_tool_cleanup_failure_code"] = cleanup_failure_code
+    if timeout_controls:
+        isolated_controls.update(timeout_controls)
     structured.update(isolated_controls)
     controls.update(isolated_controls)
     return _execution_outcome(
@@ -641,6 +657,10 @@ def _tool_timeout_outcome(
                 is_error=True,
             )
         )
+    stop_controls = _timeout_stop_controls(
+        timeout_seconds=timeout_seconds,
+        run_time_limited=run_time_limited,
+    )
     if type(tool) is ProcessIsolatedTool:
         return _isolated_failure_outcome(
             terminal_outcome="tool_execution_timeout",
@@ -648,6 +668,7 @@ def _tool_timeout_outcome(
             message=message,
             failure_code="hard_process_deadline_exceeded",
             redactor=redactor,
+            timeout_controls=stop_controls,
         )
     result, controls = tool_results.terminal_failure_result(
         terminal_outcome="tool_execution_timeout",
@@ -658,6 +679,7 @@ def _tool_timeout_outcome(
     timeout_controls = {
         "tool_execution_boundary": "in_process",
         "tool_timeout_strength": "cooperative_in_process",
+        **stop_controls,
     }
     structured = dict(result.structured or {})
     structured.update(timeout_controls)
@@ -921,6 +943,10 @@ async def _run_tool(
                 failure_code="process_cleanup_unproven",
                 cleanup_failure_code=cleanup_failure.code,
                 redactor=_active_redactor(redactor),
+                timeout_controls=_timeout_stop_controls(
+                    timeout_seconds=timer_seconds,
+                    run_time_limited=run_time_limited,
+                ),
             )
         if type(tool) is ProcessIsolatedTool and isinstance(
             cleanup_failure,
@@ -933,6 +959,10 @@ async def _run_tool(
                 failure_code="hard_process_deadline_exceeded",
                 cleanup_failure_code=cleanup_failure.code,
                 redactor=_active_redactor(redactor),
+                timeout_controls=_timeout_stop_controls(
+                    timeout_seconds=timer_seconds,
+                    run_time_limited=run_time_limited,
+                ),
             )
         return _tool_timeout_outcome(
             tool=tool,
@@ -979,6 +1009,14 @@ async def _run_tool(
             failure_code=exc.code,
             cleanup_failure_code=exc.cleanup_code,
             redactor=_active_redactor(redactor),
+            timeout_controls=(
+                _timeout_stop_controls(
+                    timeout_seconds=tool.limits.deadline_seconds,
+                    run_time_limited=False,
+                )
+                if exc.primary_kind == "timeout" and type(tool) is ProcessIsolatedTool
+                else None
+            ),
         )
     except IsolatedToolCleanupUnproven as exc:
         ctx._discard_policy_denials_for(tool)
@@ -998,6 +1036,14 @@ async def _run_tool(
             message="Isolated tool exceeded its hard process deadline.",
             failure_code="hard_process_deadline_exceeded",
             redactor=_active_redactor(redactor),
+            timeout_controls=(
+                _timeout_stop_controls(
+                    timeout_seconds=tool.limits.deadline_seconds,
+                    run_time_limited=False,
+                )
+                if type(tool) is ProcessIsolatedTool
+                else None
+            ),
         )
     except IsolatedToolInvalidOutput as exc:
         ctx._discard_policy_denials_for(tool)

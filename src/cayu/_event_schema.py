@@ -765,6 +765,8 @@ _TOOL_RESULT_NESTED_PATHS = frozenset(
         ("result", "structured", "durable_value_error_observed_lower_bound"),
         ("result", "structured", "isolated_tool_failure_code"),
         ("result", "structured", "isolated_tool_cleanup_failure_code"),
+        ("result", "structured", "stopped_after_seconds"),
+        ("result", "structured", "stopped_by"),
         ("result", "structured", "tool_execution_boundary"),
         ("result", "structured", "tool_timeout_strength"),
     }
@@ -2017,6 +2019,8 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "manual_recovery",
         "outcome_unknown",
         "registration_state",
+        "stopped_after_seconds",
+        "stopped_by",
         "terminal_outcome",
         "failure_evidence",
         "places",

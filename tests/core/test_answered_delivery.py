@@ -37,7 +37,13 @@ from cayu.resource_access import (
 from cayu.runners.base import Runner
 from cayu.runners.local import LocalRunner
 from cayu.runtime import _first_delivery, _tool_call_replay
-from cayu.runtime._answered_delivery import _check_block, _check_planned_denial, _outcomes
+from cayu.runtime._answered_delivery import (
+    _check_block,
+    _check_planned_denial,
+    _check_started_call,
+    _check_unregistered_sibling,
+    _outcomes,
+)
 from cayu.runtime._first_delivery import (
     _deliver_first_text_run,
     _FirstDeliveryElection,
@@ -50,6 +56,7 @@ from cayu.runtime._settled_delivery import (
     _SettledDeliveryPin,
 )
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner, effect_storage_key
+from cayu.runtime._tool_execution import tool_idempotency_key
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions._access_rules import SessionAccessRule, SessionAccessScope
 from cayu.sessions._invocation_lifecycle import (
@@ -1396,6 +1403,7 @@ def test_unregistered_sibling(action, decision, backend, tmp_path):
             else:
                 assert end.type == EventType.TOOL_CALL_FAILED
                 assert end.payload["registration_state"] == "unregistered_at_policy_plan"
+                assert end.payload["result"]["structured"]["error"] == "tool_not_registered"
             proof = await _completion(app, owner)
             assert proof is not None
             assert await _completion(app, owner) == proof
@@ -1669,3 +1677,117 @@ def test_last_authorized_snapshot_requires_retained_hop(action, missing):
             assert await _completion(app, owner) is not None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("structured", "accepted"),
+    [
+        ({"error": "tool_not_registered"}, True),
+        (None, True),
+        ({"error": "tool_not_registered", "extra": 1}, False),
+        ({"error": "other"}, False),
+    ],
+)
+def test_unregistered_started_call_accepts_coded_and_legacy_shapes(structured, accepted):
+    from tests._session_provenance import fixture_session_invocation
+
+    from cayu.events import Event
+    from cayu.sessions.records import Session
+
+    async def scenario():
+        store = InMemorySessionStore()
+        session = Session(
+            id="s",
+            agent_name="assistant",
+            provider_name="fixture",
+            model="m",
+            invocation=fixture_session_invocation("s"),
+        )
+        key = tool_idempotency_key(session_id="s", tool_round_id="r1", tool_call_id="c1")
+        common = {
+            "tool_round_id": "r1",
+            "tool_call_id": "c1",
+            "idempotency_key": key,
+        }
+        start = Event(
+            type=EventType.TOOL_CALL_STARTED,
+            session_id="s",
+            agent_name="assistant",
+            tool_name="missing_tool",
+            payload=dict(common),
+        )
+        terminal = Event(
+            type=EventType.TOOL_CALL_FAILED,
+            session_id="s",
+            agent_name="assistant",
+            tool_name="missing_tool",
+            payload={
+                **common,
+                "result": ToolResult(
+                    content="Tool not registered: missing_tool",
+                    structured=structured,
+                    is_error=True,
+                ).model_dump(mode="json"),
+            },
+        )
+        if accepted:
+            await _check_started_call(store, session, start, terminal, None, ordinary=True)
+        else:
+            with pytest.raises(ValueError):
+                await _check_started_call(store, session, start, terminal, None, ordinary=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("extra_detail", "accepted"),
+    [
+        ({"error": "tool_not_registered"}, True),
+        ({}, True),
+        ({"error": "other"}, False),
+        ({"error": "tool_not_registered", "extra": 1}, False),
+    ],
+)
+def test_unregistered_sibling_accepts_coded_and_legacy_shapes(extra_detail, accepted):
+    from cayu.events import Event
+
+    key = tool_idempotency_key(
+        session_id="s",
+        tool_round_id="r1",
+        tool_call_id="c1",
+        pause_id="in1",
+    )
+    common = {
+        "model_step_id": "step1",
+        "model_attempt_id": "att1",
+        "tool_round_id": "r1",
+        "tool_call_id": "c1",
+        "input_id": "in1",
+    }
+    detail = {
+        **common,
+        "tool_name": "missing_tool",
+        "registration_state": "unregistered_at_policy_plan",
+        **extra_detail,
+    }
+    event = Event(
+        type=EventType.TOOL_CALL_FAILED,
+        session_id="s",
+        agent_name="assistant",
+        tool_name="missing_tool",
+        payload={
+            **common,
+            "idempotency_key": key,
+            "registration_state": "unregistered_at_policy_plan",
+            "result": ToolResult(
+                content="Tool was not registered when the policy plan was recorded: missing_tool",
+                structured=detail,
+                is_error=True,
+            ).model_dump(mode="json"),
+        },
+    )
+    if accepted:
+        _check_unregistered_sibling(event, None, None)
+    else:
+        with pytest.raises(ValueError):
+            _check_unregistered_sibling(event, None, None)

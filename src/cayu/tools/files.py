@@ -1299,11 +1299,7 @@ async def _read_workspace_files(
         structured = read.structured or {}
         failure = {
             "path": entry.path,
-            "error": (
-                structured.get("error")
-                or structured.get("reason")
-                or ("binary_file" if structured.get("binary") else "read_failed")
-            ),
+            "error": structured.get("error") or "read_failed",
             "message": read.content,
         }
         files.append(failure)
@@ -1840,6 +1836,7 @@ def _binary_workspace_file_result(
     if reason is None:
         reason = "Use an artifact or custom parser/tool to inspect this file."
     structured = {
+        "error": "binary_file",
         "source": "workspace",
         "path": path,
         "bytes": bytes_read,
@@ -1979,7 +1976,7 @@ async def _read_artifact(
             f"and is {artifact.size_bytes} bytes. No built-in reader is available for this "
             "content type. Register a custom tool if this format should be inspectable."
         ),
-        structured=structured,
+        structured={**structured, "error": "unsupported_content"},
         is_error=True,
     )
 
@@ -2908,7 +2905,7 @@ def _plan_text_edit(
                 "path": path,
                 "total_bytes": read.total_bytes,
                 "max_bytes": max_bytes,
-                "reason": "file_truncated",
+                "error": "file_truncated",
                 "mutated": False,
             },
             is_error=True,
@@ -2923,7 +2920,7 @@ def _plan_text_edit(
                 "path": path,
                 "expected_revision": expected_revision,
                 "actual_revision": read.revision,
-                "reason": "stale_content",
+                "error": "stale_content",
                 "mutated": False,
             },
             is_error=True,
@@ -2936,7 +2933,7 @@ def _plan_text_edit(
             structured={
                 "path": path,
                 "encoding": "utf-8",
-                "reason": "invalid_encoding",
+                "error": "invalid_encoding",
                 "mutated": False,
             },
             is_error=True,
@@ -2959,6 +2956,7 @@ def _plan_text_edit(
                     "edit_index": index,
                     "expected_replacements": edit.expected_replacements,
                     "actual_replacements": actual_replacements,
+                    "error": "replacement_count_mismatch",
                     "mutated": False,
                 },
                 is_error=True,
@@ -2979,7 +2977,7 @@ def _plan_text_edit(
                     "path": path,
                     "first_edit_index": previous[3],
                     "second_edit_index": current[3],
-                    "reason": "overlapping_edits",
+                    "error": "overlapping_edits",
                     "mutated": False,
                 },
                 is_error=True,
@@ -3000,7 +2998,7 @@ def _plan_text_edit(
                 "path": path,
                 "after_bytes": projected_bytes,
                 "max_bytes": max_bytes,
-                "reason": "result_too_large",
+                "error": "result_too_large",
                 "mutated": False,
             },
             is_error=True,
@@ -3108,7 +3106,7 @@ class DeleteFileTool(Tool):
                     "path": path,
                     "total_bytes": read.total_bytes,
                     "max_bytes": max_bytes,
-                    "reason": "file_truncated",
+                    "error": "file_truncated",
                     "mutated": False,
                 },
                 is_error=True,
@@ -3124,7 +3122,7 @@ class DeleteFileTool(Tool):
                     "path": path,
                     "expected_revision": expected_revision,
                     "actual_revision": read.revision,
-                    "reason": "stale_content",
+                    "error": "stale_content",
                     "mutated": False,
                 },
                 is_error=True,
@@ -3264,6 +3262,7 @@ class WriteFileTool(Tool):
                     "bytes": len(encoded),
                     "max_bytes": max_bytes,
                     "encoding": "utf-8",
+                    "error": "result_too_large",
                     "mutated": False,
                 },
                 is_error=True,
@@ -3284,7 +3283,7 @@ class WriteFileTool(Tool):
                 structured={
                     "path": path,
                     "mode": mode,
-                    "reason": "already_exists",
+                    "error": "already_exists",
                     "mutated": False,
                 },
                 is_error=True,
@@ -3688,6 +3687,7 @@ class ListArtifactsTool(Tool):
         if scope == ArtifactScope.ENVIRONMENT and environment_name is None:
             return ToolResult(
                 content="No environment configured for environment-scoped artifact listing.",
+                structured={"error": "missing_environment"},
                 is_error=True,
             )
         result = await artifact_store.list(
@@ -3778,6 +3778,7 @@ class _ArtifactReadNotFound(Exception):
 def _missing_workspace_result() -> ToolResult:
     return ToolResult(
         content="No workspace configured for this tool call.",
+        structured={"error": "workspace_missing"},
         is_error=True,
     )
 
@@ -3785,6 +3786,7 @@ def _missing_workspace_result() -> ToolResult:
 def _missing_artifact_store_result() -> ToolResult:
     return ToolResult(
         content="No artifact store configured for this tool call.",
+        structured={"error": "missing_artifact_store"},
         is_error=True,
     )
 
@@ -3792,7 +3794,7 @@ def _missing_artifact_store_result() -> ToolResult:
 def _missing_artifact_result(artifact_id: str) -> ToolResult:
     return ToolResult(
         content="Artifact was not found.",
-        structured={"artifact_id": artifact_id, "reason": "not_found"},
+        structured={"artifact_id": artifact_id, "error": "not_found"},
         is_error=True,
     )
 
@@ -3807,6 +3809,7 @@ def _artifact_access_error(
             structured={
                 "artifact_id": artifact.id,
                 "scope": artifact.scope.value,
+                "error": "access_denied",
             },
             is_error=True,
         )
@@ -3819,6 +3822,7 @@ def _artifact_access_error(
             structured={
                 "artifact_id": artifact.id,
                 "scope": artifact.scope.value,
+                "error": "access_denied",
             },
             is_error=True,
         )
@@ -3878,7 +3882,7 @@ def _stale_mutation_result(
             "path": path,
             "expected_revision": error.expected_revision,
             "actual_revision": error.actual_revision,
-            "reason": "stale_content",
+            "error": "stale_content",
             "mutated": False,
         },
         is_error=True,
@@ -3888,7 +3892,7 @@ def _stale_mutation_result(
 def _missing_workspace_file_result(operation: str, path: str) -> ToolResult:
     return ToolResult(
         content=f"{operation} refused: workspace file not found: {path}.",
-        structured={"path": path, "reason": "not_found"},
+        structured={"path": path, "error": "not_found"},
         is_error=True,
     )
 
@@ -3896,7 +3900,7 @@ def _missing_workspace_file_result(operation: str, path: str) -> ToolResult:
 def _missing_mutation_target_result(operation: str, path: str) -> ToolResult:
     return ToolResult(
         content=f"{operation} refused: workspace file not found: {path}.",
-        structured={"path": path, "reason": "not_found", "mutated": False},
+        structured={"path": path, "error": "not_found", "mutated": False},
         is_error=True,
     )
 
@@ -3907,7 +3911,7 @@ def _excluded_path_result(operation: str, path: str) -> ToolResult:
             f"{operation} refused: {path} is outside this workspace's source, which leaves "
             "that path out. Nothing was changed."
         ),
-        structured={"path": path, "reason": "path_excluded", "mutated": False},
+        structured={"path": path, "error": "path_excluded", "mutated": False},
         is_error=True,
     )
 
@@ -3919,7 +3923,7 @@ def _content_transfer_failed_result(operation: str, path: str) -> ToolResult:
             f"{operation} refused: the content for {path} did not reach the workspace intact. "
             "Nothing was changed; the same call can be retried."
         ),
-        structured={"path": path, "reason": "content_transfer_failed", "mutated": False},
+        structured={"path": path, "error": "content_transfer_failed", "mutated": False},
         is_error=True,
     )
 

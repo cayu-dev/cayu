@@ -125,6 +125,8 @@ _TERMINAL_RESULT_STRUCTURE_KEYS = frozenset(
         "outcome_unknown",
         "portable_result_evidence",
         "portable_result_evidence_incomplete",
+        "stopped_after_seconds",
+        "stopped_by",
         "terminal_outcome",
         "tool_effect",
         "tool_execution_boundary",

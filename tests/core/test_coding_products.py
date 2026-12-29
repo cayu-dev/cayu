@@ -2494,7 +2494,7 @@ def _failed_command(**changes: object) -> Event:
     return _refused_event("run_command", {**structured, **changes})
 
 
-_REFUSED_BY_TOOL = {"path": "calc.py", "reason": "stale_content", "mutated": False}
+_REFUSED_BY_TOOL = {"path": "calc.py", "error": "stale_content", "mutated": False}
 _RECORDED_CHANGE = Event(
     id="recorded-change",
     type=EventType.WORKSPACE_MUTATION_RECORDED,
@@ -2512,6 +2512,13 @@ _BLOCKED = EventType.TOOL_CALL_BLOCKED
     ("event", "basis", "reason"),
     [
         (_refused_event("edit_file", _REFUSED_BY_TOOL), "refused_by_tool", "stale_content"),
+        (
+            _refused_event(
+                "edit_file", {"path": "calc.py", "reason": "stale_content", "mutated": False}
+            ),
+            "refused_by_tool",
+            "stale_content",
+        ),
         (
             _refused_event(
                 "apply_patch",

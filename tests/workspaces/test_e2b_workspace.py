@@ -273,7 +273,7 @@ def test_file_tools_refuse_content_that_was_cut_in_transit(tmp_path: Path, opera
     )
     assert result.structured == {
         "path": "a.txt",
-        "reason": "content_transfer_failed",
+        "error": "content_transfer_failed",
         "mutated": False,
     }
     if operation == "create":

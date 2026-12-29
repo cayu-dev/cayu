@@ -405,14 +405,19 @@ async def _check_started_call(
     )
     if "effect" not in start.payload:
         # _history also proved the tool was outside the full registered catalogue.
+        allowed_results = tuple(
+            ToolResult(
+                content=f"Tool not registered: {terminal.tool_name}",
+                structured=structured,
+                is_error=True,
+            ).model_dump(mode="json")
+            for structured in (None, {"error": "tool_not_registered"})
+        )
         _require(
             ordinary
             and terminal.type == E.TOOL_CALL_FAILED
             and effect is None
-            and payload["result"]
-            == ToolResult(
-                content=f"Tool not registered: {terminal.tool_name}", is_error=True
-            ).model_dump(mode="json")
+            and payload["result"] in allowed_results
         )
         return
     declared = ToolEffect(start.payload["effect"])
@@ -503,6 +508,8 @@ def _check_unregistered_sibling(
             and "registration_state" not in detail
         )
     else:
+        base_keys = {*_ROUND, action, "tool_name", "registration_state"}
+        detail_keys = set(detail)
         _require(
             event.type == E.TOOL_CALL_FAILED
             and payload["registration_state"]
@@ -510,7 +517,13 @@ def _check_unregistered_sibling(
             == "unregistered_at_policy_plan"
             and payload.get("requested_decision") == decision
             and "approval_required" not in payload
-            and set(detail) == {*_ROUND, action, "tool_name", "registration_state"}
+            and (
+                detail_keys == base_keys
+                or (
+                    detail_keys == base_keys | {"error"}
+                    and detail["error"] == "tool_not_registered"
+                )
+            )
         )
 
 

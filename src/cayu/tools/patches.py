@@ -463,7 +463,7 @@ class ApplyPatchTool(Tool):
         if observation_workspace is None or mutation_workspace is None:
             return ToolResult(
                 content="No workspace configured for this tool call.",
-                structured={"outcome": "unsupported", "reason": "workspace_missing"},
+                structured={"outcome": "unsupported", "error": "workspace_missing"},
                 is_error=True,
             )
         try:
@@ -972,6 +972,7 @@ class ApplyPatchTool(Tool):
             "patch_id": prepared.patch_id,
             "outcome": outcome,
             "failure_category": failure_category,
+            **({"error": failure_category} if failure_category is not None else {}),
             **result_identities,
             "behavior_profile_id": self.behavior_profile_id,
             "cross_file_atomic": False,
@@ -1109,6 +1110,7 @@ _MINIMAL_RECOVERED_PATCH_FIELDS = (
     "patch_id",
     "outcome",
     "failure_category",
+    "error",
     "cross_file_atomic",
     "operation_count",
     "manifest_truncated",
@@ -1363,6 +1365,7 @@ def _journal_failure_result(*, mutated: bool) -> ToolResult:
         structured={
             "outcome": "failed" if not mutated else "ambiguous",
             "failure_category": "durable_journal_unavailable",
+            "error": "durable_journal_unavailable",
             "workspace_may_have_changed": mutated,
             "requires_fresh_read": mutated,
             **({} if mutated else {"mutated": False}),
@@ -1387,6 +1390,7 @@ def _terminal_journal_failure_result(
             "outcome": "ambiguous",
             "workspace_outcome": workspace_outcome,
             "failure_category": "durable_terminal_unavailable",
+            "error": "durable_terminal_unavailable",
             "workspace_may_have_changed": True,
             "requires_fresh_read": True,
         },
@@ -1558,6 +1562,7 @@ async def _recover_patch_journal_result(
         "patch_id": patch_id,
         "outcome": outcome,
         "failure_category": failure_category,
+        **({"error": failure_category} if failure_category is not None else {}),
         "session_id": parent_session_id,
         "run_epoch": parent_run_epoch,
         "model_step_id": model_step_id,
@@ -1913,6 +1918,7 @@ def _patch_recovery_refusal(category: str) -> DurableToolRecoveryEvidence:
         structured={
             "outcome": "unsupported",
             "failure_category": category,
+            "error": category,
             "recovered": True,
             "replayed": False,
             "requires_fresh_read": True,
@@ -2565,6 +2571,7 @@ def _preflight_failure_result(
         "operation_index": error.operation_index,
         "path": error.path,
         "category": error.category,
+        "error": error.category,
         "mutated": False,
     }
     if error.shape_error is not None:

@@ -107,7 +107,7 @@ def test_artifact_pages_preserve_scope_and_missing_behavior(tmp_path, scope, off
             args,
         )
     )
-    assert missing.is_error and missing.structured["reason"] == "not_found"
+    assert missing.is_error and missing.structured["error"] == "not_found"
 
 
 def test_artifact_page_rejects_invalid_utf8_offset_and_small_budget(tmp_path):
@@ -322,7 +322,7 @@ def test_disappearing_artifact_range_remains_not_found(tmp_path):
             {"artifact_id": artifact.id, "offset": 16, "max_bytes": 16},
         )
     )
-    assert result.is_error and result.structured["reason"] == "not_found"
+    assert result.is_error and result.structured["error"] == "not_found"
 
 
 @pytest.mark.parametrize(

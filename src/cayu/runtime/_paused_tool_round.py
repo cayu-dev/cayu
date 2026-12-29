@@ -351,6 +351,7 @@ class PausedToolRound:
                 "registration_state": "unregistered_at_policy_plan",
             }
             structured = {
+                "error": "tool_not_registered",
                 "registration_state": "unregistered_at_policy_plan",
             }
         else:

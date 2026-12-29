@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from cayu._validation import DurableValueError, safe_durable_value_error_details
@@ -19,6 +20,7 @@ _TERMINAL_OUTCOMES = frozenset(
 
 
 _TOOL_EFFECT_VALUES = frozenset(effect.value for effect in ToolEffect)
+_TIMEOUT_STOPPED_BY_VALUES = frozenset({"run_time_limit", "tool_timeout"})
 
 
 def _redacted_failure_evidence(
@@ -118,4 +120,25 @@ def runtime_terminal_controls(
             raise ValueError("Invalid runtime durable-value error controls.")
         controls["durable_value_error_code"] = safe_code
         controls["durable_value_error_path"] = safe_path
+    stopped_by_present = "stopped_by" in payload
+    stopped_after_present = "stopped_after_seconds" in payload
+    if stopped_by_present is not stopped_after_present:
+        raise ValueError("Runtime timeout stop controls must be paired.")
+    if stopped_by_present:
+        if terminal_outcome != "tool_execution_timeout":
+            raise ValueError(
+                "Runtime timeout stop controls require tool_execution_timeout terminal_outcome."
+            )
+        stopped_by = payload["stopped_by"]
+        stopped_after_seconds = payload["stopped_after_seconds"]
+        if type(stopped_by) is not str or stopped_by not in _TIMEOUT_STOPPED_BY_VALUES:
+            raise ValueError("Invalid runtime stopped_by control.")
+        if (
+            type(stopped_after_seconds) not in {int, float}
+            or not math.isfinite(stopped_after_seconds)
+            or stopped_after_seconds < 0
+        ):
+            raise ValueError("Invalid runtime stopped_after_seconds control.")
+        controls["stopped_by"] = stopped_by
+        controls["stopped_after_seconds"] = stopped_after_seconds
     return controls

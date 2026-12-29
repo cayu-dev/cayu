@@ -865,7 +865,7 @@ def test_edit_file_visible_revision_supports_chaining_and_still_rejects_conflict
         path.write_text("concurrent\n")
         refused = await edit(final_revision, "final", "overwrite")
         assert refused.is_error
-        assert refused.structured["reason"] == "stale_content"
+        assert refused.structured["error"] == "stale_content"
         assert "[edit_file metadata]" not in refused.content
         assert path.read_text() == "concurrent\n"
 
@@ -988,6 +988,7 @@ def test_edit_file_rolls_back_all_replacements_when_one_precondition_fails(tmp_p
         "edit_index": 1,
         "expected_replacements": 1,
         "actual_replacements": 0,
+        "error": "replacement_count_mismatch",
         "mutated": False,
     }
     assert path.read_bytes() == original
@@ -1017,7 +1018,7 @@ def test_edit_file_rejects_overlapping_original_snapshot_matches(tmp_path):
     )
 
     assert result.is_error is True
-    assert result.structured["reason"] == "overlapping_edits"
+    assert result.structured["error"] == "overlapping_edits"
     assert path.read_bytes() == original
 
 
@@ -1051,7 +1052,7 @@ def test_edit_file_refuses_concurrent_change_at_conditional_mutation(tmp_path):
     )
 
     assert result.is_error is True
-    assert result.structured["reason"] == "stale_content"
+    assert result.structured["error"] == "stale_content"
     assert path.read_bytes() == b"concurrent\n"
 
 
@@ -1086,7 +1087,7 @@ def test_edit_file_rejects_amplified_result_before_constructing_it(tmp_path):
     tracemalloc.stop()
 
     assert result.is_error is True
-    assert result.structured["reason"] == "result_too_large"
+    assert result.structured["error"] == "result_too_large"
     assert result.structured["after_bytes"] == 50_000_000
     assert peak < 10 * 1024 * 1024
     assert path.read_bytes() == original
@@ -1195,7 +1196,7 @@ def test_file_tools_refuse_an_excluded_path(tmp_path, tool, arguments):
     result = asyncio.run(tool.run(ToolContext(session_id="sess_1", workspace=workspace), arguments))
 
     assert result.is_error is True
-    assert "path_excluded" in {result.structured.get("reason"), result.structured.get("category")}
+    assert result.structured["error"] == "path_excluded"
     assert result.structured["mutated"] is False
     assert (tmp_path / ".npmrc").read_text() == "a"
 
@@ -1226,7 +1227,7 @@ def test_write_file_create_and_overwrite_are_conditional(tmp_path):
     )
 
     assert duplicate.is_error is True
-    assert duplicate.structured["reason"] == "already_exists"
+    assert duplicate.structured["error"] == "already_exists"
     assert overwritten.is_error is False
     assert overwritten.structured["mode"] == "overwrite"
     assert path.read_text() == "after"
@@ -1260,7 +1261,7 @@ def test_write_file_overwrite_refuses_missing_and_invalid_revision(tmp_path):
     )
 
     assert missing.is_error is True
-    assert missing.structured["reason"] == "not_found"
+    assert missing.structured["error"] == "not_found"
     assert invalid.is_error is True
     assert invalid.structured == {"error": "invalid_arguments"}
 
@@ -1274,7 +1275,7 @@ def test_read_file_returns_not_found_error_for_missing_workspace_text(tmp_path):
     result = asyncio.run(ReadFileTool().run(ctx, {"path": "missing.txt"}))
 
     assert result.content == "Read refused: workspace file not found: missing.txt."
-    assert result.structured == {"path": "missing.txt", "reason": "not_found"}
+    assert result.structured == {"path": "missing.txt", "error": "not_found"}
     assert result.is_error is True
 
 
@@ -3069,7 +3070,7 @@ def test_read_file_returns_not_found_error_for_missing_workspace_attachment(tmp_
     result = asyncio.run(ReadFileTool().run(ctx, {"path": "missing.pdf"}))
 
     assert result.content == "Read refused: workspace file not found: missing.pdf."
-    assert result.structured == {"path": "missing.pdf", "reason": "not_found"}
+    assert result.structured == {"path": "missing.pdf", "error": "not_found"}
     assert result.is_error is True
 
 
@@ -3105,7 +3106,7 @@ def test_read_file_returns_not_found_error_when_workspace_attachment_disappears(
     result = asyncio.run(ReadFileTool().run(ctx, {"path": "invoice.pdf"}))
 
     assert result.content == "Read refused: workspace file not found: invoice.pdf."
-    assert result.structured == {"path": "invoice.pdf", "reason": "not_found"}
+    assert result.structured == {"path": "invoice.pdf", "error": "not_found"}
     assert result.is_error is True
 
 
@@ -4027,7 +4028,7 @@ def test_read_file_returns_structured_result_for_missing_local_artifact(
     assert result.content == "Artifact was not found."
     assert result.structured == {
         "artifact_id": MISSING_ARTIFACT_ID,
-        "reason": "not_found",
+        "error": "not_found",
     }
     assert result.is_error is True
 
@@ -4114,7 +4115,7 @@ def test_read_file_returns_missing_result_when_native_artifact_disappears_during
     assert result.content == "Artifact was not found."
     assert result.structured == {
         "artifact_id": MISSING_ARTIFACT_ID,
-        "reason": "not_found",
+        "error": "not_found",
     }
     assert result.is_error is True
     assert artifact_store.read_count == 2
@@ -4614,12 +4615,14 @@ def test_read_file_enforces_artifact_scope(tmp_path):
     assert session_result.structured == {
         "artifact_id": other_session_artifact.id,
         "scope": "session",
+        "error": "access_denied",
     }
     assert environment_result.is_error is True
     assert environment_result.content == "Artifact is not available in this environment."
     assert environment_result.structured == {
         "artifact_id": other_environment_artifact.id,
         "scope": "environment",
+        "error": "access_denied",
     }
 
 
@@ -5027,6 +5030,7 @@ def test_write_file_tool_refuses_oversized_content(tmp_path):
         "bytes": 6,
         "max_bytes": 3,
         "encoding": "utf-8",
+        "error": "result_too_large",
         "mutated": False,
     }
     assert not (tmp_path / "large.txt").exists()
@@ -6754,7 +6758,7 @@ def test_runtime_treats_missing_artifact_as_recoverable_safe_tool_result() -> No
     assert failed.payload["result"]["content"] == "Artifact was not found."
     assert failed.payload["result"]["structured"] == {
         "artifact_id": MISSING_ARTIFACT_ID,
-        "reason": "not_found",
+        "error": "not_found",
     }
     assert failed.payload["result"]["is_error"] is True
     assert all(event.type != EventType.TOOL_CALL_COMPLETED for event in events)

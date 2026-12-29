@@ -3105,7 +3105,7 @@ def _no_effect_evidence(
         )
     elif event.type is EventType.TOOL_CALL_FAILED and structured is not None:
         reason = _single_reason_code(
-            structured.get("reason"), structured.get("category"), structured.get("error")
+            structured.get("error"), structured.get("reason"), structured.get("category")
         )
         if (
             event.tool_name in _MUTATION_TOOL_NAMES | _COMMAND_TOOL_NAMES

@@ -22,6 +22,7 @@ from cayu.runtime._isolated_tool_protocol import IsolatedToolChildErrorCode
 from cayu.sessions import tool_failure_owner
 from cayu.tools import ToolContext, ToolResult
 from cayu.tools import _failure_owners as owners
+from cayu.tools._terminal_controls import runtime_terminal_controls
 from cayu.tools.browser import _BROWSER_FETCH_ERROR_CODES
 from cayu.tools.browser_session import _ERROR_MESSAGES
 from cayu.tools.patches import ApplyPatchTool
@@ -153,6 +154,7 @@ def test_a_patch_that_cannot_apply_is_the_agents(tmp_path: Path) -> None:
 
     (tmp_path / "a.txt").write_text("abc", encoding="utf-8")
     result = asyncio.run(run())
+    assert (result.structured or {})["error"] == "overlapping_edits"
     assert (result.structured or {})["category"] == "overlapping_edits"
     assert _failed({"result": result.model_dump(mode="json")}) == "agent"
 
@@ -165,6 +167,7 @@ READ = _raised("KeyError") | {
     "metadata": {"reason": "invalid_arguments"},
     "interrupted": False,
     "isolated_tool_failure_code": "spawn_failed",
+    "registration_state": "unregistered_at_policy_plan",
 }
 READ["result"]["structured"] = {
     "error": "runner_unavailable",
@@ -235,6 +238,8 @@ DYNAMIC: dict[str, frozenset[str] | str | None] = {
     "tools/files.py:_read_workspace_files": None,
     "tools/named_checks.py:_toolchain_dependency_failure_result": _TOOLCHAIN,
     "tools/named_checks.py:run": _TOOLCHAIN,
+    "tools/patches.py:_preflight_failure_result": "raised by _PatchPreflightError",
+    "tools/patches.py:_recover_patch_journal_result": "read from durable patch journal failure_category",
     "tools/shared_artifacts.py:run": "raised by _SharedArtifactRefusal",
     "tools/structured_commands.py:_project_result": _TOOLCHAIN,
     "tools/structured_commands.py:run": _TOOLCHAIN,
@@ -565,3 +570,58 @@ def test_no_name_is_decided_twice() -> None:
         if isinstance(call, ast.Call) and _called(call) == "_decided":
             names = Counter(n for k in call.keywords for n in ast.literal_eval(k.value).split())
             assert [name for name, count in names.items() if count > 1] == []
+
+
+def test_unregistered_tool_and_paused_unregistered_are_agent_failures() -> None:
+    assert _failed(_returned(error="tool_not_registered")) == "agent"
+    assert (
+        _failed(
+            {
+                "registration_state": "unregistered_at_policy_plan",
+                "result": {
+                    "content": "Tool was not registered when the policy plan was recorded: missing",
+                    "structured": {"registration_state": "unregistered_at_policy_plan"},
+                    "is_error": True,
+                },
+            }
+        )
+        == "agent"
+    )
+
+
+def test_runtime_terminal_controls_validates_timeout_stop_pair() -> None:
+    base = {
+        "terminal_outcome": "tool_execution_timeout",
+        "tool_effect": "none",
+        "outcome_unknown": False,
+        "manual_reconciliation_required": False,
+    }
+    # Historical timeout payloads without the new stop pair still validate.
+    assert runtime_terminal_controls(base) == base
+    for stopped_by in ("tool_timeout", "run_time_limit"):
+        for seconds in (0, 0.0, 1, 1.25):
+            payload = {**base, "stopped_by": stopped_by, "stopped_after_seconds": seconds}
+            controls = runtime_terminal_controls(payload)
+            assert controls["stopped_by"] == stopped_by
+            assert controls["stopped_after_seconds"] == seconds
+
+    invalid_payloads: list[dict[str, Any]] = [
+        {**base, "stopped_by": "tool_timeout"},
+        {**base, "stopped_after_seconds": 1.0},
+        {**base, "stopped_by": "other", "stopped_after_seconds": 1.0},
+        {**base, "stopped_by": 1, "stopped_after_seconds": 1.0},
+        {**base, "stopped_by": "tool_timeout", "stopped_after_seconds": True},
+        {**base, "stopped_by": "tool_timeout", "stopped_after_seconds": -0.1},
+        {**base, "stopped_by": "tool_timeout", "stopped_after_seconds": float("nan")},
+        {**base, "stopped_by": "tool_timeout", "stopped_after_seconds": float("inf")},
+        {**base, "stopped_by": "tool_timeout", "stopped_after_seconds": "1.0"},
+        {
+            **base,
+            "terminal_outcome": "tool_execution_error",
+            "stopped_by": "tool_timeout",
+            "stopped_after_seconds": 1.0,
+        },
+    ]
+    for bad in invalid_payloads:
+        with pytest.raises((TypeError, ValueError)):
+            runtime_terminal_controls(bad)

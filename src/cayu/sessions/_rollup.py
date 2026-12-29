@@ -1051,6 +1051,8 @@ def tool_failure_owner(event: Event) -> ToolFailureOwner:
         return "platform"
     if code := next(filter(None, (_identifier(structured.get(key)) for key in CODE_FIELDS)), None):
         return CODE_OWNERS.get(code, "unknown")
+    if payload.get("registration_state") == "unregistered_at_policy_plan":
+        return "agent"
     if payload.get("terminal_outcome") == "invalid_tool_output":
         # Set only when the value the tool returned is what was wrong.
         returned = "durable_value_error_code" in payload or (

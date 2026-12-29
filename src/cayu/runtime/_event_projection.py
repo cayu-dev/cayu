@@ -192,6 +192,7 @@ _POSITIVE_INTEGER_CONTROL_KEYS = frozenset(
         "start_event_sequence",
     }
 )
+_TIMEOUT_STOP_CONTROL_KEYS = frozenset({"stopped_after_seconds", "stopped_by"})
 _TERMINAL_CONTROL_KEYS = frozenset(
     {
         "terminal_outcome",
@@ -204,6 +205,8 @@ _TERMINAL_CONTROL_KEYS = frozenset(
         "durable_value_error_observed_lower_bound",
         "isolated_tool_failure_code",
         "isolated_tool_cleanup_failure_code",
+        "stopped_after_seconds",
+        "stopped_by",
         "tool_execution_boundary",
         "tool_timeout_strength",
     }
@@ -3292,8 +3295,17 @@ def _remove_malformed_public_controls(
     structured = result.get("structured")
     if type(structured) is not dict:
         return
+    original_result = event.payload.get("result")
+    original_structured = (
+        original_result.get("structured") if type(original_result) is dict else None
+    )
+    has_terminal_outcome = "terminal_outcome" in event.payload or (
+        type(original_structured) is dict and "terminal_outcome" in original_structured
+    )
     for field_name in _TERMINAL_CONTROL_KEYS:
-        if field_name not in controls:
+        if field_name not in controls and (
+            has_terminal_outcome or field_name not in _TIMEOUT_STOP_CONTROL_KEYS
+        ):
             structured.pop(field_name, None)
 
 

@@ -23,7 +23,8 @@ from tests.core.test_mcp import FakeMcpSession, _fake_server_spec, _fake_tool_de
 from tests.core.test_process_isolated_tools import _tool as _isolated
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
-from cayu.artifacts import LocalArtifactStore
+from cayu.artifacts import ArtifactScope, LocalArtifactStore
+from cayu.budgets.run_limits import RunLimits
 from cayu.configuration import CayuConfig, ToolExecutionConfig
 from cayu.environments import Environment, EnvironmentFactory, EnvironmentSpec
 from cayu.environments.deferred import DeferredMaterialization
@@ -33,6 +34,7 @@ from cayu.events import Event, EventType
 from cayu.mcp import McpToolResult, McpToolset
 from cayu.providers import ModelStreamEvent
 from cayu.runners import ExecCommand, ExecResult, LocalRunner, Runner, RunnerUnavailableError
+from cayu.runtime._event_projection import project_persisted_runtime_event
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sandbox_broker import (
     SandboxAllocationFailedError,
@@ -52,12 +54,13 @@ from cayu.tools.commands import (
     CommandPolicyResult,
     ExecCommandTool,
 )
-from cayu.tools.files import EditFileTool, ReadFileTool, WriteFileTool
+from cayu.tools.files import EditFileTool, ListArtifactsTool, ReadFileTool, WriteFileTool
 from cayu.tools.git import GitChangesTool
 from cayu.tools.patches import ApplyPatchTool
 from cayu.tools.policy import StaticToolPolicy, ToolPolicyDecision, ToolPolicyResult
 from cayu.tools.search import SearchTextTool
 from cayu.tools.structured_commands import RunCommandTool
+from cayu.vaults.redaction import SecretRedactor
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace
 
 PROFILE = _profile()
@@ -617,3 +620,318 @@ def test_a_call_that_fails_on_a_sound_sandbox_names_its_owner(cause: str, tmp_pa
     # The call failed for the reason the row names, not on the way there.
     assert evidence is not None and evidence in event.model_dump_json()
     assert tool_failure_owner(event) == expected
+
+
+def test_unregistered_tool_call_records_structured_error_code() -> None:
+    async def run() -> Event:
+        store = InMemorySessionStore()
+        app = CayuApp(session_store=store, enable_logging=False)
+        turns = [
+            [
+                ModelStreamEvent.tool_call(name="no_such_tool", arguments={}, id="c1"),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ],
+            [ModelStreamEvent.text_delta("Done"), ModelStreamEvent.completed({})],
+        ]
+        app.register_provider(ScriptedModelProvider(turns, name="fixture"), default=True)
+        app.register_agent(AgentSpec(name="clerk", model="m"), tools=[])
+        request = RunRequest(
+            agent_name="clerk",
+            session_id="unregistered-session",
+            messages=[Message.text("user", "Go")],
+        )
+        async for _ in app.run(request):
+            pass
+        events = await store.load_events("unregistered-session")
+        [failed] = [e for e in events if e.type == EventType.TOOL_CALL_FAILED]
+        return failed
+
+    event = asyncio.run(run())
+    assert event.payload["result"]["structured"] == {"error": "tool_not_registered"}
+    assert tool_failure_owner(event) == "agent"
+
+
+def test_file_and_patch_refusals_expose_structured_error_codes(tmp_path: Path) -> None:
+    async def run() -> None:
+        (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+        (tmp_path / "bin.dat").write_bytes(b"\x00\x01\x02\x03")
+        workspace = LocalWorkspace(tmp_path)
+        artifacts = LocalArtifactStore(tmp_path / "artifacts")
+        other_artifact = await artifacts.put_bytes(
+            b"secret-body",
+            filename="other.txt",
+            content_type="text/plain",
+            scope=ArtifactScope.SESSION,
+            session_id="other-session",
+        )
+        opaque_artifact = await artifacts.put_bytes(
+            b"\x00\x01\x02",
+            filename="blob.bin",
+            content_type="application/octet-stream",
+            scope=ArtifactScope.SESSION,
+            session_id="s",
+        )
+        ctx = ToolContext(session_id="s", workspace=workspace, artifact_store=artifacts)
+        no_ws = ToolContext(session_id="s")
+
+        rev = (await workspace.read_bytes("a.txt")).revision
+
+        stale = await EditFileTool().run(
+            ctx,
+            {
+                "path": "a.txt",
+                "expected_revision": MISSING,
+                "edits": [{"old_text": "one", "new_text": "two"}],
+            },
+        )
+        assert stale.is_error and stale.structured is not None
+        assert stale.structured["error"] == "stale_content"
+        assert "reason" not in stale.structured
+
+        mismatch = await EditFileTool().run(
+            ctx,
+            {
+                "path": "a.txt",
+                "expected_revision": rev,
+                "edits": [{"old_text": "missing", "new_text": "two", "expected_replacements": 1}],
+            },
+        )
+        assert mismatch.is_error and mismatch.structured is not None
+        assert mismatch.structured["error"] == "replacement_count_mismatch"
+
+        oversize = await WriteFileTool().run(
+            ctx,
+            {"path": "big.txt", "content": "abcdef", "mode": "create", "max_bytes": 2},
+        )
+        assert oversize.is_error and oversize.structured is not None
+        assert oversize.structured["error"] == "result_too_large"
+
+        exists = await WriteFileTool().run(
+            ctx,
+            {"path": "a.txt", "content": "x", "mode": "create"},
+        )
+        assert exists.is_error and exists.structured is not None
+        assert exists.structured["error"] == "already_exists"
+        assert "reason" not in exists.structured
+
+        missing_ws = await EditFileTool().run(
+            no_ws,
+            {
+                "path": "a.txt",
+                "expected_revision": rev,
+                "edits": [{"old_text": "one", "new_text": "two"}],
+            },
+        )
+        assert missing_ws.is_error and missing_ws.structured == {"error": "workspace_missing"}
+
+        missing_store = await ListArtifactsTool().run(no_ws, {"scope": "session"})
+        assert missing_store.is_error
+        assert missing_store.structured == {"error": "missing_artifact_store"}
+
+        missing_env = await ListArtifactsTool().run(ctx, {"scope": "environment"})
+        assert missing_env.is_error
+        assert missing_env.structured == {"error": "missing_environment"}
+
+        denied = await ReadFileTool().run(ctx, {"artifact_id": other_artifact.id})
+        assert denied.is_error and denied.structured is not None
+        assert denied.structured["error"] == "access_denied"
+
+        unsupported = await ReadFileTool().run(ctx, {"artifact_id": opaque_artifact.id})
+        assert unsupported.is_error and unsupported.structured is not None
+        assert unsupported.structured["error"] == "unsupported_content"
+
+        binary = await ReadFileTool().run(ctx, {"path": "bin.dat"})
+        assert binary.is_error and binary.structured is not None
+        assert binary.structured["error"] == "binary_file"
+
+        patch_no_ws = await ApplyPatchTool().run(
+            no_ws,
+            {"operations": [{"type": "create", "path": "c.txt", "content": "hi"}]},
+        )
+        assert patch_no_ws.is_error and patch_no_ws.structured is not None
+        assert patch_no_ws.structured["error"] == "workspace_missing"
+        assert "reason" not in patch_no_ws.structured
+
+        patch_preflight = await ApplyPatchTool().run(
+            ctx,
+            {
+                "operations": [
+                    {
+                        "type": "update",
+                        "path": "a.txt",
+                        "expected_revision": MISSING,
+                        "edits": [{"old_text": "one", "new_text": "two"}],
+                    }
+                ]
+            },
+        )
+        assert patch_preflight.is_error and patch_preflight.structured is not None
+        assert patch_preflight.structured["error"] == "stale_source_revision"
+        assert patch_preflight.structured["category"] == "stale_source_revision"
+
+        patch_ok = await ApplyPatchTool().run(
+            ctx,
+            {"operations": [{"type": "create", "path": "c.txt", "content": "hi\n"}]},
+        )
+        assert not patch_ok.is_error and patch_ok.structured is not None
+        assert "error" not in patch_ok.structured
+
+    asyncio.run(run())
+
+
+class _SleepingTool(Tool):
+    spec = ToolSpec(
+        name="slow_sleep",
+        description="Sleep past the timeout.",
+        effect=ToolEffect.NONE,
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        max_terminal_payload_bytes=4096,
+        execution_profile_identity=_identity("slow_sleep"),
+    )
+
+    async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        del ctx, args
+        await asyncio.sleep(30)
+        return ToolResult(content="done")
+
+
+def test_timeouts_record_stopped_by_and_survive_secret_redaction() -> None:
+    async def run_once(
+        *,
+        tool: Tool,
+        tool_timeout: float | None,
+        run_limit: int | None,
+        secret_text: str,
+    ) -> Event:
+        store = InMemorySessionStore()
+        app = CayuApp(
+            session_store=store,
+            config=CayuConfig(
+                tool_execution=ToolExecutionConfig(tool_timeout_seconds=tool_timeout)
+            ),
+            enable_logging=False,
+            secret_redactor=SecretRedactor([secret_text]),
+        )
+        turns = [
+            [
+                ModelStreamEvent.tool_call(name=tool.spec.name, arguments={}, id="c1"),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ],
+            [ModelStreamEvent.text_delta("Done"), ModelStreamEvent.completed({})],
+        ]
+        app.register_provider(ScriptedModelProvider(turns, name="fixture"), default=True)
+        app.register_agent(AgentSpec(name="clerk", model="m"), tools=[tool])
+        request = RunRequest(
+            agent_name="clerk",
+            session_id="timeout-session",
+            messages=[Message.text("user", "Go")],
+            limits=RunLimits(max_elapsed_seconds=run_limit),
+        )
+        async for _ in app.run(request):
+            pass
+        events = await store.load_events("timeout-session")
+        [failed] = [e for e in events if e.type == EventType.TOOL_CALL_FAILED]
+        return failed
+
+    async def scenario() -> None:
+        tool_cut = await run_once(
+            tool=_SleepingTool(),
+            tool_timeout=0.1,
+            run_limit=None,
+            secret_text="tool_timeout",
+        )
+        assert tool_cut.payload["terminal_outcome"] == "tool_execution_timeout"
+        assert tool_cut.payload["stopped_by"] == "tool_timeout"
+        assert tool_cut.payload["stopped_after_seconds"] == 0.1
+        assert tool_cut.payload["result"]["structured"]["stopped_by"] == "tool_timeout"
+        assert tool_cut.payload["result"]["structured"]["stopped_after_seconds"] == 0.1
+        projected_tool_cut = project_persisted_runtime_event(
+            tool_cut,
+            sequence=1,
+            redactor=SecretRedactor(["tool_timeout"]),
+        )
+        assert projected_tool_cut.payload["stopped_by"] == "tool_timeout"
+        assert projected_tool_cut.payload["stopped_after_seconds"] == 0.1
+        assert projected_tool_cut.payload["result"]["structured"]["stopped_by"] == "tool_timeout"
+        assert projected_tool_cut.payload["result"]["structured"]["stopped_after_seconds"] == 0.1
+
+        settled_runner_cut = Event(
+            type=EventType.TOOL_CALL_FAILED,
+            session_id="timeout-session",
+            agent_name="clerk",
+            tool_name="exec_command",
+            payload={
+                "tool_call_id": "c-settled",
+                "stopped_by": "forged_top_level",
+                "result": {
+                    "content": "Tool call stopped after 5 seconds: the run reached its time limit.",
+                    "structured": {
+                        "timed_out": True,
+                        "stopped_by": "run_time_limit",
+                        "stopped_after_seconds": 5.0,
+                    },
+                    "artifacts": [],
+                    "is_error": True,
+                },
+            },
+        )
+        projected_settled = project_persisted_runtime_event(
+            settled_runner_cut,
+            sequence=2,
+            redactor=SecretRedactor([]),
+        )
+        assert "stopped_by" not in projected_settled.payload
+        assert projected_settled.payload["result"]["structured"] == {
+            "timed_out": True,
+            "stopped_by": "run_time_limit",
+            "stopped_after_seconds": 5.0,
+        }
+
+        run_cut = await run_once(
+            tool=_SleepingTool(),
+            tool_timeout=30.0,
+            run_limit=1,
+            secret_text="run_time_limit",
+        )
+        assert run_cut.payload["terminal_outcome"] == "tool_execution_timeout"
+        assert run_cut.payload["stopped_by"] == "run_time_limit"
+        assert isinstance(run_cut.payload["stopped_after_seconds"], (int, float))
+        assert 0.0 <= run_cut.payload["stopped_after_seconds"] <= 1.0
+        assert run_cut.payload["result"]["structured"]["stopped_by"] == "run_time_limit"
+        assert (
+            run_cut.payload["result"]["structured"]["stopped_after_seconds"]
+            == run_cut.payload["stopped_after_seconds"]
+        )
+
+        if sys.platform == "linux":
+            isolated_cut = await run_once(
+                tool=_isolated(mode="gil_block", deadline_seconds=0.3),
+                tool_timeout=30.0,
+                run_limit=None,
+                secret_text="tool_timeout",
+            )
+            assert isolated_cut.payload["terminal_outcome"] == "tool_execution_timeout"
+            assert isolated_cut.payload["stopped_by"] == "tool_timeout"
+            assert isolated_cut.payload["stopped_after_seconds"] == 0.3
+            assert isolated_cut.payload["result"]["structured"]["stopped_by"] == "tool_timeout"
+            assert isolated_cut.payload["result"]["structured"]["stopped_after_seconds"] == 0.3
+
+            isolated_run_cut = await run_once(
+                tool=_isolated(mode="gil_block", deadline_seconds=30.0),
+                tool_timeout=30.0,
+                run_limit=1,
+                secret_text="run_time_limit",
+            )
+            assert isolated_run_cut.payload["terminal_outcome"] == "tool_execution_timeout"
+            assert isolated_run_cut.payload["stopped_by"] == "run_time_limit"
+            assert isinstance(isolated_run_cut.payload["stopped_after_seconds"], (int, float))
+            assert 0.0 <= isolated_run_cut.payload["stopped_after_seconds"] <= 1.0
+            assert (
+                isolated_run_cut.payload["result"]["structured"]["stopped_by"] == "run_time_limit"
+            )
+            assert (
+                isolated_run_cut.payload["result"]["structured"]["stopped_after_seconds"]
+                == isolated_run_cut.payload["stopped_after_seconds"]
+            )
+
+    asyncio.run(scenario())

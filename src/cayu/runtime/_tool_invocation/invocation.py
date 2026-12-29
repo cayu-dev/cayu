@@ -898,6 +898,7 @@ class ToolInvocation:
             publication_snapshot = await publication.static_scope()
             result = ToolResult(
                 content=f"Tool not registered: {tool_call.name}",
+                structured={"error": "tool_not_registered"},
                 is_error=True,
             )
             payload = {

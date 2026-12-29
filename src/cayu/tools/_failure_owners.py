@@ -53,6 +53,7 @@ CODE_OWNERS = _decided(
         allocation_lost artifact_write_failed cleanup_failed content_transfer_failed
         durable_command_before_manifest_invalid durable_command_journal_invalid
         durable_command_journal_unsettled durable_command_recovery_settlement_failed
+        durable_journal_invalid durable_journal_reconciliation_conflict
         durable_journal_unavailable durable_runner_terminal_result_invalid
         durable_runner_terminal_unsettled malformed_browser_result malformed_runner_result
         session_store_unavailable upload_cleanup_failed upload_materialization_failed
@@ -68,9 +69,9 @@ CODE_OWNERS = _decided(
         move_chain_or_path_collision not_a_read not_shown operation_not_object overlapping_edits
         path_excluded path_too_large path_traversal protected_path replacement_count_mismatch
         request_too_large search_path_excluded search_path_protected stand_in_raised
-        stand_in_result_invalid stand_in_result_too_large too_many_edits too_many_paths
-        unknown_element unknown_operation_fields unknown_operation_type unknown_visual_target
-        visual_point_outside_viewport
+        stand_in_result_invalid stand_in_result_too_large tool_not_registered too_many_edits
+        too_many_paths unknown_element unknown_operation_fields unknown_operation_type
+        unknown_visual_target visual_point_outside_viewport
     """,
     unknown="""
         absence_precondition_unsupported access_blocked access_denied actionability_failed
@@ -95,7 +96,8 @@ CODE_OWNERS = _decided(
         download_failed durable_authority_unavailable durable_command_journal_argument_mismatch
         durable_command_journal_identity_mismatch durable_command_journal_unavailable
         durable_command_terminal_result_invalid durable_command_workspace_identity_mismatch
-        durable_identity_contains_secret durable_journal_identity_mismatch
+        durable_identity_contains_secret durable_journal_argument_mismatch
+        durable_journal_identity_mismatch
         durable_runner_recovery_authority_unavailable durable_settlement_unavailable
         durable_terminal_unavailable evidence_unknown execution_profile_drift fetch_failed
         file_truncated
@@ -107,7 +109,8 @@ CODE_OWNERS = _decided(
         knowledge_changed_since_approval knowledge_not_admitted knowledge_write_failed
         line_range_redaction_unavailable mail_over_limit malformed_access_evidence
         malformed_provider_response max_bytes_exhausted missing_artifact_store missing_element
-        missing_knowledge_store move_settlement_ambiguous navigation_timeout no_connection_client
+        missing_environment missing_knowledge_store move_settlement_ambiguous navigation_timeout
+        no_connection_client
         no_flag_store not_allowed not_current not_found operation_conflict operation_failed
         operation_not_dispatched outcome_ambiguous output_publication_incomplete outside_policy
         oversized_artifact
@@ -142,7 +145,8 @@ CODE_OWNERS = _decided(
         visual_target_not_actionable visual_viewport_mismatch workspace_capability_unsupported
         workspace_file_changed workspace_missing workspace_observation_incomplete
         workspace_observation_unavailable workspace_read_bound_invalid
-        workspace_read_bound_unsupported workspace_runner_mismatch workspace_unavailable
+        workspace_read_bound_unsupported workspace_recovery_capability_unavailable
+        workspace_recovery_identity_mismatch workspace_runner_mismatch workspace_unavailable
     """,
 )
 

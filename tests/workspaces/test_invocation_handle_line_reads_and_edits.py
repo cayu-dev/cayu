@@ -416,7 +416,7 @@ def test_an_edit_past_the_workspace_read_limit_is_refused_as_the_separate_steps_
         files.append((root / "notes.txt").read_bytes())
 
     assert results[1] == results[0]
-    assert results[0]["structured"]["reason"] == "file_truncated"
+    assert results[0]["structured"]["error"] == "file_truncated"
     assert files[1] == files[0]
 
 

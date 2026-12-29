@@ -3114,6 +3114,8 @@ def test_tool_timeout_classifies_grouped_runner_cleanup_as_timeout() -> None:
         "manual_reconciliation_required": False,
         "tool_execution_boundary": "in_process",
         "tool_timeout_strength": "cooperative_in_process",
+        "stopped_by": "tool_timeout",
+        "stopped_after_seconds": 0.01,
     }
     assert "workload-secret" not in repr(outcome)
     assert runner.cancelled is True
@@ -3232,6 +3234,8 @@ def test_clean_runner_cancellation_remains_compatible_with_asyncio_timeout(
         "manual_reconciliation_required": False,
         "tool_execution_boundary": "in_process",
         "tool_timeout_strength": "cooperative_in_process",
+        "stopped_by": "tool_timeout",
+        "stopped_after_seconds": 0.01,
     }
     assert cancelling == 0
     assert runner.cancelled is True
@@ -3281,6 +3285,8 @@ def test_runner_cancellation_with_diagnostics_preserves_asyncio_timeout() -> Non
         "manual_reconciliation_required": False,
         "tool_execution_boundary": "in_process",
         "tool_timeout_strength": "cooperative_in_process",
+        "stopped_by": "tool_timeout",
+        "stopped_after_seconds": 0.01,
     }
     assert runner.cancelled is True
 
