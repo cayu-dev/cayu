@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import sqlite3
+import weakref
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -562,6 +563,10 @@ class SQLiteEvalStore(EvalStore):
         self.writer_contention_policy = writer_contention_policy
         self._lock = TimedStoreLock()
         self._give_backs = GiveBacks()
+        self._close_lock: asyncio.Lock | None = None
+        self._close_lock_loop: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+        self._read_closed = False
+        self._closed = False
         effective_db_path = Path(":memory:") if diagnostic_source_missing else db_path
         self._connection = (
             sqlite_connection.connect_read_only_inspection(effective_db_path)
@@ -865,18 +870,55 @@ class SQLiteEvalStore(EvalStore):
 
         return await retention.eval_session_references(retention.SQLiteEvalRetentionBackend(self))
 
+    def _get_close_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        bound_loop = None if self._close_lock_loop is None else self._close_lock_loop()
+        if self._close_lock is None or (bound_loop is not loop and not self._close_lock.locked()):
+            self._close_lock = asyncio.Lock()
+            self._close_lock_loop = weakref.ref(loop)
+        return self._close_lock
+
     async def close(self) -> None:
-        await self._give_backs.close()
-        try:
-            if self._read_connection is not self._connection:
-                await self._run_read(lambda connection: connection.close())
-        finally:
-            if self._read_executor is not self._executor:
-                self._read_executor.shutdown(wait=True, cancel_futures=True)
+        async with self._get_close_lock():
+            if self._closed and (self._read_connection is self._connection or self._read_closed):
+                return
+            await self._give_backs.close()
+            read_cancelled_before_start = False
             try:
-                await self._run(lambda connection: connection.close())
+                if self._read_connection is not self._connection and not self._read_closed:
+                    read_close_started = False
+
+                    def close_read(connection: sqlite3.Connection) -> None:
+                        nonlocal read_close_started
+                        read_close_started = True
+                        connection.close()
+
+                    try:
+                        await self._run_read(close_read)
+                    except asyncio.CancelledError:
+                        if not read_close_started:
+                            read_cancelled_before_start = True
+                        raise
+                    finally:
+                        if read_close_started:
+                            self._read_closed = True
+                            if self._read_executor is not self._executor:
+                                self._read_executor.shutdown(wait=True, cancel_futures=True)
             finally:
-                self._executor.shutdown(wait=True, cancel_futures=True)
+                if not read_cancelled_before_start and not self._closed:
+                    write_close_started = False
+
+                    def close_write(connection: sqlite3.Connection) -> None:
+                        nonlocal write_close_started
+                        write_close_started = True
+                        connection.close()
+
+                    try:
+                        await self._run(close_write)
+                    finally:
+                        if write_close_started:
+                            self._closed = True
+                            self._executor.shutdown(wait=True, cancel_futures=True)
 
     async def save_corpus(
         self,

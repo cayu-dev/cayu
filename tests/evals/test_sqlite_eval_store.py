@@ -1840,3 +1840,431 @@ def test_sqlite_trial_claims_wait_out_writer_contention_within_its_budget(tmp_pa
             await store.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("db_kind", ["memory", "file"])
+def test_sqlite_eval_store_close_is_idempotent_sequentially(db_kind, tmp_path) -> None:
+    path = ":memory:" if db_kind == "memory" else tmp_path / "double-close.db"
+
+    async def exercise_same_loop() -> None:
+        store = SQLiteEvalStore(path)
+        await store.close()
+        await store.close()
+
+    asyncio.run(exercise_same_loop())
+
+    cross_loop_store = SQLiteEvalStore(path)
+    asyncio.run(cross_loop_store.close())
+    asyncio.run(cross_loop_store.close())
+
+
+def test_sqlite_eval_store_read_only_close_is_idempotent(tmp_path) -> None:
+    path = tmp_path / "read-only-double-close.db"
+
+    async def exercise() -> None:
+        setup = SQLiteEvalStore(path)
+        await setup.close()
+        store = SQLiteEvalStore(path, schema_mode=SchemaMode.VALIDATE, read_only=True)
+        await store.close()
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("db_kind", ["memory", "file"])
+@pytest.mark.parametrize("gate_stage", ["give_backs", "run"])
+def test_sqlite_eval_store_concurrent_close_waits_for_first_close(
+    db_kind, gate_stage, tmp_path, monkeypatch
+) -> None:
+    path = ":memory:" if db_kind == "memory" else tmp_path / f"concurrent-{gate_stage}.db"
+
+    async def exercise() -> None:
+        store = SQLiteEvalStore(path)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        release_thread = threading.Event()
+        first_closed = False
+
+        if gate_stage == "give_backs":
+            original_give_backs_close = store._give_backs.close
+
+            async def gated_give_backs_close(*, limit_s: float | None = None) -> None:
+                entered.set()
+                await release.wait()
+                await original_give_backs_close(limit_s=limit_s)
+
+            monkeypatch.setattr(store._give_backs, "close", gated_give_backs_close)
+        else:
+            loop = asyncio.get_running_loop()
+            original_run = store._run
+
+            async def gated_run(operation, **kwargs):
+                def held(connection):
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release_thread.wait(timeout=30)
+                    return operation(connection)
+
+                return await original_run(held, **kwargs)
+
+            monkeypatch.setattr(store, "_run", gated_run)
+
+        async def run_first() -> None:
+            nonlocal first_closed
+            await store.close()
+            first_closed = True
+
+        first = asyncio.create_task(run_first())
+        second: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            second = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not second.done()
+            assert not first_closed
+            release.set()
+            release_thread.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+            assert first_closed
+        finally:
+            release.set()
+            release_thread.set()
+            pending = [t for t in (first, second) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("db_kind", ["memory", "file"])
+def test_sqlite_eval_store_close_completes_after_first_caller_cancelled_in_give_backs(
+    db_kind, tmp_path, monkeypatch
+) -> None:
+    path = ":memory:" if db_kind == "memory" else tmp_path / "cancel-give-backs.db"
+
+    async def exercise() -> None:
+        store = SQLiteEvalStore(path)
+        entered = asyncio.Event()
+        blocked = asyncio.Event()
+        original_give_backs_close = store._give_backs.close
+        calls = 0
+
+        async def gated_give_backs_close(*, limit_s: float | None = None) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await blocked.wait()
+            await original_give_backs_close(limit_s=limit_s)
+
+        monkeypatch.setattr(store._give_backs, "close", gated_give_backs_close)
+
+        caller_a = asyncio.create_task(store.close())
+        caller_b: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            caller_b = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not caller_b.done()
+
+            caller_a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller_a, timeout=10)
+
+            await asyncio.wait_for(caller_b, timeout=10)
+            assert calls == 2
+            await store.close()
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.load_run("after-close")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.claim_run()
+        finally:
+            blocked.set()
+            pending = [t for t in (caller_a, caller_b) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_eval_store_close_handles_cancellation_during_read_close(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "cancel-read-close.db"
+
+    async def exercise() -> None:
+        store = SQLiteEvalStore(path)
+        entered = asyncio.Event()
+        release_thread = threading.Event()
+        loop = asyncio.get_running_loop()
+        original_run_read = store._run_read
+
+        async def gated_run_read(operation):
+            def held(connection):
+                loop.call_soon_threadsafe(entered.set)
+                assert release_thread.wait(timeout=30)
+                return operation(connection)
+
+            return await original_run_read(held)
+
+        monkeypatch.setattr(store, "_run_read", gated_run_read)
+
+        caller_a = asyncio.create_task(store.close())
+        caller_b: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            caller_b = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not caller_b.done()
+
+            caller_a.cancel()
+            release_thread.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller_a, timeout=10)
+
+            await asyncio.wait_for(caller_b, timeout=10)
+            await store.close()
+            with pytest.raises(sqlite3.ProgrammingError):
+                store._read_connection.execute("SELECT 1")
+            with pytest.raises(sqlite3.ProgrammingError):
+                store._connection.execute("SELECT 1")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.load_run("after-close")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.claim_run()
+        finally:
+            release_thread.set()
+            pending = [t for t in (caller_a, caller_b) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_eval_store_close_cancelled_while_waiting_on_read_lock_does_not_leak(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "cancel-waiting-read-lock.db"
+
+    async def exercise() -> None:
+        store = SQLiteEvalStore(path)
+        read_lock_held = asyncio.Event()
+        release_read_lock = asyncio.Event()
+        waiting_on_read_lock = asyncio.Event()
+        original_run_read = store._run_read
+
+        async def hold_read_lock() -> None:
+            async with store._read_lock:
+                read_lock_held.set()
+                await release_read_lock.wait()
+
+        async def tracked_run_read(operation):
+            waiting_on_read_lock.set()
+            return await original_run_read(operation)
+
+        monkeypatch.setattr(store, "_run_read", tracked_run_read)
+
+        holder = asyncio.create_task(hold_read_lock())
+        caller_a: asyncio.Task[None] | None = None
+        caller_b: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(read_lock_held.wait(), timeout=10)
+            caller_a = asyncio.create_task(store.close())
+            await asyncio.wait_for(waiting_on_read_lock.wait(), timeout=10)
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+            caller_b = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not caller_b.done()
+
+            caller_a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller_a, timeout=10)
+
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not caller_b.done()
+            assert store._read_connection.execute("SELECT 1").fetchone()[0] == 1
+            assert store._connection.execute("SELECT 1").fetchone()[0] == 1
+
+            release_read_lock.set()
+            await asyncio.wait_for(holder, timeout=10)
+            await asyncio.wait_for(caller_b, timeout=10)
+            await store.close()
+
+            with pytest.raises(sqlite3.ProgrammingError):
+                store._read_connection.execute("SELECT 1")
+            with pytest.raises(sqlite3.ProgrammingError):
+                store._connection.execute("SELECT 1")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.load_run("after-close")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.claim_run()
+        finally:
+            release_read_lock.set()
+            pending = [t for t in (holder, caller_a, caller_b) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("db_kind", ["memory", "file"])
+def test_sqlite_eval_store_close_cancelled_while_waiting_on_write_lock_does_not_leak(
+    db_kind, tmp_path, monkeypatch
+) -> None:
+    path = ":memory:" if db_kind == "memory" else tmp_path / "cancel-waiting-write-lock.db"
+
+    async def exercise() -> None:
+        store = SQLiteEvalStore(path)
+        write_lock_held = asyncio.Event()
+        release_write_lock = asyncio.Event()
+        waiting_on_write_lock = asyncio.Event()
+        original_run = store._run
+
+        async def hold_write_lock() -> None:
+            async with store._lock:
+                write_lock_held.set()
+                await release_write_lock.wait()
+
+        async def tracked_run(operation, **kwargs):
+            waiting_on_write_lock.set()
+            return await original_run(operation, **kwargs)
+
+        monkeypatch.setattr(store, "_run", tracked_run)
+
+        holder = asyncio.create_task(hold_write_lock())
+        caller_a: asyncio.Task[None] | None = None
+        caller_b: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(write_lock_held.wait(), timeout=10)
+            caller_a = asyncio.create_task(store.close())
+            await asyncio.wait_for(waiting_on_write_lock.wait(), timeout=10)
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+            caller_b = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not caller_b.done()
+
+            caller_a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller_a, timeout=10)
+
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not caller_b.done()
+            assert store._connection.execute("SELECT 1").fetchone()[0] == 1
+            if db_kind == "file":
+                with pytest.raises(sqlite3.ProgrammingError):
+                    store._read_connection.execute("SELECT 1")
+
+            release_write_lock.set()
+            await asyncio.wait_for(holder, timeout=10)
+            await asyncio.wait_for(caller_b, timeout=10)
+            await store.close()
+
+            with pytest.raises(sqlite3.ProgrammingError):
+                store._read_connection.execute("SELECT 1")
+            with pytest.raises(sqlite3.ProgrammingError):
+                store._connection.execute("SELECT 1")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.load_run("after-close")
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await store.claim_run()
+        finally:
+            release_write_lock.set()
+            pending = [t for t in (holder, caller_a, caller_b) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_eval_store_contended_close_works_on_new_event_loop_after_cancellation(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "cross-loop-contended-close.db"
+    store = SQLiteEvalStore(path)
+    original_give_backs_close = store._give_backs.close
+
+    async def contend_and_cancel() -> None:
+        entered = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def gated_give_backs_close(*, limit_s: float | None = None) -> None:
+            entered.set()
+            await blocked.wait()
+            await original_give_backs_close(limit_s=limit_s)
+
+        monkeypatch.setattr(store._give_backs, "close", gated_give_backs_close)
+
+        first = asyncio.create_task(store.close())
+        second: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            second = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not second.done()
+
+            second.cancel()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(second, timeout=10)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, timeout=10)
+        finally:
+            blocked.set()
+
+    async def contend_and_finish() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_give_backs_close(*, limit_s: float | None = None) -> None:
+            entered.set()
+            await release.wait()
+            await original_give_backs_close(limit_s=limit_s)
+
+        monkeypatch.setattr(store._give_backs, "close", gated_give_backs_close)
+
+        first = asyncio.create_task(store.close())
+        second: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            second = asyncio.create_task(store.close())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not second.done()
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+        finally:
+            release.set()
+            pending = [t for t in (first, second) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(contend_and_cancel())
+    asyncio.run(contend_and_finish())
+    with pytest.raises(sqlite3.ProgrammingError):
+        store._read_connection.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        store._connection.execute("SELECT 1")
