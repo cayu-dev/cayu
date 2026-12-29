@@ -28,6 +28,10 @@ from cayu.runtime.public_authority import (
     parse_public_authority_alias,
 )
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
+from cayu.sessions._abandonment_checkpoint import (
+    ABANDONED_SESSION_CHECKPOINT_KEY,
+    next_session_of,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_matches_session_epoch,
@@ -47,8 +51,10 @@ from cayu.sessions._terminal_evidence import (
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.forks import session_fork_profile_relationship
+from cayu.sessions.invocation import SessionExecutionSource
 from cayu.sessions.records import (
     Session,
+    SessionClosedConflict,
     SessionStatus,
     _queued_dispatch_session_instance_fingerprint,
 )
@@ -166,6 +172,7 @@ class QueuedDispatchCoordinator:
         load_model_completion: Callable[[Session], Awaitable[ActiveModelCompletionStage | None]],
         run: Callable[[RunRequest], AsyncGenerator[Event, None]],
         dispatch: QueuedDispatchExecution,
+        project_session_id: Callable[[str], str] | None = None,
     ) -> None:
         self._get_session_store = get_session_store
         self._runtime_store = runtime_session_store
@@ -182,6 +189,9 @@ class QueuedDispatchCoordinator:
         self._load_model_completion = load_model_completion
         self._run = run
         self._dispatch = dispatch
+        self._project_session_id: Callable[[str], str] = (
+            (lambda value: value) if project_session_id is None else project_session_id
+        )
 
     @property
     def session_store(self) -> SessionStore:
@@ -786,6 +796,14 @@ class QueuedDispatchCoordinator:
                 )
             yield await self._project_event(replay_event)
             return
+        if (
+            session.parent_session_id is not None
+            and session.invocation.source is not SessionExecutionSource.FORK
+            and not (
+                isinstance(checkpoint, dict) and ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint
+            )
+        ):
+            await self._require_ancestors_not_closed(session)
         # A refusal leaves nothing behind, so the session is still as it was loaded here.
         # Whoever leaves the dispatch to others tries it again when the session has changed.
         admitted = False
@@ -832,6 +850,44 @@ class QueuedDispatchCoordinator:
             if lacks is None:
                 raise
             raise _QueuedDispatchNeedsAnotherWorker(lacks, session, exc) from exc
+
+    def _expose_session_id(self, session_id: str) -> str:
+        try:
+            return self._project_session_id(session_id)
+        except RuntimeError:
+            return self._redactor.redact_text(session_id)
+
+    async def _require_ancestors_not_closed(self, session: Session) -> None:
+        """Refuse a queued dispatch when a non-fork ancestor was closed for good."""
+
+        seen: set[str] = {session.id}
+        current_id = session.parent_session_id
+        while current_id is not None and current_id not in seen:
+            seen.add(current_id)
+            ancestor = await self._runtime_store.load(current_id)
+            if ancestor is None:
+                return
+            ancestor_checkpoint = await self._runtime_store.load_checkpoint(current_id)
+            if (
+                isinstance(ancestor_checkpoint, dict)
+                and ABANDONED_SESSION_CHECKPOINT_KEY in ancestor_checkpoint
+            ):
+                public_ancestor = self._expose_session_id(ancestor.id)
+                following = next_session_of(ancestor_checkpoint[ABANDONED_SESSION_CHECKPOINT_KEY])
+                if following is not None:
+                    public_following = self._expose_session_id(following)
+                    raise SessionClosedConflict(
+                        f"Ancestor session {public_ancestor!r} is closed for good: "
+                        f"its work goes on in session {public_following!r}. "
+                        "Resume this session by hand or fork it instead."
+                    )
+                raise SessionClosedConflict(
+                    f"Ancestor session {public_ancestor!r} is closed for good. "
+                    "Resume this session by hand or fork it instead."
+                )
+            if ancestor.invocation.source is SessionExecutionSource.FORK:
+                return
+            current_id = ancestor.parent_session_id
 
     async def _another_worker_could(
         self,

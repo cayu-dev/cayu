@@ -3120,10 +3120,29 @@ with an unfinished task, and sessions whose agent isn't registered are refused w
 `dismiss` of an approval or question, which passes the item's own ID as
 `waiting_on`, call it.
 
+### Queued dispatches below a closed session
+
 Continuing or messaging a session that was closed or abandoned raises
 `SessionClosedConflict`, a `SessionStatusConflict` that never passes. A dispatch that
 waits in the queue for such a session fails with it, where one for a session that is
 only busy goes back to the queue.
+
+The same applies to queued dispatches (`TaskStoreDispatcher`) for non-fork descendant
+sessions below any non-fork ancestor that was closed for good—whether by
+`CayuApp.close_session` / `CayuApp.abandon_session`, by `run_once` moving to a later
+attempt, or by `CayuApp.roll_over_session` closing a failed or interrupted source:
+
+- When a worker claims a not-yet-admitted queued dispatch for a non-fork descendant
+  whose non-fork ancestor is closed for good, the worker fails that dispatch task once
+  with `SessionClosedConflict` (naming the closed ancestor, and its successor or next
+  attempt when one exists) without starting the session or waiting for another worker.
+- Forks—including `roll_over_session` successors—and descendants below an open fork are
+  unaffected; a fork is independent work, so the walk stops at an open fork boundary
+  (while closing a fork itself still blocks queued dispatches for its own subagents).
+- A person can still resume a completed child explicitly by hand (`CayuApp.resume`,
+  `cayu session resume`, `POST /api/sessions/{id}/resume`) or fork it (`fork_session`).
+- A queued dispatch that was already admitted and committed terminal evidence before the
+  ancestor closed still settles and acknowledges its recorded terminal outcome.
 
 `CayuApp.abandon_session` permanently fails a session stopped on an unknown
 external tool effect, retaining the uncertain receipt evidence and releasing its
@@ -7278,7 +7297,7 @@ that a worker cannot start depends on why:
 | The session's own profile was changed after it was sent, by more than an upgrade of Cayu | Fails it once, with the reason in the task's error |
 | Its request asks for other run settings than the unfinished turn it would continue, for example `max_steps` | Fails it once, also on a worker that lacks something |
 | Its request contradicts what its session records, for example a tool that the session gave up since, a change that a pending recovery does not allow, or an adoption that already ran | Fails it once: no worker could ever start it |
-| The session is closed for good | Fails it once |
+| The session, or a non-fork ancestor of it, is closed for good ([rules](#queued-dispatches-below-a-closed-session)) | Fails it once |
 | The store confirms that the session is deleted, also while the worker starts the dispatch | Fails it once |
 | It names its session by a public alias, and the store no longer has a session registered under it | Fails it once, and the error says so |
 | It names its session by a public alias of a key that is not accepted now, for example one retired since | Leaves it in the queue: the session may still be there, and may have run it. This worker asks for it again only when it accepts the key, which takes a restart with the key in its keyring |
@@ -11642,7 +11661,8 @@ two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
   `interaction.started`, and no event of a resume, a message, a decision, a fork or an
   export. An event type that Cayu doesn't know, an application's own included, counts as
   something received. A dispatch still waiting in the queue has not arrived: it fails with
-  `SessionClosedConflict` once the session is closed.
+  `SessionClosedConflict` once the session is closed. Queued dispatches for non-fork
+  descendants below the closed attempt follow [the same rule](#queued-dispatches-below-a-closed-session).
 - An attempt that left something open is returned too: a waiting approval, answer, child or
   wake; an external call without a final effect record; a background model request that was
   cut off; an unfinished task; a session below it, a fork included, that didn't complete; a

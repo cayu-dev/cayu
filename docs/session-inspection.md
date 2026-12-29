@@ -1243,6 +1243,10 @@ window permits immediate recovery. While one of the remaining children is taken 
 and its turn isn't recorded yet, the sweep closes none of them and reports
 `skipped_active` for the closed session; the next sweep, or a repeated close, goes on.
 
+A completed child below a closed session can still be resumed explicitly by hand, while a
+queued dispatch for a non-fork descendant fails with `SessionClosedConflict` when a worker
+claims it; see [Queued dispatches below a closed session](runtime-contracts.md#queued-dispatches-below-a-closed-session).
+
 A session that has just stopped, and whose outcome isn't published yet, refuses the close
 before anything is closed, also when it is one below; repeat the close a moment later. A call that
 waited on a subagent is recorded as failed (`tool.call.failed`) once the subagent has ended too, so

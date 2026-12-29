@@ -2258,6 +2258,7 @@ class CayuApp(
             load_model_completion=self._model_completion_recovery.load_model_completion_boundary,
             run=self._run_private,
             dispatch=self._dispatch_inline_private,
+            project_session_id=self.project_session_id_for_exposure,
         )
 
         self._session_message_coordinator = SessionMessageCoordinator(

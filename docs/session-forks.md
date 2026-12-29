@@ -166,8 +166,10 @@ Nothing may be open that would go on beside it:
   releases it, marks the session as failed and closes its open child sessions, and theirs;
   then roll it over.
 - Nothing is written on the sessions below the source. One that has completed can still be
-  resumed, by hand or by a dispatch that waits in a queue, as below any session that is closed
-  for good. Its result then reaches neither the source nor the successor.
+  resumed by hand, while a queued dispatch for a non-fork descendant fails with
+  `SessionClosedConflict` when a worker claims it
+  ([Queued dispatches below a closed session](runtime-contracts.md#queued-dispatches-below-a-closed-session)).
+  A manual resume's result reaches neither the source nor the successor.
 - A queued dispatch for the source itself isn't cancelled by the rollover. The worker that
   claims it fails its task with the same `SessionClosedConflict`, and doesn't try it again.
 - Closing a session settles calls that nobody knows the outcome of by recording them as
