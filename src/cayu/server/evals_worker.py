@@ -47,7 +47,6 @@ from cayu.evals.store import (
     EvalRunFailureDiagnostic,
     EvalRunFailureReason,
     EvalRunLease,
-    EvalRunQuery,
     EvalRunRecord,
     EvalRunStateConflict,
     EvalRunStatus,
@@ -82,13 +81,6 @@ _T = TypeVar("_T")
 # A worker warns once about each of at most this many runs whose trials it can't
 # run, and then leaves them to their owners quietly.
 _MAX_RUNS_LEFT_TO_OWNERS = 128
-
-# Runs a coordinator that runs until idle must not leave behind.
-_OUTSTANDING_RUN_STATUSES = (
-    EvalRunStatus.QUEUED,
-    EvalRunStatus.RUNNING,
-    EvalRunStatus.CANCELLING,
-)
 
 
 @dataclass(frozen=True)
@@ -373,14 +365,10 @@ class EvalRunCoordinator:
         return handled, False
 
     async def _has_outstanding_runs(self) -> bool:
-        for target_key in self._config.target_keys_to_claim:
-            for status in _OUTSTANDING_RUN_STATUSES:
-                page = await self._config.store.list_runs(
-                    EvalRunQuery(target_key=target_key, status=status, limit=1)
-                )
-                if page.items:
-                    return True
-        return False
+        return await self._config.store.has_outstanding_runs(
+            self._config.target_keys_to_claim,
+            launch_revision=self._launch_revision,
+        )
 
     async def _help_with_trials(self) -> bool:
         """Run open trials of a run another worker owns; False when none is open."""

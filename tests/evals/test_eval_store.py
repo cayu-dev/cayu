@@ -8,6 +8,7 @@ import pytest
 from tests.evals.eval_store_conformance import (
     _scenario,
     assert_eval_store_conformance,
+    assert_has_outstanding_runs_conformance,
     assert_scenario_progress_conformance,
     assert_trial_distribution_conformance,
 )
@@ -27,10 +28,12 @@ from cayu.evals.store import (
     EvalRunAdmissionConflict,
     EvalRunClaimLost,
     EvalRunFailureCode,
+    EvalRunInvocation,
     EvalRunQuery,
     EvalRunRequest,
     EvalRunStateConflict,
     EvalRunStatus,
+    EvalStore,
     EvalStoreResultTooLarge,
     EvalSuiteCatalogQuery,
     InMemoryEvalStore,
@@ -92,6 +95,11 @@ def test_memory_eval_store_shared_conformance() -> None:
             corpus=corpus,
         )
         await assert_trial_distribution_conformance(InMemoryEvalStore(), corpus=corpus)
+        await assert_has_outstanding_runs_conformance(
+            InMemoryEvalStore(),
+            corpus=corpus,
+            result=result,
+        )
 
     asyncio.run(exercise())
 
@@ -443,5 +451,198 @@ def test_memory_store_failure_codes_replace_exception_text_and_invalid_transitio
         assert await store.fail_run(claim, EvalRunFailureCode.EXECUTION_FAILED) == failed
         with pytest.raises(EvalRunStateConflict):
             await store.fail_run(claim, EvalRunFailureCode.WORKER_INTERRUPTED)
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_eval_store_has_outstanding_runs_conformance_and_read_only(tmp_path) -> None:
+    from cayu.storage.evals_sqlite import SQLiteEvalStore
+    from cayu.storage.migrations import SchemaMode
+
+    async def exercise() -> None:
+        corpus = _corpus(trials=1)
+        result = await run_corpus_suite(
+            _target(_provider(trials=1)),
+            corpus,
+            corpus.suites[0].id,
+            max_concurrency=1,
+        )
+
+        memory_sqlite = SQLiteEvalStore(":memory:")
+        try:
+            await assert_has_outstanding_runs_conformance(
+                memory_sqlite,
+                corpus=corpus,
+                result=result,
+            )
+        finally:
+            await memory_sqlite.close()
+
+        db_path = tmp_path / "outstanding.db"
+        file_sqlite = SQLiteEvalStore(db_path)
+        try:
+            await assert_has_outstanding_runs_conformance(
+                file_sqlite,
+                corpus=corpus,
+                result=result,
+            )
+
+            # Verify read_only=True inspection store and interrupted-owner durability.
+            await _admit_run(file_sqlite, _request(corpus, run_id="interrupted-run", key="k1"))
+            claimed = await file_sqlite.claim_run(target_key=corpus.target_key, lease_seconds=1)
+            assert claimed is not None
+        finally:
+            # Simulate worker disappearing after claiming without releasing or finishing.
+            await file_sqlite.close()
+
+        reader = SQLiteEvalStore(
+            db_path,
+            schema_mode=SchemaMode.VALIDATE,
+            read_only=True,
+        )
+        try:
+            assert await reader.has_outstanding_runs((corpus.target_key,)) is True
+            assert await reader.has_outstanding_runs(("unrelated-target",)) is False
+        finally:
+            await reader.close()
+
+        restarted = SQLiteEvalStore(db_path, schema_mode=SchemaMode.VALIDATE)
+        try:
+            await asyncio.sleep(1.05)
+            assert await restarted.has_outstanding_runs((corpus.target_key,)) is True
+            reclaimed = await restarted.claim_run(target_key=corpus.target_key, lease_seconds=60)
+            assert reclaimed is not None
+            assert reclaimed.run.id == "interrupted-run"
+            await _publish_result(restarted, reclaimed.claim, result)
+            assert await restarted.has_outstanding_runs((corpus.target_key,)) is False
+        finally:
+            await restarted.close()
+
+        reader_after = SQLiteEvalStore(
+            db_path,
+            schema_mode=SchemaMode.VALIDATE,
+            read_only=True,
+        )
+        try:
+            assert await reader_after.has_outstanding_runs((corpus.target_key,)) is False
+        finally:
+            await reader_after.close()
+
+    asyncio.run(exercise())
+
+
+def test_custom_eval_store_inherits_has_outstanding_runs_fallback() -> None:
+    class DelegatingCustomEvalStore(EvalStore):
+        def __init__(self, inner: InMemoryEvalStore, *, page_limit: int = 1) -> None:
+            self._inner = inner
+            self._page_limit = page_limit
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+        async def save_corpus(self, corpus, *, redact_json):
+            return await self._inner.save_corpus(corpus, redact_json=redact_json)
+
+        async def load_corpus(self, revision, **kwargs):
+            return await self._inner.load_corpus(revision, **kwargs)
+
+        async def list_corpora(self, query=None):
+            return await self._inner.list_corpora(query)
+
+        async def list_suites(self, query):
+            return await self._inner.list_suites(query)
+
+        async def list_cases(self, query):
+            return await self._inner.list_cases(query)
+
+        async def admit_run(self, request, *, redact_json):
+            return await self._inner.admit_run(request, redact_json=redact_json)
+
+        async def load_run_by_idempotency_key(self, idempotency_key):
+            return await self._inner.load_run_by_idempotency_key(idempotency_key)
+
+        async def load_run(self, run_id):
+            return await self._inner.load_run(run_id)
+
+        async def list_runs(self, query=None):
+            capped = (query or EvalRunQuery()).model_copy(
+                update={"limit": min((query or EvalRunQuery()).limit, self._page_limit)}
+            )
+            return await self._inner.list_runs(capped)
+
+        async def claim_run(self, *, target_key=None, launch_revision=None, lease_seconds=300):
+            return await self._inner.claim_run(
+                target_key=target_key,
+                launch_revision=launch_revision,
+                lease_seconds=lease_seconds,
+            )
+
+        async def heartbeat_run(self, claim, *, extend_seconds=300):
+            return await self._inner.heartbeat_run(claim, extend_seconds=extend_seconds)
+
+        async def request_cancel(self, run_id):
+            return await self._inner.request_cancel(run_id)
+
+        async def publish_result(self, claim, result, *, redact_json):
+            return await self._inner.publish_result(claim, result, redact_json=redact_json)
+
+        async def fail_run(self, claim, code, *, diagnostic=None):
+            return await self._inner.fail_run(claim, code, diagnostic=diagnostic)
+
+        async def finish_cancel(self, claim):
+            return await self._inner.finish_cancel(claim)
+
+        async def release_run(self, claim):
+            return await self._inner.release_run(claim)
+
+        async def load_result(self, run_id, **kwargs):
+            return await self._inner.load_result(run_id, **kwargs)
+
+    async def exercise() -> None:
+        clock = _Clock()
+        corpus = _corpus(trials=1)
+        result = await run_corpus_suite(
+            _target(_provider(trials=1)),
+            corpus,
+            corpus.suites[0].id,
+            max_concurrency=1,
+        )
+        store = DelegatingCustomEvalStore(InMemoryEvalStore(clock=clock), page_limit=1)
+        await assert_has_outstanding_runs_conformance(
+            store,
+            corpus=corpus,
+            result=result,
+            concurrent_stress=False,
+        )
+
+        # Verify launch_revision fallback paginates past non-matching queued runs.
+        rev_match = "sha256:" + "9" * 64
+        rev_miss = "sha256:" + "8" * 64
+        suite = corpus.suites[0]
+        await _admit_run(
+            store,
+            EvalRunRequest(
+                run_id="older-matching-launch",
+                idempotency_key="sha256:" + "1" * 64,
+                corpus_revision=corpus.revision,
+                target_key=corpus.target_key,
+                suite_id=suite.id,
+                suite_revision=suite.revision,
+                max_concurrency=1,
+                invocation=EvalRunInvocation(
+                    authored_suite_revision="sha256:" + "2" * 64,
+                    authored_suite_selection_revision="sha256:" + "3" * 64,
+                    authored_suite_launch_revision=rev_match,
+                    authored_suite_launch_lane=0,
+                ),
+            ),
+        )
+        clock.advance(1)
+        await _admit_run(store, _request(corpus, run_id="newer-unscoped", key="newer"))
+        assert await store.has_outstanding_runs((corpus.target_key,), launch_revision=rev_match)
+        assert (
+            await store.has_outstanding_runs((corpus.target_key,), launch_revision=rev_miss)
+            is False
+        )
 
     asyncio.run(exercise())

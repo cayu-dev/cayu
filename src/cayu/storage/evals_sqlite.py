@@ -64,6 +64,7 @@ from cayu.evals.scenario import (
     eval_scenario_from_json,
 )
 from cayu.evals.store import (
+    _OUTSTANDING_RUN_STATUSES,
     EVAL_RUN_TRIAL_CHECKPOINTS_MAX_BYTES,
     EVAL_RUN_TRIAL_CHECKPOINTS_MAX_ITEMS,
     EVAL_STORE_MAX_PAGE_SIZE,
@@ -1960,6 +1961,42 @@ class SQLiteEvalStore(EvalStore):
                 (*params, query.limit + 1),
             ).fetchall()
             return _bounded_run_page([_run_record_from_row(row) for row in rows], query)
+
+        return await self._run_read(operation)
+
+    async def has_outstanding_runs(
+        self,
+        target_keys: tuple[str, ...],
+        *,
+        launch_revision: str | None = None,
+    ) -> bool:
+        target_keys = _claim_target_keys(target_keys)
+        if launch_revision is not None:
+            launch_revision = _sha256_revision(launch_revision, "launch_revision")
+
+        def operation(connection: sqlite3.Connection) -> bool:
+            target_placeholders = ", ".join("?" for _ in target_keys)
+            status_placeholders = ", ".join("?" for _ in _OUTSTANDING_RUN_STATUSES)
+            launch_clause = ""
+            params: list[object] = [
+                *target_keys,
+                *(str(status) for status in _OUTSTANDING_RUN_STATUSES),
+            ]
+            if launch_revision is not None:
+                launch_clause = " AND authored_suite_launch_revision = ?"
+                params.append(launch_revision)
+            row = connection.execute(
+                f"""
+                SELECT 1
+                FROM cayu_eval_runs
+                WHERE target_key IN ({target_placeholders})
+                  AND status IN ({status_placeholders})
+                  {launch_clause}
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            return row is not None
 
         return await self._run_read(operation)
 

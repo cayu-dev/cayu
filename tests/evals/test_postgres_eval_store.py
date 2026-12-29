@@ -11,6 +11,7 @@ from tests.evals.eval_store_conformance import (
     assert_captured_eval_store_conformance,
     assert_eval_store_conformance,
     assert_eval_store_reconstruction_releases_heartbeat_capacity,
+    assert_has_outstanding_runs_conformance,
     assert_judge_calibration_store_conformance,
     assert_scenario_progress_conformance,
     assert_trial_distribution_conformance,
@@ -1164,5 +1165,99 @@ def test_postgres_eval_store_cancels_expired_claim_without_requeue(postgres_dsn)
             assert await store.claim_run() is None
         finally:
             await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_postgres_eval_store_has_outstanding_runs_conformance_and_mvcc(postgres_dsn) -> None:
+    import psycopg
+
+    from cayu.storage._diagnostic_inspection import diagnostic_store_inspection
+    from cayu.storage.evals_postgres import PostgresEvalStore
+    from cayu.storage.migrations import SchemaMode
+
+    async def exercise() -> None:
+        await _drop_eval_tables(postgres_dsn)
+        corpus = _corpus(trials=1)
+        result = await run_corpus_suite(
+            _target(_provider(trials=1)),
+            corpus,
+            corpus.suites[0].id,
+            max_concurrency=1,
+        )
+        store = PostgresEvalStore(
+            postgres_dsn,
+            min_size=1,
+            max_size=4,
+            schema_mode=SchemaMode.MIGRATE,
+        )
+        try:
+            await assert_has_outstanding_runs_conformance(
+                store,
+                corpus=corpus,
+                result=result,
+            )
+
+            # Row locked FOR UPDATE by another worker's in-flight claim:
+            # claim_run skips it (SKIP LOCKED -> None), while has_outstanding_runs
+            # reads one plain MVCC snapshot and still reports True without blocking.
+            await _admit_run(store, _request(corpus, run_id="locked-run", idempotency_digit="a"))
+            async with await psycopg.AsyncConnection.connect(postgres_dsn) as locker:
+                async with locker.cursor() as cur:
+                    await cur.execute(
+                        "SELECT run_id FROM cayu_eval_runs WHERE run_id = %s FOR UPDATE",
+                        ("locked-run",),
+                    )
+                    assert await cur.fetchone() == ("locked-run",)
+                    assert await store.claim_run(target_key=corpus.target_key) is None
+                    assert (
+                        await asyncio.wait_for(
+                            store.has_outstanding_runs((corpus.target_key,)),
+                            timeout=5,
+                        )
+                        is True
+                    )
+                await locker.rollback()
+
+            # Read-only diagnostic inspection store can check outstanding runs.
+            with diagnostic_store_inspection():
+                ro_store = PostgresEvalStore(
+                    postgres_dsn,
+                    min_size=1,
+                    max_size=2,
+                    schema_mode=SchemaMode.VALIDATE,
+                    read_only=True,
+                )
+            try:
+                assert await ro_store.has_outstanding_runs((corpus.target_key,)) is True
+                assert await ro_store.has_outstanding_runs(("other-target",)) is False
+            finally:
+                await ro_store.close()
+
+            # Process interrupted between durable claim and completion:
+            # a restarted store still sees the run as outstanding before and after expiry.
+            claimed = await store.claim_run(target_key=corpus.target_key, lease_seconds=1)
+            assert claimed is not None
+            assert claimed.run.id == "locked-run"
+        finally:
+            await store.close()
+
+        restarted = PostgresEvalStore(
+            postgres_dsn,
+            min_size=1,
+            max_size=2,
+            schema_mode=SchemaMode.VALIDATE,
+        )
+        try:
+            assert await restarted.has_outstanding_runs((corpus.target_key,)) is True
+            await asyncio.sleep(1.05)
+            assert await restarted.has_outstanding_runs((corpus.target_key,)) is True
+            reclaimed = await restarted.claim_run(target_key=corpus.target_key, lease_seconds=60)
+            assert reclaimed is not None
+            assert reclaimed.run.id == "locked-run"
+            await _publish_result(restarted, reclaimed.claim, result)
+            assert await restarted.has_outstanding_runs((corpus.target_key,)) is False
+        finally:
+            await restarted.close()
 
     asyncio.run(exercise())

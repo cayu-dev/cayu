@@ -6,7 +6,7 @@ import json
 import threading
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -1737,3 +1737,145 @@ async def assert_captured_eval_store_conformance(
     )
     assert captured_cases.items[0].message_count == 0
     return captured, key, final_mutation
+
+
+async def assert_has_outstanding_runs_conformance(
+    store: EvalStore,
+    *,
+    corpus: EvalCorpusDocument,
+    result: CorpusExecutionResult,
+    concurrent_stress: bool = True,
+) -> None:
+    """Exercise atomic outstanding-run checks across statuses, targets, and launches."""
+
+    target_a = corpus.target_key
+    target_b = "other-outstanding-target"
+    rev_a = "sha256:" + "a" * 64
+    rev_b = "sha256:" + "b" * 64
+    suite_rev = "sha256:" + "c" * 64
+    selection_rev = "sha256:" + "d" * 64
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        await store.has_outstanding_runs(())
+    with pytest.raises(TypeError, match="must be a tuple"):
+        await store.has_outstanding_runs(cast("Any", [target_a]))
+    with pytest.raises(ValueError, match="must be unique"):
+        await store.has_outstanding_runs((target_a, target_a))
+    with pytest.raises(ValueError, match="launch_revision"):
+        await store.has_outstanding_runs((target_a,), launch_revision="not-a-sha256")
+
+    assert await store.has_outstanding_runs((target_a,)) is False
+    assert await store.has_outstanding_runs((target_a, target_b)) is False
+    assert await store.has_outstanding_runs((target_a,), launch_revision=rev_a) is False
+
+    await store.save_corpus(corpus, redact_json=_NO_SECRETS.redact_json)
+    suite = corpus.suites[0]
+
+    def make_request(
+        run_id: str,
+        *,
+        launch_revision: str | None = None,
+    ) -> EvalRunRequest:
+        invocation = (
+            EvalRunInvocation(
+                authored_suite_revision=suite_rev,
+                authored_suite_selection_revision=selection_rev,
+                authored_suite_launch_revision=launch_revision,
+                authored_suite_launch_lane=0,
+            )
+            if launch_revision is not None
+            else EvalRunInvocation()
+        )
+        return EvalRunRequest(
+            run_id=run_id,
+            idempotency_key="sha256:" + hashlib.sha256(run_id.encode()).hexdigest(),
+            corpus_revision=corpus.revision,
+            target_key=target_a,
+            suite_id=suite.id,
+            suite_revision=suite.revision,
+            max_concurrency=1,
+            invocation=invocation,
+        )
+
+    # QUEUED -> RUNNING -> CANCELLING -> CANCELLED
+    await store.admit_run(make_request("outstanding-cancel"), redact_json=_NO_SECRETS.redact_json)
+    assert await store.has_outstanding_runs((target_a,)) is True
+    assert await store.has_outstanding_runs((target_b,)) is False
+    assert await store.has_outstanding_runs((target_b, target_a)) is True
+
+    cancel_lease = await store.claim_run(target_key=target_a)
+    assert cancel_lease is not None
+    assert await store.has_outstanding_runs((target_a,)) is True
+    assert await store.has_outstanding_runs((target_b,)) is False
+    assert await store.has_outstanding_runs((target_b, target_a)) is True
+
+    await store.request_cancel(cancel_lease.run.id)
+    assert await store.has_outstanding_runs((target_a,)) is True
+    assert await store.has_outstanding_runs((target_b, target_a)) is True
+
+    await store.finish_cancel(cancel_lease.claim)
+    assert await store.has_outstanding_runs((target_a,)) is False
+    assert await store.has_outstanding_runs((target_b, target_a)) is False
+
+    # FAILED terminal state -> False
+    await store.admit_run(make_request("outstanding-fail"), redact_json=_NO_SECRETS.redact_json)
+    fail_lease = await store.claim_run(target_key=target_a)
+    assert fail_lease is not None
+    assert await store.has_outstanding_runs((target_a,)) is True
+    await store.fail_run(fail_lease.claim, EvalRunFailureCode.EXECUTION_FAILED)
+    assert await store.has_outstanding_runs((target_a,)) is False
+
+    # COMPLETED terminal state -> False
+    await store.admit_run(make_request("outstanding-complete"), redact_json=_NO_SECRETS.redact_json)
+    complete_lease = await store.claim_run(target_key=target_a)
+    assert complete_lease is not None
+    assert await store.has_outstanding_runs((target_a,)) is True
+    await store.publish_result(
+        complete_lease.claim,
+        result,
+        redact_json=_NO_SECRETS.redact_json,
+    )
+    assert await store.has_outstanding_runs((target_a,)) is False
+
+    # Launch revision scoping
+    await store.admit_run(
+        make_request("outstanding-launch-a", launch_revision=rev_a),
+        redact_json=_NO_SECRETS.redact_json,
+    )
+    assert await store.has_outstanding_runs((target_a,)) is True
+    assert await store.has_outstanding_runs((target_a,), launch_revision=rev_a) is True
+    assert await store.has_outstanding_runs((target_a,), launch_revision=rev_b) is False
+    assert await store.has_outstanding_runs((target_b,), launch_revision=rev_a) is False
+    await store.request_cancel("outstanding-launch-a")
+    assert await store.has_outstanding_runs((target_a,), launch_revision=rev_a) is False
+    assert await store.has_outstanding_runs((target_a,)) is False
+
+    if not concurrent_stress:
+        return
+
+    # Concurrent QUEUED <-> RUNNING transitions must never look idle.
+    await store.admit_run(make_request("outstanding-stress"), redact_json=_NO_SECRETS.redact_json)
+    done = asyncio.Event()
+    observed: list[bool] = []
+
+    async def toggle_status() -> None:
+        try:
+            for _ in range(40):
+                lease = await store.claim_run(target_key=target_a, lease_seconds=60)
+                assert lease is not None
+                await asyncio.sleep(0)
+                await store.release_run(lease.claim)
+                await asyncio.sleep(0)
+        finally:
+            done.set()
+
+    async def probe_outstanding() -> None:
+        while not done.is_set() or not observed:
+            observed.append(await store.has_outstanding_runs((target_a,)))
+            await asyncio.sleep(0)
+
+    await asyncio.gather(toggle_status(), probe_outstanding())
+    assert observed
+    assert all(observed)
+    await store.request_cancel("outstanding-stress")
+    assert await store.has_outstanding_runs((target_a,)) is False

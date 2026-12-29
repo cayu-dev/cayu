@@ -27,7 +27,9 @@ from cayu.evals.store import (
     EvalRunInvocation,
     EvalRunRequest,
     EvalRunStatus,
+    EvalStore,
     EvalStoreTransientContention,
+    InMemoryEvalStore,
 )
 from cayu.project_control_plane import (
     ProjectControlPlaneAccess,
@@ -602,3 +604,241 @@ def test_the_worker_closes_its_eval_store_in_the_loop_that_used_it(tmp_path: Pat
 
     assert exit_code == 0
     assert used and closed == [used[0]]
+
+
+def test_running_until_idle_does_not_miss_a_run_requeued_during_idle_check(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        released = False
+        lease = None
+
+        class RequeuingStore(SQLiteEvalStore):
+            async def list_runs(self, query=None):
+                nonlocal released
+                page = await super().list_runs(query)
+                if (
+                    not released
+                    and lease is not None
+                    and query is not None
+                    and query.status is EvalRunStatus.QUEUED
+                ):
+                    released = True
+                    await self.release_run(lease.claim)
+                return page
+
+            async def has_outstanding_runs(self, target_keys, *, launch_revision=None):
+                nonlocal released
+                outstanding = await super().has_outstanding_runs(
+                    target_keys,
+                    launch_revision=launch_revision,
+                )
+                if not released and lease is not None:
+                    released = True
+                    await self.release_run(lease.claim)
+                return outstanding
+
+        store = RequeuingStore(tmp_path / "evals.db")
+        declared = _declared("worker-agent")
+        runtime = _runtime(store, declared)
+        try:
+            run_id = await _admit(runtime, store, declared, "requeued-run")
+            lease = await store.claim_run(target_key="worker-agent", lease_seconds=60)
+            assert lease is not None
+
+            result = await asyncio.wait_for(
+                EvalRunCoordinator(runtime).run_until_idle(),
+                timeout=5,
+            )
+            assert result == (1, True)
+            assert await _status(store, run_id) is EvalRunStatus.COMPLETED
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_launch_scoped_run_until_idle_ignores_other_launches_and_handles_requeued_own_launch(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        rev_a = "sha256:" + "a" * 64
+        rev_b = "sha256:" + "b" * 64
+        suite_rev = "sha256:" + "c" * 64
+        selection_rev = "sha256:" + "d" * 64
+        released = False
+        own_lease = None
+
+        class RequeuingStore(SQLiteEvalStore):
+            async def has_outstanding_runs(self, target_keys, *, launch_revision=None):
+                nonlocal released
+                outstanding = await super().has_outstanding_runs(
+                    target_keys,
+                    launch_revision=launch_revision,
+                )
+                if not released and own_lease is not None and launch_revision == rev_a:
+                    released = True
+                    await self.release_run(own_lease.claim)
+                return outstanding
+
+        store = RequeuingStore(tmp_path / "evals.db")
+        declared = _declared("worker-agent")
+        runtime = _runtime(store, declared)
+        target = declared.target
+        corpus = _corpus(target_key=target.key, trials=1)
+        registration = runtime.registry.registration(target.key)
+        prepared = await runtime.registry.prepare_execution_profile(
+            target.key,
+            effective_target=target_for_eval_invocation(
+                registration.execution_target(), EvalRunInvocation()
+            ),
+        )
+        try:
+            await store.save_corpus(corpus, redact_json=target.app.redact_json)
+
+            async def admit_launch_run(run_id: str, launch_revision: str) -> None:
+                await store.admit_run(
+                    EvalRunRequest(
+                        run_id=run_id,
+                        idempotency_key="sha256:" + hashlib.sha256(run_id.encode()).hexdigest(),
+                        corpus_revision=corpus.revision,
+                        target_key=target.key,
+                        suite_id=corpus.suites[0].id,
+                        suite_revision=corpus.suites[0].revision,
+                        max_concurrency=1,
+                        invocation=EvalRunInvocation(
+                            execution_profile=prepared.binding,
+                            execution_profile_snapshot=prepared.snapshot,
+                            authored_suite_revision=suite_rev,
+                            authored_suite_selection_revision=selection_rev,
+                            authored_suite_launch_revision=launch_revision,
+                            authored_suite_launch_lane=0,
+                        ),
+                    ),
+                    redact_json=target.app.redact_json,
+                )
+
+            await admit_launch_run("other-launch-run", rev_b)
+            other_lease = await store.claim_run(
+                target_key="worker-agent",
+                launch_revision=rev_b,
+                lease_seconds=60,
+            )
+            assert other_lease is not None
+
+            # Launch A is idle even though launch B has a running run on the same target.
+            assert await asyncio.wait_for(
+                EvalRunCoordinator(runtime, launch_revision=rev_a).run_until_idle(),
+                timeout=5,
+            ) == (0, True)
+            assert await _status(store, "other-launch-run") is EvalRunStatus.RUNNING
+
+            # A requeued run belonging to launch A is not missed.
+            await admit_launch_run("own-launch-run", rev_a)
+            own_lease = await store.claim_run(
+                target_key="worker-agent",
+                launch_revision=rev_a,
+                lease_seconds=60,
+            )
+            assert own_lease is not None
+            assert await asyncio.wait_for(
+                EvalRunCoordinator(runtime, launch_revision=rev_a).run_until_idle(),
+                timeout=5,
+            ) == (1, True)
+            own_record = await store.load_run("own-launch-run")
+            assert own_record is not None
+            assert own_record.attempt_count == 2
+            assert own_record.status in _TERMINAL
+            assert await _status(store, "other-launch-run") is EvalRunStatus.RUNNING
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_running_until_idle_works_with_custom_eval_store_fallback() -> None:
+    class CustomEvalStore(EvalStore):
+        durable = True
+
+        def __init__(self, inner: InMemoryEvalStore) -> None:
+            self._inner = inner
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+        async def save_corpus(self, corpus, *, redact_json):
+            return await self._inner.save_corpus(corpus, redact_json=redact_json)
+
+        async def load_corpus(self, revision, **kwargs):
+            return await self._inner.load_corpus(revision, **kwargs)
+
+        async def list_corpora(self, query=None):
+            return await self._inner.list_corpora(query)
+
+        async def list_suites(self, query):
+            return await self._inner.list_suites(query)
+
+        async def list_cases(self, query):
+            return await self._inner.list_cases(query)
+
+        async def admit_run(self, request, *, redact_json):
+            return await self._inner.admit_run(request, redact_json=redact_json)
+
+        async def load_run_by_idempotency_key(self, idempotency_key):
+            return await self._inner.load_run_by_idempotency_key(idempotency_key)
+
+        async def load_run(self, run_id):
+            return await self._inner.load_run(run_id)
+
+        async def list_runs(self, query=None):
+            return await self._inner.list_runs(query)
+
+        async def claim_run(self, *, target_key=None, launch_revision=None, lease_seconds=300):
+            return await self._inner.claim_run(
+                target_key=target_key,
+                launch_revision=launch_revision,
+                lease_seconds=lease_seconds,
+            )
+
+        async def heartbeat_run(self, claim, *, extend_seconds=300):
+            return await self._inner.heartbeat_run(claim, extend_seconds=extend_seconds)
+
+        async def request_cancel(self, run_id):
+            return await self._inner.request_cancel(run_id)
+
+        async def publish_result(self, claim, result, *, redact_json):
+            return await self._inner.publish_result(claim, result, redact_json=redact_json)
+
+        async def fail_run(self, claim, code, *, diagnostic=None):
+            return await self._inner.fail_run(claim, code, diagnostic=diagnostic)
+
+        async def finish_cancel(self, claim):
+            return await self._inner.finish_cancel(claim)
+
+        async def release_run(self, claim):
+            return await self._inner.release_run(claim)
+
+        async def load_result(self, run_id, **kwargs):
+            return await self._inner.load_result(run_id, **kwargs)
+
+        async def load_trial_checkpoints(self, claim):
+            return await self._inner.load_trial_checkpoints(claim)
+
+        async def save_trial_checkpoint(self, claim, checkpoint, *, redact_json):
+            return await self._inner.save_trial_checkpoint(
+                claim, checkpoint, redact_json=redact_json
+            )
+
+    async def run() -> None:
+        store = CustomEvalStore(InMemoryEvalStore())
+        declared = _declared("worker-agent")
+        runtime = _runtime(store, declared)
+        try:
+            assert type(store).has_outstanding_runs is EvalStore.has_outstanding_runs
+            run_id = await _admit(runtime, store, declared, "custom-store-run")
+            assert await EvalRunCoordinator(runtime).run_until_idle() == (1, True)
+            assert await _status(store, run_id) is EvalRunStatus.COMPLETED
+        finally:
+            await store.close()
+
+    asyncio.run(run())

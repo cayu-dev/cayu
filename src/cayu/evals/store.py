@@ -448,6 +448,12 @@ TERMINAL_EVAL_RUN_STATUSES = frozenset(
     {EvalRunStatus.COMPLETED, EvalRunStatus.FAILED, EvalRunStatus.CANCELLED}
 )
 
+_OUTSTANDING_RUN_STATUSES = (
+    EvalRunStatus.QUEUED,
+    EvalRunStatus.RUNNING,
+    EvalRunStatus.CANCELLING,
+)
+
 
 class EvalRunFailureCode(StrEnum):
     """Safe terminal diagnostics; arbitrary exception text is never persisted."""
@@ -3690,6 +3696,50 @@ class EvalStore(ABC):
     async def list_runs(self, query: EvalRunQuery | None = None) -> EvalRunPage:
         """List run projections in newest-first keyset order."""
 
+    async def has_outstanding_runs(
+        self,
+        target_keys: tuple[str, ...],
+        *,
+        launch_revision: str | None = None,
+    ) -> bool:
+        """Report whether any queued, running, or cancelling run matches these targets.
+
+        Custom stores inherit a compatible fallback backed by ``list_runs``.
+        Built-in stores override this with a single atomic read across all
+        targets and outstanding statuses.
+        """
+
+        target_keys = _claim_target_keys(target_keys)
+        if launch_revision is not None:
+            launch_revision = _sha256_revision(launch_revision, "launch_revision")
+        for target_key in target_keys:
+            for status in _OUTSTANDING_RUN_STATUSES:
+                if launch_revision is None:
+                    page = await self.list_runs(
+                        EvalRunQuery(target_key=target_key, status=status, limit=1)
+                    )
+                    if page.items:
+                        return True
+                    continue
+                cursor: str | None = None
+                while True:
+                    page = await self.list_runs(
+                        EvalRunQuery(
+                            target_key=target_key,
+                            status=status,
+                            cursor=cursor,
+                        )
+                    )
+                    if any(
+                        item.spec.invocation.authored_suite_launch_revision == launch_revision
+                        for item in page.items
+                    ):
+                        return True
+                    if not page.has_more or page.next_cursor is None:
+                        break
+                    cursor = page.next_cursor
+        return False
+
     @abstractmethod
     async def claim_run(
         self,
@@ -5097,6 +5147,27 @@ class InMemoryEvalStore(EvalStore):
                     or (item.created_at == created_at and item.id > run_id)
                 ]
             return _bounded_run_page(records, query)
+
+    async def has_outstanding_runs(
+        self,
+        target_keys: tuple[str, ...],
+        *,
+        launch_revision: str | None = None,
+    ) -> bool:
+        target_keys = _claim_target_keys(target_keys)
+        if launch_revision is not None:
+            launch_revision = _sha256_revision(launch_revision, "launch_revision")
+        approved = frozenset(target_keys)
+        async with self._lock:
+            return any(
+                state.request.target_key in approved
+                and state.status in _OUTSTANDING_RUN_STATUSES
+                and (
+                    launch_revision is None
+                    or state.request.invocation.authored_suite_launch_revision == launch_revision
+                )
+                for state in self._runs.values()
+            )
 
     async def claim_run(
         self,
