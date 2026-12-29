@@ -47,3 +47,18 @@ export function useKeptKnowledge(enabled: boolean) {
     usageUnavailable: !!result.data?.usage_unavailable_reason,
   }
 }
+
+/** One kept entry whole, read when its page opens. */
+export function useKeptKnowledgeEntry(entryId: string, enabled: boolean) {
+  const api = useApi()
+  return useQuery({
+    queryKey: ["knowledge", "entry", entryId],
+    // Every opening reads it: nothing else refreshes the page.
+    staleTime: 0,
+    enabled,
+    queryFn: ({ signal }) => api.knowledgeEntry(entryId, signal),
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
+}

@@ -21,6 +21,7 @@ import { EvalSuitePage } from "../routes/eval-suite-page"
 import { EvalsPage } from "../routes/evals-page"
 import { HomePage } from "../routes/home-page"
 import { InboxPage } from "../routes/inbox-page"
+import { KnowledgeEntryPage } from "../routes/knowledge-entry-page"
 import { KnowledgePage } from "../routes/knowledge-page"
 import { Layout } from "../routes/layout"
 import { SessionPage } from "../routes/session/session-page"
@@ -134,6 +135,7 @@ export function createDashboardRouter(history?: RouterHistory) {
       component: ToolsPage,
     }),
     page("/knowledge", KnowledgePage),
+    page("/knowledge/$entryId", KnowledgeEntryPage),
     createRoute({
       getParentRoute: () => root,
       path: "/usage",

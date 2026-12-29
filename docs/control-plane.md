@@ -1315,6 +1315,8 @@ repeat, and every label must match. They stay inside the configured scope: a
 chunks (`max_chunks` up to 50, `max_bytes` up to 128,000), shaped like
 `GET /api/knowledge/pending/{entry_id}`. An entry that isn't active, is outside the
 scope, or is hidden from the caller answers 404 the same way.
+Every route that returns an entry gives its `confidence` and, where the evidence lowered it,
+the `confidence_asked_for`.
 It adds `checks`, where the entry stands with the application's registered knowledge
 checks, as the registry decides: `registered` (how many), `exempt` (no check runs on it),
 `exempt_at_use` (spared at use only), `applying` (each check whose filters take the
@@ -1703,6 +1705,16 @@ reason as Inbox. Revision-matched proposal titles and full text are visible befo
 chunks and recorded metadata. Kept entries show public previews, recorded
 activation attribution, scoped usage and source-session links when available.
 Missing attribution or usage is explicitly unavailable, never inferred or zero.
+
+A kept entry has a page of its own, `/knowledge/<entry id>`, with its whole text, its
+confidence and its evidence: what contradicts it first, then what supports it and what it
+comes from. Evidence that names another kept entry links to that entry's page
+(`source_kept`); an entry that isn't kept now is named and has no link. A proposal shows
+its confidence and evidence on its card, in the Inbox as well. One that would revise or
+retire an entry shows that entry's beside them, at the revision it was proposed for
+(`changes` in `GET /api/knowledge/pending/{entry_id}`). Where the evidence lowered a
+confidence, the one that was asked for is beside it. The page is read when it is opened and
+isn't polled.
 
 Knowledge Reviews, Inbox and Session action lists share one active cursor window: decisions and session progress refresh that window only. Refresh actions/proposals returns to newest; loading more replaces the displayed window. Exact Inbox count chips still come from the separate server count owner.
 

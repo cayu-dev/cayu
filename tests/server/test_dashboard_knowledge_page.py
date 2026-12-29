@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 
 import pytest
 
@@ -10,6 +11,11 @@ from playwright.async_api import expect
 from tests.server.test_dashboard_home_inbox import _home_browser
 from tests.server.test_server_inbox import _app
 
+from cayu.knowledge.corrections import (
+    KNOWLEDGE_CORRECTION_METADATA_KEY,
+    knowledge_correction_id,
+)
+from cayu.knowledge.records import KnowledgeEvidence, KnowledgeRevisionRef
 from cayu.storage.memory import (
     InMemoryKnowledgeStore,
     KnowledgeAccessScope,
@@ -120,6 +126,95 @@ def test_member_reviews_preserve_evidence_and_have_no_remove_controls():
     asyncio.run(scenario())
 
 
+def test_an_entry_shows_what_it_rests_on_and_links_the_entries_it_cites():
+    async def scenario():
+        scope = KnowledgeAccessScope.privileged()
+        store = InMemoryKnowledgeStore(
+            [KnowledgeEntry(id="team/fees", text="The fee is 3%.", title="Fees")],
+            access_scope=scope,
+        )
+
+        def says(entry_id, role, source_type, source_id, revision):
+            return KnowledgeEvidence(
+                id=f"{entry_id}-{role}",
+                entry_id=entry_id,
+                role=role,
+                source_type=source_type,
+                source_id=source_id,
+                source_revision=revision,
+            )
+
+        for entry_id, status in (
+            ("kept", KnowledgeStatus.ACTIVE),
+            ("proposed", KnowledgeStatus.PENDING),
+        ):
+            await store.create_entry(
+                KnowledgeEntry(
+                    id=entry_id,
+                    text=f"The {entry_id} fee is 2%.",
+                    title=f"{entry_id.capitalize()} fee",
+                    status=status,
+                    confidence=0.3,
+                    metadata={"cayu:confidence": {"requested": 0.9}},
+                ),
+                evidence=[
+                    says(entry_id, "supporting", "file", "prices.md", "a1"),
+                    says(entry_id, "contradicting", "knowledge_revision", "team/fees", "1"),
+                ],
+                access_scope=scope,
+            )
+        ref = KnowledgeRevisionRef(entry_id="kept", revision=1)
+        reason = "The prices changed."
+        await store.create_entry(
+            KnowledgeEntry(
+                id=knowledge_correction_id(ref, reason),
+                text="The kept fee is 4%.",
+                title="Changed fee",
+                status=KnowledgeStatus.PENDING,
+                metadata={
+                    KNOWLEDGE_CORRECTION_METADATA_KEY: {
+                        "entry_id": "kept",
+                        "revision": 1,
+                        "reason": reason,
+                    }
+                },
+            ),
+            access_scope=scope,
+        )
+        async with _home_browser(
+            role="member",
+            seeded_runtime=_app(knowledge_store=store, knowledge_access_scope=scope),
+        ) as (page, base, requests, _responses):
+            lowered = "0.3, lowered by the evidence from 0.9"
+            await page.goto(base + "/cayu/knowledge", wait_until="networkidle")
+            await expect(page.get_by_text(f"Confidence {lowered}")).to_have_count(3)
+            # The new text has no evidence of its own; what the kept one rests on is beside it.
+            changed = page.get_by_role("region", name="The entry it changes")
+            await expect(changed).to_contain_text(f"kept, revision 1 · Confidence {lowered}")
+            against = page.get_by_role("region", name="Evidence against it")
+            cites = against.get_by_role("link", name="team/fees, revision 1")
+            await expect(cites).to_have_count(2)
+            await expect(changed.get_by_role("link", name="team/fees, revision 1")).to_be_visible()
+            assert not any("/knowledge/kept/" in path for path in requests)
+
+            await page.get_by_role("link", name="Kept fee", exact=True).click()
+            await expect(page.get_by_text("The kept fee is 2%.", exact=True)).to_be_visible()
+            await expect(page.get_by_text(lowered, exact=True)).to_be_visible()
+            titles = page.get_by_text(re.compile("^Evidence (against|for) it$"))
+            assert await titles.all_inner_texts() == ["Evidence against it", "Evidence for it"]
+            await expect(page.get_by_text("prices.md (a1)", exact=True)).to_be_visible()
+
+            await against.get_by_role("link", name="team/fees, revision 1").click()
+            await expect(page.get_by_text("The fee is 3%.", exact=True)).to_be_visible()
+            await expect(page.get_by_text("Nobody rated it.", exact=True)).to_be_visible()
+            await expect(page.get_by_text("No evidence to show.")).to_be_visible()
+
+            await page.goto(base + "/cayu/knowledge/missing", wait_until="networkidle")
+            await expect(page.get_by_text("Knowledge entry not found")).to_be_visible()
+
+    asyncio.run(scenario())
+
+
 def test_empty_scoped_pages_continue_without_false_empty_or_capped_total():
     async def scenario():
         scope = KnowledgeAccessScope.privileged()
@@ -151,8 +246,14 @@ def test_empty_scoped_pages_continue_without_false_empty_or_capped_total():
 
             await page.route("**/api/knowledge?*", scoped)
             await page.goto(base + "/cayu/knowledge", wait_until="networkidle")
+            await expect(
+                page.get_by_text("No visible entries on this page. Continue loading", exact=False)
+            ).to_be_visible()
+            await expect(page.get_by_text("No knowledge kept yet", exact=True)).to_have_count(0)
+            assert set(calls) == {None}, "An empty page waits for the reader to continue"
+            await page.get_by_role("button", name="Load more knowledge", exact=True).click()
             await expect(page.get_by_text("Visible after scoped pages", exact=True)).to_be_visible()
-            assert calls[:2] == [None, "scoped-next"]
+            assert calls[-1] == "scoped-next"
             await expect(page.get_by_text("No knowledge kept yet", exact=True)).to_have_count(0)
             await expect(
                 page.get_by_text("1 loaded. Text is a public preview.", exact=True)
@@ -273,14 +374,14 @@ def test_empty_scan_pauses_and_navigation_cancels_owned_read():
             await expect(
                 page.get_by_role("button", name="Load more knowledge", exact=True)
             ).to_be_enabled()
-            assert len(calls) == 25
+            assert set(calls) == {"0"}
             await expect(page.get_by_text("No knowledge kept yet", exact=True)).to_have_count(0)
             await page.get_by_role("button", name="Load more knowledge", exact=True).click()
             await expect(
                 page.get_by_role("button", name="Load more knowledge", exact=True)
             ).to_be_enabled()
-            # Explicit continuation begins another bounded window.
-            assert len(calls) > 25
+            # Each continuation reads one page.
+            assert calls[-1] == "1"
             await page.unroute("**/api/knowledge?*", empty)
             requested = asyncio.Event()
             release = asyncio.Event()
@@ -492,14 +593,16 @@ def test_review_scoped_history_has_bounded_automatic_refresh():
             await expect(
                 page.get_by_role("button", name="Load more proposals", exact=True)
             ).to_be_enabled()
-            assert len(calls) == 25
-            await asyncio.sleep(5.5)
-            assert len(calls) == 25, "Historical proposal windows must not replay on the timer"
+            assert set(calls) == {"0"}
             await page.get_by_role("button", name="Load more proposals", exact=True).click()
             await expect(
                 page.get_by_role("button", name="Load more proposals", exact=True)
             ).to_be_enabled()
-            assert len(calls) == 50
+            assert calls[-1] == "1"
+            read = len(calls)
+            # Longer than the ten seconds after which the newest page is read again.
+            await asyncio.sleep(11)
+            assert len(calls) == read, "An older page must not replay on the timer"
 
     asyncio.run(scenario())
 
@@ -534,9 +637,14 @@ def test_shared_review_window_keeps_decisions_and_scoped_refresh(route_path):
 
             await page.route("**/api/inbox?*", window)
             await page.goto(base + "/cayu" + route_path, wait_until="networkidle")
+            onward = (
+                "Load more actions" if route_path.startswith("/sessions") else "Continue scanning"
+            )
+            await page.get_by_role("button", name=onward, exact=True).click()
             await expect(page.get_by_role("button", name="Approve", exact=True)).to_be_enabled()
             before = len(calls)
-            await asyncio.sleep(5.5)
+            # Longer than the ten seconds after which the newest page is read again.
+            await asyncio.sleep(11)
             assert len(calls) == before
             assert (
                 all(query.get("session_id") == ["approval"] for _, query in calls)
@@ -600,7 +708,10 @@ def test_review_source_issue_page_is_not_discarded(route_path):
             await expect(
                 page.get_by_role("link", name="Inspect session approval", exact=True)
             ).to_be_visible()
-            assert len(calls) == 1, "Issue-bearing pages require explicit continuation"
+            # The newest page may be read again meanwhile, but never the one after it.
+            assert not any("cursor=" in url for url in calls), (
+                "Issue-bearing pages require explicit continuation"
+            )
             await expect(page.get_by_text("Nothing is waiting for you", exact=True)).to_have_count(
                 0
             )

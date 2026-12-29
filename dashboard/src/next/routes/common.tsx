@@ -80,6 +80,8 @@ export function EvalTrialTag() {
 export const sessionRoute = (id: string) =>
   ({ to: "/sessions/$sessionId", params: { sessionId: id } }) as const
 export const taskRoute = (id: string) => ({ to: "/tasks/$taskId", params: { taskId: id } }) as const
+export const knowledgeRoute = (id: string) =>
+  ({ to: "/knowledge/$entryId", params: { entryId: id } }) as const
 
 /** The Cayu logo: under the dashboard's base path when served by the runtime, next to the page otherwise. */
 export const logoUrl = () =>

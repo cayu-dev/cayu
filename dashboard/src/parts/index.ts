@@ -19,6 +19,7 @@ export type {
   InboxCountsQuery,
   InboxHost,
   InboxSearch,
+  KnowledgeLink,
   PartChange,
   PartLink,
   PartsHost,

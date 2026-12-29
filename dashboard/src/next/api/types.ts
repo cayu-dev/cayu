@@ -34,6 +34,7 @@ import type {
   InboxItemState,
   InboxPage,
   InboxSettleRequest,
+  KeptKnowledgeDetailResponse,
   KeptKnowledgeListResponse,
   SessionOverviewCountsResponse,
 } from "@/lib/generated/server-api"
@@ -62,6 +63,7 @@ export type {
   InboxItemState,
   InboxPage,
   InboxSettleRequest,
+  KeptKnowledgeDetailResponse,
   KeptKnowledgeListResponse,
   SessionDetail,
   SessionEventsPage,
@@ -339,6 +341,8 @@ export type Api = {
     query?: { cursor?: string | null; limit?: number },
     signal?: AbortSignal,
   ): Promise<KeptKnowledgeListResponse>
+  /** One kept entry whole, with its evidence. */
+  knowledgeEntry(id: string, signal?: AbortSignal): Promise<KeptKnowledgeDetailResponse>
   /** Retire the exact observed active revision. */
   removeKnowledge(id: string, expectedRevision: number): Promise<void>
   /** Backend item 14: every suite with its last run and baseline (prototype pages only). */

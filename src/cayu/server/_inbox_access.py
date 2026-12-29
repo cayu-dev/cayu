@@ -287,7 +287,7 @@ class InboxAccessGate:
         for an entry outside its scope, so the server can't tell it from one that is gone,
         and a flag on it is neither listed nor counted. Archived entries are read with
         full access only, as the archived-knowledge routes are, so for anyone else the
-        flags on them are hidden as well.
+        flags on them are hidden as well. So are deleted ones, where the scope has them.
         """
 
         archived_visible = has_full_access(person, roles)

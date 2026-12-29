@@ -15,13 +15,14 @@ import { fetchSessionRecovery } from "@/lib/session-recovery"
 import { guardUnsentInput, sessionDraftStore } from "@/lib/unsent-input"
 import {
   type InboxApi,
+  type KnowledgeLink,
   type PartLink,
   type PartsHost,
   PartsHostProvider,
   type ProtectedReview,
   ProtectedReviewPart,
 } from "../../parts"
-import { NavLink, sessionRoute, taskRoute } from "../routes/common"
+import { knowledgeRoute, NavLink, sessionRoute, taskRoute } from "../routes/common"
 import { useServices } from "./services"
 
 const DashboardLink: PartLink = ({ to, className, children }) =>
@@ -34,6 +35,12 @@ const DashboardLink: PartLink = ({ to, className, children }) =>
       {children}
     </NavLink>
   )
+
+export const DashboardKnowledgeLink: KnowledgeLink = ({ entryId, className, children }) => (
+  <NavLink {...knowledgeRoute(entryId)} className={className}>
+    {children}
+  </NavLink>
+)
 
 const purpose = dashboardConfig.humanReviewPurpose
 const DashboardProtectedReview: ProtectedReview | undefined = purpose
@@ -91,6 +98,7 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
             fullAccess: true,
             roleFilter: true,
             sitePage,
+            KnowledgeLink: DashboardKnowledgeLink,
             ProtectedReview: DashboardProtectedReview,
           }
         : {
@@ -105,6 +113,7 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
             fullAccess,
             roleFilter: inboxRoleFilterEnabled === true,
             sitePage,
+            KnowledgeLink: DashboardKnowledgeLink,
             ProtectedReview: DashboardProtectedReview,
           },
     }

@@ -134,7 +134,7 @@
   "POST /api/sessions/{session_id}/fork-workspace/publish name=publish_fork_workspace class=_BoundedControlPlaneRequestRoute POST=publish_fork_workspace_api_sessions__session_id__fork_workspace_publish_post",
   "POST /api/sessions/{session_id}/fork-workspace/discard name=discard_fork_workspace class=_BoundedControlPlaneRequestRoute POST=discard_fork_workspace_api_sessions__session_id__fork_workspace_discard_post",
   "GET /api/knowledge name=kept_knowledge class=_BoundedControlPlaneRequestRoute GET=kept_knowledge_api_knowledge_get",
-  "GET /api/knowledge/kept/{entry_id} name=kept_knowledge_entry class=_BoundedControlPlaneRequestRoute GET=kept_knowledge_entry_api_knowledge_kept__entry_id__get",
+  "GET /api/knowledge/kept/{entry_id:path} name=kept_knowledge_entry class=_BoundedControlPlaneRequestRoute",
   "GET /api/knowledge/archived name=archived_knowledge class=_BoundedControlPlaneRequestRoute GET=archived_knowledge_api_knowledge_archived_get",
   "GET /api/knowledge/archived/{entry_id} name=archived_knowledge_entry class=_BoundedControlPlaneRequestRoute GET=archived_knowledge_entry_api_knowledge_archived__entry_id__get",
   "POST /api/knowledge/prune name=prune_expired_knowledge class=_BoundedControlPlaneRequestRoute POST=prune_expired_knowledge_api_knowledge_prune_post",

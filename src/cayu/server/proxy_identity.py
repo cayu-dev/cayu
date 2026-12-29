@@ -173,7 +173,7 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/knowledge/pending",
             "/knowledge/pending/clusters",
             "/knowledge/pending/{entry_id}",
-            "/knowledge/kept/{entry_id}",
+            "/knowledge/kept/{entry_id:path}",
             "/knowledge/flags",
             "/knowledge/flags/summary",
             "/knowledge/{entry_id}/flags",

@@ -3,6 +3,8 @@
  * them (src/lib/generated), and the two request shapes the dashboard defines on top.
  */
 import type {
+  ApiChangedKnowledge,
+  ApiKnowledgeEvidence,
   ApiPendingAction,
   HumanReviewLongFieldView,
   HumanReviewReference,
@@ -20,6 +22,8 @@ import type {
 } from "../lib/generated/server-api"
 
 export type {
+  ApiChangedKnowledge,
+  ApiKnowledgeEvidence,
   ApiPendingAction,
   HumanReviewLongFieldView,
   HumanReviewReference,

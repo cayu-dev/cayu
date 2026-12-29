@@ -124,6 +124,7 @@ from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
 )
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict, KnowledgeReviewApproval
+from cayu.knowledge.evidence_confidence import lowered_from
 from cayu.knowledge.records import (
     MAX_KNOWLEDGE_ACTIVATION_IDENTITY_BYTES,
     KnowledgeChunk,
@@ -4204,6 +4205,7 @@ def _serialize_knowledge_entry_base(entry: KnowledgeEntry) -> dict[str, Any]:
         "importance": entry.importance,
         "importance_source": entry.importance_source,
         "confidence": entry.confidence,
+        "confidence_asked_for": lowered_from(entry),
     }
 
 

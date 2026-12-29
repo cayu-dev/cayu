@@ -37,6 +37,12 @@ export type PartLink = ComponentType<{
   className?: string
   children: ReactNode
 }>
+/** A link to a kept knowledge entry's page. */
+export type KnowledgeLink = ComponentType<{
+  entryId: string
+  className?: string
+  children: ReactNode
+}>
 
 /** What a part changed, for the host to refresh its own views. */
 export type PartChange = {
@@ -138,6 +144,11 @@ export interface InboxHost {
    * when these parts are on that site. Null, or no `sitePage`, shows the path as text.
    */
   sitePage?(path: string): string | null
+  /**
+   * Links the kept entries that a knowledge proposal cites as evidence. Without it, the card
+   * names them.
+   */
+  KnowledgeLink?: KnowledgeLink
   /** When the deployment configures protected human review. */
   ProtectedReview?: ProtectedReview
   /**

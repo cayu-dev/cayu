@@ -86,6 +86,10 @@ const SessionsPage = lazyRouteComponent(
   "SessionsEntry",
 )
 const TasksPage = lazyRouteComponent(() => import("../next/routes/tasks-page"), "TasksPage")
+const KnowledgeEntryPage = lazyRouteComponent(
+  () => import("../next/routes/knowledge-entry-page"),
+  "KnowledgeEntryRoute",
+)
 const TaskPage = lazyRouteComponent(() => import("../next/routes/task-page"), "TaskPage")
 const UsagePage = lazyRouteComponent(() => import("../next/routes/usage-page"), "UsagePage")
 const SystemPage = lazyRouteComponent(() => import("../next/routes/system-page"), "SystemPage")
@@ -411,6 +415,17 @@ export function createDashboardRouter(history?: RouterHistory) {
     ),
   })
 
+  const knowledgeEntryRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/knowledge/$entryId",
+    staticData: { dashboardLayout: "page" },
+    component: () => (
+      <CapabilityRoute requirement={DASHBOARD_ROUTE_REQUIREMENTS["/knowledge"]} title="Knowledge">
+        <KnowledgeEntryPage />
+      </CapabilityRoute>
+    ),
+  })
+
   const runRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/run",
@@ -460,6 +475,7 @@ export function createDashboardRouter(history?: RouterHistory) {
     workflowRoute,
     sessionDetailRoute,
     knowledgeRoute,
+    knowledgeEntryRoute,
     runRoute,
     systemRoute,
   ])

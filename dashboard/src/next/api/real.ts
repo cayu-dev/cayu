@@ -239,6 +239,7 @@ export const realApi: Api = {
   toolCalls: (name, cursor, signal) =>
     json(`/tools/calls${query({ name, cursor, limit: 20 })}`, { signal }),
   knowledge: (params = {}, signal) => json(`/knowledge${query(params)}`, { signal }),
+  knowledgeEntry: (id, signal) => json(`/knowledge/kept/${encodeURIComponent(id)}`, { signal }),
   async removeKnowledge(id, expectedRevision) {
     await json(`/knowledge/${encodeURIComponent(id)}/retire`, {
       method: "POST",

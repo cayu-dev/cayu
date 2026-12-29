@@ -4022,6 +4022,13 @@ class ApiKnowledgeEntryBase(ApiBaseModel):
     importance: Decimal | None
     importance_source: str | None
     confidence: Decimal | None
+    confidence_asked_for: Decimal | None = Field(
+        default=None,
+        description=(
+            "The confidence the entry's writer asked for, where the evidence lowered it to "
+            "`confidence`; null when it wasn't lowered."
+        ),
+    )
 
 
 class ApiKnowledgeListItem(ApiKnowledgeEntryBase):
@@ -4363,8 +4370,34 @@ class ApiKnowledgeEvidence(ApiBaseModel):
     )
     source_uri: StrictStr | None
     source_revision: StrictStr | None
+    source_kept: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Whether the knowledge entry it names is a kept one now, so that "
+            "`GET /knowledge/kept/{entry_id}` has it: false for an archived or pending entry "
+            "and for one created since under the same id. Null for any other source."
+        ),
+    )
     disposition: Literal["live", "detached", "retained"]
     created_at: StrictStr
+
+
+class ApiChangedKnowledge(ApiBaseModel):
+    """The entry a proposal would revise or retire, at the revision it was proposed for."""
+
+    entry_id: StrictStr
+    revision: StrictInt = Field(ge=1)
+    kept: StrictBool = Field(description="Whether the entry is still kept, and not archived since.")
+    confidence: Decimal | None
+    confidence_asked_for: Decimal | None = Field(
+        description="Where the evidence lowered `confidence`; null when it wasn't lowered."
+    )
+    evidence: list[ApiKnowledgeEvidence] | None = Field(
+        description=(
+            "That revision's evidence the caller may see, what contradicts it first; null when "
+            "the store can't say."
+        )
+    )
 
 
 class ApiKnowledgeEarlierDrop(ApiBaseModel):
@@ -4409,6 +4442,13 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
         description=(
             "The revision's evidence the caller may see, what contradicts it first; null when "
             "the store can't say."
+        ),
+    )
+    changes: ApiChangedKnowledge | None = Field(
+        default=None,
+        description=(
+            "For a pending proposal to revise or retire an entry: that entry. Null for every "
+            "other entry, and when that one was deleted or the caller may not read it."
         ),
     )
     merges: list[MergedKnowledgeNote] | None = Field(

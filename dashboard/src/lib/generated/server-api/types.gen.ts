@@ -90,6 +90,12 @@ export type AddKnowledgeResponse = {
      */
     confidence: string | null;
     /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
+    /**
      * Created
      */
     created: boolean;
@@ -751,6 +757,12 @@ export type ApiArchivedKnowledgeItem = {
      */
     confidence: string | null;
     /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
+    /**
      * Created At
      */
     created_at: string;
@@ -986,6 +998,44 @@ export type ApiArtifactSummary = {
      * Size Bytes
      */
     size_bytes: number;
+};
+
+/**
+ * ApiChangedKnowledge
+ *
+ * The entry a proposal would revise or retire, at the revision it was proposed for.
+ */
+export type ApiChangedKnowledge = {
+    /**
+     * Confidence
+     */
+    confidence: string | null;
+    /**
+     * Confidence Asked For
+     *
+     * Where the evidence lowered `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for: string | null;
+    /**
+     * Entry Id
+     */
+    entry_id: string;
+    /**
+     * Evidence
+     *
+     * That revision's evidence the caller may see, what contradicts it first; null when the store can't say.
+     */
+    evidence: Array<ApiKnowledgeEvidence> | null;
+    /**
+     * Kept
+     *
+     * Whether the entry is still kept, and not archived since.
+     */
+    kept: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -1601,6 +1651,12 @@ export type ApiKeptKnowledgeItem = {
      */
     confidence: string | null;
     /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
+    /**
      * Created At
      */
     created_at: string;
@@ -1880,6 +1936,12 @@ export type ApiKnowledgeClusterEntry = {
      */
     confidence: string | null;
     /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
+    /**
      * Created At
      */
     created_at: string;
@@ -2048,6 +2110,12 @@ export type ApiKnowledgeEvidence = {
      */
     source_id: string | null;
     /**
+     * Source Kept
+     *
+     * Whether the knowledge entry it names is a kept one now, so that `GET /knowledge/kept/{entry_id}` has it: false for an archived or pending entry and for one created since under the same id. Null for any other source.
+     */
+    source_kept?: boolean | null;
+    /**
      * Source Revision
      */
     source_revision: string | null;
@@ -2083,6 +2151,12 @@ export type ApiKnowledgeListItem = {
      * Confidence
      */
     confidence: string | null;
+    /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
     /**
      * Created At
      */
@@ -2568,6 +2642,12 @@ export type ApiReviewedKnowledgeEntry = {
      * Confidence
      */
     confidence: string | null;
+    /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
     /**
      * Created At
      */
@@ -5063,6 +5143,10 @@ export type ArchivedKnowledgeDetailResponse = {
      */
     basis?: Array<ApiKnowledgeBasisItem>;
     /**
+     * For a pending proposal to revise or retire an entry: that entry. Null for every other entry, and when that one was deleted or the caller may not read it.
+     */
+    changes?: ApiChangedKnowledge | null;
+    /**
      * Chunk Limit
      */
     chunk_limit: number;
@@ -5078,6 +5162,12 @@ export type ArchivedKnowledgeDetailResponse = {
      * Confidence
      */
     confidence: string | null;
+    /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
     /**
      * Content Redacted
      */
@@ -16242,6 +16332,10 @@ export type KeptKnowledgeDetailResponse = {
      * What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.
      */
     basis?: Array<ApiKnowledgeBasisItem>;
+    /**
+     * For a pending proposal to revise or retire an entry: that entry. Null for every other entry, and when that one was deleted or the caller may not read it.
+     */
+    changes?: ApiChangedKnowledge | null;
     checks?: ApiKnowledgeCheckStanding | null;
     /**
      * Chunk Limit
@@ -16259,6 +16353,12 @@ export type KeptKnowledgeDetailResponse = {
      * Confidence
      */
     confidence: string | null;
+    /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
     /**
      * Content Redacted
      */
@@ -19872,6 +19972,10 @@ export type PendingKnowledgeDetailResponse = {
      */
     basis?: Array<ApiKnowledgeBasisItem>;
     /**
+     * For a pending proposal to revise or retire an entry: that entry. Null for every other entry, and when that one was deleted or the caller may not read it.
+     */
+    changes?: ApiChangedKnowledge | null;
+    /**
      * Chunk Limit
      */
     chunk_limit: number;
@@ -19887,6 +19991,12 @@ export type PendingKnowledgeDetailResponse = {
      * Confidence
      */
     confidence: string | null;
+    /**
+     * Confidence Asked For
+     *
+     * The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.
+     */
+    confidence_asked_for?: string | null;
     /**
      * Content Redacted
      */

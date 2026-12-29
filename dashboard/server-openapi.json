@@ -143,6 +143,18 @@
             ],
             "title": "Confidence"
           },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
+          },
           "created": {
             "title": "Created",
             "type": "boolean"
@@ -1321,6 +1333,18 @@
             ],
             "title": "Confidence"
           },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -1764,6 +1788,74 @@
           "metadata"
         ],
         "title": "ApiArtifactSummary",
+        "type": "object"
+      },
+      "ApiChangedKnowledge": {
+        "additionalProperties": false,
+        "description": "The entry a proposal would revise or retire, at the revision it was proposed for.",
+        "properties": {
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the evidence lowered `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
+          },
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApiKnowledgeEvidence"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "That revision's evidence the caller may see, what contradicts it first; null when the store can't say.",
+            "title": "Evidence"
+          },
+          "kept": {
+            "description": "Whether the entry is still kept, and not archived since.",
+            "title": "Kept",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entry_id",
+          "revision",
+          "kept",
+          "confidence",
+          "confidence_asked_for",
+          "evidence"
+        ],
+        "title": "ApiChangedKnowledge",
         "type": "object"
       },
       "ApiEnvironmentAllocation": {
@@ -3144,6 +3236,18 @@
             ],
             "title": "Confidence"
           },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -3672,6 +3776,18 @@
             ],
             "title": "Confidence"
           },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -3962,6 +4078,18 @@
             "description": "Null, with source_uri and source_revision, when the source is a session.",
             "title": "Source Id"
           },
+          "source_kept": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the knowledge entry it names is a kept one now, so that `GET /knowledge/kept/{entry_id}` has it: false for an archived or pending entry and for one created since under the same id. Null for any other source.",
+            "title": "Source Kept"
+          },
           "source_revision": {
             "anyOf": [
               {
@@ -4041,6 +4169,18 @@
               }
             ],
             "title": "Confidence"
+          },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
           },
           "created_at": {
             "title": "Created At",
@@ -5027,6 +5167,18 @@
               }
             ],
             "title": "Confidence"
+          },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
           },
           "created_at": {
             "title": "Created At",
@@ -10041,6 +10193,17 @@
             "title": "Basis",
             "type": "array"
           },
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiChangedKnowledge"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a pending proposal to revise or retire an entry: that entry. Null for every other entry, and when that one was deleted or the caller may not read it."
+          },
           "chunk_limit": {
             "minimum": 1.0,
             "title": "Chunk Limit",
@@ -10068,6 +10231,18 @@
               }
             ],
             "title": "Confidence"
+          },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
           },
           "content_redacted": {
             "const": true,
@@ -32780,6 +32955,17 @@
             "title": "Basis",
             "type": "array"
           },
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiChangedKnowledge"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a pending proposal to revise or retire an entry: that entry. Null for every other entry, and when that one was deleted or the caller may not read it."
+          },
           "checks": {
             "anyOf": [
               {
@@ -32817,6 +33003,18 @@
               }
             ],
             "title": "Confidence"
+          },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
           },
           "content_redacted": {
             "const": true,
@@ -39814,6 +40012,17 @@
             "title": "Basis",
             "type": "array"
           },
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiChangedKnowledge"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a pending proposal to revise or retire an entry: that entry. Null for every other entry, and when that one was deleted or the caller may not read it."
+          },
           "chunk_limit": {
             "minimum": 1.0,
             "title": "Chunk Limit",
@@ -39841,6 +40050,18 @@
               }
             ],
             "title": "Confidence"
+          },
+          "confidence_asked_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confidence the entry's writer asked for, where the evidence lowered it to `confidence`; null when it wasn't lowered.",
+            "title": "Confidence Asked For"
           },
           "content_redacted": {
             "const": true,

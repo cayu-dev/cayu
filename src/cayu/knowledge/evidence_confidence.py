@@ -93,6 +93,15 @@ def requested_confidence(entry: KnowledgeEntry) -> float | None:
     return entry.confidence
 
 
+def lowered_from(entry: KnowledgeEntry) -> float | None:
+    """The confidence asked for, when the evidence lowered it to the entry's own."""
+
+    requested = requested_confidence(entry)
+    if entry.confidence is None or requested is None or not entry.confidence < requested <= 1:
+        return None
+    return requested
+
+
 def confidence_for_new_text(entry: KnowledgeEntry) -> dict[str, Any]:
     """The ``confidence`` and ``metadata`` of a revision that rebuilds ``entry``'s text.
 

@@ -12,6 +12,7 @@ import type {
   Api,
   InboxItem,
   InboxItemState,
+  KnowledgeEntry,
   SessionEvent,
   SessionState,
   SessionStateRecord,
@@ -103,6 +104,38 @@ export function createMockApi(initial = SEEDS[0]?.id ?? "month-end"): MockApi {
   /** Suites and runs per seed, so switching seeds or resetting starts them fresh. */
   const evals = createEvalStore({ records: () => data, now })
   const iso = () => new Date(now()).toISOString()
+  const keptEntry = (entry: KnowledgeEntry) => ({
+    entry_id: entry.id,
+    revision: 1,
+    text_preview: entry.text,
+    title: null,
+    kind: entry.kind,
+    specialist: entry.agent_name,
+    source_session_id: entry.source_session_id,
+    kept_by: entry.kept_by,
+    kept_at: entry.kept_at,
+    kept_by_kind: "reviewer" as const,
+    attribution_unavailable_reason: null,
+    lookups: String(entry.lookups),
+    last_used_at: entry.last_used_at,
+    namespace: "default",
+    labels: {},
+    aspects: [],
+    impact_targets: [],
+    source_uri: null,
+    created_by: entry.agent_name,
+    created_by_type: "model",
+    created_at: entry.kept_at,
+    updated_at: entry.kept_at,
+    status: "active",
+    visibility: "global",
+    source_id: null,
+    source_type: null,
+    chunk_count: 0,
+    confidence: null,
+    importance: null,
+    importance_source: null,
+  })
   const find = (id: string) => {
     const s = data.sessions.find((x) => x.session.id === id)
     if (!s) throw new NotFound(`Session ${id}`)
@@ -948,43 +981,27 @@ export function createMockApi(initial = SEEDS[0]?.id ?? "month-end"): MockApi {
     },
     knowledge: () =>
       wait({
-        entries: (data.knowledge ?? []).map((entry) => ({
-          entry_id: entry.id,
-          revision: 1,
-          text_preview: entry.text,
-          title: null,
-          kind: entry.kind,
-          specialist: entry.agent_name,
-          source_session_id: entry.source_session_id,
-          kept_by: entry.kept_by,
-          kept_at: entry.kept_at,
-          kept_by_kind: "reviewer" as const,
-          attribution_unavailable_reason: null,
-          lookups: String(entry.lookups),
-          last_used_at: entry.last_used_at,
-          namespace: "default",
-          labels: {},
-          aspects: [],
-          impact_targets: [],
-          source_uri: null,
-          created_by: entry.agent_name,
-          created_by_type: "model",
-          created_at: entry.kept_at,
-          updated_at: entry.kept_at,
-          status: "active",
-          visibility: "global",
-          source_id: null,
-          source_type: null,
-          chunk_count: 0,
-          confidence: null,
-          importance: null,
-          importance_source: null,
-        })),
+        entries: (data.knowledge ?? []).map(keptEntry),
         next_cursor: null,
         total_count: null,
         usage_through_sequence: null,
         usage_unavailable_reason: null,
       }),
+    async knowledgeEntry(id) {
+      const entry = (data.knowledge ?? []).find((k) => k.id === id)
+      if (!entry) throw new ApiClientError("Knowledge entry not found.", 404)
+      return wait({
+        ...keptEntry(entry),
+        content_redacted: true as const,
+        text: entry.text,
+        metadata: {},
+        expires_at: null,
+        evidence: [],
+        chunks: [],
+        chunk_limit: 50,
+        chunk_max_bytes: 128_000,
+      })
+    },
     async removeKnowledge(id) {
       data.knowledge = (data.knowledge ?? []).filter((k) => k.id !== id)
       return wait(undefined)

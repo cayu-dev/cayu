@@ -13,7 +13,11 @@ from pydantic import StringConstraints, ValidationError
 from cayu.approvals.actors import ResolutionActorSource
 from cayu.knowledge._access_rules import _knowledge_scope_allows_entry
 from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
-from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
+from cayu.knowledge._evidence_view import (
+    ALL_EVIDENCE,
+    EvidenceEntryLoader,
+    visible_evidence,
+)
 from cayu.knowledge._flag_views import knowledge_check_standing
 from cayu.knowledge._list_text import fit_texts
 from cayu.knowledge._retrieval_results import _truncate_text_to_bytes as truncate_text_to_bytes
@@ -24,6 +28,8 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeActivationSource,
 )
 from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.corrections import knowledge_correction_target, still_proposed_revision
+from cayu.knowledge.evidence_confidence import lowered_from
 from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
@@ -91,6 +97,27 @@ KNOWLEDGE_REVIEWER_VERSION = "1"
 NonBlankString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 # Chunks are read whole up to this many bytes, then redacted, then bounded for the caller.
 _CHUNK_READ_BYTES = 1_048_576
+
+
+async def _changed_entry(
+    proposal: KnowledgeEntry, load: EvidenceEntryLoader
+) -> tuple[KnowledgeEntry, bool] | None:
+    """The revision ``proposal`` would revise or retire, and whether its entry is still kept,
+    when its reader may read both, like an entry that evidence names. ``None`` as well when
+    the entry was deleted for good and another one has its ID."""
+
+    target = knowledge_correction_target(proposal)
+    if target is None:
+        return None
+    ref, _reason = target
+    try:
+        current = await load(ref.entry_id, None)
+        changed = await load(ref.entry_id, ref.revision)
+    except (NotImplementedError, PermissionError):
+        return None
+    if current is None or changed is None or not still_proposed_revision(proposal, changed):
+        return None
+    return changed, current.status is KnowledgeStatus.ACTIVE
 
 
 def register_kept_knowledge(
@@ -376,7 +403,7 @@ def register_kept_knowledge(
             raise HTTPException(409, "Knowledge attribution changed or is inconsistent.") from None
 
     @router.get(
-        "/knowledge/kept/{entry_id}",
+        "/knowledge/kept/{entry_id:path}",
         response_model=KeptKnowledgeDetailResponse,
         dependencies=protected,
     )
@@ -715,18 +742,39 @@ def register_kept_knowledge(
             confirmation = None
         # What it rests on, with the latest confirmation's time and refreshed fingerprints.
         detail.update(serialize_knowledge_validity(entry, confirmation))
-        try:
-            detail["evidence"] = await visible_evidence(
-                await store.read_evidence(
-                    entry.id, revision=entry.revision, access_scope=scope, **ALL_EVIDENCE
-                ),
-                # An entry it names is shown only to a caller who may read that one too.
-                gate.entry_loader(auth_context, owner, roles),
-                sessions=False,
-            )
-        except (NotImplementedError, PermissionError):
-            detail["evidence"] = None
+        # An entry the evidence names is shown only to a caller who may read that one too.
+        load = gate.entry_loader(auth_context, owner, roles)
+
+        async def evidence_of(
+            revision: KnowledgeEntry, access_scope: KnowledgeAccessScope
+        ) -> list[dict[str, Any]] | None:
+            try:
+                found = await store.read_evidence(
+                    revision.id,
+                    revision=revision.revision,
+                    access_scope=access_scope,
+                    **ALL_EVIDENCE,
+                )
+                return await visible_evidence(found, load, sessions=False, kept=True)
+            except (NotImplementedError, PermissionError):
+                return None
+
+        detail["evidence"] = await evidence_of(entry, scope)
         if status is KnowledgeStatus.PENDING:
+            change = await _changed_entry(entry, load)
+            if change is not None:
+                changed, still_kept = change
+                detail["changes"] = {
+                    "entry_id": changed.id,
+                    "revision": changed.revision,
+                    "kept": still_kept,
+                    "confidence": changed.confidence,
+                    "confidence_asked_for": lowered_from(changed),
+                    # An archived entry is read as `load` read it, through the review scope.
+                    "evidence": await evidence_of(
+                        changed, scope if still_kept else owner.review_access_scope
+                    ),
+                }
             if merged is not None:
                 detail["merges"] = merged_notes_json(
                     await gate.shown_notes(auth_context, owner, merged, roles), app.redact_json

@@ -778,6 +778,8 @@ metadata keeps what was asked for under `cayu:confidence` (`requested`, `highest
 many sources counted), `requested_confidence(entry)` reads it, and the model is told. A
 reviewer sees both: `cayu knowledge show` prints `confidence` and `confidence_asked_for`, and
 the server's detail route returns the metadata.
+The server's routes return the one asked for as `confidence_asked_for`, when the evidence
+lowered it, and the dashboard shows it beside `confidence`.
 
 `read_knowledge` returns the revision's evidence as `evidence`, what contradicts it first,
 and lists it under "Evidence against it", "Evidence for it" and "Comes from".

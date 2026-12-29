@@ -7,11 +7,20 @@ import { Button } from "@/components/ui/button"
 import { ROLE_FORBIDDEN_REASON } from "@/lib/dashboard-access"
 import type { ApiKeptKnowledgeItem } from "@/lib/generated/server-api"
 import { InboxCard, inboxKeys } from "../../parts/inbox"
+import { confidenceText } from "../../parts/knowledge/evidence"
 import { useKeptKnowledge } from "../app/knowledge-query"
 import { useInbox } from "../app/queries"
 import { useApi, useNow, useServices } from "../app/services"
 import { relativeTime } from "../app/session-model"
-import { EmptyState, ErrorState, NavLink, PageBody, sessionRoute, TopBar } from "./common"
+import {
+  EmptyState,
+  ErrorState,
+  knowledgeRoute,
+  NavLink,
+  PageBody,
+  sessionRoute,
+  TopBar,
+} from "./common"
 
 export function KnowledgePage({
   keptUnavailable = null,
@@ -211,6 +220,7 @@ function Entry({ entry }: { entry: ApiKeptKnowledgeItem }) {
   const now = useNow()
   const viewer = useViewer()
   const { prototype } = useServices()
+  const confidence = confidenceText(entry)
   const canRemove = !!prototype || viewer?.full_access === true
   // Capture the observed revision at confirmation. Polling must not silently replace intent.
   const [revision, setRevision] = useState<number | null>(null)
@@ -225,15 +235,19 @@ function Entry({ entry }: { entry: ApiKeptKnowledgeItem }) {
   })
   return (
     <article className="min-w-0 space-y-2 px-4 py-3" aria-label={`Knowledge ${entry.entry_id}`}>
-      {entry.title && (
-        <p className="break-words text-sm font-medium [overflow-wrap:anywhere]">{entry.title}</p>
-      )}
+      <NavLink
+        {...knowledgeRoute(entry.entry_id)}
+        className="block break-words text-sm font-medium [overflow-wrap:anywhere] hover:underline"
+      >
+        {entry.title ?? entry.entry_id}
+      </NavLink>
       <p className="whitespace-pre-wrap break-words text-sm leading-relaxed [overflow-wrap:anywhere]">
         {entry.text_preview}
       </p>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">
         <span className="rounded-md border border-border px-1.5 py-px">{entry.kind}</span>
         {entry.specialist && <span>{entry.specialist}</span>}
+        {confidence && <span>Confidence {confidence}</span>}
         <span>
           {entry.kept_at
             ? `Kept${entry.kept_by ? ` by ${entry.kept_by}` : ""} ${relativeTime(Date.parse(entry.kept_at), now())}`

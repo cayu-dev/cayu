@@ -162,7 +162,8 @@ def _should_serve_index(path: str, scope: Scope, exc: HTTPException) -> bool:
         return False
     if path == "assets" or path.startswith("assets/"):
         return False
-    return PurePosixPath(path).suffix == ""
+    # An entry's page ends in its id, which may have a dot.
+    return PurePosixPath(path).suffix == "" or path.startswith("knowledge/")
 
 
 def _is_index_path(path: str, scope: Scope) -> bool:

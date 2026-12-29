@@ -20,8 +20,11 @@ import { Fragment, type ReactNode, useEffect, useRef, useState } from "react"
 import { relativeTime } from "../format"
 import { type PartChange, useDraft, useInboxHost } from "../host"
 import { partKeys } from "../keys"
+import { confidenceText } from "../knowledge/evidence"
+import { EntryName, KnowledgeEvidenceList } from "../knowledge/evidence-list"
 import { ErrorState } from "../states"
 import type {
+  ApiChangedKnowledge,
   InboxItem,
   InboxItemState,
   InboxKnowledgeReliance,
@@ -892,7 +895,7 @@ function KnowledgeSource({
   shown: boolean
   showEvidence: boolean
 }) {
-  const { Link } = useInboxHost()
+  const { Link, inbox } = useInboxHost()
   if (!shown) return null
   if (noLongerWaits(error))
     return (
@@ -906,6 +909,7 @@ function KnowledgeSource({
     .map(([key, value]) => `${key}=${value}`)
     .join(", ")
   const createdBy = `${entry.created_by_type}${entry.created_by ? `: ${entry.created_by}` : ""}`
+  const confidence = confidenceText(entry)
   // A proposal recorded from a session names it in its source URI.
   const sessionId = entry.source_uri?.startsWith(SESSION_SOURCE)
     ? entry.source_uri.slice(SESSION_SOURCE.length) || null
@@ -943,7 +947,14 @@ function KnowledgeSource({
           </>
         ) : null}
         Proposed by {createdBy}
+        {confidence && ` · Confidence ${confidence}`}
       </p>
+      {!!entry.evidence?.length && (
+        <div className="text-xs">
+          <KnowledgeEvidenceList evidence={entry.evidence} Link={inbox.KnowledgeLink} />
+        </div>
+      )}
+      {entry.changes && <ChangedKnowledge changed={entry.changes} />}
       <details className="text-xs text-muted-foreground">
         <summary className="cursor-pointer">Details</summary>
         <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 break-words">
@@ -982,6 +993,29 @@ function KnowledgeSource({
         </details>
       )}
     </>
+  )
+}
+
+/** What the entry that a proposal would change rests on now, to compare with the new text. */
+function ChangedKnowledge({ changed }: { changed: ApiChangedKnowledge }) {
+  const { KnowledgeLink } = useInboxHost().inbox
+  const confidence = confidenceText(changed)
+  return (
+    <section
+      aria-label="The entry it changes"
+      className="min-w-0 space-y-1 rounded-lg border border-border px-3 py-2 text-xs"
+    >
+      <p className="[overflow-wrap:anywhere]">
+        The entry it changes:{" "}
+        <EntryName entryId={changed.entry_id} kept={changed.kept} Link={KnowledgeLink}>
+          {changed.entry_id}
+        </EntryName>
+        , revision {changed.revision}
+        {!changed.kept && " (no longer kept)"}
+        {confidence && ` · Confidence ${confidence}`}
+      </p>
+      <KnowledgeEvidenceList evidence={changed.evidence} Link={KnowledgeLink} />
+    </section>
   )
 }
 
