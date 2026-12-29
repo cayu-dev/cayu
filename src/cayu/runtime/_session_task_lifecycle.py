@@ -518,10 +518,38 @@ class SessionTaskLifecycle:
             reason,
         )
 
+    async def _expired_completion_owner(self, session: Session, task_id: str) -> Task | None:
+        from cayu.runtime._abandoned_session_recovery import (
+            abandoned_attached_task_takeover,
+            recovered_task_matches,
+        )
+
+        if not abandoned_attached_task_takeover(session):
+            return None
+        if (
+            self.task_store is None
+            or not self.task_store.supports_attached_task_recovery_terminalization
+        ):
+            raise TaskClaimLost("The task store cannot recover an expired completion.")
+        if self.task_store.supports_exact_interrupted_task_handoffs:
+            task = await self.task_store.load_expired_interrupted_task_handoff_candidate(task_id)
+        else:
+            # The store already selected the expired owner in its page scan.
+            # Compare that snapshot here. Terminalization checks expiry atomically.
+            task = await self.task_store.load_task(task_id)
+        if (
+            task is None
+            or not recovered_task_matches(session, task)
+            or task.status_reason is not None
+        ):
+            raise TaskClaimLost("Final-tool recovery lost the expired task claim.")
+        return task
+
     async def require_continuation_task_authority(
         self,
         *,
         session_id: str,
+        final_tool_recovery: Session | None = None,
         session_instance_id: str | None,
         task_id: str | None,
         task_worker_id: str | None,
@@ -538,6 +566,12 @@ class SessionTaskLifecycle:
             return
         if task_id is None or session_instance_id is None:
             raise RuntimeError("Attached-task continuation authority is incomplete.")
+        if (
+            final_tool_recovery is not None
+            and task_worker_id is None
+            and await self._expired_completion_owner(final_tool_recovery, task_id) is not None
+        ):
+            return
         await self.require_linked_continuation_task_authority(
             task_id=task_id,
             task_worker_id=task_worker_id,
@@ -2051,6 +2085,24 @@ class SessionTaskLifecycle:
                         kind=TaskTerminalKind.COMPLETED,
                     ),
                 ),
+            )
+        expired = await self._expired_completion_owner(session, task_id)
+        if expired is not None:
+            assert expired.worker_id is not None
+            return await self.task_store.recover_attached_task_completion(
+                TaskTerminalizationRequest(
+                    task_id=task_id,
+                    worker_id=expired.worker_id,
+                    claim_generation=expired.claim_generation,
+                    handoff_id=expired.interrupted_handoff_id,
+                    kind=TaskTerminalKind.COMPLETED,
+                    result=result,
+                    idempotency_key=_task_terminalization_idempotency_key(
+                        task_id=task_id, session_id=session.id, kind=TaskTerminalKind.COMPLETED
+                    ),
+                ),
+                session_id=session.id,
+                session_instance_id=session.instance_id,
             )
         return await self.task_store.complete_task(
             task_id,

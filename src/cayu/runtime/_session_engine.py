@@ -5831,6 +5831,12 @@ class SessionEngine(BeforeStopPolicies):
         await self._require_participant_execution(request.session, request.participant_context)
         await self._session_tasks.require_continuation_task_authority(
             session_id=request.session.id,
+            final_tool_recovery=(
+                request.session
+                if request.tool_completion_replay is not None
+                and request.invocation_context.recovery_claim_id is not None
+                else None
+            ),
             session_instance_id=(
                 request.session.instance_id if request.task_id is not None else None
             ),

@@ -216,6 +216,17 @@ def abandoned_attached_task_takeover(session: Session) -> bool:
     )
 
 
+def recovered_task_matches(session: Session, task: Task) -> bool:
+    """Recheck the scanned task after the recovery claim advanced the session epoch."""
+    current = _ABANDONED_EXECUTION.get()
+    return (
+        current is not None
+        and session.run_epoch == current.run_epoch + 1
+        and abandoned_attached_task_takeover(session)
+        and current.expired_attached_task == _ExpiredAttachedTaskAuthority.from_claim(task, session)
+    )
+
+
 def expired_attached_task_matches(session: Session, task: Task) -> bool:
     """Check the worker's store-expiry evidence before reserving the original session run."""
     current = _ABANDONED_EXECUTION.get()
