@@ -122,7 +122,7 @@ from cayu.tasks._active_keys import (
 )
 from cayu.tasks._cancellation import (
     _accepts_cancellation_request,
-    _deferrable_root,
+    _allows_live_claim_cancellation_reconciliation,
     _expired_dispatched_task_cancellation,
     _reclaim_dispatched_task,
     _reconciled_task_cancellation,
@@ -6509,8 +6509,13 @@ class SQLiteTaskStore(TaskStore):
                     committed_at=now,
                 )
                 settled = result.task
+                fence_clause, fence_param = (
+                    ("claim_generation = ?", request.claim_generation)
+                    if _allows_live_claim_cancellation_reconciliation(task, request)
+                    else ("lease_expires_at <= ?", sqlite_records.format_datetime(now))
+                )
                 cursor = self._connection.execute(
-                    """
+                    f"""
                     UPDATE cayu_tasks
                     SET status = ?, status_reason = NULL, status_payload_json = ?,
                         result_json = NULL, error_json = ?, worker_id = NULL,
@@ -6518,7 +6523,7 @@ class SQLiteTaskStore(TaskStore):
                         started_at = ?, completed_at = ?, updated_at = ?
                     WHERE id = ? AND status IN (?, ?) AND status_reason = ?
                       AND worker_id = ? AND lease_expires_at = ?
-                      AND lease_expires_at <= ? AND retry_series_json IS NULL
+                      AND {fence_clause} AND retry_series_json IS NULL
                     """,
                     (
                         str(settled.status),
@@ -6533,7 +6538,7 @@ class SQLiteTaskStore(TaskStore):
                         request.expected_status_reason,
                         request.original_worker_id,
                         sqlite_records.format_datetime(request.original_lease_expires_at),
-                        sqlite_records.format_datetime(now),
+                        fence_param,
                     ),
                 )
                 if cursor.rowcount != 1:
@@ -7877,8 +7882,7 @@ class SQLiteTaskStore(TaskStore):
                 updated = _abandoned_restarted_task(
                     task,
                     request,
-                    blocked=_deferrable_root(task)
-                    and self._local_execution_fences_deferral(task.id),
+                    blocked=self._local_execution_fences_deferral(task.id),
                     now=self._ownership_clock(),
                 )
                 if updated is not task:

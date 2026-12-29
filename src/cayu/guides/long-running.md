@@ -893,8 +893,11 @@ bounds a hung call. Which limit ends what:
 - A worker that can't renew a task's lease retries while the lease lasts and
   logs each failure (`lease renewal failed`). If the lease runs out, or
   another worker's maintenance fences the claim, it cancels the handler at once,
-  with no grace period (`interrupt_on_cancel=False` only signals), and the task
-  settles `cancelled` once the handler stops.
+  with no grace period (`interrupt_on_cancel=False` only signals). Once the
+  handler stops, a restartable task returns to `pending` (counted toward its
+  restart cap, with no single-worker declaration needed); any other task, or
+  one someone asked to cancel or that reached its cap, settles `cancelled`.
+  `run_task_worker` then stops with `TaskClaimLost`.
 
 A delivery still running at the limit is cancelled and may or may not have
 happened, so make it idempotent. Don't catch `asyncio.CancelledError`: a

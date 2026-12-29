@@ -110,7 +110,7 @@ from cayu.tasks._active_keys import (
 )
 from cayu.tasks._cancellation import (
     _accepts_cancellation_request,
-    _deferrable_root,
+    _allows_live_claim_cancellation_reconciliation,
     _reclaim_dispatched_task,
     _reconciled_task_cancellation,
     _reconciled_task_retry_cancellation,
@@ -4389,6 +4389,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         committed_at=now,
                     )
                     settled = result.task
+                    fence_clause, fence_param = (
+                        ("claim_generation = %s", request.claim_generation)
+                        if _allows_live_claim_cancellation_reconciliation(task, request)
+                        else ("lease_expires_at <= %s", now)
+                    )
                     await cur.execute(
                         f"""
                         UPDATE cayu_tasks
@@ -4398,7 +4403,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                             started_at = %s, completed_at = %s, updated_at = %s
                         WHERE id = %s AND status IN (%s, %s) AND status_reason = %s
                           AND worker_id = %s AND lease_expires_at = %s
-                          AND lease_expires_at <= %s AND retry_series IS NULL
+                          AND {fence_clause} AND retry_series IS NULL
                         RETURNING {pg_support.TASK_COLUMNS}
                         """,
                         (
@@ -4414,7 +4419,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                             request.expected_status_reason,
                             request.original_worker_id,
                             request.original_lease_expires_at,
-                            now,
+                            fence_param,
                         ),
                     )
                     durable_row = await cur.fetchone()
@@ -6080,8 +6085,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 updated = _abandoned_restarted_task(
                     task,
                     request,
-                    blocked=_deferrable_root(task)
-                    and await self._locked_local_execution_blocked(cur, task),
+                    blocked=await self._locked_local_execution_blocked(cur, task),
                     now=await self._database_now(cur),
                 )
                 if updated is not task:

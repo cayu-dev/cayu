@@ -57,7 +57,18 @@ raises `TaskNotDeletable`: cancel it and let it settle first.
 A restartable task is already requeued when its worker is asked to stop: on SIGTERM,
 `cayu worker` cancels the handler at once and returns the task to the queue when the
 handler's cleanup is done. So let `asyncio.CancelledError` through, and join
-subprocesses in a `finally`. A crash, an OOM kill or a cleanup that runs past the
+subprocesses in a `finally`.
+
+A live worker that loses its lease (because the process was paused past the lease or
+renewals couldn't reach the task store) does the same once it has stopped the handler:
+it returns a restartable task to `pending` itself (counted toward `max_restarts`, with
+validator `cayu.task-worker`, and with no single-worker declaration or
+`restart_abandoned=True` needed), while a non-restartable task, one someone asked to
+cancel, or one at its cap settles `cancelled`. A lost lease ends `run_task_worker` with
+`TaskClaimLost` (also when `concurrency > 1` and every failing slot lost its claim), so
+whatever runs the worker has to start it again.
+
+A crash, an OOM kill or a cleanup that runs past the
 shutdown grace leaves the task fenced instead. To requeue it, tell the
 worker that it is the only worker, so a task held by another worker id whose
 lease expired has no live owner:

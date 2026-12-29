@@ -20,7 +20,11 @@ from pydantic import (
 )
 
 from cayu._clock import normalize_utc_datetime
-from cayu._validation import canonical_durable_json_bytes, revalidate_model_input
+from cayu._validation import (
+    MAX_DURABLE_JSON_INTEGER,
+    canonical_durable_json_bytes,
+    revalidate_model_input,
+)
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.approvals.tools import ResolutionActor, resolution_actor_payload
 from cayu.tasks.records import (
@@ -663,6 +667,15 @@ class TaskCancellationReconciliationRequest(BaseModel):
         exclude_if=lambda value: value is None,
     )
     original_lease_expires_at: datetime
+    # Optional claim generation fence. Waives lease expiry only for the owning
+    # worker's quiescent restart-limit settlement; ordinary reconciliations still
+    # require an expired lease.
+    claim_generation: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=MAX_DURABLE_JSON_INTEGER,
+        exclude_if=lambda value: value is None,
+    )
     cancellation_requested_at: datetime
     cancellation_idempotency_key: str
     expected_status_reason: Literal["cancellation_requested"] = _TASK_CANCELLATION_REQUESTED_REASON

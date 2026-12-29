@@ -10284,8 +10284,25 @@ the grace period, since nothing the handler does from then on is covered by a
 lease (with `interrupt_on_cancel=False` it only requests the signal). It records
 a `task_worker_lease_authority_lost` cancellation request under the claim it
 still holds (or keeps the one expired-claim reclamation recorded), waits for the
-handler to stop, settles the task `cancelled` and stops. Store writes the
-handler makes under its old claim generation are refused.
+handler to stop, and then settles the claim: a restartable task returns to
+`pending` through `TaskStore.restart_abandoned_task` (counted as a restart after
+worker loss with validator `cayu.task-worker`, under `Task.max_restarts` or the
+worker's `max_abandoned_restarts` when configured, 2 by default, with no
+single-worker declaration or `restart_abandoned=True` needed). Other tasks,
+including those explicitly cancelled, at their cap (which record
+`restart-limit-reached:` reconciliation evidence and invoke
+`on_restart_limit_reached`, using `TaskCancellationReconciliationRequest`'s
+optional `claim_generation` when the lease is still live; that live-lease
+exception applies only to the owning worker's quiescent restart-limit
+settlement, while ordinary cancellation reconciliations still require an expired
+lease), or attached to a session, follow cancellation settlement. If a local
+execution attempt with an unknown effect blocks automatic settlement, the task
+stays fenced until independent reconciliation.
+The worker then stops with `TaskClaimLost`; when `concurrency > 1` and every
+failing slot raised `TaskClaimLost`, `run_task_worker` raises a `TaskClaimLost`
+with the slot-failure `ExceptionGroup` as its cause, while a group holding any
+other failure stays an `ExceptionGroup`. Store writes the handler makes under
+its old claim generation are refused.
 
 A cancellation-fenced task whose worker's lease has expired is "fenced after
 worker loss": it still lists as `claimed` or `running`, but nothing runs it
@@ -10334,12 +10351,14 @@ created with `restartable=True` is requeued through
 `restart_abandoned_task` instead, with the same validator and evidence.
 `TaskStore.restart_abandoned_task(AbandonedTaskRestartRequest)` is the atomic
 store boundary: it requires the exact fenced claim (worker id and final lease
-expiry), an expired lease by the store's clock, an ordinary task without a
+expiry), an expired lease by the store's clock (unless the worker holding that
+exact claim names its `claim_generation`, which must then match the stored
+claim and allows a live lease), an ordinary task without a
 session or admitted work attempt, a fence that worker loss left (its error code
 is one the worker or expired-claim reclamation records, so an explicit
 `cancel_task` or handler time limit is never undone; `fenced_by_worker_loss(task)` is that
-check, and it gives the same answer after the task is settled as cancelled, when the fence's
-error is the task's `error` rather than in `status_payload`), and fewer restarts after
+check, and it gives the same answer after the task is settled as cancelled, whoever
+settled it, by reading the task's `error`), and fewer restarts after
 worker loss than its
 cap (`Task.max_restarts`, else the request's `max_restarts`, default 2). It
 returns the task to `pending`, clears its claim and dispatch evidence,

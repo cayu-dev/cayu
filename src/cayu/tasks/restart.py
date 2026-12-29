@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from cayu._clock import normalize_utc_datetime
-from cayu._validation import require_clean_nonblank
+from cayu._validation import MAX_DURABLE_JSON_INTEGER, require_clean_nonblank
 from cayu.tasks._cancellation import _task_cancellation_terminalization_request
 from cayu.tasks.cancellation import (
     _TASK_CANCELLATION_FENCE_STATUSES,
@@ -74,6 +74,9 @@ class AbandonedTaskRestartRequest(BaseModel):
     """Requeue the exact fenced claim of a worker the caller knows is gone.
 
     ``max_restarts`` applies when the task sets no ``max_restarts`` of its own.
+    When the worker holding this exact claim supplies ``claim_generation``, the
+    store matches that generation and does not refuse a live lease; without it,
+    the original lease must have expired.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -86,6 +89,12 @@ class AbandonedTaskRestartRequest(BaseModel):
     evidence_id: str
     max_restarts: StrictInt = Field(
         default=DEFAULT_MAX_ABANDONED_RESTARTS, ge=0, le=TASK_MAX_RESTARTS_LIMIT
+    )
+    claim_generation: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=MAX_DURABLE_JSON_INTEGER,
+        exclude_if=lambda value: value is None,
     )
 
     @field_validator(
@@ -183,9 +192,9 @@ WORKER_LOSS_FENCE_CODES = frozenset(
 def fenced_by_worker_loss(task: Task) -> bool:
     """Whether ``task``'s cancellation fence was left by worker loss, not asked for.
 
-    While the task is still held, the fence's error is in its ``status_payload``. Once a
-    reconciliation settles it as cancelled, ``status_payload`` holds that reconciliation and
-    the fence's error is the task's ``error``, so the answer stays the same afterwards.
+    While the task is still held, the fence's error is in its ``status_payload``. Once it
+    is settled as cancelled, the fence's error is the task's ``error``, so the answer stays
+    the same afterwards, whoever settled it.
     """
 
     return _worker_loss_left_fence(task.status, task.status_payload, task.error)
@@ -198,11 +207,7 @@ def _worker_loss_left_fence(
 ) -> bool:
     payload = status_payload if type(status_payload) is dict else {}
     error = payload.get("error")
-    if (
-        error is None
-        and status is TaskStatus.CANCELLED
-        and "cancellation_reconciliation" in payload
-    ):
+    if error is None and status is TaskStatus.CANCELLED:
         error = task_error
     code = error.get("code") if type(error) is dict else None
     return type(code) is str and code in WORKER_LOSS_FENCE_CODES
@@ -322,6 +327,10 @@ def _abandoned_restarted_task(
         task.status not in {TaskStatus.CLAIMED, TaskStatus.RUNNING}
         or task.worker_id != request.original_worker_id
         or task.lease_expires_at != request.original_lease_expires_at
+        or (
+            request.claim_generation is not None
+            and task.claim_generation != request.claim_generation
+        )
     ):
         raise TaskClaimLost("The task is no longer held by the abandoned worker claim.")
     if (
@@ -335,7 +344,7 @@ def _abandoned_restarted_task(
         raise TaskTerminalizationConflict(
             "The task's cancellation was requested explicitly, so it must not restart."
         )
-    if request.original_lease_expires_at > now:
+    if request.claim_generation is None and request.original_lease_expires_at > now:
         raise TaskClaimLost("The abandoned worker's lease has not expired yet.")
     if blocked:
         # A limit error permits cancellation based on exit alone. An unknown

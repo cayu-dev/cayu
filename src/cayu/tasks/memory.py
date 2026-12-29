@@ -99,7 +99,6 @@ from cayu.sessions.invocation import SessionInvocationBinding
 from cayu.tasks._active_keys import TaskKeyActive, key_holder, unscoped_active_key
 from cayu.tasks._cancellation import (
     _accepts_cancellation_request,
-    _deferrable_root,
     _expired_dispatched_task_cancellation,
     _reclaim_dispatched_task,
     _reconciled_task_cancellation,
@@ -4909,8 +4908,7 @@ class InMemoryTaskStore(TaskStore):
             updated = _abandoned_restarted_task(
                 task,
                 request,
-                blocked=_deferrable_root(task)
-                and self._task_has_unsettled_local_execution_attempt(task.id),
+                blocked=self._task_has_unsettled_local_execution_attempt(task.id),
                 now=self._ownership_clock(),
             )
             if updated is not task:

@@ -174,10 +174,13 @@ from cayu.tasks.abandoned import (
     FencedTaskMonitor,
     RestartLimitHandler,
     _declaring_worker_actor,
+    _notify_restart_limit,
+    cancelled_at_restart_limit,
     cloud_exit_settlement_enabled,
     reconcile_abandoned_after_from_environment,
     restart_abandoned_from_environment,
 )
+from cayu.tasks.admission import WorkAttemptExecutionClaimLost
 from cayu.tasks.cancellation import (
     TaskCancellationReconciliationEvent,
     TaskCancellationReconciliationEvidence,
@@ -218,7 +221,14 @@ from cayu.tasks.records import (
     TaskStatus,
     copy_task,
 )
-from cayu.tasks.restart import fenced_by_worker_loss, require_application_evidence_id
+from cayu.tasks.restart import (
+    DEFAULT_MAX_ABANDONED_RESTARTS,
+    RESTART_LIMIT_EVIDENCE_PREFIX,
+    AbandonedTaskRestartRequest,
+    TaskRestartLimitReached,
+    fenced_by_worker_loss,
+    require_application_evidence_id,
+)
 from cayu.tasks.retry import (
     TaskRetryAttemptDisposition,
     TaskRetryAttemptReport,
@@ -239,6 +249,7 @@ from cayu.tasks.terminalization import (
     TaskTerminalizationConflict,
     TaskTerminalizationRequest,
     TaskTerminalKind,
+    _LocalExecutionAttemptBlocked,
 )
 from cayu.tasks.until_idle import _take_until_idle_state
 from cayu.tasks.worker_stops import (
@@ -726,8 +737,18 @@ async def run_task_worker(
       wait. Once a renewal fails otherwise or time runs out, it logs it, fences the
       task with a cancellation request (code ``task_worker_lease_authority_lost``)
       and cancels the handler at once, without the grace period (with
-      ``interrupt_on_cancel=False`` it only signals it), then settles the task
-      once the handler has stopped.
+      ``interrupt_on_cancel=False`` it only signals it). Once the handler has
+      stopped, a restartable task returns to ``pending`` through
+      ``TaskStore.restart_abandoned_task`` (counted toward the task's
+      ``max_restarts`` or the worker's ``max_abandoned_restarts`` when
+      configured, 2 by default, with validator ``cayu.task-worker``; this needs
+      no single-worker declaration or ``restart_abandoned=True``). Other tasks,
+      including those explicitly cancelled, at their cap (which record
+      ``restart-limit-reached:`` evidence and call ``on_restart_limit_reached``),
+      or attached to a session, follow cancellation settlement. If a local
+      execution attempt with an unknown effect blocks automatic settlement, the
+      task stays fenced until independent reconciliation. The worker then stops
+      with ``TaskClaimLost``.
     - ``poll_interval_s`` is the bounded dispatch-latency objective when idle.
     - ``minimum_idle_delay_s`` / ``maximum_idle_delay_s`` bound adaptive polling.
     - ``idle_backoff_multiplier`` and ``idle_jitter_ratio`` control empty-claim
@@ -774,9 +795,9 @@ async def run_task_worker(
       is cancelled as before, with evidence that says so. ``None`` for either
       reads ``cayu worker --restart-abandoned`` and
       ``--max-abandoned-restarts`` through their environment variables.
-    - ``on_restart_limit_reached`` is called with each task that declared single
-      worker cancels at its restart cap, once the cancellation is stored; see
-      :func:`cayu.tasks.reconcile_abandoned_tasks`.
+    - ``on_restart_limit_reached`` is called with each task that this worker or
+      a declared single worker cancels at its restart cap, once the cancellation
+      is stored; see :func:`cayu.tasks.reconcile_abandoned_tasks`.
     - ``settle_cloud_worker_exits``: on Cayu Cloud (``CAYU_WORKER_EXITS_URL`` bound) the
       worker also reads Cloud's worker exit record on the fenced-task cadence and
       settles fenced tasks whose worker run Cloud recorded as stopped, restarting
@@ -820,7 +841,11 @@ async def run_task_worker(
       slots; it defaults to one. Handler failures are isolated. Setting ``stop``
       stops new claims and drains active handlers; cancelling this coroutine
       applies the existing cancellation/settlement rules to every active slot.
-      Infrastructure errors stop and drain the group before propagating.
+      Infrastructure errors stop and drain the group before propagating. When
+      several slots fail, ``run_task_worker`` raises an ``ExceptionGroup`` unless
+      every slot failure is a ``TaskClaimLost``, in which case it raises
+      ``TaskClaimLost`` with that group as its cause so ``except TaskClaimLost``
+      catches lease loss regardless of ``concurrency``.
       Losing the task store, once it has answered a claim in this run, is not
       one of them when it fails the worker's own claim-path calls (claim
       preparation, the claim, expired-claim reclamation, the interrupted-
@@ -1685,6 +1710,8 @@ async def run_task_worker(
                             execution_grace_s=execution_grace_s,
                             interrupt_on_cancel=interrupt_on_cancel,
                             event_budget_check=event_budget_check,
+                            max_abandoned_restarts=max_abandoned_restarts,
+                            on_restart_limit_reached=on_restart_limit_reached,
                         )
                 finally:
                     poller.metrics.handler_finished()
@@ -1845,7 +1872,12 @@ async def run_task_worker(
         if len(failures) == 1:
             raise failures[0]
         if failures:
-            raise ExceptionGroup("Task-worker slot failures", failures)
+            slot_failures = ExceptionGroup("Task-worker slot failures", failures)
+            if every_failure_is(slot_failures, (TaskClaimLost,)):
+                raise TaskClaimLost(
+                    f"{len(failures)} task-worker slots lost their task claims."
+                ) from slot_failures
+            raise slot_failures
         return sum(slot.result() for slot in slots)
     finally:
         worker_ended()
@@ -1962,6 +1994,8 @@ async def _handle_with_heartbeat(
     interrupt_on_cancel: bool = True,
     event_budget_check: EventBudgetCheck | None = None,
     kept_run: TaskParkedWait | None = None,
+    max_abandoned_restarts: int = DEFAULT_MAX_ABANDONED_RESTARTS,
+    on_restart_limit_reached: RestartLimitHandler | None = None,
 ) -> None:
     settlement = TaskExecutionSettlement(task_store, app._secret_redactor)
     primary: BaseException | None = None
@@ -1980,6 +2014,8 @@ async def _handle_with_heartbeat(
             interrupt_on_cancel=interrupt_on_cancel,
             event_budget_check=event_budget_check,
             kept_run=kept_run,
+            max_abandoned_restarts=max_abandoned_restarts,
+            on_restart_limit_reached=on_restart_limit_reached,
         )
         await acknowledge_undispatched_continuation(settlement, task, None)
         # This worker owns the settlement it created, so a slow write must not
@@ -2014,6 +2050,8 @@ async def _handle_with_heartbeat_owned(
     interrupt_on_cancel: bool = True,
     event_budget_check: EventBudgetCheck | None = None,
     kept_run: TaskParkedWait | None = None,
+    max_abandoned_restarts: int = DEFAULT_MAX_ABANDONED_RESTARTS,
+    on_restart_limit_reached: RestartLimitHandler | None = None,
 ) -> None:
     # Cancellation keeps the worker's grace even when the event budget below
     # leaves the time limit none.
@@ -2165,6 +2203,8 @@ async def _handle_with_heartbeat_owned(
                     event_deadline=event_deadline,
                     event_dispatch_deadline=event_dispatch_deadline,
                     cancellation_grace_s=cancellation_grace_s,
+                    max_abandoned_restarts=max_abandoned_restarts,
+                    on_restart_limit_reached=on_restart_limit_reached,
                 )
             except _TaskHandedBack:
                 ownership_settled = True
@@ -2697,6 +2737,8 @@ async def _await_task_handler(
     event_deadline: ExecutionDeadline | None,
     event_dispatch_deadline: float | None,
     cancellation_grace_s: float | None = None,
+    max_abandoned_restarts: int = DEFAULT_MAX_ABANDONED_RESTARTS,
+    on_restart_limit_reached: RestartLimitHandler | None = None,
 ) -> _TaskHandlerResult:
     forwarded_handler_cancellation = False
     # The callback may mutate its view. Settlement must remain bound to the
@@ -2887,6 +2929,7 @@ async def _await_task_handler(
             asyncio.create_task(_watch_handler_time_limit(app, task, callback_done, time_limit))
         )
     process_handback = False
+    lease_loss_settled = False
     try:
         if (
             await _process_stop_came_first(task, handler_task, heartbeat_task)
@@ -2964,22 +3007,27 @@ async def _await_task_handler(
                     if cancellation.interrupt_after_s is None
                     else "cancelling its handler",
                 )
+                restart_limit_cancelled: Task | None = None
                 try:
                     if task.retry_series is None:
-                        await _drain_ordinary_task_handler_under_cancellation_fence(
-                            task_store,
-                            task,
-                            worker_id,
-                            handler_task,
-                            heartbeat_task,
-                            stop_heartbeat,
-                            lease_authority=lease_authority,
-                            lease_seconds=lease_seconds,
-                            settlement=settlement,
-                            cancellation_error={"code": "task_worker_lease_authority_lost"},
-                            primary_failure=heartbeat_failure,
-                            cancellation=cancellation,
-                            dispose_delay_or_timeout=dispose_delay_or_timeout,
+                        restart_limit_cancelled = (
+                            await _drain_ordinary_task_handler_under_cancellation_fence(
+                                task_store,
+                                task,
+                                worker_id,
+                                handler_task,
+                                heartbeat_task,
+                                stop_heartbeat,
+                                lease_authority=lease_authority,
+                                lease_seconds=lease_seconds,
+                                settlement=settlement,
+                                cancellation_error={"code": "task_worker_lease_authority_lost"},
+                                primary_failure=heartbeat_failure,
+                                cancellation=cancellation,
+                                dispose_delay_or_timeout=dispose_delay_or_timeout,
+                                restart_after_worker_loss=True,
+                                max_abandoned_restarts=max_abandoned_restarts,
+                            )
                         )
                     else:
                         await _drain_retry_task_handler_under_cancellation_fence(
@@ -2998,6 +3046,12 @@ async def _await_task_handler(
                 finally:
                     if interrupt_handle is not None:
                         interrupt_handle.cancel()
+                if restart_limit_cancelled is not None:
+                    # The handler stopped and the cap cancellation committed; run the
+                    # application callback outside the cancellation shield so stopping the
+                    # worker still interrupts a stalled callback promptly.
+                    lease_loss_settled = True
+                    await _notify_restart_limit(on_restart_limit_reached, restart_limit_cancelled)
                 if task.retry_series is None and await _own_claim_ended_task(
                     task_store, lease_authority, lease_seconds
                 ):
@@ -3157,7 +3211,7 @@ async def _await_task_handler(
             ) from grouped_failure
         raise
     except asyncio.CancelledError as owner_cancellation:
-        if process_handback:
+        if process_handback or lease_loss_settled:
             raise
         # A nested continuation has its own supervisor task, but an enclosing
         # handler interrupt cancels only this owner task. Forward it before the
@@ -4241,8 +4295,14 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
     owner_cancellation: asyncio.CancelledError | None = None,
     cancellation: _TaskCancellationDelivery | None = None,
     dispose_delay_or_timeout: _DisposeDelayOrTimeout | None = None,
-) -> None:
-    """Fence an ordinary task durably until its handler is positively quiescent."""
+    restart_after_worker_loss: bool = False,
+    max_abandoned_restarts: int = DEFAULT_MAX_ABANDONED_RESTARTS,
+) -> Task | None:
+    """Fence an ordinary task durably until its handler is positively quiescent.
+
+    Returns the cancelled task when this worker settled it at its restart cap so the
+    caller can invoke ``on_restart_limit_reached`` outside the cancellation shield.
+    """
 
     heartbeat_task = _heartbeat_during_quiescence(
         task_store,
@@ -4253,8 +4313,10 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
         stop_heartbeat,
         lease_authority=lease_authority,
     )
+    restart_limit_cancelled: Task | None = None
 
     async def cleanup() -> None:
+        nonlocal restart_limit_cancelled
         failures: list[BaseException] = []
         requested: Task | None = None
         try:
@@ -4299,6 +4361,32 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
                     and (limit.cancelled or (delay is not None and limit.expired))
                 ):
                     await dispose_delay_or_timeout(delay, None)
+                elif (
+                    restart_after_worker_loss
+                    and task.restartable
+                    and task.interrupted_handoff_id is None
+                    and (limit is None or not limit.cancelled)
+                ):
+                    (
+                        handled,
+                        restart_limit_cancelled,
+                    ) = await _try_restart_ordinary_task_after_worker_loss(
+                        task_store,
+                        task.id,
+                        worker_id,
+                        claim_generation=lease_authority.claim_generation,
+                        max_restarts=max_abandoned_restarts,
+                        original=task if _deferrable_root(task) else None,
+                        redact=lease_authority.redact,
+                    )
+                    if not handled:
+                        await _settle_ordinary_task_cancellation_after_quiescence(
+                            task_store,
+                            task.id,
+                            worker_id,
+                            claim_generation=lease_authority.claim_generation,
+                            original=task if _deferrable_root(task) else None,
+                        )
                 else:
                     await _settle_ordinary_task_cancellation_after_quiescence(
                         task_store,
@@ -4364,7 +4452,7 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
         )
         if owner_cancellation is None:
             raise delivered_cancellation from exception_cause(delivered_cancellation)
-        return
+        return None
 
     if cleanup_failure is not None:
         _attach_task_worker_secondary_failure(
@@ -4372,6 +4460,7 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
             cleanup_failure,
             label="Task-worker cancellation-fence cleanup failures",
         )
+    return restart_limit_cancelled
 
 
 async def _request_task_cancellation_fence(
@@ -4459,6 +4548,198 @@ async def _request_task_cancellation_fence(
             ):
                 return requested
             await asyncio.sleep(0.05)
+
+
+async def _try_restart_ordinary_task_after_worker_loss(
+    task_store: TaskStore,
+    task_id: str,
+    worker_id: str,
+    *,
+    claim_generation: int,
+    max_restarts: int,
+    original: Task | None = None,
+    redact: Callable[[str], str] | None = None,
+) -> tuple[bool, Task | None]:
+    """Requeue a restartable task after this worker lost its lease and joined its handler.
+
+    Returns ``(handled, restart_limit_cancelled)``: ``handled`` is ``True`` when the task
+    was restarted, cancelled at its restart cap, or is no longer held by this claim's drain,
+    and ``False`` when the caller should fall back to ordinary cancellation settlement.
+    ``restart_limit_cancelled`` is the committed cancelled task when the restart cap was hit.
+    """
+    if type(task_store).restart_abandoned_task is TaskStore.restart_abandoned_task:
+        return False, None
+    for _attempt in range(2):
+        current = await _load_disposition_task(task_store, task_id, original)
+        if (
+            current is None
+            or current.status in _TERMINAL_TASK_STATUSES
+            or not _cancellation_drain_holds(
+                current, worker_id=worker_id, claim_generation=claim_generation
+            )
+        ):
+            return True, None
+        if (
+            (original is not None and not _root_drain_holds(current, original))
+            or current.lease_expires_at is None
+            or not fenced_by_worker_loss(current)
+            or not current.restartable
+            or current.session_id is not None
+            or current.interrupted_handoff_id is not None
+            or current.retry_series is not None
+        ):
+            return False, None
+        terminalization = _task_cancellation_terminalization_request(
+            current, worker_id=worker_id, claim_generation=current.claim_generation
+        )
+        if terminalization is None:
+            return False, None
+        evidence_identity = canonical_durable_json_bytes(
+            {
+                "schema": "cayu.task-worker-quiescence-restart.v1",
+                "task_id": current.id,
+                "worker_id": worker_id,
+                "claim_generation": current.claim_generation,
+                "lease_expires_at": current.lease_expires_at.isoformat(),
+                "cancellation_idempotency_key": terminalization.idempotency_key,
+            },
+            "task_worker_quiescence_restart",
+        )
+        evidence_sha256 = sha256(evidence_identity).hexdigest()
+        request = AbandonedTaskRestartRequest(
+            task_id=current.id,
+            original_worker_id=worker_id,
+            original_lease_expires_at=current.lease_expires_at,
+            claim_generation=(
+                claim_generation if current.claim_generation == claim_generation else None
+            ),
+            validator_id="cayu.task-worker",
+            validator_version="1",
+            evidence_id=f"task-worker-quiescence:{evidence_sha256}",
+            max_restarts=max_restarts,
+        )
+        try:
+            await _retry_ambiguous_recovery(partial(task_store.restart_abandoned_task, request))
+            return True, None
+        except TaskClaimLost:
+            if current.claim_generation != claim_generation:
+                return False, None
+            # Reclaim may have fenced our claim (advancing generation to G+1) while we read it.
+            continue
+        except TaskRestartLimitReached as exc:
+            logged_task_id = current.id if redact is None else redact(current.id)
+            logger.warning(
+                "Task %s was already restarted %d time(s) after worker loss, its limit, "
+                "so it is settled as cancelled.",
+                logged_task_id,
+                exc.restarts,
+            )
+            return await _settle_restart_limit_cancellation_after_quiescence(
+                task_store,
+                task_id,
+                worker_id,
+                claim_generation=claim_generation,
+                max_restarts=exc.max_restarts,
+                original=original,
+            )
+        except (TaskTerminalizationConflict, WorkAttemptExecutionClaimLost, NotImplementedError):
+            return False, None
+    return False, None
+
+
+async def _settle_restart_limit_cancellation_after_quiescence(
+    task_store: TaskStore,
+    task_id: str,
+    worker_id: str,
+    *,
+    claim_generation: int,
+    max_restarts: int,
+    original: Task | None = None,
+) -> tuple[bool, Task | None]:
+    """Cancel a fenced claim that reached its restart cap and return the settled task."""
+
+    for _attempt in range(2):
+        current = await _load_disposition_task(task_store, task_id, original)
+        if (
+            current is None
+            or current.status in _TERMINAL_TASK_STATUSES
+            or not _cancellation_drain_holds(
+                current, worker_id=worker_id, claim_generation=claim_generation
+            )
+        ):
+            return True, None
+        if (
+            (original is not None and not _root_drain_holds(current, original))
+            or current.lease_expires_at is None
+            or not fenced_by_worker_loss(current)
+        ):
+            return False, None
+        terminalization = _task_cancellation_terminalization_request(
+            current, worker_id=worker_id, claim_generation=current.claim_generation
+        )
+        if terminalization is None:
+            return False, None
+        evidence_identity = canonical_durable_json_bytes(
+            {
+                "schema": "cayu.task-worker-quiescence-restart-limit.v1",
+                "task_id": current.id,
+                "worker_id": worker_id,
+                "claim_generation": current.claim_generation,
+                "lease_expires_at": current.lease_expires_at.isoformat(),
+                "cancellation_idempotency_key": terminalization.idempotency_key,
+                "max_restarts": max_restarts,
+            },
+            "task_worker_quiescence_restart_limit",
+        )
+        evidence_sha256 = sha256(evidence_identity).hexdigest()
+        request = _owner_lost_cancellation_request(
+            current,
+            worker_id,
+            cancellation_idempotency_key=terminalization.idempotency_key,
+            reconciliation_idempotency_key=(
+                f"task-worker-quiescence-restart-limit:v1:{evidence_sha256}"
+            ),
+            reconciled_by=ResolutionActor(
+                subject="cayu:task-worker-quiescence",
+                source=ResolutionActorSource.SYSTEM,
+            ),
+            validator_id="cayu.task-worker",
+            validator_version="1",
+            evidence_id=(
+                f"{RESTART_LIMIT_EVIDENCE_PREFIX}{max_restarts}:"
+                f"task-worker-quiescence:{evidence_sha256}"
+            ),
+            evidence_sha256=evidence_sha256,
+            claim_generation=(
+                claim_generation if current.claim_generation == claim_generation else None
+            ),
+        )
+        try:
+            reconcile = (
+                partial(task_store.reconcile_task_cancellation, request)
+                if original is None
+                else partial(task_store._reconcile_task_cancellation, request, observed=original)
+            )
+            result = await _retry_ambiguous_recovery(reconcile)
+        except (TaskClaimLost, TaskTerminalizationConflict) as exc:
+            if isinstance(exc, _LocalExecutionAttemptBlocked):
+                return False, None
+            if current.claim_generation != claim_generation:
+                return False, None
+            # Reclaim may have fenced our claim (advancing generation to G+1) while we read it.
+            continue
+        settled = result.task
+        notify = (
+            settled
+            if (
+                settled.status is TaskStatus.CANCELLED
+                and cancelled_at_restart_limit(settled)
+                and fenced_by_worker_loss(settled)
+            )
+            else None
+        )
+        return True, notify
+    return False, None
 
 
 async def _settle_ordinary_task_cancellation_after_quiescence(
@@ -4596,6 +4877,7 @@ def _owner_lost_cancellation_request(
     outcome: TaskCancellationReconciliationOutcome = (
         TaskCancellationReconciliationOutcome.QUIESCENT
     ),
+    claim_generation: int | None = None,
 ) -> TaskCancellationReconciliationRequest:
     """Build the exact owner-lost reconciliation for a cancellation-fenced task's claim."""
 
@@ -4629,15 +4911,20 @@ def _owner_lost_cancellation_request(
     # Both values are stamped by the task store.  Worker wall time must not
     # decide whether an owner-lost reconciliation is accepted by a differently
     # clocked durable store.
-    quiescence_validated_at = max(
-        cancellation_requested_at,
-        current.lease_expires_at,
+    quiescence_validated_at = (
+        cancellation_requested_at
+        if claim_generation is not None
+        else max(
+            cancellation_requested_at,
+            current.lease_expires_at,
+        )
     )
     return TaskCancellationReconciliationRequest(
         task_id=current.id,
         original_worker_id=worker_id,
         original_handoff_id=current.interrupted_handoff_id,
         original_lease_expires_at=current.lease_expires_at,
+        claim_generation=claim_generation,
         cancellation_requested_at=cancellation_requested_at,
         cancellation_idempotency_key=cancellation_idempotency_key,
         reconciliation_idempotency_key=reconciliation_idempotency_key,

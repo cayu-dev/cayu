@@ -1863,15 +1863,17 @@ class TaskStore(ABC):
         """Atomically requeue a restartable task fenced after its worker was lost.
 
         Require the exact fenced claim the request names, an expired lease by
-        the store's clock, an ordinary task without a session, created with
-        ``restartable=True``, a fence that worker loss left rather than an
-        explicit cancellation request, and fewer restarts after worker loss than
-        its cap (the task's ``max_restarts``, else the request's). Past the cap,
-        raise ``TaskRestartLimitReached`` and change nothing. When
-        ``restart_history`` already holds this request's evidence for the same
-        claim, return the task unchanged. Otherwise return the
-        task to ``pending`` with ``restart_count`` one higher and a restart
-        record appended to ``restart_history``, preserving identity and input.
+        the store's clock (unless the worker holding that exact claim supplies
+        its ``claim_generation``, which must then match the stored claim), an
+        ordinary task without a session, created with ``restartable=True``, a
+        fence that worker loss left rather than an explicit cancellation
+        request, and fewer restarts after worker loss than its cap (the task's
+        ``max_restarts``, else the request's). Past the cap, raise
+        ``TaskRestartLimitReached`` and change nothing. When ``restart_history``
+        already holds this request's evidence for the same claim, return the
+        task unchanged. Otherwise return the task to ``pending`` with
+        ``restart_count`` one higher and a restart record appended to
+        ``restart_history``, preserving identity and input.
         """
         raise NotImplementedError(
             "This task store does not support restarting tasks after worker loss."
