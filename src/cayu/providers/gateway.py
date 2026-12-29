@@ -90,8 +90,10 @@ _GATEWAY_STATE_TARGET = "cayu-gateway"
 _IDEMPOTENCY_KEY_DOMAIN = b"cayu.gateway-idempotency-key.v1\x00"
 _IDEMPOTENCY_KEY_PREFIX = "cayu-"
 # Gateway error codes that prove the request was not admitted or ran nothing, so a
-# retry is safe even without an Idempotency-Key. Every other Gateway code is final.
-_RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "upstream_overloaded"})
+# retry is safe even without an Idempotency-Key. ``upstream_overloaded`` is excluded:
+# the supplier may have declined on its stream before output (left unpriced), so it is
+# retried only on keyed requests when the Gateway's verdict says to.
+_RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "capacity_exhausted"})
 # The codes the Gateway documents as nothing having run or been sent, among those it calls
 # retryable. ``upstream_overloaded`` is not one: the supplier may have declined on its stream,
 # which is left unpriced. ``rate_limited`` is documented only as a request rate limit.

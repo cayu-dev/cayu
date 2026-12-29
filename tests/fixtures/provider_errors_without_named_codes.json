@@ -105,7 +105,7 @@
     "gateway: text error, HTTP 403": ["ChatCompletionsAPIError", 403, 7.0, false, null, "policy_disallowed", null, 1, 8],
     "gateway: text error, HTTP 429": ["ChatCompletionsAPIError", 429, 7.0, false, null, "retry_scheduled", null, 2, 9],
     "gateway: text error, HTTP 503": ["ChatCompletionsAPIError", 503, 7.0, false, null, "retry_scheduled", null, 2, 9],
-    "gateway: upstream_overloaded": ["ChatCompletionsAPIError", 503, null, true, true, "retry_scheduled", "upstream_overloaded", 2, 15],
+    "gateway: upstream_overloaded": ["ChatCompletionsAPIError", 503, null, false, false, "explicit_nonretryable", "upstream_overloaded", 1, 7],
     "responses, not streaming: HTTP 400": ["OpenAIAPIError", 400, 7.0, false, false, "explicit_nonretryable", "upstream_error", 1, 11],
     "responses, not streaming: HTTP 401": ["OpenAIAPIError", 401, 7.0, false, false, "explicit_nonretryable", "upstream_error", 1, 11],
     "responses, not streaming: HTTP 402": ["OpenAIAPIError", 402, 7.0, false, false, "explicit_nonretryable", "upstream_error", 1, 11],

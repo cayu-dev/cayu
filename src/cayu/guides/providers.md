@@ -601,7 +601,7 @@ is retried when the Gateway says so, with an `x-should-retry: true` header or
 `admission_stale` (the request's plan went out of date before admission, so nothing
 ran) is retried with the same key. An error with neither signal stays retryable when
 its code says nothing was admitted or ran (`rate_limited`, `gateway_unavailable`,
-`upstream_overloaded`), and a keyed request also stays retryable when no Gateway
+`capacity_exhausted`), and a keyed request also stays retryable when no Gateway
 answer arrived (a timeout, a dropped connection, a proxy error). Every other Gateway
 code is final. Retries stay within the run's `RetryPolicy` attempts and backoff, and
 no failure is retried once the response has started, which its first stream event does,
@@ -611,7 +611,9 @@ Gateway code after events that only open a response and carry no output (a role,
 Gateway already completed returns its stored response, or fails with
 `response_unavailable` rather than running it again. A request sent without a step
 (a direct `provider.stream(...)` call) carries no key, and then only those three
-codes are retryable, never when the Gateway says not to retry.
+codes are retryable, never when the Gateway says not to retry; `upstream_overloaded`
+is retried only on keyed requests under the Gateway's verdict, because a supplier
+stream decline before output may be left unpriced.
 
 `outcome_unknown` says the Gateway lost the model's answer, which a replay can't bring
 back. When none of the answer was passed on, the step's next attempt sends the same key

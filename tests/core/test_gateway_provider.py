@@ -286,6 +286,8 @@ ADMISSION_STALE = gateway_error("admission_stale", 409, retryable=True, should_r
         ADMISSION_STALE,
         gateway_error("admission_stale", 409, should_retry="true"),
         gateway_error("capacity_exhausted", 503, retryable=True),
+        gateway_error("capacity_exhausted", 503),
+        gateway_error("upstream_overloaded", 503, retryable=True),
     ],
     ids=[
         "gateway_unavailable",
@@ -296,6 +298,8 @@ ADMISSION_STALE = gateway_error("admission_stale", 409, retryable=True, should_r
         "admission_stale",
         "should_retry_header_only",
         "retryable_body_only",
+        "capacity_exhausted_no_verdict",
+        "upstream_overloaded_with_verdict",
     ],
 )
 async def test_gateway_retries_a_safe_failure_as_a_replay_of_the_same_key(tmp_path, first):
@@ -319,8 +323,18 @@ async def test_gateway_retries_a_safe_failure_as_a_replay_of_the_same_key(tmp_pa
         ),
         # A Gateway that gives neither verdict keeps today's code rule: final.
         gateway_error("admission_stale", 409),
+        gateway_error("upstream_overloaded", 503),
+        gateway_error("upstream_overloaded", 503, retryable=False),
     ],
-    ids=["code_retryable", "header_no", "body_no", "proxy_502", "no_verdict"],
+    ids=[
+        "code_retryable",
+        "header_no",
+        "body_no",
+        "proxy_502",
+        "no_verdict",
+        "upstream_overloaded_no_verdict",
+        "upstream_overloaded_body_no",
+    ],
 )
 async def test_gateway_verdict_against_retrying_is_final(tmp_path, first):
     calls, events = await run_failing_then_ok(tmp_path, first)
@@ -397,6 +411,67 @@ async def test_unkeyed_request_retries_only_gateway_codes_that_admitted_nothing(
     assert events[-1].payload["retryable"] is False
     events = await stream_once(gateway_error("rate_limited", 429, should_retry="false"))
     assert events[-1].payload["retryable"] is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "where,code,status,retryable,should_retry,expected",
+    [
+        # Supplier overload may be an unpriced stream decline, so never retry unkeyed.
+        ("http", "upstream_overloaded", 503, None, None, False),
+        ("http", "upstream_overloaded", 503, True, None, False),
+        ("http", "upstream_overloaded", 503, True, "true", False),
+        ("http", "upstream_overloaded", 503, False, None, False),
+        ("stream", "upstream_overloaded", 503, None, None, False),
+        ("stream", "upstream_overloaded", 503, True, None, False),
+        ("stream", "upstream_overloaded", 503, False, None, False),
+        # Admission stale requires keyed replay under the same Idempotency-Key.
+        ("http", "admission_stale", 409, True, "true", False),
+        ("stream", "admission_stale", 409, True, None, False),
+        # Codes proven to fail before dispatch stay retryable unkeyed unless refused.
+        ("http", "rate_limited", 429, None, None, True),
+        ("http", "rate_limited", 429, True, "true", True),
+        ("http", "rate_limited", 429, False, None, False),
+        ("http", "rate_limited", 429, None, "false", False),
+        ("stream", "rate_limited", 429, None, None, True),
+        ("stream", "rate_limited", 429, True, None, True),
+        ("stream", "rate_limited", 429, False, None, False),
+        ("http", "gateway_unavailable", 503, None, None, True),
+        ("http", "gateway_unavailable", 503, True, "true", True),
+        ("http", "gateway_unavailable", 503, False, None, False),
+        ("http", "gateway_unavailable", 503, None, "false", False),
+        ("stream", "gateway_unavailable", 503, None, None, True),
+        ("stream", "gateway_unavailable", 503, True, None, True),
+        ("stream", "gateway_unavailable", 503, False, None, False),
+        ("http", "capacity_exhausted", 503, None, None, True),
+        ("http", "capacity_exhausted", 503, True, "true", True),
+        ("http", "capacity_exhausted", 503, False, None, False),
+        ("http", "capacity_exhausted", 503, None, "false", False),
+        ("stream", "capacity_exhausted", 503, None, None, True),
+        ("stream", "capacity_exhausted", 503, True, None, True),
+        ("stream", "capacity_exhausted", 503, False, None, False),
+    ],
+)
+async def test_unkeyed_gateway_retryability_excludes_upstream_overloaded(
+    where, code, status, retryable, should_retry, expected
+):
+    if where == "http":
+        handler = gateway_error(code, status, retryable=retryable, should_retry=should_retry)
+    else:
+        error: dict[str, object] = {
+            "code": code,
+            "message": "Gateway error.",
+            "request_id": "req_example",
+        }
+        if retryable is not None:
+            error["retryable"] = retryable
+
+        def handler(request):
+            return response(wire({"error": error}), content_type="text/event-stream")
+
+    events = await stream_once(handler)
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["retryable"] is expected
 
 
 @pytest.mark.anyio

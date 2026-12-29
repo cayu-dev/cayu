@@ -557,6 +557,8 @@ async def test_explicit_free_prices_and_absent_cache_prices_remain_distinct():
         (503, "gateway_unavailable", None, None, True),
         (503, "gateway_unavailable", None, "false", False),
         (503, "capacity_exhausted", True, None, True),
+        (503, "capacity_exhausted", None, None, True),
+        (503, "upstream_overloaded", None, None, False),
         (503, None, None, "false", False),
     ],
 )

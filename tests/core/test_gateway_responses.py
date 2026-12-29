@@ -205,12 +205,14 @@ async def resume(app, session_id="session"):
         # The Gateway's verdict is obeyed, whatever the code.
         ("admission_stale", True, 2),
         ("made_up_code", True, 2),
+        ("upstream_overloaded", True, 2),
         ("upstream_overloaded", False, 1),
         ("made_up_code", False, 1),
         # Without one the code decides: only a code that says nothing ran is sent again.
         ("rate_limited", None, 2),
         ("gateway_unavailable", None, 2),
-        ("upstream_overloaded", None, 2),
+        ("capacity_exhausted", None, 2),
+        ("upstream_overloaded", None, 1),
         ("admission_stale", None, 1),
         ("outcome_unknown", None, 1),
         ("response_unavailable", None, 1),
@@ -232,6 +234,46 @@ async def test_a_failure_is_sent_again_as_often_and_with_the_same_key(
     assert len({post.content for post in gateway.posts}) == 1
     end = EventType.SESSION_COMPLETED if posts == 2 else EventType.SESSION_FAILED
     assert events[-1].type is end
+
+
+@pytest.mark.anyio
+@both_apis
+@pytest.mark.parametrize("where", ["http", "stream", "failed"])
+@pytest.mark.parametrize(
+    "code,status,retryable,expected",
+    [
+        ("upstream_overloaded", 503, None, False),
+        ("upstream_overloaded", 503, True, False),
+        ("upstream_overloaded", 503, False, False),
+        ("admission_stale", 409, True, False),
+        ("rate_limited", 429, None, True),
+        ("rate_limited", 429, True, True),
+        ("rate_limited", 429, False, False),
+        ("gateway_unavailable", 503, None, True),
+        ("gateway_unavailable", 503, True, True),
+        ("gateway_unavailable", 503, False, False),
+        ("capacity_exhausted", 503, None, True),
+        ("capacity_exhausted", 503, True, True),
+        ("capacity_exhausted", 503, False, False),
+    ],
+)
+async def test_unkeyed_stream_never_retries_upstream_overloaded_on_either_api(
+    api, where, code, status, retryable, expected
+):
+    def reply(api_name):
+        if where == "http":
+            error = {"code": code, "message": "Gateway error."}
+            if retryable is not None:
+                error["retryable"] = retryable
+            headers = {} if retryable is None else {"x-should-retry": str(retryable).lower()}
+            return httpx.Response(status, json={"error": error}, headers=headers)
+        return failure(api_name, where, code, retryable=retryable)
+
+    gateway = Gateway(api, reply)
+    events = await gateway.stream()
+    assert gateway.keys == [None]
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["retryable"] is expected
 
 
 @pytest.mark.anyio
