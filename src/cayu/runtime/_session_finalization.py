@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial, wraps
-from typing import Any, NoReturn, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, ParamSpec, TypeVar
 from uuid import uuid4
 
 from pydantic import (
@@ -150,6 +150,7 @@ from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._foreground_child_stop import checkpoint_with_round_of_accepted_gate
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
+from cayu.runtime._held_tool_call_stop import taken_calls
 from cayu.runtime._interaction_transcript_range import interaction_transcript_range
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
@@ -374,6 +375,9 @@ from cayu.vaults.redaction import SecretRedactor
 from cayu.workspaces.observation_recovery import (
     retain_workspace_observation_pending_cancellation_requests,
 )
+
+if TYPE_CHECKING:
+    from cayu.runtime._held_tool_calls import HeldToolCalls
 
 _INTERACTION_TRANSITION_REPLAY_MAX_ATTEMPTS = 3
 
@@ -1406,6 +1410,7 @@ class SessionFinalization:
         terminal_finalization: TerminalEvidenceFinalization,
         terminal_event_publication: TerminalEventPublication,
         tool_terminal_publisher: ToolTerminalPublisher,
+        held_calls: HeldToolCalls,
         foreground_gate_policy_owner: ForegroundGatePolicyOwner,
         background_interruption_coordinator: BackgroundInterruptionCoordinator,
         deferred_input: DeferredInteractionInput,
@@ -1428,6 +1433,7 @@ class SessionFinalization:
         self._terminal_finalization = terminal_finalization
         self._terminal_event_publication = terminal_event_publication
         self._tool_terminal_publisher = tool_terminal_publisher
+        self._held_calls = held_calls
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
         self._background_interruption_coordinator = background_interruption_coordinator
         self._deferred_input = deferred_input
@@ -5146,6 +5152,12 @@ class SessionFinalization:
                 lambda: self.session_store.load_checkpoint(session.id),
                 operation_name="Live interruption terminal-decision read",
             )
+            if taken_calls(decision_checkpoint):
+                # Whoever stopped this run may be lost since.
+                await finalization.await_operation(
+                    lambda: self._held_calls.withdraw_taken(session.id),
+                    operation_name="Live interruption held-call withdrawal",
+                )
             terminal_decision = invocation_terminal_decision_from_checkpoint(decision_checkpoint)
             if (
                 terminal_decision is None
@@ -5676,6 +5688,9 @@ class SessionFinalization:
         retained_repair_payload: dict[str, Any] | None = None
         if not terminal_repair:
             checkpoint = await self.session_store.load_checkpoint(request.session.id)
+            if taken_calls(checkpoint):
+                # Whoever stopped this run may be lost since.
+                await self._held_calls.withdraw_taken(request.session.id)
             marker = (
                 None
                 if checkpoint is None

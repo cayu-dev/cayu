@@ -10,6 +10,7 @@ from cayu.runtime._durable_subagents import (
     DURABLE_SUBAGENT_SUBMISSION_SEEDS_CHECKPOINT_KEY,
     DURABLE_SUBAGENT_SUBMISSIONS_CHECKPOINT_KEY,
 )
+from cayu.runtime._held_tool_call_stop import TAKEN_CHECKPOINT_KEY, WAITING_CHECKPOINT_KEY
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -110,6 +111,8 @@ def _replace_checkpoint_preserving_runtime_state(
             # An agent session's shared allocations, which its subagents and a
             # resumed run in another process change while this run works.
             (SHARED_ALLOCATIONS_CHECKPOINT_KEY, "shared_environment_allocations"),
+            (TAKEN_CHECKPOINT_KEY, "held_tool_calls_taken"),
+            (WAITING_CHECKPOINT_KEY, "held_tool_calls_waiting"),
         ):
             updated.pop(key, None)
             if current is not None and key in current:

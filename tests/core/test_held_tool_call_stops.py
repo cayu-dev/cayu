@@ -122,12 +122,21 @@ async def _processes(case, round_: str):
         tools.append(SleepUntilTool())
     app, _ = make_app([calls(*ROUNDS[round_]), say()], tools, store=store, policy=policy, **agent)
     other, _ = make_app([say(), say()], tools, store=other_store, policy=policy, **agent)
+
+    apps = [app, other]
+
+    def another(*steps):
+        apps.append(make_app(list(steps), tools, store=other_store, policy=policy, **agent)[0])
+        return apps[-1]
+
     try:
-        yield SimpleNamespace(app=app, other=other, mail=mail, slow=slow, clock=clock)
+        yield SimpleNamespace(
+            app=app, other=other, another=another, mail=mail, slow=slow, clock=clock
+        )
     finally:
         slow.go.set()
-        await app.aclose()
-        await other.aclose()
+        for each in apps:
+            await each.aclose()
         await _close_store(other_store)
         if other_store is not store:
             await _close_store(store)

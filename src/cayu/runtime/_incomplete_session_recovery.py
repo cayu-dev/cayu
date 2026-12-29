@@ -136,7 +136,7 @@ from cayu.runtime._execution_profile_continuation import ExecutionProfileContinu
 from cayu.runtime._failure_ownership import live_failure_owner, recovering_now
 from cayu.runtime._foreground_child_stop import round_outlived_interaction
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
-from cayu.runtime._held_tool_call_stop import TakenRounds
+from cayu.runtime._held_tool_call_stop import TakenRounds, taken_calls
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
@@ -556,6 +556,7 @@ class _OrphanedDisposition:
 if TYPE_CHECKING:
     from cayu._application_environment_maintenance import SessionEnvironments
     from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
+    from cayu.runtime._held_tool_calls import HeldToolCalls
 
 
 def _recovered_wake_payload(wake: PendingSessionWake) -> dict[str, Any]:
@@ -854,6 +855,7 @@ class IncompleteSessionRecovery:
         session_tasks: SessionTaskLifecycle,
         environment_lifecycle: EnvironmentLifecycle,
         event_writer: RuntimeEventWriter,
+        held_calls: HeldToolCalls,
         execution_profile_continuation: ExecutionProfileContinuation,
         loop_policies: tuple[LoopPolicy, ...],
         model_completion_recovery: ModelCompletionRecovery,
@@ -884,6 +886,7 @@ class IncompleteSessionRecovery:
         unregistered_fork_refusal: Callable[[Session], str | None] | None = None,
     ) -> None:
         self._unregistered_fork_refusal = unregistered_fork_refusal
+        self._held_calls = held_calls
         self._clock = clock
         self._deferred_input = deferred_input
         self._effective_retry_policy = effective_retry_policy
@@ -1919,6 +1922,9 @@ class IncompleteSessionRecovery:
             session, read_only=read_only_environment
         ):
             source_checkpoint = await self._session_store.load_checkpoint(session.id)
+            if taken_calls(source_checkpoint):
+                await admit_once()
+                await self._held_calls.withdraw_taken(session.id)
             source_failure = invocation_terminal_decision_from_checkpoint(source_checkpoint) or (
                 settled_invocation_terminal_decision_from_checkpoint(source_checkpoint)
             )
@@ -6724,7 +6730,10 @@ class IncompleteSessionRecovery:
             )
             return retain_abandoned_unreplayable_tool_round(copied, durable_round)
 
-        await self._session_store.transform_checkpoint(session.id, archive)
+        taken = TakenRounds(self._session_store, session.id)
+        await taken.look()
+        await self._session_store.transform_checkpoint(session.id, taken.of(archive))
+        await taken.withdraw(self._held_calls)
 
     @staticmethod
     def _abandoned_round_result(
@@ -6995,7 +7004,8 @@ class IncompleteSessionRecovery:
                     continue
                 return
 
-        taken = TakenRounds()
+        taken = TakenRounds(self._session_store, session.id)
+        await taken.look()
         if checkpoint_transform is not None:
             checkpoint_transform = taken.of(checkpoint_transform)
         if store_time_checkpoint_transform is not None:
@@ -7016,7 +7026,7 @@ class IncompleteSessionRecovery:
                 steps=(("release_uncommitted_abandonment", release_uncommitted_abandonment),),
             )
             raise
-        await taken.withdraw(self._session_store)
+        await taken.withdraw(self._held_calls)
         return failed
 
     @staticmethod
@@ -8297,6 +8307,8 @@ class IncompleteSessionRecovery:
             ):
                 raise refusal
             require_review(request, session, checkpoint, accepted_request=True)
+            if taken_calls(checkpoint):
+                await self._held_calls.withdraw_taken(session.id)
             return await self._publish_stranded_approval_denial(session, denial)
         if session.status is not SessionStatus.INTERRUPTED or session.environment_name is not None:
             raise refusal
@@ -8443,16 +8455,19 @@ class IncompleteSessionRecovery:
 
         from cayu.sessions._abandonment_checkpoint import abandonment_checkpoint_publication
 
+        taken = TakenRounds(self._session_store, session.id)
+        await taken.look()
         try:
             with abandonment_checkpoint_publication():
                 session = await self._session_store.transition_status_and_checkpoint(
                     session.id,
                     from_statuses={SessionStatus.INTERRUPTED},
                     to_status=SessionStatus.FAILED,
-                    checkpoint_transform=end_with_denial,
+                    checkpoint_transform=taken.of(end_with_denial),
                 )
         except (RuntimeError, SessionStatusConflict) as conflict:
             raise refusal from conflict
+        await taken.withdraw(self._held_calls)
         return await self._publish_stranded_approval_denial(session, denial)
 
     async def _publish_stranded_approval_denial(

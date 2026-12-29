@@ -1711,6 +1711,7 @@ class CayuApp(
         )
 
         self._session_finalization = SessionFinalization(
+            held_calls=self._tool_invocation.held_calls,
             session_store=self._runtime_session_store,
             task_store=self.task_store,
             event_writer=self._event_writer,
@@ -1948,6 +1949,7 @@ class CayuApp(
         )
 
         self._session_interruption = SessionInterruption(
+            held_calls=self._tool_invocation.held_calls,
             session_store=self._runtime_session_store,
             event_writer=self._event_writer,
             environment_lifecycle=self._environment_lifecycle,
@@ -2049,6 +2051,7 @@ class CayuApp(
         )
 
         self._incomplete_recovery = IncompleteSessionRecovery(
+            held_calls=self._tool_invocation.held_calls,
             run_limit_controller=self._run_limit_controller,
             structured_output_checks=self._structured_output_checks,
             unregistered_fork_refusal=self._agent_registry.unregistered_fork_refusal,
@@ -2149,6 +2152,7 @@ class CayuApp(
             terminal_evidence=self._terminal_evidence,
         )
         self._session_abandonment = SessionAbandonment(
+            held_calls=self._tool_invocation.held_calls,
             session_store=self._runtime_session_store,
             task_store=self.task_store,
             session_recovery=self._session_recovery,

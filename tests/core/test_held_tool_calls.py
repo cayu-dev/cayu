@@ -72,6 +72,7 @@ from cayu.storage.postgres import PostgresSessionStore
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools import PlannedToolRun, TaintAwareToolPolicy, ToolPlace, ToolPolicy
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
+from cayu.tools.outcomes import HELD_TOOL_CALL_KEY
 from cayu.tools.policy import ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
 from cayu.tools.subagents import SubagentSpec, SubagentTool
 from cayu.tools.user_input import UserInputTool
@@ -494,11 +495,12 @@ def test_a_proposal_deleted_meanwhile_is_not_made_again(monkeypatch) -> None:
         await turn(app)
         [result] = await results(app)
         assert "was deleted" in result.content and await proposals(app) == []
+        deleted = result.structured["metadata"][HELD_TOOL_CALL_KEY]
 
         monkeypatch.setattr(_held_tool_calls, "run_tool_call_once", ask)
         await turn(app)
         [name] = await proposals(app)
-        assert name.endswith("-n12")  # The deleted one's number isn't used again.
+        assert name != deleted  # The deleted one's ID isn't used again.
 
     asyncio.run(scenario())
 

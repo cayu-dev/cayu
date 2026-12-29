@@ -20,6 +20,7 @@ from typing import Any
 from cayu._runtime_notes import runtime_note_of
 from cayu._validation import copy_durable_record
 from cayu.messages import Message, ToolResultPart
+from cayu.runtime._held_tool_call_stop import waiting_calls, without_waiting
 from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 from cayu.tools.outcomes import (
@@ -48,9 +49,13 @@ async def remember_told(
     is_open = told.metadata.get(HELD_TOOL_CALL_STATUS_KEY) in _STILL_OPEN
 
     def remember(_: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+        # Its round has its answer now.
+        recorded = proposal_id in waiting_calls(checkpoint)
+        if recorded:
+            checkpoint = without_waiting(checkpoint or {}, {proposal_id})
         untold = _untold(checkpoint)
         if (proposal_id in untold) is is_open:
-            return None
+            return checkpoint if recorded else None
         if is_open:
             untold[proposal_id] = tool_name
         else:

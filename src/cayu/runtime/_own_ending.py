@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from cayu.events import Event, EventType
 from cayu.runtime._abandoned_session_recovery import ORPHAN_RECONCILED_FIELD
+from cayu.runtime._held_tool_call_stop import TAKEN_CHECKPOINT_KEY, TakenRounds
 from cayu.runtime._session_abandonment import (
     abandoned_session_from_checkpoint,
     abandoned_session_record,
@@ -127,13 +128,22 @@ async def ended_by_itself(
 async def close_for_next(
     app: CayuApp, session: Session, last_event_sequence: int, next_session_id: str
 ) -> bool:
-    """Close ``session`` for good in favour of the next one, unless it moved since it was read."""
+    """Close ``session`` for good in favour of the next one, unless it moved since it was read.
 
-    return await app.session_store.close_ended_session(
-        session.id,
-        position=SessionPosition.of(session, last_event_sequence),
-        record=superseded_record(app, next_session_id),
+    Nobody is asked any more for a held call of a round it kept, before the next one starts.
+    """
+
+    store = app.session_store
+    record = superseded_record(app, next_session_id)
+    if unasked := await TakenRounds(store, session.id).look():
+        record[TAKEN_CHECKPOINT_KEY] = unasked
+    closed = await store.close_ended_session(
+        session.id, position=SessionPosition.of(session, last_event_sequence), record=record
     )
+    if closed:
+        # Also when it was closed before, by a process that may have been lost right then.
+        await app._tool_invocation.held_calls.withdraw_taken(session.id)
+    return closed
 
 
 def superseded_record(app: CayuApp, next_session_id: str | None = None) -> dict[str, Any]:

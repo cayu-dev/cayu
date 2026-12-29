@@ -54,6 +54,10 @@ from cayu.runtime._held_tool_call_outcomes import remember_told, tell_outcomes
 from cayu.runtime._held_tool_call_stop import (
     HELD_IN_KEY,
     REPLACES_KEY,
+    forget_taken,
+    record_waiting,
+    taken_calls,
+    was_asked,
     withdraw,
     withdrawn,
 )
@@ -63,6 +67,7 @@ from cayu.runtime._tool_execution import (
     APPROVED_ARGUMENTS_NOTICE,
     APPROVED_ARGUMENTS_TERMINAL_FIELD,
 )
+from cayu.sessions._invocation_scope import _deactivate_session_run_fence
 from cayu.sessions._pending_approval_reader import (
     approval_resolution_intent_from_checkpoint,
     pending_approval_from_checkpoint,
@@ -77,7 +82,7 @@ from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.fork_overlays import session_metadata_in_fork_lineage
 from cayu.sessions.idempotent_runs import RunOnceMismatch, RunOnceSessionDeleted
 from cayu.sessions.invocation import InvocationOriginClaim, InvocationOriginTrust
-from cayu.sessions.records import SessionStatus
+from cayu.sessions.records import SessionStatus, SessionStatusConflict
 from cayu.sessions.recovery import SessionExecutionInProgress
 from cayu.tools.base import _HELD_DENIAL_SOURCE, tool_pauses_session
 from cayu.tools.outcomes import (
@@ -103,6 +108,7 @@ _MARKS = frozenset({HELD_TOOL_CALL_KEY, HELD_TOOL_CALL_STATUS_KEY, _REFUSED_KEY,
 _CLOSER = ResolutionActor(subject="cayu:held-tool-call", source=ResolutionActorSource.SYSTEM)
 _REPLACED = "The conversation made this call again, and a later request replaces this one: "
 _LAPSED = "the time to answer it was over."
+_TAKEN = "The conversation that made this call was stopped or closed as a person was to be asked."
 _BROKE_OFF = "it broke off before a person was asked."
 _CHANGED_NOT_RUN = (
     "A person changed this call's arguments before approving it, and it didn't run with "
@@ -365,6 +371,10 @@ async def _read_standing(app: CayuApp, session_id: str) -> HeldCall | None:
         return _reads(HeldCallStanding.APPROVED, outcome, ToolCallProposalStatus.UNSETTLED)
 
 
+# One that is still being created belongs to a round that is over, so it won't ask anybody.
+_NOT_JOINED = frozenset({HeldCallStanding.SETTLED, HeldCallStanding.COMING})
+
+
 def _why_replaced(call: HeldCall) -> str | None:
     """Why nobody here can approve the proposal any more, though it could still run elsewhere."""
 
@@ -406,12 +416,17 @@ class HeldToolCalls:
         """The denial a round stores for a call its policy holds, naming the proposal.
 
         With a session store that can't number it, the call asks for an approval as usual.
+
+        The round's place in the transcript numbers a new proposal. A later round has a later
+        place, so no ID is planned twice, also when its proposal was never created. Whoever
+        still withdraws the calls of a round that is over, from what it read long ago, then
+        can't withdraw a call of this one.
         """
 
         row = _row(session, registered_agent, tool_call)
         try:
             last = await row.last(self._app)
-            deleted = await self._app.session_store.last_retired_session_number(row.prefix)
+            place = await self._app.session_store.load_transcript_cursor(session.id)
         except NotImplementedError:
             return decided.model_copy(update={"decision": ToolPolicyDecision.REQUIRE_APPROVAL})
         metadata: dict[str, Any] = {}
@@ -419,8 +434,8 @@ class HeldToolCalls:
         call = None if last is None else await read_held_call(self._app, last.id)
         if last is not None and call is not None and _why_replaced(call) is not None:
             metadata[REPLACES_KEY] = last.id
-        if call is None or call.standing is HeldCallStanding.SETTLED or metadata:
-            number = max(number, deleted or 0) + 1
+        if call is None or call.standing in _NOT_JOINED or metadata:
+            number = max(number, place) + 1
         metadata[HELD_TOOL_CALL_KEY] = row.session_id(number)
         return ToolPolicyResult(
             decision=ToolPolicyDecision.DENY,
@@ -583,6 +598,60 @@ class HeldToolCalls:
                 ended[session_id] = told
         return ended
 
+    async def withdraw_taken(self, conversation_id: str) -> bool:
+        """Ask nobody any more for the calls that a stop or a close took with their round.
+
+        False if one just came to wait and its worker is still ending its run. That worker then
+        withdraws it, and it stays on record in case the worker is lost.
+        """
+
+        store = self._app.session_store
+        taken = taken_calls(await store.load_checkpoint(conversation_id))
+        done = {each for each in taken if await self._withdraw_taken(each)}
+        if done:
+            await forget_taken(store, conversation_id, done)
+        return len(done) == len(taken)
+
+    async def before_turn(
+        self, conversation_id: str, checkpoint: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """The conversation's checkpoint, once nobody can approve a call of a round it lost.
+
+        No turn starts before that: a sweep finds the calls of an interrupted or closed
+        conversation, but not of one that a turn completed. That takes as long as the worker
+        needs to end the proposal's run. A lost worker is waited for only until the store can
+        say that it is lost, so for its execution lease at most.
+        """
+
+        store = self._app.session_store
+        if not taken_calls(checkpoint):
+            return checkpoint
+        if not await self.withdraw_taken(conversation_id):
+            for each in taken_calls(await store.load_checkpoint(conversation_id)):
+                if (proposal := await store.load(each)) is not None:
+                    await self._app._reconcile_orphaned_session(proposal)
+            if not await self.withdraw_taken(conversation_id):
+                raise SessionStatusConflict(
+                    "A tool call of this session was about to wait for a person's approval when "
+                    "the session was stopped, and it can't be withdrawn yet. Nothing was "
+                    "started; try again in a moment."
+                )
+        return await store.load_checkpoint(conversation_id)
+
+    async def _withdraw_taken(self, session_id: str) -> bool:
+        """Whether nobody can approve the call from here on. An answer it already has counts."""
+
+        store = self._app.session_store
+        await withdraw(store, session_id)
+        if not await was_asked(store, session_id):
+            return True
+        call = await read_held_call(self._app, session_id)
+        if call is not None and call.standing is HeldCallStanding.WAITS:
+            with suppress(RunOnceSessionDeleted):
+                await _close(self._app, session_id, _TAKEN, closed_by=_CLOSER)
+            call = await read_held_call(self._app, session_id)
+        return call is None or call.standing is not HeldCallStanding.WAITS
+
     async def _reads_of(self, session: Session) -> Callable[[Mapping[str, str]], bool]:
         binding = session.invocation.resource_access
         if binding is None:
@@ -607,6 +676,51 @@ class HeldToolCalls:
             task.exception()
 
     async def _propose(
+        self,
+        session: Session,
+        agent_name: str,
+        tool_call: ToolCallRequest,
+        session_id: str,
+        *,
+        replaces: str | None,
+        taint_labels: Iterable[str],
+        budget_limits: tuple[BudgetLimit, ...],
+    ) -> ToolPolicyResult:
+        try:
+            return await self._create(
+                session,
+                agent_name,
+                tool_call,
+                session_id,
+                replaces=replaces,
+                taint_labels=taint_labels,
+                budget_limits=budget_limits,
+            )
+        finally:
+            # Its run has let go now, also when an error came after the approval was stored.
+            await self._agree(session.id, session_id)
+            if replaces is not None:
+                await self._agree(session.id, replaces)
+
+    async def _agree(self, conversation_id: str, session_id: str) -> None:
+        """Agree with the conversation on a call that came to wait: it does, or it's withdrawn.
+
+        A call that a person decided meanwhile is neither.
+        """
+
+        store = self._app.session_store
+        if not await was_asked(store, session_id):
+            return
+        # The conversation's run may be over, and another worker may own the session by now.
+        # This task has a context of its own, and nothing of that run follows in it.
+        for each in (conversation_id, session_id):
+            _deactivate_session_run_fence(each)
+        call = await read_held_call(self._app, session_id)
+        waits = call is not None and call.standing is HeldCallStanding.WAITS
+        if not await record_waiting(store, conversation_id, session_id, waits=waits):
+            await self.withdraw_taken(conversation_id)
+
+    async def _create(
         self,
         session: Session,
         agent_name: str,

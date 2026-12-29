@@ -28,6 +28,7 @@ from cayu.runtime import _closed_subagent_calls, _sandbox_discard
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime._durable_subagents import DURABLE_SUBAGENT_RECEIPT_RECORD_TYPE
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
+from cayu.runtime._held_tool_call_stop import taken_calls
 from cayu.runtime._inline_dispatch import nothing_pruned_since
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
@@ -85,6 +86,7 @@ from cayu.tasks.records import _TERMINAL_TASK_STATUSES
 if TYPE_CHECKING:
     from cayu.external_wait_tasks import ClosingWaits
     from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
+    from cayu.runtime._held_tool_calls import HeldToolCalls
     from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
     from cayu.runtime._pending_tool_round_recovery import RegisteredEnvironmentResolver
     from cayu.runtime._session_recovery import SessionRecovery
@@ -552,6 +554,7 @@ _AT_REST_CHECKPOINT_KEYS = frozenset(
         "runtime_authored_user_message",  # Which message the runtime wrote, not a person.
         "held_tool_call_asked",  # In a held call's own session: whether it came to ask a person.
         "held_tool_calls_closed",  # The last round whose held calls nobody is asked about.
+        "held_tool_calls_waiting",  # Which held calls of the open round came to ask a person.
         "held_tool_calls_untold",  # Held calls whose outcome the next turn may tell.
         "usage_triggered_context",  # Up to where usage was already acted on.
         # What one approval rests on and what its decision covered. Each names its approval,
@@ -645,6 +648,7 @@ _WORK_CHECKPOINT_KEYS = frozenset(
         "cayu:egress_authority_transition",
         "durable_subagent_submission_seeds",
         "execution_snapshots",
+        "held_tool_calls_taken",  # Somebody may still be asked about them.
         "producer_output_owner",
         "prompt_anatomy_transition_intents",
         "session_continuations",
@@ -877,6 +881,7 @@ class SessionAbandonment:
         environment_lifecycle: EnvironmentLifecycle,
         resolve_registered_environment: RegisteredEnvironmentResolver,
         incomplete_recovery: IncompleteSessionRecovery,
+        held_calls: HeldToolCalls,
         agent_registered: Callable[[str], bool],
         resolve_action_linkage: Callable[..., Awaitable[str]],
         expose_session_id: Callable[[str], str],
@@ -888,6 +893,7 @@ class SessionAbandonment:
         #: The decisions the latest ``reconcile_orphaned`` met in the checkpoints it read.
         self.decided_approvals: list[DecidedApproval] = []
         self._incomplete_recovery = incomplete_recovery
+        self._held_calls = held_calls
         self._agent_registered = agent_registered
         self._session_store = session_store
         self._task_store = task_store
@@ -2116,9 +2122,8 @@ class SessionAbandonment:
         passes: list[IncompleteSessionRecoveryResult],
     ) -> IncompleteSessionRecoveryResult:
         current = await self._session_store.load(session.id)
-        record = abandoned_session_from_checkpoint(
-            await self._session_store.load_checkpoint(session.id)
-        )
+        checkpoint = await self._session_store.load_checkpoint(session.id)
+        record = abandoned_session_from_checkpoint(checkpoint)
         if (
             current is None
             or current.instance_id != session.instance_id
@@ -2126,6 +2131,8 @@ class SessionAbandonment:
             or record is None
         ):
             raise SessionStatusConflict("Closed session changed before its cleanup.")
+        if taken_calls(checkpoint):
+            await self._held_calls.withdraw_taken(session.id)
         if "model_call" in record:
             # The model call the run was abandoned inside settles with its interaction,
             # which ordinary recovery would otherwise leave to manual model recovery.
@@ -2477,7 +2484,12 @@ class SessionAbandonment:
         checkpoint = await self._session_store.load_checkpoint(session.id)
         record = abandoned_session_from_checkpoint(checkpoint)
         if record is None:
+            if taken_calls(checkpoint):
+                # It failed by itself, and its round was archived later.
+                await self._held_calls.withdraw_taken(session.id)
             return None
+        if taken_calls(checkpoint):
+            return record
         # One abandoned after it failed keeps that failure as its terminal evidence.
         if not abandoned_after_failure(record):
             [failure] = await self._session_store.query_events(
@@ -2528,6 +2540,9 @@ class SessionAbandonment:
                 checkpoint = await self._session_store.load_checkpoint(session.id)
                 if _sandbox_discard.discard_is_unfinished(checkpoint):
                     return await self._finish_discard(session)
+                if taken_calls(checkpoint):
+                    # Whoever stopped it was lost, or the worker that was to withdraw them.
+                    await self._held_calls.withdraw_taken(session.id)
                 if _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY not in (checkpoint or {}):
                     if (decided := decided_approval(session, checkpoint)) is not None:
                         self.decided_approvals.append(decided)
@@ -2897,6 +2912,8 @@ class SessionAbandonment:
                 return False
             assert checkpoint is not None
             if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in checkpoint:
+                return True
+            if taken_calls(checkpoint):
                 return True
             if await _closed_subagent_calls.subagent_calls_to_settle(
                 store=self._session_store,

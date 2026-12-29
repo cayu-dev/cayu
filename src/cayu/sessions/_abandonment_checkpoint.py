@@ -114,6 +114,11 @@ class ClosingAt:
         self, session: Session, checkpoint: dict[str, Any] | None, last_event_sequence: int | None
     ) -> dict[str, Any] | None:
         # Imported here: checkpoint rules load without the runtime, which this pulls in.
+        from cayu.runtime._held_tool_call_stop import (
+            TAKEN_CHECKPOINT_KEY,
+            WAITING_CHECKPOINT_KEY,
+            waiting_calls,
+        )
         from cayu.sessions._pending_tool_round import PENDING_TOOL_ROUND_CHECKPOINT_KEY
 
         following = next_session_of(self.record)
@@ -126,12 +131,18 @@ class ClosingAt:
             return None
         if kept is not None:
             return None if following is None else continued_elsewhere(checkpoint, kept, following)
-        closed = {**(checkpoint or {}), ABANDONED_SESSION_CHECKPOINT_KEY: self.record}
+        record = dict(self.record)
+        taken = sorted(set(record.pop(TAKEN_CHECKPOINT_KEY, ())) - waiting_calls(checkpoint))
+        closed = {**(checkpoint or {}), ABANDONED_SESSION_CHECKPOINT_KEY: record}
+        closed.pop(WAITING_CHECKPOINT_KEY, None)
+        if taken:
+            # Held calls of the round below, which the closing still withdraws.
+            closed[TAKEN_CHECKPOINT_KEY] = taken
         tool_round = closed.pop(PENDING_TOOL_ROUND_CHECKPOINT_KEY, None)
         if tool_round is not None:
             # Kept as evidence, where no recovery finds it. An assistant step that waited
             # for the round to be published goes with it.
-            closed[ABANDONED_SESSION_CHECKPOINT_KEY] = {**self.record, "tool_round": tool_round}
+            closed[ABANDONED_SESSION_CHECKPOINT_KEY] = {**record, "tool_round": tool_round}
             step = model_step_publication_from_checkpoint(closed)
             if step is not None and step.assistant_message_deferred:
                 del closed[LAST_MODEL_STEP_PUBLICATION_CHECKPOINT_KEY]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from cayu.approvals.tools import PendingToolApproval, resolution_actor_payload
@@ -98,6 +98,9 @@ from cayu.sessions.recovery import (
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.sessions.store import SessionStore
 from cayu.vaults.redaction import SecretRedactor
+
+if TYPE_CHECKING:
+    from cayu.runtime._held_tool_calls import HeldToolCalls
 
 
 def _store_time_checkpoint_with_claimed_pending_session_interrupt(
@@ -193,6 +196,7 @@ class SessionInterruption:
         terminal_evidence: TerminalEvidenceReader,
         terminal_finalization: TerminalEvidenceFinalization,
         session_finalization: SessionFinalization,
+        held_calls: HeldToolCalls,
         terminal_event_publication: TerminalEventPublication,
         background_interruption_coordinator: BackgroundInterruptionCoordinator,
         secret_redactor: SecretRedactor,
@@ -215,6 +219,7 @@ class SessionInterruption:
         self._terminal_evidence = terminal_evidence
         self._terminal_finalization = terminal_finalization
         self._session_finalization = session_finalization
+        self._held_calls = held_calls
         self._terminal_event_publication = terminal_event_publication
         self._background_interruption_coordinator = background_interruption_coordinator
         self._secret_redactor = secret_redactor
@@ -733,7 +738,7 @@ class SessionInterruption:
         interrupt_latest_interaction_event_id: str | None = None
         cascade_suppressed = interruption_cascade_suppressed()
         finalization.begin_request(interruption_request_id)
-        taken = TakenRounds()
+        taken = TakenRounds(self.session_store, loaded_session.id)
 
         async def clear_locally_claimed_adopted_interrupt(
             event: Event,
@@ -766,6 +771,7 @@ class SessionInterruption:
                         interrupt_terminal_decision,
                         interrupt_latest_interaction_event_id,
                     ) = await prepare_interrupt_terminal_decision()
+                    await taken.look()
                     try:
                         transition_kwargs: dict[str, Any] = {}
                         if terminal_interaction_publication_supported:
@@ -898,8 +904,11 @@ class SessionInterruption:
                         )
                     yield repaired_event
                     return
-            # A pause took its round with it.
-            await taken.withdraw(self.session_store)
+            # A pause took its round with it, here or in the stop that this one goes on with.
+            if adopted_user_input_interrupt_payload is None:
+                await taken.withdraw(self._held_calls)
+            else:
+                await self._held_calls.withdraw_taken(session.id)
             # The stop is stored. Until the run is cancelled below, a call can still finish.
             self._session_control.hold_events_until_stopped(
                 session.id, run_identity=(session.instance_id, session.run_epoch)

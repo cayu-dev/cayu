@@ -5165,6 +5165,8 @@ class SessionEngine(BeforeStopPolicies):
         try:
             # Reload after egress cutover and check ownership before interpreting approvals.
             checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
+            held_calls = self._tool_round_executor.invocation.held_calls
+            checkpoint = await held_calls.before_turn(loaded_session.id, checkpoint)
             newer = _session_checkpoint_admission._newer_resume_profile(loaded_session, checkpoint)
             if newer is not None:
                 raise SessionRunFenced("A newer run claimed the session during resume.")

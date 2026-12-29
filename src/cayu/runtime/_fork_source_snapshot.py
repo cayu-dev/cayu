@@ -50,6 +50,9 @@ _SOURCE_OWNED_CHECKPOINT_KEYS = frozenset(
         "environment_factory_retired_disposals",
         "environment_factory_allocation_generations",
         "session_continuations",
+        # The source's own stop or close withdraws them.
+        "held_tool_calls_taken",
+        "held_tool_calls_waiting",
         "execution_snapshots",
         # Abandonment ends the source session only; a fork may still run.
         ABANDONED_SESSION_CHECKPOINT_KEY,

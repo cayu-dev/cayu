@@ -309,10 +309,10 @@ def test_a_call_a_store_cannot_number_asks_as_usual(monkeypatch) -> None:
     async def scenario() -> None:
         app, _ = make_app([calls(MAIL), say()], [SendMail()])
 
-        async def unsupported(prefix: str) -> int:
+        async def unsupported(prefix: str, **_bounds) -> None:
             raise NotImplementedError
 
-        monkeypatch.setattr(app.session_store, "last_retired_session_number", unsupported)
+        monkeypatch.setattr(app.session_store, "load_last_numbered_session", unsupported)
         assert _asked(await turn(app))
         assert await proposals(app) == []
 

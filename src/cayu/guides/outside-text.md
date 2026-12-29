@@ -208,3 +208,9 @@ Snowflake tools and those of connector packages say so; its file, command and em
   only interrupted, and nobody is asked then.
   Nobody can approve it later either. The conversation and the inbox always agree: a call that
   the conversation has as interrupted is not on the Pending page.
+  A call that comes to wait in the moment of the stop may still count as not asked about, and is
+  withdrawn then. If the process that stops or closes the conversation, or the worker that asks,
+  is lost before that, `reconcile_orphaned_sessions`, recovering or closing the conversation, or
+  its next turn withdraws the call. No turn starts before that: while the worker still ends the
+  proposal's run, `resume` raises `SessionStatusConflict` and says to try again in a moment, and a
+  queued turn is tried again. For a lost worker that lasts until its execution lease runs out.
