@@ -49,6 +49,10 @@ class KnowledgeActivationPolicy(Protocol):
     supporting it is in ``evidence`` and as contradicting it in ``candidate_contradicting``.
     To refuse a note in words of your own, give ``RememberKnowledgeTool`` a ``note_refusal``.
 
+    Each decision must carry ``request_sha256=request.fingerprint`` along with the same
+    ``policy_identity`` and ``policy_version`` as ``KnowledgeGovernanceConfig``; a decision
+    without that digest, or with a mismatched identity or version, is refused.
+
     Given to ``ReviseKnowledgeTool`` or ``RetireKnowledgeTool``, it is asked about changes to
     kept entries: ``expected_revision`` is then the revision to replace, and
     ``candidate_retirement`` is set when the entry would be archived: ``candidate_entry`` is

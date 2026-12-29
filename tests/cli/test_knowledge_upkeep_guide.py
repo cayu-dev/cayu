@@ -904,3 +904,315 @@ def test_scheduled_scan_guide_handles_ambiguous_labels_and_partial_fetch_failure
 
     asyncio.run(run_ambiguous_label())
     asyncio.run(run_partial_fetch_failure())
+
+
+def test_the_guide_shows_an_activation_policy_checking_note_quotes(capsys) -> None:
+    import asyncio
+    import hashlib
+    from typing import Any
+
+    from cayu import Message, RunRequest, TurnRequest, run_to_completion, send_turn
+    from cayu.environments import Environment, EnvironmentSpec
+    from cayu.evals import ScriptedModelProvider, scripted_structured_output
+    from cayu.knowledge.activation_contracts import KnowledgeActivationDisposition
+    from cayu.knowledge.governance import KnowledgeActivationPolicy
+    from cayu.knowledge.records import KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.knowledge.search import KnowledgeListQuery
+    from cayu.messages import ToolResultPart
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions.memory import InMemorySessionStore
+    from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
+
+    docstring = inspect.getdoc(KnowledgeActivationPolicy) or ""
+    assert "request_sha256=request.fingerprint" in docstring
+    assert "refused" in docstring
+
+    guide = _guide(capsys)
+    section = guide.split("## Say what an entry rests on", 1)[1].split(
+        "## Keep flags where people can find them", 1
+    )[0]
+    after_intro = section.split("To check a note with your own code before it is kept", 1)[1]
+    words = " ".join(after_intro.split())
+    assert "request_sha256=request.fingerprint" in words
+    assert "request.candidate_entry.source_id" in words
+    assert "Keep notes out of the structured answer's schema" in words
+
+    blocks = re.findall(r"```python\n(.*?)```", after_intro, re.DOTALL)
+    assert len(blocks) == 1
+    namespace: dict[str, Any] = {}
+    exec(compile(blocks[0], "knowledge-upkeep#activation-policy-quote", "exec"), namespace)
+
+    register_page_reader: Any = namespace["register_page_reader"]
+    summarize_page: Any = namespace["summarize_page"]
+    summary_output: Any = namespace["SUMMARY_OUTPUT"]
+
+    url = "https://docs.example.test/shipping"
+    original_page = (
+        "Shipping policy\n"
+        "Orders over 500 ship free on the standard plan.\n"
+        "Returns are accepted within 30 days of delivery.\n"
+    )
+    original_digest = hashlib.sha256(original_page.encode("utf-8")).hexdigest()
+    basis = [{"kind": "page", "reference": url, "fingerprint": original_digest}]
+    pages = {url: original_page}
+    shown_pages: dict[str, str] = {}
+
+    async def run() -> None:
+        scope = KnowledgeAccessScope(
+            allowed_namespaces=["default"],
+            allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+        )
+        store = InMemoryKnowledgeStore(access_scope=scope)
+        provider = ScriptedModelProvider(
+            [
+                # Run 1, call 1: missing basis -> refused before activation policy.
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-no-basis",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": (
+                                "Free standard shipping starts at 500.\n"
+                                'Quote: "Orders over 500 ship free on the standard plan."'
+                            )
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                # Run 1, call 2: invented quote -> rejected with quote_not_in_source.
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-invented-quote",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": (
+                                "Free standard shipping starts at 100.\n"
+                                'Quote: "Orders over 100 ship free on the standard plan."'
+                            ),
+                            "basis": basis,
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                # Run 1, call 3: matching quote (with varied whitespace) -> stored pending.
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-matching-quote",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": (
+                                "Free standard shipping starts at 500.\n"
+                                'Quote: "Orders over  500\nship free on the standard plan."'
+                            ),
+                            "basis": basis,
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                # Run 1, final turn: structured answer holds only the summary.
+                scripted_structured_output(
+                    {"summary": "Standard orders over 500 ship free; returns take 30 days."}
+                ),
+                # Run 2 (same session after source page changed):
+                # 1) quote from mutated page -> rejected with quote_not_in_source.
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-mutated-quote",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": (
+                                "Returns are accepted within 14 days.\n"
+                                'Quote: "Returns are accepted within 14 days of delivery."'
+                            ),
+                            "basis": basis,
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                # 2) note without Quote: "..." -> rejected with quote_missing.
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-missing-quote",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": "Returns are accepted within 30 days.",
+                            "basis": basis,
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                # 3) quote from stored session text -> still passes!
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-stored-quote",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": (
+                                "Returns are accepted within 30 days.\n"
+                                'Quote: "Returns are accepted within 30 days of delivery."'
+                            ),
+                            "basis": basis,
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                scripted_structured_output(
+                    {"summary": "Recorded returns window from the shown page."}
+                ),
+                # Run 3 (session id not in shown_pages) -> rejected with source_unknown.
+                [
+                    ModelStreamEvent.tool_call(
+                        id="call-unknown-source",
+                        name="remember_knowledge",
+                        arguments={
+                            "text": (
+                                'Weekend support is closed.\nQuote: "Weekend support is closed."'
+                            ),
+                            "basis": basis,
+                        },
+                    ),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                scripted_structured_output({"summary": "No source recorded for this session."}),
+            ]
+        )
+        app = CayuApp(
+            session_store=InMemorySessionStore(),
+            knowledge_store=store,
+            knowledge_access_scope=scope,
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(
+                EnvironmentSpec(name="local"),
+                knowledge_store=store,
+                knowledge_access_scope=scope,
+            ),
+            default=True,
+        )
+        register_page_reader(app, shown_pages, model="scripted")
+
+        def _tool_results(request_index: int) -> dict[str, ToolResultPart]:
+            return {
+                part.tool_call_id: part
+                for message in provider.requests[request_index].messages
+                for part in message.content
+                if isinstance(part, ToolResultPart)
+            }
+
+        try:
+            session_id = "page-run-1"
+            outcome = await summarize_page(app, pages, shown_pages, url=url, session_id=session_id)
+            assert outcome.ok
+            assert outcome.structured_output is not None
+            assert outcome.structured_output.output == {
+                "summary": "Standard orders over 500 ship free; returns take 30 days."
+            }
+
+            run1_results = _tool_results(3)
+            no_basis = run1_results["call-no-basis"]
+            assert no_basis.is_error
+            assert "basis" in no_basis.content
+
+            invented = run1_results["call-invented-quote"]
+            assert not invented.is_error
+            assert "quote_not_in_source" in invented.content
+            assert (invented.structured or {})["activation_code"] == "quote_not_in_source"
+            assert (invented.structured or {})["written"] is False
+
+            kept = run1_results["call-matching-quote"]
+            assert not kept.is_error
+            assert (kept.structured or {})["status"] == "pending"
+
+            pending = await store.list_entries(
+                KnowledgeListQuery(statuses=[KnowledgeStatus.PENDING]),
+                access_scope=scope,
+            )
+            assert len(pending.entries) == 1
+            first_entry = pending.entries[0].entry
+            assert first_entry.status is KnowledgeStatus.PENDING
+            assert 'Quote: "Orders over  500\nship free on the standard plan."' in first_entry.text
+
+            first_receipt = await store.load_entry_activation_receipt(
+                first_entry.id, revision=first_entry.revision, access_scope=scope
+            )
+            assert first_receipt is not None
+            assert (
+                first_receipt.authority.decision.disposition
+                is KnowledgeActivationDisposition.ROUTE_TO_REVIEW
+            )
+            assert first_receipt.authority.decision.code == "quote_checked"
+            assert first_receipt.authority.decision.policy_identity == namespace["POLICY_IDENTITY"]
+            assert first_receipt.authority.decision.policy_version == namespace["POLICY_VERSION"]
+
+            # Change the page in the application's source; the session's stored text still holds.
+            pages[url] = (
+                "Shipping policy\n"
+                "Orders over 1000 ship free on the standard plan.\n"
+                "Returns are accepted within 14 days of delivery.\n"
+            )
+
+            with pytest.raises(ValueError, match="new session ID"):
+                await summarize_page(app, pages, shown_pages, url=url, session_id=session_id)
+            assert shown_pages[session_id] == original_page
+
+            follow_up = await send_turn(
+                app,
+                TurnRequest(
+                    agent_name="page-reader",
+                    session_id=session_id,
+                    messages=[Message.text("user", "Remember the returns rule too.")],
+                    structured_output=summary_output,
+                ),
+            )
+            assert follow_up.ok
+
+            run2_results = _tool_results(7)
+            assert (run2_results["call-mutated-quote"].structured or {})[
+                "activation_code"
+            ] == "quote_not_in_source"
+            assert (run2_results["call-missing-quote"].structured or {})[
+                "activation_code"
+            ] == "quote_missing"
+            stored_quote = run2_results["call-stored-quote"]
+            assert (stored_quote.structured or {})["status"] == "pending"
+
+            pending_after = await store.list_entries(
+                KnowledgeListQuery(statuses=[KnowledgeStatus.PENDING]),
+                access_scope=scope,
+            )
+            assert len(pending_after.entries) == 2
+            second_entry = next(
+                item.entry for item in pending_after.entries if item.entry.id != first_entry.id
+            )
+            second_receipt = await store.load_entry_activation_receipt(
+                second_entry.id, revision=second_entry.revision, access_scope=scope
+            )
+            assert second_receipt is not None
+            assert second_receipt.authority.decision.code == "quote_checked"
+            assert (
+                second_receipt.authority.decision.disposition
+                is KnowledgeActivationDisposition.ROUTE_TO_REVIEW
+            )
+
+            # A session whose page was never stored is rejected with source_unknown.
+            unknown_outcome = await run_to_completion(
+                app,
+                RunRequest(
+                    agent_name="page-reader",
+                    session_id="unrecorded-session",
+                    messages=[Message.text("user", "Remember the returns rule.")],
+                    structured_output=summary_output,
+                ),
+            )
+            assert unknown_outcome.ok
+            run3_results = _tool_results(9)
+            assert (run3_results["call-unknown-source"].structured or {})[
+                "activation_code"
+            ] == "source_unknown"
+        finally:
+            await app.aclose()
+
+    asyncio.run(run())

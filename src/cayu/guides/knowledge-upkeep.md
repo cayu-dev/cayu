@@ -301,6 +301,159 @@ When it rejects a note, the model is told the `code` you gave the decision, such
 `quote_not_in_source`, and the code is published with the call's result. Choose it from a
 fixed set of your own; never build it from the note's text.
 
+Keep notes out of the structured answer's schema: the basis rule, the refusal told to the
+model while it can still correct the note, and the activation receipt come with
+`remember_knowledge`, whereas code that writes pending entries itself has to rebuild them.
+Store the page text shown to the model under the `RunRequest` session id before the run and
+read it by `request.candidate_entry.source_id`, so each quote is checked against what the
+model was shown rather than a page that changed since. Ask the model to end each note's text
+with `Quote: "..."` (`remember_knowledge` has no quote field, and a basis item holds only a
+kind, a reference and a fingerprint), and pass `request_sha256=request.fingerprint` with the
+same `policy_identity` and `policy_version` as `KnowledgeGovernanceConfig` on every decision
+(a decision without that digest is refused):
+
+```python
+import hashlib
+import re
+from collections.abc import Mapping
+from uuid import uuid4
+
+from cayu import AgentSpec, CayuApp, Message, RunOutcome, RunRequest, run_to_completion
+from cayu.context import StructuredOutputSpec
+from cayu.knowledge.activation_contracts import (
+    KnowledgeActivationDecision,
+    KnowledgeActivationDisposition,
+    KnowledgeActivationRequest,
+    KnowledgeGovernanceConfig,
+    KnowledgeGovernanceMode,
+)
+from cayu.tools import RememberKnowledgePolicy, RememberKnowledgeTool
+
+POLICY_IDENTITY = "app.page-quote"
+POLICY_VERSION = "1"
+_QUOTE_RE = re.compile(r'Quote:\s*"([^"]+)"\s*\Z')
+
+SUMMARY_OUTPUT = StructuredOutputSpec(
+    name="page_summary",
+    json_schema={
+        "type": "object",
+        "properties": {"summary": {"type": "string"}},
+        "required": ["summary"],
+        "additionalProperties": False,
+    },
+)
+
+
+def _collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+class PageQuotePolicy:
+    """Route a note to review only when its ending quote appears in the shown page."""
+
+    def __init__(self, shown_pages: Mapping[str, str]) -> None:
+        self._shown_pages = shown_pages
+
+    async def decide_activation(
+        self,
+        request: KnowledgeActivationRequest,
+    ) -> KnowledgeActivationDecision:
+        session_id = request.candidate_entry.source_id
+        source_text = None if session_id is None else self._shown_pages.get(session_id)
+        if source_text is None:
+            return self._decision(request, KnowledgeActivationDisposition.REJECT, "source_unknown")
+
+        match = _QUOTE_RE.search(request.candidate_entry.text)
+        quote = "" if match is None else _collapse_whitespace(match.group(1))
+        if not quote:
+            return self._decision(request, KnowledgeActivationDisposition.REJECT, "quote_missing")
+
+        if quote not in _collapse_whitespace(source_text):
+            return self._decision(
+                request, KnowledgeActivationDisposition.REJECT, "quote_not_in_source"
+            )
+
+        return self._decision(
+            request, KnowledgeActivationDisposition.ROUTE_TO_REVIEW, "quote_checked"
+        )
+
+    def _decision(
+        self,
+        request: KnowledgeActivationRequest,
+        disposition: KnowledgeActivationDisposition,
+        code: str,
+    ) -> KnowledgeActivationDecision:
+        return KnowledgeActivationDecision(
+            request_sha256=request.fingerprint,
+            disposition=disposition,
+            policy_identity=POLICY_IDENTITY,
+            policy_version=POLICY_VERSION,
+            code=code,
+        )
+
+
+def register_page_reader(
+    app: CayuApp,
+    shown_pages: Mapping[str, str],
+    *,
+    model: str,
+) -> None:
+    governance = KnowledgeGovernanceConfig(
+        mode=KnowledgeGovernanceMode.POLICY_AUTOMATIC,
+        policy_identity=POLICY_IDENTITY,
+        policy_version=POLICY_VERSION,
+    )
+    app.register_agent(
+        AgentSpec(
+            name="page-reader",
+            model=model,
+            system_prompt=(
+                "Summarize the page in the structured answer. For each durable fact "
+                "worth keeping, call remember_knowledge with a basis naming the page "
+                'and end the note text with Quote: "..." copied from the page.'
+            ),
+        ),
+        tools=[
+            RememberKnowledgeTool(
+                activation_policy=PageQuotePolicy(shown_pages),
+                policy=RememberKnowledgePolicy(
+                    require_basis=True,
+                    governance=governance,
+                ),
+            )
+        ],
+    )
+
+
+async def summarize_page(
+    app: CayuApp,
+    pages: Mapping[str, str],
+    shown_pages: dict[str, str],
+    *,
+    url: str,
+    session_id: str | None = None,
+) -> RunOutcome:
+    run_session_id = session_id or f"page-{uuid4().hex}"
+    page_text = pages[url]
+    if shown_pages.setdefault(run_session_id, page_text) != page_text:
+        raise ValueError("Use a new session ID for a different page snapshot.")
+    digest = hashlib.sha256(page_text.encode("utf-8")).hexdigest()
+    return await run_to_completion(
+        app,
+        RunRequest(
+            agent_name="page-reader",
+            session_id=run_session_id,
+            messages=[
+                Message.text(
+                    "user",
+                    f"Page URL: {url}\nPage SHA-256: {digest}\n\n{page_text}",
+                )
+            ],
+            structured_output=SUMMARY_OUTPUT,
+        ),
+    )
+```
+
 To tell the model in words what to fix, refuse the note with `note_refusal` instead: its
 reason reaches the model and is published the same way. The reason of a guard in the agent's
 `GuardedToolPolicy` doesn't: `remember_knowledge` keeps its arguments out of events, so the
