@@ -212,6 +212,12 @@ raises `GitHubLookupIncomplete` and posts nothing. An issue has no such count, s
 work that may file the same issue right after a restart keeps the `number` it was
 answered, for example as a `task_steps` result, and passes it as `known=`.
 
+A pull request review goes through `review_once(gh, repository, number,
+marker=..., login=..., commit_id=..., event=..., body=..., comments=[...])`, and a
+reply in a review thread through `reply_once(gh, repository, number, comment_id,
+body, marker, login=...)`, by the same rules. Retry a lost answer's error after
+about a minute, not at once.
+
 For a report that changes, `keep_issue_current(..., closed="leave")` finds its
 issue the same way and edits the body when the text differs. `closed` says what
 to do once a person closed it (`leave`, `reopen` or `new`), and `comment=` tells

@@ -2670,3 +2670,206 @@ def test_the_authors_of_review_thread_comments_are_users() -> None:
         assert read["permission"] == "read"
     with pytest.raises(github.GitHubNotFound):
         run(fake.client().get(f"/repos/{REPO}/collaborators/nobody/permission"))
+
+
+# Reviews and replies in review threads.
+
+#: Two hunks: the new file's lines 1-4 and 21-23, the old file's 1-3 and 20-21.
+PATCH = "@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n@@ -20,2 +21,3 @@\n x\n+y\n z\n"
+REVIEWS = f"/repos/{REPO}/pulls/7/reviews"
+
+
+def _reviewed(**settings: Any) -> FakeGitHub:
+    fake = _fake(**settings)
+    fake.add_pull(REPO, 7, files=[testing.ChangedFile("app.py", patch=PATCH)])
+    return fake
+
+
+def _review(fake: FakeGitHub, **asked: Any) -> Any:
+    asked.setdefault("event", "COMMENT")
+    asked.setdefault("body", "Two notes.")
+    return run(fake.client().post(REVIEWS, json=asked))
+
+
+def test_a_review_is_submitted_with_a_thread_for_each_comment_and_read_back() -> None:
+    fake = _reviewed()
+    pull = fake.repository(REPO).issues[7]
+    comments = [
+        {"path": "app.py", "line": 2, "body": "Why b?"},
+        {"path": "app.py", "line": 23, "start_line": 21, "body": "This block.", "side": "RIGHT"},
+        {"path": "app.py", "line": 20, "side": "LEFT", "body": "Kept x?"},
+    ]
+    review = _review(fake, comments=comments)
+    gh = fake.client()
+
+    assert (review["state"], review["user"]["login"], review["commit_id"]) == (
+        "COMMENTED",
+        BOT,
+        pull.head_sha,
+    )
+    assert review["html_url"].endswith(f"/{REPO}/pull/7#pullrequestreview-{review['id']}")
+    assert review["pull_request_url"].endswith(f"/repos/{REPO}/pulls/7")
+    assert run(gh.get(REVIEWS)) == [review]
+    assert run(gh.get(f"{REVIEWS}/{review['id']}")) == review
+    listed = run(gh.get(f"/repos/{REPO}/pulls/7/comments"))
+    assert [
+        (c["line"], c["start_line"], c["side"], c["start_side"], c["body"]) for c in listed
+    ] == [
+        (2, None, "RIGHT", None, "Why b?"),
+        (23, 21, "RIGHT", "RIGHT", "This block."),
+        (20, None, "LEFT", None, "Kept x?"),
+    ]
+    assert {c["pull_request_review_id"] for c in listed} == {review["id"]}
+    assert listed[0]["html_url"].endswith(f"/pull/7#discussion_r{listed[0]['id']}")
+    assert run(gh.get(f"{REVIEWS}/{review['id']}/comments")) == listed
+    assert run(gh.get(f"/repos/{REPO}/pulls/comments/{listed[1]['id']}")) == listed[1]
+    assert run(gh.get(f"/repos/{REPO}/pulls/7"))["review_comments"] == 3
+
+
+def test_an_approval_needs_no_body_and_an_older_commit_takes_a_review_without_comments() -> None:
+    fake = _reviewed()
+    fake.add_commit(REPO, "c" * 40)
+    approved = _review(fake, event="APPROVE", body="", commit_id="c" * 40)
+
+    assert (approved["state"], approved["commit_id"], approved["body"]) == (
+        "APPROVED",
+        "c" * 40,
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    ("asked", "own"),
+    [
+        ({"comments": [{"path": "app.py", "line": 10, "body": "Outside."}]}, False),
+        ({"comments": [{"path": "app.py", "line": 4, "side": "LEFT", "body": "Old 4."}]}, False),
+        (
+            {"comments": [{"path": "app.py", "line": 22, "start_line": 3, "body": "Across."}]},
+            False,
+        ),
+        ({"comments": [{"path": "app.py", "line": 2, "start_line": 3, "body": "Back."}]}, False),
+        ({"comments": [{"path": "other.py", "line": 2, "body": "Unknown."}]}, False),
+        ({"comments": [{"path": "app.py", "line": 2, "body": "Fine."}], "event": "X"}, False),
+        ({"event": "APPROVE"}, True),
+        ({"event": "REQUEST_CHANGES"}, True),
+        ({"body": "  "}, False),
+        ({"event": "REQUEST_CHANGES", "body": ""}, False),
+        ({"commit_id": "d" * 40}, False),
+    ],
+)
+def test_what_github_refuses_in_a_review_is_refused_and_changes_nothing(
+    asked: dict[str, Any], own: bool
+) -> None:
+    fake = _fake()
+    fake.add_pull(
+        REPO,
+        7,
+        author=BOT if own else "octocat",
+        files=[testing.ChangedFile("app.py", patch=PATCH)],
+    )
+    with pytest.raises(github.GitHubConflict) as raised:
+        _review(fake, **asked)
+
+    pull = fake.repository(REPO).issues[7]
+    assert raised.value.status == 422
+    assert (pull.reviews, pull.review_threads) == ([], [])
+
+
+def test_a_review_while_the_login_has_one_pending_is_refused() -> None:
+    fake = _reviewed()
+    fake.add_review(REPO, 7, BOT, state="PENDING", body="Draft.")
+    with pytest.raises(github.GitHubConflict):
+        _review(fake)
+    assert len(fake.repository(REPO).issues[7].reviews) == 1
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"event": None},
+        {"comments": [{"path": "app.py", "position": 2, "body": "Old way."}]},
+        {"comments": [{"path": "app.py", "line": 2, "body": "x", "subject_type": "file"}]},
+        {"comments": [{"path": "logo.png", "line": 1, "body": "Binary."}]},
+        {"commit_id": "c" * 40, "comments": [{"path": "app.py", "line": 2, "body": "Old."}]},
+    ],
+)
+def test_what_the_fake_doesnt_model_in_a_review_is_unanswered(asked: dict[str, Any]) -> None:
+    fake = _fake()
+    fake.add_commit(REPO, "c" * 40)
+    files = [testing.ChangedFile("app.py", patch=PATCH), testing.ChangedFile("logo.png")]
+    fake.add_pull(REPO, 7, files=files)
+    asked = {name: value for name, value in {"event": "COMMENT", **asked}.items() if value}
+    with pytest.raises(NotImplementedError):
+        run(fake.client().post(REVIEWS, json={"body": "Notes.", **asked}))
+
+    assert [call.path for call in fake.unanswered] == [REVIEWS]
+    assert fake.repository(REPO).issues[7].reviews == []
+
+
+def test_a_reply_joins_its_thread_in_a_review_of_its_own() -> None:
+    fake = _reviewed()
+    root = fake.add_review_thread(REPO, 7, "app.py", "Why b?", line=2).comments[0]
+    gh = fake.client()
+    replies = f"/repos/{REPO}/pulls/7/comments/{root.id}/replies"
+    answer = run(gh.post(replies, json={"body": "Because."}))
+
+    pull = fake.repository(REPO).issues[7]
+    assert (answer["in_reply_to_id"], answer["user"]["login"], answer["body"]) == (
+        root.id,
+        BOT,
+        "Because.",
+    )
+    assert [(r.id, r.state, r.body) for r in pull.reviews] == [
+        (answer["pull_request_review_id"], "COMMENTED", "")
+    ]
+    assert run(gh.get(f"/repos/{REPO}/pulls/7/comments"))[-1] == answer
+    with pytest.raises(github.GitHubConflict):
+        run(gh.post(replies, json={"body": ""}))
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.post(f"/repos/{REPO}/pulls/7/comments/999999/replies", json={"body": "?"}))
+    with pytest.raises(NotImplementedError):
+        run(gh.post(f"/repos/{REPO}/pulls/7/comments/{answer['id']}/replies", json={"body": "!"}))
+    fake.unanswered.clear()
+
+
+def test_a_reply_while_the_login_has_a_review_pending_is_refused() -> None:
+    fake = _reviewed()
+    root = fake.add_review_thread(REPO, 7, "app.py", "Why b?", line=2).comments[0]
+    fake.add_review(REPO, 7, BOT, state="PENDING", body="Draft.")
+    with pytest.raises(github.GitHubConflict):
+        run(
+            fake.client().post(
+                f"/repos/{REPO}/pulls/7/comments/{root.id}/replies", json={"body": "Because."}
+            )
+        )
+    assert len(fake.repository(REPO).issues[7].review_threads[0].comments) == 1
+
+
+def test_the_listing_lag_holds_back_new_reviews_and_review_comments() -> None:
+    now = [datetime(2026, 12, 29, 9, tzinfo=UTC)]
+    fake = _reviewed(clock=lambda: now[0], listing_lag=timedelta(seconds=5))
+    review = _review(fake, comments=[{"path": "app.py", "line": 2, "body": "Why b?"}])
+    gh = fake.client()
+
+    assert run(gh.get(REVIEWS)) == []
+    assert run(gh.get(f"/repos/{REPO}/pulls/7/comments")) == []
+    assert run(gh.get(f"{REVIEWS}/{review['id']}"))["id"] == review["id"]
+    now[0] += timedelta(seconds=5)
+    assert [item["id"] for item in run(gh.get(REVIEWS))] == [review["id"]]
+    assert len(run(gh.get(f"/repos/{REPO}/pulls/7/comments"))) == 1
+
+
+def test_a_range_across_the_two_sides_of_one_hunk_is_taken() -> None:
+    fake = _reviewed()
+    across = {"path": "app.py", "line": 2, "start_line": 3, "start_side": "LEFT", "body": "x"}
+    review = _review(fake, comments=[across])
+    [thread] = fake.repository(REPO).issues[7].review_threads
+    assert (thread.start_line, thread.start_side, thread.line, thread.side) == (
+        3,
+        "LEFT",
+        2,
+        "RIGHT",
+    )
+    assert review["state"] == "COMMENTED"
+    with pytest.raises(github.GitHubConflict):
+        _review(fake, comments=[{"path": "app.py", "line": 2, "start_side": "LEFT", "body": "y"}])

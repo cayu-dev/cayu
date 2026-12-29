@@ -1777,3 +1777,14 @@ def test_required_checks_graphql_left_out_are_unknown_with_a_gap(contexts: Any) 
 
     assert set(_required(facts).values()) == {None}
     assert [gap.fact for gap in facts.gaps] == ["required_checks"]
+
+
+def test_a_check_runs_external_id_is_read_from_rest_and_graphql() -> None:
+    fake = FakeGitHub()
+    fake.add_pull(REPO, 7, head_sha=SHA)
+    fake.add_check_run(REPO, SHA, "Review", app_slug=REVIEWER, external_id="task-41/review")
+    fake.add_status(REPO, SHA, "deploy")
+
+    for checks in (_facts(fake).checks, _commit(fake, reviewer_app=REVIEWER).checks):
+        assert [check.external_id for check in checks.reviewer] == ["task-41/review"]
+        assert [check.external_id for check in checks.ci] == [None]

@@ -1,6 +1,6 @@
-"""Writes that happen once however often a task restarts: a comment or an issue ending with a
-hidden marker, looked up first among what the caller's own login wrote, and a pull request
-looked up by its head branch."""
+"""Writes that happen once however often a task restarts: a comment, a pull request review, a
+reply in a review thread or an issue ending with a hidden marker, looked up first among what
+the caller's own login wrote, and a pull request looked up by its head branch."""
 
 from __future__ import annotations
 
@@ -9,11 +9,12 @@ import json
 import re
 import sys
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
+from itertools import accumulate
 from typing import Any, Literal, TypedDict
 
 from cayu.connectors.github._errors import (
@@ -22,6 +23,8 @@ from cayu.connectors.github._errors import (
     GitHubLookupIncomplete,
     GitHubNotFound,
     GitHubPermissionDenied,
+    GitHubRateLimited,
+    GitHubUnavailable,
     GitHubWriteRefused,
 )
 from cayu.connectors.github.client import DEFAULT_MAX_PAGES, GitHubClient
@@ -33,6 +36,8 @@ MAX_BODY_BYTES = 262_000
 #: The waits before each look for a write whose answer was lost: about 20 seconds in all, past
 #: the 15 seconds GitHub's issues listing has been seen to lag a just-filed issue.
 _RELOOKUP_WAITS_SECONDS = (1.0, 2.0, 4.0, 8.0, 5.0)
+#: How long, in all, they look.
+_RELOOKUP_SECONDS = sum(_RELOOKUP_WAITS_SECONDS)
 #: The writes one client remembers, newest kept, so it finds them again before its listings do.
 _REMEMBERED_WRITES = 1_024
 #: What a direct read of a write answers once it was deleted (410) or moved (a redirect).
@@ -78,6 +83,10 @@ _CLOSED = frozenset({"leave", "reopen", "new"})
 _UPDATE = "cayu.update"
 #: GitHub's account for the commits it makes for a person, such as a merge from the web.
 _WEB_FLOW = "web-flow"
+#: The events ``review_once`` submits a review with; a pending review is never posted.
+_REVIEW_EVENTS = frozenset({"COMMENT", "APPROVE", "REQUEST_CHANGES"})
+#: A review its author hasn't submitted yet: no one else sees it, so it is never the posted one.
+_PENDING = "PENDING"
 _sleep = asyncio.sleep
 
 
@@ -141,14 +150,15 @@ class MarkedComment:
 
 @dataclass(frozen=True)
 class WrittenOnce:
-    """What a write-once call did. ``id`` and ``url`` are the comment's or issue's (None when
-    ``REFUSED``, or when GitHub's answer carried none); ``number`` is the issue's. An issue's
-    ``id``, not its number, links it as a sub-issue. ``duplicates`` are later writes with the
-    same marker by the same login, from writers that raced: comments' ids, issues' numbers. They
-    are reported, never deleted: that would be a second write, which a read-only or narrowly
-    bound caller can't make. ``labelled`` is false when the issue lacks one of the ``labels``
-    asked for, and ``assigned`` when it lacks one of the ``assignees``: GitHub drops labels the
-    writer can't set and people who can't be assigned, and people remove them.
+    """What a write-once call did. ``id`` and ``url`` are the comment's, review's or issue's
+    (None when ``REFUSED``, or when GitHub's answer carried none); ``number`` is the issue's. An
+    issue's ``id``, not its number, links it as a sub-issue. ``duplicates`` are later writes with
+    the same marker by the same login, from writers that raced: comments' and reviews' ids,
+    issues' numbers. They are reported, never deleted: that would be a second write, which a
+    read-only or narrowly bound caller can't make. ``labelled`` is false when the issue lacks
+    one of the ``labels`` asked for, and ``assigned`` when it lacks one of the ``assignees``:
+    GitHub drops labels the writer can't set and people who can't be assigned, and people
+    remove them.
     ``assignment_error`` is the error that stopped a new issue's assignment, which leaves it
     filed but not ``assigned``: the issue and its ``number`` stand, to be kept for ``known=``,
     and assigning it is left to the caller to retry. ``state`` is a pull request's: open, closed
@@ -397,6 +407,253 @@ async def comment_once(
             return WrittenOnce(WriteOutcome.REFUSED, None, None)
         _remember(gh, target, written["id"])
     return _written(WriteOutcome.CREATED, written, ())
+
+
+async def review_once(
+    gh: GitHubClient,
+    repository: str,
+    number: int,
+    *,
+    marker: Marker,
+    login: str,
+    commit_id: str,
+    event: Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"],
+    body: str = "",
+    comments: Sequence[Mapping[str, Any]] = (),
+    known: int | None = None,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> WrittenOnce:
+    """Review pull request ``number`` once: submit a review of ``commit_id`` with ``event``,
+    its ``body`` ending with ``marker``, and ``comments`` on lines of the diff, each a mapping
+    as GitHub takes it (``path``, ``body``, ``line``, and ``side``, ``start_line``,
+    ``start_side`` for a range).
+
+    The review is looked for first, as ``comment_once`` looks for a comment: ``login``'s
+    submitted reviews in the pull's listing, with ``known`` (the id an earlier call answered)
+    and the one this client last submitted read directly. A review not submitted yet
+    (``PENDING``), such as a person's draft on a personal token's slot, never counts. Of those
+    with ``marker.key`` the earliest is the one (``FOUND``), the others ``duplicates``;
+    else the review is submitted (``CREATED``). A found review is never changed: the key says
+    which review it is, whatever this call's event, body or comments. A listing that stopped
+    at ``max_pages`` without finding it raises ``GitHubLookupIncomplete``. A review whose
+    answer was lost is looked for again for about 20 seconds, never resent: its error is raised
+    when it isn't found, and a retry right then can submit a second one, so retry such a
+    failure after about a minute. A read-only client looks up and answers ``REFUSED``.
+
+    GitHub refuses a comment on a line outside the diff, a range across hunks, a path the
+    pull doesn't change, an approval of one's own pull request or an unknown commit with
+    ``GitHubConflict``, and creates nothing: the same key may then submit a review without the
+    comments. A pending review of ``login``'s on the pull may make GitHub refuse the review
+    too, until it is submitted or discarded.
+
+    A ``position`` (GitHub's older way to place a comment), an event outside the three, an
+    empty ``commit_id``, and a ``COMMENT`` or ``REQUEST_CHANGES`` with no body and no comments
+    (GitHub refuses that review, which the marker would make look written) raise ``ValueError``
+    before any call.
+
+    Not caught: a review submitted by another process, or by one that stopped before keeping
+    its id, that the listing doesn't show yet, is submitted again (GitHub has no count of a
+    pull's reviews to wait on), and so is one made while the slot wrote as another login. Every
+    later call reports the second in ``duplicates``.
+    """
+
+    if event not in _REVIEW_EVENTS:
+        raise ValueError(f"event is one of {sorted(_REVIEW_EVENTS)}, not {event!r}.")
+    if not commit_id.strip():
+        raise ValueError("commit_id is the sha of the commit the review is of.")
+    if any("position" in comment for comment in comments):
+        raise ValueError("A review comment takes line (and side), not position.")
+    if event != "APPROVE" and not body.strip() and not comments:
+        raise ValueError(f"A {event} review has a body or comments.")
+    trusted = await _trusted_login(gh, login)
+    path = f"/repos/{repository}/pulls/{number}/reviews"
+    target: _Target = (repository.lower(), number, f"review {marker.key}")
+    review = {
+        "commit_id": commit_id,
+        "event": event,
+        "body": with_marker(body, marker),
+        "comments": [dict(comment) for comment in comments],
+    }
+
+    def submitted(items: Iterable[Any]) -> list[Mapping[str, Any]]:
+        return [item for item in _matching(items, marker, trusted, None) if _submitted(item)]
+
+    def on_pull(item: Mapping[str, Any]) -> bool:
+        return _submitted(item) and _on_pull(item, number)
+
+    async def listed() -> tuple[list[Mapping[str, Any]], bool]:
+        page = await gh.list(path, max_pages=max_pages)
+        return submitted(page.items), page.complete
+
+    async def found() -> tuple[list[Mapping[str, Any]], bool]:
+        matches, complete = await listed()
+        recalled = await _recalled(
+            gh, target, known, lambda review: f"{path}/{review}", on_pull, marker, trusted, None
+        )
+        return _merged(recalled, matches), complete
+
+    return await _post_once(
+        gh,
+        target,
+        marker,
+        path,
+        find=found,
+        post=lambda: gh.post(path, json=review),
+        relook=listed,
+    )
+
+
+async def reply_once(
+    gh: GitHubClient,
+    repository: str,
+    number: int,
+    comment_id: int,
+    body: str,
+    marker: Marker,
+    *,
+    login: str,
+    known: int | None = None,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> WrittenOnce:
+    """Reply once in the review thread of pull request ``number`` that review comment
+    ``comment_id`` is in: ``body`` ending with ``marker``.
+
+    The thread's first comment is read, and the reply posted to it: GitHub replies to a
+    thread's first comment only. The reply is looked for first, as ``comment_once`` looks for a
+    comment: ``login``'s replies in that thread among the pull's review comments, with
+    ``known`` (the id an earlier call answered), the one this client last posted there and
+    ``comment_id`` itself read directly; so one key may reply once in each of several
+    threads. Of those with ``marker.key`` the earliest is the one (``FOUND``), the others
+    ``duplicates``; else the reply is posted (``CREATED``). A listing that stopped at
+    ``max_pages`` without finding it raises ``GitHubLookupIncomplete``. A reply whose answer
+    was lost is looked for again for about 20 seconds, never resent; retry its error after
+    about a minute. A read-only client looks up and answers ``REFUSED``.
+
+    Before posting, the review comments listed are counted against the ``review_comments``
+    the pull counts: while the listing shows fewer, one just posted may be missing from it, so
+    it is read again for about 20 seconds, and the reply then posted. A ``comment_id`` on
+    another pull request raises ``GitHubNotFound``. So does a deleted one, unless a reply of
+    ``login``'s with the key answers it directly: the thread of a deleted reply can't be told,
+    so naming one raises; a listing cut short by ``max_pages`` raises
+    ``GitHubLookupIncomplete`` instead. A blank ``body`` raises ``ValueError`` before any
+    call. A thread's whole conversation locked, or a body too long, is GitHub's refusal,
+    raised. Reply from a
+    GitHub App's slot, or from a personal token's with no review of its own pending on the
+    pull: GitHub may refuse the reply, or keep it in that draft, unseen.
+
+    Not caught: a reply another process posted that the listing doesn't show after those 20
+    seconds, a review comment deleted while the pull's pages of them are read, or a reply made
+    while the slot wrote as another login, gets a second reply. Every later call reports it in
+    ``duplicates``.
+    """
+
+    if not body.strip():
+        raise ValueError("A reply has a body.")
+    trusted = await _trusted_login(gh, login)
+    listing = f"/repos/{repository}/pulls/{number}/comments"
+
+    def path_of(comment: int) -> str:
+        return f"/repos/{repository}/pulls/comments/{comment}"
+
+    named = await _read_directly(gh, path_of(comment_id))
+    if named is not None and not _on_pull(named, number):
+        raise GitHubNotFound(
+            f"Review comment {comment_id} isn't on pull request {number} of {repository}; "
+            "nothing was posted.",
+            method="GET",
+            path=path_of(comment_id),
+        )
+    root = comment_id if named is None else named.get("in_reply_to_id") or comment_id
+    thread = {root, comment_id}
+    target: _Target = (repository.lower(), number, f"reply {root} {marker.key}")
+
+    def in_thread(item: Mapping[str, Any]) -> bool:
+        return _on_pull(item, number) and item.get("in_reply_to_id") in thread
+
+    def replies(items: Iterable[Any]) -> list[Mapping[str, Any]]:
+        return [item for item in _matching(items, marker, trusted, None) if in_thread(item)]
+
+    async def listed() -> tuple[list[Mapping[str, Any]], bool]:
+        page = await gh.list(listing, max_pages=max_pages)
+        return replies(page.items), page.complete
+
+    async def found() -> tuple[list[Mapping[str, Any]], bool]:
+        page = await gh.list(listing, max_pages=max_pages)
+        recalled = await _recalled(gh, target, known, path_of, in_thread, marker, trusted, None)
+        # The comment named may be the marked reply itself: its own read shows it at once.
+        recalled = _merged(recalled, replies([] if named is None else [named]))
+        matches = _merged(recalled, replies(page.items))
+        for wait in _RELOOKUP_WAITS_SECONDS:
+            if matches or not page.complete or named is None:
+                break
+            # Counted after the listing: a comment made between the two only makes it look again.
+            if len(page.items) >= await _review_comments_on(gh, repository, number):
+                break
+            await _sleep(wait)
+            page = await gh.list(listing, max_pages=max_pages)
+            matches = _merged(recalled, replies(page.items))
+        if not matches and named is None:
+            # Only a whole listing says no reply is under it.
+            _check_complete(page.complete, listing, marker)
+            raise GitHubNotFound(
+                f"Review comment {comment_id} of {repository} is gone, with no reply marked "
+                f"{marker.key} under it; nothing was posted.",
+                method="GET",
+                path=path_of(comment_id),
+            )
+        return matches, page.complete
+
+    return await _post_once(
+        gh,
+        target,
+        marker,
+        listing,
+        find=found,
+        post=lambda: gh.post(f"{listing}/{root}/replies", json={"body": with_marker(body, marker)}),
+        relook=listed,
+    )
+
+
+async def _post_once(
+    gh: GitHubClient,
+    target: _Target,
+    marker: Marker,
+    path: str,
+    *,
+    find: _Lookup,
+    post: Callable[[], Awaitable[Any]],
+    relook: _Lookup,
+) -> WrittenOnce:
+    """``review_once``'s and ``reply_once``'s turn on ``target``: what ``find`` finds, earliest
+    first, else what ``post`` writes, a lost answer looked for with ``relook``."""
+
+    async with _one_writer(gh, target):
+        found, complete = await find()
+        if found:
+            _remember(gh, target, found[0]["id"])
+            return _written(WriteOutcome.FOUND, found[0], _ids(found[1:], "id"))
+        _check_complete(complete, path, marker)
+        written = await _write(post(), lookup=relook)
+        if written is None:
+            return WrittenOnce(WriteOutcome.REFUSED, None, None)
+        _remember(gh, target, written["id"])
+    return _written(WriteOutcome.CREATED, written, ())
+
+
+def _submitted(review: Mapping[str, Any]) -> bool:
+    return review.get("state") != _PENDING
+
+
+def _on_pull(item: Mapping[str, Any], number: int) -> bool:
+    """Whether a review or review comment is on pull request ``number``."""
+
+    return str(item.get("pull_request_url") or "").endswith(f"/pulls/{number}")
+
+
+async def _review_comments_on(gh: GitHubClient, repository: str, number: int) -> int:
+    """How many review comments pull request ``number`` counts itself."""
+
+    return (await gh.get(f"/repos/{repository}/pulls/{number}"))["review_comments"]
 
 
 async def file_issue_once(
@@ -1257,13 +1514,39 @@ async def _write(sending: Awaitable[Any], *, lookup: _Lookup | None) -> Mapping[
 
 
 async def _relooked(lookup: _Lookup, error: GitHubError) -> list[Mapping[str, Any]]:
-    """What ``lookup`` finds after each of ``_RELOOKUP_WAITS_SECONDS``. A lookup that
-    fails, or finds nothing by then, raises ``error``, the write's own."""
+    """What ``lookup`` finds at each of the times ``_RELOOKUP_WAITS_SECONDS`` add up to. A look
+    that finds GitHub unavailable waits for the next; one rate limited waits for the next that
+    is also past GitHub's ``retry_after``, and when none is, nothing more is sent and ``error``
+    is raised, naming the wait. A look that fails otherwise, or nothing found by the last,
+    raises ``error``, the write's own."""
 
-    for wait in _RELOOKUP_WAITS_SECONDS:
-        await _sleep(wait)
+    # Seconds are counted from the lost write by the waits alone, so a look's own time only
+    # adds to them: a look rate limited at ``waited`` sends nothing before ``waited +
+    # retry_after`` has passed since its answer.
+    waited = 0.0
+    not_before = 0.0
+    for scheduled in accumulate(_RELOOKUP_WAITS_SECONDS):
+        at = max(scheduled, not_before)
+        if at <= waited:
+            continue
+        await _sleep(at - waited)
+        waited = at
         try:
             found, _ = await lookup()
+        except GitHubRateLimited as limited:
+            wait = limited.retry_after or 0.0
+            not_before = waited + wait
+            if not_before > _RELOOKUP_SECONDS:
+                error.add_note(
+                    f"GitHub asked for {wait:g} seconds before the next look, which would "
+                    f"be past the {_RELOOKUP_SECONDS:g} the write is looked for; look again "
+                    "after that wait."
+                )
+                raise error from limited
+            continue
+        except GitHubUnavailable:
+            # A look GitHub couldn't answer says nothing: the next one looks again.
+            continue
         except GitHubError:
             raise error from None
         if found:

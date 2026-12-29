@@ -9,8 +9,9 @@ commit's sha); the writes an application makes take effect as GitHub's do, and e
 recorded in ``requests``.
 
 It answers the REST routes agents use (a repository, pulls (opened, read, edited) and their
-files, merges, branch updates, compares, commits and their files and pull requests, branches,
-tags, refs (created, moved, deleted), file contents, the Git Data API's blobs, trees and commits,
+files, reviews (submitted with their comments, read) and replies in review threads, merges,
+branch updates, compares, commits and their files and pull requests, branches, tags, refs
+(created, moved, deleted), file contents, the Git Data API's blobs, trees and commits,
 a commit's archive, check runs, workflow runs and their reruns and logs, issues, their events, assignees,
 sub-issues and parent, comments, an issue's labels and the repository's, releases and
 collaborator permissions). Any other route, query filter or body field raises
@@ -104,6 +105,19 @@ _GRAPHQL_MERGEABLE = {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}
 _FORBIDDABLE = frozenset({"reviewThreads", "isRequired"})
 _FORBIDDEN = "Resource not accessible by integration"
 _PULL_REF = re.compile(r"refs/pull/(\d+)/head")
+#: A hunk's header in a file's patch: where its lines start in the old file and the new, and
+#: how many (one when the count is left out).
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+#: The state a review is submitted in, by its event.
+_SUBMITTED_AS = {
+    "COMMENT": "COMMENTED",
+    "APPROVE": "APPROVED",
+    "REQUEST_CHANGES": "CHANGES_REQUESTED",
+}
+_PENDING_REVIEW = "PENDING"
+_SIDES = frozenset({"LEFT", "RIGHT"})
+#: What the fake places a review's comment by.
+_REVIEW_COMMENT_FIELDS = frozenset({"path", "body", "line", "side", "start_line", "start_side"})
 #: What a merge method may be.
 _MERGE_METHODS = frozenset({"merge", "squash", "rebase"})
 #: Who commits a merge GitHub makes.
@@ -226,12 +240,16 @@ class ReviewThreadComment(Comment):
 
     commit_id: str = ""
     pending: bool = False
+    #: The review the comment came in: a submitted review's, or the review GitHub makes for a
+    #: reply. None for one a test added without a review.
+    review_id: int | None = None
 
 
 @dataclass
 class ReviewThread:
     """A review thread on a file. ``line`` is where it is now: GitHub answers null once it is
-    ``outdated``, which a test sets with it."""
+    ``outdated``, which a test sets with it. ``side`` is the diff's side it is on (``RIGHT`` the
+    new file, ``LEFT`` the old); ``start_line`` and ``start_side`` begin a range of lines."""
 
     id: str
     path: str
@@ -240,6 +258,9 @@ class ReviewThread:
     resolved: bool = False
     outdated: bool = False
     comments: list[ReviewThreadComment] = field(default_factory=list)
+    side: str = field(default="RIGHT", kw_only=True)
+    start_line: int | None = field(default=None, kw_only=True)
+    start_side: str | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -538,7 +559,7 @@ class FakeGitHub:
     """GitHub in memory, behind a connection slot: give it where a ``ConnectionClient`` goes,
     or take ``client()``. Writes are by ``login``; listings answer ``page_size`` items a page
     at most, with GitHub's next-page links, so a test of paging needs only a few items.
-    ``listing_lag`` leaves an issue or comment out of the issues and comments listings until
+    ``listing_lag`` leaves an issue, comment, review or review comment out of its listing until
     it is that old by ``clock``, as GitHub's listings show a new one seconds late; reading it
     directly finds it at once. Times are answered, filtered and sorted in whole seconds, and a
     ``since`` with a fraction leaves out a comment of that second, but no issue, as on GitHub."""
@@ -1566,6 +1587,7 @@ def _check_context(
         "detailsUrl": check.details_url,
         "startedAt": _iso(check.started_at) if check.started_at else None,
         "completedAt": _iso(check.completed_at) if check.completed_at else None,
+        "externalId": check.external_id,
         "checkSuite": {"app": {"slug": check.app_slug}, "workflowRun": workflow_run},
     }
 
@@ -1728,6 +1750,9 @@ def _pull_body(repository: Repository, pull: PullRequest, *, full: bool) -> dict
         mergeable, state = _read_mergeability(repository, pull)
         body.update(
             comments=len(pull.comments),
+            review_comments=sum(
+                not comment.pending for thread in pull.review_threads for comment in thread.comments
+            ),
             merged=pull.merged,
             merged_by=_user(pull.merged_by) if pull.merged_by else None,
             mergeable=mergeable,
@@ -2229,23 +2254,98 @@ def _update_branch(r: _Served) -> ConnectionResponse:
     return reply(202, {"message": "Updating pull request branch.", "url": url})
 
 
+def _review_body(repository: Repository, pull: PullRequest, review: Review) -> dict[str, Any]:
+    return {
+        "id": review.id,
+        "user": _user(review.author),
+        "state": review.state,
+        "body": review.body,
+        "commit_id": review.commit_id,
+        "submitted_at": _iso(review.submitted_at),
+        "html_url": f"{_html(repository, 'pull', pull.number)}#pullrequestreview-{review.id}",
+        "pull_request_url": f"{API_URL}/repos/{repository.full_name}/pulls/{pull.number}",
+    }
+
+
+def _review_comment_body(
+    repository: Repository, pull: PullRequest, thread: ReviewThread, comment: ReviewThreadComment
+) -> dict[str, Any]:
+    body = {
+        "id": comment.id,
+        "pull_request_review_id": comment.review_id,
+        "user": _user(comment.author),
+        "body": comment.body,
+        "path": thread.path,
+        "line": None if thread.outdated else thread.line,
+        "original_line": thread.original_line,
+        "side": thread.side,
+        "start_line": None if thread.outdated else thread.start_line,
+        "start_side": thread.start_side,
+        "commit_id": comment.commit_id,
+        "created_at": _iso(comment.created_at),
+        "updated_at": _iso(comment.updated_at),
+        "html_url": f"{_html(repository, 'pull', pull.number)}#discussion_r{comment.id}",
+        "pull_request_url": f"{API_URL}/repos/{repository.full_name}/pulls/{pull.number}",
+    }
+    if comment is not thread.comments[0]:
+        body["in_reply_to_id"] = thread.comments[0].id
+    return body
+
+
 def _list_reviews(r: _Served) -> ConnectionResponse:
     pull = r.item(PullRequest)
     if pull is None:
         return _not_found()
     r.filters()
     reviews = [
-        {
-            "id": review.id,
-            "user": _user(review.author),
-            "state": review.state,
-            "body": review.body,
-            "commit_id": review.commit_id,
-            "submitted_at": _iso(review.submitted_at),
-        }
+        _review_body(r.repository, pull, review)
         for review in pull.reviews
+        if r.fake.listed(review.submitted_at)
     ]
     return r.page(reviews)
+
+
+def _get_review(r: _Served) -> ConnectionResponse:
+    pull = r.item(PullRequest)
+    review = _review_of(pull, int(r.groups[1]))
+    if pull is None or review is None:
+        return _not_found()
+    return reply(200, _review_body(r.repository, pull, review))
+
+
+def _review_of(pull: PullRequest | None, wanted: int) -> Review | None:
+    reviews = [] if pull is None else pull.reviews
+    return next((review for review in reviews if review.id == wanted), None)
+
+
+def _list_comments_of_review(r: _Served) -> ConnectionResponse:
+    """A review's comments, oldest first: those it was submitted with, or a reply's."""
+
+    pull = r.item(PullRequest)
+    review = _review_of(pull, int(r.groups[1]))
+    if pull is None or review is None:
+        return _not_found()
+    r.filters()
+    return r.page(
+        [
+            _review_comment_body(r.repository, pull, thread, comment)
+            for thread, comment in _thread_comments(pull)
+            if comment.review_id == review.id
+        ]
+    )
+
+
+def _thread_comments(pull: PullRequest) -> list[tuple[ReviewThread, ReviewThreadComment]]:
+    """Every submitted comment of a pull's review threads, oldest first; a pending one is seen
+    by its author alone, whom the fake doesn't tell apart, so by no one."""
+
+    found = [
+        (thread, comment)
+        for thread in pull.review_threads
+        for comment in thread.comments
+        if not comment.pending
+    ]
+    return sorted(found, key=lambda item: (_second(item[1].created_at), item[1].id))
 
 
 def _list_review_comments(r: _Served) -> ConnectionResponse:
@@ -2255,26 +2355,191 @@ def _list_review_comments(r: _Served) -> ConnectionResponse:
     if pull is None:
         return _not_found()
     r.filters()
-    comments = []
-    for thread in pull.review_threads:
-        for comment in thread.comments:
-            if comment.pending:
-                continue
-            body = {
-                "id": comment.id,
-                "user": _user(comment.author),
-                "body": comment.body,
-                "path": thread.path,
-                "line": None if thread.outdated else thread.line,
-                "original_line": thread.original_line,
-                "commit_id": comment.commit_id,
-                "created_at": _iso(comment.created_at),
-                "updated_at": _iso(comment.updated_at),
-            }
-            if comment is not thread.comments[0]:
-                body["in_reply_to_id"] = thread.comments[0].id
-            comments.append(body)
-    return r.page(sorted(comments, key=lambda comment: (comment["created_at"], comment["id"])))
+    return r.page(
+        [
+            _review_comment_body(r.repository, pull, thread, comment)
+            for thread, comment in _thread_comments(pull)
+            if r.fake.listed(comment.created_at)
+        ]
+    )
+
+
+def _get_review_comment(r: _Served) -> ConnectionResponse:
+    wanted = int(r.groups[0])
+    for pull in r.repository.pulls:
+        for thread, comment in _thread_comments(pull):
+            if comment.id == wanted:
+                return reply(200, _review_comment_body(r.repository, pull, thread, comment))
+    return _not_found()
+
+
+def _unresolved(error: str) -> ConnectionResponse:
+    """The reviews endpoint's refusal of a review it can't take, as remembered of GitHub and
+    not checked against it: rely on the status, not the text."""
+
+    return _error(422, "Unprocessable Entity", errors=[error])
+
+
+def _pending_review(r: _Served, pull: PullRequest) -> bool:
+    login = r.fake.login.casefold()
+    return any(
+        review.state == _PENDING_REVIEW and review.author.casefold() == login
+        for review in pull.reviews
+    )
+
+
+def _create_review(r: _Served) -> ConnectionResponse:
+    """Submit a review of the pull, with a thread for each of its ``comments``, all or none:
+    everything is checked before anything changes, as GitHub creates a review whole. A comment
+    is placed by ``line`` (and ``side``, ``start_line``, ``start_side``) against the patch of
+    its file among the pull's files, which a test gives with ``ChangedFile.patch``. Refused
+    with 422 (``_unresolved``): an event other than the three, approving or asking changes of
+    one's own pull, no body and no comments for anything but an approval, a commit the fake
+    doesn't know (one it knows outside the pull is taken), a path the pull doesn't change, a
+    line outside its side's hunks, a range across hunks or ending before it starts on its side,
+    and a review while the login has one pending.
+
+    Not modelled, so ``NotImplementedError``: a pending review (no ``event``), a comment's
+    ``position``, a comment on a file without a patch, and comments on a commit other than the
+    pull's head (a review of an older commit without comments is taken). Every review the test
+    added is listed and read, a pending one of another login's too, which GitHub shows its
+    author alone."""
+
+    pull = r.item(PullRequest)
+    if pull is None:
+        return _not_found()
+    asked = r.asked("commit_id", "body", "event", "comments")
+    event = asked.get("event")
+    if event is None:
+        raise r.fake.unanswerable(
+            r.call, "FakeGitHub doesn't model pending reviews; submit one with an event."
+        )
+    body = asked.get("body") or ""
+    comments = asked.get("comments") or []
+    if event not in _SUBMITTED_AS:
+        return _unresolved(f"Event {event} is not one of {', '.join(sorted(_SUBMITTED_AS))}")
+    if event != "COMMENT" and pull.author.casefold() == r.fake.login.casefold():
+        verb = "approve" if event == "APPROVE" else "request changes on"
+        return _unresolved(f"Can not {verb} your own pull request")
+    if event != "APPROVE" and not body.strip() and not comments:
+        return _unresolved(f"Body is required when submitting a {event} review")
+    if _pending_review(r, pull):
+        return _unresolved("User can only have one pending review per pull request")
+    head = _head(r.repository, pull)
+    commit = asked.get("commit_id") or head
+    if commit != head and not _known_commit(r.repository, commit):
+        return _unresolved("Commit could not be resolved")
+    if commit != head and comments:
+        raise r.fake.unanswerable(
+            r.call, "FakeGitHub places a review's comments on the pull's head only."
+        )
+    changed = {item.filename: item for item in _pull_changes(r, pull)} if comments else {}
+    threads = []
+    for comment in comments:
+        placed = _placed(r, changed, comment)
+        if isinstance(placed, ConnectionResponse):
+            return placed
+        threads.append(placed)
+    login, repository = r.fake.login, r.repository.full_name
+    review = r.fake.add_review(
+        repository, pull.number, login, state=_SUBMITTED_AS[event], body=body, commit_id=commit
+    )
+    for comment, place in zip(comments, threads, strict=True):
+        thread = r.fake.add_review_thread(
+            repository, pull.number, comment["path"], comment["body"], author=login, **place
+        )
+        thread.comments[0].review_id = review.id
+    return reply(200, _review_body(r.repository, pull, review))
+
+
+def _placed(
+    r: _Served, changed: Mapping[str, ChangedFile], comment: Any
+) -> dict[str, Any] | ConnectionResponse:
+    """Where a review's ``comment`` goes on the diff, as a thread's settings; GitHub's refusal
+    when it can't go there."""
+
+    if not isinstance(comment, dict):
+        return _unresolved("A review comment is an object")
+    if "position" in comment:
+        raise r.fake.unanswerable(
+            r.call, "FakeGitHub doesn't model a review comment's position; give its line."
+        )
+    unknown = set(comment) - _REVIEW_COMMENT_FIELDS
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise r.fake.unanswerable(r.call, f"FakeGitHub doesn't model {names} in a review comment.")
+    line, start = comment.get("line"), comment.get("start_line")
+    side = comment.get("side", "RIGHT")
+    start_side = comment.get("start_side", side) if start is not None else None
+    if not comment.get("body") or type(line) is not int:
+        return _unresolved("A review comment has a body and a line")
+    if side not in _SIDES or start_side not in (*_SIDES, None):
+        return _unresolved("Side must be LEFT or RIGHT")
+    found = changed.get(comment.get("path") or "")
+    if found is None:
+        return _unresolved("Path could not be resolved")
+    if found.patch is None:
+        raise r.fake.unanswerable(
+            r.call, f"FakeGitHub places no comment on {found.filename}, which has no patch."
+        )
+    hunk = _hunk_of(found.patch, side, line)
+    if hunk is None:
+        return _unresolved("Line could not be resolved")
+    if start is None and "start_side" in comment:
+        return _unresolved("Start side needs a start line")
+    if start is not None and (
+        type(start) is not int
+        or (start_side == side and start >= line)
+        or _hunk_of(found.patch, start_side or side, start) != hunk
+    ):
+        return _unresolved("Start line could not be resolved")
+    return {"line": line, "side": side, "start_line": start, "start_side": start_side}
+
+
+def _hunk_of(patch: str, side: str, line: int) -> int | None:
+    """Which hunk of ``patch`` shows ``line`` on ``side`` (``LEFT`` the old file's lines,
+    ``RIGHT`` the new's); None when none does."""
+
+    for index, hunk in enumerate(_HUNK.finditer(patch)):
+        start, count = hunk.group(1, 2) if side == "LEFT" else hunk.group(3, 4)
+        if int(start) <= line < int(start) + (1 if count is None else int(count)):
+            return index
+    return None
+
+
+def _reply_in_thread(r: _Served) -> ConnectionResponse:
+    """Reply in the review thread whose first comment the route names, in a review GitHub
+    makes for the reply (``COMMENTED``, with no body). A reply while the login has a review
+    pending is refused 422, a refusal not checked against GitHub: it may instead keep the reply
+    in that draft. A reply to a reply isn't modelled: GitHub documents replies to a thread's
+    first comment only."""
+
+    pull = r.item(PullRequest)
+    if pull is None:
+        return _not_found()
+    body = r.asked("body").get("body")
+    if not body:
+        return _invalid("PullRequestReviewComment", "body")
+    wanted = int(r.groups[1])
+    found = next(
+        ((thread, comment) for thread, comment in _thread_comments(pull) if comment.id == wanted),
+        None,
+    )
+    if found is None:
+        return _not_found()
+    thread, comment = found
+    if comment is not thread.comments[0]:
+        raise r.fake.unanswerable(
+            r.call, "FakeGitHub doesn't model a reply to a reply; reply to the thread's first."
+        )
+    if _pending_review(r, pull):
+        return _unresolved("User can only have one pending review per pull request")
+    login, repository = r.fake.login, r.repository.full_name
+    review = r.fake.add_review(repository, pull.number, login, state="COMMENTED", body="")
+    added = r.fake.add_thread_comment(
+        repository, pull.number, thread, body, author=login, review_id=review.id
+    )
+    return reply(201, _review_comment_body(r.repository, pull, thread, added))
 
 
 def _request_reviewers(r: _Served) -> ConnectionResponse:
@@ -3788,7 +4053,12 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionRespons
         ("PUT", r"pulls/(\d+)/merge", _merge),
         ("PUT", r"pulls/(\d+)/update-branch", _update_branch),
         ("GET", r"pulls/(\d+)/reviews", _list_reviews),
+        ("POST", r"pulls/(\d+)/reviews", _create_review),
+        ("GET", r"pulls/(\d+)/reviews/(\d+)", _get_review),
+        ("GET", r"pulls/(\d+)/reviews/(\d+)/comments", _list_comments_of_review),
         ("GET", r"pulls/(\d+)/comments", _list_review_comments),
+        ("POST", r"pulls/(\d+)/comments/(\d+)/replies", _reply_in_thread),
+        ("GET", r"pulls/comments/(\d+)", _get_review_comment),
         ("POST", r"pulls/(\d+)/requested_reviewers", _request_reviewers),
         ("GET", r"compare/(.+)\.\.\.(.+)", _compare),
         ("GET", r"git/commits/([^/]+)", _get_commit),

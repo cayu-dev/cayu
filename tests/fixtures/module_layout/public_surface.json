@@ -988,6 +988,8 @@
           "markers_of",
           "open_pull_request_once",
           "plain_text",
+          "reply_once",
+          "review_once",
           "trusted_markers",
           "with_marker"
         ],

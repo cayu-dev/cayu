@@ -787,7 +787,8 @@ attempts; `PullRequestList.complete` is false when `max_pages` (10) stopped it.
 - **Checks.** `PullChecks.ci` holds the head's check runs and commit statuses, each a
   `PullCheck` with its `conclusion` and `workflow_run` (a `CheckWorkflowRun`: its id and, from
   `read_pull`, the `attempt` the check ran in; None for a job a rerun of the failed jobs kept
-  from an earlier attempt). `reviewer_app="acme-reviewer"` puts the check runs that App made in
+  from an earlier attempt), and the `external_id` a check run's creator stored with it.
+  `reviewer_app="acme-reviewer"` puts the check runs that App made in
   `PullChecks.reviewer`, whatever they are named: a workflow job with the same name stays CI.
   `PullChecks.state`, over CI only, is `failed` when a finished check concluded other than
   `success`, `neutral` or `skipped`, even if some weren't read; else `unknown` when some weren't
@@ -910,15 +911,64 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   processes can both write; every later call then answers the earliest, and the others in
   `duplicates` (comments' ids, issues' numbers), which are reported and never deleted. A write
   whose answer was lost is never resent: the listing is read again after 1, 2, 4, 8 and 5
-  seconds, and not found by then, its `ambiguous` error is raised. A read-only client looks
-  up, and its refused write answers `refused`. Inline review comments and reviews aren't
-  covered.
+  seconds (a look that finds GitHub unavailable waits for the next; a rate limit the client
+  doesn't wait out itself puts the next look past GitHub's `retry_after`, and when that is past
+  the 20 seconds nothing more is sent), and not found by then, its `ambiguous` error is raised,
+  with a note naming any such wait. A wait the client takes inside a look adds to the 20
+  seconds. Retry such an error after about a minute, or after that wait when longer, not at
+  once: GitHub may finish a large write after it timed out, and its listing may show it late.
+  A read-only client looks up, and its refused write answers `refused`.
+- **Inside a task step.** Put what makes the write one in the key: the claim token of
+  `act_once`, or the task's id and step. Reconcile with the same call on `gh.read_only_view()`:
+  `found` gives the id, and `refused` says none was found (pass `known=` when the id was kept:
+  a listing can show a new write seconds late).
+- **Check runs need no marker.** GitHub stores a check run's `external_id` as its creator gives
+  it and returns it in every listing, so an application that creates check runs puts its task id
+  there and finds its own check by it: `PullCheck.external_id`.
 - **Model text.** `plain_text(text, limit=...)`, for any text a model wrote into a body, puts
   a zero-width space after each `@`, so it mentions no one (a mention can start a bot's
   command) while an address still reads as written, and removes the HTML comment delimiters
   `<!--` and `-->`, so a comment's text shows instead of hiding. Other HTML is left as it is.
   A character reference to `@`, numeric or named (`&commat;`), gets the same space, since
   GitHub renders it as a live mention.
+
+#### A review, and a reply in its thread
+
+`review_once(gh, repository, number, marker=..., login=..., commit_id=..., event=..., body=...,
+comments=[...])` submits a pull request review once, and `reply_once(gh, repository, number,
+comment_id, body, marker, login=...)` replies once in a review thread. Both answer a
+`WrittenOnce` with the review's or reply's `id` and `url`, by the marker, trust, lookup, race and
+lost-answer rules above:
+
+```python
+written = await github.review_once(
+    gh, repo, 42, marker=github.Marker(f"reviewer/{head}"), login=await gh.login(),
+    commit_id=head, event="COMMENT", body=summary,
+    comments=[{"path": "src/app.py", "line": 12, "body": "This can be None."}],
+)
+```
+
+- **Reviews.** The marker ends the review's body; `event` is `COMMENT`, `APPROVE` or
+  `REQUEST_CHANGES`. A review not submitted yet (`PENDING`), such as a person's draft on a
+  personal token's slot, never counts as the one. A found review is left as it is, whatever this
+  call's event, body or comments. A comment takes `path`, `line` and `body`, with `side`,
+  `start_line` and `start_side` for a range; a `position`, a blank `commit_id`, and a `COMMENT`
+  or `REQUEST_CHANGES` with no body and no comments raise `ValueError` before any call. GitHub
+  refuses a line outside the diff, a range across hunks, a path the pull doesn't change, a
+  commit it doesn't know, or approving one's own pull request with `GitHubConflict`, and creates
+  nothing, so the same key can then submit the review without its comments. GitHub has no count
+  of a pull's reviews to wait on, so a review another process just submitted can be submitted
+  again: keep the `id` and pass it as `known=`.
+- **Replies.** The thread's first comment is read, and the reply posted to it, as GitHub replies
+  to a thread's first comment only; any comment of the thread names it. Only replies in that
+  thread count, so one key can reply once in each of several threads. Before posting, the review
+  comments listed are counted against the pull's own `review_comments`, read again for about 20
+  seconds while they are fewer, and the reply then posted. A comment on another pull request
+  raises `GitHubNotFound`, and so does a deleted one unless a reply of the login's with the key
+  answers it directly (the thread of a deleted reply can't be told). A blank body raises
+  `ValueError`. Reply from a GitHub App's slot, or
+  from a token's with no review of its own pending on the pull: GitHub may refuse the reply, or
+  keep it in that draft, unseen.
 
 #### One issue kept up to date
 
@@ -1237,7 +1287,8 @@ assert not fake.unanswered
   Symlinks' contents, a directory's but by GitHub's `object` media type, submodules, refs other than branches, a protected branch's ref update,
   commit signatures and an author date other than the committer's aren't modelled.
 - **Routes.** The repository itself, pulls (open from a branch, list, read, edit, files, merge,
-  update-branch, reviews and review requests, review comments), compare, commits (a branch's, one
+  update-branch, reviews listed, read, submitted and their comments, review requests, review
+  comments listed and read, a reply in a review thread), compare, commits (a branch's, one
   with its files, its git object, its pull requests, its check runs, statuses and combined status),
   branches, a branch's ref and its deletion,
   tags, file contents, a commit's archive (a 302 to a download the fake serves, so
@@ -1250,8 +1301,9 @@ assert not fake.unanswered
   issue's with `since`, or a repository's sorted newest or oldest first, create, read, edit),
   labels (an issue's, and the repository's listed, read and created), releases and a
   collaborator's permission. Listings page with GitHub's next-page links, `page_size` items a
-  page at most. `listing_lag` leaves a new issue or comment out of listings until it is that
-  old by `clock`, as GitHub's listings show one seconds late; a direct read finds it at once.
+  page at most. `listing_lag` leaves a new issue, comment, review or review comment out of
+  listings until it is that old by `clock`, as GitHub's listings show one seconds late; a direct
+  read finds it at once.
 - **Nothing guessed.** A route, query filter, write body field or GraphQL operation the fake
   doesn't answer raises `NotImplementedError` and is kept in `unanswered`: assert it is empty, as
   an application may catch the error. `route(method, pattern, handler)` adds a repository route,
@@ -1271,7 +1323,18 @@ assert not fake.unanswered
   check runs for the jobs it reruns (those it replaced are listed only with `filter=all`), which
   `finish_run` completes; a tree puts each entry on its `base_tree`'s files in turn (`sha: null`
   deletes a path and everything under it); a ref moves only by fast-forward unless `force` is
-  set; `replace_parent` moves a sub-issue from its old parent. Refusals answer GitHub's status, text and order, as checked against
+  set; `replace_parent` moves a sub-issue from its old parent; a review is submitted whole, with
+  a thread for each of its comments, which a test gives each file's `ChangedFile.patch` to place,
+  and a reply joins its thread in a review GitHub makes for it, with no body. A review is refused
+  422 for a comment's line outside its side's hunks, a range across hunks, a path the pull
+  doesn't change, approving or asking changes of one's own pull, no body and no comments, an
+  unknown commit, or a review of the login's pending; a reply while the login has a review
+  pending is refused 422 too, conservatively, as GitHub may keep it in the draft instead. These
+  422s carry the reviews endpoint's shape (`errors` a list of strings), their texts unverified:
+  rely on the status. A pending review, a comment's `position`, a file without a patch, comments
+  on a commit other than the head, and a reply to a reply aren't modelled; every review is
+  listed and read, a pending one of another login's too. Refusals answer GitHub's status, text
+  and order, as checked against
   GitHub, with its `documentation_url` and `status` in the body: a merge of a draft, a closed pull
   or one with conflicts (405), and one behind under `requires_up_to_date` (405; its text is
   unverified), then at a stale `sha` (409); an update-branch at a stale `expected_head_sha`, then

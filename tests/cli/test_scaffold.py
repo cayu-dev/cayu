@@ -3469,6 +3469,8 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
         ("cayu.tools", "terminal_payload_limit"),
         ("cayu.connectors.github", "comment_once"),
         ("cayu.connectors.github", "file_issue_once"),
+        ("cayu.connectors.github", "review_once"),
+        ("cayu.connectors.github", "reply_once"),
         ("cayu.connectors.github", "Marker"),
         ("cayu.connectors.github", "GitHubClient"),
         ("cayu.tasks", "task_steps"),

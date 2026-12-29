@@ -60,6 +60,8 @@ from cayu.connectors.github.markers import marker_of as marker_of
 from cayu.connectors.github.markers import markers_of as markers_of
 from cayu.connectors.github.markers import open_pull_request_once as open_pull_request_once
 from cayu.connectors.github.markers import plain_text as plain_text
+from cayu.connectors.github.markers import reply_once as reply_once
+from cayu.connectors.github.markers import review_once as review_once
 from cayu.connectors.github.markers import trusted_markers as trusted_markers
 from cayu.connectors.github.markers import with_marker as with_marker
 from cayu.connectors.github.pulls import MAX_LIST_PAGE_SIZE as MAX_LIST_PAGE_SIZE

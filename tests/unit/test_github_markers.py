@@ -18,7 +18,7 @@ from tests.connector_broker_support import FakeBroker, Refusal
 from cayu.connections import ConnectionCallError, ConnectionResponse
 from cayu.connectors import github
 from cayu.connectors.github import markers as markers_module
-from cayu.connectors.github.testing import Call, FakeGitHub, reply
+from cayu.connectors.github.testing import Call, ChangedFile, FakeGitHub, reply
 
 REPO = "acme/widgets"
 COURIER = "acme-courier[bot]"
@@ -1630,3 +1630,666 @@ def test_a_branch_moved_while_it_was_reset_is_opened_only_with_the_same_tree(
         return
     opened = _open(fake, leftover="reset")
     assert opened.outcome is github.WriteOutcome.CREATED
+
+
+# A review, and a reply in its thread, once.
+
+PULL = 8
+REVIEWS = f"/repos/{REPO}/pulls/{PULL}/reviews"
+REVIEW_COMMENTS = f"/repos/{REPO}/pulls/{PULL}/comments"
+#: Two hunks: the new file's lines 1-4 and 21-23.
+PATCH = "@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n@@ -20,2 +21,3 @@\n x\n+y\n z\n"
+NOTE = {"path": "app.py", "line": 2, "body": "Why b?"}
+
+
+def _pulled(fakes: Fakes, login: str = COURIER, **settings: Any) -> FakeGitHub:
+    fake = fakes(login, **settings)
+    fake.add_pull(REPO, PULL, files=[ChangedFile("app.py", patch=PATCH)])
+    return fake
+
+
+def _pull_of(fake: FakeGitHub) -> Any:
+    return fake.repository(REPO).issues[PULL]
+
+
+def _head_of(fake: FakeGitHub) -> str:
+    return _pull_of(fake).head_sha
+
+
+def _review_once(fake: FakeGitHub, key: str = "reviewer/abc", **kwargs: Any) -> Any:
+    gh = kwargs.pop("gh", None) or fake.client(read_retries=0)
+    kwargs.setdefault("login", COURIER)
+    kwargs.setdefault("commit_id", _head_of(fake))
+    kwargs.setdefault("event", "COMMENT")
+    kwargs.setdefault("body", "One note.")
+    kwargs.setdefault("comments", [NOTE])
+    return run(github.review_once(gh, REPO, PULL, marker=github.Marker(key), **kwargs))
+
+
+def _reviews(fake: FakeGitHub) -> list[Any]:
+    return _pull_of(fake).reviews
+
+
+def _marked_review(fake: FakeGitHub, key: str, author: str = COURIER, **settings: Any) -> Any:
+    body = github.with_marker("Earlier.", github.Marker(key))
+    return fake.add_review(REPO, PULL, author, body=body, **settings)
+
+
+def _thread(fake: FakeGitHub, body: str = "Why b?") -> Any:
+    return fake.add_review_thread(REPO, PULL, "app.py", body, line=2)
+
+
+def _reply_once(fake: FakeGitHub, comment_id: int, key: str = "bot/reply/abc", **kwargs: Any):
+    gh = kwargs.pop("gh", None) or fake.client(read_retries=0)
+    body = kwargs.pop("body", "Fixed in abc.")
+    kwargs.setdefault("login", COURIER)
+    return run(github.reply_once(gh, REPO, PULL, comment_id, body, github.Marker(key), **kwargs))
+
+
+def _replies(thread: Any) -> list[Any]:
+    return thread.comments[1:]
+
+
+def _posts(fake: FakeGitHub, path: str) -> int:
+    return sum(call.path == path for call in fake.writes())
+
+
+def test_a_review_is_submitted_once_with_its_comments_and_found_after(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    written = _review_once(fake)
+    [review] = _reviews(fake)
+    [thread] = _pull_of(fake).review_threads
+
+    assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, review.id)
+    assert written.url is not None and written.url.endswith(f"#pullrequestreview-{review.id}")
+    assert github.marker_of(review.body) == github.Marker("reviewer/abc")
+    assert (thread.line, thread.comments[0].body, thread.comments[0].review_id) == (
+        2,
+        "Why b?",
+        review.id,
+    )
+    again = _review_once(fake, body="Another text.", comments=[])
+    assert (again.outcome, again.id, again.duplicates) == (github.WriteOutcome.FOUND, review.id, ())
+    assert _posts(fake, REVIEWS) == 1
+
+
+def test_raced_reviews_converge_on_the_earliest_and_report_the_rest(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    first = _marked_review(fake, "reviewer/abc")
+    second = _marked_review(fake, "reviewer/abc", state="APPROVED")
+    written = _review_once(fake)
+
+    assert (written.outcome, written.id, written.duplicates) == (
+        github.WriteOutcome.FOUND,
+        first.id,
+        (second.id,),
+    )
+    assert fake.writes() == []
+
+
+def test_a_lagging_listing_finds_the_review_by_known_or_by_this_clients_memory(
+    fakes: Fakes,
+) -> None:
+    fake = _pulled(fakes, listing_lag=timedelta(seconds=30))
+    gh = fake.client(read_retries=0)
+    created = _review_once(fake, gh=gh)
+
+    assert _review_once(fake, gh=gh).outcome is github.WriteOutcome.FOUND
+    found = _review_once(fake, known=created.id)
+    assert (found.outcome, found.id) == (github.WriteOutcome.FOUND, created.id)
+    assert _posts(fake, REVIEWS) == 1
+    # The documented limit: a new process that kept no id, within the lag, submits again.
+    assert _review_once(fake).outcome is github.WriteOutcome.CREATED
+    assert len(_reviews(fake)) == 2
+
+
+def test_a_review_whose_answer_was_lost_is_looked_up_not_resent(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = _pulled(fakes, listing_lag=timedelta(seconds=2))
+    fake.fail("POST", REVIEWS, status=502, lands=True)
+    written = _review_once(fake)
+
+    [review] = _reviews(fake)
+    assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, review.id)
+    assert _posts(fake, REVIEWS) == 1
+    assert waits == [1.0, 2.0]
+
+
+def test_a_lost_review_listed_late_raises_and_a_retry_after_the_lag_finds_it(
+    fakes: Fakes, waits: list[float], now: list[datetime]
+) -> None:
+    fake = _pulled(fakes, listing_lag=timedelta(seconds=40))
+    fake.fail("POST", REVIEWS, status=502, lands=True)
+    with pytest.raises(github.GitHubUnavailable) as raised:
+        _review_once(fake)
+    assert raised.value.ambiguous is True
+    assert sum(waits) == 20.0
+    assert len(_reviews(fake)) == 1
+    # Retried at once from a new process, it can't see the first yet: the documented limit,
+    # and why the docs say to retry after about a minute.
+    assert _review_once(fake).outcome is github.WriteOutcome.CREATED
+    now[0] += timedelta(minutes=1)
+    later = _review_once(fake)
+    first, second = _reviews(fake)
+    assert (later.outcome, later.id, later.duplicates) == (
+        github.WriteOutcome.FOUND,
+        first.id,
+        (second.id,),
+    )
+
+
+def test_a_lost_review_that_didnt_land_raises_and_a_retry_submits_one(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    fake.fail("POST", REVIEWS, status=502)
+    with pytest.raises(github.GitHubUnavailable):
+        _review_once(fake)
+    assert _reviews(fake) == []
+    assert _review_once(fake).outcome is github.WriteOutcome.CREATED
+    assert len(_reviews(fake)) == 1
+    assert _posts(fake, REVIEWS) == 2
+
+
+@pytest.fixture
+def first_look_unavailable(
+    monkeypatch: pytest.MonkeyPatch, waits: list[float], now: list[datetime]
+) -> Callable[[FakeGitHub], None]:
+    """Arms a fake so that the first look after a lost answer finds GitHub unavailable (503)."""
+
+    def arm(fake: FakeGitHub) -> None:
+        armed = [fake]
+
+        async def record(seconds: float) -> None:
+            waits.append(seconds)
+            now[0] += timedelta(seconds=seconds)
+            if armed:
+                armed.pop().fail("GET", "*", status=503)
+
+        monkeypatch.setattr(markers_module, "_sleep", record)
+
+    return arm
+
+
+def test_a_lost_review_is_still_found_when_a_look_finds_github_unavailable(
+    fakes: Fakes, waits: list[float], first_look_unavailable: Callable[[FakeGitHub], None]
+) -> None:
+    fake = _pulled(fakes)
+    first_look_unavailable(fake)
+    fake.fail("POST", REVIEWS, status=502, lands=True)
+    written = _review_once(fake)
+
+    assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, _reviews(fake)[0].id)
+    assert waits == [1.0, 2.0]
+    assert _posts(fake, REVIEWS) == 1
+
+
+def test_each_write_once_helper_looks_on_after_a_look_finds_github_unavailable(
+    fakes: Fakes, waits: list[float], first_look_unavailable: Callable[[FakeGitHub], None]
+) -> None:
+    comment = fakes()
+    first_look_unavailable(comment)
+    comment.fail("POST", COMMENTS, status=502, lands=True)
+    assert _comment_once(comment).outcome is github.WriteOutcome.CREATED
+    assert waits == [1.0, 2.0]
+
+    issue = fakes(BOT)
+    first_look_unavailable(issue)
+    issue.fail("POST", ISSUES, status=502, lands=True)
+    assert _file(issue).outcome is github.WriteOutcome.CREATED
+    assert len(_filed(issue)) == 1
+
+    kept = fakes(BOT)
+    first_look_unavailable(kept)
+    kept.fail("POST", ISSUES, status=502, lands=True)
+    marker = github.Marker("bot/report")
+    written = run(
+        github.keep_issue_current(
+            kept.client(read_retries=0),
+            REPO,
+            "Report",
+            "All green.",
+            marker,
+            login=BOT,
+            closed="leave",
+        )
+    )
+    assert written.outcome is github.WriteOutcome.CREATED
+    assert len(_filed(kept)) == 1
+
+    opened = fakes(BOT)
+    _base(opened)
+    first_look_unavailable(opened)
+    opened.fail("POST", PULLS, status=502, lands=True)
+    assert _open(opened).outcome is github.WriteOutcome.CREATED
+    assert len(opened.repository(REPO).pulls) == 1
+
+    waits.clear()
+    replied = _pulled(fakes)
+    root = _thread(replied).comments[0]
+    first_look_unavailable(replied)
+    replied.fail("POST", f"{REVIEW_COMMENTS}/{root.id}/replies", status=502, lands=True)
+    assert _reply_once(replied, root.id).outcome is github.WriteOutcome.CREATED
+    assert waits == [1.0, 2.0]
+
+
+@pytest.fixture
+def first_look_rate_limited(
+    monkeypatch: pytest.MonkeyPatch, waits: list[float], now: list[datetime]
+) -> Callable[[FakeGitHub, int], None]:
+    """Arms a fake so that the first look after a lost answer hits a secondary rate limit of
+    ``retry_after`` seconds."""
+
+    def arm(fake: FakeGitHub, retry_after: int) -> None:
+        armed = [fake]
+
+        async def record(seconds: float) -> None:
+            waits.append(seconds)
+            now[0] += timedelta(seconds=seconds)
+            if armed:
+                armed.pop().rate_limit("GET", "*", retry_after=retry_after, secondary=True)
+
+        monkeypatch.setattr(markers_module, "_sleep", record)
+
+    return arm
+
+
+def test_a_rate_limited_look_waits_out_githubs_wait_before_the_next(
+    fakes: Fakes, waits: list[float], first_look_rate_limited: Callable[[FakeGitHub, int], None]
+) -> None:
+    fake = _pulled(fakes, listing_lag=timedelta(seconds=2))
+    first_look_rate_limited(fake, 3)
+    fake.fail("POST", REVIEWS, status=502, lands=True)
+    gh = fake.client(read_retries=0, max_rate_limit_wait_seconds=0)
+    written = _review_once(fake, gh=gh)
+
+    assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, _reviews(fake)[0].id)
+    # Limited at 1 second for 3, the next look is at 4, not at 3.
+    assert waits == [1.0, 3.0]
+    assert _posts(fake, REVIEWS) == 1
+
+
+def test_a_rate_limit_past_the_lookup_sends_nothing_more_and_raises_the_lost_write(
+    fakes: Fakes, waits: list[float], first_look_rate_limited: Callable[[FakeGitHub, int], None]
+) -> None:
+    fake = _pulled(fakes)
+    first_look_rate_limited(fake, 120)
+    fake.fail("POST", REVIEWS, status=502, lands=True)
+    with pytest.raises(github.GitHubUnavailable) as raised:
+        _review_once(fake)
+
+    assert raised.value.ambiguous is True
+    assert isinstance(raised.value.__cause__, github.GitHubRateLimited)
+    assert any("120 seconds" in note for note in raised.value.__notes__)
+    assert waits == [1.0]
+    calls = [(call.method, call.path) for call in fake.requests]
+    assert calls[calls.index(("POST", REVIEWS)) + 1 :] == [("GET", REVIEWS)]
+
+
+def test_an_empty_review_is_refused_before_any_call(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    for event in ("COMMENT", "REQUEST_CHANGES"):
+        with pytest.raises(ValueError, match="has a body or comments"):
+            _review_once(fake, event=event, body="  ", comments=[])
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("asked", "match"),
+    [
+        ({"event": "PENDING"}, "event is one of"),
+        ({"comments": [{"path": "app.py", "position": 3, "body": "x"}]}, "not position"),
+        ({"commit_id": " "}, "commit_id"),
+    ],
+)
+def test_a_review_that_cant_be_submitted_is_refused_before_any_call(
+    fakes: Fakes, asked: dict[str, Any], match: str
+) -> None:
+    fake = _pulled(fakes)
+    with pytest.raises(ValueError, match=match):
+        _review_once(fake, **asked)
+    assert fake.requests == []
+
+
+def test_a_comment_outside_the_diff_is_refused_whole_and_the_same_key_can_fall_back(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = _pulled(fakes)
+    outside = {"path": "app.py", "line": 10, "body": "Not in the diff."}
+    with pytest.raises(github.GitHubConflict):
+        _review_once(fake, comments=[NOTE, outside])
+    assert (_reviews(fake), _pull_of(fake).review_threads) == ([], [])
+    assert waits == []
+
+    fallback = _review_once(fake, body="One note.\n\napp.py:10: Not in the diff.", comments=[])
+    assert fallback.outcome is github.WriteOutcome.CREATED
+    assert len(_reviews(fake)) == 1
+
+
+def test_a_read_only_client_finds_the_review_or_reports_the_refused_one(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    view = fake.client(read_retries=0).read_only_view()
+    refused = _review_once(fake, gh=view)
+    assert (refused.outcome, refused.id) == (github.WriteOutcome.REFUSED, None)
+    assert view.refused == (github.RefusedWrite("POST", REVIEWS, REPO),)
+
+    created = _review_once(fake)
+    found = _review_once(fake, gh=fake.client(read_retries=0).read_only_view())
+    assert (found.outcome, found.id) == (github.WriteOutcome.FOUND, created.id)
+
+
+def test_another_logins_review_with_the_marker_doesnt_stop_the_review(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    _marked_review(fake, "reviewer/abc", author=SOMEONE)
+    assert _review_once(fake).outcome is github.WriteOutcome.CREATED
+
+
+def test_an_app_slot_refuses_any_login_but_its_own_before_a_review_or_reply() -> None:
+    broker = _cloud_slot("github-app")
+    gh = github.GitHubClient(broker.client)
+    marker = github.Marker("k")
+    with pytest.raises(ValueError, match=r"await gh\.login\(\)"):
+        run(
+            github.review_once(
+                gh, REPO, PULL, marker=marker, login=BOT, commit_id="a" * 40, event="APPROVE"
+            )
+        )
+    with pytest.raises(ValueError, match=r"await gh\.login\(\)"):
+        run(github.reply_once(gh, REPO, PULL, 5, "x", marker, login="acme-courier"))
+    assert broker.sent == []
+
+
+def test_a_comment_and_a_review_sharing_a_key_keep_their_own_memories(fakes: Fakes) -> None:
+    fake = fakes(listing_lag=timedelta(seconds=30))
+    fake.add_pull(REPO, PULL, files=[ChangedFile("app.py", patch=PATCH)])
+    gh = fake.client(read_retries=0)
+    marker = github.Marker("bot/abc")
+    comment = run(github.comment_once(gh, REPO, PULL, "Noted.", marker, login=COURIER))
+    review = _review_once(fake, "bot/abc", gh=gh)
+
+    assert review.outcome is github.WriteOutcome.CREATED
+    again = run(github.comment_once(gh, REPO, PULL, "Noted.", marker, login=COURIER))
+    assert (again.outcome, again.id) == (github.WriteOutcome.FOUND, comment.id)
+    assert _review_once(fake, "bot/abc", gh=gh).id == review.id
+    assert len(fake.writes()) == 2
+
+
+def test_a_dismissed_review_is_found_and_a_pending_one_never_counts(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    dismissed = _marked_review(fake, "reviewer/old", state="DISMISSED")
+    assert _review_once(fake, "reviewer/old").id == dismissed.id
+
+    pending = _marked_review(fake, "reviewer/new", state="PENDING")
+    with pytest.raises(github.GitHubConflict):
+        _review_once(fake, "reviewer/new")
+    with pytest.raises(github.GitHubConflict):
+        _review_once(fake, "reviewer/new", known=pending.id)
+    assert _posts(fake, REVIEWS) == 2
+    assert len(_reviews(fake)) == 2
+
+
+def test_one_clients_concurrent_reviews_submit_one(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    gh = fake.client(read_retries=0)
+    marker = github.Marker("reviewer/abc")
+
+    async def both() -> list[Any]:
+        calls = [
+            github.review_once(
+                gh,
+                REPO,
+                PULL,
+                marker=marker,
+                login=COURIER,
+                commit_id=_head_of(fake),
+                event="COMMENT",
+                body="One note.",
+            )
+            for _ in range(2)
+        ]
+        return await asyncio.gather(*calls)
+
+    first, second = run(both())
+    assert {first.outcome, second.outcome} == {
+        github.WriteOutcome.CREATED,
+        github.WriteOutcome.FOUND,
+    }
+    assert first.id == second.id
+    assert _posts(fake, REVIEWS) == 1
+
+
+def test_a_reviews_comments_carry_its_id_and_a_replys_empty_review_never_matches(
+    fakes: Fakes,
+) -> None:
+    fake = _pulled(fakes)
+    review = _review_once(fake)
+    gh = fake.client(read_retries=0)
+    [comment] = run(gh.get(REVIEW_COMMENTS))
+    assert comment["pull_request_review_id"] == review.id
+
+    replied = _reply_once(fake, comment["id"], key="reviewer/abc")
+    assert replied.outcome is github.WriteOutcome.CREATED
+    # The reply's own review has no body, so no marker: the review is still the one found.
+    found = _review_once(fake)
+    assert (found.id, found.duplicates) == (review.id, ())
+
+
+def test_a_marked_review_on_a_later_page_is_found_and_a_page_limit_writes_nothing(
+    fakes: Fakes,
+) -> None:
+    fake = _pulled(fakes, page_size=2)
+    for _ in range(3):
+        fake.add_review(REPO, PULL, SOMEONE, body="Looks fine.")
+    marked = _marked_review(fake, "reviewer/abc")
+    assert _review_once(fake).id == marked.id
+
+    with pytest.raises(github.GitHubLookupIncomplete):
+        _review_once(fake, "reviewer/other", max_pages=1)
+    assert fake.writes() == []
+
+
+def test_a_known_review_on_another_pull_is_skipped(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    fake.add_pull(REPO, 9)
+    elsewhere = fake.add_review(
+        REPO, 9, COURIER, body=github.with_marker("x", github.Marker("reviewer/abc"))
+    )
+    written = _review_once(fake, known=elsewhere.id)
+    assert written.outcome is github.WriteOutcome.CREATED
+
+
+def test_a_starter_style_reviewer_posts_once_falls_back_and_survives_a_lost_answer(
+    fakes: Fakes,
+) -> None:
+    """A reviewer that builds a new client on every run, keeps no id and keys the review on the
+    commit, as an application's review tool does."""
+
+    fake = _pulled(fakes)
+    head = _head_of(fake)
+
+    async def post_review(comments: list[dict[str, Any]]) -> dict[str, Any]:
+        gh = fake.client(read_retries=0)
+        try:
+            written = await github.review_once(
+                gh,
+                REPO,
+                PULL,
+                marker=github.Marker(f"reviewer:{head}"),
+                login=await gh.login(),
+                commit_id=head,
+                event="COMMENT",
+                body="Review.",
+                comments=comments,
+            )
+        except github.GitHubConflict:
+            return {"refused": True}
+        return {"url": written.url or ""}
+
+    assert run(post_review([{"path": "app.py", "line": 10, "body": "Outside."}])) == {
+        "refused": True
+    }
+    fake.fail("POST", REVIEWS, status=502, lands=True)
+    posted = run(post_review([NOTE]))
+    assert posted["url"].endswith(f"#pullrequestreview-{_reviews(fake)[0].id}")
+    assert run(post_review([NOTE])) == posted
+    assert len(_reviews(fake)) == 1
+
+
+def test_a_reply_is_posted_once_to_its_thread_and_found_after(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    thread = _thread(fake)
+    root = thread.comments[0]
+    written = _reply_once(fake, root.id)
+    [reply] = _replies(thread)
+
+    assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, reply.id)
+    assert written.url is not None and written.url.endswith(f"#discussion_r{reply.id}")
+    assert github.marker_of(reply.body) == github.Marker("bot/reply/abc")
+    assert _reply_once(fake, root.id).outcome is github.WriteOutcome.FOUND
+    # Named by the reply instead of the thread's first comment, it is the same thread.
+    assert _reply_once(fake, reply.id).id == reply.id
+    assert _posts(fake, f"{REVIEW_COMMENTS}/{root.id}/replies") == 1
+
+
+def test_a_reply_named_by_a_reply_is_posted_to_the_threads_first_comment(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    thread = _thread(fake)
+    other = fake.add_thread_comment(REPO, PULL, thread, "Agreed.", author=SOMEONE)
+    written = _reply_once(fake, other.id)
+
+    assert written.outcome is github.WriteOutcome.CREATED
+    assert [call.path for call in fake.writes()] == [
+        f"{REVIEW_COMMENTS}/{thread.comments[0].id}/replies"
+    ]
+    assert _reply_once(fake, thread.comments[0].id).id == written.id
+
+
+def test_one_key_replies_once_in_each_thread(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    first, second = _thread(fake, "Why b?"), _thread(fake, "Why y?")
+    gh = fake.client(read_retries=0)
+    one = _reply_once(fake, first.comments[0].id, gh=gh)
+    two = _reply_once(fake, second.comments[0].id, gh=gh)
+
+    assert (one.outcome, two.outcome) == (github.WriteOutcome.CREATED,) * 2
+    assert (len(_replies(first)), len(_replies(second))) == (1, 1)
+    assert _reply_once(fake, second.comments[0].id, gh=gh).id == two.id
+
+
+def test_a_lagging_reply_is_found_by_known_memory_or_the_count_and_the_count_gives_up(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = _pulled(fakes, listing_lag=timedelta(seconds=10))
+    root = _thread(fake).comments[0]
+    gh = fake.client(read_retries=0)
+    created = _reply_once(fake, root.id, gh=gh)
+
+    assert _reply_once(fake, root.id, gh=gh).outcome is github.WriteOutcome.FOUND
+    assert _reply_once(fake, root.id, known=created.id).id == created.id
+    waits.clear()
+    # A new process with no id: the pull counts one more comment than it lists, so it looks again.
+    found = _reply_once(fake, root.id)
+    assert (found.outcome, found.id) == (github.WriteOutcome.FOUND, created.id)
+    assert waits == [1.0, 2.0, 4.0, 8.0]
+
+    lagging = _pulled(fakes, listing_lag=timedelta(seconds=40))
+    lagging_root = _thread(lagging).comments[0]
+    _reply_once(lagging, lagging_root.id)
+    waits.clear()
+    # Past the count's 20 seconds, the reply is posted again: the documented limit.
+    assert _reply_once(lagging, lagging_root.id).outcome is github.WriteOutcome.CREATED
+    assert sum(waits) == 20.0
+
+
+def test_a_reply_whose_answer_was_lost_is_looked_up_not_resent(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    thread = _thread(fake)
+    replies = f"{REVIEW_COMMENTS}/{thread.comments[0].id}/replies"
+    fake.fail("POST", replies, status=502, lands=True)
+    written = _reply_once(fake, thread.comments[0].id)
+
+    [posted] = _replies(thread)
+    assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, posted.id)
+    assert _posts(fake, replies) == 1
+
+
+def test_a_refused_reply_is_raised_without_a_second_look(fakes: Fakes, waits: list[float]) -> None:
+    fake = _pulled(fakes)
+    root = _thread(fake).comments[0]
+    fake.add_review(REPO, PULL, COURIER, state="PENDING", body="Draft.")
+    with pytest.raises(github.GitHubConflict):
+        _reply_once(fake, root.id)
+    assert waits == []
+
+
+def test_a_reply_under_a_deleted_comment_is_found_or_refused_without_a_post(
+    fakes: Fakes,
+) -> None:
+    fake = _pulled(fakes)
+    answered, silent = _thread(fake), _thread(fake, "Why y?")
+    written = _reply_once(fake, answered.comments[0].id)
+    for thread in (answered, silent):
+        fake.fail("GET", f"/repos/{REPO}/pulls/comments/{thread.comments[0].id}", status=404)
+
+    assert _reply_once(fake, answered.comments[0].id).id == written.id
+    with pytest.raises(github.GitHubNotFound, match="is gone"):
+        _reply_once(fake, silent.comments[0].id)
+    assert len(fake.writes()) == 1
+
+
+def test_a_marked_reply_named_directly_is_found_however_the_listing_lags(fakes: Fakes) -> None:
+    fake = _pulled(fakes, listing_lag=timedelta(seconds=40), page_size=2)
+    root = _thread(fake).comments[0]
+    created = _reply_once(fake, root.id)
+    for body in ("Chatter.", "More."):
+        _thread(fake, body)
+
+    # A new process naming the reply itself: its own read finds it, the listing never does.
+    found = _reply_once(fake, created.id)
+    assert (found.outcome, found.id) == (github.WriteOutcome.FOUND, created.id)
+    cut = _reply_once(fake, created.id, max_pages=1)
+    assert (cut.outcome, cut.id) == (github.WriteOutcome.FOUND, created.id)
+    assert _posts(fake, f"{REVIEW_COMMENTS}/{root.id}/replies") == 1
+
+
+def test_a_deleted_comment_with_a_lookup_cut_short_raises_incomplete(fakes: Fakes) -> None:
+    fake = _pulled(fakes, page_size=2)
+    root = _thread(fake).comments[0]
+    for body in ("Chatter.", "More."):
+        _thread(fake, body)
+    fake.fail("GET", f"/repos/{REPO}/pulls/comments/{root.id}", status=404)
+    with pytest.raises(github.GitHubLookupIncomplete):
+        _reply_once(fake, root.id, max_pages=1)
+    assert fake.writes() == []
+
+
+def test_a_reply_to_a_comment_on_another_pull_is_refused_without_a_post(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    fake.add_pull(REPO, 9)
+    elsewhere = fake.add_review_thread(REPO, 9, "app.py", "Why?", line=1).comments[0]
+    with pytest.raises(github.GitHubNotFound, match="isn't on pull request 8"):
+        _reply_once(fake, elsewhere.id)
+    assert fake.writes() == []
+
+
+def test_a_reply_ignores_other_logins_other_threads_and_a_blank_body(fakes: Fakes) -> None:
+    fake = _pulled(fakes)
+    thread, other = _thread(fake), _thread(fake, "Why y?")
+    marked = github.with_marker("Done.", github.Marker("bot/reply/abc"))
+    fake.add_thread_comment(REPO, PULL, thread, marked, author=SOMEONE)
+    elsewhere = _reply_once(fake, other.comments[0].id)
+    with pytest.raises(ValueError, match="has a body"):
+        _reply_once(fake, thread.comments[0].id, body="  ")
+
+    written = _reply_once(fake, thread.comments[0].id, known=elsewhere.id)
+    assert written.outcome is github.WriteOutcome.CREATED
+    assert written.id not in (elsewhere.id, thread.comments[1].id)
+
+
+def test_a_reply_lookup_cut_short_by_its_page_limit_posts_nothing(fakes: Fakes) -> None:
+    fake = _pulled(fakes, page_size=2)
+    root = _thread(fake).comments[0]
+    for body in ("Chatter.", "More."):
+        _thread(fake, body)
+    with pytest.raises(github.GitHubLookupIncomplete):
+        _reply_once(fake, root.id, max_pages=1)
+    assert fake.writes() == []

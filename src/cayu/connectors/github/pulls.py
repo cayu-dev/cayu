@@ -136,7 +136,7 @@ _CHECKS_FIELDS = """
             nodes {
               __typename
               ... on CheckRun {
-                databaseId name status conclusion title detailsUrl startedAt completedAt
+                databaseId name status conclusion title detailsUrl startedAt completedAt externalId
                 checkSuite { app { slug } workflowRun { databaseId url event workflow { databaseId } } }
               }
               ... on StatusContext { context state targetUrl createdAt }
@@ -253,6 +253,10 @@ class PullCheck:
     ``pending``, ...); ``conclusion`` is set only then. A GitHub Actions check run's ``id`` is
     its job's id. ``summary`` is read by ``read_pull`` only.
 
+    ``external_id`` is what the check run's creator stored with it (GitHub returns it as given):
+    an application that creates check runs can put its own id there, such as a task's, and find
+    its check by it, with no marker. None for a commit status, or a check run without one.
+
     ``required`` is GitHub's answer to whether the pull request can't merge until this check
     passes. False is GitHub saying it can; None is no answer: the read didn't ask (only
     ``read_pull(required_checks=True)`` does), or couldn't tell, with a ``required_checks`` gap.
@@ -273,6 +277,7 @@ class PullCheck:
     started_at: datetime | None = None
     completed_at: datetime | None = None
     required: bool | None = None
+    external_id: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -1151,6 +1156,7 @@ def _rest_check_run(
         url=item.get("html_url") or item.get("details_url") or "",
         started_at=_time(item.get("started_at")),
         completed_at=_time(item.get("completed_at")),
+        external_id=item.get("external_id"),
     )
 
 
@@ -1528,6 +1534,7 @@ def _graphql_check(context: Mapping[str, Any]) -> PullCheck:
         url=context.get("detailsUrl") or "",
         started_at=_time(context.get("startedAt")),
         completed_at=_time(context.get("completedAt")),
+        external_id=context.get("externalId"),
     )
 
 
