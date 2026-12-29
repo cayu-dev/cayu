@@ -8550,6 +8550,34 @@ class RecoveryCoordinator:
                 steps=(("manual tool-round recovery supervisor stop", stop_supervisor),),
             )
 
+    async def _next_unsettled_call(
+        self,
+        session: Session,
+        pending_round: pending_rounds.PendingToolRound,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+    ) -> PendingToolCallApproval | None:
+        """One verified result leaves every other dispatched call independently recoverable."""
+        events = await self._session_store.load_events(session.id)
+        recorded_outcomes, started_ids = tool_round_recovery.recorded_tool_outcomes(
+            events=events,
+            pending_round=pending_round,
+        )
+        (
+            isolated_dispatched_ids,
+            isolated_call_ids,
+        ) = await self._pending_tool_round_recovery.isolated_tool_dispatch_ids(
+            session=session,
+            pending_round=pending_round,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+        )
+        effective_started_ids = (started_ids - isolated_call_ids) | isolated_dispatched_ids
+        remaining_ids = effective_started_ids - set(recorded_outcomes)
+        return next(
+            (call for call in pending_round.tool_calls if call.tool_call_id in remaining_ids), None
+        )
+
     async def _recover_tool_round_claimed(
         self,
         *,
@@ -8784,26 +8812,10 @@ class RecoveryCoordinator:
                     async for event in settlement_stream:
                         yield event
                 return
-            events = await self._session_store.load_events(session.id)
-            recorded_outcomes, started_ids = tool_round_recovery.recorded_tool_outcomes(
-                events=events,
-                pending_round=pending_round,
+            next_call = await self._next_unsettled_call(
+                session, pending_round, registered_agent, registered_environment
             )
-            (
-                isolated_dispatched_ids,
-                isolated_call_ids,
-            ) = await self._pending_tool_round_recovery.isolated_tool_dispatch_ids(
-                session=session,
-                pending_round=pending_round,
-                registered_agent=registered_agent,
-                registered_environment=registered_environment,
-            )
-            effective_started_ids = (started_ids - isolated_call_ids) | isolated_dispatched_ids
-            remaining_ids = effective_started_ids - set(recorded_outcomes)
-            if remaining_ids:
-                next_call = next(
-                    call for call in pending_round.tool_calls if call.tool_call_id in remaining_ids
-                )
+            if next_call is not None:
                 async for event in self._interrupt_for_resumable_manual_recovery(
                     session=session,
                     registered_agent=registered_agent,
@@ -9704,6 +9716,26 @@ class RecoveryCoordinator:
                 ) as settlement_stream:
                     async for event in settlement_stream:
                         yield event
+                return
+            next_call = await self._next_unsettled_call(
+                session, pending_round, registered_agent, registered_environment
+            )
+            if next_call is not None:
+                async for event in self._interrupt_for_resumable_manual_recovery(
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    execution_profile=execution_profile_snapshot.profile,
+                    invocation_context=invocation_context,
+                    payload={
+                        "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
+                        "manual_recovery_required": True,
+                        **pending_rounds.pending_tool_round_identity(pending_round).payload(),
+                        "tool_call_id": next_call.tool_call_id,
+                        "tool_name": next_call.tool_name,
+                    },
+                ):
+                    yield event
                 return
             continuation = await self._recovery_admission.prepare_recovered_tool_round_continuation(
                 session=session,
