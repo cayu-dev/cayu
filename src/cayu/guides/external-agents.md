@@ -547,6 +547,144 @@ rejected; configure the adapter's model, effort, launcher and `output_schema`
 instead. External runs cannot resume, fork or capture execution snapshots, and
 are not replayable native trajectories.
 
+### The process died after the answer
+
+`run_external_agent` completes the session and then its task before it returns. If the
+process dies right after the call, before your code saves its own summary or copies files
+out, the run is already finished in Cayu and your application has no record of its session
+ID.
+
+Give the request a label with your application's own ID for the run, and look the session
+up by that label before starting another run:
+
+```python
+from cayu import Message, RunRequest
+from cayu.deadlines import ExecutionDeadline
+from cayu.external_agents import run_external_agent
+from cayu.sessions import EventQuery, SessionQuery, SessionStatus
+
+
+async def _result_output(app, session_id):
+    events = await app.session_store.query_events(
+        EventQuery(
+            session_id=session_id,
+            event_type="custom.external_agent.result",
+            limit=1,
+        )
+    )
+    if not events:
+        return None
+    return events[0].event.payload.get("output")
+
+
+async def finished_run(app, run_id):
+    page = await app.session_store.list_sessions(
+        SessionQuery(labels={"run_id": run_id}, status=SessionStatus.COMPLETED, limit=1)
+    )
+    if not page.sessions:
+        return None
+    return await _result_output(app, page.sessions[0].id)
+
+
+async def run_or_collect(app, adapter, run_id, prompt, *, labels=None, authorize=None):
+    # Read all sessions for this run_id in one unfiltered listing so a run that
+    # finishes between two status queries can't be missed and started twice.
+    sessions = []
+    query = SessionQuery(labels={"run_id": run_id})
+    while True:
+        page = await app.session_store.list_sessions(query)
+        sessions.extend(page.sessions)
+        if page.next_cursor is None:
+            break
+        query = query.model_copy(update={"cursor": page.next_cursor})
+
+    completed = next(
+        (session for session in sessions if session.status is SessionStatus.COMPLETED), None
+    )
+    if completed is not None:
+        return await _result_output(app, completed.id)
+
+    open_statuses = {SessionStatus.PENDING, SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
+    open_session = next((session for session in sessions if session.status in open_statuses), None)
+    if open_session is not None:
+        raise RuntimeError(
+            f"Run {run_id} is still {open_session.status.value}; rejoin or recover it first."
+        )
+
+    interrupted = next(
+        (session for session in sessions if session.status is SessionStatus.INTERRUPTED), None
+    )
+    if interrupted is not None:
+        raise RuntimeError(
+            f"Run {run_id} was interrupted; check session.interrupted before starting a new run ID."
+        )
+
+    result = await run_external_agent(
+        app,
+        RunRequest(
+            agent_name="vendor-review",
+            messages=[Message.text("user", prompt)],
+            labels={**(labels or {}), "run_id": run_id},
+            execution_deadline=ExecutionDeadline.after(600),
+        ),
+        adapter,
+        prompt=prompt,
+        authorize=authorize,
+    )
+    return result.output
+```
+
+This pattern assumes one caller owns a given `run_id` at a time, including during recovery.
+Because the lookup and `run_external_agent` call are not atomic, serialize attempts for the
+same `run_id` across workers (for example with a task `concurrency_key`) and wait for any
+previous owner to stop before collecting or starting another attempt.
+
+Labels set on `RunRequest` replace the ones a worker's task would otherwise give the
+session, and labels also decide who may see the session. When starting from a worker's
+task, pass the task's own labels along with the new one:
+`labels={**task.invocation.access_labels, "run_id": run_id}`.
+
+What each session status under that label means:
+
+- **Completed (`SessionStatus.COMPLETED`).** The run finished. Read its answer from the
+  session's stored `custom.external_agent.result` event, under `output`, and don't start
+  the CLI again. The session transcript keeps the answer only as text, and the task's
+  result holds only `session_id`.
+- **Failed (`SessionStatus.FAILED`).** The run is settled too; its reason is in the
+  session's `session.failed` event and in the task's `error`. A `custom.external_agent.result`
+  event in a session that isn't `completed` doesn't prove success (the run can fail
+  afterward on `output_schema` validation or a budget check), so `finished_run` ignores
+  any session that isn't `completed`.
+- **Interrupted (`SessionStatus.INTERRUPTED`).** The run was stopped or cancelled (for
+  example by `cayu task cancel`, operator interruption, caller cancellation or
+  `recover_external_agent_run`), and its reason is in the session's `session.interrupted`
+  event. `finished_run` returns `None`, and `run_or_collect` refuses to start another CLI
+  under the same `run_id` so a cancelled run isn't silently repeated; inspect why it stopped
+  and use a new `run_id` if you want another run.
+- **Still running (`pending`, `running` or `interrupting`).** A CLI may still be live.
+  Don't start another run or reuse its login. For a run started with `keep_in`, go on with
+  it as [the next section](#go-on-with-a-run-after-a-restart) says. Otherwise settle it
+  first: with `recover_external_agent_run` for an unleased run, or for a worker's task
+  (which that helper refuses without `keep_in`), through the recovery of lost tasks
+  (`cayu guide lost-worker`).
+
+With a worker's task (`task_id=task.id`), `run_external_agent` completes that task before
+it returns. If the process dies in code that follows the call, that task is already
+complete and won't run again, so its remaining steps are lost. Put work that follows the
+run, such as copying files out or saving a summary, in a task of its own, or start it from
+the finished session.
+
+If the process dies between the session's completion and the task's completion, what
+happens to the task depends on how it is recovered. For an unleased run (when `task_id`
+was omitted) or a run started with `keep_in`, `recover_external_agent_run` completes the
+outstanding task once it sees the completed session. For an ordinary worker-owned task
+without `keep_in`, `recover_external_agent_run` refuses it and lost-worker task recovery
+(`cayu guide lost-worker`) can't restart it even with `TaskCreate(restartable=True)`:
+`restart_abandoned_task` refuses any task with an attached session, so reconciliation
+settles it as `cancelled` although the run finished. Call `finished_run` with the run's
+own ID wherever a run is queued or started, and don't read the task's status as the
+run's.
+
 ### Go on with a run after a restart
 
 By default the CLI is killed when the process that started it ends. With `keep_in`, the CLI
