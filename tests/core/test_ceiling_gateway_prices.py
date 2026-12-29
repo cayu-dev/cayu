@@ -24,7 +24,7 @@ from tests.core.test_gateway_prices import (
 from tests.core.test_managed_settings_controller import RELEASE, FakeCloud, _controller
 
 import cayu.providers.gateway as gateway_module
-from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
+from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest, deadlines
 from cayu._policy_prices import PolicyPrices
 from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetWindow
 from cayu.budgets.base import _effective_budget_limits
@@ -685,10 +685,25 @@ def test_an_external_run_is_checked_at_the_gateways_prices(gateway_run: bool) ->
     asyncio.run(scenario())
 
 
+def _deadline_passes_in_a_stalled_read(upstream: Gateway) -> None:
+    """The run's deadline passes once a catalog read stalls, so no machine is slow enough to
+    pass it while the run is still being set up."""
+
+    def pass_now() -> None:
+        timers = deadlines._TIMERS.get()
+        assert timers, "the catalog is read outside the run's deadline"
+        for timer, deadline in timers:
+            deadline._expired_observed = True
+            timer.reschedule(asyncio.get_running_loop().time())
+
+    upstream.on_stall = pass_now
+
+
 def test_a_stalled_catalog_ends_an_external_run_and_its_task() -> None:
     async def scenario() -> None:
         upstream = Gateway()
         upstream.stalled = asyncio.Event()
+        _deadline_passes_in_a_stalled_read(upstream)
         tasks = InMemoryTaskStore()
         app = _app(upstream, task_store=tasks)
         await app.create_task(TaskCreate(task_id="t", type="work", input={}))
@@ -696,13 +711,14 @@ def test_a_stalled_catalog_ends_an_external_run_and_its_task() -> None:
             agent_name="external",
             task_id="t",
             messages=[Message.text("user", "Hi")],
-            execution_deadline=ExecutionDeadline.after(0.5),
+            execution_deadline=ExecutionDeadline.after(ELAPSED_LIMIT),
         )
         target = ModelTarget(provider_name="cayu_gateway", model=MODEL)
         with pytest.raises(ExecutionDeadlineExceeded):
             await run_external_agent(app, request, _Adapter(target), prompt="Hi")
         task = await tasks.load_task("t")
         assert task is not None and task.status is TaskStatus.FAILED
+        assert upstream.reads == 1 and upstream.posts == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 30))
 
