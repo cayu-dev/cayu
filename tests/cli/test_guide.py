@@ -1630,6 +1630,25 @@ def test_restart_tests_guide_response_factory_example_runs_across_apps(
     namespace["test_response_factory_session_resumes_across_apps"](tmp_path)
 
 
+def test_restart_tests_guide_clock_example_runs(capsys, tmp_path: Path) -> None:
+    assert main(["guide", "restart-tests#controlling-time"]) == 0
+    section = capsys.readouterr().out
+    example = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert example is not None
+    namespace: dict[str, Any] = {}
+    exec(compile(example.group(1), "restart-tests#controlling-time", "exec"), namespace)
+    namespace["test_scheduled_occurrence_is_claimed_after_clock_advances"](tmp_path)
+
+    assert main(["guide", "restart-tests#stores"]) == 0
+    stores_section = capsys.readouterr().out
+    assert "PostgresTaskStore" in stores_section
+    assert "ownership_clock" in stores_section
+
+    assert main(["guide", "restart-tests#not-covered-yet"]) == 0
+    not_covered = capsys.readouterr().out
+    assert "clock control" not in not_covered
+
+
 def test_untrusted_code_guide_sandbox_test_runs(capsys, tmp_path: Path) -> None:
     assert main(["guide", "untrusted-code"]) == 0
     guide = capsys.readouterr().out.split("## Test code that uses a sandbox", 1)[1]

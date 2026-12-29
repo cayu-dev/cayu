@@ -143,6 +143,67 @@ of that kind. Every call returns a `RestartStep` with the session's durable
 `assert_tool_ran_once` checks what Cayu dispatched. A real service also needs
 its own idempotency key and record; assert on that too.
 
+## Controlling time
+
+Pass `clock=` (a callable returning a timezone-aware `datetime`) to move time
+forward for scheduled work, leases and expiry checks across restarts. The
+harness forwards `clock=` to `open_application_stores` for every generation, so
+the task store advances with the rest of the stores while companion stores such
+as `app.task_step_store` stay attached. The factory's signature does not
+change: pass the same function to `CayuApp(clock=...)` inside the factory when
+the application itself should read that clock.
+
+```python
+import asyncio
+from datetime import UTC, datetime
+
+from cayu import CayuApp
+from cayu.tasks import TaskCreate, TaskQuery, TaskRecurrence, TaskSeries
+from cayu.testing import RestartHarness
+
+
+def test_scheduled_occurrence_is_claimed_after_clock_advances(tmp_path):
+    now = [datetime(2026, 1, 5, 8, 55, tzinfo=UTC)]
+
+    def clock() -> datetime:
+        return now[0]
+
+    def build_scheduled_app(*, provider, session_store, task_store) -> CayuApp:
+        app = CayuApp(session_store=session_store, task_store=task_store, clock=clock)
+        app.register_provider(provider, default=True)
+        return app
+
+    series = TaskSeries(
+        series_id="daily-digest",
+        recurrence=TaskRecurrence(cron="0 9 * * *", timezone="UTC", start_at=clock()),
+        task=TaskCreate(type="daily-digest"),
+    )
+
+    async def scenario():
+        async with RestartHarness(
+            build_scheduled_app,
+            store_dir=tmp_path,
+            clock=clock,
+        ) as harness:
+            app = await harness.start()
+            await app.task_store.save_task_series(series)
+            assert await app.task_store.claim_task(
+                "worker-1", TaskQuery(type="daily-digest")
+            ) is None
+
+            now[0] = datetime(2026, 1, 5, 9, 0, 1, tzinfo=UTC)
+            app = await harness.restart()
+
+            assert app.task_step_store is not None
+            claimed = await app.task_store.claim_task(
+                "worker-1", TaskQuery(type="daily-digest")
+            )
+            assert claimed is not None
+            assert claimed.id == "daily-digest@20260105T090000Z"
+
+    asyncio.run(scenario())
+```
+
 ## Stores
 
 Pass `store_dir=` for a SQLite database in that directory, or `database_url=` for
@@ -154,6 +215,13 @@ use.
 In-memory stores are refused with a `ValueError`, including a factory that
 ignores the stores it is given and builds its own `InMemorySessionStore`. They
 lose every session on restart, so a passing test would prove nothing.
+
+When you pass `clock=`, `open_application_stores` gives it to every store that
+takes one (as `clock`, and as `ownership_clock` where a SQLite store takes one).
+On PostgreSQL, task leases and task ownership claims stay on the database's
+clock because `PostgresTaskStore` has no `ownership_clock`, while product
+execution and recall delivery leases use the injected clock; use SQLite
+(`store_dir=`) when a test needs to move task leases forward.
 
 ## Identity checks still apply
 
@@ -255,7 +323,7 @@ def test_response_factory_session_resumes_across_apps(tmp_path):
 ## Not covered yet
 
 The harness restarts cleanly between steps. It does not inject a crash in the
-middle of a model call or tool dispatch, and it has no clock control for
-timers. Crash recovery after a lost process is described in
+middle of a model call or tool dispatch.
+Crash recovery after a lost process is described in
 `cayu guide order-support#troubleshooting-and-limits` and
 `cayu guide durable-operations`.

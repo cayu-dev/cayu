@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -483,3 +484,262 @@ def test_the_scripted_model_is_the_one_the_harness_builds() -> None:
     from cayu import evals
 
     assert ScriptedModelProvider is evals.ScriptedModelProvider
+
+
+def test_harness_clock_advances_task_series_across_restarts_with_step_store(
+    store_location: dict[str, Any],
+) -> None:
+    from cayu.tasks import TaskCreate, TaskQuery, TaskRecurrence, TaskSeries, task_steps
+
+    now = [datetime(2026, 1, 5, 8, 55, tzinfo=UTC)]
+    factory_kwargs: list[set[str]] = []
+
+    def clock() -> datetime:
+        return now[0]
+
+    def factory(**parts: Any) -> CayuApp:
+        factory_kwargs.append(set(parts))
+        app = CayuApp(
+            session_store=parts["session_store"],
+            task_store=parts["task_store"],
+            clock=clock,
+            enable_logging=False,
+        )
+        app.register_provider(parts["provider"], default=True)
+        return app
+
+    series_id = f"daily-{uuid4().hex[:8]}"
+    series = TaskSeries(
+        series_id=series_id,
+        recurrence=TaskRecurrence(cron="0 9 * * *", timezone="UTC", start_at=clock()),
+        task=TaskCreate(type=series_id),
+    )
+
+    async def scenario() -> None:
+        async with RestartHarness(factory, clock=clock, **store_location) as harness:
+            app = await harness.start()
+            assert app.task_store is not None
+            await app.task_store.save_task_series(series)
+            assert await app.task_store.claim_task("worker-1", TaskQuery(type=series_id)) is None
+
+            now[0] = datetime(2026, 1, 5, 9, 0, 1, tzinfo=UTC)
+            restarted = await harness.restart()
+            assert harness.generation == 2
+            assert restarted.task_store is not None
+            assert restarted.task_step_store is not None
+
+            claimed = await restarted.task_store.claim_task("worker-1", TaskQuery(type=series_id))
+            assert claimed is not None
+            assert claimed.id == f"{series_id}@20260105T090000Z"
+
+            saved = await task_steps(restarted.task_step_store, claimed).run(
+                "prepare", lambda: "ready"
+            )
+            assert saved == "ready"
+
+    asyncio.run(scenario())
+    assert factory_kwargs == [
+        {"provider", "session_store", "task_store"},
+        {"provider", "session_store", "task_store"},
+    ]
+
+
+def test_harness_clock_advances_sqlite_task_leases_across_restarts(tmp_path: Path) -> None:
+    from cayu.tasks import TaskCreate, TaskQuery
+
+    now = [datetime(2026, 1, 5, 9, 0, tzinfo=UTC)]
+
+    def clock() -> datetime:
+        return now[0]
+
+    def factory(*, provider, session_store, task_store) -> CayuApp:
+        app = CayuApp(
+            session_store=session_store,
+            task_store=task_store,
+            clock=clock,
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        return app
+
+    async def scenario() -> None:
+        async with RestartHarness(factory, store_dir=tmp_path, clock=clock) as harness:
+            app = await harness.start()
+            assert app.task_store is not None
+            await app.task_store.create_task(TaskCreate(type="lease-check"))
+            claimed = await app.task_store.claim_task(
+                "worker-1", TaskQuery(type="lease-check"), lease_seconds=30
+            )
+            assert claimed is not None
+            assert claimed.lease_expires_at == now[0] + timedelta(seconds=30)
+
+            now[0] = now[0] + timedelta(seconds=31)
+            restarted = await harness.restart()
+            assert restarted.task_store is not None
+            reclaimed = await restarted.task_store.reclaim_expired()
+            assert len(reclaimed) == 1
+            assert reclaimed[0].id == claimed.id
+
+    asyncio.run(scenario())
+
+
+def test_open_application_stores_passes_clock_to_sqlite_and_postgres_stores(
+    tmp_path: Path,
+) -> None:
+    from cayu.storage import KnowledgeAccessScope, open_application_stores
+    from cayu.storage._diagnostic_inspection import diagnostic_store_inspection
+
+    t0 = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)
+    t1 = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
+    now = [t0]
+
+    def clock() -> datetime:
+        return now[0]
+
+    scope_a = KnowledgeAccessScope(allowed_namespaces=["team:alpha"])
+    scope_b = KnowledgeAccessScope(allowed_namespaces=["team:beta"])
+    unreachable_pg = "postgresql://app@127.0.0.1:1/unreachable"
+
+    async def scenario() -> None:
+        async with open_application_stores(
+            None,
+            sqlite_path=tmp_path / "clock.db",
+            knowledge_scope=scope_a,
+            product_operations=True,
+            clock=clock,
+        ) as stores:
+            scoped = stores.knowledge_store_for(scope_b)
+            assert stores.task_store is not None
+            assert stores.knowledge_store is not None
+            assert stores.product_store is not None
+            assert stores.budget_ledger is not None
+            assert stores.event_watcher_store is not None
+            assert stores.work_context_store is not None
+
+            assert stores.session_store._ownership_clock() == t0  # type: ignore[attr-defined]
+            assert stores.task_store._clock() == t0  # type: ignore[attr-defined]
+            assert stores.task_store._ownership_clock() == t0  # type: ignore[attr-defined]
+            assert stores.knowledge_store._clock() == t0  # type: ignore[attr-defined]
+            assert scoped._clock() == t0  # type: ignore[attr-defined]
+            assert stores.product_store._clock() == t0  # type: ignore[attr-defined]
+            assert stores.budget_ledger._clock() == t0  # type: ignore[attr-defined]
+            assert stores.event_watcher_store._clock() == t0  # type: ignore[attr-defined]
+            assert stores.work_context_store._clock() == t0  # type: ignore[attr-defined]
+
+            now[0] = t1
+            assert stores.session_store._ownership_clock() == t1  # type: ignore[attr-defined]
+            assert stores.task_store._clock() == t1  # type: ignore[attr-defined]
+            assert stores.task_store._ownership_clock() == t1  # type: ignore[attr-defined]
+            assert stores.knowledge_store._clock() == t1  # type: ignore[attr-defined]
+            assert scoped._clock() == t1  # type: ignore[attr-defined]
+            assert stores.product_store._clock() == t1  # type: ignore[attr-defined]
+            assert stores.budget_ledger._clock() == t1  # type: ignore[attr-defined]
+            assert stores.event_watcher_store._clock() == t1  # type: ignore[attr-defined]
+            assert stores.work_context_store._clock() == t1  # type: ignore[attr-defined]
+
+        # clock=None preserves the uninjected PostgreSQL default (database clock).
+        async with open_application_stores(
+            unreachable_pg,
+            sqlite_path=tmp_path / "unused.db",
+            knowledge_scope=scope_a,
+            product_operations=True,
+        ) as pg_default:
+            assert pg_default.task_store is not None
+            assert pg_default.product_store is not None
+            assert pg_default.budget_ledger is not None
+            assert pg_default.work_context_store is not None
+            assert pg_default.task_store._clock_is_injected is False  # type: ignore[attr-defined]
+            assert (
+                pg_default.product_store._clock_is_injected is False  # type: ignore[attr-defined]
+            )
+            assert (
+                pg_default.budget_ledger._clock_is_injected is False  # type: ignore[attr-defined]
+            )
+            assert (
+                pg_default.work_context_store._clock_is_injected is False  # type: ignore[attr-defined]
+            )
+
+        now[0] = t0
+        async with open_application_stores(
+            unreachable_pg,
+            sqlite_path=tmp_path / "unused.db",
+            knowledge_scope=scope_a,
+            product_operations=True,
+            clock=clock,
+        ) as pg_clocked:
+            pg_scoped = pg_clocked.knowledge_store_for(scope_b)
+            assert pg_clocked.task_store is not None
+            assert pg_clocked.knowledge_store is not None
+            assert pg_clocked.product_store is not None
+            assert pg_clocked.budget_ledger is not None
+            assert pg_clocked.work_context_store is not None
+            assert pg_clocked.session_store._clock() == t0  # type: ignore[attr-defined]
+            assert pg_clocked.task_store._clock_is_injected is True  # type: ignore[attr-defined]
+            assert pg_clocked.task_store._clock() == t0  # type: ignore[attr-defined]
+            assert pg_clocked.knowledge_store._clock() == t0  # type: ignore[attr-defined]
+            assert pg_scoped._clock() == t0  # type: ignore[attr-defined]
+            assert (
+                pg_clocked.product_store._clock_is_injected is True  # type: ignore[attr-defined]
+            )
+            assert pg_clocked.product_store._clock() == t0  # type: ignore[attr-defined]
+            assert (
+                pg_clocked.budget_ledger._clock_is_injected is True  # type: ignore[attr-defined]
+            )
+            assert pg_clocked.budget_ledger._clock() == t0  # type: ignore[attr-defined]
+            assert (
+                pg_clocked.work_context_store._clock_is_injected is True  # type: ignore[attr-defined]
+            )
+            assert pg_clocked.work_context_store._clock() == t0  # type: ignore[attr-defined]
+
+            now[0] = t1
+            assert pg_clocked.session_store._clock() == t1  # type: ignore[attr-defined]
+            assert pg_clocked.task_store._clock() == t1  # type: ignore[attr-defined]
+            assert pg_clocked.knowledge_store._clock() == t1  # type: ignore[attr-defined]
+            assert pg_scoped._clock() == t1  # type: ignore[attr-defined]
+            assert pg_clocked.product_store._clock() == t1  # type: ignore[attr-defined]
+            assert pg_clocked.budget_ledger._clock() == t1  # type: ignore[attr-defined]
+            assert pg_clocked.work_context_store._clock() == t1  # type: ignore[attr-defined]
+
+        now[0] = t0
+        with diagnostic_store_inspection():
+            pg_diag = open_application_stores(
+                unreachable_pg,
+                sqlite_path=tmp_path / "unused.db",
+                knowledge_scope=scope_a,
+                product_operations=True,
+                clock=clock,
+            )
+        async with pg_diag:
+            pg_diag_scoped = pg_diag.knowledge_store_for(scope_b)
+            assert pg_diag.task_store is not None
+            assert pg_diag.knowledge_store is not None
+            assert pg_diag.product_store is not None
+            assert pg_diag.session_store._clock() == t0  # type: ignore[attr-defined]
+            assert pg_diag.task_store._clock_is_injected is True  # type: ignore[attr-defined]
+            assert pg_diag.task_store._clock() == t0  # type: ignore[attr-defined]
+            assert pg_diag.knowledge_store._clock() == t0  # type: ignore[attr-defined]
+            assert pg_diag_scoped._clock() == t0  # type: ignore[attr-defined]
+            assert pg_diag.product_store._clock_is_injected is True  # type: ignore[attr-defined]
+            assert pg_diag.product_store._clock() == t0  # type: ignore[attr-defined]
+
+    asyncio.run(scenario())
+
+
+def test_invalid_clock_is_refused_before_opening_stores(tmp_path: Path) -> None:
+    from cayu.storage import open_application_stores
+
+    db_path = tmp_path / "never-created" / "cayu.db"
+    with pytest.raises(TypeError, match="clock must be callable"):
+        open_application_stores(
+            None,
+            sqlite_path=db_path,
+            clock="not-a-clock",  # type: ignore[arg-type]
+        )
+    assert not db_path.parent.exists()
+
+    with pytest.raises(TypeError, match="clock must be callable"):
+        RestartHarness(
+            lambda **parts: build_app(ledger=RefundLedger(), **parts),
+            store_dir=tmp_path,
+            clock="not-a-clock",  # type: ignore[arg-type]
+        )

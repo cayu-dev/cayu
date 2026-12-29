@@ -22,6 +22,8 @@ from cayu.storage.targets import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from cayu.approvals.authorization_grants import ToolAuthorizationGrantStore
     from cayu.budgets.base import BudgetLedger
     from cayu.knowledge.base import KnowledgeStore
@@ -388,6 +390,7 @@ def open_application_stores(
     public_authority_alias_codec: PublicAuthorityAliasCodec | None = None,
     pool_max_size: int | None = None,
     direct_database_url: str | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> ApplicationStores:
     """Build the application's session, task, and knowledge stores.
 
@@ -466,6 +469,14 @@ def open_application_stores(
     task handler can call ``report_task_progress(app, done=1)``. It is off by default
     because an app with one looks up its running tasks' progress for each activity page
     Cayu Cloud reads. ``tasks=False`` and diagnostic inspection build none.
+
+    ``clock``, when given, is a callable returning a timezone-aware ``datetime`` and is
+    passed to every store that takes one (as ``clock``, and as ``ownership_clock`` on
+    SQLite stores that take one), including stores built by
+    :meth:`ApplicationStores.knowledge_store_for`. On PostgreSQL, task leases and task
+    ownership claims keep the database's clock because ``PostgresTaskStore`` has no
+    ``ownership_clock``, while product execution and recall delivery leases use the
+    injected clock; use SQLite when a test needs to advance task leases.
     """
 
     if type(tasks) is not bool:
@@ -488,6 +499,8 @@ def open_application_stores(
         raise TypeError("task_steps must be a bool.")
     if type(task_progress) is not bool:
         raise TypeError("task_progress must be a bool.")
+    if clock is not None and not callable(clock):
+        raise TypeError("clock must be callable.")
     target = application_store_target(database_url, sqlite_path=sqlite_path)
     if target.backend is SessionStoreBackend.SQLITE:
         assert target.sqlite_path is not None
@@ -506,6 +519,7 @@ def open_application_stores(
             task_steps=tasks and task_steps,
             task_progress=tasks and task_progress,
             public_authority_alias_codec=public_authority_alias_codec,
+            clock=clock,
         )
     assert target.postgres_dsn is not None
     if pool_max_size is None:
@@ -539,6 +553,7 @@ def open_application_stores(
         task_steps=tasks and task_steps,
         task_progress=tasks and task_progress,
         public_authority_alias_codec=public_authority_alias_codec,
+        clock=clock,
     )
 
 
@@ -558,6 +573,7 @@ def _open_sqlite_stores(
     task_steps: bool,
     task_progress: bool,
     public_authority_alias_codec: PublicAuthorityAliasCodec | None,
+    clock: Callable[[], datetime] | None,
 ) -> ApplicationStores:
     from cayu.storage.knowledge_sqlite import SQLiteKnowledgeStore
     from cayu.storage.sqlite import SQLiteSessionStore
@@ -568,11 +584,15 @@ def _open_sqlite_stores(
     session_store = SQLiteSessionStore(
         path,
         public_authority_alias_codec=public_authority_alias_codec,
+        ownership_clock=clock,
     )
-    task_store = SQLiteTaskStore(path) if tasks else None
+    task_store = SQLiteTaskStore(path, clock=clock, ownership_clock=clock) if tasks else None
     knowledge_store = (
         SQLiteKnowledgeStore(
-            path, access_scope=knowledge_scope, basis_requirement=knowledge_basis_requirement
+            path,
+            access_scope=knowledge_scope,
+            clock=clock,
+            basis_requirement=knowledge_basis_requirement,
         )
         if knowledge_scope is not None
         else None
@@ -581,7 +601,7 @@ def _open_sqlite_stores(
     if product_operations:
         from cayu.storage.product_operations_sqlite import SQLiteProductOperationStore
 
-        product_store = SQLiteProductOperationStore(path)
+        product_store = SQLiteProductOperationStore(path, clock=clock)
     snapshot_store = None
     if agent_snapshots:
         from cayu.snapshots.base import SQLiteAgentSnapshotStore
@@ -604,11 +624,11 @@ def _open_sqlite_stores(
         if budget_ledger:
             from cayu.storage.budget_ledger import SQLiteBudgetLedger
 
-            ledger = SQLiteBudgetLedger(path)
+            ledger = SQLiteBudgetLedger(path, clock=clock)
         if event_watchers:
             from cayu.storage.event_watchers import SQLiteEventWatcherStore
 
-            watcher_store = SQLiteEventWatcherStore(path)
+            watcher_store = SQLiteEventWatcherStore(path, clock=clock)
         if notices:
             from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
@@ -616,7 +636,7 @@ def _open_sqlite_stores(
         if work_contexts:
             from cayu.storage.work_context_sqlite import SQLiteAgentWorkContextStore
 
-            work_context_store = SQLiteAgentWorkContextStore(path)
+            work_context_store = SQLiteAgentWorkContextStore(path, clock=clock)
         if task_steps:
             from cayu.storage.task_steps_sqlite import SQLiteTaskStepStore
 
@@ -641,7 +661,10 @@ def _open_sqlite_stores(
         task_progress_store=progress_store,
     )
     stores._knowledge_store_factory = lambda scope: SQLiteKnowledgeStore(
-        path, access_scope=scope, basis_requirement=knowledge_basis_requirement
+        path,
+        access_scope=scope,
+        clock=clock,
+        basis_requirement=knowledge_basis_requirement,
     )
     return stores
 
@@ -664,6 +687,7 @@ def _open_postgres_stores(
     task_steps: bool,
     task_progress: bool,
     public_authority_alias_codec: PublicAuthorityAliasCodec | None,
+    clock: Callable[[], datetime] | None,
 ) -> ApplicationStores:
     try:
         from psycopg_pool import AsyncConnectionPool
@@ -707,13 +731,15 @@ def _open_postgres_stores(
             dsn,
             max_size=pool_max_size,
             public_authority_alias_codec=public_authority_alias_codec,
+            clock=clock,
         )
-        task_store = PostgresTaskStore(dsn, max_size=pool_max_size) if tasks else None
+        task_store = PostgresTaskStore(dsn, max_size=pool_max_size, clock=clock) if tasks else None
         knowledge_store = (
             PostgresKnowledgeStore(
                 dsn,
                 max_size=pool_max_size,
                 access_scope=knowledge_scope,
+                clock=clock,
                 basis_requirement=knowledge_basis_requirement,
             )
             if knowledge_scope is not None
@@ -725,7 +751,7 @@ def _open_postgres_stores(
             task_store=task_store,
             knowledge_store=knowledge_store,
             product_store=(
-                product_store_type(dsn, max_size=pool_max_size)
+                product_store_type(dsn, max_size=pool_max_size, clock=clock)
                 if product_store_type is not None
                 else None
             ),
@@ -741,6 +767,7 @@ def _open_postgres_stores(
             max_size=pool_max_size,
             read_only=True,
             access_scope=scope,
+            clock=clock,
             basis_requirement=knowledge_basis_requirement,
         )
         return stores
@@ -759,11 +786,13 @@ def _open_postgres_stores(
         pool=pool,
         schema_mode=SchemaMode.VALIDATE,
         public_authority_alias_codec=public_authority_alias_codec,
+        clock=clock,
     )
     task_store = (
         PostgresTaskStore(
             pool=pool,
             schema_mode=SchemaMode.VALIDATE,
+            clock=clock,
             task_admission_listener_conninfo=listener_dsn,
         )
         if tasks
@@ -774,13 +803,14 @@ def _open_postgres_stores(
             pool=pool,
             schema_mode=SchemaMode.VALIDATE,
             access_scope=knowledge_scope,
+            clock=clock,
             basis_requirement=knowledge_basis_requirement,
         )
         if knowledge_scope is not None
         else None
     )
     product_store = (
-        product_store_type(pool=pool, schema_mode=SchemaMode.VALIDATE)
+        product_store_type(pool=pool, schema_mode=SchemaMode.VALIDATE, clock=clock)
         if product_store_type is not None
         else None
     )
@@ -801,7 +831,7 @@ def _open_postgres_stores(
             else None
         ),
         budget_ledger=(
-            PostgresBudgetLedger(pool=pool, schema_mode=SchemaMode.VALIDATE)
+            PostgresBudgetLedger(pool=pool, schema_mode=SchemaMode.VALIDATE, clock=clock)
             if budget_ledger
             else None
         ),
@@ -814,7 +844,7 @@ def _open_postgres_stores(
             PostgresNoticeStore(pool=pool, schema_mode=SchemaMode.VALIDATE) if notices else None
         ),
         work_context_store=(
-            PostgresAgentWorkContextStore(pool=pool, schema_mode=SchemaMode.VALIDATE)
+            PostgresAgentWorkContextStore(pool=pool, schema_mode=SchemaMode.VALIDATE, clock=clock)
             if work_contexts
             else None
         ),
@@ -836,6 +866,7 @@ def _open_postgres_stores(
         pool=pool,
         schema_mode=SchemaMode.VALIDATE,
         access_scope=scope,
+        clock=clock,
         basis_requirement=knowledge_basis_requirement,
     )
     return stores

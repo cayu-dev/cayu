@@ -30,6 +30,7 @@ from cayu.tasks.memory import InMemoryTaskStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from datetime import datetime
 
     from cayu.applications import CayuApp
     from cayu.providers import ModelRequest, ModelStreamEvent
@@ -102,6 +103,16 @@ class RestartHarness:
     PostgreSQL database. In-memory stores are refused: they lose everything on
     restart, so a passing test would prove nothing.
 
+    Pass ``clock`` (a callable returning a timezone-aware ``datetime``) to move
+    time forward across generations: it is forwarded to
+    :func:`~cayu.storage.application.open_application_stores` on every start
+    and restart. ``factory`` receives no extra argument; pass the same function
+    to ``CayuApp(clock=...)`` inside the factory when the application itself
+    should share that clock. On PostgreSQL, task leases and task ownership
+    claims keep the database's clock because ``PostgresTaskStore`` has no
+    ``ownership_clock``, while product execution and recall delivery leases use
+    the injected clock; use SQLite when a test needs to advance task leases.
+
     The harness does not change runtime checks. Execution-profile admission
     runs as in production, so a factory that changes a tool's declared
     identity between generations fails the way a redeployed process would,
@@ -136,9 +147,12 @@ class RestartHarness:
         store_dir: str | os.PathLike[str] | None = None,
         database_url: str | None = None,
         provider_name: str = "scripted",
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not callable(factory):
             raise TypeError("factory must be callable.")
+        if clock is not None and not callable(clock):
+            raise TypeError("clock must be callable.")
         if (store_dir is None) == (database_url is None):
             raise ValueError("Pass exactly one of store_dir or database_url.")
         if database_url is not None:
@@ -159,6 +173,7 @@ class RestartHarness:
         self._factory = factory
         self._database_url = database_url
         self._provider_name = provider_name
+        self._clock = clock
         self._consumed_turns = 0
         self._previous_requests: list[ModelRequest] = []
         self._generation = 0
@@ -368,7 +383,11 @@ class RestartHarness:
         await self.aclose()
 
     async def _build(self) -> None:
-        stores = open_application_stores(self._database_url, sqlite_path=self._sqlite_path)
+        stores = open_application_stores(
+            self._database_url,
+            sqlite_path=self._sqlite_path,
+            clock=self._clock,
+        )
         provider = ScriptedModelProvider(
             list(self._batches[self._consumed_turns :]),
             name=self._provider_name,
