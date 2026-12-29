@@ -17,7 +17,7 @@ jobs:
   # Runs alongside the shards as the full-suite collection and shard-plan gate.
   test-collection:
     name: Test collection
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
     # Match the shared collection gate: serial all-store collection can take
     # over four minutes before setup and teardown on a loaded runner.
     timeout-minutes: 10
@@ -33,7 +33,7 @@ jobs:
 
   qualification:
     name: Qualification ${{ matrix.shard }}/12 (Python 3.14)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false

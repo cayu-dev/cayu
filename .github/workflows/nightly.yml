@@ -29,7 +29,7 @@ jobs:
   # authoritative for scripts/merge_test_durations.py.
   python-311-unit-tests:
     name: Test shard ${{ matrix.shard }} (Python 3.11, sqlite stores)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -68,7 +68,7 @@ jobs:
   # nightly instead of on every pull request.
   generated-docker-coding:
     name: Generated Docker coding image (amd64)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_PACKAGE || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_PACKAGE || '["ubuntu-latest"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

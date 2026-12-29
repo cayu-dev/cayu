@@ -622,10 +622,25 @@ def test_manual_tag_validation_cannot_publish() -> None:
         assert "startsWith(github.ref, 'refs/tags/v')" in condition
 
 
+def test_ci_retry_runner_is_optional_and_preserves_arm_builds() -> None:
+    for workflow in (_CI_WORKFLOW, _PYTHON_TESTS_WORKFLOW, _NIGHTLY_WORKFLOW):
+        for line in workflow.read_text().splitlines():
+            if "runs-on:" not in line:
+                continue
+            retry = "github.run_attempt > 1 && vars.CI_RUNNER_RETRY || "
+            assert retry in line
+            if "CI_RUNNER_ARM64" in line:
+                assert line.index("CI_RUNNER_ARM64") < line.index(retry)
+            else:
+                assert "fromJSON(" + retry in line
+            assert "CI_RUNNER_" in line.split(retry)[1]
+
+
 def test_shared_test_workers_cannot_host_release_or_nightly_jobs() -> None:
     shards = _job_block(_PYTHON_TESTS_WORKFLOW.read_text(), "test_shards")
     assert (
-        "fromJSON(inputs.stores == 'sqlite' && github.event_name == 'pull_request' && vars.CI_RUNNER_SHARED "
+        "fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || "
+        "inputs.stores == 'sqlite' && github.event_name == 'pull_request' && vars.CI_RUNNER_SHARED "
         "|| vars.CI_RUNNER_GENERAL || '[\"ubuntu-latest\"]')"
     ) in shards
     specialists = _job_block(_PYTHON_TESTS_WORKFLOW.read_text(), "test_specialists")

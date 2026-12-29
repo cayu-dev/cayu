@@ -20,7 +20,7 @@ permissions:
 jobs:
   scaffold-release:
     name: Main scaffold against latest PyPI Cayu
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

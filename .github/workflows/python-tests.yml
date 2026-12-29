@@ -17,7 +17,7 @@ permissions:
 jobs:
   test-collection:
     name: Test collection (${{ inputs.stores }} stores)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
     # Serial collection can take over four minutes before teardown, shard-plan
     # output and uploads; include headroom for variation on shared runners.
     timeout-minutes: 10
@@ -60,7 +60,7 @@ jobs:
     name: Test shard ${{ matrix.shard }} (Python 3.14, ${{ inputs.stores }} stores)
     # Only ordinary SQLite PR shards may share workers. Release and nightly jobs hold runtime
     # artifact/cache credentials that untrusted co-tenant PR code could steal.
-    runs-on: ${{ fromJSON(inputs.stores == 'sqlite' && github.event_name == 'pull_request' && vars.CI_RUNNER_SHARED || vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || inputs.stores == 'sqlite' && github.event_name == 'pull_request' && vars.CI_RUNNER_SHARED || vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
     # Includes setup, collection, and loaded-runner headroom beyond measured calls.
     timeout-minutes: 30
     strategy:
@@ -104,7 +104,7 @@ jobs:
 
   test_specialists:
     name: Test specialist ${{ matrix.lane }} (Python 3.14, ${{ inputs.stores }} stores)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
     # Match general shards: PostgreSQL reconstruction also needs collection,
     # database setup, and loaded-runner headroom beyond measured test calls.
     timeout-minutes: 30
@@ -155,7 +155,7 @@ jobs:
   # in pg_constraint, so the Postgres store, schema and migration tests run on it too.
   postgres_18:
     name: Postgres 18 store and migration tests (Python 3.14)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     env:
       # Workers are single-use VMs, so testcontainers' Ryuk reaper has nothing to
@@ -181,7 +181,7 @@ jobs:
   # any test skipped for a missing openai_codex package.
   codex_sdk:
     name: Codex SDK tests (Python 3.14)
-    runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.run_attempt > 1 && vars.CI_RUNNER_RETRY || vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
