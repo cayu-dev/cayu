@@ -1604,9 +1604,10 @@ class ToolInvocationAdmission:
                 and outcome.result.decision == ToolPolicyDecision.REQUIRE_APPROVAL
             )
         bounded_ttls = [ttl for ttl in round_ttls if ttl is not None]
+        requested_at = self._clock()
         expires_at: datetime | None = None
         if bounded_ttls:
-            expires_at = self._clock() + timedelta(seconds=min(bounded_ttls))
+            expires_at = requested_at + timedelta(seconds=min(bounded_ttls))
         pending_calls = approval_support.pending_tool_call_approvals(
             tool_calls=tool_calls,
             policy_outcomes=policy_outcomes,
@@ -1814,6 +1815,7 @@ class ToolInvocationAdmission:
                 _event_with_tool_round_authority(
                     Event(
                         type=EventType.TOOL_CALL_APPROVAL_REQUESTED,
+                        timestamp=requested_at,
                         session_id=session.id,
                         agent_name=registered_agent.spec.name,
                         environment_name=_environment_name(registered_environment),

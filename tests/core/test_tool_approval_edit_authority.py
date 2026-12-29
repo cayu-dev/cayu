@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -108,9 +109,9 @@ def _tiered() -> TieredApprovalPolicy:
     return TieredApprovalPolicy(compute_routing=route)
 
 
-def _app(policy: ToolPolicy, *, factory_root=None) -> tuple[CayuApp, _PayTool]:
+def _app(policy: ToolPolicy, *, factory_root=None, clock=None) -> tuple[CayuApp, _PayTool]:
     tool = _PayTool()
-    app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+    app = CayuApp(session_store=InMemorySessionStore(), clock=clock, enable_logging=False)
     app.register_provider(
         ScriptedModelProvider(
             [
@@ -217,6 +218,33 @@ def test_an_edit_whose_own_approval_window_has_passed_is_refused():
                     request.model_copy(update={"arguments": {"amount": 5000}})
                 )
             )
+        await _assert_still_pending(app, request.session_id)
+
+    asyncio.run(scenario())
+    assert tool.calls == []
+
+
+def test_edit_window_starts_and_ends_on_the_application_clock():
+    opened_at = datetime(2025, 1, 1, tzinfo=UTC)
+    now = opened_at
+    app, tool = _app(_ExpiringPolicy(), clock=lambda: now)
+
+    async def scenario():
+        request = await _pause(app, "edit-clock")
+        coordinator = app._recovery_coordinator
+        read = coordinator.approval_knowledge
+
+        async def read_at_expiry(*args):
+            nonlocal now
+            result = await read(*args)
+            now += timedelta(milliseconds=1)
+            return result
+
+        coordinator.approval_knowledge = read_at_expiry
+        edited = request.model_copy(update={"arguments": {"amount": 5000}})
+        with pytest.raises(ToolApprovalArgumentsRefused, match="approval window"):
+            await _drain(app.resolve_tool_approval(edited))
+        assert now == opened_at + timedelta(milliseconds=1)
         await _assert_still_pending(app, request.session_id)
 
     asyncio.run(scenario())

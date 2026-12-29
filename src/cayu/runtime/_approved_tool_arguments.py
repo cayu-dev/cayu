@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from cayu._validation import canonical_durable_json_bytes, copy_durable_metadata
 from cayu.approvals.authorization_grants import (
@@ -80,6 +80,17 @@ def _approval_authority(metadata: dict[str, Any]) -> tuple[dict[str, Any], bool]
     return expressed, mandatory
 
 
+class _AdmittedEdit(NamedTuple):
+    arguments: pending_approval_reader.ApprovedToolArguments
+    expires_at: datetime | None
+
+    def require_open_window(self, at: datetime) -> None:
+        if self.expires_at is not None and at >= self.expires_at:
+            raise ToolApprovalArgumentsRefused(
+                "The approval window the approved arguments require has passed."
+            )
+
+
 async def admit_approved_tool_arguments(
     request: ToolApprovalRequest,
     *,
@@ -92,7 +103,7 @@ async def admit_approved_tool_arguments(
     admission: ToolInvocationAdmission,
     redactor: SecretRedactor,
     can_create_resolution_intent: bool,
-) -> pending_approval_reader.ApprovedToolArguments | None:
+) -> _AdmittedEdit | None:
     """Validate and re-authorize changed arguments, or refuse them.
 
     Runs before the claim, so a refusal leaves the approval pending and runs no
@@ -181,6 +192,7 @@ async def admit_approved_tool_arguments(
     )
     if result.decision is ToolPolicyDecision.DENY:
         raise ToolApprovalArgumentsRefused("Tool policy denied the approved arguments.")
+    expires_at = None
     if result.decision is ToolPolicyDecision.REQUIRE_APPROVAL:
         # The pause stored its policy metadata through the round's redactor;
         # compare the re-authorized result through the same projection.
@@ -198,17 +210,22 @@ async def admit_approved_tool_arguments(
                 "The approved arguments need authority this approval did not cover."
             )
         window = result.approval_expires_in_seconds
-        if window is not None and (
-            # Read after the awaited re-authorization, never before it.
-            requested_at is None or requested_at + timedelta(seconds=window) <= clock()
-        ):
-            raise ToolApprovalArgumentsRefused(
-                "The approval window the approved arguments require has passed."
-            )
-    return pending_approval_reader.ApprovedToolArguments(
-        arguments=arguments,
-        arguments_sha256=pending_approval_reader.approved_arguments_sha256(arguments),
+        if window is not None:
+            if requested_at is None:
+                raise ToolApprovalArgumentsRefused(
+                    "The approval window cannot be verified without the request time."
+                )
+            expires_at = requested_at + timedelta(seconds=window)
+    edit = _AdmittedEdit(
+        arguments=pending_approval_reader.ApprovedToolArguments(
+            arguments=arguments,
+            arguments_sha256=pending_approval_reader.approved_arguments_sha256(arguments),
+        ),
+        expires_at=expires_at,
     )
+    if expires_at is not None:
+        edit.require_open_window(clock())
+    return edit
 
 
 def arguments_revision_payload(

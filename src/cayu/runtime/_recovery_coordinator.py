@@ -2428,7 +2428,7 @@ class RecoveryCoordinator:
         budget_policy_snapshot = invocation_context.budget_policy
         # An exact retry reuses the arguments its claimed intent pinned, and an
         # expired approval is denied, so neither re-authorizes an edit.
-        approved_arguments = (
+        admitted_edit = (
             await admit_approved_tool_arguments(
                 request,
                 approval=candidate_approval,
@@ -2470,7 +2470,7 @@ class RecoveryCoordinator:
                 request_metadata=candidate_round.request_metadata,
                 recorded_call_ids=candidate_outcomes.keys(),
                 gating_arguments=None if pinned is None else pinned.arguments,
-                gating_reauthorized=approved_arguments is not None,
+                gating_reauthorized=admitted_edit is not None,
                 session=loaded_session,
                 invocation_context=invocation_context,
                 admission=self._tool_invocation.admission,
@@ -2589,12 +2589,15 @@ class RecoveryCoordinator:
             if intent_decision is None:
                 claimed_intent = None
                 return claimed_checkpoint
+            # Never before the time it was checked at, should the clock be set back.
+            pause_resolved_at = max(received_at, self._clock())
+            if admitted_edit is not None:
+                admitted_edit.require_open_window(pause_resolved_at)
             claimed_checkpoint = approval_support.checkpoint_with_approval_resolution_intent(
                 claimed_checkpoint,
                 approval=pending_approval,
                 decision=intent_decision,
-                # Never before the time it was checked at, should the clock be set back.
-                pause_resolved_at=max(received_at, self._clock()),
+                pause_resolved_at=pause_resolved_at,
                 resolution_request_digest=resolution_request_digest,
                 redactor=self._secret_redactor,
                 reviewed_approval_digest=(
@@ -2605,7 +2608,7 @@ class RecoveryCoordinator:
                     )
                 ),
                 runtime_session=_current_session,
-                approved_arguments=approved_arguments,
+                approved_arguments=None if admitted_edit is None else admitted_edit.arguments,
                 knowledge_coverage=covered,
             )
             claimed_checkpoint = StoredApproval.keep(claimed_checkpoint, request, self)
