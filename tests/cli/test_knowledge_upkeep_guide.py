@@ -237,3 +237,185 @@ def test_the_guide_says_a_generated_project_keeps_flags_with_no_wiring(capsys) -
     maintenance = project_files("acme-desk")["knowledge/maintenance.py"]
     assert "notice store open_application_stores builds" in maintenance
     assert "only when the app has a notice store" not in maintenance
+
+
+def test_the_guide_shows_how_to_use_knowledge_use_notes_for_prompts(capsys) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from cayu import AgentSpec
+    from cayu.evals.testing import ScriptedModelProvider
+    from cayu.knowledge.at_use import KNOWLEDGE_UNCHECKED_LINE, KNOWLEDGE_WRONG_PREFIX
+    from cayu.knowledge.checks import (
+        KnowledgeCheck,
+        KnowledgeCheckVerdict,
+        KnowledgeCorrection,
+    )
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+    from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.knowledge.search import KnowledgeListQuery
+    from cayu.messages import MessageRole, TextPart
+    from cayu.notices import InMemoryNoticeStore
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions.memory import InMemorySessionStore
+    from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
+    from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskStatus, run_task_worker
+
+    guide = _guide(capsys)
+    marker = "**Facts your own code puts in a prompt.**"
+    assert marker in guide
+    section = guide.split(marker, 1)[1].split("**On a schedule.**", 1)[0]
+    words = " ".join(section.split())
+    for phrase in (
+        "knowledge_use_notes",
+        "scoped_knowledge_reader(store, scope)",
+        "current_knowledge_flag_store()",
+        "still pass `knowledge=`",
+        "KnowledgeCheckBinding(",
+        "Without `checks=` no check runs and nothing says so.",
+        "notes.check_lines(ref)",
+        "title and optional text of each flag",
+        "notes.note",
+        "notes.check_state(ref) is None",
+        "flags_unavailable",
+        'KnowledgeChecks(unchecked="mark")',
+        "MAX_KNOWLEDGE_CHECKS_PER_USE",
+        "entry.metadata",
+    ):
+        assert phrase in words
+
+    match = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert match is not None
+    namespace: dict[str, object] = {}
+    exec(compile(match.group(1), "knowledge-upkeep#facts-in-prompt", "exec"), namespace)
+    handle_order_check = namespace["handle_order_check"]
+
+    approved_text = "Orders over 500 ship free on the standard plan."
+    flagged_text = "Express shipping costs 10."
+    correction_text = "Express shipping costs 15."
+    unreadable_text = "Weekend delivery covers zone 2."
+    flag_title = "Shipping rate changed"
+    flag_summary = "Express shipping is now 15."
+
+    def _entry(entry_id: str, text: str) -> KnowledgeEntry:
+        return KnowledgeEntry(
+            id=entry_id,
+            namespace="default",
+            text=text,
+            basis=[
+                KnowledgeBasisItem(
+                    kind="reference_row",
+                    reference=f"shipping_rates/{entry_id}",
+                    observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+                )
+            ],
+        )
+
+    async def check_rates(subject) -> KnowledgeCheckVerdict:
+        if subject.entry.id == "approved-rate":
+            return KnowledgeCheckVerdict.still_correct()
+        if subject.entry.id == "stale-rate":
+            return KnowledgeCheckVerdict.wrong(
+                "rate_changed",
+                KnowledgeContradictionEvidence(source="shipping-rates", summary=flag_summary),
+                title=flag_title,
+                correction=KnowledgeCorrection(text=correction_text),
+            )
+        return KnowledgeCheckVerdict.cannot_tell()
+
+    class FailingNoticeStore(InMemoryNoticeStore):
+        async def list_notices_with_prefixes(self, *args, **kwargs):
+            raise RuntimeError("notice store unavailable")
+
+    async def run(notice_store: InMemoryNoticeStore, *, bind_store: bool) -> tuple[str, list[str]]:
+        scope = KnowledgeAccessScope(
+            allowed_namespaces=["default"],
+            allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+        )
+        store = (
+            InMemoryKnowledgeStore(access_scope=scope) if bind_store else InMemoryKnowledgeStore()
+        )
+        await store.create_entry(_entry("approved-rate", approved_text), access_scope=scope)
+        await store.create_entry(_entry("stale-rate", flagged_text), access_scope=scope)
+        await store.create_entry(_entry("unreadable-rate", unreadable_text), access_scope=scope)
+
+        task_store = InMemoryTaskStore()
+        provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("checked"),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ]
+            ]
+        )
+        app = CayuApp(
+            session_store=InMemorySessionStore(),
+            task_store=task_store,
+            knowledge_store=store,
+            knowledge_access_scope=scope,
+            notice_store=notice_store,
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="order-checker", model="scripted"))
+        app.knowledge_checks.register(
+            KnowledgeCheck(
+                id="shipping-rates",
+                reasons={"rate_changed"},
+                run=check_rates,
+                basis_kinds={"reference_row"},
+            )
+        )
+        try:
+            created = await app.create_task(
+                TaskCreate(type="order-check", input={"request": "Check order 42."})
+            )
+            handled = await run_task_worker(
+                app,
+                task_store,
+                handle_order_check,  # type: ignore[arg-type]
+                worker_id="worker-1",
+                max_tasks=1,
+            )
+            assert handled == 1
+            settled = await task_store.load_task(created.id)
+            assert settled is not None
+            assert settled.status is TaskStatus.COMPLETED
+            assert isinstance(settled.result, dict) and settled.result.get("session_id")
+            pending = await store.list_entries(
+                KnowledgeListQuery(statuses=[KnowledgeStatus.PENDING]),
+                access_scope=scope,
+            )
+            pending_texts = [item.entry.text for item in pending.entries]
+        finally:
+            await app.aclose()
+
+        assert len(provider.requests) == 1
+        prompt = "\n".join(
+            part.text
+            for message in provider.requests[0].messages
+            if message.role == MessageRole.USER
+            for part in message.content
+            if isinstance(part, TextPart)
+        )
+        return prompt, pending_texts
+
+    for bind_store in (True, False):
+        prompt, pending_texts = asyncio.run(run(InMemoryNoticeStore(), bind_store=bind_store))
+        assert "Check order 42." in prompt
+        assert approved_text in prompt
+        assert flagged_text not in prompt
+        assert correction_text not in prompt
+        assert flag_title not in prompt
+        assert flag_summary not in prompt
+        assert unreadable_text not in prompt
+        assert "May be out of date" not in prompt
+        assert KNOWLEDGE_UNCHECKED_LINE not in prompt
+        assert KNOWLEDGE_WRONG_PREFIX not in prompt
+        assert correction_text in pending_texts
+
+    unavailable_prompt, _ = asyncio.run(run(FailingNoticeStore(), bind_store=True))
+    assert "Check order 42." in unavailable_prompt
+    for text in (approved_text, flagged_text, correction_text, unreadable_text):
+        assert text not in unavailable_prompt

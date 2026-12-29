@@ -500,7 +500,7 @@ A check needs at least one of the three triggers below. `cayu check` warns about
 registered check that has none (`KNOWLEDGE_CHECK_NO_TRIGGER`).
 
 **At use.** Once a check is registered, it runs on the exact revisions about to be shown,
-on every path that shows kept knowledge, before the model sees them. Each check is bounded
+on every built-in path that shows kept knowledge, before the model sees them. Each check is bounded
 by a timeout and each result by a deadline. A plain check runs on every use, so a changed
 source is caught soon, but not again within a minute of a confirmation
 (`plain_floor`). A check run by an agent costs a model run, so it runs only when the
@@ -545,6 +545,98 @@ of lines, or in empty lines or a newline at the end is the text the entry alread
 stored text stays as it is. Moving an entry to a kind your store
 requires a basis for (`KnowledgeBasisRequirement`) is refused when the entry records none:
 give one in the same edit with `--basis KIND REFERENCE [FINGERPRINT]`.
+
+**Facts your own code puts in a prompt.** Cayu's knowledge tools and automatic recall run
+checks and attach flags automatically. Code of your own that reads entries and puts them
+into a message has to call `knowledge_use_notes` (`cayu.knowledge.at_use`) itself: read
+the active entries in the reader's scope, then call `knowledge_use_notes` once with their
+exact `KnowledgeRevisionRef`s just before building the prompt. It runs the registered
+checks itself, so a separate `check_knowledge_at_use` call isn't needed.
+
+Code that builds a message before a run (a task handler, a route) has nothing bound in its
+context, so pass the flag store, a reader bound to the reader's scope
+(`scoped_knowledge_reader(store, scope)` from `cayu.knowledge.checks`, which also works
+when the application's store was created without a bound `access_scope`), the check
+binding and the reader's scope explicitly:
+`knowledge_use_notes(refs, flags=app.notice_store, knowledge=scoped_knowledge_reader(store, scope), checks=KnowledgeCheckBinding(app.knowledge_checks, notices=app.notice_store, writer=app), reader_scope=scope)`.
+Without `checks=` no check runs and nothing says so. Inside a tool or a custom
+`ContextPolicy`, the runtime already binds the flag store and the checks: pass
+`flags=current_knowledge_flag_store()` (from the same module), still pass `knowledge=`
+(the store you read the entries with; without it no check runs either), and leave `checks`
+out.
+
+To mark facts as Cayu's tools do, put `notes.check_lines(ref)` and the title and optional
+text of each flag in `notes.flags_for(ref)` beside each entry, leave out the text of any
+revision in `notes.withheld`, and append `notes.note` once if present (it also warns when
+flags couldn't be read). To give the model approved facts only, leave out every revision
+that has a flag or is in `withheld`, `unchecked` or `rechecking`
+(`notes.check_state(ref) is None` checks all three), and treat `flags_unavailable` as
+"can't tell" (don't print the notes in this mode, because for a wrong fact they can hold
+a proposed correction nobody has reviewed). Approved-only filtering needs the default
+`KnowledgeChecks(unchecked="mark")` or `"withhold"`; with `"silent"`, the notes don't
+name what couldn't be checked:
+
+```python
+from cayu import Message, RunRequest, run_to_completion
+from cayu.knowledge.at_use import knowledge_use_notes
+from cayu.knowledge.checks import (
+    MAX_KNOWLEDGE_CHECKS_PER_USE,
+    KnowledgeCheckBinding,
+    scoped_knowledge_reader,
+)
+from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
+from cayu.knowledge.search import KnowledgeListQuery
+from cayu.tasks import complete_managed_task, fail_managed_task
+
+
+async def handle_order_check(app, task, worker_id):
+    store, scope = app.knowledge_store, app.knowledge_access_scope
+    page = await store.list_entries(
+        KnowledgeListQuery(statuses=[KnowledgeStatus.ACTIVE], limit=MAX_KNOWLEDGE_CHECKS_PER_USE),
+        access_scope=scope,
+    )
+    entries = [item.entry for item in page.entries]
+    refs = [KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision) for entry in entries]
+    notes = await knowledge_use_notes(
+        refs,
+        flags=app.notice_store,
+        knowledge=scoped_knowledge_reader(store, scope),
+        checks=KnowledgeCheckBinding(
+            app.knowledge_checks, notices=app.notice_store, writer=app
+        ),
+        reader_scope=scope,
+    )
+    if notes.flags_unavailable:
+        approved = []
+    else:
+        approved = [
+            entry.text
+            for entry, ref in zip(entries, refs, strict=True)
+            if not notes.flags_for(ref) and notes.check_state(ref) is None
+        ]
+    facts = "\n".join(f"- {text}" for text in approved)
+    prompt = f"{task.input['request']}\n\nApproved facts:\n{facts}"
+    outcome = await run_to_completion(
+        app,
+        RunRequest(agent_name="order-checker", messages=[Message.text("user", prompt)]),
+    )
+    if not outcome.ok:
+        await fail_managed_task(
+            app.task_store,
+            task,
+            worker_id,
+            {"status": outcome.status.value, "error": outcome.error},
+        )
+        return
+    await complete_managed_task(
+        app.task_store, task, worker_id, {"session_id": outcome.session_id}
+    )
+```
+
+One call checks at most `MAX_KNOWLEDGE_CHECKS_PER_USE` revisions (100) and marks the rest
+as not checked, so pass more than that in several calls. The notes carry only flags and
+check state: anything else your application keeps on an entry, such as a reviewer's remark
+in `entry.metadata`, is yours to add when you format the prompt.
 
 **On a schedule.** Entries nobody uses are rechecked by the flag maintenance pass, which
 also resolves flags whose cause is gone. Run it as a worker. In a generated project, add an
