@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
@@ -29,6 +28,7 @@ from cayu.storage import _sqlite_memory_evidence_schema as sqlite_memory_evidenc
 from cayu.storage import _sqlite_producer_schema as sqlite_producer_schema
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_schema_history as sqlite_schema_history
+from cayu.storage import _sqlite_schema_snapshot as sqlite_schema_snapshot
 from cayu.storage import _sqlite_session_schema as sqlite_session_schema
 from cayu.storage import _sqlite_task_schema as sqlite_task_schema
 from cayu.storage import _sqlite_transcript_schema as sqlite_transcript_schema
@@ -68,12 +68,6 @@ def read_store_identity(connection: sqlite3.Connection) -> str:
         if row is not None:
             return str(row[0])
     raise NotImplementedError("This database has no store identity; run `cayu storage migrate`.")
-
-
-@contextmanager
-def _revision_transaction(connection: sqlite3.Connection, *, managed: bool) -> Iterator[None]:
-    with sqlite_connection._transaction(connection) if managed else nullcontext():
-        yield
 
 
 def _uses_legacy_transaction_control(connection: sqlite3.Connection) -> bool:
@@ -1456,7 +1450,7 @@ def _apply_baseline(connection: sqlite3.Connection) -> None:
 
 
 def _try_apply_fresh_database(connection: sqlite3.Connection) -> bool:
-    """Create a genuinely empty database in one BEGIN IMMEDIATE transaction."""
+    """Create a genuinely empty database at the latest revision in one transaction."""
 
     if (
         current_diagnostic_store_inspection() is not None
@@ -1473,16 +1467,18 @@ def _try_apply_fresh_database(connection: sqlite3.Connection) -> bool:
     ):
         return False
 
+    snapshot = sqlite_schema_snapshot.load_sqlite_schema_snapshot()
+    if (
+        snapshot is None
+        or snapshot.revision != schema.LATEST_REVISION
+        or schema.REVISIONS[-1].revision != snapshot.revision
+    ):
+        return False
+
     with sqlite_connection._transaction(connection):
         if connection.execute("SELECT 1 FROM main.sqlite_master LIMIT 1").fetchone():
             return False
-        empty = schema.SchemaState(revision=schema.UNINITIALIZED, compatible_from=0)
-        _preflight_creation(connection, empty)
-        preflight_migration(connection, empty)
-        connection.execute(sqlite_schema_history._MIGRATIONS_TABLE_DDL)
-        _apply_baseline_in_transaction(connection)
-        for rev in schema.pending(schema.BASELINE_REVISION):
-            _apply_revision(connection, rev, managed_transaction=False)
+        sqlite_schema_snapshot.apply_sqlite_schema_snapshot(connection, snapshot)
     return True
 
 
@@ -1634,14 +1630,12 @@ def _apply_pending_after_preflight(
 def _apply_revision(
     connection: sqlite3.Connection,
     rev: schema.Revision,
-    *,
-    managed_transaction: bool = True,
 ) -> None:
     if rev.revision == 17:
-        _apply_revision_seventeen(connection, rev, managed_transaction=managed_transaction)
+        _apply_revision_seventeen(connection, rev)
         return
     if rev.revision == 23:
-        with _revision_transaction(connection, managed=managed_transaction):
+        with sqlite_connection._transaction(connection):
             sqlite_budget_schema._validate_reservation_event_index(
                 connection, require=False, revision_sql=sqlite_schema_history._MIGRATION_STEPS[23]
             )
@@ -1673,7 +1667,7 @@ def _apply_revision(
             connection.execute(f"PRAGMA user_version = {rev.revision}")
         return
     if rev.revision == 29:
-        with _revision_transaction(connection, managed=managed_transaction):
+        with sqlite_connection._transaction(connection):
             sqlite_session_schema._validate_workflow_replay_indexes(
                 connection,
                 require_all=False,
@@ -1692,7 +1686,7 @@ def _apply_revision(
             connection.execute(f"PRAGMA user_version = {rev.revision}")
         return
     if rev.revision == 38:
-        with _revision_transaction(connection, managed=managed_transaction):
+        with sqlite_connection._transaction(connection):
             for statement in sqlite_catalog._iter_statements(
                 sqlite_schema_history._MIGRATION_STEPS[38]
             ):
@@ -1702,12 +1696,9 @@ def _apply_revision(
             connection.execute(f"PRAGMA user_version = {rev.revision}")
         return
     if rev.revision == 72:
-        if managed_transaction:
-            _apply_revision_seventy_two(connection, rev)
-        else:
-            _apply_revision_seventy_two_fresh(connection, rev)
+        _apply_revision_seventy_two(connection, rev)
         return
-    with _revision_transaction(connection, managed=managed_transaction):
+    with sqlite_connection._transaction(connection):
         if rev.revision == 42:
             # Recheck under the same immediate writer transaction that owns the
             # destructive reset DDL. A legacy writer cannot populate an empty
@@ -1899,43 +1890,14 @@ def _apply_revision_seventy_two(
         connection.execute("PRAGMA foreign_keys = ON")
 
 
-def _apply_revision_seventy_two_fresh(
-    connection: sqlite3.Connection,
-    rev: schema.Revision,
-) -> None:
-    """Rebuild empty cayu_eval_runs in-transaction without toggling connection pragmas."""
-
-    if connection.execute("SELECT 1 FROM cayu_eval_runs LIMIT 1").fetchone() is not None:
-        raise RuntimeError("Fresh SQLite revision 72 requires an empty cayu_eval_runs table.")
-    statements = list(sqlite_catalog._iter_statements(sqlite_schema_history._MIGRATION_STEPS[72]))
-    rebuilt = [
-        statement
-        for statement in statements
-        if statement.lstrip().upper().startswith(("CREATE TABLE ", "CREATE INDEX "))
-    ]
-    if len(rebuilt) + 3 != len(statements):
-        raise RuntimeError("SQLite revision 72 statements changed unexpectedly.")
-    connection.execute("DROP TABLE cayu_eval_runs")
-    for statement in rebuilt:
-        connection.execute(statement)
-    sqlite_eval_schema._validate_eval_run_max_concurrency_schema(connection)
-    violation = connection.execute("PRAGMA foreign_key_check").fetchone()
-    if violation is not None:
-        raise RuntimeError("SQLite migration revision 72 broke an eval-store foreign key.")
-    _record_revision(connection, rev)
-    connection.execute(f"PRAGMA user_version = {rev.revision}")
-
-
 def _apply_revision_seventeen(
     connection: sqlite3.Connection,
     rev: schema.Revision,
-    *,
-    managed_transaction: bool = True,
 ) -> None:
     # CREATE INDEX IF NOT EXISTS silently accepts a wrong same-name index.
     # Validate before any staged work so a conflict cannot be followed by a
     # falsely recorded successful migration.
-    with _revision_transaction(connection, managed=managed_transaction):
+    with sqlite_connection._transaction(connection):
         sqlite_session_schema._validate_revision_17_indexes(
             connection, require_all=False, revision_sql=sqlite_schema_history._MIGRATION_STEPS[17]
         )
@@ -1948,7 +1910,7 @@ def _apply_revision_seventeen(
 
     after_session_id: str | None = None
     while True:
-        with _revision_transaction(connection, managed=managed_transaction):
+        with sqlite_connection._transaction(connection):
             next_session_id = _backfill_pending_action_checkpoint_batch(
                 connection,
                 after_session_id,
@@ -1972,7 +1934,7 @@ def _apply_revision_seventeen(
     event_types = sorted(PENDING_ACTION_EVENT_TYPE_VALUES)
     event_type_placeholders = ", ".join("?" for _ in event_types)
     while True:
-        with _revision_transaction(connection, managed=managed_transaction):
+        with sqlite_connection._transaction(connection):
             next_sequence = _backfill_pending_action_event_batch(connection, after_sequence)
             event_remaining = (
                 next_sequence is None
@@ -1991,7 +1953,7 @@ def _apply_revision_seventeen(
             break
         after_sequence = 0
 
-    with _revision_transaction(connection, managed=managed_transaction):
+    with sqlite_connection._transaction(connection):
         sqlite_session_schema._validate_revision_17_indexes(
             connection, require_all=True, revision_sql=sqlite_schema_history._MIGRATION_STEPS[17]
         )

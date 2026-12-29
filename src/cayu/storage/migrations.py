@@ -21,6 +21,9 @@ Compatibility model:
   names why in ``floor_exception``.
 - ``validate`` passes iff ``app_latest >= db.compatible_from`` (binary new enough
   for the DB) and ``db.revision >= app_min_supported`` (DB not ancient).
+
+Any change that adds or modifies a SQLite storage revision must regenerate the
+packaged schema snapshot by running ``uv run python scripts/generate_sqlite_schema.py``.
 """
 
 from __future__ import annotations

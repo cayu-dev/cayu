@@ -102,6 +102,10 @@ def test_static_lane_checks_source_size_with_the_committed_policy() -> None:
         "uv run --no-sync python scripts/size_report.py "
         "--check-source-size scripts/source_size_limits.json"
     )
+    (schema_command,) = [
+        item.command for item in runner.evidence if item.label == "SQLite schema snapshot drift"
+    ]
+    assert schema_command == ("uv run --no-sync python scripts/generate_sqlite_schema.py --check")
 
 
 def test_collection_failure_prevents_local_fanout_even_with_keep_going(monkeypatch) -> None:

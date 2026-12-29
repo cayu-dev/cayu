@@ -618,6 +618,17 @@ def _run_static(runner: LocalCiRunner) -> None:
             ),
         ),
         (
+            "SQLite schema snapshot drift",
+            (
+                "uv",
+                "run",
+                "--no-sync",
+                "python",
+                "scripts/generate_sqlite_schema.py",
+                "--check",
+            ),
+        ),
+        (
             "Dashboard source-bundle drift",
             (
                 "uv",

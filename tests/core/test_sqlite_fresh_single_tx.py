@@ -14,7 +14,9 @@ from typing import Any
 
 import pytest
 
+from cayu.sessions import SessionQuery
 from cayu.storage import _sqlite_connection as sqlite_connection
+from cayu.storage import _sqlite_schema_snapshot as sqlite_schema_snapshot
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._diagnostic_inspection import diagnostic_store_inspection
@@ -26,10 +28,10 @@ def _snapshot_database(path: Path) -> dict[str, Any]:
     connection = sqlite3.connect(path)
     try:
         catalog = connection.execute(
-            "SELECT rowid, type, name, tbl_name, sql FROM main.sqlite_master ORDER BY rowid"
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY rowid"
         ).fetchall()
         eval_runs_refs = connection.execute(
-            "SELECT rowid, type, name, tbl_name, sql FROM main.sqlite_master "
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master "
             "WHERE tbl_name = 'cayu_eval_runs' OR sql LIKE '%cayu_eval_runs%' ORDER BY rowid"
         ).fetchall()
         pragmas = {
@@ -172,22 +174,25 @@ def test_fresh_create_commits_once_and_keeps_pragmas_at_every_step(
         commits = 0
         raw = getattr(connection, "_connection", connection)
         real_commit = raw.commit
-        observed_pragmas: list[tuple[int, int, int]] = []
-        orig_apply_revision = sqlite_support._apply_revision
+        snapshot_applied = False
+        orig_apply_snapshot = sqlite_schema_snapshot.apply_sqlite_schema_snapshot
 
-        def checked_apply_revision(
+        def forbid_stepwise(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError("fresh CREATE must use the schema snapshot, not _apply_revision")
+
+        def checked_apply_snapshot(
             conn: sqlite3.Connection,
-            rev: schema.Revision,
-            **kwargs: Any,
+            snapshot: sqlite_schema_snapshot.SQLiteSchemaSnapshot,
         ) -> None:
+            nonlocal snapshot_applied
             fk_before = conn.execute("PRAGMA foreign_keys").fetchone()[0]
             legacy_before = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
             assert (fk_before, legacy_before) == (1, 0)
-            orig_apply_revision(conn, rev, **kwargs)
+            orig_apply_snapshot(conn, snapshot)
             fk_after = conn.execute("PRAGMA foreign_keys").fetchone()[0]
             legacy_after = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
             assert (fk_after, legacy_after) == (1, 0)
-            observed_pragmas.append((rev.revision, fk_after, legacy_after))
+            snapshot_applied = True
 
         class _CountingConnection:
             def __getattr__(self, name: str) -> Any:
@@ -198,39 +203,41 @@ def test_fresh_create_commits_once_and_keeps_pragmas_at_every_step(
                 commits += 1
                 real_commit()
 
-        monkeypatch.setattr(sqlite_support, "_apply_revision", checked_apply_revision)
+        monkeypatch.setattr(sqlite_support, "_apply_revision", forbid_stepwise)
+        monkeypatch.setattr(
+            sqlite_schema_snapshot, "apply_sqlite_schema_snapshot", checked_apply_snapshot
+        )
         counting: Any = _CountingConnection()
         sqlite_support.reconcile_schema(counting, schema.SchemaMode.CREATE)
         assert commits == 1
-        assert len(observed_pragmas) == len(schema.pending(schema.BASELINE_REVISION))
-        assert all(fk == 1 and legacy == 0 for _, fk, legacy in observed_pragmas)
+        assert snapshot_applied is True
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert connection.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
     finally:
         connection.close()
 
 
-@pytest.mark.parametrize("hook_revision", [62, 115])
 def test_fresh_create_rejects_transient_foreign_key_orphan_and_rolls_back(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    hook_revision: int,
 ) -> None:
-    db_path = tmp_path / f"orphan_{hook_revision}.sqlite"
+    db_path = tmp_path / "orphan_snapshot.sqlite"
     connection = sqlite_connection.connect(db_path)
     try:
-        orig_hook = sqlite_support._MIGRATION_HOOKS[hook_revision]
+        orig_apply = sqlite_schema_snapshot.apply_sqlite_schema_snapshot
 
-        def hook_with_transient_orphan(conn: sqlite3.Connection) -> None:
-            orig_hook(conn)
+        def apply_with_transient_orphan(
+            conn: sqlite3.Connection,
+            snapshot: sqlite_schema_snapshot.SQLiteSchemaSnapshot,
+        ) -> None:
+            orig_apply(conn, snapshot)
             conn.execute(
                 "INSERT INTO cayu_session_labels (session_id, key, value) "
                 "VALUES ('missing-parent', 'env', 'orphan')"
             )
-            conn.execute("DELETE FROM cayu_session_labels WHERE session_id = 'missing-parent'")
 
-        monkeypatch.setitem(
-            sqlite_support._MIGRATION_HOOKS, hook_revision, hook_with_transient_orphan
+        monkeypatch.setattr(
+            sqlite_schema_snapshot, "apply_sqlite_schema_snapshot", apply_with_transient_orphan
         )
         with pytest.raises(sqlite3.IntegrityError):
             sqlite_support.reconcile_schema(connection, schema.SchemaMode.CREATE)
@@ -261,19 +268,19 @@ def test_fresh_create_runs_intermediate_validators_on_target(
             failing_validator,
         )
         with pytest.raises(RuntimeError, match="injected revision 38 validator failure"):
-            sqlite_support.reconcile_schema(connection, schema.SchemaMode.CREATE)
+            sqlite_support.reconcile_schema(connection, schema.SchemaMode.MIGRATE)
         assert seen_revisions == [37]
         assert not connection.in_transaction
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert connection.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
-        assert connection.execute("SELECT 1 FROM main.sqlite_master LIMIT 1").fetchone() is None
+        assert sqlite_support.read_schema_state(connection).revision == 37
     finally:
         connection.close()
 
 
 @pytest.mark.parametrize(
     "fail_mode",
-    ["validator", "unexpected_statement", "populated_parent", "deferred_orphan"],
+    ["validator", "foreign_key_violation"],
 )
 def test_fresh_create_revision_72_failure_rolls_back_and_keeps_pragmas(
     tmp_path: Path,
@@ -290,73 +297,25 @@ def test_fresh_create_revision_72_failure_rolls_back_and_keeps_pragmas(
                 lambda _c: (_ for _ in ()).throw(RuntimeError("injected rev 72 validator failure")),
             )
             pattern = "injected rev 72 validator failure"
-        elif fail_mode == "unexpected_statement":
+        else:
             monkeypatch.setitem(
                 sqlite_support.sqlite_schema_history._MIGRATION_STEPS,
                 72,
                 sqlite_support.sqlite_schema_history._MIGRATION_STEPS[72]
-                + "\nCREATE VIEW unexpected_rev72_view AS SELECT 1;",
+                + "\nINSERT INTO cayu_session_labels (session_id, key, value) "
+                "VALUES ('missing-parent', 'env', 'orphan');",
             )
-            pattern = "SQLite revision 72 statements changed unexpectedly"
-        elif fail_mode == "populated_parent":
-            orig_apply = sqlite_support._apply_revision
-
-            def seed_eval_run_before_72(
-                conn: sqlite3.Connection,
-                rev: schema.Revision,
-                **kwargs: Any,
-            ) -> None:
-                orig_apply(conn, rev, **kwargs)
-                if rev.revision == 71:
-                    conn.execute(
-                        "INSERT INTO cayu_eval_corpora VALUES "
-                        "('rev-1', 't', 'ep-1', NULL, 1, 1, 1, 1, '{}', 2, '2026-01-01T00:00:00Z')"
-                    )
-                    conn.execute(
-                        "INSERT INTO cayu_eval_suites VALUES "
-                        "('rev-1', 's-1', 'sr-1', 'suite', NULL, 1, 1, 1, 10)"
-                    )
-                    conn.execute(
-                        "INSERT INTO cayu_eval_runs ("
-                        "run_id, idempotency_key, corpus_revision, target_key, suite_id, "
-                        "suite_revision, max_concurrency, invocation_json, status, created_at, "
-                        "updated_at"
-                        ") VALUES ("
-                        "'run-1', 'idem-1', 'rev-1', 't', 's-1', 'sr-1', 1, '{}', 'queued', "
-                        "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'"
-                        ")"
-                    )
-
-            monkeypatch.setattr(sqlite_support, "_apply_revision", seed_eval_run_before_72)
-            pattern = "Fresh SQLite revision 72 requires an empty cayu_eval_runs table"
-        else:
-            orig_apply = sqlite_support._apply_revision
-
-            def seed_deferred_orphan_before_72(
-                conn: sqlite3.Connection,
-                rev: schema.Revision,
-                **kwargs: Any,
-            ) -> None:
-                orig_apply(conn, rev, **kwargs)
-                if rev.revision == 71:
-                    conn.execute("PRAGMA defer_foreign_keys = ON")
-                    conn.execute(
-                        "INSERT INTO cayu_session_labels (session_id, key, value) "
-                        "VALUES ('missing-parent', 'env', 'deferred-orphan')"
-                    )
-
-            monkeypatch.setattr(sqlite_support, "_apply_revision", seed_deferred_orphan_before_72)
             pattern = "SQLite migration revision 72 broke an eval-store foreign key"
 
         with pytest.raises(RuntimeError, match=pattern):
-            sqlite_support.reconcile_schema(connection, schema.SchemaMode.CREATE)
+            sqlite_support.reconcile_schema(connection, schema.SchemaMode.MIGRATE)
         assert not connection.in_transaction
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert connection.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
-        assert connection.execute("SELECT 1 FROM main.sqlite_master LIMIT 1").fetchone() is None
+        assert sqlite_support.read_schema_state(connection).revision == 71
 
         monkeypatch.undo()
-        sqlite_support.reconcile_schema(connection, schema.SchemaMode.CREATE)
+        sqlite_support.reconcile_schema(connection, schema.SchemaMode.MIGRATE)
         assert sqlite_support.read_schema_state(connection).revision == schema.LATEST_REVISION
     finally:
         connection.close()
@@ -671,12 +630,21 @@ def test_fresh_create_transaction_control_modes_and_durability(
         raw_fail = getattr(fail_conn, "_connection", fail_conn)
         raw_fail.isolation_level = isolation_level
         try:
-            monkeypatch.setitem(
-                sqlite_support._MIGRATION_HOOKS,
-                115,
-                lambda _c: (_ for _ in ()).throw(RuntimeError("injected hook 115 failure")),
+            orig_apply = sqlite_schema_snapshot.apply_sqlite_schema_snapshot
+
+            def fail_mid_snapshot(
+                conn: sqlite3.Connection,
+                snapshot: sqlite_schema_snapshot.SQLiteSchemaSnapshot,
+                *,
+                _apply: Any = orig_apply,
+            ) -> None:
+                _apply(conn, snapshot)
+                raise RuntimeError("injected snapshot failure")
+
+            monkeypatch.setattr(
+                sqlite_schema_snapshot, "apply_sqlite_schema_snapshot", fail_mid_snapshot
             )
-            with pytest.raises(RuntimeError, match="injected hook 115 failure"):
+            with pytest.raises(RuntimeError, match="injected snapshot failure"):
                 sqlite_support.reconcile_schema(fail_conn, schema.SchemaMode.CREATE)
             assert not fail_conn.in_transaction
             observer = sqlite_connection.connect(fail_path)
@@ -807,7 +775,7 @@ def test_busy_timeout_expires_with_database_is_locked_while_writer_holds_lock(
         asyncio.run(store.close())
 
 
-@pytest.mark.parametrize("kill_at", [37, 72, "before_commit"])
+@pytest.mark.parametrize("kill_at", [100, 400, "before_commit"])
 def test_sigkill_mid_single_tx_creation_rolls_back_to_empty_and_reopens(
     tmp_path: Path,
     kill_at: int | str,
@@ -825,12 +793,19 @@ kill_at = {kill_at!r}
 conn = sc.connect(Path({str(db_path)!r}))
 raw = getattr(conn, "_connection", conn)
 if isinstance(kill_at, int):
-    orig = ss._apply_revision
-    def kill_rev(c, rev, **kw):
-        orig(c, rev, **kw)
-        if rev.revision == kill_at:
-            os.kill(os.getpid(), signal.SIGKILL)
-    ss._apply_revision = kill_rev
+    class _KillAtStatement:
+        def __init__(self):
+            self.executed = 0
+        def __getattr__(self, name):
+            return getattr(raw, name)
+        def execute(self, sql, parameters=()):
+            result = raw.execute(sql, parameters)
+            if raw.in_transaction:
+                self.executed += 1
+                if self.executed == kill_at:
+                    os.kill(os.getpid(), signal.SIGKILL)
+            return result
+    conn = _KillAtStatement()
 else:
     class _KillOnCommit:
         def __getattr__(self, name):
@@ -920,3 +895,63 @@ def test_existing_validate_migrate_half_created_and_in_transaction_stay_untouche
         in_tx.rollback()
     finally:
         in_tx.close()
+
+
+def test_fresh_store_open_runs_no_alter_table_or_drop_statements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traced_sql: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+    db_path = tmp_path / "traced_fresh.sqlite"
+
+    async def open_and_query() -> int:
+        store = SQLiteSessionStore(db_path)
+        try:
+            await store.list_sessions(SessionQuery(limit=1))
+            return sqlite_support.read_schema_state(store._connection).revision
+        finally:
+            await store.close()
+
+    revision = asyncio.run(open_and_query())
+    assert revision == schema.LATEST_REVISION
+    assert traced_sql
+    leading_verbs = [" ".join(sql.lstrip().upper().split()[:2]) for sql in traced_sql]
+    alter_or_drop = [
+        sql
+        for sql, lead in zip(traced_sql, leading_verbs, strict=True)
+        if lead.startswith("ALTER TABLE") or lead.startswith("DROP ")
+    ]
+    assert alter_or_drop == []
+
+
+def test_packaged_snapshot_matches_latest_revision_and_stale_snapshot_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = sqlite_schema_snapshot.load_sqlite_schema_snapshot()
+    assert packaged is not None
+    assert packaged.revision == schema.LATEST_REVISION
+
+    stale = sqlite_schema_snapshot.SQLiteSchemaSnapshot(
+        revision=schema.LATEST_REVISION - 1,
+        statements=packaged.statements,
+        rows=packaged.rows,
+    )
+    monkeypatch.setattr(sqlite_schema_snapshot, "load_sqlite_schema_snapshot", lambda: stale)
+
+    db_path = tmp_path / "stale_fallback.sqlite"
+    connection = sqlite_connection.connect(db_path)
+    try:
+        assert sqlite_support._try_apply_fresh_database(connection) is False
+        sqlite_support.reconcile_schema(connection, schema.SchemaMode.CREATE)
+        assert sqlite_support.read_schema_state(connection).revision == schema.LATEST_REVISION
+    finally:
+        connection.close()
