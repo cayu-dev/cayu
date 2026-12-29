@@ -828,8 +828,9 @@ def test_dispatcher_heartbeat_rejects_post_deadline_acknowledgement_on_blocked_l
 
             stop = asyncio.Event()
             loop = asyncio.get_running_loop()
-            now = 100.0
-            prior_deadline = 115.0
+            started = loop.time()
+            now = started
+            prior_deadline = started + 15.0
             calls = 0
             original_heartbeat = store.heartbeat
 
@@ -840,7 +841,7 @@ def test_dispatcher_heartbeat_rejects_post_deadline_acknowledgement_on_blocked_l
                 if case == "pre_call" or calls > 1:
                     stop.set()
                     return updated
-                now = 117.0
+                now = started + 17.0
                 return updated
 
             async def fast_wait(seconds: float, stop: asyncio.Event | None) -> bool:
@@ -865,7 +866,7 @@ def test_dispatcher_heartbeat_rejects_post_deadline_acknowledgement_on_blocked_l
                 async def release_late() -> None:
                     nonlocal now
                     await asyncio.sleep(0)
-                    now = 115.0
+                    now = prior_deadline
                     authority.lock.release()
 
                 releaser = asyncio.create_task(release_late())
@@ -890,7 +891,8 @@ def test_dispatcher_heartbeat_rejects_post_deadline_acknowledgement_on_blocked_l
         finally:
             await app.aclose()
 
-    asyncio.run(asyncio.wait_for(scenario(), 15))
+    # This timeout is on the loop's clock too, so it is longer than what the scenario adds to it.
+    asyncio.run(asyncio.wait_for(scenario(), 60))
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
