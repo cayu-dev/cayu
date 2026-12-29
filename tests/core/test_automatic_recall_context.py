@@ -6587,7 +6587,7 @@ def test_placement_hook_follows_dispatch_rules_for_repeated_user_messages() -> N
     asyncio.run(run())
 
 
-def test_wrapped_policy_counts_and_cache_prefixes_see_placed_memory() -> None:
+def test_wrapped_policy_keeps_placed_memory_local_until_dispatch() -> None:
     async def run() -> None:
         sessions, knowledge, session, messages = await _fixture()
         base = _RecordingContextPolicy()
@@ -6620,12 +6620,9 @@ def test_wrapped_policy_counts_and_cache_prefixes_see_placed_memory() -> None:
             build_cache_prefix_request=prefix,
         )
 
-        # The full candidate is counted exactly as it is sent; the shorter one
-        # keeps only the memory whose anchor it still contains.
-        assert counted[0] == second.messages
+        assert counted == []
         assert prefixes[0] == second.messages
-        assert [len(_memory_envelopes(message)) for message in counted[1]] == [1]
-        assert counted[1] == prefixes[1]
+        assert [len(_memory_envelopes(message)) for message in prefixes[1]] == [1]
 
     asyncio.run(run())
 
@@ -6735,12 +6732,11 @@ def test_runtime_compaction_budgets_for_retained_recall_across_turns() -> None:
             sum(len(_memory_envelopes(message)) for message in request.messages)
             for request in provider.requests
         ]
-        # Turn two carries turn one's memory, and the provider count sees it.
+        # The local estimate includes retained memory without sending candidates.
         assert envelopes[:2] == [1, 2]
-        assert provider.counted[:2] == dispatched[:2]
-        # Turn three's count crosses the trigger, so the policy compacts; the
+        assert provider.counted == []
+        # Turn three crosses the local trigger, so the policy compacts. The
         # compacted request drops the earlier anchors and their memory.
-        assert provider.counted[2] > 1_000
         assert envelopes[2:] == [1, 1, 1, 1]
         assert all(tokens < 1_000 for tokens in dispatched)
 

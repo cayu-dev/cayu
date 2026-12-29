@@ -4377,7 +4377,7 @@ def _policy_request_with_memory(
     state: dict[str, Any] | None,
     current_texts: list[str],
 ) -> ContextRequest:
-    """Use dispatch's memory placement for estimates, counts and cache prefixes."""
+    """Use dispatch's memory placement for local estimates and cache prefixes."""
 
     if not retained_placements and (state is None or not current_texts):
         return request
@@ -4405,7 +4405,9 @@ def _policy_request_with_memory(
             )
         return projected
 
-    return _with_runtime_projection(request, place)
+    # Candidate prompts have no committed exposure record. Use the local
+    # estimate until the selected prompt can cross the model dispatch fence.
+    return _with_runtime_projection(request.model_copy(update={"count_input_tokens": None}), place)
 
 
 async def _advance_recall_history(

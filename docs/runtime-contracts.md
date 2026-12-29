@@ -964,6 +964,10 @@ compactors must not reconstruct the request that already overflowed.
 Estimated triggers speculatively evaluate `base_policy` before deciding whether to switch to `triggered_policy`. For that reason, `base_policy` must be side-effect-free in estimated-trigger mode. Runtime-managed base policies are rejected because they can perform compaction, emit checkpoint payloads, or call a compactor model during context construction. Put compaction or other managed behavior in `triggered_policy`, or use exact post-call thresholds such as `min_input_tokens` when the base policy must be runtime-managed.
 
 Estimated triggers can optionally verify with the active provider's `count_input_tokens(...)` implementation by setting `verify_estimate_with_provider_count=True`. This remains explicit because a remote provider counter can add latency, rate-limit pressure, and provider-specific billing uncertainty. Verification runs only when the local estimate is near the threshold according to `provider_count_threshold_ratio`, or when `provider_count_min_delta_tokens` marks the newly estimated delta as large. If the provider count succeeds, the decision uses `provider_count_input_tokens + reserved_output_tokens`; if the provider does not support counting or the count fails, the policy falls back to the local estimate.
+When automatic recall prepares memory for a turn, `UsageTriggeredContextPolicy`
+uses its local estimate. Only the selected request has durable exposure evidence.
+Observe mode can count that request with the provider after the evidence is saved.
+
 
 Context output must preserve complete tool rounds: assistant tool calls must be followed by matching tool results, and tool results cannot appear without their preceding assistant tool calls. Policies that trim recent history should use `trim_context_turns(...)` for user-turn based history or `trim_context_messages(...)` for message-count based history instead of slicing blindly. Both helpers preserve leading system messages by default.
 
@@ -1109,6 +1113,12 @@ request (`check_pressure(request, checkpoint=...)`, a `ContextPressureCheck`):
   the same hook `UsageTriggeredContextPolicy` verifies with) and decides on it;
 - a provider without a count endpoint is decided on the upper bound, and a count that
   fails is too, with a warning, so the decision errs toward compacting.
+
+When automatic recall prepares memory, candidate prompts stay local until the
+runtime records which prompt will go to the provider. Adaptive compaction uses
+the byte upper bound above, including any measured prefix. This can trigger
+a compactor model call and shorten the history earlier than an exact provider
+count would, especially after a large tool result.
 
 The checkpoint policy then decides in local-estimate units, its trigger rescaled by
 this request's measured-to-estimated ratio. When it compacts, the kept-context target
