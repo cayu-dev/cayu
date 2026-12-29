@@ -477,6 +477,29 @@ def _write(current: dict[str, Any], snapshot: SharedAllocationSnapshot) -> dict[
     return current
 
 
+def require_no_release(
+    session_id: str, checkpoint: dict[str, Any] | None, *, now: datetime
+) -> None:
+    """Refuse to delete a session while one of its shared allocations is being released.
+
+    A release can copy files back over its source. Deleting the session would remove the claim
+    that keeps other sessions out of there. A lost release holds this up until its lease lapses.
+    """
+
+    if checkpoint is None or SHARED_ALLOCATIONS_CHECKPOINT_KEY not in checkpoint:
+        return
+    _, snapshot = _read(checkpoint)
+    if any(
+        record.release_leased(now)
+        for record in (*snapshot.records.values(), *snapshot.orphans.values())
+    ):
+        raise ValueError(
+            "Cannot delete a session while one of its shared allocations is being released or "
+            "cleaned up. Delete it again when that is done. If the process that does it was "
+            f"lost, that is at most {DISPOSAL_LEASE_SECONDS / 60:g} minutes from now: {session_id}"
+        )
+
+
 class SharedAllocationRecords:
     """Compare-and-set access to the shared allocation records of owner sessions."""
 

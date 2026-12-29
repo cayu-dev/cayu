@@ -80,6 +80,7 @@ from cayu.storage._usage_projection_schema import (
     HOSTED_SEARCH_BILLING_REVISION,
     USAGE_PROJECTION_REVISION,
 )
+from cayu.storage._workspace_claims import WORKSPACE_CLAIMS_REVISION
 
 # Prefix for every Cayu-owned table, so Cayu state never collides with an app's own
 # tables in a shared database.
@@ -1039,6 +1040,14 @@ REVISIONS: tuple[Revision, ...] = (
     # SQLite. Work-context stores require it. What an older binary stages is found too.
     Revision(
         revision=RECALL_DELIVERY_ENTRY_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_workspace_claims and cayu_workspace_claim_places keep which session has a
+    # workspace. Older binaries neither take nor respect a claim, and keep working. The floor
+    # stays at revision 161's. Session stores require it.
+    Revision(
+        revision=WORKSPACE_CLAIMS_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

@@ -296,6 +296,7 @@ from cayu.sessions.transcript_queries import (
 from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._creation_fence import MemoryCreationFenceMixin
 from cayu.storage._session_execution import MemorySessionExecutionMixin
+from cayu.storage._workspace_claims import MemoryWorkspaceClaimsMixin
 from cayu.tools.exposure import ToolCapabilityCeiling
 from cayu.tools.grants import (
     TARGETED_TOOL_GRANT_INSPECTION_MAX_RECORDS,
@@ -405,7 +406,11 @@ def runtime_session_query(operation):
 
 @model_store_surface("sessions")
 class InMemorySessionStore(
-    MemoryExternalWaitMixin, MemorySessionExecutionMixin, MemoryCreationFenceMixin, SessionStore
+    MemoryExternalWaitMixin,
+    MemorySessionExecutionMixin,
+    MemoryWorkspaceClaimsMixin,
+    MemoryCreationFenceMixin,
+    SessionStore,
 ):
     """In-process session store for tests, local development, and examples.
 
@@ -894,6 +899,7 @@ class InMemorySessionStore(
         self._participant_creation_lock = asyncio.Lock()
         self._session_creation_decisions = {}
         self._execution_owners = {}
+        self._workspace_claims = {}
         self._producer_cleanup_receipts = {}
         self._producer_cleanup_index = {}
         self._producer_cleanup_retirements = {}
@@ -2510,6 +2516,9 @@ class InMemorySessionStore(
             raise ValueError(
                 f"Cannot delete a session while {terminal_publication_block}: {session_id}"
             )
+        from cayu.runtime._shared_allocation_records import require_no_release
+
+        require_no_release(session_id, checkpoint, now=deletion_now)
         active_operation_id = operation_record_rules._active_unexpired_session_operation_id(
             checkpoint,
             now=deletion_now,
@@ -2686,6 +2695,7 @@ class InMemorySessionStore(
             }
             self._sessions.pop(session_id, None)
             self._execution_owners.pop(session_id, None)
+            self._forget_workspace_claims_unlocked(session_id)
             if any(
                 receipt.status == "appended"
                 and receipt.target_session_id == session.id

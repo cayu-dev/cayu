@@ -129,6 +129,10 @@ from cayu.storage._session_execution import PostgresSessionExecutionMixin
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
 from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
 from cayu.storage._usage_projection_schema import HOSTED_SEARCH_BILLING_REVISION
+from cayu.storage._workspace_claims import (
+    WORKSPACE_CLAIMS_REVISION,
+    PostgresWorkspaceClaimsMixin,
+)
 from cayu.storage.budget_postgres import PostgresBudgetLedger as PostgresBudgetLedger
 from cayu.storage.event_watchers_postgres import (
     PostgresEventWatcherStore as PostgresEventWatcherStore,
@@ -520,6 +524,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     EVENT_WATCHER_QUERY_REVISION,
     INTERRUPTED_ACCOUNTING_REVISION,
     KNOWLEDGE_SESSION_INDEX_REVISION,
+    WORKSPACE_CLAIMS_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY
@@ -650,6 +655,7 @@ async def _touch_session_activity(cur: Any, session_id: str, activity_at: dateti
 class PostgresSessionStore(
     PostgresExternalWaitMixin,
     PostgresSessionExecutionMixin,
+    PostgresWorkspaceClaimsMixin,
     PostgresContextSelectionFenceMixin,
     PostgresCreationFenceMixin,
     postgres_base._PostgresStoreBase,
@@ -2685,6 +2691,9 @@ class PostgresSessionStore(
                 raise ValueError(
                     f"Cannot delete a session while {terminal_publication_block}: {session_id}"
                 )
+            from cayu.runtime._shared_allocation_records import require_no_release
+
+            require_no_release(session_id, checkpoint, now=deletion_now)
             active_operation_id = _active_unexpired_session_operation_id(
                 checkpoint,
                 now=deletion_now,

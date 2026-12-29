@@ -1258,6 +1258,8 @@ picks the workspace.
 A session binds its source workspace for its whole run, so two sessions of
 one coding environment can't run at once: the second fails with "SyncBinding
 source workspace ... is already bound by an active session".
+That holds across processes too ([one session per synced
+workspace](#one-session-per-synced-workspace)).
 `EnvironmentFactory.source_workspace` names that shared source (it is `None`
 for factories whose sessions don't share one), and
 `factory.with_source_workspace(other)` returns a factory with the same
@@ -1319,6 +1321,60 @@ always runs on one backend can construct it directly.
 
 A session started on one backend isn't resumed on another: the factories have
 different execution-profile identities, so the runtime refuses the resume.
+
+### One session per synced workspace
+
+`SyncBinding` clears its target and copies files back over its source, so only
+one session may have either of them at a time. When a session binds, the session
+store records its claim on both, and every process that uses the store respects
+it. A folder inside a claimed one is claimed as well. A bind that meets another
+session's claim raises `WorkspaceInUse` (from `cayu.environments`, a
+`ValueError`) before it changes any file, and that session's run fails.
+
+The claim ends when the copy-back is finished or its files are given up. It never
+expires. If the worker that held it is lost:
+
+- `app.recover_incomplete_session(...)` saves what can be saved and ends the
+  claim. It stays as long as files are still owed.
+- `app.discard_session_sandbox(...)` gives those files up and ends the claim.
+- Deleting the session ends it too.
+- A sandbox that a workflow run shares isn't recovered by itself while the run can
+  be resumed. If its process is known to be dead, it keeps only its target, where
+  its unsaved work is, and the next run may use the source. If the process ran on
+  another host, nobody can tell, and both stay claimed until you resume the run or
+  call `app.release_shared_allocation(...)`.
+- While `app.release_shared_allocation(...)` copies such a sandbox back, its source
+  stays claimed, also against the run itself, which may have a new sandbox by then.
+  If the process that releases it is lost, that lasts five minutes at most.
+  The run can't be deleted meanwhile, since its claims would go with it:
+  `delete_session` raises `ValueError`, the HTTP route answers 409, `cayu session
+  delete` lists it under `refused`, and storage retention keeps it until a later
+  pass. Delete it again when the release is done.
+- Resuming a run here while its old worker is alive on another host and in the middle
+  of copying files back isn't noticed, so make sure that worker has stopped.
+
+A resume claims the source again, so it is refused while another run has it. If
+another run has had the source since the loss, copying the sandbox's files back
+could write older files over newer ones. The resume is then refused with
+`WorkspaceChangedSinceLoss` before any file changes. To keep the sandbox's work,
+release the allocation with `mode="copy_back"`, which copies it over the source.
+To give it up, use `mode="discard"`. Then resume the run, which starts a new
+sandbox. With `source_conflict_policy="require_revision"` the resume goes on, and
+that policy compares the files at the copy-back.
+
+The refused session's history doesn't name the session that has the workspace,
+since the two can belong to different people. The application's log does, and so
+does `WorkspaceInUse.holder_session_id`.
+
+Only sessions inside one process are kept apart when:
+
+- the session store isn't one of Cayu's own;
+- a binding is used directly, without an application;
+- a workspace can't be told apart from others, for example on a host without an
+  identity (set `CAYU_LOCAL_EXECUTION_NODE_ID` to give it one). The bind goes on,
+  and its metadata says why in `unclaimed_workspace`.
+
+A native workspace, which sessions edit in place, is not claimed.
 
 ### Per-agent default environment
 
@@ -3054,11 +3110,11 @@ To keep the owing session as it is and go on beside it, fork it at the end of it
 its checkpoint (`ForkSessionRequest(copy_checkpoint=False, transcript_cursor=...)`). The fork is a
 session of its own, starts from the source as it is now, and doesn't owe the lost files.
 
-What a session owes is checked for that session only. Two sessions whose bindings use one fixed
-target directory aren't protected from each other: once the worker of the first is lost, a turn of
-the second clears the directory, and with it the files that the first still owes. Give each session
-a target of its own, for example with an environment factory, or recover the first before the second
-runs. A fork that goes on beside its source counts as a second session here.
+Two sessions whose bindings use one fixed target directory are kept apart by [one session per synced
+workspace](#one-session-per-synced-workspace): while the first still owes files, a turn of the second
+is refused and its run fails. Give each session a target of its own, for example with an environment
+factory, or recover the first before the second runs. A fork that goes on beside its source counts as
+a second session here.
 
 `"overwrite"` can still lose a change that someone else makes to a source file during a copy-back.
 That also holds when a worker pauses in the middle of one and goes on after the session has moved to

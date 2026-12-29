@@ -175,6 +175,7 @@ from cayu.storage._usage_projection_schema import (
     POSTGRES_USAGE_PROJECTION_DDL,
     USAGE_PROJECTION_REVISION,
 )
+from cayu.storage._workspace_claims import POSTGRES_WORKSPACE_CLAIMS_DDL, WORKSPACE_CLAIMS_REVISION
 
 # Postgres schema mirrors the SQLite store (both at baseline revision 1)
 # but uses Postgres-native types: TEXT ids, JSONB payloads, TIMESTAMPTZ times,
@@ -1208,6 +1209,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     # The calls whose charge a provider settles after its answer.
     REQUEST_CHARGE_REVISION: POSTGRES_REQUEST_CHARGE_DDL,
     CHARGE_BY_HAND_REVISION: POSTGRES_CHARGE_BY_HAND_DDL,
+    # Which session has a workspace, for every process that shares the store.
+    WORKSPACE_CLAIMS_REVISION: POSTGRES_WORKSPACE_CLAIMS_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),

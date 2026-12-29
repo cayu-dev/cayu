@@ -168,6 +168,7 @@ from cayu.storage._usage_projection_schema import (
     SQLITE_USAGE_PROJECTION_DDL,
     USAGE_PROJECTION_REVISION,
 )
+from cayu.storage._workspace_claims import SQLITE_WORKSPACE_CLAIMS_DDL, WORKSPACE_CLAIMS_REVISION
 
 # Baseline-revision (revision 1) DDL. Every table carries the cayu_ prefix
 # so Cayu state never collides with an app's own tables. The
@@ -986,6 +987,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     REQUEST_CHARGE_REVISION: SQLITE_REQUEST_CHARGE_DDL,
     # Who settled one by hand, and why; its columns are added by _MIGRATION_ADD_COLUMNS.
     CHARGE_BY_HAND_REVISION: "",
+    # Which session has a workspace, for every process that shares the store.
+    WORKSPACE_CLAIMS_REVISION: SQLITE_WORKSPACE_CLAIMS_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",

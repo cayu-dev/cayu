@@ -127,6 +127,10 @@ from cayu.storage._session_execution import SQLiteSessionExecutionMixin
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
 from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
 from cayu.storage._usage_projection_schema import HOSTED_SEARCH_BILLING_REVISION
+from cayu.storage._workspace_claims import (
+    WORKSPACE_CLAIMS_REVISION,
+    SQLiteWorkspaceClaimsMixin,
+)
 from cayu.storage.targets import require_sqlite_store_allowed
 
 if TYPE_CHECKING:
@@ -516,6 +520,7 @@ _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     EVENT_WATCHER_QUERY_REVISION,
     INTERRUPTED_ACCOUNTING_REVISION,
     KNOWLEDGE_SESSION_INDEX_REVISION,
+    WORKSPACE_CLAIMS_REVISION,
 )
 _T = TypeVar("_T")
 # Read-only connections per file-backed session store. Interactive reads (one
@@ -1203,6 +1208,7 @@ def _refuse_pruned_resume_key(connection: sqlite3.Connection, event: Event) -> N
 class SQLiteSessionStore(
     SQLiteExternalWaitMixin,
     SQLiteSessionExecutionMixin,
+    SQLiteWorkspaceClaimsMixin,
     SQLiteContextSelectionFenceMixin,
     SQLiteCreationFenceMixin,
     SessionStore,
@@ -3132,6 +3138,9 @@ class SQLiteSessionStore(
             raise ValueError(
                 f"Cannot delete a session while {terminal_publication_block}: {session_id}"
             )
+        from cayu.runtime._shared_allocation_records import require_no_release
+
+        require_no_release(session_id, checkpoint, now=deletion_now)
         active_operation_id = _active_unexpired_session_operation_id(
             checkpoint,
             now=deletion_now,

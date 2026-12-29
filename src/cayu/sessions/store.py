@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from cayu.sessions._decided_approvals import DecidedApproval
     from cayu.sessions._invocation_lifecycle import InvocationLifecycleCommand
     from cayu.sessions._source_ending import SourceEnding
+    from cayu.sessions._workspace_claims import WorkspaceClaim
 from uuid import uuid4
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, compact_json_utf8_size
@@ -1131,6 +1132,29 @@ class SessionStore(ABC):
         """Load a session by id."""
 
     supports_session_execution = False
+    #: Whether the store keeps which session has a workspace, for every process that uses it.
+    supports_workspace_claims = False
+
+    async def _take_workspace_claim(
+        self, claim: WorkspaceClaim, *, passing_on: Iterable[WorkspaceClaim] = ()
+    ) -> tuple[WorkspaceClaim, ...]:
+        """Store ``claim`` in place of its holder's earlier one, or say whose is in the way."""
+
+        raise NotImplementedError("This SessionStore keeps no workspace claims.")
+
+    async def _release_workspace_claims(
+        self, claims: Iterable[WorkspaceClaim], *, unless_files_are_owed: bool
+    ) -> frozenset[str]:
+        """Remove claims as they were taken, and answer by their ids which are gone.
+
+        One that was taken again since stays, and counts as gone.
+        With ``unless_files_are_owed`` those stay whose session still has files to copy back.
+        """
+
+        raise NotImplementedError("This SessionStore keeps no workspace claims.")
+
+    async def _load_workspace_claims(self, session_id: str) -> tuple[WorkspaceClaim, ...]:
+        raise NotImplementedError("This SessionStore keeps no workspace claims.")
 
     async def _inspect_session_execution_owner(self, session_id: str) -> SessionExecutionState:
         """Internal liveness admission; custom stores without it remain conservative."""

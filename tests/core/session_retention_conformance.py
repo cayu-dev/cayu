@@ -22,6 +22,7 @@ import pytest
 
 from cayu.events import Event, EventType
 from cayu.messages import Message
+from cayu.runtime._shared_allocation_records import SharedAllocationRecord
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
 from cayu.sessions._model_stage import MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
 from cayu.sessions._operation_records import SessionOperationPublication
@@ -743,6 +744,46 @@ async def assert_store_erasure_guard_protects(harness: RetentionHarness) -> None
         await assert_protected(harness, "staged", RetentionProtection.ERASURE_GUARD, mode=mode)
 
 
+async def assert_a_shared_allocation_release_protects(harness: RetentionHarness) -> None:
+    """The sweep keeps a run whose sandbox is being released, and goes on with the others."""
+
+    def released(lease_ends: datetime):
+        record = SharedAllocationRecord(
+            allocation_session_id="a",
+            scope="parent",
+            scope_id="releasing",
+            owner_session_id="releasing",
+            attempt_id="attempt",
+            claim_generation=1,
+            environment_name="sandbox",
+            agent_name="agent",
+            state="reaping",
+            release_lease={"token": "t", "expires_at": lease_ends.isoformat()},
+        )
+        return lambda _session, checkpoint: {
+            **(checkpoint or {}),
+            "shared_environment_allocations": {"records": {}, "orphans": {"a": record.payload()}},
+        }
+
+    await create_retention_session(harness, "releasing")
+    await create_retention_session(harness, "another")
+    now = datetime.now(UTC)
+    await harness.store.transform_checkpoint("releasing", released(now + timedelta(days=36500)))
+    await harness.age()
+    report = await harness.store.apply_retention_policy(
+        policy(mode=RetentionMode.DELETE, dry_run=False)
+    )
+    assert item_ids(report) == ["another"]
+    assert protections(report) == {"releasing": {RetentionProtection.ERASURE_GUARD}}
+    assert "is being released" in (report.protected[0].detail or "")
+    await harness.store.transform_checkpoint("releasing", released(now - timedelta(days=36500)))
+    await harness.age()
+    report = await harness.store.apply_retention_policy(
+        policy(mode=RetentionMode.DELETE, dry_run=False)
+    )
+    assert item_ids(report) == ["releasing"]
+
+
 async def assert_caller_protected_ids(harness: RetentionHarness) -> None:
     await create_retention_session(harness, "external-root")
     await create_retention_session(harness, "external-child", parent="external-root")
@@ -1162,6 +1203,7 @@ SCENARIOS: tuple[Callable[[RetentionHarness], Awaitable[None]], ...] = (
     assert_session_export_protects_compaction,
     assert_closure_in_progress_protects,
     assert_store_erasure_guard_protects,
+    assert_a_shared_allocation_release_protects,
     assert_caller_protected_ids,
     assert_apply_releases_the_store_between_lineages,
     assert_storage_growth_reports_size_age_and_retention,

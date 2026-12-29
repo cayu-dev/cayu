@@ -14,6 +14,10 @@ from cayu.environments._sync_staging import (
     SyncBindingStagingCapacityError as SyncBindingStagingCapacityError,
 )
 from cayu.environments._sync_staging import SyncBindingStagingSnapshot as SyncBindingStagingSnapshot
+from cayu.environments._workspace_claiming import (
+    WorkspaceChangedSinceLoss as WorkspaceChangedSinceLoss,
+)
+from cayu.environments._workspace_claiming import WorkspaceInUse as WorkspaceInUse
 from cayu.environments.admission import (
     EXECUTION_CAPABILITY_EVIDENCE_SCHEMA as EXECUTION_CAPABILITY_EVIDENCE_SCHEMA,
 )

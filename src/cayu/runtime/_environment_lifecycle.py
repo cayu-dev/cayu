@@ -166,6 +166,7 @@ from cayu.runtime._allocation_fingerprints import (
     _validated_allocation_fingerprint as _validated_allocation_fingerprint,
 )
 from cayu.runtime._binding_cleanup import (
+    _binding_outcome_for_terminal_event,
     append_binding_finalize_cancellation,
     attach_binding_cleanup_status,
     attach_binding_finalize_safe_payload,
@@ -288,6 +289,7 @@ from cayu.runtime._tool_execution_requirements import (
     cleanup_execution_requirements,
     effective_execution_requirements,
 )
+from cayu.runtime._workspace_claims import WorkspaceClaims, name_bind
 from cayu.runtime._workspace_observation_keyring import (
     require_materialized_workspace_observation_keyring,
 )
@@ -795,6 +797,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         # binding sets nothing up, and its session still owns the scope, as
         # the run its invocation admitted.
         self._session_runs = session_runs
+        self.workspace_claims = WorkspaceClaims(session_store)
         self.shared_allocations = shared_allocations or SharedEnvironmentAllocations(
             session_store=session_store
         )
@@ -4960,6 +4963,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             )
 
         await self._session_store.transform_checkpoint(session_id, clear_marker)
+        await self.workspace_claims.let_go(session_id)
 
     async def complete_completion_finalization(
         self,
@@ -5004,12 +5008,14 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             return completion_finalization.checkpoint_with_settled_copy_back(copied, expected)
 
         with _invocation_lifecycle_authority_mutation_scope():
-            return await self._session_store.transition_status_and_checkpoint(
+            completed = await self._session_store.transition_status_and_checkpoint(
                 session.id,
                 from_statuses={SessionStatus.RUNNING},
                 to_status=SessionStatus.COMPLETED,
                 checkpoint_transform=complete_and_clear,
             )
+        await self.workspace_claims.let_go(session.id)
+        return completed
 
     def checkpoint_transform_preserving_runtime_state(
         self,
@@ -5667,7 +5673,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             await self._validate_completion_recovery(
                 completion_recovery, session=session, invocation_context=invocation_context
             )
-        result = await self._bind_workspace(
+        result = await self.workspace_claims.during(
+            self._bind_workspace,
             session=session,
             registered_agent=registered_agent,
             registered_environment=registered_environment,
@@ -5987,7 +5994,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         self._release_pending_environment_owner_admission(session.id)
         release_failed_binding_reservations: Callable[[], None] | None = None
         returned_bound: BoundWorkspace | None = None
-        bind_id = f"bind_{uuid4().hex}"
+        bind_id = name_bind(f"bind_{uuid4().hex}")
         try:
             await _report_environment_lifecycle(
                 progress_reporter,
@@ -6010,7 +6017,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 )
                 recovery_marker = json.loads(completion_recovery.marker_bytes)
             if recovery_marker is not None:
-                bind_id = completion_finalization.marker_bind_id(recovery_marker)
+                bind_id = name_bind(completion_finalization.marker_bind_id(recovery_marker))
                 bound = await _await_with_environment_lifecycle_reporter(
                     progress_reporter,
                     lambda: environment_operation_boundary.await_environment_operation(
@@ -6958,6 +6965,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 del self._active_environment_setups[session.id]
             self.fork_workspaces.unbind(session.id)
             self._signal_environment_cleanup_state_changed(session.id)
+            await self.workspace_claims.let_go(session.id, owner=setup_owner)
 
     async def _end_shared_allocation_owner(self, session: Session, event: Event) -> None:
         """Release the allocations this session's run owned as a shared scope's owner."""
@@ -7857,6 +7865,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         finally:
             self.fork_workspaces.unbind(session_id)
             self._signal_environment_cleanup_state_changed(session_id)
+            await self.workspace_claims.let_go(session_id)
 
     def retire_failed_recovery_bind(self, session_id: str) -> None:
         """Drop what a failed bind left for a terminal event that recovery won't publish."""
@@ -9326,16 +9335,6 @@ def _durable_environment_binding_type(
         field_name=_WORKSPACE_OBSERVATION_OBSERVER_ALIAS_FIELD,
         session_id=session_id,
     )
-
-
-def _binding_outcome_for_terminal_event(event_type: EventType | str) -> str:
-    if event_type == EventType.SESSION_COMPLETED:
-        return "completed"
-    if event_type == EventType.SESSION_FAILED:
-        return "failed"
-    if event_type == EventType.SESSION_INTERRUPTED:
-        return "interrupted"
-    return str(event_type)
 
 
 def _environment_name(

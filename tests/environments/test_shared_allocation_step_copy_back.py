@@ -579,6 +579,7 @@ def test_a_subagent_left_behind_waits_at_a_closed_copy_back_gate():
         factory=factory,
         result=EnvironmentFactoryResult(environment=Environment(EnvironmentSpec(name="sandbox"))),
         bound=None,
+        allocation_session_id="run-1",
     )
     request = EnvironmentFactoryRequest(
         session_id="run-1.step.sub", agent_name="helper", environment_name="sandbox"

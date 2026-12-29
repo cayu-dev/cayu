@@ -248,6 +248,7 @@ async def release_shared_allocation(
             registry, allocation_id, records, record_id, hold, factory, mode=mode
         )
         await hold.remove_record(records)
+        await registry.forget_workspace_claim(record)
     forced = force and run_state == "running"
     _LOGGER.warning(
         "Released shared allocation %s of workflow run %s by hand (%s%s).",
@@ -569,14 +570,18 @@ async def _copy_back(
             f"Environment {environment!r} has no binding that copies work back; the shared "
             "allocation is disposed of."
         )
-    assert fenced.binding_state is not None
-    bound = await binding._recover_completion_finalization(
-        environment_result.workspace,
-        environment_result.runner,
-        session_id=fenced.allocation_session_id,
-        agent_name=fenced.agent_name,
-        environment_name=environment,
-        recovery_state=fenced.binding_state,
+    binding_state = fenced.binding_state
+    assert binding_state is not None
+    bound = await registry.recover_for_copy_back(
+        fenced,
+        lambda: binding._recover_completion_finalization(
+            environment_result.workspace,
+            environment_result.runner,
+            session_id=fenced.allocation_session_id,
+            agent_name=fenced.agent_name,
+            environment_name=environment,
+            recovery_state=binding_state,
+        ),
     )
     try:
         await _finalize(records, record_id, hold, binding, bound)

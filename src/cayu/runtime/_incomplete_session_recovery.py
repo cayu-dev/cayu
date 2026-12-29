@@ -849,6 +849,22 @@ def _require_recovery_max_steps(
     return pending.max_steps
 
 
+def _releasing_workspace_claims(recover: Callable[..., Awaitable[Any]]) -> Callable[..., Any]:
+    """Once a recovery is through, release the workspaces that a lost worker had."""
+
+    @functools.wraps(recover)
+    async def recover_and_release(
+        self: IncompleteSessionRecovery, *, session: Session, **arguments: Any
+    ) -> IncompleteSessionRecoveryResult:
+        result = await recover(self, session=session, **arguments)
+        # A plan changes nothing.
+        if not arguments.get("read_only_environment"):
+            await self._environment_lifecycle.workspace_claims.after_recovery(session.id)
+        return result
+
+    return recover_and_release
+
+
 class IncompleteSessionRecovery:
     """Recover incomplete sessions under shared claim and finalization authority."""
 
@@ -1797,6 +1813,7 @@ class IncompleteSessionRecovery:
             )
 
     @resource_recovery
+    @_releasing_workspace_claims
     async def recover_incomplete_session_scoped(
         self,
         *,

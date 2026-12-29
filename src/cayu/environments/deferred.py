@@ -27,6 +27,7 @@ from cayu.environments._cleanup_handoff import (
     keep_cleanup_owners,
 )
 from cayu.environments._phase_timing import EnvironmentPhaseTimer
+from cayu.environments._workspace_claiming import WorkspaceClaimer, workspace_claimer
 from cayu.environments.bindings import BoundWorkspace, WorkspaceBinding
 from cayu.environments.factory import (
     attach_environment_factory_cleanup_settlement_task,
@@ -159,6 +160,8 @@ class _BindRequest:
     agent_name: str | None
     environment_name: str | None
     metadata: dict[str, Any] | None
+    # The bind itself runs later, in a tool call.
+    claimer: WorkspaceClaimer | None
 
 
 MaterializeCallable = Callable[
@@ -342,15 +345,19 @@ class DeferredMaterialization:
                     if binding is not None and request is not None and mode == "use":
                         await self._notify("binding_started", {})
                         bind_timer = EnvironmentPhaseTimer()
-                        with bind_timer.installed():
-                            bound = await binding.bind(
-                                request.workspace,
-                                runner,
-                                session_id=request.session_id,
-                                agent_name=request.agent_name,
-                                environment_name=request.environment_name,
-                                metadata=request.metadata,
-                            )
+                        claiming = workspace_claimer.set(request.claimer)
+                        try:
+                            with bind_timer.installed():
+                                bound = await binding.bind(
+                                    request.workspace,
+                                    runner,
+                                    session_id=request.session_id,
+                                    agent_name=request.agent_name,
+                                    environment_name=request.environment_name,
+                                    metadata=request.metadata,
+                                )
+                        finally:
+                            workspace_claimer.reset(claiming)
                         timings = bind_timer.payload(include_unfinished=False)
                         bind_timer = None
                         await self._notify("binding_completed", {"phase_timings": timings}, bound)
@@ -832,6 +839,7 @@ class DeferredWorkspaceBinding(WorkspaceBinding):
             agent_name=agent_name,
             environment_name=environment_name,
             metadata=None if metadata is None else dict(metadata),
+            claimer=workspace_claimer.get(),
         )
         return BoundWorkspace(
             workspace=self._deferred._placeholder_workspace,

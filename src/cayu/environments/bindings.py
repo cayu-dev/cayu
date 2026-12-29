@@ -66,6 +66,7 @@ from cayu.environments._sync_staging import (
     _CapacityLease,
     _SealedTarArchive,
 )
+from cayu.environments._workspace_claiming import WorkspaceInUse, claim_workspaces
 from cayu.environments.lifecycle import (
     EnvironmentLifecyclePhase,
     EnvironmentLifecycleProgressStatus,
@@ -526,9 +527,7 @@ def _reserve_sync_factory_source(
 
     with _SYNC_RESOURCE_OWNERS_LOCK:
         if resource_key in _SYNC_RESOURCE_OWNERS:
-            raise ValueError(
-                f"SyncBinding source workspace {source.id!r} is already bound by an active session."
-            )
+            raise WorkspaceInUse("source", source.id)
         _SYNC_RESOURCE_OWNERS[resource_key] = generation
         _SYNC_PROVISIONAL_SOURCES[generation] = resource_key
 
@@ -555,9 +554,7 @@ def _promote_sync_factory_resources(
                 if _SYNC_RESOURCE_OWNERS.get(source_resource_key) == generation:
                     del _SYNC_RESOURCE_OWNERS[source_resource_key]
                 _SYNC_PROVISIONAL_SOURCES.pop(generation, None)
-            raise ValueError(
-                f"SyncBinding target workspace {target.id!r} is already bound by an active session."
-            )
+            raise WorkspaceInUse("target", target.id)
         _SYNC_RESOURCE_OWNERS[target_resource_key] = generation
         _SYNC_PROVISIONAL_SOURCES.pop(generation, None)
 
@@ -579,10 +576,7 @@ def _reserve_sync_resources(
     with _SYNC_RESOURCE_OWNERS_LOCK:
         for role, workspace, resource_key in resources:
             if resource_key in _SYNC_RESOURCE_OWNERS:
-                raise ValueError(
-                    f"SyncBinding {role} workspace {workspace.id!r} is already bound "
-                    "by an active session."
-                )
+                raise WorkspaceInUse(role, workspace.id)
         for _, _, resource_key in resources:
             _SYNC_RESOURCE_OWNERS[resource_key] = generation
 
@@ -653,6 +647,13 @@ def _sync_resources_are_owned_by(
             _SYNC_RESOURCE_OWNERS.get(resource_key) == generation
             for resource_key in (source_resource_key, target_resource_key)
         )
+
+
+def sync_generation_is_held(generation: str) -> bool:
+    """Whether a bind of this process still has a workspace, also after a failed copy-back."""
+
+    with _SYNC_RESOURCE_OWNERS_LOCK:
+        return generation in _SYNC_RESOURCE_OWNERS.values()
 
 
 @dataclass(frozen=True)
@@ -2043,6 +2044,7 @@ class SyncBinding(WorkspaceBinding):
                     resource_key=source_resource_key,
                     generation=state_key,
                 )
+                await claim_workspaces(state_key, ("source", workspace))
             target, target_provision = await self._target_workspace(context)
             if self.source_conflict_policy == "writes_win" and not callable(
                 getattr(target, "capture_content_manifest", None)
@@ -2086,11 +2088,14 @@ class SyncBinding(WorkspaceBinding):
                 )
             if source_resource_key is None:
                 raise AssertionError("SyncBinding source resource ownership was not established.")
+            unclaimed = await claim_workspaces(state_key, ("source", workspace), ("target", target))
             if target_provision is not None:
                 await _await_sync_mutation(
                     lambda: _run_sync_target_provisioner(target_provision),
                     operation="SyncBinding target provisioning",
                 )
+                # A folder that didn't exist can have another name through a mount. Now it shows.
+                await claim_workspaces(state_key, ("source", workspace), ("target", target))
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.TARGET_MATERIALIZATION,
                 EnvironmentLifecycleProgressStatus.COMPLETED,
@@ -2314,6 +2319,8 @@ class SyncBinding(WorkspaceBinding):
                     "copied_files": len(source_paths),
                     "copied_bytes": copied_bytes,
                     "cleaned_target_files": cleaned_files,
+                    # Other processes can't see that this session has the workspace.
+                    **({} if unclaimed is None else {"unclaimed_workspace": unclaimed}),
                     **(
                         {}
                         if self.copy_in_scope == "all"
@@ -3955,6 +3962,13 @@ class SyncBinding(WorkspaceBinding):
             generation=generation,
         )
         try:
+            await claim_workspaces(
+                generation,
+                ("source", workspace),
+                ("target", target),
+                overwrites_source=self.sync_back != "never"
+                and self.source_conflict_policy != "require_revision",
+            )
             self._record_sync_state(generation, restored)
         except BaseException:
             _release_sync_resources(

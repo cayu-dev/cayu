@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from cayu.environments._cleanup_handoff import keep_cleanup_owners
 from cayu.environments._copy_back_guard import CopyBackGuard, CopyBackSettled, copy_back_guard
 from cayu.environments._finalization_disposal import finalization_disposal_checkpoint
+from cayu.environments._workspace_claiming import WorkspaceChangedSinceLoss, WorkspaceInUse
 from cayu.environments.base import Environment
 from cayu.environments.bindings import (
     BoundWorkspace,
@@ -102,6 +103,7 @@ from cayu.runtime._shared_session_parts import (
     session_environment,
     session_parts,
 )
+from cayu.runtime._workspace_claims import WorkspaceClaims
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.forks import session_fork_profile_relationship
 from cayu.sessions.records import Session, SessionStatus
@@ -198,6 +200,7 @@ class _SharedAllocation:
     factory: EnvironmentFactory
     result: EnvironmentFactoryResult
     bound: BoundWorkspace | None
+    allocation_session_id: str
     attachments: set[_Attachment] = field(default_factory=set)
     release_outcome: str | None = None
     release_task: asyncio.Task[None] | None = None
@@ -261,6 +264,7 @@ class SharedEnvironmentAllocations:
         session_running_here: Callable[[str], bool] | None = None,
     ) -> None:
         self._session_store = session_store
+        self._workspace_claims = WorkspaceClaims(session_store)
         self._session_running_here = session_running_here
         self._default_scopes: dict[str, AllocationSharingScope] = {}
         # Scopes the workflow layer chose for its step sessions, by owner. Only
@@ -1028,6 +1032,28 @@ class SharedEnvironmentAllocations:
         result: EnvironmentFactoryResult,
         *,
         allocation_session_id: str,
+        recorded: bool = True,
+        **arguments: Any,
+    ) -> BoundWorkspace | None:
+        """Bind it as the scope's own, so that its workspaces outlast the session that asks."""
+
+        return await self._workspace_claims.for_allocation(
+            lambda: self._bind_and_check_claimed(
+                key, factory, result, allocation_session_id=allocation_session_id, **arguments
+            ),
+            owner_session_id=key.owner_session_id,
+            allocation_session_id=allocation_session_id,
+            environment_name=key.environment_name,
+            recorded=recorded,
+        )
+
+    async def _bind_and_check_claimed(
+        self,
+        key: SharedAllocationKey,
+        factory: EnvironmentFactory,
+        result: EnvironmentFactoryResult,
+        *,
+        allocation_session_id: str,
         agent_name: str,
         generation: int,
         recovery_state: dict[str, Any] | None = None,
@@ -1138,16 +1164,17 @@ class SharedEnvironmentAllocations:
                 allocation_session_id=allocation_session_id,
                 agent_name=request.agent_name,
                 generation=generation,
+                recorded=False,
             )
         except BaseException:
             # A retried creation needs a fresh identity, since the failed
             # entry still owns the old one until its discard succeeds.
             self._allocation_ids.pop(key, None)
             await self._discard_failed_creation(
-                _SharedAllocation(key=key, factory=factory, result=result, bound=None)
+                _SharedAllocation(key, factory, result, None, allocation_session_id)
             )
             raise
-        entry = _SharedAllocation(key=key, factory=factory, result=result, bound=bound)
+        entry = _SharedAllocation(key, factory, result, bound, allocation_session_id)
         self._allocation_ids.pop(key, None)
         self._live[key] = entry
         return entry
@@ -1255,8 +1282,14 @@ class SharedEnvironmentAllocations:
                 )
             except (SharedAllocationClaimLost, SharedAllocationScopeClosedError):
                 raise
-            except Exception:
-                if record.kept_for_resume and not await _positively_disposed(factory, reconnect):
+            except Exception as failure:
+                # Another session's claim says nothing about the allocation, which is still there.
+                refused = isinstance(failure, (WorkspaceInUse, WorkspaceChangedSinceLoss))
+                if (
+                    record.kept_for_resume
+                    and not refused
+                    and not await _positively_disposed(factory, reconnect)
+                ):
                     # An interrupted release left this for the resume, but it
                     # can't be reconnected (its binding may have disposed of it
                     # in a way the factory can't prove). Continue on a new
@@ -1270,10 +1303,14 @@ class SharedEnvironmentAllocations:
                         key.environment_name,
                         key.owner_session_id,
                     )
+                    # The interrupted release had finished its copy-back before it kept this.
                     if not create:
-                        await records.orphan(record_id, record)
+                        if await records.orphan(record_id, record):
+                            await self.forget_workspace_claim(record)
                         return None
+                    kept = record
                     record = await records.orphan_and_replace_with_fresh(record_id, record)
+                    await self.forget_workspace_claim(kept)
                     return await self._create_recorded(
                         key,
                         factory,
@@ -1378,6 +1415,7 @@ class SharedEnvironmentAllocations:
             factory=factory,
             result=result,
             bound=bound,
+            allocation_session_id=record.allocation_session_id,
             record=record,
             attempts={attempt_id},
         )
@@ -1403,7 +1441,12 @@ class SharedEnvironmentAllocations:
             key, factory, request, record, interrupted_plain_create=interrupted_plain_create
         )
         entry = _SharedAllocation(
-            key=key, factory=factory, result=result, bound=None, attempts={attempt_id}
+            key=key,
+            factory=factory,
+            result=result,
+            bound=None,
+            allocation_session_id=record.allocation_session_id,
+            attempts={attempt_id},
         )
         try:
             record = await records.update(
@@ -1452,7 +1495,8 @@ class SharedEnvironmentAllocations:
             # The discard checks the claim first, so it never disposes of an
             # allocation another attempt has taken over.
             with contextlib.suppress(Exception):
-                await records.orphan(record_id, record)
+                if await records.orphan(record_id, record):
+                    await self.forget_workspace_claim(record)
             await self._discard_failed_creation(entry)
             raise
         entry.record = record
@@ -1840,7 +1884,8 @@ class SharedEnvironmentAllocations:
         if record is None or self._records is None:
             return
         try:
-            await self._records.orphan(entry.key.record_id, record)
+            if await self._records.orphan(entry.key.record_id, record):
+                await self.forget_workspace_claim(record)
         except Exception as error:
             _LOGGER.warning(
                 "Keeping the record of environment %r's shared allocation, whose disposal "
@@ -1935,6 +1980,9 @@ class SharedEnvironmentAllocations:
     async def _forget_record(self, entry: _SharedAllocation) -> None:
         """Drop a disposed allocation's record; a record left behind is reaped later."""
 
+        await self._workspace_claims.let_go(
+            entry.key.owner_session_id, allocation_session_id=entry.allocation_session_id
+        )
         record = entry.record
         if record is None or self._records is None:
             return
@@ -2123,6 +2171,7 @@ class SharedEnvironmentAllocations:
                     record.allocation_session_id,
                 )
                 continue
+            await self.forget_workspace_claim(record)
             reaped += 1
         return reaped
 
@@ -2436,6 +2485,25 @@ class SharedEnvironmentAllocations:
 
     def holds_allocation(self, allocation_session_id: str) -> bool:
         return allocation_session_id in self._held_allocation_ids()
+
+    async def recover_for_copy_back(
+        self, record: SharedAllocationRecord, recover: Callable[[], Awaitable[BoundWorkspace]]
+    ) -> BoundWorkspace:
+        """Run ``recover`` for a hand release, which claims the source again."""
+
+        return await self._workspace_claims.for_allocation(
+            recover,
+            owner_session_id=record.owner_session_id,
+            allocation_session_id=record.allocation_session_id,
+            environment_name=record.environment_name,
+            recorded=True,
+            deliberate=True,
+        )
+
+    async def forget_workspace_claim(self, record: SharedAllocationRecord) -> None:
+        await self._workspace_claims.allocation_is_gone(
+            record.owner_session_id, record.allocation_session_id
+        )
 
     async def owner_ended(self, owner: Session) -> bool:
         return await self._owner_ended(owner)

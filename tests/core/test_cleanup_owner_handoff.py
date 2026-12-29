@@ -369,6 +369,7 @@ def test_shared_allocation_close_waits_for_every_teardown_successor():
             factory=RecordingEnvironmentFactory(environment),
             result=EnvironmentFactoryResult(environment=environment),
             bound=object(),  # type: ignore[arg-type]
+            allocation_session_id="owner",
         )
         try:
             # The release's finalize fails and hands off; the discard it falls

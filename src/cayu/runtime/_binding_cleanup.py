@@ -22,6 +22,7 @@ from cayu._exception_groups import (
 )
 from cayu._exception_state import exception_state, set_exception_state
 from cayu._validation import require_durable_text
+from cayu.events import EventType
 from cayu.runtime._diagnostics import (
     _attach_runtime_exception_payload,
     _copy_runtime_exception_payload,
@@ -554,3 +555,13 @@ def _binding_status_field(status: object, name: str, default: object) -> object:
         return object.__getattribute__(status, name)
     except BaseException:
         return default
+
+
+def _binding_outcome_for_terminal_event(event_type: EventType | str) -> str:
+    if event_type == EventType.SESSION_COMPLETED:
+        return "completed"
+    if event_type == EventType.SESSION_FAILED:
+        return "failed"
+    if event_type == EventType.SESSION_INTERRUPTED:
+        return "interrupted"
+    return str(event_type)

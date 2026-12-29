@@ -308,6 +308,7 @@ async def settle_ended_marker(
 
     store = lifecycle._session_store
     await store.transform_checkpoint(session_id, settle)
+    await lifecycle.workspace_claims.let_go(session_id)
     if kept is None:
         return
     # Whoever stored the failure, or a stop, before the write above did not find it.
