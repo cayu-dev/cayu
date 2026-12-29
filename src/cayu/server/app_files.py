@@ -51,10 +51,14 @@ from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol
 from urllib.parse import quote
 
-from fastapi import HTTPException, Request
-from fastapi.responses import StreamingResponse
-
 from cayu.artifacts.base import ArtifactReadResult
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import HTTPException, Request
+    from fastapi.responses import StreamingResponse
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 from cayu.server.routes import _artifact_content_disposition_kind
 
 __all__ = [

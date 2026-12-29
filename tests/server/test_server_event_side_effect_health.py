@@ -77,7 +77,7 @@ def test_failed_health_does_not_mutate_or_expose_error():
 
 
 def test_loop_failure_success_saturation_and_cancellation(monkeypatch):
-    import cayu.server as module
+    import cayu.server._application as module
 
     async def run():
         app = CayuApp()
@@ -119,7 +119,7 @@ def test_loop_failure_success_saturation_and_cancellation(monkeypatch):
 
 
 def test_saturation_counter_survives_drain_idle_and_failure(monkeypatch):
-    import cayu.server as module
+    import cayu.server._application as module
 
     async def run():
         app = CayuApp()
@@ -165,7 +165,7 @@ def test_saturation_counter_survives_drain_idle_and_failure(monkeypatch):
 
 def test_a_store_that_gives_up_on_a_claim_fails_the_sweep_once(monkeypatch):
     """The sweep waits for its next interval, though the event can be claimed at once."""
-    import cayu.server as module
+    import cayu.server._application as module
 
     async def run():
         store = InMemorySessionStore()

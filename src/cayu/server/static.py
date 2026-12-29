@@ -11,10 +11,15 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from fastapi import Request
-from fastapi.staticfiles import StaticFiles
-from starlette.exceptions import HTTPException
-from starlette.responses import Response
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import Request
+    from fastapi.staticfiles import StaticFiles
+    from starlette.exceptions import HTTPException
+    from starlette.responses import Response
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu.server._diagnostics import dashboard_pricing_metadata
 from cayu.server.auth import AuthDependency, resolve_auth_context

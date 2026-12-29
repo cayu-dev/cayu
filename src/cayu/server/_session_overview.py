@@ -12,8 +12,14 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import ValidationError
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, HTTPException, Query, Response
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._time_buckets import BucketUnit, TimeSeriesSpec
 from cayu.artifacts.base import ArtifactStore, ArtifactStoreUnavailableError

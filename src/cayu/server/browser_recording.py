@@ -6,10 +6,14 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
-from starlette.responses import JSONResponse, Response
-
 from cayu._browser_recording_store import BrowserRecordingStore, BrowserRecordingUnavailable
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
+    from starlette.responses import JSONResponse, Response
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 from cayu.browser_recording import (
     BrowserRecordingManifest,
 )

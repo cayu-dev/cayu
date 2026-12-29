@@ -36,8 +36,14 @@ import hashlib
 import json
 from typing import Any
 
-from fastapi import Request, Response
 from pydantic import BaseModel
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import Request, Response
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 __all__ = [
     "if_none_match_matches",

@@ -35,23 +35,30 @@ def test_missing_server_dependency_raises_helpful_error(
     # ModuleNotFoundError for that name, simulating the missing package.
     monkeypatch.setitem(sys.modules, blocked, None)
 
+    module = importlib.import_module("cayu.server")
     with pytest.raises(RuntimeError, match=r"cayu\[server\]"):
-        importlib.import_module("cayu.server")
+        _ = module.create_server
 
 
 def test_unrelated_missing_module_is_not_masked(monkeypatch: pytest.MonkeyPatch) -> None:
     _purge_cached_modules(monkeypatch, "cayu.server", "pydantic")
     monkeypatch.setitem(sys.modules, "pydantic", None)
 
+    module = importlib.import_module("cayu.server")
     with pytest.raises(ModuleNotFoundError, match="pydantic"):
-        importlib.import_module("cayu.server")
+        _ = module.create_server
 
 
+@pytest.mark.parametrize(
+    "serve_args",
+    [["serve", "--dev"], ["serve", "--auth", "cayu.server.environment_auth:OPERATOR_BASIC_AUTH"]],
+)
 @pytest.mark.parametrize("blocked", ["fastapi", "starlette"])
 def test_serve_reports_missing_server_extra(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    serve_args: list[str],
     blocked: str,
 ) -> None:
     (tmp_path / "pyproject.toml").write_text(
@@ -67,7 +74,7 @@ def test_serve_reports_missing_server_extra(
     monkeypatch.chdir(tmp_path)
     sys.modules.pop("optional_server_project", None)
 
-    assert main(["serve", "--dev"]) == 1
+    assert main(serve_args) == 1
     assert 'pip install "cayu[server]"' in capsys.readouterr().err
 
 

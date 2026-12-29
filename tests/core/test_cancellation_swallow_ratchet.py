@@ -257,7 +257,7 @@ ALLOWED: dict[str, dict[str, int]] = {
         # task. Candidates for cancel_and_join.
         "StdioMcpSession._cancel_background_task": 1,
     },
-    "server/__init__.py": {
+    "server/_application.py": {
         # Stopping a task it owns, where a caller cancellation arriving during the
         # wait is absorbed too: a close, stop or lifespan exit while the component
         # shuts down, a start that was cancelled, or a finished process's control

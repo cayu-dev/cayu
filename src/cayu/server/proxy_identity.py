@@ -31,13 +31,19 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Self
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, routing
 from pydantic import ValidationError
-from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import (
-    HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
-)
-from starlette.routing import compile_path
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import HTTPException, routing
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.requests import (
+        HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
+    )
+    from starlette.routing import compile_path
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu.connections._asker import remember as remember_asker
 from cayu.server._browser_client import is_browser_client_endpoint

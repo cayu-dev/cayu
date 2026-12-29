@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import FastAPI
 
 import cayu.events as events_module
-import cayu.server as server_module
+import cayu.server._application as server_module
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelRequest, ModelStreamEvent

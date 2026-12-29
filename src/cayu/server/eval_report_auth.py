@@ -10,9 +10,15 @@ from dataclasses import dataclass
 from typing import Annotated, cast
 
 from pydantic import Field, StrictStr, field_validator
-from starlette.requests import (
-    Request,  # noqa: TC002 -- Pydantic resolves the callable annotation at runtime.
-)
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from starlette.requests import (
+        Request,  # noqa: TC002 -- Pydantic resolves the callable annotation at runtime.
+    )
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu.evals.reported import _ReportModel
 from cayu.server._bearer_digests import (

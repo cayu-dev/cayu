@@ -27,6 +27,7 @@
   "cayu.proxies",
   "cayu.runners",
   "cayu.runtime",
+  "cayu.server",
   "cayu.sessions",
   "cayu.snapshots",
   "cayu.storage",

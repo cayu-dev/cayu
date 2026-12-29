@@ -30,13 +30,19 @@ from typing import (
 )
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from pydantic_core import InitErrorDetails
-from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import MutableHeaders
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import Depends, FastAPI, HTTPException, Request, Response
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
+    from starlette.concurrency import run_in_threadpool
+    from starlette.datastructures import MutableHeaders
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._exception_groups import exception_tree_contains
 from cayu._task_wait import (

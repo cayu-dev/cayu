@@ -228,7 +228,7 @@ def test_mounted_shutdown_stops_the_cloud_pollers_when_work_outlasts_the_deadlin
 
 
 def test_every_shutdown_step_has_a_server_log_subject() -> None:
-    from cayu.server import _SHUTDOWN_STEP_LOG_SUBJECTS
+    from cayu.server._application import _SHUTDOWN_STEP_LOG_SUBJECTS
 
     outcome = asyncio.run(CayuApp(owned_resources=(_ClosingResource(),)).aclose())
     assert {step.subsystem for step in outcome.steps} == set(_SHUTDOWN_STEP_LOG_SUBJECTS)
@@ -338,7 +338,7 @@ def test_mount_cayu_recovers_backlog_past_poison_delivery(monkeypatch) -> None:
     )
     server = FastAPI()
     monkeypatch.setattr(
-        "cayu.server._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_BATCH_SIZE",
+        "cayu.server._application._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_BATCH_SIZE",
         1,
     )
     mount_cayu(server, cayu_app, path="/cayu", dashboard=False, access=OpenAccess())
@@ -704,7 +704,9 @@ def test_server_startup_bounds_non_returning_side_effect_recovery(
 def test_create_server_retries_recovery_timeout_error(monkeypatch, caplog) -> None:
     app = CayuApp()
     attempts = 0
-    monkeypatch.setattr("cayu.server._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        "cayu.server._application._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS", 0.01
+    )
 
     async def fail_recovery(*, limit):
         nonlocal attempts
@@ -754,7 +756,7 @@ def test_create_server_retries_crash_claim_after_lease_expiry(monkeypatch) -> No
     sink = InMemoryEventSink()
     app = CayuApp(session_store=store, event_sinks=[sink], enable_logging=False)
     monkeypatch.setattr(
-        "cayu.server._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS",
+        "cayu.server._application._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS",
         0.01,
     )
 
@@ -788,7 +790,7 @@ def test_mount_cayu_retries_crash_claim_after_lease_expiry(monkeypatch) -> None:
     app = CayuApp(session_store=store, event_sinks=[sink], enable_logging=False)
     server = FastAPI()
     monkeypatch.setattr(
-        "cayu.server._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS",
+        "cayu.server._application._PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS",
         0.01,
     )
     mount_cayu(server, app, path="/cayu", dashboard=False, access=OpenAccess())

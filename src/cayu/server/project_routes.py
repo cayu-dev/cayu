@@ -12,12 +12,17 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
 
-from fastapi import (
-    Request,  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
-    Response,  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
-)
-from fastapi.openapi.utils import get_openapi
-from fastapi.routing import APIRoute
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import (
+        Request,  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
+        Response,  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
+    )
+    from fastapi.openapi.utils import get_openapi
+    from fastapi.routing import APIRoute
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu.server.auth import AuthContext
 

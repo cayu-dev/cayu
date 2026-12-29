@@ -50,8 +50,25 @@ def _run(code: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_wildcard_imports_work_without_optional_extras():
+    from cayu._api import OPTIONAL_EXTRA_PACKAGES
+
     packages = json.loads((ROOT / "docs/public-api-packages.json").read_text())
-    code = "\n".join(f"exec('from {name} import *', {{}})" for name in packages)
+    lines: list[str] = []
+    for name in packages:
+        extra = OPTIONAL_EXTRA_PACKAGES.get(name)
+        if extra is not None:
+            lines.append(
+                f"import importlib; importlib.import_module({name!r})\n"
+                f"try:\n"
+                f"    exec('from {name} import *', {{}})\n"
+                f"except RuntimeError as exc:\n"
+                f"    assert 'pip install \"cayu[{extra}]\"' in str(exc), str(exc)\n"
+                f"else:\n"
+                f"    raise AssertionError('{name} wildcard imported without its extra')"
+            )
+        else:
+            lines.append(f"exec('from {name} import *', {{}})")
+    code = "\n".join(lines)
 
     completed = _run(code)
 

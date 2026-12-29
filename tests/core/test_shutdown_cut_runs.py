@@ -172,7 +172,9 @@ def test_another_cancellation_of_that_run_wins(sqlite_case, monkeypatch, when) -
     async def scenario():
         host, entered = await _asked(sqlite_case)
         if when == "without a cut":  # What the end of the event loop does.
-            monkeypatch.setattr("cayu.server.cut_off_drives", lambda _app: asyncio.sleep(0))
+            monkeypatch.setattr(
+                "cayu.server._application.cut_off_drives", lambda _app: asyncio.sleep(0)
+            )
         async with _served(host, entered):
             driver = _driver()
             if when == "before":

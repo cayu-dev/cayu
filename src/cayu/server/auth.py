@@ -12,11 +12,17 @@ from ipaddress import ip_address
 from typing import Any, Self, cast
 from urllib.parse import urlsplit
 
-from fastapi import Request  # noqa: TC002 - FastAPI inspects this annotation at runtime.
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from starlette.requests import (
-    HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
-)
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import Request  # noqa: TC002 - FastAPI inspects this annotation at runtime.
+    from starlette.requests import (
+        HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
+    )
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._operator_credentials import (
     OPERATOR_PASSWORD_VARIABLE,

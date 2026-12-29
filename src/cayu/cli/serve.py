@@ -297,6 +297,9 @@ def _build_serve_app(
     any project code was imported.
     """
 
+    from cayu.server._extra import require_server_extra
+
+    require_server_extra()
     server_module = importlib.import_module("cayu.server")
     service_mode = "development" if args.dev else "production"
     auth_target = serve_auth_target(args, settings.auth_target)

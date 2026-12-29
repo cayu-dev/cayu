@@ -13,9 +13,13 @@ import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-
 from cayu.applications import CayuApp
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 from cayu.cloud_reporting import (
     CLOUD_ACTIVITY_CURSOR_MAX_CHARS,
     CLOUD_ACTIVITY_DEFAULT_LIMIT,

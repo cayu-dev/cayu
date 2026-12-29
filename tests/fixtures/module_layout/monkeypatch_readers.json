@@ -2817,21 +2817,24 @@
   "cayu.sandbox_broker.runner:_LAPSE_CLOCK_GRACE_SECONDS": [
     "BrokeredSandboxRunner._await_destroyed"
   ],
-  "cayu.server:_PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_BATCH_SIZE": [
+  "cayu.server._application:_PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_BATCH_SIZE": [
     "_compose_interruption_drain_lifespan",
     "_recover_persisted_event_side_effects_until_idle",
     "create_server"
   ],
-  "cayu.server:_PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS": [
+  "cayu.server._application:_PERSISTED_EVENT_SIDE_EFFECT_RECOVERY_INTERVAL_SECONDS": [
     "_compose_interruption_drain_lifespan",
     "_recover_persisted_event_side_effects_forever",
     "create_server"
   ],
-  "cayu.server:_STARTUP_EXECUTION_OWNER_RETRY_MARGIN_SECONDS": [
+  "cayu.server._application:_STARTUP_EXECUTION_OWNER_RETRY_MARGIN_SECONDS": [
     "_startup_execution_owner_retry_delay"
   ],
-  "cayu.server:_startup_execution_owner_retry_delay": [
+  "cayu.server._application:_startup_execution_owner_retry_delay": [
     "_retry_execution_owner_deferred_startup_recovery"
+  ],
+  "cayu.server._application:cut_off_drives": [
+    "_shutdown_cayu_app"
   ],
   "cayu.server._artifact_query:ARTIFACT_QUERY_SCAN_MAX": [
     "query_artifacts.<locals>.scan_store",

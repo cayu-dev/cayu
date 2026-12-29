@@ -13,10 +13,14 @@ import os
 from collections.abc import Iterable, Mapping
 from typing import Any, Self
 
-from fastapi import HTTPException
-from starlette.requests import HTTPConnection
-
 from cayu._validation import copy_json_value, require_unicode_scalar_json
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import HTTPException
+    from starlette.requests import HTTPConnection
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 from cayu.server._bearer_digests import (
     configured_digest,
     matching_value,

@@ -34,8 +34,14 @@ from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import httpx
-from starlette.requests import Request
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from starlette.requests import Request
+    from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._development_people import (
     DEFAULT_DEVELOPMENT_ORG,

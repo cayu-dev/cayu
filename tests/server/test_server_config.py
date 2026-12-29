@@ -613,7 +613,7 @@ def test_create_server_accepts_only_a_resolved_server_config() -> None:
 def test_supported_fastapi_range_matches_the_extras_and_warning(monkeypatch, caplog):
     import fastapi
 
-    from cayu.server import _SUPPORTED_FASTAPI_MINORS, _warn_unsupported_fastapi
+    from cayu.server._application import _SUPPORTED_FASTAPI_MINORS, _warn_unsupported_fastapi
 
     project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())
     extras = project["project"]["optional-dependencies"]
@@ -958,7 +958,10 @@ def test_dashboard_accepts_explicit_human_review_purpose():
 
 def test_dashboard_browser_config_prices_with_the_bundled_book_by_default():
     from cayu.budgets.pricing import default_price_book
-    from cayu.server import _configured_dashboard_price_book, _dashboard_browser_config
+    from cayu.server._application import (
+        _configured_dashboard_price_book,
+        _dashboard_browser_config,
+    )
 
     bundled = default_price_book()
     resolved = _dashboard_browser_config({"title": "Ops"})
@@ -1001,7 +1004,7 @@ def test_dashboard_mounts_share_display_pricing_defaults(adapter, pricing):
             pricing != "disabled"
         )
     # Display defaults must not mutate the deployment's explicit eval pricing.
-    from cayu.server import _configured_dashboard_price_book
+    from cayu.server._application import _configured_dashboard_price_book
 
     configured = _configured_dashboard_price_book(runtime_config)
     assert (configured is not None) is (pricing == "custom")

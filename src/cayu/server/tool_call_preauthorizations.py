@@ -13,8 +13,14 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, Depends, HTTPException
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._validation import copy_durable_json_object
 from cayu.approvals.actors import ResolutionActorSource

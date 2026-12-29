@@ -3935,6 +3935,101 @@
         "RUNTIME_EVIDENCE_SCHEMA_VERSION"
       ]
     },
+    "cayu.server": {
+      "defined_in": {
+        "cayu._web_app_files": [
+          "WebAppError"
+        ],
+        "cayu.project_control_plane": [
+          "ProjectControlPlaneContext"
+        ],
+        "cayu.runtime.service_manifest": [
+          "PublicServiceManifest",
+          "RuntimeStoreDurability",
+          "ServiceIdentityStoreKind",
+          "ServiceMode"
+        ],
+        "cayu.server._application": [
+          "create_server",
+          "mount_cayu",
+          "mount_dashboard"
+        ],
+        "cayu.server._browser_control_config": [
+          "BrowserControlServerConfig"
+        ],
+        "cayu.server.auth": [
+          "AuthConfigurationError",
+          "AuthContext",
+          "BasicAuth"
+        ],
+        "cayu.server.bearer_token": [
+          "BearerTokenAuth"
+        ],
+        "cayu.server.config": [
+          "AuthenticatedAccess",
+          "CorsConfig",
+          "DashboardConfig",
+          "DocsConfig",
+          "EvalsConfig",
+          "EvaluationPromotionConfig",
+          "OpenAccess",
+          "RequestTimingConfig",
+          "ServerApiConfig",
+          "ServerConfig",
+          "ServerLifecycleConfig"
+        ],
+        "cayu.server.eval_report_auth": [
+          "EvalReportingAccess"
+        ],
+        "cayu.server.oidc": [
+          "OidcBearerAuth",
+          "OidcSigningKeys",
+          "OidcTokenError"
+        ],
+        "cayu.server.proxy_identity": [
+          "ControlPlaneRoles",
+          "ProxyIdentityAuth"
+        ],
+        "cayu.server.routes": [
+          "create_router"
+        ],
+        "cayu.server.service": [
+          "AuthenticatedProductAccess",
+          "CayuService",
+          "DevelopmentProductAccess",
+          "PlaceholderOperatorAccess",
+          "PlaceholderProductAccess",
+          "ProductExecutionClaimLost",
+          "ProductIdempotencyConflict",
+          "ProductOperation",
+          "ProductOperationExecutionClaim",
+          "ProductOperationReservation",
+          "ProductOperationSettlementConflict",
+          "ProductOperationStore",
+          "ProductPrincipal",
+          "ProductResultReceipt",
+          "ProductResultReceiptConflict",
+          "create_agent_service"
+        ],
+        "cayu.server.sse": [
+          "event_to_sse_data"
+        ],
+        "cayu.server.static": [
+          "DashboardStaticFiles"
+        ],
+        "cayu.server.web_app": [
+          "serve_web_app"
+        ]
+      },
+      "identities": {},
+      "present": [
+        "AuthDependency",
+        "OperatorAccess",
+        "ProductAccess",
+        "ProductRecoveryStatus",
+        "ServerAccessConfig"
+      ]
+    },
     "cayu.sessions": {
       "defined_in": {
         "cayu.budgets.base": [
@@ -7382,46 +7477,6 @@
         ],
         "cayu.sandbox_broker.runner": [
           "BrokeredSandboxWorkspace"
-        ]
-      },
-      "identities": {},
-      "present": []
-    },
-    "cayu.server": {
-      "defined_in": {
-        "cayu.server": [
-          "create_server",
-          "mount_cayu"
-        ],
-        "cayu.server._browser_control_config": [
-          "BrowserControlServerConfig"
-        ],
-        "cayu.server.auth": [
-          "AuthContext",
-          "BasicAuth"
-        ],
-        "cayu.server.bearer_token": [
-          "BearerTokenAuth"
-        ],
-        "cayu.server.config": [
-          "AuthenticatedAccess",
-          "DashboardConfig",
-          "EvalsConfig",
-          "EvaluationPromotionConfig",
-          "OpenAccess",
-          "ServerConfig"
-        ],
-        "cayu.server.oidc": [
-          "OidcBearerAuth",
-          "OidcSigningKeys"
-        ],
-        "cayu.server.proxy_identity": [
-          "ProxyIdentityAuth"
-        ],
-        "cayu.server.service": [
-          "AuthenticatedProductAccess",
-          "ProductPrincipal",
-          "create_agent_service"
         ]
       },
       "identities": {},

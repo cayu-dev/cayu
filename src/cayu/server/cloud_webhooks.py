@@ -57,9 +57,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
-
 from cayu._validation import require_clean_nonblank
 from cayu.connections.slots import (
     CONNECTION_EVENT_PATTERN,
@@ -67,20 +64,28 @@ from cayu.connections.slots import (
     MAX_SLOT_EVENTS,
     event_matches,
 )
-from cayu.server._external_wait_delivery import _bounded_body
-from cayu.server.auth import AuthConfigurationError
-from cayu.server.oidc import (
-    OidcBearerAuth,
-    OidcTokenError,
-    _is_numeric_date,
-    _require_pyjwt,
-    _unverified_header,
-)
+from cayu.server._extra import reraise_missing_server_extra
 from cayu.sessions.invocation import TaskExecutionSource
 from cayu.tasks._own_tasks import probe_as_receiver
 from cayu.tasks.creation import TaskCreate, task_create_with_execution_source
 from cayu.tasks.operations import TaskCreationResultDeleted
 from cayu.webhooks import webhook_task_id
+
+try:
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+
+    from cayu.server._external_wait_delivery import _bounded_body
+    from cayu.server.auth import AuthConfigurationError
+    from cayu.server.oidc import (
+        OidcBearerAuth,
+        OidcTokenError,
+        _is_numeric_date,
+        _require_pyjwt,
+        _unverified_header,
+    )
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 if TYPE_CHECKING:
     import httpx

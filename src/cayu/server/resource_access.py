@@ -12,9 +12,15 @@ from contextlib import aclosing
 from dataclasses import asdict
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, Depends, HTTPException, Query, Request
+    from fastapi.responses import Response, StreamingResponse
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.applications import CayuApp

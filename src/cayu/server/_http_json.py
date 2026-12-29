@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from fastapi import HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from cayu._validation import DURABLE_DOCUMENT_LIMITS, DurableJsonLimits, copy_durable_record
@@ -58,6 +58,32 @@ async def _model_json_response(
         content=content,
         media_type="application/json",
         status_code=status_code,
+    )
+
+
+def _private_no_store_error_response(status_code: int, detail: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": detail},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+def _private_no_store_validation_error_response(detail: str) -> JSONResponse:
+    """Return a bounded validation envelope without reflecting rejected input."""
+
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": [
+                {
+                    "type": "value_error",
+                    "loc": ["body"],
+                    "msg": detail,
+                }
+            ]
+        },
+        headers={"Cache-Control": "private, no-store"},
     )
 
 

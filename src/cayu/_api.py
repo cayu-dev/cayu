@@ -29,6 +29,14 @@ OPTIONAL_EXTRA_MODULES = frozenset(
     }
 )
 
+# Public packages whose whole surface requires an optional extra. Importing the
+# package itself succeeds without the extra (so lightweight submodules such as
+# ``cayu.server.etag`` do not pull in the package eagerly), while resolving any
+# public export or running ``from package import *`` reports the extra to install.
+OPTIONAL_EXTRA_PACKAGES: dict[str, str] = {
+    "cayu.server": "server",
+}
+
 
 def wildcard_names(
     public_names: Iterable[str],

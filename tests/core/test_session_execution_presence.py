@@ -487,7 +487,7 @@ def test_server_startup_retries_sessions_skipped_for_live_lease_after_expiry(mon
 
     from fastapi.testclient import TestClient
 
-    import cayu.server as server_module
+    import cayu.server._application as server_module
     from cayu.server import ServerConfig, ServerLifecycleConfig, create_server
 
     clock = [datetime.now(UTC)]

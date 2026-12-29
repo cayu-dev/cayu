@@ -39,8 +39,14 @@ from typing import Any, Final, Self
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import HTTPException, Request
 from pydantic import ValidationError
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import HTTPException, Request
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._validation import copy_bounded_durable_json_value
 from cayu.server.auth import (

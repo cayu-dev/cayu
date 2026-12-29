@@ -6,14 +6,18 @@ real classes rather than postponed strings.
 
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
-
+from cayu.server._extra import reraise_missing_server_extra
 from cayu.sessions.external_waits import (
     ExternalWaitCapacityExceeded,
     ExternalWaitConflict,
     ExternalWaitUnavailable,
 )
+
+try:
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 if TYPE_CHECKING:
     from cayu.external_wait_hosting import ExternalWaitHosting

@@ -41,12 +41,16 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
-from starlette.exceptions import HTTPException as StarletteHTTPException
-
 from cayu._resource_access_errors import ResourceAccessDenied
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import HTTPException, Request, Response
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.routing import APIRoute
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 from cayu.approvals import HumanReviewConflict
 from cayu.artifacts import ArtifactIdentityConflictError, ArtifactStoreUnavailableError
 from cayu.collaboration import ContinuationConflict

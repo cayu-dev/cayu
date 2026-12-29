@@ -19,11 +19,6 @@ from unicodedata import category as unicode_category
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.params import Body
-from fastapi.responses import JSONResponse, Response
-from fastapi.utils import create_model_field
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -35,7 +30,18 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sse_starlette.event import ServerSentEvent
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.params import Body
+    from fastapi.responses import JSONResponse, Response
+    from fastapi.utils import create_model_field
+    from sse_starlette.event import ServerSentEvent
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH, validate_title
 
@@ -209,6 +215,8 @@ from cayu.server._http_json import (
     _PREPARSED_PRIVATE_JSON_SCOPE_KEY,
     _parse_json_without_duplicate_keys,
     _PreparsedPrivateJsonBody,
+    _private_no_store_error_response,
+    _private_no_store_validation_error_response,
 )
 from cayu.server._inbox_access import InboxAccessGate
 from cayu.server._inbox_cursor import InboxCursorSeal, share_inbox_cursor_seal
@@ -543,32 +551,6 @@ from cayu.tools.rounds import ToolRoundRecoveryRequest
 from cayu.vaults.redaction import REDACTED_SECRET
 
 logger = logging.getLogger(__name__)
-
-
-def _private_no_store_error_response(status_code: int, detail: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=status_code,
-        content={"detail": detail},
-        headers={"Cache-Control": "private, no-store"},
-    )
-
-
-def _private_no_store_validation_error_response(detail: str) -> JSONResponse:
-    """Return a bounded validation envelope without reflecting rejected input."""
-
-    return JSONResponse(
-        status_code=422,
-        content={
-            "detail": [
-                {
-                    "type": "value_error",
-                    "loc": ["body"],
-                    "msg": detail,
-                }
-            ]
-        },
-        headers={"Cache-Control": "private, no-store"},
-    )
 
 
 class _BoundedPrivateJsonBodyRoute(_ControlPlaneRoute):

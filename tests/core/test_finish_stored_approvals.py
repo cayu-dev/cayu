@@ -48,9 +48,9 @@ from cayu.runtime.orphaned_sessions import run_orphaned_session_reconciliation
 from cayu.server import (
     ServerConfig,
     ServerLifecycleConfig,
-    _start_orphaned_session_reconciliation,
     create_server,
 )
+from cayu.server._application import _start_orphaned_session_reconciliation
 from cayu.sessions import (
     IncompleteSessionRecoveryRequest,
     InterruptSessionRequest,

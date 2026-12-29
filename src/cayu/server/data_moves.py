@@ -31,8 +31,14 @@ from functools import partial
 from pathlib import Path as PathType
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
+
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import APIRouter, Depends, HTTPException, Path
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu._data_move_declarations import (
     DataMoveDeclarationError,

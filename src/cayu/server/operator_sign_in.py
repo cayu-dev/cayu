@@ -76,7 +76,12 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar, overload
 
-from fastapi import Depends, HTTPException, Request
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import Depends, HTTPException, Request
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 
 from cayu.server.auth import (
     AuthContext,

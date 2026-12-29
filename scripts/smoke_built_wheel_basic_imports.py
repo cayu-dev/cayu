@@ -70,14 +70,41 @@ for name, (module_name, symbol) in exports.items():
 """
         subprocess.run([sys.executable, "-I", "-c", script], check=True, timeout=60)
     if args.installed_layout:
+        from cayu._api import OPTIONAL_EXTRA_PACKAGES
+
         # The base release environment has no extras, so this is the real wildcard check.
         for package_name in packages:
+            extra = OPTIONAL_EXTRA_PACKAGES.get(package_name)
+            if extra is not None:
+                check_extra = (
+                    f"import importlib; importlib.import_module({package_name!r})\n"
+                    f"try:\n"
+                    f"    exec('from {package_name} import *', {{}})\n"
+                    f"except RuntimeError as exc:\n"
+                    f"    assert 'pip install \"cayu[{extra}]\"' in str(exc), str(exc)\n"
+                    f"else:\n"
+                    f"    raise AssertionError('{package_name} wildcard imported without extra')\n"
+                )
+                subprocess.run(
+                    [sys.executable, "-I", "-c", check_extra],
+                    check=True,
+                    timeout=60,
+                )
+                continue
             subprocess.run(
                 [sys.executable, "-I", "-c", f"from {package_name} import *"],
                 check=True,
                 timeout=60,
             )
     if args.all_exports:
+        from cayu._api import OPTIONAL_EXTRA_PACKAGES
+
+        for package_name in OPTIONAL_EXTRA_PACKAGES:
+            subprocess.run(
+                [sys.executable, "-I", "-c", f"from {package_name} import *"],
+                check=True,
+                timeout=60,
+            )
         subprocess.run(
             [sys.executable, "-I", "-c", "from cayu.storage import postgres; assert postgres"],
             check=True,

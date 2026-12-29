@@ -19,9 +19,13 @@ from __future__ import annotations
 import builtins
 from typing import TYPE_CHECKING, Any, Final
 
-from fastapi import HTTPException
-
 from cayu._resource_access_errors import ResourceAccessDenied
+from cayu.server._extra import reraise_missing_server_extra
+
+try:
+    from fastapi import HTTPException
+except ModuleNotFoundError as exc:
+    reraise_missing_server_extra(exc)
 from cayu.approvals.review import (
     HumanReviewConflict,
     HumanReviewContext,
