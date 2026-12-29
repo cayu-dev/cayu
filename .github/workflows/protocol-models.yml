@@ -1,9 +1,9 @@
 name: Protocol models
 
 # Model-checks the session settlement and task lease models in formal/quint/.
-# The checks run only the models, never src/cayu: the Runtime paths are
-# included so a change to the protocols the models describe shows their checks
-# beside it, and its author can update the model (formal/quint/README.md).
+# The checks run only the models, never src/cayu, so a change that leaves the
+# models alone cannot change their result and does not run them. A change to a
+# protocol they describe updates the model by hand (formal/quint/README.md).
 on:
   workflow_dispatch:
   # A cache saved by a pull request is visible only to that pull request; one saved on
@@ -17,11 +17,6 @@ on:
   pull_request:
     paths:
       - 'formal/quint/**'
-      - 'src/cayu/applications.py'
-      - 'src/cayu/runtime/**'
-      - 'src/cayu/sessions/**'
-      - 'src/cayu/storage/**'
-      - 'src/cayu/tasks/**'
       - '.github/workflows/protocol-models.yml'
 
 permissions:

@@ -48,9 +48,9 @@ lease checks take 15 to 40 s each, over 1.2 to 1.3 million distinct states. The
 session model has about a thousand states.
 
 The `Protocol models` workflow (`.github/workflows/protocol-models.yml`) runs
-the suite on pull requests that touch `formal/quint/`, `src/cayu/applications.py`
-or `src/cayu/{runtime,sessions,storage,tasks}/`. Its check step is bounded at
-15 minutes, and it caches `~/.quint` by the lockfile.
+the suite on pull requests that touch `formal/quint/` or the workflow itself. A
+change to `src/cayu/` alone does not run it, because it cannot change the result.
+Its check step is bounded at 15 minutes, and it caches `~/.quint` by the lockfile.
 It also runs on `main` when the lockfile or the workflow changes, which saves the
 cache every pull request restores.
 
@@ -345,8 +345,8 @@ counterexample.
 
 - **No link to the code.** The models abstract the code. Each location and
   handler is checked by reading it, not by refinement against the
-  implementation, so a change in `src/cayu` does not fail these checks. Its
-  author updates the model, which is why the workflow runs on those paths.
+  implementation, so a change in `src/cayu` does not fail these checks or run
+  them. The author of a change to these protocols updates the model with it.
 - **Not in the session model:**
   - queued successors;
   - manual-recovery entrances;
