@@ -416,6 +416,159 @@ session.
 and execution policy. Parent and child retain separate durable identities.
 Test child completion/interruption assertions and define cancellation or
 background behavior rather than treating delegation as an in-process function.
+For a helper agent started by your own application code rather than the model,
+see `cayu guide references#host-started-helpers`.
+
+## host-started-helpers
+
+When application code, not the model, runs a helper agent for an item, wire the
+child run explicitly so it links to its parent, shares the item's spend cap,
+and can be queried or deleted with the rest of the job. A `RunRequest` with
+`parent_session_id` does not inherit its parent's causal budget automatically:
+its default causal budget id is `causal_budget_id or task_id or session_id`, so
+without an explicit `causal_budget_id` and the same causal `BudgetLimit`, the
+helper gets a budget of its own.
+
+Pass a deterministic `session_id` built from the item and check under
+`run_once`, `parent_session_id`, the item's `causal_budget_id`, the same causal
+`BudgetLimit` as the parent, the job's `labels`, and only the evidence the
+helper needs:
+
+```python
+import hashlib
+import json
+from decimal import Decimal
+
+from cayu import Message, RunRequest
+from cayu.budgets import BudgetLimit, PriceBook
+from cayu.sessions import RunOutcome, run_once
+
+
+async def review_item_with_helper(
+    app,
+    *,
+    job_id: str,
+    item_id: str,
+    item_text: str,
+    policy_excerpt: str,
+    cap_usd: Decimal | str,
+    pricing: PriceBook | None = None,
+) -> tuple[RunOutcome, RunOutcome]:
+    # Hash the pair so hyphenated job and item ids cannot collide.
+    item_key = hashlib.sha256(json.dumps([job_id, item_id]).encode("utf-8")).hexdigest()
+    parent_id = f"item-{item_key}-review"
+    helper_id = f"item-{item_key}-policy"
+    budget_id = f"item-{item_key}"
+    labels = {"job": job_id}
+    cap = BudgetLimit.usd(cap_usd, scope="causal", key=budget_id, pricing=pricing)
+
+    parent = await run_once(
+        app,
+        RunRequest(
+            agent_name="reviewer",
+            session_id=parent_id,
+            causal_budget_id=budget_id,
+            budget_limits=(cap,),
+            labels=labels,
+            messages=[Message.text("user", item_text)],
+        ),
+    )
+    helper = await run_once(
+        app,
+        RunRequest(
+            agent_name="policy-check",
+            session_id=helper_id,
+            parent_session_id=parent_id,
+            causal_budget_id=budget_id,
+            budget_limits=(cap,),
+            labels=labels,
+            messages=[Message.text("user", policy_excerpt)],
+        ),
+    )
+    return parent, helper
+```
+
+From inside a tool, declare `runs_agents` on the `Tool` and call
+`ctx.agents.run(...)` instead: Cayu derives a retry-safe session id from the
+tool call, shares the parent's `causal_budget_id`, and prepends the parent's
+causal `BudgetLimit`s automatically
+(`cayu guide docs/runtime-contracts#running-another-agent-from-a-tool`):
+
+```python
+from cayu.tools import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
+
+
+class CheckPolicy(Tool):
+    spec = ToolSpec(
+        name="check_policy",
+        description="Run the policy-check helper on one excerpt.",
+        input_schema={
+            "type": "object",
+            "properties": {"excerpt": {"type": "string", "maxLength": 8192}},
+            "required": ["excerpt"],
+            "additionalProperties": False,
+        },
+        effect=ToolEffect.NONE,
+    )
+    runs_agents = ("policy-check",)
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        if ctx.agents is None:
+            return ToolResult(content="Agent runs are unavailable.", is_error=True)
+        outcome = await ctx.agents.run(
+            "policy-check",
+            f"Check this excerpt against policy:\n{args['excerpt']}",
+        )
+        if not outcome.ok:
+            return ToolResult(
+                content=outcome.error or f"Helper stopped ({outcome.status.value}).",
+                is_error=True,
+            )
+        return ToolResult(content=outcome.final_text)
+```
+
+Calling `app.delete_session(parent_id)` directly refuses while a parent has
+child sessions unless `child_policy=SessionClosureChildPolicy.RECURSIVE` (from
+`cayu.runtime`) is passed. To delete every session of a job without keeping a
+table of session ids, query and delete by the job's label with
+`delete_sessions`:
+
+```python
+from cayu.sessions import SessionQuery
+from cayu.sessions.bulk_deletion import SessionBulkDeletion, delete_sessions
+
+
+async def delete_job_sessions(
+    app,
+    job_id: str,
+    *,
+    close_reason: str = "Job deleted",
+) -> list[SessionBulkDeletion]:
+    batches: list[SessionBulkDeletion] = []
+    after: str | None = None
+    while True:
+        batch = await delete_sessions(
+            app,
+            SessionQuery(labels={"job": job_id}),
+            close_reason=close_reason,
+            after=after,
+        )
+        batches.append(batch)
+        if not batch.has_more:
+            return batches
+        after = batch.next_after
+```
+
+`delete_sessions` deletes each matched tree recursively (leaving child matches
+to their matching ancestor's closure) and closes unfinished sessions first when
+`close_reason` is given. `batch.refused` lists any matching sessions that could
+not be closed or deleted (`SessionDeletionRefusal(session_id, reason)`), such
+as an unfinished session when `close_reason` is omitted, an active run, or a
+match below a refused ancestor. `batch.has_more` is `True` when more matches
+remain past the call's batch (`max_sessions`, 1,000 by default); call again
+with `after=batch.next_after` until `has_more` is `False` so refused sessions
+are not examined again (`batch.done` is `True` when `refused` is empty and
+`has_more` is `False`).
 
 ## external-agents
 

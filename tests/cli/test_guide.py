@@ -2053,6 +2053,323 @@ def test_long_running_event_retry_example_settles_successfully(capsys):
     asyncio.run(scenario())
 
 
+def test_host_started_helpers_reference_enforces_shared_cap_and_deletes_by_label(capsys) -> None:
+    from decimal import Decimal
+
+    from cayu import CayuApp, Message, RunRequest, SessionStatus
+    from cayu.budgets import BudgetLimit, ModelPrice, PriceBook
+    from cayu.evals import ScriptedModelProvider
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions import InMemorySessionStore, SessionQuery, run_once
+
+    assert main(["guide", "references#host-started-helpers"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## host-started-helpers")
+    normalized = " ".join(section.split())
+    for phrase in (
+        "does not inherit its parent's causal budget automatically",
+        "causal_budget_id or task_id or session_id",
+        "parent_session_id",
+        "ctx.agents.run",
+        "SessionClosureChildPolicy.RECURSIVE",
+        "delete_sessions",
+        "batch.refused",
+        "batch.has_more",
+    ):
+        assert phrase in normalized, phrase
+
+    for target in (
+        "anatomy#what-the-application-database-should-not-copy",
+        "authoring#durable-work",
+        "references#subagents",
+    ):
+        assert main(["guide", target]) == 0, target
+        assert "cayu guide references#host-started-helpers" in capsys.readouterr().out
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 3
+    namespace: dict[str, Any] = {}
+    for snippet in snippets:
+        exec(compile(snippet, "references#host-started-helpers", "exec"), namespace)
+
+    pricing = PriceBook(
+        prices=(
+            ModelPrice.fixed(
+                provider_name="scripted",
+                model="scripted-model",
+                input_per_million=Decimal("1000"),
+                output_per_million=Decimal("1000"),
+            ),
+        )
+    )
+
+    async def scenario() -> None:
+        provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("Parent review complete."),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 1000, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("Should never run."),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 100, "output_tokens": 0}}
+                    ),
+                ],
+            ]
+        )
+        store = InMemorySessionStore()
+        async with CayuApp(session_store=store, enable_logging=False) as app:
+            app.register_provider(provider, default=True)
+            app.register_agent(AgentSpec(name="reviewer", model="scripted-model"))
+            app.register_agent(AgentSpec(name="policy-check", model="scripted-model"))
+
+            parent, helper = await namespace["review_item_with_helper"](
+                app,
+                job_id="job-1",
+                item_id="item-1",
+                item_text="Review item 1.",
+                policy_excerpt="Clause 4: keep receipts.",
+                cap_usd=Decimal("1.00"),
+                pricing=pricing,
+            )
+
+            assert len(provider.requests) == 1
+            assert parent.status is SessionStatus.INTERRUPTED
+            assert parent.limit_reached == "estimated_cost"
+            assert helper.status is SessionStatus.INTERRUPTED
+            assert helper.limit_reached == "estimated_cost"
+
+            parent_record = await store.load(parent.session_id)
+            helper_record = await store.load(helper.session_id)
+            assert parent_record is not None
+            assert helper_record is not None
+            assert helper_record.parent_session_id == parent.session_id
+            assert helper_record.causal_budget_id == parent_record.causal_budget_id
+            assert helper_record.causal_budget_id.startswith("item-")
+            assert helper_record.labels == {"job": "job-1"}
+
+            with pytest.raises(ValueError):
+                await app.delete_session(parent.session_id)
+
+            batches = await namespace["delete_job_sessions"](app, "job-1")
+            assert len(batches) == 1
+            assert batches[0].done is True
+            assert batches[0].refused == ()
+            assert batches[0].has_more is False
+            assert set(batches[0].deleted) == {parent.session_id, helper.session_id}
+            assert await store.load(parent.session_id) is None
+            assert await store.load(helper.session_id) is None
+            remaining = await store.list_sessions(SessionQuery(labels={"job": "job-1"}))
+            assert remaining.sessions == []
+
+        # When the parent completes under the cap, the helper's spend still counts against it.
+        combined_provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("Parent review complete."),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 900, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("Policy check."),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 200, "output_tokens": 0}}
+                    ),
+                ],
+            ]
+        )
+        combined_store = InMemorySessionStore()
+        async with CayuApp(session_store=combined_store, enable_logging=False) as app:
+            app.register_provider(combined_provider, default=True)
+            app.register_agent(AgentSpec(name="reviewer", model="scripted-model"))
+            app.register_agent(AgentSpec(name="policy-check", model="scripted-model"))
+
+            parent, helper = await namespace["review_item_with_helper"](
+                app,
+                job_id="job-2",
+                item_id="item-1",
+                item_text="Review item 1.",
+                policy_excerpt="Clause 4: keep receipts.",
+                cap_usd=Decimal("1.00"),
+                pricing=pricing,
+            )
+            assert len(combined_provider.requests) == 2
+            assert parent.status is SessionStatus.COMPLETED
+            assert helper.status is SessionStatus.INTERRUPTED
+            assert helper.limit_reached == "estimated_cost"
+
+            batches = await namespace["delete_job_sessions"](app, "job-2")
+            assert len(batches) == 1
+            assert batches[0].done is True
+            assert batches[0].closed == (helper.session_id,)
+            assert set(batches[0].deleted) == {parent.session_id, helper.session_id}
+            assert (
+                await combined_store.list_sessions(SessionQuery(labels={"job": "job-2"}))
+            ).sessions == []
+
+        # From inside a tool, ctx.agents.run shares the parent's causal budget automatically.
+        tool_provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.tool_call(
+                        name="check_policy", arguments={"excerpt": "Clause 4."}
+                    ),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 600, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("Policy ok."),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 400, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("Should not dispatch past shared cap."),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 100, "output_tokens": 0}}
+                    ),
+                ],
+            ]
+        )
+        tool_store = InMemorySessionStore()
+        async with CayuApp(session_store=tool_store, enable_logging=False) as app:
+            app.register_provider(tool_provider, default=True)
+            app.register_agent(
+                AgentSpec(name="reviewer", model="scripted-model"),
+                tools=[namespace["CheckPolicy"]()],
+            )
+            app.register_agent(AgentSpec(name="policy-check", model="scripted-model"))
+
+            cap = BudgetLimit.usd("1.00", scope="causal", key="job-3-item-1", pricing=pricing)
+            outcome = await run_once(
+                app,
+                RunRequest(
+                    agent_name="reviewer",
+                    session_id="job-3-item-1-review",
+                    causal_budget_id="job-3-item-1",
+                    budget_limits=(cap,),
+                    labels={"job": "job-3"},
+                    messages=[Message.text("user", "Review item 1.")],
+                ),
+            )
+            assert len(tool_provider.requests) == 2
+            assert outcome.status is SessionStatus.INTERRUPTED
+            assert outcome.limit_reached == "estimated_cost"
+            causal_sessions = await tool_store.list_sessions(
+                SessionQuery(causal_budget_id="job-3-item-1")
+            )
+            assert {s.agent_name for s in causal_sessions.sessions} == {
+                "reviewer",
+                "policy-check",
+            }
+
+        # Hyphenated job/item pairs must not collide under run_once or label deletion.
+        collision_provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("EU review"),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 100, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("EU policy"),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 100, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("Plain review"),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 100, "output_tokens": 0}}
+                    ),
+                ],
+                [
+                    ModelStreamEvent.text_delta("Plain policy"),
+                    ModelStreamEvent.completed(
+                        {"usage": {"input_tokens": 100, "output_tokens": 0}}
+                    ),
+                ],
+            ]
+        )
+        collision_store = InMemorySessionStore()
+        async with CayuApp(session_store=collision_store, enable_logging=False) as app:
+            app.register_provider(collision_provider, default=True)
+            app.register_agent(AgentSpec(name="reviewer", model="scripted-model"))
+            app.register_agent(AgentSpec(name="policy-check", model="scripted-model"))
+
+            eu_parent, eu_helper = await namespace["review_item_with_helper"](
+                app,
+                job_id="audit-eu",
+                item_id="42",
+                item_text="EU item.",
+                policy_excerpt="EU clause.",
+                cap_usd=Decimal("1.00"),
+                pricing=pricing,
+            )
+            plain_parent, plain_helper = await namespace["review_item_with_helper"](
+                app,
+                job_id="audit",
+                item_id="eu-42",
+                item_text="Plain item.",
+                policy_excerpt="Plain clause.",
+                cap_usd=Decimal("1.00"),
+                pricing=pricing,
+            )
+
+            assert len(collision_provider.requests) == 4
+            assert eu_parent.final_text == "EU review"
+            assert eu_helper.final_text == "EU policy"
+            assert plain_parent.final_text == "Plain review"
+            assert plain_helper.final_text == "Plain policy"
+            assert (
+                len(
+                    {
+                        eu_parent.session_id,
+                        eu_helper.session_id,
+                        plain_parent.session_id,
+                        plain_helper.session_id,
+                    }
+                )
+                == 4
+            )
+            eu_sessions = await collision_store.list_sessions(
+                SessionQuery(labels={"job": "audit-eu"})
+            )
+            plain_sessions = await collision_store.list_sessions(
+                SessionQuery(labels={"job": "audit"})
+            )
+            assert {s.id for s in eu_sessions.sessions} == {
+                eu_parent.session_id,
+                eu_helper.session_id,
+            }
+            assert {s.id for s in plain_sessions.sessions} == {
+                plain_parent.session_id,
+                plain_helper.session_id,
+            }
+            assert eu_sessions.sessions[0].causal_budget_id != (
+                plain_sessions.sessions[0].causal_budget_id
+            )
+
+            deleted = await namespace["delete_job_sessions"](app, "audit-eu")
+            assert len(deleted) == 1 and deleted[0].done is True
+            assert (
+                await collision_store.list_sessions(SessionQuery(labels={"job": "audit-eu"}))
+            ).sessions == []
+            still_there = await collision_store.list_sessions(SessionQuery(labels={"job": "audit"}))
+            assert {s.id for s in still_there.sessions} == {
+                plain_parent.session_id,
+                plain_helper.session_id,
+            }
+
+    asyncio.run(scenario())
+
+
 def test_lost_worker_outbox_guide_example_queues_committed_rows_only(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

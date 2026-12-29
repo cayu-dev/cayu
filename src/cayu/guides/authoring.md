@@ -994,9 +994,10 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
 - Tools a mode must never offer: `RunRequest(tool_capability_ceiling=ToolCapabilityCeiling(...))`,
   not a policy that denies them after the model calls them
   (`cayu guide docs/runtime-contracts#tool-exposure-selection-contracts`).
-- Helper agents: child sessions with `parent_session_id` (or `ctx.agents.run`
-  from a tool), with stable ids under `run_once`, not random ids and an answer
-  cache (`cayu guide docs/runtime-contracts#running-another-agent-from-a-tool`).
+- Helper agents: child sessions with `parent_session_id`, explicit
+  `causal_budget_id` and job `labels` under `run_once` (or `ctx.agents.run`
+  from a tool), not random ids, a session-id table or an answer cache
+  (`cayu guide references#host-started-helpers`).
 - Settings an operator changes without a redeploy: `app.declare_settings([...])`,
   not `os.environ` (`cayu guide docs/managed-settings`).
 

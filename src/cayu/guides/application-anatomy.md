@@ -312,6 +312,7 @@ happened? When there is one, read it instead.
 | Delivery state, such as sending or sent | the claim and result of `steps.act_once(...)`; the marker `comment_once` or `file_issue_once` wrote; a tool call's terminal event and its receipt. `app.inspect_tool_effect(...)` names an uncertain call for reconciliation; it does not say how the call went |
 | A knowledge entry's review status | the entry's `status` (`pending`, `active`, `archived`) from `store.get_entry(entry_id)` or `store.list_entries(KnowledgeListQuery(statuses=[...]))` |
 | Spend and token counts | `app.get_session_usage(session_id)`, `app.get_session_cost(session_id, pricing)` and `app.get_sessions_cost(query, pricing)` |
+| A table of a job's session ids | label each session with the job (`RunRequest(labels={"job": job_id})`), query with `app.session_store.list_sessions(SessionQuery(labels={"job": job_id}))`, and delete with `delete_sessions` (`cayu guide references#host-started-helpers`) |
 
 Keep in the application database what only the application knows: its own
 records (orders, customers, choices a person made) and the ids that link them
