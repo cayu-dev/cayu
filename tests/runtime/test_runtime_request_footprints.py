@@ -252,9 +252,13 @@ def test_request_footprint_can_be_disabled_independently_of_context_counting() -
         for event in disabled_events
         if event.type == EventType.MODEL_COMPLETED
     )
-    assert enabled_completion_pressure == {
-        key: enabled_footprint_pressure[key] for key in enabled_completion_pressure
+    estimated_keys = {
+        key for key in enabled_completion_pressure if key != "request_overhead_sha256"
     }
+    assert {key: enabled_completion_pressure[key] for key in estimated_keys} == {
+        key: enabled_footprint_pressure[key] for key in estimated_keys
+    }
+    assert len(enabled_completion_pressure["request_overhead_sha256"]) == 64
     assert disabled_completion_pressure == enabled_completion_pressure
     assert disabled_completion_pressure["estimated_request_options_input_tokens"] > 0
     assert disabled_completion_pressure["estimated_structured_output_input_tokens"] > 0

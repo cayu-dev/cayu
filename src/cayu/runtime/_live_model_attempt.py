@@ -31,6 +31,7 @@ from cayu._validation import (
 from cayu.budgets.billing import BillingIdentity
 from cayu.context.base import (
     ContextPressureEstimate,
+    _model_request_overhead_sha256,
     context_input_coverage,
     copy_context_pressure_estimate,
 )
@@ -413,6 +414,7 @@ class LiveModelAttempt:
         input_coverage = context_input_coverage(
             model_request.messages, transcript_cursor=transcript_cursor_before_request
         )
+        context_overhead_sha256 = _model_request_overhead_sha256(model_request)
         retry_policy = copy_retry_policy(retry_policy)
         if type(deadline_admission) is not ProviderStreamDeadlineAdmission:
             raise TypeError("deadline_admission must be ProviderStreamDeadlineAdmission.")
@@ -1312,6 +1314,7 @@ class LiveModelAttempt:
                             classification.payload() if classification is not None else None
                         ),
                         context_pressure_estimate=context_pressure_estimate,
+                        context_overhead_sha256=context_overhead_sha256,
                         transcript_cursor_after_completion=(
                             transcript_cursor_before_request
                             + (

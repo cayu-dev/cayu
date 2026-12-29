@@ -419,6 +419,7 @@ def _model_stream_event_to_runtime_event(
     tool_round_identity: ToolRoundIdentity | None = None,
     classification: dict[str, str] | None = None,
     context_pressure_estimate: ContextPressureEstimate | None = None,
+    context_overhead_sha256: str | None = None,
     transcript_cursor_after_completion: int | None = None,
     input_coverage: ContextInputCoverage | None = None,
     usage_dialect: str | None = None,
@@ -542,8 +543,10 @@ def _model_stream_event_to_runtime_event(
             payload["usage_metrics"] = metrics
         elif (has_raw_usage and not accounting_usage_rejected) or usage_normalization_failed:
             payload["usage_normalization_failed"] = True
+        # Context pressure is runtime-owned evidence, never provider-supplied.
+        payload.pop("context_pressure", None)
         if context_pressure_estimate is not None:
-            payload["context_pressure"] = {
+            context_pressure_payload: dict[str, Any] = {
                 "estimated_tool_schema_input_tokens": (
                     context_pressure_estimate.estimated_tool_schema_input_tokens
                 ),
@@ -557,6 +560,9 @@ def _model_stream_event_to_runtime_event(
                     context_pressure_estimate.estimated_request_overhead_input_tokens
                 ),
             }
+            if context_overhead_sha256 is not None:
+                context_pressure_payload["request_overhead_sha256"] = context_overhead_sha256
+            payload["context_pressure"] = context_pressure_payload
         if transcript_cursor_after_completion is not None:
             payload["transcript_cursor"] = transcript_cursor_after_completion
         # This is runtime-owned evidence, never a provider-supplied anchor.

@@ -1482,22 +1482,14 @@ class ModelStepExecutor:
         )
         thinking_payload = request_options["thinking"] if thinking is not None else None
         request_options[RESOLVED_FILE_ATTACHMENTS_OPTION] = resolved_attachments
-        if callable_tool_names is not None:
-            request_options[CALLABLE_TOOL_NAMES_OPTION] = callable_tool_names
-        if targeted_tool_projection_kind is TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS:
-            request_options[TARGETED_TOOL_NATIVE_CACHE_ANCHOR_OPTION] = CALL_TOOL_NAME
-        if (
-            targeted_tool_native is not None
-            and tool_discovery_projection_kind is ToolDiscoveryProjectionKind.SEARCH_TOOLS
-        ) or (
-            targeted_tool_gateway is not None
-            and tool_discovery_projection_kind
-            in {
-                ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_CLIENT,
-                ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_HOSTED,
-            }
-        ):
-            request_options[CALL_TOOL_CORE_CALLABLE_OPTION] = True
+        _apply_tool_projection_options(
+            request_options,
+            callable_tool_names=callable_tool_names,
+            targeted_tool_projection_kind=targeted_tool_projection_kind,
+            targeted_tool_gateway=targeted_tool_gateway,
+            targeted_tool_native=targeted_tool_native,
+            tool_discovery_projection_kind=tool_discovery_projection_kind,
+        )
         redacted_messages = [
             redact_runtime_message_for_boundary(
                 message,
@@ -6075,6 +6067,33 @@ def _with_targeted_tool_gateway_instruction(
     return copied
 
 
+def _apply_tool_projection_options(
+    request_options: dict[str, Any],
+    *,
+    callable_tool_names: list[str] | None,
+    targeted_tool_projection_kind: TargetedToolProjectionKind | None,
+    targeted_tool_gateway: TargetedToolGatewayProjection | None,
+    targeted_tool_native: TargetedToolProjectionRequest | None,
+    tool_discovery_projection_kind: ToolDiscoveryProjectionKind | None,
+) -> None:
+    if callable_tool_names is not None:
+        request_options[CALLABLE_TOOL_NAMES_OPTION] = callable_tool_names
+    if targeted_tool_projection_kind is TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS:
+        request_options[TARGETED_TOOL_NATIVE_CACHE_ANCHOR_OPTION] = CALL_TOOL_NAME
+    if (
+        targeted_tool_native is not None
+        and tool_discovery_projection_kind is ToolDiscoveryProjectionKind.SEARCH_TOOLS
+    ) or (
+        targeted_tool_gateway is not None
+        and tool_discovery_projection_kind
+        in {
+            ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_CLIENT,
+            ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_HOSTED,
+        }
+    ):
+        request_options[CALL_TOOL_CORE_CALLABLE_OPTION] = True
+
+
 def _context_pressure_overhead(
     *,
     registered_provider: runtime_records.RegisteredProvider,
@@ -6096,7 +6115,7 @@ def _context_pressure_overhead(
     )
     # Estimate the tools that are actually dispatched, the whole catalogue in
     # stable-catalogue mode.
-    tools, _ = _dispatched_model_tools(
+    tools, callable_tool_names = _dispatched_model_tools(
         registered_agent=registered_agent,
         tool_exposure=tool_exposure,
         catalogue_exposure=tool_catalogue_exposure,
@@ -6154,10 +6173,25 @@ def _context_pressure_overhead(
         structured_output=structured_output,
         thinking=thinking,
     )
+    _apply_tool_projection_options(
+        request_options,
+        callable_tool_names=callable_tool_names,
+        targeted_tool_projection_kind=targeted_tool_projection_kind,
+        targeted_tool_gateway=targeted_tool_gateway,
+        targeted_tool_native=targeted_tool_native,
+        tool_discovery_projection_kind=tool_discovery_projection_kind,
+    )
+    hosted_tools = [tool.model_dump(mode="json") for tool in registered_agent.hosted_tools]
+    has_unrepresented_overhead = tool_discovery_projection_kind in {
+        ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_CLIENT,
+        ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_HOSTED,
+    }
     return ContextPressureOverhead(
         tools=tools,
+        hosted_tools=hosted_tools,
         structured_output_instruction=structured_output_instruction,
         request_options=request_options,
+        has_unrepresented_overhead=has_unrepresented_overhead,
         image_min_tokens=profile.image_min_tokens,
         document_min_tokens=profile.document_min_tokens,
         document_bytes_per_token=profile.document_bytes_per_token,
@@ -6418,6 +6452,7 @@ def _context_usage_state_from_model_completed_event(event: Event) -> ContextUsag
         last_context_overhead_input_tokens=(
             _context_overhead_input_tokens_from_model_completed_event(event)
         ),
+        last_context_overhead_sha256=_context_overhead_sha256_from_model_completed_event(event),
         last_provider_name=metrics.provider_name,
         last_requested_model=metrics.requested_model,
         last_model=metrics.model,
@@ -6439,6 +6474,18 @@ def _context_overhead_input_tokens_from_model_completed_event(event: Event) -> i
     if type(tokens) is not int or tokens < 0:
         return None
     return tokens
+
+
+def _context_overhead_sha256_from_model_completed_event(event: Event) -> str | None:
+    pressure = event.payload.get("context_pressure")
+    if type(pressure) is not dict:
+        return None
+    digest = pressure.get("request_overhead_sha256")
+    if type(digest) is not str or len(digest) != 64:
+        return None
+    if any(character not in "0123456789abcdef" for character in digest):
+        return None
+    return digest
 
 
 def _has_provider_backed_context_compaction(

@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -210,14 +210,21 @@ _INTERNAL_REQUEST_OPTION_KEYS = frozenset(
 )
 
 
+_OUTPUT_CAP_REQUEST_OPTION_KEYS = frozenset(
+    {"max_output_tokens", "max_tokens", "max_completion_tokens", "maxTokens"}
+)
+
+
 class ContextPressureOverhead(BaseModel):
     """Known provider-request overhead included in local context pressure estimates."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     tools: list[dict[str, Any]] = Field(default_factory=list)
+    hosted_tools: list[dict[str, Any]] = Field(default_factory=list)
     structured_output_instruction: str | None = None
     request_options: dict[str, Any] = Field(default_factory=dict)
+    has_unrepresented_overhead: StrictBool = False
     image_min_tokens: StrictInt = Field(default=_DEFAULT_ESTIMATE_IMAGE_MIN_TOKENS, ge=0)
     document_min_tokens: StrictInt = Field(
         default=_DEFAULT_ESTIMATE_DOCUMENT_MIN_TOKENS,
@@ -232,7 +239,7 @@ class ContextPressureOverhead(BaseModel):
         ge=1,
     )
 
-    @field_validator("tools", "request_options", mode="before")
+    @field_validator("tools", "hosted_tools", "request_options", mode="before")
     @classmethod
     def copy_json_data(cls, value, info):
         return copy_durable_json_value(value, info.field_name)
@@ -338,6 +345,118 @@ def context_input_coverage(
     )
 
 
+def _visible_request_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    visible_options: dict[str, Any] = {}
+    for key, value in options.items():
+        if key not in _INTERNAL_REQUEST_OPTION_KEYS and value is not None:
+            visible_options[key] = value
+    structured_output = options.get("structured_output")
+    if isinstance(structured_output, dict) and structured_output.get("strategy") == "native":
+        visible_options["structured_output"] = structured_output
+    return visible_options
+
+
+def _strip_output_cap_options(mapping: Mapping[str, Any], *, depth: int = 0) -> dict[str, Any]:
+    """Return a shallow copy of ``mapping`` without integer output-token cap keys.
+
+    Budget reservations and fork caps clamp output-token options after context
+    building. Output limits do not affect input token counts, so stripping them
+    and pruning empty provider option containers keeps the anchored input-overhead
+    digest stable across clamped dispatches.
+    """
+
+    cleaned: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if key in _OUTPUT_CAP_REQUEST_OPTION_KEYS and type(value) is int:
+            continue
+        if depth < 2 and key != "structured_output" and isinstance(value, Mapping):
+            nested = _strip_output_cap_options(value, depth=depth + 1)
+            if not nested:
+                continue
+            cleaned[key] = nested
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _request_overhead_sha256(
+    *,
+    tools: Sequence[dict[str, Any]],
+    request_options: Mapping[str, Any],
+    hosted_tools: Sequence[dict[str, Any]] = (),
+    structured_output_instruction: str | None = None,
+) -> str:
+    digest = hashlib.sha256()
+
+    def update_frame(tag: bytes, payload: bytes) -> None:
+        digest.update(len(tag).to_bytes(8, "big"))
+        digest.update(tag)
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+
+    # Stream each already-validated component separately so we never add a
+    # wrapper nesting level or merge durable JSON budgets across tools/options.
+    digest.update(b"cayu.request_overhead.v1\x00")
+    digest.update(len(tools).to_bytes(8, "big"))
+    for tool in tools:
+        update_frame(b"tool", canonical_durable_json_bytes(tool, "context_pressure_tool"))
+    digest.update(len(hosted_tools).to_bytes(8, "big"))
+    for hosted_tool in hosted_tools:
+        update_frame(
+            b"hosted_tool",
+            canonical_durable_json_bytes(hosted_tool, "context_pressure_hosted_tool"),
+        )
+    visible_options = _strip_output_cap_options(_visible_request_options(request_options))
+    update_frame(
+        b"options",
+        canonical_durable_json_bytes(visible_options, "context_pressure_options"),
+    )
+    if structured_output_instruction is None:
+        digest.update(b"\x00")
+    else:
+        digest.update(b"\x01")
+        update_frame(b"instruction", structured_output_instruction.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _context_overhead_sha256(overhead: ContextPressureOverhead) -> str | None:
+    """Return a content-free digest of the provider-visible request overhead, or ``None``."""
+
+    if overhead.has_unrepresented_overhead:
+        return None
+    return _request_overhead_sha256(
+        tools=overhead.tools,
+        hosted_tools=overhead.hosted_tools,
+        request_options=overhead.request_options,
+        structured_output_instruction=overhead.structured_output_instruction,
+    )
+
+
+def _model_request_overhead_sha256(model_request: ModelRequest) -> str | None:
+    """Return a digest of the dispatched request's overhead, or ``None`` when unrepresented.
+
+    Dispatched ``ModelRequest`` instances fold tool-strategy structured-output
+    and targeted-gateway instructions directly into ``model_request.messages``
+    (covered by ``ContextInputCoverage``), so ``structured_output_instruction``
+    remains ``None`` here and conservatively mismatches any overhead carrying
+    an out-of-band instruction string.
+    """
+
+    if model_request.tool_discovery_projection is not None:
+        return None
+    tools = (
+        model_request.tools
+        if model_request.targeted_tool_projection is None
+        else [*model_request.tools, *model_request.targeted_tool_projection.tools]
+    )
+    hosted_tools = [tool.model_dump(mode="json") for tool in model_request.hosted_tools]
+    return _request_overhead_sha256(
+        tools=tools,
+        hosted_tools=hosted_tools,
+        request_options=model_request.options,
+    )
+
+
 class ContextUsageState(BaseModel):
     """Actual provider usage from the previous completed model request."""
 
@@ -349,6 +468,7 @@ class ContextUsageState(BaseModel):
     last_transcript_cursor: StrictInt | None = Field(default=None, ge=0)
     input_coverage: ContextInputCoverage | None = None
     last_context_overhead_input_tokens: StrictInt | None = Field(default=None, ge=0)
+    last_context_overhead_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     last_provider_name: str | None = None
     last_requested_model: str | None = None
     last_model: str | None = None
@@ -712,14 +832,7 @@ class ObservedDeltaContextEstimator:
         return descriptor_tokens + payload_tokens
 
     def _estimate_request_options(self, options: dict[str, Any]) -> int:
-        visible_options: dict[str, Any] = {}
-        for key, value in options.items():
-            if key not in _INTERNAL_REQUEST_OPTION_KEYS and value is not None:
-                visible_options[key] = value
-        structured_output = options.get("structured_output")
-        if isinstance(structured_output, dict) and structured_output.get("strategy") == "native":
-            visible_options["structured_output"] = structured_output
-        return self._estimate_json(visible_options)
+        return self._estimate_json(_visible_request_options(options))
 
     def _estimate_text(self, value: str) -> int:
         if not value:

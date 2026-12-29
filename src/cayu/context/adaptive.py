@@ -43,6 +43,7 @@ from cayu.context.base import (
     RuntimeManagedContextPolicy,
     TranscriptDigestCompactor,
     _attach_context_build_termination_diagnostics,
+    _context_overhead_sha256,
     _counted_prefix,
     _estimate_model_facing_context_pressure,
     _provider_counted_estimate,
@@ -862,16 +863,19 @@ def _input_token_upper_bound(
     )
     overhead_bytes = (
         compact_json_utf8_size(overhead.tools)
+        + (compact_json_utf8_size(overhead.hosted_tools) if overhead.hosted_tools else 0)
         + compact_json_utf8_size(overhead.request_options)
         + len((overhead.structured_output_instruction or "").encode("utf-8"))
     )
     if counted is not None:
         counted_tokens, counted_messages = counted
         tail = projected[counted_messages:]
-        current_overhead = estimator.estimate_full_request(
-            usage=usage, messages=[], overhead=overhead
-        ).estimated_request_overhead_input_tokens
-        overhead_unchanged = usage.last_context_overhead_input_tokens == current_overhead
+        current_overhead_sha256 = _context_overhead_sha256(overhead)
+        overhead_unchanged = (
+            usage.last_context_overhead_sha256 is not None
+            and current_overhead_sha256 is not None
+            and usage.last_context_overhead_sha256 == current_overhead_sha256
+        )
         return (
             counted_tokens
             + _messages_upper_bound(estimator, tail, request)

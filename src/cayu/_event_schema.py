@@ -438,6 +438,7 @@ _MODEL_CONTEXT_PRESSURE_NESTED_PATHS = frozenset(
         ("context_pressure", "estimated_structured_output_input_tokens"),
         ("context_pressure", "estimated_request_options_input_tokens"),
         ("context_pressure", "estimated_request_overhead_input_tokens"),
+        ("context_pressure", "request_overhead_sha256"),
     }
 )
 

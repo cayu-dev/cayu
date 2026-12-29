@@ -7,14 +7,18 @@ import hashlib
 import itertools
 import warnings
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.runtime.runtime_budget_support import fake_budget_limit
 from tests.runtime.runtime_provider_support import FakeProvider
 
 import cayu
 from cayu import AgentSpec, Message
 from cayu.applications import CayuApp
+from cayu.budgets.base import BudgetLimit, BudgetPolicy, BudgetReservation, InMemoryBudgetLedger
 from cayu.budgets.pricing import ModelCatalog, ModelInfo, Provenance, default_model_catalog
 from cayu.budgets.run_limits import RunLimits
 from cayu.context import (
@@ -38,30 +42,58 @@ from cayu.context.base import (
 )
 from cayu.context.base import (
     ContextBuildError,
+    ContextPressureOverhead,
     ContextUsageState,
     ObservedDeltaContextEstimator,
+    _context_overhead_sha256,
     _estimate_model_facing_context_pressure,
+    _model_request_overhead_sha256,
     context_build_termination_checkpoint_error,
     context_build_termination_compaction_telemetry,
+    context_input_coverage,
 )
 from cayu.evals.testing import ScriptedModelProvider
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.providers.anthropic import AnthropicProvider
 from cayu.providers.base import (
     InputTokenCountConfidence,
     InputTokenCountMethod,
     InputTokenCountResult,
+    ModelRequest,
     ModelStreamEvent,
+    TargetedToolProjectionRequest,
+    ToolDiscoveryProjectionRequest,
 )
+from cayu.providers.hosted import HostedTool, OpenAIWebSearch
 from cayu.providers.request_controls import ModelRequestControls
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
-from cayu.runtime._fork_cap_requests import request_input_token_upper_bound
+from cayu.runtime._fork_cap_requests import (
+    bound_reserved_output_request,
+    request_input_token_upper_bound,
+)
+from cayu.runtime._model_step_executor import (
+    _all_registered_tool_exposure,
+    _context_pressure_overhead,
+    _context_usage_state_from_model_completed_event,
+)
 from cayu.runtime._request_controls import output_token_cap
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import CompactSessionRequest, ResumeRequest, RunRequest
+from cayu.storage import SQLiteSessionStore
+from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
+from cayu.tools.discovery import ToolDiscoveryProjectionKind
+from cayu.tools.exposure import (
+    StaticToolExposurePolicy,
+    ToolExposureDecision,
+    ToolExposureMode,
+    ToolExposurePolicy,
+    ToolExposurePolicyRequest,
+)
+from cayu.tools.targeted_projection import TargetedToolProjectionKind
 
 SMALL = ModelInfo(
     provider_name="fake",
@@ -1068,3 +1100,1222 @@ def test_after_one_response_to_the_compacted_context_the_anchor_is_back():
     # (A count made while building request n is recorded as n - 1.)
     assert counted_at and min(counted_at) > 3
     assert first not in counted_at and first + 1 not in counted_at
+
+
+def _stand_in_text_tokens(text: str) -> int:
+    """Count prose words as 1 token each and dense hex strings as 1 token per 2 chars."""
+
+    if " " in text:
+        return len(text.split())
+    return (len(text) + 1) // 2
+
+
+def test_equal_estimated_size_overhead_change_triggers_count_and_compaction():
+    prose_description = "word " * 24_000
+    hex_description = "deadbeef" * 15_000
+    assert len(prose_description) == len(hex_description) == 120_000
+
+    tool_a = [
+        {
+            "name": "lookup_alpha",
+            "description": prose_description,
+            "input_schema": {"type": "object", "properties": {}},
+        }
+    ]
+    tool_b = [
+        {
+            "name": "lookup_alpha",
+            "description": hex_description,
+            "input_schema": {"type": "object", "properties": {}},
+        }
+    ]
+    overhead_a = ContextPressureOverhead(
+        tools=tool_a,
+        request_options={"step": 1, "agent_metadata": {"note": "one"}},
+    )
+    overhead_a_next_step = ContextPressureOverhead(
+        tools=tool_a,
+        request_options={"step": 2, "agent_metadata": {"note": "two"}},
+    )
+    overhead_b = ContextPressureOverhead(tools=tool_b, request_options={"step": 2})
+
+    estimator = ObservedDeltaContextEstimator()
+    est_a = estimator.estimate_full_request(
+        usage=ContextUsageState(), messages=[], overhead=overhead_a
+    ).estimated_request_overhead_input_tokens
+    est_b = estimator.estimate_full_request(
+        usage=ContextUsageState(), messages=[], overhead=overhead_b
+    ).estimated_request_overhead_input_tokens
+    assert est_a == est_b
+
+    prefix = [
+        Message.text("system", "Follow the policy."),
+        Message.text("user", words(6_000)),
+        Message.text("assistant", "ok"),
+        Message.text("user", words(6_000)),
+        Message.text("assistant", "ok"),
+        Message.text("user", words(6_000)),
+        Message.text("assistant", "ok"),
+        Message.text("user", words(6_000)),
+        Message.text("assistant", "ok"),
+        Message.text("user", words(6_000)),
+    ]
+    messages = [*prefix, Message.text("assistant", "ok"), Message.text("user", "next step")]
+    last_input_tokens = local_count(prefix) + _stand_in_text_tokens(prose_description)
+
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 100_000, "max_output_tokens": 10_000}),),
+    )
+    policy = AdaptiveCompactionContextPolicy(
+        compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+        reserved_summary_tokens=10_000,
+        model_catalog=catalog,
+    )
+
+    calls: list[int] = []
+
+    async def counter_for_a(candidate: list[Message]) -> int:
+        calls.append(len(candidate))
+        return local_count(candidate) + _stand_in_text_tokens(prose_description)
+
+    async def counter_for_b(candidate: list[Message]) -> int:
+        calls.append(len(candidate))
+        return local_count(candidate) + _stand_in_text_tokens(hex_description)
+
+    anchored_usage = ContextUsageState(
+        last_input_tokens=last_input_tokens,
+        last_transcript_cursor=len(prefix),
+        input_coverage=context_input_coverage(prefix, transcript_cursor=len(prefix)),
+        last_context_overhead_input_tokens=est_a,
+        last_context_overhead_sha256=_context_overhead_sha256(overhead_a),
+        last_provider_name="fake",
+        last_requested_model="fake-model",
+        last_model="fake-model",
+    )
+
+    # Unchanged tools with incremented step and different internal metadata stay below trigger.
+    request_a = _request(messages, provider="fake", model="fake-model", counter=counter_for_a)
+    request_a = request_a.model_copy(
+        update={"context_usage": anchored_usage, "pressure_overhead": overhead_a_next_step}
+    )
+    check_a = asyncio.run(policy.check_pressure(request_a, checkpoint=None))
+    assert check_a.source is ContextPressureSource.UPPER_BOUND_BELOW_TRIGGER
+    assert calls == []
+
+    # Changed tools of equal integer estimated size invalidate the anchor, call the counter,
+    # and compact.
+    request_b = _request(messages, provider="fake", model="fake-model", counter=counter_for_b)
+    request_b = request_b.model_copy(
+        update={"context_usage": anchored_usage, "pressure_overhead": overhead_b}
+    )
+    check_b = asyncio.run(policy.check_pressure(request_b, checkpoint=None))
+    assert check_b.source is ContextPressureSource.PROVIDER_COUNT
+    assert len(calls) == 1
+    result_b = asyncio.run(policy.build_with_checkpoint(request_b, checkpoint=None))
+    assert _completed(result_b) == 1
+
+    # Legacy or recovered usage without a stored overhead digest conservatively adds overhead bytes.
+    calls.clear()
+    legacy_usage = anchored_usage.model_copy(update={"last_context_overhead_sha256": None})
+    request_legacy = request_a.model_copy(update={"context_usage": legacy_usage})
+    check_legacy = asyncio.run(policy.check_pressure(request_legacy, checkpoint=None))
+    assert check_legacy.source is ContextPressureSource.PROVIDER_COUNT
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["request_options", "structured_output_instruction"])
+def test_equal_estimated_size_options_or_instruction_change_invalidates_anchor(kind: str):
+    prose = "word " * 24_000
+    dense = "deadbeef" * 15_000
+    if kind == "request_options":
+        overhead_a = ContextPressureOverhead(
+            request_options={
+                "step": 1,
+                "structured_output": {
+                    "strategy": "native",
+                    "name": "answer",
+                    "json_schema": {"type": "object", "description": prose},
+                },
+            }
+        )
+        overhead_b = ContextPressureOverhead(
+            request_options={
+                "step": 2,
+                "structured_output": {
+                    "strategy": "native",
+                    "name": "answer",
+                    "json_schema": {"type": "object", "description": dense},
+                },
+            }
+        )
+    else:
+        overhead_a = ContextPressureOverhead(
+            request_options={"step": 1},
+            structured_output_instruction=prose,
+        )
+        overhead_b = ContextPressureOverhead(
+            request_options={"step": 2},
+            structured_output_instruction=dense,
+        )
+
+    prefix = [Message.text("user", words(30_000))]
+    messages = [*prefix, Message.text("assistant", "ok"), Message.text("user", "next")]
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 100_000, "max_output_tokens": 10_000}),),
+    )
+    policy = AdaptiveCompactionContextPolicy(
+        compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+        reserved_summary_tokens=10_000,
+        model_catalog=catalog,
+    )
+    estimator = ObservedDeltaContextEstimator()
+    est_a = estimator.estimate_full_request(
+        usage=ContextUsageState(), messages=[], overhead=overhead_a
+    ).estimated_request_overhead_input_tokens
+    usage = ContextUsageState(
+        last_input_tokens=local_count(prefix) + 24_000,
+        last_transcript_cursor=len(prefix),
+        input_coverage=context_input_coverage(prefix, transcript_cursor=len(prefix)),
+        last_context_overhead_input_tokens=est_a,
+        last_context_overhead_sha256=_context_overhead_sha256(overhead_a),
+        last_provider_name="fake",
+        last_requested_model="fake-model",
+        last_model="fake-model",
+    )
+
+    calls: list[int] = []
+
+    async def counter(candidate: list[Message]) -> int:
+        calls.append(len(candidate))
+        return local_count(candidate) + 60_000
+
+    request_unchanged = _request(messages, provider="fake", model="fake-model", counter=counter)
+    request_unchanged = request_unchanged.model_copy(
+        update={"context_usage": usage, "pressure_overhead": overhead_a}
+    )
+    assert (
+        asyncio.run(policy.check_pressure(request_unchanged, checkpoint=None)).source
+        is ContextPressureSource.UPPER_BOUND_BELOW_TRIGGER
+    )
+    assert calls == []
+
+    request_changed = request_unchanged.model_copy(update={"pressure_overhead": overhead_b})
+    assert (
+        asyncio.run(policy.check_pressure(request_changed, checkpoint=None)).source
+        is ContextPressureSource.PROVIDER_COUNT
+    )
+    assert len(calls) == 1
+
+
+def test_model_request_overhead_sha256_handles_unrepresented_projections_and_malformed_events():
+    base_tool = {
+        "name": "lookup",
+        "description": "look up data",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+    targeted_tool = {
+        "name": "targeted",
+        "description": "targeted tool",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+    plain = ModelRequest(
+        model="fake-model",
+        messages=[Message.text("user", "hi")],
+        tools=[base_tool],
+        options={"step": 1, "temperature": 0.2},
+    )
+    assert _model_request_overhead_sha256(plain) == _context_overhead_sha256(
+        ContextPressureOverhead(tools=[base_tool], request_options={"step": 9, "temperature": 0.2})
+    )
+    with_targeted = plain.model_copy(
+        update={
+            "targeted_tool_projection": TargetedToolProjectionRequest(
+                marker_id=f"sha256:{'a' * 64}",
+                tools=(targeted_tool,),
+            )
+        }
+    )
+    assert _model_request_overhead_sha256(with_targeted) == _context_overhead_sha256(
+        ContextPressureOverhead(
+            tools=[base_tool, targeted_tool],
+            request_options={"temperature": 0.2},
+        )
+    )
+    with_hosted = plain.model_copy(update={"hosted_tools": (OpenAIWebSearch(),)})
+    hosted_digest = _model_request_overhead_sha256(with_hosted)
+    assert hosted_digest == _context_overhead_sha256(
+        ContextPressureOverhead(
+            tools=[base_tool],
+            hosted_tools=[OpenAIWebSearch().model_dump(mode="json")],
+            request_options={"temperature": 0.2},
+        )
+    )
+    assert hosted_digest != _model_request_overhead_sha256(plain)
+    with_hosted_high = plain.model_copy(
+        update={"hosted_tools": (OpenAIWebSearch(search_context_size="high"),)}
+    )
+    assert _model_request_overhead_sha256(with_hosted_high) != hosted_digest
+    with_discovery = plain.model_copy(
+        update={"tool_discovery_projection": ToolDiscoveryProjectionRequest(loaded_tools=())}
+    )
+    assert _model_request_overhead_sha256(with_discovery) is None
+
+    malformed = Event(
+        type=EventType.MODEL_COMPLETED,
+        session_id="sess_malformed",
+        payload={
+            "provider_name": "fake",
+            "requested_model": "fake-model",
+            "model": "fake-model",
+            "usage_metrics": {
+                "provider_name": "fake",
+                "requested_model": "fake-model",
+                "model": "fake-model",
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": 110,
+            },
+            "context_pressure": {
+                "estimated_request_overhead_input_tokens": 50,
+                "request_overhead_sha256": "NOT-A-VALID-DIGEST",
+            },
+        },
+    )
+    usage = _context_usage_state_from_model_completed_event(malformed)
+    assert usage.last_context_overhead_input_tokens == 50
+    assert usage.last_context_overhead_sha256 is None
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite_reopen"])
+def test_equal_size_tool_swap_end_to_end_triggers_count_and_compaction(tmp_path, backend):
+    prose_description = "word " * 24_000
+    hex_description = "deadbeef" * 15_000
+    assert len(prose_description) == len(hex_description) == 120_000
+
+    class PortableGrowingSummaryCompactor(GrowingSummaryCompactor):
+        @property
+        def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+            return ExecutionProfileBehaviorIdentity(
+                name="tests.adaptive.growing_summary_compactor",
+                behavior_version="1",
+                implementation_version="1",
+            )
+
+    class SchemaTool(Tool):
+        def __init__(self, name: str, description: str) -> None:
+            self._spec = ToolSpec(
+                name=name,
+                description=description,
+                input_schema={"type": "object", "properties": {}},
+                max_terminal_payload_bytes=1024,
+                execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                    name=f"tests.adaptive.{name}",
+                    behavior_version="1",
+                    implementation_version="1",
+                ),
+            )
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:
+            del ctx, args
+            return ToolResult(content="ok")
+
+    class SwappingExposurePolicy(ToolExposurePolicy):
+        @property
+        def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+            return ExecutionProfileBehaviorIdentity(
+                name="tests.adaptive.swapping_exposure",
+                behavior_version="1",
+                implementation_version="1",
+            )
+
+        def select(self, request: ToolExposurePolicyRequest) -> ToolExposureDecision:
+            # Expose tool_alpha on the initial turn, then swap to equal-sized tool_bravo.
+            name = "tool_alpha" if request.transcript_cursor <= 9 else "tool_bravo"
+            return ToolExposureDecision(profile_id=name, tool_names=(name,))
+
+    class DensityCountingProvider(ScriptedModelProvider):
+        @property
+        def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+            return ExecutionProfileBehaviorIdentity(
+                name="tests.adaptive.density_counting_provider",
+                behavior_version="1",
+                implementation_version="1",
+            )
+
+        def __init__(self) -> None:
+            super().__init__(response_factory=self.respond, name="fake")
+            self.count_calls: list[int] = []
+
+        def _tokens_for(self, request) -> int:
+            tool_tokens = sum(
+                _stand_in_text_tokens(str(tool.get("description", ""))) for tool in request.tools
+            )
+            return local_count(request.messages) + tool_tokens
+
+        def respond(self, request):
+            usage = {"input_tokens": self._tokens_for(request), "output_tokens": 1}
+            return [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed({"usage": usage})]
+
+        async def count_input_tokens(self, request):
+            self.count_calls.append(len(self.requests))
+            return InputTokenCountResult(
+                input_tokens=self._tokens_for(request),
+                method=InputTokenCountMethod.OFFICIAL,
+                confidence=InputTokenCountConfidence.HIGH,
+            )
+
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 100_000, "max_output_tokens": 10_000}),),
+    )
+
+    async def exercise():
+        db_path = tmp_path / "sessions.sqlite"
+        store = InMemorySessionStore() if backend == "memory" else SQLiteSessionStore(db_path)
+        provider = DensityCountingProvider()
+
+        def build_app(selected_store) -> CayuApp:
+            app = CayuApp(session_store=selected_store, enable_logging=False)
+            app.register_provider(provider, default=True)
+            app.register_agent(
+                AgentSpec(name="assistant", model="fake-model"),
+                tools=[
+                    SchemaTool("tool_alpha", prose_description),
+                    SchemaTool("tool_bravo", hex_description),
+                ],
+                tool_exposure_policy=SwappingExposurePolicy(),
+                context_policy=AdaptiveCompactionContextPolicy(
+                    compactor=PortableGrowingSummaryCompactor(limit=2_000, growth=1_000),
+                    reserved_summary_tokens=10_000,
+                    model_catalog=catalog,
+                ),
+            )
+            return app
+
+        app = build_app(store)
+        try:
+            first_events = [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id="sess_swap",
+                        messages=[
+                            Message.text("user", words(6_000)),
+                            Message.text("assistant", "ok"),
+                            Message.text("user", words(6_000)),
+                            Message.text("assistant", "ok"),
+                            Message.text("user", words(6_000)),
+                            Message.text("assistant", "ok"),
+                            Message.text("user", words(6_000)),
+                            Message.text("assistant", "ok"),
+                            Message.text("user", words(6_000)),
+                        ],
+                    )
+                )
+            ]
+            first_completed = next(e for e in first_events if e.type is EventType.MODEL_COMPLETED)
+            assert len(first_completed.payload["context_pressure"]["request_overhead_sha256"]) == 64
+            if backend == "sqlite_reopen" and isinstance(store, SQLiteSessionStore):
+                await store.close()
+                store = SQLiteSessionStore(db_path)
+                app = build_app(store)
+            second_events = [
+                event
+                async for event in app.resume(
+                    ResumeRequest(
+                        session_id="sess_swap",
+                        messages=[Message.text("user", "follow up")],
+                    )
+                )
+            ]
+            return first_events, second_events, provider
+        finally:
+            await app.aclose()
+
+    first_events, second_events, provider = asyncio.run(exercise())
+    assert not any(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in first_events)
+    assert any(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in second_events)
+    assert provider.requests[0].tools[0]["name"] == "tool_alpha"
+    assert provider.requests[1].tools[0]["name"] == "tool_bravo"
+    assert any(step >= 1 for step in provider.count_calls)
+
+
+def test_unchanged_large_tools_without_counter_do_not_compact_in_a_loop():
+    prose_description = "word " * 12_000
+
+    class LargeTool(Tool):
+        def __init__(self) -> None:
+            self._spec = ToolSpec(
+                name="large_lookup",
+                description=prose_description,
+                input_schema={"type": "object", "properties": {}},
+                max_terminal_payload_bytes=1024,
+            )
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:
+            del ctx, args
+            return ToolResult(content="ok")
+
+    class NonCountingProvider(ScriptedModelProvider):
+        def __init__(self) -> None:
+            super().__init__(response_factory=self.respond, name="fake")
+
+        def respond(self, request):
+            usage = {
+                "input_tokens": local_count(request.messages) + 12_000,
+                "output_tokens": 1,
+            }
+            return [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed({"usage": usage})]
+
+    # Trigger is 85,000 - 5,000 - 5,000 = 75,000.
+    # Tool bytes are ~60,000, while true tool tokens are 12,000.
+    # Turn 0 (unanchored): ~5,000 message bytes + ~60,000 tool bytes = ~65,000 < 75,000.
+    # Turns 1..3 (anchored on ~13,000..15,000 input tokens): unchanged tools add 0 bytes
+    # rather than double-counting ~60,000 bytes (which would exceed 75,000 on every turn).
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 85_000, "max_output_tokens": 5_000}),),
+    )
+
+    async def exercise():
+        provider = NonCountingProvider()
+        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(
+                name="assistant",
+                model="fake-model",
+                metadata={"role": "helper"},
+            ),
+            tools=[LargeTool()],
+            context_policy=AdaptiveCompactionContextPolicy(
+                compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+                reserved_summary_tokens=5_000,
+                model_catalog=catalog,
+            ),
+        )
+        compactions = 0
+        try:
+            for turn in range(4):
+                run = (
+                    app.run(
+                        RunRequest(
+                            agent_name="assistant",
+                            session_id="sess_no_loop",
+                            messages=[Message.text("user", words(1_000))],
+                        )
+                    )
+                    if turn == 0
+                    else app.resume(
+                        ResumeRequest(
+                            session_id="sess_no_loop",
+                            messages=[Message.text("user", words(500))],
+                        )
+                    )
+                )
+                events = [event async for event in run]
+                compactions += sum(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in events)
+        finally:
+            await app.aclose()
+        return compactions
+
+    assert asyncio.run(exercise()) == 0
+
+
+def test_stable_catalogue_unchanged_exposure_does_not_loop_and_exposure_change_invalidates():
+    prose_description = "word " * 6_000
+
+    class CatalogueTool(Tool):
+        def __init__(self, name: str) -> None:
+            self._spec = ToolSpec(
+                name=name,
+                description=prose_description,
+                input_schema={"type": "object", "properties": {}},
+                max_terminal_payload_bytes=1024,
+            )
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:
+            del ctx, args
+            return ToolResult(content="ok")
+
+    class NonCountingProvider(ScriptedModelProvider):
+        def __init__(self) -> None:
+            super().__init__(response_factory=self.respond, name="fake")
+
+        def respond(self, request):
+            usage = {
+                "input_tokens": local_count(request.messages) + 12_000,
+                "output_tokens": 1,
+            }
+            return [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed({"usage": usage})]
+
+    class CountingProvider(ScriptedModelProvider):
+        def __init__(self) -> None:
+            super().__init__(response_factory=self.respond, name="fake")
+            self.count_calls: list[int] = []
+
+        def respond(self, request):
+            usage = {
+                "input_tokens": local_count(request.messages) + 12_000,
+                "output_tokens": 1,
+            }
+            return [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed({"usage": usage})]
+
+        async def count_input_tokens(self, request):
+            self.count_calls.append(len(self.requests))
+            return InputTokenCountResult(
+                input_tokens=local_count(request.messages) + 12_000,
+                method=InputTokenCountMethod.OFFICIAL,
+                confidence=InputTokenCountConfidence.HIGH,
+            )
+
+    class SwitchingCatalogueExposurePolicy(ToolExposurePolicy):
+        def select(self, request: ToolExposurePolicyRequest) -> ToolExposureDecision:
+            selected = ("tool_alpha",) if request.transcript_cursor <= 1 else ("tool_bravo",)
+            return ToolExposureDecision(profile_id=selected[0], tool_names=selected)
+
+    # Trigger = 85,000 - 5,000 - 5,000 = 75,000; full catalogue bytes are ~60,000.
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 85_000, "max_output_tokens": 5_000}),),
+    )
+
+    async def run_unchanged() -> int:
+        provider = NonCountingProvider()
+        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[CatalogueTool("tool_alpha"), CatalogueTool("tool_bravo")],
+            tool_exposure_policy=StaticToolExposurePolicy(
+                profile_id="alpha-only", tools=("tool_alpha",)
+            ),
+            tool_exposure_mode=ToolExposureMode.STABLE_CATALOGUE,
+            context_policy=AdaptiveCompactionContextPolicy(
+                compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+                reserved_summary_tokens=5_000,
+                model_catalog=catalog,
+            ),
+        )
+        compactions = 0
+        try:
+            for turn in range(4):
+                run = (
+                    app.run(
+                        RunRequest(
+                            agent_name="assistant",
+                            session_id="sess_stable_unchanged",
+                            messages=[Message.text("user", words(1_000))],
+                        )
+                    )
+                    if turn == 0
+                    else app.resume(
+                        ResumeRequest(
+                            session_id="sess_stable_unchanged",
+                            messages=[Message.text("user", words(500))],
+                        )
+                    )
+                )
+                events = [event async for event in run]
+                compactions += sum(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in events)
+        finally:
+            await app.aclose()
+        return compactions
+
+    assert asyncio.run(run_unchanged()) == 0
+
+    async def run_exposure_change() -> list[int]:
+        provider = CountingProvider()
+        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[CatalogueTool("tool_alpha"), CatalogueTool("tool_bravo")],
+            tool_exposure_policy=SwitchingCatalogueExposurePolicy(),
+            tool_exposure_mode=ToolExposureMode.STABLE_CATALOGUE,
+            context_policy=AdaptiveCompactionContextPolicy(
+                compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+                reserved_summary_tokens=5_000,
+                model_catalog=catalog,
+            ),
+        )
+        try:
+            _ = [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id="sess_stable_changed",
+                        messages=[Message.text("user", words(5_000))],
+                    )
+                )
+            ]
+            # Turn 2 has a small tail (~500 bytes), anchored at ~17,000 tokens.
+            # Changing callable_tool_names invalidates the digest, adding ~60,000
+            # overhead bytes (~77,500 >= 75,000) and triggering count_input_tokens.
+            _ = [
+                event
+                async for event in app.resume(
+                    ResumeRequest(
+                        session_id="sess_stable_changed",
+                        messages=[Message.text("user", "switch tools")],
+                    )
+                )
+            ]
+            return provider.count_calls
+        finally:
+            await app.aclose()
+
+    count_calls = asyncio.run(run_exposure_change())
+    assert 1 in count_calls
+
+
+def test_openai_additional_tools_projection_matches_overhead_digest():
+    class SimpleTool(Tool):
+        def __init__(self, name: str) -> None:
+            self._spec = ToolSpec(
+                name=name,
+                description="simple helper",
+                input_schema={"type": "object", "properties": {}},
+                max_terminal_payload_bytes=1024,
+            )
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:
+            del ctx, args
+            return ToolResult(content="ok")
+
+    targeted_tool = {
+        "name": "targeted_lookup",
+        "description": "projected tool",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+    targeted_projection = TargetedToolProjectionRequest(
+        marker_id=f"sha256:{'b' * 64}",
+        tools=(targeted_tool,),
+    )
+
+    async def exercise() -> tuple[str | None, str | None]:
+        store = InMemorySessionStore()
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(ScriptedModelProvider([], name="fake"), default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[SimpleTool("helper")],
+        )
+        try:
+            session = await store.create(
+                RunRequest(agent_name="assistant", messages=[]),
+                identity=SessionIdentity(provider_name="fake", model="fake-model"),
+            )
+            registered_agent = app._agents["assistant"]
+            registered_provider = app._get_registered_provider("fake")
+            tool_exposure = _all_registered_tool_exposure(registered_agent)
+            overhead = _context_pressure_overhead(
+                registered_provider=registered_provider,
+                registered_agent=registered_agent,
+                registered_environment=None,
+                structured_output=None,
+                thinking=None,
+                step=1,
+                tool_exposure=tool_exposure,
+                targeted_tool_projection_kind=TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS,
+                targeted_tool_native=targeted_projection,
+            )
+            model_request = await app._model_step_executor.build_request(
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=None,
+                context_messages=[Message.text("user", "hello")],
+                structured_output=None,
+                thinking=None,
+                step=1,
+                tool_exposure=tool_exposure,
+                targeted_tool_projection_kind=TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS,
+                targeted_tool_native=targeted_projection,
+            )
+            return _context_overhead_sha256(overhead), _model_request_overhead_sha256(model_request)
+        finally:
+            await app.aclose()
+
+    overhead_digest, request_digest = asyncio.run(exercise())
+    assert overhead_digest is not None
+    assert overhead_digest == request_digest
+
+
+def test_request_overhead_sha256_accepts_depth_64_tools_and_options():
+    # Build a valid depth-64 nested object for both options and tools.
+    # For options, the outer options dict is depth 1, so 63 nested dicts inside it hit depth 64.
+    deep_option_value: Any = "leaf"
+    for _ in range(62):
+        deep_option_value = {"nested": deep_option_value}
+    deep_options = {"provider_ext": deep_option_value}
+
+    # For tools, the outer list is depth 1 and each tool dict is depth 2, so 61 nested dicts
+    # inside input_schema hit depth 64 when validating ModelRequest.tools.
+    deep_schema_value: Any = "leaf"
+    for _ in range(60):
+        deep_schema_value = {"nested": deep_schema_value}
+    deep_tools = [
+        {
+            "name": "deep_tool",
+            "description": "deep schema",
+            "input_schema": deep_schema_value,
+        }
+    ]
+
+    overhead = ContextPressureOverhead(tools=deep_tools, request_options=deep_options)
+    model_request = ModelRequest(
+        model="fake-model",
+        messages=[Message.text("user", "hi")],
+        tools=deep_tools,
+        options=deep_options,
+    )
+    overhead_digest = _context_overhead_sha256(overhead)
+    request_digest = _model_request_overhead_sha256(model_request)
+    assert overhead_digest is not None
+    assert len(overhead_digest) == 64
+    assert overhead_digest == request_digest
+
+
+def test_adding_unrepresented_overhead_after_anchored_turn_invalidates_anchor():
+    prose_description = "word " * 24_000
+    tool_a = [
+        {
+            "name": "lookup_alpha",
+            "description": prose_description,
+            "input_schema": {"type": "object", "properties": {}},
+        }
+    ]
+    overhead_plain = ContextPressureOverhead(tools=tool_a, request_options={"step": 1})
+    overhead_unrepresented = ContextPressureOverhead(
+        tools=tool_a,
+        request_options={"step": 2},
+        has_unrepresented_overhead=True,
+    )
+    assert _context_overhead_sha256(overhead_unrepresented) is None
+
+    prefix = [Message.text("user", words(30_000))]
+    messages = [*prefix, Message.text("assistant", "ok"), Message.text("user", "next")]
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 100_000, "max_output_tokens": 10_000}),),
+    )
+    policy = AdaptiveCompactionContextPolicy(
+        compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+        reserved_summary_tokens=10_000,
+        model_catalog=catalog,
+    )
+    usage = ContextUsageState(
+        last_input_tokens=local_count(prefix) + 24_000,
+        last_transcript_cursor=len(prefix),
+        input_coverage=context_input_coverage(prefix, transcript_cursor=len(prefix)),
+        last_context_overhead_sha256=_context_overhead_sha256(overhead_plain),
+        last_provider_name="fake",
+        last_requested_model="fake-model",
+        last_model="fake-model",
+    )
+    calls: list[int] = []
+
+    async def counter(candidate: list[Message]) -> int:
+        calls.append(len(candidate))
+        return local_count(candidate) + 24_000
+
+    request = _request(messages, provider="fake", model="fake-model", counter=counter)
+    request = request.model_copy(
+        update={"context_usage": usage, "pressure_overhead": overhead_unrepresented}
+    )
+    check = asyncio.run(policy.check_pressure(request, checkpoint=None))
+    assert check.source is ContextPressureSource.PROVIDER_COUNT
+    assert len(calls) == 1
+
+    # Verify _context_pressure_overhead hashes hosted tools directly and marks
+    # tool discovery as unrepresented.
+    app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+    app.register_provider(ScriptedModelProvider([], name="fake"), default=True)
+    app.register_agent(
+        AgentSpec(name="hosted_agent", model="fake-model"),
+        hosted_tools=(OpenAIWebSearch(),),
+    )
+    app.register_agent(AgentSpec(name="plain_agent", model="fake-model"))
+    registered_provider = app._get_registered_provider("fake")
+    hosted_agent = app._agents["hosted_agent"]
+    plain_agent = app._agents["plain_agent"]
+    hosted_exposure = _all_registered_tool_exposure(hosted_agent)
+    plain_exposure = _all_registered_tool_exposure(plain_agent)
+    hosted_overhead = _context_pressure_overhead(
+        registered_provider=registered_provider,
+        registered_agent=hosted_agent,
+        registered_environment=None,
+        structured_output=None,
+        thinking=None,
+        step=1,
+        tool_exposure=hosted_exposure,
+    )
+    plain_overhead = _context_pressure_overhead(
+        registered_provider=registered_provider,
+        registered_agent=plain_agent,
+        registered_environment=None,
+        structured_output=None,
+        thinking=None,
+        step=1,
+        tool_exposure=plain_exposure,
+    )
+    discovery_overhead = _context_pressure_overhead(
+        registered_provider=registered_provider,
+        registered_agent=plain_agent,
+        registered_environment=None,
+        structured_output=None,
+        thinking=None,
+        step=1,
+        tool_exposure=plain_exposure,
+        tool_discovery_projection_kind=ToolDiscoveryProjectionKind.OPENAI_TOOL_SEARCH_HOSTED,
+    )
+    assert hosted_overhead.has_unrepresented_overhead is False
+    assert hosted_overhead.hosted_tools == [OpenAIWebSearch().model_dump(mode="json")]
+    hosted_digest = _context_overhead_sha256(hosted_overhead)
+    assert hosted_digest is not None
+    assert hosted_digest != _context_overhead_sha256(plain_overhead)
+    assert hosted_digest == _model_request_overhead_sha256(
+        ModelRequest(
+            model="fake-model",
+            messages=[Message.text("user", "hi")],
+            hosted_tools=(OpenAIWebSearch(),),
+        )
+    )
+    assert discovery_overhead.has_unrepresented_overhead is True
+    assert _context_overhead_sha256(discovery_overhead) is None
+
+
+def test_unchanged_hosted_tools_do_not_loop_and_hosted_tool_changes_invalidate_anchor():
+    prose_description = "word " * 12_000
+
+    class LargeTool(Tool):
+        def __init__(self) -> None:
+            self._spec = ToolSpec(
+                name="large_lookup",
+                description=prose_description,
+                input_schema={"type": "object", "properties": {}},
+                max_terminal_payload_bytes=1024,
+            )
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:
+            del ctx, args
+            return ToolResult(content="ok")
+
+    class NonCountingHostedProvider(ScriptedModelProvider):
+        def __init__(self) -> None:
+            super().__init__(response_factory=self.respond, name="fake")
+
+        def preflight_hosted_tools(
+            self,
+            *,
+            model: str,
+            hosted_tools: tuple[HostedTool, ...],
+            options: dict[str, Any],
+        ) -> None:
+            del model, hosted_tools, options
+
+        def respond(self, request):
+            usage = {
+                "input_tokens": local_count(request.messages) + 12_000,
+                "output_tokens": 1,
+            }
+            return [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed({"usage": usage})]
+
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 85_000, "max_output_tokens": 5_000}),),
+    )
+
+    # (a) Unchanged hosted tools with a large ordinary tool catalogue on a non-counting
+    # provider must keep their anchor and produce 0 compactions across follow-up turns.
+    async def run_unchanged_hosted() -> int:
+        provider = NonCountingHostedProvider()
+        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[LargeTool()],
+            hosted_tools=(OpenAIWebSearch(),),
+            context_policy=AdaptiveCompactionContextPolicy(
+                compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+                reserved_summary_tokens=5_000,
+                model_catalog=catalog,
+            ),
+        )
+        compactions = 0
+        try:
+            for turn in range(4):
+                run = (
+                    app.run(
+                        RunRequest(
+                            agent_name="assistant",
+                            session_id="sess_hosted_no_loop",
+                            messages=[Message.text("user", words(1_000))],
+                        )
+                    )
+                    if turn == 0
+                    else app.resume(
+                        ResumeRequest(
+                            session_id="sess_hosted_no_loop",
+                            messages=[Message.text("user", words(500))],
+                        )
+                    )
+                )
+                events = [event async for event in run]
+                compactions += sum(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in events)
+        finally:
+            await app.aclose()
+        return compactions
+
+    assert asyncio.run(run_unchanged_hosted()) == 0
+
+    # (b) Adding, removing, or modifying hosted tools invalidates the anchor and triggers a count.
+    tool_a = [
+        {
+            "name": "lookup_alpha",
+            "description": "word " * 24_000,
+            "input_schema": {"type": "object", "properties": {}},
+        }
+    ]
+    hosted_low = [OpenAIWebSearch(search_context_size="low").model_dump(mode="json")]
+    hosted_high = [OpenAIWebSearch(search_context_size="high").model_dump(mode="json")]
+    overhead_none = ContextPressureOverhead(tools=tool_a, request_options={"step": 1})
+    overhead_low = ContextPressureOverhead(
+        tools=tool_a, hosted_tools=hosted_low, request_options={"step": 2}
+    )
+    overhead_high = ContextPressureOverhead(
+        tools=tool_a, hosted_tools=hosted_high, request_options={"step": 3}
+    )
+
+    prefix = [Message.text("user", words(30_000))]
+    messages = [*prefix, Message.text("assistant", "ok"), Message.text("user", "next")]
+    check_catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 100_000, "max_output_tokens": 10_000}),),
+    )
+    policy = AdaptiveCompactionContextPolicy(
+        compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+        reserved_summary_tokens=10_000,
+        model_catalog=check_catalog,
+    )
+
+    for previous_overhead, next_overhead, expect_match in (
+        (overhead_low, overhead_low, True),
+        (overhead_none, overhead_low, False),
+        (overhead_low, overhead_none, False),
+        (overhead_low, overhead_high, False),
+    ):
+        calls: list[int] = []
+
+        async def counter(candidate: list[Message], *, _calls=calls) -> int:
+            _calls.append(len(candidate))
+            return local_count(candidate) + 24_000
+
+        usage = ContextUsageState(
+            last_input_tokens=local_count(prefix) + 24_000,
+            last_transcript_cursor=len(prefix),
+            input_coverage=context_input_coverage(prefix, transcript_cursor=len(prefix)),
+            last_context_overhead_sha256=_context_overhead_sha256(previous_overhead),
+            last_provider_name="fake",
+            last_requested_model="fake-model",
+            last_model="fake-model",
+        )
+        request = _request(messages, provider="fake", model="fake-model", counter=counter)
+        request = request.model_copy(
+            update={"context_usage": usage, "pressure_overhead": next_overhead}
+        )
+        check = asyncio.run(policy.check_pressure(request, checkpoint=None))
+        if expect_match:
+            assert check.source is ContextPressureSource.UPPER_BOUND_BELOW_TRIGGER
+            assert calls == []
+        else:
+            assert check.source is ContextPressureSource.PROVIDER_COUNT
+            assert len(calls) == 1
+
+
+@pytest.mark.parametrize("provider_options", [{}, {"fake": {}}], ids=["empty", "empty_provider"])
+def test_budget_reservation_output_cap_clamping_keeps_anchored_overhead_digest(
+    provider_options: dict[str, Any],
+):
+    # Unit check: clamping output-token caps on any provider path — including explicitly empty
+    # provider option containers — keeps the input overhead digest stable.
+    base_tool = {
+        "name": "large_lookup",
+        "description": "word " * 12_000,
+        "input_schema": {"type": "object", "properties": {}},
+    }
+    pre_clamp_overhead = ContextPressureOverhead(
+        tools=[base_tool],
+        request_options={"step": 1, "temperature": 0.2},
+    )
+    pre_clamp_empty_openai = ContextPressureOverhead(
+        tools=[base_tool],
+        request_options={"step": 1, "temperature": 0.2, "openai": {}},
+    )
+    pre_clamp_empty_bedrock = ContextPressureOverhead(
+        tools=[base_tool],
+        request_options={"step": 1, "temperature": 0.2, "bedrock": {"inferenceConfig": {}}},
+    )
+    pre_clamp_request = ModelRequest(
+        model="fake-model",
+        messages=[Message.text("user", "hello")],
+        tools=[base_tool],
+        options={"step": 1, "temperature": 0.2},
+    )
+    clamped = bound_reserved_output_request(
+        pre_clamp_request, ScriptedModelProvider([], name="fake"), 500
+    )
+    assert clamped.options["fake"]["max_output_tokens"] == 500
+    expected_digest = _context_overhead_sha256(pre_clamp_overhead)
+    assert _model_request_overhead_sha256(clamped) == expected_digest
+    assert _context_overhead_sha256(pre_clamp_empty_openai) == expected_digest
+    assert _context_overhead_sha256(pre_clamp_empty_bedrock) == expected_digest
+
+    # Bedrock 3-level nested path and OpenAI clamped path normalize identically to empty containers.
+    openai_clamped = pre_clamp_request.model_copy(
+        update={
+            "options": {
+                "step": 2,
+                "temperature": 0.2,
+                "openai": {"max_output_tokens": 1_000},
+            }
+        }
+    )
+    bedrock_clamped = pre_clamp_request.model_copy(
+        update={
+            "options": {
+                "step": 2,
+                "temperature": 0.2,
+                "bedrock": {"inferenceConfig": {"maxTokens": 500}},
+            }
+        }
+    )
+    assert _model_request_overhead_sha256(openai_clamped) == expected_digest
+    assert _model_request_overhead_sha256(bedrock_clamped) == expected_digest
+
+    # End-to-end: a budget reservation clamping max_output_tokens on a non-counting provider
+    # must not cause perpetual digest mismatch or compaction loops on unchanged tools.
+    prose_description = "word " * 12_000
+
+    class LargeTool(Tool):
+        def __init__(self) -> None:
+            self._spec = ToolSpec(
+                name="large_lookup",
+                description=prose_description,
+                input_schema={"type": "object", "properties": {}},
+                max_terminal_payload_bytes=1024,
+            )
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:
+            del ctx, args
+            return ToolResult(content="ok")
+
+    class NonCountingCappedProvider(ScriptedModelProvider):
+        def __init__(self) -> None:
+            super().__init__(response_factory=self.respond, name="fake")
+
+        def respond(self, request):
+            usage = {
+                "input_tokens": local_count(request.messages) + 12_000,
+                "output_tokens": 1,
+            }
+            return [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed({"usage": usage})]
+
+    catalog = ModelCatalog(
+        catalog_version="test",
+        generated_at="2026-01-01",
+        models=(SMALL.model_copy(update={"context_window": 85_000, "max_output_tokens": 5_000}),),
+    )
+    budget_limit = BudgetLimit(
+        scope="app",
+        max_estimated_cost=Decimal("100"),
+        pricing=fake_budget_limit("10").pricing,
+        reservation=BudgetReservation(max_input_tokens=50_000, max_output_tokens=1_000),
+    )
+
+    async def exercise() -> tuple[int, list[dict[str, Any]]]:
+        provider = NonCountingCappedProvider()
+        app = CayuApp(
+            session_store=InMemorySessionStore(),
+            budget_policy=BudgetPolicy(limits=(budget_limit,)),
+            budget_ledger=InMemoryBudgetLedger(),
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(
+                name="assistant",
+                model="fake-model",
+                provider_options=provider_options,
+            ),
+            tools=[LargeTool()],
+            context_policy=AdaptiveCompactionContextPolicy(
+                compactor=GrowingSummaryCompactor(limit=2_000, growth=1_000),
+                reserved_summary_tokens=5_000,
+                model_catalog=catalog,
+            ),
+        )
+        compactions = 0
+        try:
+            for turn in range(4):
+                run = (
+                    app.run(
+                        RunRequest(
+                            agent_name="assistant",
+                            session_id="sess_clamped_no_loop",
+                            messages=[Message.text("user", words(1_000))],
+                        )
+                    )
+                    if turn == 0
+                    else app.resume(
+                        ResumeRequest(
+                            session_id="sess_clamped_no_loop",
+                            messages=[Message.text("user", words(500))],
+                        )
+                    )
+                )
+                events = [event async for event in run]
+                compactions += sum(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in events)
+            return compactions, [request.options for request in provider.requests]
+        finally:
+            await app.aclose()
+
+    compactions, seen_options = asyncio.run(exercise())
+    assert compactions == 0
+    assert all(opts.get("fake", {}).get("max_output_tokens") == 1_000 for opts in seen_options)
