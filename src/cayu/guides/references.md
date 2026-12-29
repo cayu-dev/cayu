@@ -19,6 +19,9 @@ For a tool wrapping an application-owned service, use
 `cayu guide durable-service-tools` for stable component identities and explicit
 knowledge injection or environment binding across process reconstruction.
 
+For reading public web pages, see `cayu guide references#public-pages` before
+writing a fetch tool or an HTTP client of your own.
+
 `ToolSpec` is the registered declaration:
 
 - `name`: required durable tool identity.
@@ -110,6 +113,37 @@ It does not prove schema validation, policy authorization, runtime resource
 admission, event emission, or model behavior. For a fresh starter run
 `cayu generate tool NAME --agent AGENT --effect EFFECT` to create a schema,
 runtime test, eval, and tracer-bullet check loop through Cayu.
+
+## public-pages
+
+Choose the Cayu part for reading public web pages by who reads:
+
+- **A model reads:** register `WebFetchTool()` from `cayu.tools` instead of
+  writing a fetch tool. It enforces public-address admission on every redirect
+  hop, bounds response size and time, returns plain text marked untrusted, and
+  pairs with `TaintAwareToolPolicy`; see
+  `cayu guide tool-effects#fetch-public-pages-with-webfetchtool`.
+- **Your own code reads** (a scheduled scan, a package index, a changelog): keep
+  your client and parsers, and build it with `PublicHttpTransport` from
+  `cayu.egress`:
+
+```python
+import httpx
+
+from cayu.egress import PublicHttpTransport
+
+
+async def read_page(url: str) -> httpx.Response:
+    async with httpx.AsyncClient(transport=PublicHttpTransport()) as client:
+        return await client.get(url)
+```
+
+Opening each connection resolves the host once, refuses any non-public address
+with `EgressDestinationDeniedError` (including on redirects), and connects only
+to the addresses it checked. `PublicHttpTransport` decides addresses only; it
+leaves timeouts, response size, and the number of redirects to the application.
+See `cayu guide docs/web-fetch#an-applications-own-requests` for bounded
+streaming across redirects.
 
 ## approvals
 

@@ -706,6 +706,33 @@ def test_domain_tool_reference_documents_the_public_authoring_interface(capsys) 
     exec(example.group(1), {})
 
 
+def test_public_pages_reference_example_refuses_loopback_without_network(capsys) -> None:
+    from cayu.egress import EgressDestinationDeniedError
+
+    assert main(["guide", "references#domain-tool"]) == 0
+    assert "cayu guide references#public-pages" in capsys.readouterr().out
+
+    assert main(["guide", "tool-effects#fetch-public-pages-with-webfetchtool"]) == 0
+    tool_effects = " ".join(capsys.readouterr().out.split())
+    assert "When your own code fetches" in tool_effects
+    assert "cayu guide references#public-pages" in tool_effects
+
+    assert main(["guide", "references#public-pages"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## public-pages")
+    normalized = " ".join(section.split())
+    assert "`WebFetchTool()`" in section
+    assert "`PublicHttpTransport`" in section
+    assert "timeouts, response size, and the number of redirects" in normalized
+
+    example = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert example is not None
+    namespace: dict[str, Any] = {}
+    exec(compile(example.group(1), "references#public-pages", "exec"), namespace)
+    with pytest.raises(EgressDestinationDeniedError):
+        asyncio.run(namespace["read_page"]("https://127.0.0.1/"))
+
+
 def test_every_cayu_map_row_routes_to_a_package_shipped_local_guide(capsys) -> None:
     assert main(["guide", "authoring#cayu-map"]) == 0
     authoring = capsys.readouterr().out

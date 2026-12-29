@@ -688,11 +688,12 @@ or a hosted adapter; see
 Do not write a second fetch tool beside it; one without admission lets a model
 read the deployment's own network.
 
-When your own code has to fetch URLs it didn't choose and `WebFetchTool` returns
-too little (a site audit that records every hop's status, headers, type and body),
-give your HTTPX client `cayu.egress.PublicHttpTransport`. It makes the same address
-check part of opening each connection and leaves statuses, types and bodies to you;
-see `cayu guide docs/web-fetch#an-applications-own-requests`.
+When your own code fetches public pages (a scheduled scan, a package index, or a
+site audit that records every hop's status, headers, type and body), give your
+HTTPX client `cayu.egress.PublicHttpTransport`. It makes the same address check
+part of opening each connection and leaves statuses, types and bodies to you;
+see `cayu guide references#public-pages` and
+`cayu guide docs/web-fetch#an-applications-own-requests`.
 
 ## Keep a tool's result inside its bound
 

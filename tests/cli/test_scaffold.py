@@ -3464,6 +3464,7 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
     for module_name, name in (
         ("cayu.tools", "WebFetchTool"),
         ("cayu.tools", "WebFetchHttpTransport"),
+        ("cayu.egress", "PublicHttpTransport"),
         ("cayu.tools", "terminal_payload_limit"),
         ("cayu.connectors.github", "comment_once"),
         ("cayu.connectors.github", "file_issue_once"),
@@ -3504,6 +3505,12 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
     for reference in sorted(set(re.findall(r"`cayu guide ([a-z0-9-]+(?:#[a-z0-9-]+)?)`", table))):
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()
+
+    [web_page_row] = [
+        line for line in table.splitlines() if line.startswith("| Reading a web page |")
+    ]
+    assert "`cayu.tools.WebFetchTool`" in web_page_row
+    assert "`cayu.egress.PublicHttpTransport`" in web_page_row
 
 
 def _fake_cayu_checkout(root: Path, *, version: str = "9.9.0") -> Path:
