@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from base64 import urlsafe_b64encode
 from hashlib import sha256
+from importlib import metadata
+from pathlib import Path
 
 import pytest
 
@@ -99,33 +101,19 @@ def test_missing_build_provenance_is_unavailable_not_a_wildcard() -> None:
 
 
 def test_wheel_record_projection_covers_code_and_distribution_metadata() -> None:
-    class WheelHash:
-        mode = "sha256"
-
-        def __init__(self, value: str) -> None:
-            self.value = value
-
-    class WheelFile:
-        def __init__(self, path: str, value: str | None, size: int) -> None:
-            self.path = path
-            self.hash = None if value is None else WheelHash(value)
-            self.size = size
-
-        def __str__(self) -> str:
-            return self.path
-
     class Distribution:
         def __init__(self, metadata_hash: str) -> None:
-            self.files = (
-                WheelFile("cayu/applications.py", "code-hash", 123),
-                WheelFile(
-                    "cayu/__pycache__/applications.cpython-314.pyc",
-                    None,
-                    234,
-                ),
-                WheelFile("cayu-0.4.0.dist-info/METADATA", metadata_hash, 45),
-                WheelFile("cayu-0.4.0.dist-info/RECORD", None, 67),
+            self._record = "\n".join(
+                (
+                    "cayu/applications.py,sha256=code-hash,123",
+                    "cayu/__pycache__/applications.cpython-314.pyc,,234",
+                    f"cayu-0.4.0.dist-info/METADATA,sha256={metadata_hash},45",
+                    "cayu-0.4.0.dist-info/RECORD,,67",
+                )
             )
+
+        def read_text(self, filename: str) -> str | None:
+            return self._record if filename == "RECORD" else None
 
     first = _wheel_record_provenance(
         Distribution("metadata-a")  # ty: ignore[invalid-argument-type]
@@ -142,32 +130,18 @@ def test_wheel_record_projection_covers_code_and_distribution_metadata() -> None
 
 
 def test_wheel_record_projection_covers_hashed_runtime_bytecode() -> None:
-    class WheelHash:
-        mode = "sha256"
-
-        def __init__(self, value: str) -> None:
-            self.value = value
-
-    class WheelFile:
-        def __init__(self, path: str, value: str | None, size: int) -> None:
-            self.path = path
-            self.hash = None if value is None else WheelHash(value)
-            self.size = size
-
-        def __str__(self) -> str:
-            return self.path
-
     class Distribution:
         def __init__(self, bytecode_hash: str) -> None:
-            self.files = (
-                WheelFile(
-                    "cayu/__pycache__/applications.cpython-314.pyc",
-                    bytecode_hash,
-                    234,
-                ),
-                WheelFile("cayu-0.4.0.dist-info/METADATA", "metadata", 45),
-                WheelFile("cayu-0.4.0.dist-info/RECORD", None, 67),
+            self._record = "\n".join(
+                (
+                    f"cayu/__pycache__/applications.cpython-314.pyc,sha256={bytecode_hash},234",
+                    "cayu-0.4.0.dist-info/METADATA,sha256=metadata,45",
+                    "cayu-0.4.0.dist-info/RECORD,,67",
+                )
             )
+
+        def read_text(self, filename: str) -> str | None:
+            return self._record if filename == "RECORD" else None
 
     first = _wheel_record_provenance(
         Distribution("bytecode-a")  # ty: ignore[invalid-argument-type]
@@ -182,15 +156,11 @@ def test_wheel_record_projection_covers_hashed_runtime_bytecode() -> None:
 
 
 def test_wheel_record_projection_rejects_uncovered_unhashed_bytecode() -> None:
-    class WheelFile:
-        hash = None
-        size = 234
-
-        def __str__(self) -> str:
-            return "cayu/__pycache__/applications.cpython-314.pyc"
-
     class Distribution:
-        files = (WheelFile(),)
+        def read_text(self, filename: str) -> str | None:
+            if filename == "RECORD":
+                return "cayu/__pycache__/applications.cpython-314.pyc,,234\n"
+            return None
 
     assert (
         _wheel_record_provenance(
@@ -205,30 +175,19 @@ def test_wheel_record_projection_rejects_uncovered_behavior_files(
     monkeypatch,
     uncovered_hash: str | None,
 ) -> None:
-    class WheelHash:
-        def __init__(self, mode: str, value: str) -> None:
-            self.mode = mode
-            self.value = value
-
-    class WheelFile:
-        def __init__(self, path: str, file_hash: WheelHash | None, size: int) -> None:
-            self.path = path
-            self.hash = file_hash
-            self.size = size
-
-        def __str__(self) -> str:
-            return self.path
-
     class Distribution:
-        files = (
-            WheelFile("cayu/__init__.py", WheelHash("sha256", "covered"), 10),
-            WheelFile(
-                "cayu/applications.py",
-                (None if uncovered_hash is None else WheelHash("sha512", "not-authoritative")),
-                20,
-            ),
-            WheelFile("cayu-0.4.0.dist-info/RECORD", None, 30),
-        )
+        def __init__(self) -> None:
+            behavior_hash = "" if uncovered_hash is None else "sha512=not-authoritative"
+            self._record = "\n".join(
+                (
+                    "cayu/__init__.py,sha256=covered,10",
+                    f"cayu/applications.py,{behavior_hash},20",
+                    "cayu-0.4.0.dist-info/RECORD,,30",
+                )
+            )
+
+        def read_text(self, filename: str) -> str | None:
+            return self._record if filename == "RECORD" else None
 
     distribution = Distribution()
     assert (
@@ -245,7 +204,7 @@ def test_wheel_record_projection_rejects_uncovered_behavior_files(
     monkeypatch.setattr(
         build_provenance_module,
         "_distribution_owns_runtime_module",
-        lambda _distribution, _runtime_module: True,
+        lambda _distribution, _runtime_module, _record_entries=None: True,
     )
     monkeypatch.setenv(RUNTIME_BUILD_PROVENANCE_STRICT_ENV, "1")
     monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_ENV, raising=False)
@@ -357,3 +316,271 @@ def test_strict_startup_rejects_weak_build_provenance(monkeypatch) -> None:
             current_runtime_build_provenance()
     finally:
         current_runtime_build_provenance.cache_clear()
+
+
+def test_wheel_provenance_reads_record_once_without_touching_files_or_scanning_paths(
+    monkeypatch,
+) -> None:
+    runtime_module_path = Path(build_provenance_module.__file__).resolve(strict=True)
+    record_lines = [
+        f"cayu/module_{index:03d}.py,sha256=hash-{index:03d},{100 + index}" for index in range(300)
+    ]
+    record_lines.extend(
+        (
+            "cayu/build_provenance.py,sha256=runtime-module-hash,512",
+            "cayu/__pycache__/build_provenance.cpython-314.pyc,,256",
+            "cayu-0.4.0.dist-info/METADATA,sha256=metadata-hash,48",
+            "cayu-0.4.0.dist-info/RECORD,,",
+        )
+    )
+    record_text = "\n".join(record_lines) + "\n"
+
+    class CountingDistribution:
+        def __init__(self) -> None:
+            self.record_reads = 0
+            self.located_paths: list[str] = []
+
+        @property
+        def files(self):
+            raise AssertionError("distribution.files must not be accessed")
+
+        def read_text(self, filename: str) -> str | None:
+            if filename == "direct_url.json":
+                return None
+            if filename == "RECORD":
+                self.record_reads += 1
+                return record_text
+            return None
+
+        def locate_file(self, path: str) -> Path:
+            self.located_paths.append(str(path))
+            if str(path) == "cayu/build_provenance.py":
+                return runtime_module_path
+            raise AssertionError(f"unexpected locate_file call for {path}")
+
+    distribution = CountingDistribution()
+    monkeypatch.setattr(
+        build_provenance_module.metadata, "distribution", lambda _name: distribution
+    )
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_ENV, raising=False)
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_STRICT_ENV, raising=False)
+    current_runtime_build_provenance.cache_clear()
+    try:
+        observed = current_runtime_build_provenance()
+    finally:
+        current_runtime_build_provenance.cache_clear()
+
+    assert observed.origin is RuntimeBuildProvenanceOrigin.WHEEL_RECORD
+    assert observed.strength is RuntimeBuildProvenanceStrength.STRUCTURAL
+    assert distribution.record_reads == 1
+    assert distribution.located_paths == ["cayu/build_provenance.py"]
+
+
+def test_wheel_record_digest_matches_pinned_value_and_ignores_missing_files_on_disk(
+    tmp_path,
+) -> None:
+    site = tmp_path / "site-packages"
+    package_dir = site / "cayu"
+    pycache_dir = package_dir / "__pycache__"
+    dist_info = site / "cayu-0.4.0.dist-info"
+    pycache_dir.mkdir(parents=True)
+    dist_info.mkdir(parents=True)
+
+    module_file = package_dir / "build_provenance.py"
+    init_file = package_dir / "__init__.py"
+    pyc_file = pycache_dir / "build_provenance.cpython-314.pyc"
+    metadata_file = dist_info / "METADATA"
+
+    module_file.write_bytes(b"BUILD_PROVENANCE = 1\n")
+    init_file.write_bytes(b'__version__ = "0.4.0"\n')
+    pyc_file.write_bytes(b"pyc-bytes")
+    metadata_file.write_bytes(b"Metadata-Version: 2.1\nName: cayu\nVersion: 0.4.0\n")
+
+    def record_entry(path: str, content: bytes) -> str:
+        digest = urlsafe_b64encode(sha256(content).digest()).rstrip(b"=").decode("ascii")
+        return f"{path},sha256={digest},{len(content)}"
+
+    (dist_info / "RECORD").write_text(
+        "\n".join(
+            (
+                record_entry("cayu/build_provenance.py", module_file.read_bytes()),
+                record_entry("cayu/__init__.py", init_file.read_bytes()),
+                "cayu/__pycache__/build_provenance.cpython-314.pyc,,9",
+                record_entry("cayu-0.4.0.dist-info/METADATA", metadata_file.read_bytes()),
+                "cayu-0.4.0.dist-info/RECORD,,",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    distribution = metadata.PathDistribution(dist_info)
+    complete = _wheel_record_provenance(distribution)
+    assert complete is not None
+    assert (
+        complete.artifact_digest
+        == "4c40f53847a07458be034e5ae4c7a0dadb7fe5b5bf3948bd9b523c3ec05e02ca"
+    )
+    assert (
+        complete.fingerprint == "5e4317151ee3e3d0975be9fa85147a5a032a15ded0c590b17386540f3e2c17d4"
+    )
+
+    init_file.unlink()
+    pyc_file.unlink()
+    with_missing = _wheel_record_provenance(distribution)
+    assert with_missing == complete
+
+
+@pytest.mark.parametrize("missing_mode", ["none", "file_not_found"])
+def test_distribution_without_record_falls_back_to_source_tree_identity(
+    monkeypatch,
+    missing_mode: str,
+) -> None:
+    class DistributionWithoutRecord:
+        @property
+        def files(self):
+            raise AssertionError("distribution.files must not be accessed")
+
+        def read_text(self, filename: str) -> str | None:
+            if filename == "direct_url.json":
+                return None
+            if filename == "RECORD":
+                if missing_mode == "file_not_found":
+                    raise FileNotFoundError("RECORD")
+                return None
+            return None
+
+        def locate_file(self, path: str) -> Path:
+            raise AssertionError(f"unexpected locate_file call for {path}")
+
+    monkeypatch.setattr(
+        build_provenance_module.metadata,
+        "distribution",
+        lambda _name: DistributionWithoutRecord(),
+    )
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_ENV, raising=False)
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_STRICT_ENV, raising=False)
+    current_runtime_build_provenance.cache_clear()
+    try:
+        observed = current_runtime_build_provenance()
+    finally:
+        current_runtime_build_provenance.cache_clear()
+
+    assert observed.origin is RuntimeBuildProvenanceOrigin.DEVELOPMENT_SOURCE_TREE
+    assert observed.artifact_kind is RuntimeBuildArtifactKind.SOURCE_TREE
+
+
+def test_unrelated_same_name_distribution_does_one_lookup_and_is_ignored(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    unrelated_module = tmp_path / "other" / "cayu" / "build_provenance.py"
+    unrelated_module.parent.mkdir(parents=True)
+    unrelated_module.write_text("UNRELATED = True\n", encoding="utf-8")
+
+    record_lines = [
+        f"cayu/module_{index:03d}.py,sha256=hash-{index:03d},{100 + index}" for index in range(250)
+    ]
+    record_lines.extend(
+        (
+            "cayu/build_provenance.py,sha256=unrelated-hash,17",
+            "cayu-9.9.9.dist-info/RECORD,,",
+        )
+    )
+    record_text = "\n".join(record_lines) + "\n"
+
+    class UnrelatedDistribution:
+        def __init__(self) -> None:
+            self.record_reads = 0
+            self.located_paths: list[str] = []
+
+        @property
+        def files(self):
+            raise AssertionError("distribution.files must not be accessed")
+
+        def read_text(self, filename: str) -> str | None:
+            if filename == "direct_url.json":
+                return None
+            if filename == "RECORD":
+                self.record_reads += 1
+                return record_text
+            return None
+
+        def locate_file(self, path: str) -> Path:
+            self.located_paths.append(str(path))
+            return unrelated_module
+
+    distribution = UnrelatedDistribution()
+    monkeypatch.setattr(
+        build_provenance_module.metadata, "distribution", lambda _name: distribution
+    )
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_ENV, raising=False)
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_STRICT_ENV, raising=False)
+    current_runtime_build_provenance.cache_clear()
+    try:
+        observed = current_runtime_build_provenance()
+    finally:
+        current_runtime_build_provenance.cache_clear()
+
+    assert observed.origin is RuntimeBuildProvenanceOrigin.DEVELOPMENT_SOURCE_TREE
+    assert observed.artifact_kind is RuntimeBuildArtifactKind.SOURCE_TREE
+    assert distribution.record_reads == 1
+    assert distribution.located_paths == ["cayu/build_provenance.py"]
+
+
+def test_wheel_provenance_accepts_absolute_record_paths_with_single_lookup(
+    monkeypatch,
+) -> None:
+    runtime_module_path = Path(build_provenance_module.__file__).resolve(strict=True)
+    absolute_runtime_entry = runtime_module_path.as_posix()
+    site_prefix = runtime_module_path.parents[1].as_posix()
+    record_lines = [
+        f"{site_prefix}/cayu/module_{index:03d}.py,sha256=hash-{index:03d},{100 + index}"
+        for index in range(250)
+    ]
+    record_lines.extend(
+        (
+            f"{absolute_runtime_entry},sha256=runtime-module-hash,512",
+            f"{site_prefix}/cayu-0.4.0.dist-info/METADATA,sha256=metadata-hash,48",
+            f"{site_prefix}/cayu-0.4.0.dist-info/RECORD,,",
+        )
+    )
+    record_text = "\n".join(record_lines) + "\n"
+
+    class AbsolutePathDistribution:
+        def __init__(self) -> None:
+            self.record_reads = 0
+            self.located_paths: list[str] = []
+
+        @property
+        def files(self):
+            raise AssertionError("distribution.files must not be accessed")
+
+        def read_text(self, filename: str) -> str | None:
+            if filename == "direct_url.json":
+                return None
+            if filename == "RECORD":
+                self.record_reads += 1
+                return record_text
+            return None
+
+        def locate_file(self, path: str) -> Path:
+            self.located_paths.append(str(path))
+            return Path(path)
+
+    distribution = AbsolutePathDistribution()
+    monkeypatch.setattr(
+        build_provenance_module.metadata, "distribution", lambda _name: distribution
+    )
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_ENV, raising=False)
+    monkeypatch.delenv(RUNTIME_BUILD_PROVENANCE_STRICT_ENV, raising=False)
+    current_runtime_build_provenance.cache_clear()
+    try:
+        observed = current_runtime_build_provenance()
+    finally:
+        current_runtime_build_provenance.cache_clear()
+
+    assert observed.origin is RuntimeBuildProvenanceOrigin.WHEEL_RECORD
+    assert observed.strength is RuntimeBuildProvenanceStrength.STRUCTURAL
+    assert distribution.record_reads == 1
+    assert distribution.located_paths == [absolute_runtime_entry]

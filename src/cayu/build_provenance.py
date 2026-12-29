@@ -7,14 +7,15 @@ container provenance.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 from enum import StrEnum
 from functools import lru_cache
 from hashlib import sha256
 from importlib import metadata
-from pathlib import Path
-from typing import Any, Literal
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -28,6 +29,7 @@ RUNTIME_BUILD_PROVENANCE_MAX_MANIFEST_BYTES = 4096
 RUNTIME_BUILD_PROVENANCE_MAX_SOURCE_REVISION_BYTES = 256
 RUNTIME_BUILD_PROVENANCE_MAX_DETAIL_CODE_BYTES = 64
 _LOWER_SHA256_CHARACTERS = frozenset("0123456789abcdef")
+_RUNTIME_MODULE_RECORD_PATH = "cayu/build_provenance.py"
 
 
 class RuntimeBuildProvenanceOrigin(StrEnum):
@@ -293,9 +295,78 @@ def _distribution_is_editable(distribution: metadata.Distribution) -> bool:
     )
 
 
+class _WheelRecordEntry(NamedTuple):
+    path: str
+    hash_mode: str | None
+    hash_value: str | None
+    size: int | None
+
+
+def _normalize_wheel_record_path(raw_path: str) -> str:
+    if (
+        raw_path
+        and raw_path != "."
+        and "\\" not in raw_path
+        and "//" not in raw_path
+        and "/." not in raw_path
+        and not raw_path.startswith("./")
+        and not raw_path.endswith("/")
+    ):
+        return raw_path
+    return str(PurePosixPath(raw_path.replace("\\", "/")))
+
+
+def _read_wheel_record_entries(
+    distribution: metadata.Distribution,
+) -> tuple[_WheelRecordEntry, ...] | None:
+    try:
+        raw = distribution.read_text("RECORD")
+    except (FileNotFoundError, KeyError, OSError, UnicodeError):
+        return None
+    if not raw:
+        return None
+    entries: list[_WheelRecordEntry] = []
+    try:
+        for row in csv.reader(raw.splitlines()):
+            if not row:
+                continue
+            if len(row) > 3:
+                return None
+            raw_path = row[0]
+            if not raw_path:
+                return None
+            hash_spec = row[1] if len(row) > 1 else ""
+            size_text = row[2] if len(row) > 2 else ""
+            if hash_spec:
+                hash_mode, separator, hash_value = hash_spec.partition("=")
+                if not separator or not hash_value:
+                    return None
+            else:
+                hash_mode = None
+                hash_value = None
+            if size_text:
+                size = int(size_text)
+                if size < 0:
+                    return None
+            else:
+                size = None
+            entries.append(
+                _WheelRecordEntry(
+                    path=_normalize_wheel_record_path(raw_path),
+                    hash_mode=hash_mode,
+                    hash_value=hash_value,
+                    size=size,
+                )
+            )
+    except (csv.Error, ValueError):
+        return None
+    return tuple(entries) if entries else None
+
+
 def _distribution_owns_runtime_module(
     distribution: metadata.Distribution,
     runtime_module: Path,
+    record_entries: tuple[_WheelRecordEntry, ...] | None = None,
 ) -> bool:
     """Return whether a hashed wheel record owns the imported runtime module."""
 
@@ -303,12 +374,19 @@ def _distribution_owns_runtime_module(
         imported_path = runtime_module.resolve(strict=True)
     except (OSError, RuntimeError):
         return False
-    for item in distribution.files or ():
-        file_hash = item.hash
-        if file_hash is None or file_hash.mode != "sha256":
+    entries = _read_wheel_record_entries(distribution) if record_entries is None else record_entries
+    if not entries:
+        return False
+    matching = [entry for entry in entries if entry.path == _RUNTIME_MODULE_RECORD_PATH]
+    if not matching:
+        matching = [
+            entry for entry in entries if entry.path.endswith(f"/{_RUNTIME_MODULE_RECORD_PATH}")
+        ]
+    for entry in matching:
+        if entry.hash_mode != "sha256" or not entry.hash_value:
             continue
         try:
-            installed_path = Path(str(distribution.locate_file(item))).resolve(strict=True)
+            installed_path = Path(str(distribution.locate_file(entry.path))).resolve(strict=True)
         except (OSError, RuntimeError, TypeError, ValueError):
             continue
         if installed_path == imported_path:
@@ -345,33 +423,34 @@ def _cached_bytecode_source_path(path: str) -> str | None:
 
 def _wheel_record_provenance(
     distribution: metadata.Distribution,
+    record_entries: tuple[_WheelRecordEntry, ...] | None = None,
 ) -> RuntimeBuildProvenance | None:
-    files = tuple(distribution.files or ())
+    entries = _read_wheel_record_entries(distribution) if record_entries is None else record_entries
+    if not entries:
+        return None
     hashed_paths = {
-        str(item).replace("\\", "/")
-        for item in files
-        if item.hash is not None and item.hash.mode == "sha256"
+        entry.path
+        for entry in entries
+        if entry.hash_mode == "sha256" and entry.hash_value is not None
     }
     records: list[dict[str, Any]] = []
-    for item in files:
-        path = str(item).replace("\\", "/")
-        file_hash = item.hash
-        if file_hash is None:
-            bytecode_source = _cached_bytecode_source_path(path)
+    for entry in entries:
+        if entry.hash_mode is None:
+            bytecode_source = _cached_bytecode_source_path(entry.path)
             if bytecode_source is not None:
                 if bytecode_source not in hashed_paths:
                     return None
                 continue
-            if not _wheel_record_entry_may_omit_hash(path):
+            if not _wheel_record_entry_may_omit_hash(entry.path):
                 return None
             continue
-        if file_hash.mode != "sha256":
+        if entry.hash_mode != "sha256" or entry.hash_value is None:
             return None
         records.append(
             {
-                "path": path,
-                "sha256_urlsafe_base64": file_hash.value,
-                "size": item.size,
+                "path": entry.path,
+                "sha256_urlsafe_base64": entry.hash_value,
+                "size": entry.size,
             }
         )
     if not records:
@@ -473,12 +552,17 @@ def current_runtime_build_provenance() -> RuntimeBuildProvenance:
             distribution = metadata.distribution("cayu")
         except metadata.PackageNotFoundError:
             distribution = None
-        if (
-            distribution is not None
-            and not _distribution_is_editable(distribution)
-            and _distribution_owns_runtime_module(distribution, Path(__file__))
-        ):
-            provenance = _wheel_record_provenance(distribution)
+        if distribution is not None and not _distribution_is_editable(distribution):
+            record_entries = _read_wheel_record_entries(distribution)
+            if record_entries is not None and _distribution_owns_runtime_module(
+                distribution,
+                Path(__file__),
+                record_entries,
+            ):
+                provenance = _wheel_record_provenance(
+                    distribution,
+                    record_entries,
+                )
         if provenance is None:
             provenance = _development_source_tree_provenance(Path(__file__).resolve().parents[1])
     if _strict_build_provenance_required() and (
