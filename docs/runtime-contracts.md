@@ -15835,6 +15835,44 @@ deadline contract, and `aclose()` releases the shared HTTP client.
 
 Runs a capability and returns `ToolResult`.
 
+### Typed functions
+
+Decorate an annotated function to register it in the same `tools` list as a
+class-based tool. Declare what repeating the call can do with `effect`.
+
+```python
+from cayu import AgentSpec
+from cayu.tools import tool
+
+@tool(effect="none")
+def subtotal(price_cents: int, quantity: int = 1) -> dict[str, int]:
+    """Compute a line total in cents."""
+    return {"cents": price_cents * quantity}
+
+app.register_agent(AgentSpec(name="shop", model="example"), tools=[subtotal])
+```
+
+The parameter names, annotations and defaults define the input schema. Each
+parameter must accept a keyword argument. An optional parameter annotated
+`ToolContext` receives the runtime context and stays out of the schema.
+Parameters may themselves be Pydantic models. Validation can run both at
+admission and execution, so keep validators free of side effects. Use a list
+for a sequence of inputs. Lazy iterable validation is refused. The rendered
+JSON must also validate against the return type.
+
+Cayu validates the return value against the return annotation. Strings appear
+as plain text, other values as JSON. Objects supply the structured result
+directly. Other values appear under `value`. Validation or rendering failure
+fails the tool. Use a `Tool` subclass for a custom `ToolResult` or artifacts.
+
+An async function runs on the event loop. A synchronous function runs once in
+a worker thread with the caller's context variables. Cancellation waits for
+the thread to finish and discards its result. Treat an interrupted external
+effect as unknown until reconciled. Use a process-isolated tool when a call
+must be stoppable. Function tools default to sequential execution.
+
+### Effects
+
 `ToolSpec.effect` classifies what replay can do to externally meaningful
 durable state. The three values share one mutation-and-recovery boundary:
 

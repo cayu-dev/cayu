@@ -152,6 +152,7 @@ from cayu.tools.files import ReadFileTool as ReadFileTool
 from cayu.tools.files import TextArtifactReader as TextArtifactReader
 from cayu.tools.files import WriteFileTool as WriteFileTool
 from cayu.tools.files import default_artifact_readers as default_artifact_readers
+from cayu.tools.functions import tool as tool
 from cayu.tools.git import GitChangesTool as GitChangesTool
 from cayu.tools.git_command_policy import GitCommandPolicy as GitCommandPolicy
 from cayu.tools.grants import (
