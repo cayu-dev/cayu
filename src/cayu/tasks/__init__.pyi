@@ -298,6 +298,7 @@ from cayu.tasks.series import TaskSeriesReconciliation as TaskSeriesReconciliati
 from cayu.tasks.series import TaskSeriesState as TaskSeriesState
 from cayu.tasks.series import last_occurrence as last_occurrence
 from cayu.tasks.series import next_occurrence as next_occurrence
+from cayu.tasks.series import occurrence_stands_for as occurrence_stands_for
 from cayu.tasks.series import occurrence_task_id as occurrence_task_id
 from cayu.tasks.series import publish_next_occurrence as publish_next_occurrence
 from cayu.tasks.series import reconcile_task_series as reconcile_task_series

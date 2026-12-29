@@ -1464,7 +1464,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
         for snippet in re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
         if not re.match(r"# [a-z_/]+\.py\n", snippet)
     ]
-    assert len(snippets) == 19
+    assert len(snippets) == 20
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)
@@ -1504,23 +1504,52 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     error = asyncio.run(limit_by_type())
     assert (error["scope"], error["timeout_seconds"]) == ("task_handler", 0.1)
 
-    # Recurring series: saving the guide's series twice queues one first occurrence.
-    async def save_series_twice() -> tuple[str | None, str | None]:
-        from cayu.tasks import InMemoryTaskStore
+    # Recurring series: saving the guide's series twice queues one first occurrence,
+    # and report_job_id names the latest missed time for a late FIRE_ONCE run.
+    async def save_series_and_job_id() -> tuple[str | None, str | None, str, str]:
+        from datetime import UTC, datetime
 
-        store = InMemoryTaskStore()
+        from cayu.tasks import (
+            InMemoryTaskStore,
+            TaskCreate,
+            TaskMisfirePolicy,
+            TaskQuery,
+            TaskRecurrence,
+            TaskSeries,
+        )
+
+        start = datetime(2026, 1, 5, 9, tzinfo=UTC)
+        clock = {"now": start - timedelta(minutes=30)}
+        store = InMemoryTaskStore(clock=lambda: clock["now"], ownership_clock=lambda: clock["now"])
         first = await store.save_task_series(namespace["weekly_report"])
         again = await store.save_task_series(namespace["weekly_report"])
-        return first.next_task_id, again.next_task_id
 
-    first_task, again_task = asyncio.run(save_series_twice())
+        hourly = TaskSeries(
+            series_id="hourly-report",
+            recurrence=TaskRecurrence(every_seconds=3600, start_at=start),
+            task=TaskCreate(type="hourly-report"),
+            misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+        )
+        await store.save_task_series(hourly)
+        clock["now"] = start + timedelta(hours=2, minutes=20)
+        claimed = await store.claim_task("worker", TaskQuery(type="hourly-report"))
+        assert claimed is not None
+        late_job_id = await namespace["report_job_id"](store, claimed)
+        manual = await store.create_task(TaskCreate(task_id="ad-hoc", type="hourly-report"))
+        manual_job_id = await namespace["report_job_id"](store, manual)
+        return first.next_task_id, again.next_task_id, late_job_id, manual_job_id
+
+    first_task, again_task, late_job_id, manual_job_id = asyncio.run(save_series_and_job_id())
     assert first_task is not None and first_task.startswith("weekly-report@")
     assert again_task == first_task
+    assert late_job_id == "hourly-report-20260105T110000Z"
+    assert manual_job_id == "manual-ad-hoc"
 
     assert main(["guide", "long-running#recurring-work-on-a-schedule"]) == 0
     recurring_section = " ".join(capsys.readouterr().out.split())
     assert "withdraw_due=True" in recurring_section
     assert "cayu task series skip ID" in recurring_section
+    assert "occurrence_stands_for" in recurring_section
     assert "also moves the occurrence already queued" not in recurring_section
 
     # Approval and restart: the guide's own restart test.

@@ -348,6 +348,61 @@ def _first_attempt_id(task: Task, occurrence: tuple[str, datetime]) -> str:
     return recorded if type(recorded) is str else occurrence_task_id(*occurrence)
 
 
+def _covered_occurrence(
+    series: TaskSeries, occurrence_at: datetime, admitted_at: datetime
+) -> datetime:
+    """The occurrence time a run of ``occurrence_at`` first admitted at ``admitted_at`` stands for."""
+
+    own = normalize_utc_datetime(occurrence_at, "occurrence_at")
+    if series.misfire_policy is TaskMisfirePolicy.FIRE_ONCE:
+        latest = last_occurrence(series.recurrence, admitted_at)
+        if latest is not None and latest > own:
+            return latest
+    return own
+
+
+async def _first_admitted_at(
+    task_store: TaskStore, task: Task, occurrence: tuple[str, datetime]
+) -> datetime | None:
+    """When the store first admitted ``task``'s occurrence, or ``None`` if unadmitted."""
+
+    first_id = _first_attempt_id(task, occurrence)
+    if task.id == first_id and task.schedule is not None and task.schedule.admitted_at is not None:
+        return task.schedule.admitted_at
+    first = await task_store.load_task(first_id)
+    return None if first is None or first.schedule is None else first.schedule.admitted_at
+
+
+async def occurrence_stands_for(
+    task_store: TaskStore, series: TaskSeries, task: Task
+) -> datetime | None:
+    """The scheduled occurrence time ``task`` stands for, or ``None`` for a non-series task.
+
+    Under ``FIRE_ONCE`` a late occurrence stands for every occurrence due by the time a
+    worker first picked it up, so this returns the latest occurrence of ``series`` at or
+    before the first admission of ``task``'s occurrence, or the occurrence's own time when
+    none is later. Under ``SKIP`` it returns the occurrence's own time.
+
+    Reads the stored first admission and never the clock, so a restart or a retry gets the
+    same value for the same series definition. If the timetable changed in between, the
+    answer follows the definition given. Raises ``ValueError`` when ``task`` belongs to
+    another series or its occurrence was never admitted.
+    """
+
+    occurrence = task_occurrence(task)
+    if occurrence is None:
+        return None
+    series_id, occurrence_at = occurrence
+    if series_id != series.series_id:
+        raise ValueError(
+            f"Task {task.id!r} belongs to series {series_id!r}, not {series.series_id!r}."
+        )
+    admitted = await _first_admitted_at(task_store, task, occurrence)
+    if admitted is None:
+        raise ValueError(f"Occurrence {task.id!r} was never admitted.")
+    return _covered_occurrence(series, occurrence_at, admitted)
+
+
 def planned_occurrence(
     series: TaskSeries,
     *,
@@ -370,13 +425,10 @@ def planned_occurrence(
 
     recurrence = series.recurrence
     covered = None
-    if (
-        after is not None
-        and ran_at is not None
-        and series.misfire_policy is TaskMisfirePolicy.FIRE_ONCE
-    ):
-        latest = last_occurrence(recurrence, ran_at)
-        covered = latest if latest is not None and latest > after else None
+    if after is not None and ran_at is not None:
+        stands_for = _covered_occurrence(series, after, ran_at)
+        if stands_for > after:
+            covered = stands_for
     due = next_occurrence(
         recurrence,
         recurrence.start_at - timedelta(microseconds=1) if after is None else covered or after,
@@ -812,9 +864,7 @@ def series_task_handler(
         series = found
         # When the store first admitted this occurrence: a durable fact every attempt
         # and restart of it reads the same, unlike the time each one happens to run.
-        first_id = _first_attempt_id(task, occurrence)
-        first = task if task.id == first_id else await task_store.load_task(first_id)
-        admitted = None if first is None or first.schedule is None else first.schedule.admitted_at
+        admitted = await _first_admitted_at(task_store, task, occurrence)
         if admitted is None:
             admitted = datetime.now(UTC)
         # A series the task store keeps gets its next occurrence from the transaction that
@@ -855,6 +905,7 @@ __all__ = [
     "TaskSeriesState",
     "last_occurrence",
     "next_occurrence",
+    "occurrence_stands_for",
     "occurrence_task_id",
     "publish_next_occurrence",
     "reconcile_task_series",

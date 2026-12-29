@@ -295,6 +295,28 @@ settings, and Cayu keeps its occurrences:
   series the task store keeps, the latest occurrence that comes due while a run goes on
   runs once after it. For one the application keeps, the next occurrence is already queued
   before the handler runs; picked up late, it stands in turn for every one due by then.
+- A late `FIRE_ONCE` occurrence keeps its original task id and time in
+  `task_occurrence(task)`. Call `await occurrence_stands_for(task_store, series, task)`
+  to get the latest scheduled time it stands for (under `SKIP`, it returns the
+  occurrence's own time; for a non-series task, `None`). It reads the stored first
+  admission rather than the clock, so restarts and retries get the same time for the
+  same series definition; if the timetable changed in between, it follows the definition
+  given. For a series kept by the task store, load the definition from `task_store`:
+
+  ```python
+  from cayu.tasks import occurrence_stands_for, task_occurrence
+
+  async def review_job_id(task_store, task):
+      occurrence = task_occurrence(task)
+      if occurrence is None:
+          return f"manual-{task.id}"
+      series_id, _ = occurrence
+      stored = await task_store.load_task_series(series_id)
+      if stored is None:
+          raise LookupError(f"Series {series_id!r} was deleted.")
+      scheduled_at = await occurrence_stands_for(task_store, stored.series, task)
+      return f"{series_id}-{scheduled_at:%Y%m%dT%H%M%SZ}"
+  ```
 - To pause, have `series_for` return `None`: the queued occurrence is cancelled with
   `error["code"] == "series_paused"` (`SERIES_PAUSED_CODE`) and no result without
   running the handler, and nothing more is

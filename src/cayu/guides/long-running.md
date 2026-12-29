@@ -718,6 +718,26 @@ occurrence's metadata names its series (`task_occurrence(task)` reads it), so
 The web app's Task runs page lists the stored series with their next and last
 runs, and pauses and resumes them for `admin` and `developer`.
 
+A late `FIRE_ONCE` occurrence keeps its original task id and time in `task_occurrence(task)`.
+Call `occurrence_stands_for(task_store, series, task)` to get the latest scheduled time it
+stands for, read from its stored first admission so restarts and retries get the same value:
+
+```python
+from cayu.tasks import occurrence_stands_for, task_occurrence
+
+
+async def report_job_id(task_store, task):
+    occurrence = task_occurrence(task)
+    if occurrence is None:
+        return f"manual-{task.id}"
+    series_id, _ = occurrence
+    stored = await task_store.load_task_series(series_id)
+    if stored is None:
+        raise LookupError(f"Series {series_id!r} was deleted.")
+    scheduled_at = await occurrence_stands_for(task_store, stored.series, task)
+    return f"{series_id}-{scheduled_at:%Y%m%dT%H%M%SZ}"
+```
+
 The task store records each run's status and result and the next one queued. Do
 not keep a "last ran at" or run-history table of your own. Deep guide:
 `cayu guide docs/task-scheduling#recurring-series`.

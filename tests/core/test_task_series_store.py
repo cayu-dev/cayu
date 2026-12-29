@@ -7,17 +7,23 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.applications import CayuApp
 from cayu.storage.migrations import SchemaMode
 from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks import (
     TaskCreate,
+    TaskMisfirePolicy,
     TaskRecurrence,
     TaskSeries,
     TaskSeriesState,
+    complete_managed_task,
+    occurrence_stands_for,
     occurrence_task_id,
+    restart_abandoned_task,
     series_task_handler,
+    task_occurrence,
 )
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.queries import TaskQuery
@@ -613,5 +619,240 @@ def test_cancelled_task_preserves_started_at(
 
         await app.aclose()
         await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_occurrence_stands_for_survives_restart_and_retry_and_matches_next_queued(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario() -> None:
+        # Tomorrow at 09:00 UTC: literal 09:00/10:00/11:00/12:00 hours, and always ahead
+        # of real wall-clock time so Postgres lease expiry precedes the 12:05 restart.
+        day = (datetime.now(UTC) + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        t08_30 = day + timedelta(hours=8, minutes=30)
+        t09 = day + timedelta(hours=9)
+        t11 = day + timedelta(hours=11)
+        t11_20 = day + timedelta(hours=11, minutes=20)
+        t12 = day + timedelta(hours=12)
+        t12_05 = day + timedelta(hours=12, minutes=5)
+        t13 = day + timedelta(hours=13)
+        t13_05 = day + timedelta(hours=13, minutes=5)
+        clock = {"now": t08_30}
+        orig_db_now = None
+        database_now = None
+
+        if backend == "memory":
+            store: TaskStore = InMemoryTaskStore(
+                clock=lambda: clock["now"], ownership_clock=lambda: clock["now"]
+            )
+        elif backend == "sqlite":
+            store = SQLiteTaskStore(
+                tmp_path / "tasks.db",
+                clock=lambda: clock["now"],
+                ownership_clock=lambda: clock["now"],
+            )
+        else:
+            from cayu.storage import PostgresTaskStore
+
+            dsn = request.getfixturevalue("postgres_dsn")
+            store = PostgresTaskStore(
+                dsn, schema_mode=SchemaMode.MIGRATE, clock=lambda: clock["now"]
+            )
+            orig_db_now = store._database_now  # type: ignore[attr-defined]
+
+            async def _database_now(_cur: object) -> datetime:
+                return clock["now"]
+
+            database_now = _database_now
+            store._database_now = database_now  # type: ignore[attr-defined]
+
+        app = CayuApp(task_store=store, enable_logging=False)
+        try:
+            # 1. Hourly FIRE_ONCE series with a restartable task; 09:00, 10:00 and 11:00
+            # are missed and the worker first picks it up at 11:20.
+            restartable_series = TaskSeries(
+                series_id="hourly-restart",
+                recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+                task=TaskCreate(type="hourly-restart", restartable=True),
+                misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+            )
+            await store.save_task_series(restartable_series)
+
+            seen: list[datetime | None] = []
+            finish = False
+
+            async def restart_handler(_app: CayuApp, task: Task, worker_id: str) -> None:
+                occurrence = task_occurrence(task)
+                assert occurrence is not None
+                stored = await store.load_task_series(occurrence[0])
+                assert stored is not None
+                seen.append(await occurrence_stands_for(store, stored.series, task))
+                if finish:
+                    await complete_managed_task(store, task, worker_id, {"ok": True})
+
+            wrapped = series_task_handler(store, restart_handler)
+
+            clock["now"] = t11_20
+            claimed = await store.claim_task(
+                "worker-1",
+                TaskQuery(type="hourly-restart"),
+                lease_seconds=LOST_WORKER_LEASE_SECONDS if backend == "postgres" else 30,
+            )
+            assert claimed is not None and claimed.id == occurrence_task_id("hourly-restart", t09)
+            assert claimed.lease_expires_at is not None
+            # Only one occurrence is claimable for the whole gap.
+            assert await store.claim_task("worker-other", TaskQuery(type="hourly-restart")) is None
+            await store.mark_claimed_task_execution_started(
+                claimed.id, "worker-1", claimed.lease_expires_at
+            )
+            await wrapped(app, claimed, "worker-1")
+            assert seen == [t11]
+
+            # Lose worker-1, fence its task, and restart it at 12:05: it still stands for 11:00.
+            if backend == "postgres":
+                store._database_now = orig_db_now  # type: ignore[attr-defined]
+                try:
+                    await expire_lost_worker_lease(store, claimed.id)
+                finally:
+                    store._database_now = database_now  # type: ignore[attr-defined]
+            else:
+                clock["now"] = t12_05
+            await store.reclaim_expired(query=TaskQuery(type="hourly-restart"))
+            clock["now"] = t12_05
+            restarted = await restart_abandoned_task(
+                store,
+                claimed.id,
+                validator_id="test",
+                validator_version="1",
+                evidence_id="worker-1-lost",
+            )
+            assert restarted.status is TaskStatus.PENDING
+
+            finish = True
+            ran = await run_task_worker(
+                app,
+                store,
+                wrapped,
+                worker_id="worker-2",
+                query=TaskQuery(type="hourly-restart"),
+                max_tasks=1,
+                reclaim=False,
+                recover_interrupted_handoffs=False,
+            )
+            assert ran == 1
+            assert seen == [t11, t11]
+            state = await store.load_task_series("hourly-restart")
+            assert state is not None
+            assert state.next_task_id == occurrence_task_id("hourly-restart", t12)
+            assert (state.missed_occurrences, state.last_missed_at) == (2, t11)
+
+            # 2. Completing a catch-up run after 12:00 and 13:00 passed queues 13:00,
+            # the first occurrence after 11:00 that FIRE_ONCE allows.
+            clock["now"] = t08_30
+            long_series = TaskSeries(
+                series_id="hourly-long",
+                recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+                task=TaskCreate(type="hourly-long"),
+                misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+            )
+            await store.save_task_series(long_series)
+            clock["now"] = t11_20
+            long_claimed = await store.claim_task(
+                "worker-1", TaskQuery(type="hourly-long"), lease_seconds=200_000
+            )
+            assert long_claimed is not None
+            assert await occurrence_stands_for(store, long_series, long_claimed) == t11
+            clock["now"] = t13_05
+            await store.complete_task(
+                long_claimed.id,
+                {"ok": True},
+                worker_id="worker-1",
+                claim_generation=long_claimed.claim_generation,
+            )
+            long_state = await store.load_task_series("hourly-long")
+            assert long_state is not None
+            assert long_state.next_task_id == occurrence_task_id("hourly-long", t13)
+
+            # 3. Retry of an occurrence with a retry_policy gets the first attempt's answer.
+            clock["now"] = t08_30
+            retry_series = TaskSeries(
+                series_id="hourly-retry",
+                recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+                task=TaskCreate(type="hourly-retry"),
+                misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+                retry_policy=TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+            )
+            await store.save_task_series(retry_series)
+            retry_seen: list[tuple[datetime, int, datetime | None]] = []
+
+            async def retry_handler(
+                _app: CayuApp, task: Task, _worker_id: str
+            ) -> TaskRetryAttemptReport:
+                assert task.retry_series is not None
+                occurrence = task_occurrence(task)
+                assert occurrence is not None
+                stored = await store.load_task_series(occurrence[0])
+                assert stored is not None
+                stands_for = await occurrence_stands_for(store, stored.series, task)
+                retry_seen.append((occurrence[1], task.retry_series.attempt, stands_for))
+                if occurrence[1] == t09 and task.retry_series.attempt == 1:
+                    return TaskRetryAttemptReport(
+                        idempotency_key=f"failed:{task.id}",
+                        disposition=TaskRetryAttemptDisposition.RETRYABLE_FAILURE,
+                        error={"code": "flaky"},
+                    )
+                return TaskRetryAttemptReport(
+                    idempotency_key=f"done:{task.id}",
+                    disposition=TaskRetryAttemptDisposition.SUCCEEDED,
+                    result={"ok": True},
+                )
+
+            retry_wrapped = series_task_handler(store, retry_handler)
+            clock["now"] = t11_20
+            assert (
+                await run_task_worker(
+                    app,
+                    store,
+                    retry_wrapped,
+                    worker_id="worker-1",
+                    query=TaskQuery(type="hourly-retry"),
+                    max_tasks=1,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                )
+                == 1
+            )
+            assert retry_seen == [(t09, 1, t11)]
+            retry_state = await store.load_task_series("hourly-retry")
+            assert retry_state is not None
+            assert retry_state.next_task_id == occurrence_task_id("hourly-retry", t12)
+
+            # At 12:05, attempt 2 of the 09:00 occurrence still gets 11:00 (attempt 1's answer).
+            clock["now"] = t12_05
+            assert (
+                await run_task_worker(
+                    app,
+                    store,
+                    retry_wrapped,
+                    worker_id="worker-2",
+                    query=TaskQuery(type="hourly-retry"),
+                    max_tasks=2,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                )
+                == 2
+            )
+            assert (t09, 2, t11) in retry_seen
+            assert (t12, 1, t12) in retry_seen
+            after_retry = await store.load_task_series("hourly-retry")
+            assert after_retry is not None
+            assert after_retry.next_task_id == occurrence_task_id("hourly-retry", t13)
+        finally:
+            await app.aclose()
+            await _close(store)
 
     asyncio.run(scenario())

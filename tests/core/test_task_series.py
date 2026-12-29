@@ -17,6 +17,7 @@ from cayu.tasks import (
     TaskSeries,
     last_occurrence,
     next_occurrence,
+    occurrence_stands_for,
     occurrence_task_id,
     publish_next_occurrence,
     series_task_handler,
@@ -663,5 +664,125 @@ def test_a_waiting_retry_does_not_stand_for_a_resumed_series() -> None:
         assert resumed is not None
         assert resumed.id == occurrence_task_id("report", start + timedelta(hours=1))
         await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_occurrence_stands_for_policies_errors_and_edge_cases() -> None:
+    async def scenario() -> None:
+        t08_30 = _utc(2026, 1, 2, 8, 30)
+        t09 = _utc(2026, 1, 2, 9, 0)
+        t11 = _utc(2026, 1, 2, 11, 0)
+        t11_20 = _utc(2026, 1, 2, 11, 20)
+        clock = _Clock(t08_30)
+        store = InMemoryTaskStore(clock=clock, ownership_clock=clock)
+
+        fire_once = TaskSeries(
+            series_id="s-fire",
+            recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+            task=TaskCreate(type="fire"),
+            misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+        )
+        skip = TaskSeries(
+            series_id="s-skip",
+            recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+            task=TaskCreate(type="skip"),
+            misfire_policy=TaskMisfirePolicy.SKIP,
+        )
+
+        # Non-series task returns None.
+        plain = await store.create_task(TaskCreate(task_id="plain", type="other"))
+        assert await occurrence_stands_for(store, fire_once, plain) is None
+        assert await occurrence_stands_for(store, skip, plain) is None
+
+        # Unadmitted occurrences raise ValueError under both policies.
+        await store.save_task_series(fire_once)
+        await store.save_task_series(skip)
+        pending_fire = await store.load_task(occurrence_task_id("s-fire", t09))
+        pending_skip = await store.load_task(occurrence_task_id("s-skip", t09))
+        assert pending_fire is not None and pending_skip is not None
+        with pytest.raises(ValueError, match="admitted"):
+            await occurrence_stands_for(store, fire_once, pending_fire)
+        with pytest.raises(ValueError, match="admitted"):
+            await occurrence_stands_for(store, skip, pending_skip)
+
+        # Mismatched series raises ValueError.
+        clock.value = t11_20
+        claimed_fire = await store.claim_task("w", TaskQuery(type="fire"))
+        claimed_skip = await store.claim_task("w", TaskQuery(type="skip"))
+        assert claimed_fire is not None and claimed_skip is not None
+        with pytest.raises(ValueError, match="belongs to series"):
+            await occurrence_stands_for(store, skip, claimed_fire)
+
+        # SKIP always returns the occurrence's own time, even when admitted late.
+        assert await occurrence_stands_for(store, skip, claimed_skip) == t09
+        # FIRE_ONCE returns the latest occurrence at or before admission.
+        assert await occurrence_stands_for(store, fire_once, claimed_fire) == t11
+        # A stale pre-claim snapshot reloads the stored first admission.
+        assert await occurrence_stands_for(store, fire_once, pending_fire) == t11
+
+        published_series = TaskSeries(
+            series_id="s-pub",
+            recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+            task=TaskCreate(type="pub"),
+            misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+        )
+        stale_published = await publish_next_occurrence(store, published_series, now=t08_30)
+        assert stale_published is not None
+        assert stale_published.schedule is not None and stale_published.schedule.admitted_at is None
+        claimed_pub = await store.claim_task("w", TaskQuery(type="pub"))
+        assert claimed_pub is not None
+        assert await occurrence_stands_for(store, published_series, stale_published) == t11
+
+        # Timetable changed in between: answer follows the definition given,
+        # and falls back to the occurrence's own time when none is later.
+        half_hourly = fire_once.model_copy(
+            update={"recurrence": TaskRecurrence(every_seconds=1800, start_at=t09)}
+        )
+        assert await occurrence_stands_for(store, half_hourly, claimed_fire) == _utc(
+            2026, 1, 2, 11, 0
+        )
+        ten_minute = fire_once.model_copy(
+            update={"recurrence": TaskRecurrence(every_seconds=600, start_at=t09)}
+        )
+        assert await occurrence_stands_for(store, ten_minute, claimed_fire) == t11_20
+        later_start = fire_once.model_copy(
+            update={"recurrence": TaskRecurrence(every_seconds=3600, start_at=_utc(2026, 1, 3, 9))}
+        )
+        assert await occurrence_stands_for(store, later_start, claimed_fire) == t09
+
+        # Retry whose first attempt is missing from the store raises ValueError.
+        missing_first = claimed_fire.model_copy(update={"id": "retry-orphan", "schedule": None})
+        await store.complete_task(
+            claimed_fire.id, {}, worker_id="w", claim_generation=claimed_fire.claim_generation
+        )
+        await store.delete_task(claimed_fire.id)
+        with pytest.raises(ValueError, match="admitted"):
+            await occurrence_stands_for(store, fire_once, missing_first)
+
+        # Numbered occurrence after withdrawal (<id>-2) with retry finds its first attempt.
+        clock.value = t08_30
+        numbered = TaskSeries(
+            series_id="s-num",
+            recurrence=TaskRecurrence(every_seconds=3600, start_at=t09),
+            task=TaskCreate(type="num"),
+            misfire_policy=TaskMisfirePolicy.FIRE_ONCE,
+            retry_policy=TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+        )
+        await store.save_task_series(numbered)
+        # Requeue with a changed input withdraws the first 09:00 task and queues 09:00-2.
+        updated = numbered.model_copy(update={"task": TaskCreate(type="num", input={"v": 2})})
+        saved_num = await store.save_task_series(updated, requeue=True)
+        assert saved_num.next_task_id == f"{occurrence_task_id('s-num', t09)}-2"
+        clock.value = t11_20
+        first_num = await store.claim_task("w", TaskQuery(type="num"))
+        assert first_num is not None and first_num.id == saved_num.next_task_id
+        assert await occurrence_stands_for(store, updated, first_num) == t11
+        app = CayuApp(task_store=store, enable_logging=False)
+        try:
+            retry_num = first_num.model_copy(update={"id": "s-num-attempt-2", "schedule": None})
+            assert await occurrence_stands_for(store, updated, retry_num) == t11
+        finally:
+            await app.aclose()
 
     asyncio.run(scenario())

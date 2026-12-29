@@ -5155,6 +5155,7 @@
           "TaskSeriesState",
           "last_occurrence",
           "next_occurrence",
+          "occurrence_stands_for",
           "occurrence_task_id",
           "publish_next_occurrence",
           "reconcile_task_series",
