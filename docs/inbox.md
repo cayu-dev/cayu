@@ -508,7 +508,10 @@ and keeps it one item; raising it after it was resolved opens a new `occurrence`
 is a new item with a new `id`. To ask again about something a person acknowledged,
 pass `reopen=` with the acknowledged occurrence: while the notice is still that occurrence,
 raising opens the next one, in the same transaction, so callers that decided at once open
-one. Resolving a resolved or unknown notice changes nothing.
+one. Pass `reopen_if_changed=True` to ask again only when the stored text differs (after
+redaction, checked in the same transaction): the same text leaves the acknowledged
+occurrence unchanged (title, text, times and acknowledgement stay), while another text
+opens the next occurrence and keeps the acknowledged one with its text. Resolving a resolved or unknown notice changes nothing.
 
 An occurrence that a later one replaced is kept as it stood, with its text, who acknowledged
 or answered it and why it ended. `await app.notice_store.list_earlier_notices(key, limit=20)`

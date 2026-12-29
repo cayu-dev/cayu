@@ -1349,8 +1349,10 @@ A person answers a flag in one of three ways:
   that changed still brings it back, and checks with a `fresh_for` window skip the
   revision until it passes. An entry with no flag can be
   confirmed too. `cayu inbox acknowledge` on the notice acknowledges the flag only. Raising
-  the same flag again keeps it acknowledged, so a confirmed revision isn't flagged again
-  for the same reason;
+  the same flag again without evidence keeps it acknowledged, so a confirmed revision isn't
+  flagged again for the same reason; for a check's finding (with evidence), the same
+  evidence keeps the flag acknowledged and unchanged, while different evidence opens a new
+  occurrence and keeps the acknowledged one with its text;
 - editing the entry publishes a new revision (`cayu knowledge edit ENTRY_ID --revision N`),
   and retiring it archives the revision (`cayu knowledge archive ENTRY_ID --reason ...`).
   The flag is then about a revision that is no longer current, and whoever raised it
@@ -1950,8 +1952,9 @@ Without `CayuApp`, bind the registry where knowledge is shown with
   app, when there is one, so the human-attention handoff hears of it). Its title is the
   verdict's (or "No longer matches what it rests on") and its text "Contradicted by
   <source>: <summary>". The model then sees "May be out of date", as with any flag. A
-  person's "still correct" on the same revision and reason stands: raising again keeps
-  the flag acknowledged, and it isn't shown. Without a notice store the flag isn't kept,
+  person's "still correct" covers the finding they were shown: raising the same evidence
+  again keeps the flag acknowledged and unchanged, and it isn't shown, while different
+  evidence opens a new occurrence and keeps the acknowledged one with its text. Without a notice store the flag isn't kept,
   but the result still shows it. Once a check has found a revision wrong, every later
   use marks it until the flag is acknowledged or resolved, unless flags are turned off:
   with no flag store bound for display (only `knowledge_checks_scope`), the checks' own
@@ -2509,7 +2512,9 @@ from `run_knowledge_flag_maintenance_worker`. Each pass reads the active entries
 namespace, labels and access scope (all of them, or up to `max_entries`), and decides for each revision
 as at use, except that a check with a flag of its own on the revision always reruns, to
 see whether the cause is gone. A wrong verdict becomes a `contradiction` finding with its
-evidence, which the router confirms against the current revision; a check that can't
+evidence, which the router confirms against the current revision; when that flag was
+acknowledged, the same evidence keeps it acknowledged and unchanged while different
+evidence opens a new occurrence (keeping the acknowledged one with its text). A check that can't
 tell (or whose `applies` raises) keeps the flags it raised on that revision; the pass
 resolves the others it no longer finds. It resolves only flags on entries it covered:
 the scan reports the entries it read (`KnowledgeFlagScan.covered`), and a flag on any
@@ -2862,9 +2867,11 @@ on every use on its own, fresh or not, and never makes the others run. A fresh r
 runs only its `EVERY_USE` checks (and its `UNTIL_CHANGED` checks, decided as above). When
 it isn't fresh, every applicable check runs, except:
 
-- one with a flag of its own reasons on the revision, open or acknowledged: the open flag
-  is already shown, and an acknowledged one is a person's "still correct" for that
-  reason, which counts as the check saying so;
+- one with an open flag of its own reasons on the revision, since the open flag is already
+  shown. For a check whose flags on the revision are all acknowledged, the latest
+  acknowledgement time counts as when it last found the revision correct and its ordinary
+  freshness decides; when it then runs and finds the same evidence, the flag stays quiet
+  and the check counts as having said "still correct";
 - one that gave a verdict earlier in the same session, younger than that same window,
   unless an item it watches just changed, as above.
   That memory is per process, keyed by session, check and exact revision, holds the time
@@ -3074,8 +3081,8 @@ applies to it, at once: freshness windows, a confirmation from a moment ago and 
 session's verdicts don't spare it, since the application has just said the source
 changed. The verdicts do what they do elsewhere: still correct records a confirmation, a
 wrong verdict raises a flag on that revision, and can't tell is counted. A person's
-"still correct" on a reason the check finds again stands, and counts as the check saying
-so. An open flag raised earlier stays until a scheduled pass that finds the cause gone
+"still correct" on the same finding stays quiet and counts as the check saying so, while
+different evidence opens a new occurrence and keeps the acknowledged one with its text. An open flag raised earlier stays until a scheduled pass that finds the cause gone
 resolves it, or a person settles it.
 
 With `fingerprint`, a revision whose recorded fingerprint for that item already equals it

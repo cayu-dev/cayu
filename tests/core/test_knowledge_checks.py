@@ -1212,8 +1212,9 @@ def test_a_persons_still_correct_lets_the_other_checks_go_fresh() -> None:
         return await store.read_confirmation("returns", access_scope=_SCOPE)
 
     confirmation = asyncio.run(run())
-    # b ran once more and confirmed it; after that the revision is fresh.
-    assert calls == {"a": 1, "b": 2}
+    # Both windowed checks ran once more together to confirm the revision (a's same
+    # finding stayed acknowledged and counted as still correct); after that it is fresh.
+    assert calls == {"a": 2, "b": 2}
     assert confirmation is not None
 
 
@@ -1860,7 +1861,7 @@ _CONFIRMATION_TABLE = {
     "mixed_passing": (True, (1, 2)),  # fresh: only E runs again
     "mixed_wrong": (False, (2, 1)),  # E's open flag stands for it; W reruns
     "mixed_cannot_tell": (False, (2, 2)),
-    "acknowledged": (True, (1, 0)),  # the person's answer counts for E, so it goes fresh
+    "acknowledged": (True, (1, 2)),  # E is EVERY_USE; its same finding stays quiet so W goes fresh
     "not_applying": (True, (1, 0)),
 }
 
@@ -1875,7 +1876,13 @@ def test_when_a_revision_is_confirmed_at_use(case: str) -> None:
         binding = KnowledgeCheckBinding(checks, notices=notices)
         reader = scoped_knowledge_reader(store, _SCOPE)
         if case == "acknowledged":
-            flag = await raise_knowledge_flag(notices, RETURNS, "e_bad", "Earlier")
+            flag = await raise_knowledge_flag(
+                notices,
+                RETURNS,
+                "e_bad",
+                "Earlier",
+                text=f"Contradicted by {_EVIDENCE.source}: {_EVIDENCE.summary}",
+            )
             await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="p")
         first = await knowledge_use_notes(
             [RETURNS], flags=notices, knowledge=reader, session_id="s1", checks=binding
@@ -2137,3 +2144,595 @@ def test_a_wrong_verdict_stands_when_the_stores_identity_fails_after_the_check()
     assert len(catalog.calls) == 1
     assert [flag.reason for flag in found.flags[refs[0]]] == ["catalog_row_removed"]
     assert refs[0] not in found.unchecked
+
+
+@pytest.mark.parametrize("trigger", ["at_use", "scheduled", "on_change"])
+def test_acknowledged_finding_stays_quiet_and_different_finding_reopens(
+    trigger: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cayu.notices as notices_module
+    from cayu.knowledge.checks import KnowledgeCorrection, knowledge_check_producer
+    from cayu.knowledge.corrections import find_knowledge_correction
+    from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
+    from cayu.knowledge.on_change import recheck_knowledge_on_change
+
+    async def run() -> None:
+        store, notices = await _store(), InMemoryNoticeStore()
+        clock = Clock()
+        clock.now = datetime.now(UTC) - timedelta(days=2)
+        monkeypatch.setattr(notices_module, "_now", clock)
+        source = {"version": "2.5.0", "reason": "version_changed"}
+        calls = 0
+
+        async def check(_subject):
+            nonlocal calls
+            calls += 1
+            return KnowledgeCheckVerdict.wrong(
+                source["reason"],
+                KnowledgeContradictionEvidence(
+                    source="VERSION", summary=f"It says {source['version']}."
+                ),
+                title="Version changed",
+                correction=KnowledgeCorrection(text=f"The current version is {source['version']}."),
+            )
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="version",
+                    reasons=frozenset({"version_changed", "file_removed"}),
+                    run=check,
+                    fresh_for=timedelta(hours=1),
+                )
+            ],
+            clock=clock,
+        )
+        binding = KnowledgeCheckBinding(checks, notices=notices)
+        reader = scoped_knowledge_reader(store, _SCOPE)
+
+        async def run_trigger(session: str):
+            if trigger == "at_use":
+                return await knowledge_use_notes(
+                    [RETURNS], flags=notices, knowledge=reader, session_id=session, checks=binding
+                )
+            if trigger == "scheduled":
+                maintenance = KnowledgeFlagMaintenance(
+                    store,
+                    notices,
+                    namespace="default",
+                    access_scope=_SCOPE,
+                    producers=[
+                        knowledge_check_producer(
+                            checks, store, notices, namespace="default", access_scope=_SCOPE
+                        )
+                    ],
+                )
+                await maintenance.run(now=clock.now)
+                return await knowledge_use_notes(
+                    [RETURNS], flags=notices, knowledge=reader, reader_scope=_SCOPE
+                )
+            await recheck_knowledge_on_change(
+                checks,
+                store,
+                notices,
+                kind="catalog_row",
+                reference="products/4411",
+                access_scope=_SCOPE,
+                deadline_seconds=10,
+            )
+            return await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, reader_scope=_SCOPE
+            )
+
+        # First finding opens occurrence 1 and marks the entry.
+        first_notes = await run_trigger("s1")
+        assert first_notes.flagged
+        [flag] = await list_knowledge_flags(notices)
+        assert (flag.reason, flag.status, flag.notice.occurrence) == ("version_changed", "open", 1)
+        assert flag.text == "Contradicted by VERSION: It says 2.5.0."
+
+        acked = await notices.acknowledge_notice(
+            flag.notice.key, flag.notice.occurrence, by="person", reason="still holds"
+        )
+        # Advance past freshness so at_use runs the check again.
+        clock.now += timedelta(hours=2)
+
+        # Same finding after acknowledgement stays quiet and allows confirmation.
+        same_notes = await run_trigger("s2")
+        assert not same_notes.flagged
+        assert await list_knowledge_flags(notices) == []
+        current_same = await notices.get_notice(flag.notice.key)
+        assert current_same == acked
+        assert await store.read_confirmation("returns", access_scope=_SCOPE) is not None
+
+        # Different evidence under the same reason opens occurrence 2 and keeps occurrence 1's text.
+        source["version"] = "3.0.0"
+        clock.now += timedelta(hours=2)
+        changed_notes = await run_trigger("s3")
+        assert changed_notes.flagged
+        [reopened] = await list_knowledge_flags(notices)
+        assert (reopened.reason, reopened.status, reopened.notice.occurrence) == (
+            "version_changed",
+            "open",
+            2,
+        )
+        assert reopened.text == "Contradicted by VERSION: It says 3.0.0."
+        earlier = await notices.get_notice_occurrence(flag.notice.key, 1)
+        assert earlier is not None
+        assert (earlier.status, earlier.text, earlier.acknowledged_by) == (
+            "acknowledged",
+            "Contradicted by VERSION: It says 2.5.0.",
+            "person",
+        )
+        entry = await store.get_entry("returns", access_scope=_SCOPE)
+        assert entry is not None
+        _, proposal = await find_knowledge_correction(
+            lambda entry_id: store.get_entry(entry_id, access_scope=_SCOPE),
+            entry,
+            "version_changed",
+        )
+        assert proposal is not None and proposal.text == "The current version is 3.0.0."
+
+        # Acknowledge occurrence 2, then raise another reason owned by the same check.
+        await notices.acknowledge_notice(
+            reopened.notice.key, reopened.notice.occurrence, by="person"
+        )
+        source["reason"] = "file_removed"
+        source["version"] = "4.0.0"
+        clock.now += timedelta(hours=2)
+        other_notes = await run_trigger("s4")
+        assert other_notes.flagged
+        open_flags = await list_knowledge_flags(notices)
+        assert [(f.reason, f.status, f.text) for f in open_flags] == [
+            ("file_removed", "open", "Contradicted by VERSION: It says 4.0.0.")
+        ]
+        kept_v2 = await notices.get_notice(reopened.notice.key)
+        assert kept_v2 is not None and kept_v2.text == "Contradicted by VERSION: It says 3.0.0."
+
+    asyncio.run(run())
+
+
+def test_at_use_acknowledged_flag_respects_freshness_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cayu.notices as notices_module
+    from cayu.knowledge.checks import UNTIL_CHANGED
+
+    async def run() -> None:
+        # 1. Plain default check (plain_floor) and windowed check (fresh_for):
+        #    skipped inside freshness, run after it.
+        for fresh_for, inside, outside in (
+            (None, timedelta(seconds=30), timedelta(seconds=90)),
+            (timedelta(hours=1), timedelta(minutes=30), timedelta(hours=2)),
+        ):
+            store, notices = await _store(), InMemoryNoticeStore()
+            clock = Clock()
+            clock.now = datetime.now(UTC) - timedelta(days=2)
+            monkeypatch.setattr(notices_module, "_now", clock)
+            calls = 0
+            version = {"v": "2.5.0"}
+
+            async def check(_subject, *, _v=version):
+                nonlocal calls
+                calls += 1
+                return KnowledgeCheckVerdict.wrong(
+                    "version_changed",
+                    KnowledgeContradictionEvidence(source="VERSION", summary=f"It says {_v['v']}."),
+                )
+
+            checks = KnowledgeChecks(
+                [
+                    KnowledgeCheck(
+                        id="version",
+                        reasons=frozenset({"version_changed"}),
+                        run=check,
+                        fresh_for=fresh_for,
+                    )
+                ],
+                clock=clock,
+            )
+            binding = KnowledgeCheckBinding(checks, notices=notices)
+            reader = scoped_knowledge_reader(store, _SCOPE)
+
+            await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s1", checks=binding
+            )
+            assert calls == 1
+            [flag] = await list_knowledge_flags(notices)
+            # While the flag is open, advancing past freshness still skips the check.
+            clock.now += outside
+            await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s2", checks=binding
+            )
+            assert calls == 1
+
+            acked = await notices.acknowledge_notice(
+                flag.notice.key, flag.notice.occurrence, by="person"
+            )
+            ack_at = acked.acknowledged_at
+            assert ack_at is not None
+
+            # Inside freshness from acknowledgement: check is not run.
+            clock.now = ack_at + inside
+            notes_inside = await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s3", checks=binding
+            )
+            assert calls == 1
+            assert not notes_inside.flagged
+
+            # Past freshness: check runs, finds same text -> stays quiet and confirms.
+            clock.now = ack_at + outside
+            notes_after = await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s4", checks=binding
+            )
+            assert calls == 2
+            assert not notes_after.flagged
+            assert await store.read_confirmation("returns", access_scope=_SCOPE) is not None
+
+            # Inside freshness from that confirmation: check rests again.
+            clock.now += inside
+            await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s5", checks=binding
+            )
+            assert calls == 2
+
+            # Past freshness with new evidence: check runs and reopens.
+            version["v"] = "3.0.0"
+            clock.now += outside
+            notes_new = await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s6", checks=binding
+            )
+            assert calls == 3
+            assert notes_new.flagged
+
+        # 2. EVERY_USE check runs on every use after acknowledgement.
+        store, notices = await _store(), InMemoryNoticeStore()
+        clock = Clock()
+        clock.now = datetime.now(UTC) - timedelta(days=2)
+        monkeypatch.setattr(notices_module, "_now", clock)
+        every_calls = 0
+        every_v = {"v": "1.0"}
+
+        async def every_check(_subject):
+            nonlocal every_calls
+            every_calls += 1
+            return KnowledgeCheckVerdict.wrong(
+                "version_changed",
+                KnowledgeContradictionEvidence(
+                    source="VERSION", summary=f"It says {every_v['v']}."
+                ),
+            )
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="every",
+                    reasons=frozenset({"version_changed"}),
+                    run=every_check,
+                    fresh_for=EVERY_USE,
+                )
+            ],
+            clock=clock,
+        )
+        binding = KnowledgeCheckBinding(checks, notices=notices)
+        reader = scoped_knowledge_reader(store, _SCOPE)
+        await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="e1", checks=binding
+        )
+        [eflag] = await list_knowledge_flags(notices)
+        await notices.acknowledge_notice(eflag.notice.key, eflag.notice.occurrence, by="person")
+        notes_same = await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="e2", checks=binding
+        )
+        assert every_calls == 2 and not notes_same.flagged
+        every_v["v"] = "2.0"
+        notes_diff = await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="e3", checks=binding
+        )
+        assert every_calls == 3 and notes_diff.flagged
+
+        # 3. UNTIL_CHANGED check uses acknowledgement time for recheck_floor and fingerprints.
+        store, notices = await _store(), InMemoryNoticeStore()
+        clock = Clock()
+        clock.now = datetime.now(UTC) - timedelta(days=2)
+        monkeypatch.setattr(notices_module, "_now", clock)
+        fp = {"v": "v1"}
+        recheck_v = {"v": "old"}
+        recheck_calls = 0
+
+        async def plain_fp(_subject):
+            return KnowledgeCheckVerdict.still_correct(
+                [
+                    KnowledgeBasisRefresh(
+                        kind="catalog_row", reference="products/4411", fingerprint=fp["v"]
+                    )
+                ]
+            )
+
+        async def recheck_fn(_subject):
+            nonlocal recheck_calls
+            recheck_calls += 1
+            return KnowledgeCheckVerdict.wrong(
+                "recheck_bad",
+                KnowledgeContradictionEvidence(
+                    source="VERSION", summary=f"It says {recheck_v['v']}."
+                ),
+            )
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="plain",
+                    reasons=frozenset({"plain_bad"}),
+                    run=plain_fp,
+                    basis_kinds=frozenset({"catalog_row"}),
+                    fresh_for=EVERY_USE,
+                ),
+                KnowledgeCheck(
+                    id="recheck",
+                    reasons=frozenset({"recheck_bad"}),
+                    run=recheck_fn,
+                    basis_kinds=frozenset({"catalog_row"}),
+                    fresh_for=UNTIL_CHANGED,
+                ),
+            ],
+            clock=clock,
+        )
+        binding = KnowledgeCheckBinding(checks, notices=notices)
+        reader = scoped_knowledge_reader(store, _SCOPE)
+        await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="u1", checks=binding
+        )
+        assert recheck_calls == 1
+        [rflag] = await list_knowledge_flags(notices)
+        racked = await notices.acknowledge_notice(
+            rflag.notice.key, rflag.notice.occurrence, by="person"
+        )
+        assert racked.acknowledged_at is not None
+
+        # Fingerprint unchanged -> recheck stands, not rerun.
+        clock.now = racked.acknowledged_at + timedelta(minutes=20)
+        notes_unchanged = await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="u2", checks=binding
+        )
+        assert recheck_calls == 1 and not notes_unchanged.flagged and not notes_unchanged.unchecked
+
+        # Fingerprint changed inside recheck_floor -> held (not rerun, marked unchecked).
+        fp["v"] = "v2"
+        clock.now = racked.acknowledged_at + timedelta(minutes=2)
+        notes_held = await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="u3", checks=binding
+        )
+        assert recheck_calls == 1 and RETURNS in notes_held.unchecked
+
+        # Fingerprint changed past recheck_floor with new evidence -> runs and reopens!
+        recheck_v["v"] = "new"
+        clock.now = racked.acknowledged_at + timedelta(minutes=20)
+        notes_reopened = await knowledge_use_notes(
+            [RETURNS], flags=notices, knowledge=reader, session_id="u4", checks=binding
+        )
+        assert recheck_calls == 2 and notes_reopened.flagged
+        [rflag2] = await list_knowledge_flags(notices)
+        assert (rflag2.notice.occurrence, rflag2.text) == (
+            2,
+            "Contradicted by VERSION: It says new.",
+        )
+
+    asyncio.run(run())
+
+
+def test_acknowledged_flag_with_writer_only_binding_clears_kept_blocker() -> None:
+    from cayu import CayuApp
+
+    async def run() -> None:
+        store, notices = await _store(), InMemoryNoticeStore()
+        app = CayuApp(enable_logging=False, notice_store=notices)
+        try:
+
+            async def check(_subject):
+                return KnowledgeCheckVerdict.wrong(
+                    "version_changed",
+                    KnowledgeContradictionEvidence(source="VERSION", summary="It says 2.5.0."),
+                )
+
+            checks = KnowledgeChecks(
+                [
+                    KnowledgeCheck(
+                        id="version",
+                        reasons=frozenset({"version_changed"}),
+                        run=check,
+                        fresh_for=EVERY_USE,
+                    )
+                ]
+            )
+            binding = KnowledgeCheckBinding(checks, notices=None, writer=app)
+            reader = scoped_knowledge_reader(store, _SCOPE)
+
+            first = await knowledge_use_notes(
+                [RETURNS], flags=None, knowledge=reader, session_id="s1", checks=binding
+            )
+            assert first.flagged
+            [flag] = await list_knowledge_flags(notices)
+            await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="person")
+
+            # On the next use, keep_shown sees the prior kept wrong verdict, then the check
+            # reruns and _raise returns the acknowledged flag: it clears the blocker and
+            # allows confirmation.
+            second = await knowledge_use_notes(
+                [RETURNS], flags=None, knowledge=reader, session_id="s2", checks=binding
+            )
+            assert not second.flagged
+            assert await store.read_confirmation("returns", access_scope=_SCOPE) is not None
+        finally:
+            await app.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["wait", "proceed", "on_change"])
+def test_stale_check_repeating_acknowledged_finding_does_not_overwrite_concurrent_reopen(
+    mode: str,
+) -> None:
+    from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.knowledge.corrections import find_knowledge_correction
+    from cayu.knowledge.on_change import recheck_knowledge_on_change
+
+    async def run() -> None:
+        store, notices = await _store(), InMemoryNoticeStore()
+        store_id = await store.read_store_identity()
+        first = await raise_knowledge_flag(
+            notices,
+            RETURNS,
+            "version_changed",
+            "Version changed",
+            text="Contradicted by VERSION: It says 2.5.0.",
+            store_id=store_id,
+        )
+        await notices.acknowledge_notice(
+            first.notice.key, first.notice.occurrence, by="person", reason="accepted 2.5.0"
+        )
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def stale_check(_subject):
+            started.set()
+            await release.wait()
+            return KnowledgeCheckVerdict.wrong(
+                "version_changed",
+                KnowledgeContradictionEvidence(source="VERSION", summary="It says 2.5.0."),
+                title="Version changed",
+                correction=KnowledgeCorrection(text="The current version is 2.5.0."),
+            )
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="version",
+                    reasons=frozenset({"version_changed"}),
+                    run=stale_check,
+                    fresh_for=EVERY_USE,
+                )
+            ],
+            while_rechecking="proceed" if mode == "proceed" else "wait",
+            deadline_seconds=5,
+            check_timeout_seconds=5,
+        )
+        binding = KnowledgeCheckBinding(checks, notices=notices)
+        reader = scoped_knowledge_reader(store, _SCOPE)
+
+        if mode == "wait":
+            task = asyncio.create_task(
+                knowledge_use_notes(
+                    [RETURNS], flags=notices, knowledge=reader, session_id="s1", checks=binding
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+        elif mode == "proceed":
+            proceed_notes = await knowledge_use_notes(
+                [RETURNS], flags=notices, knowledge=reader, session_id="s1", checks=binding
+            )
+            assert RETURNS in proceed_notes.rechecking
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task = None
+        else:
+            task = asyncio.create_task(
+                recheck_knowledge_on_change(
+                    checks,
+                    store,
+                    notices,
+                    kind="catalog_row",
+                    reference="products/4411",
+                    fingerprint="v3",
+                    access_scope=_SCOPE,
+                    deadline_seconds=5,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+
+        # While the stale check is waiting with 2.5.0, a concurrent on-change check sees 3.0.0
+        # and reopens occurrence 2 with new evidence and a correction for 3.0.0.
+        async def fresh_check(_subject):
+            return KnowledgeCheckVerdict.wrong(
+                "version_changed",
+                KnowledgeContradictionEvidence(source="VERSION", summary="It says 3.0.0."),
+                title="Version changed",
+                correction=KnowledgeCorrection(text="The current version is 3.0.0."),
+            )
+
+        fresh_checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="version",
+                    reasons=frozenset({"version_changed"}),
+                    run=fresh_check,
+                )
+            ]
+        )
+        await recheck_knowledge_on_change(
+            fresh_checks,
+            store,
+            notices,
+            kind="catalog_row",
+            reference="products/4411",
+            access_scope=_SCOPE,
+            deadline_seconds=5,
+        )
+
+        # Now let the stale check finish with its 2.5.0 finding.
+        release.set()
+        if task is not None:
+            result = await asyncio.wait_for(task, timeout=5)
+            if mode == "wait":
+                assert result.flagged
+                assert [f.text for f in result.flags_for(RETURNS)] == [
+                    "Contradicted by VERSION: It says 3.0.0."
+                ]
+            else:
+                assert result.confirmed == 0 and result.flagged == 1
+        else:
+            for _ in range(500):
+                if checks.health().rechecking == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert checks.health().rechecking == 0
+
+        # The stale run must NOT have confirmed the revision or recorded fingerprint "v3".
+        assert await store.read_confirmation("returns", access_scope=_SCOPE) is None
+        if mode == "on_change":
+            retry = await recheck_knowledge_on_change(
+                fresh_checks,
+                store,
+                notices,
+                kind="catalog_row",
+                reference="products/4411",
+                fingerprint="v3",
+                access_scope=_SCOPE,
+                deadline_seconds=5,
+            )
+            assert retry.already_current == 0 and retry.flagged == 1
+
+        # Occurrence 2 with 3.0.0 must stay open and intact, occurrence 1 keeps 2.5.0,
+        # and the proposed correction remains 3.0.0 (not overwritten with 2.5.0).
+        [current] = await list_knowledge_flags(notices)
+        assert (current.notice.occurrence, current.status, current.text) == (
+            2,
+            "open",
+            "Contradicted by VERSION: It says 3.0.0.",
+        )
+        earlier = await notices.get_notice_occurrence(first.notice.key, 1)
+        assert earlier is not None
+        assert (earlier.status, earlier.text) == (
+            "acknowledged",
+            "Contradicted by VERSION: It says 2.5.0.",
+        )
+        entry = await store.get_entry("returns", access_scope=_SCOPE)
+        assert entry is not None
+        _, proposal = await find_knowledge_correction(
+            lambda entry_id: store.get_entry(entry_id, access_scope=_SCOPE),
+            entry,
+            "version_changed",
+        )
+        assert proposal is not None and proposal.text == "The current version is 3.0.0."
+
+    asyncio.run(run())

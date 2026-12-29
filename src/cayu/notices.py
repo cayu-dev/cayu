@@ -279,7 +279,7 @@ def _record_bytes(notice: Notice) -> int:
     )
 
 
-def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
+def _fitted(notice: Notice, fields: tuple[str, ...], *, warn: bool = True) -> Notice:
     """``notice`` within ``NOTICE_RECORD_MAX_BYTES``, cutting the largest of ``fields`` first.
 
     Each field is cut at most once, to the longest prefix that fits, so a short field (an
@@ -309,13 +309,28 @@ def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
             else:
                 high = middle - 1
         notice = notice.model_copy(update={field: value[:low] + _CUT_MARK})
-        _LOG.warning(
-            "Notice %r: its %s was cut to fit the %d-byte durable record limit.",
-            notice.key,
-            field.removeprefix("acknowledged_").removeprefix("resolved_"),
-            NOTICE_RECORD_MAX_BYTES,
-        )
+        if warn:
+            _LOG.warning(
+                "Notice %r: its %s was cut to fit the %d-byte durable record limit.",
+                notice.key,
+                field.removeprefix("acknowledged_").removeprefix("resolved_"),
+                NOTICE_RECORD_MAX_BYTES,
+            )
     return notice
+
+
+def _same_stored_text(current: Notice, text: str | None) -> bool:
+    """Whether ``text`` (already redacted) would be stored as ``current.text``."""
+
+    if current.text == text:
+        return True
+    if current.text is None or text is None or not current.text.endswith(_CUT_MARK):
+        return False
+    try:
+        fitted = _fitted(current.model_copy(update={"text": text}), ("text",), warn=False)
+    except ValueError:
+        return False
+    return fitted.text == current.text
 
 
 def _now() -> datetime:
@@ -631,6 +646,7 @@ class NoticeStore(ABC):
         text: str | None = None,
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
+        reopen_if_changed: bool = False,
         text_audience: str | None = None,
         role: str | None = None,
         agent: str | None = None,
@@ -643,6 +659,11 @@ class NoticeStore(ABC):
         ``reopen`` names an acknowledged occurrence: while the notice is still that
         occurrence, raising opens the next one instead of updating it, in the same
         transaction. So callers that decided at once to ask again open one occurrence.
+        With ``reopen_if_changed=True``, raising over an acknowledged occurrence compares
+        ``text`` as it would be stored (after redaction) with that occurrence's text in the
+        same transaction: the same text leaves the acknowledged occurrence unchanged (title,
+        text, times and acknowledgement stay), while another text opens the next occurrence
+        and keeps the acknowledged one with its text.
         ``text_audience`` (``Notice.text_audience``) is written with the text, every time,
         bound to the text as stored. ``role``, ``agent``, ``link`` and ``fields`` are
         replaced every time too, and are never cut: they are refused when they leave no
@@ -663,6 +684,8 @@ class NoticeStore(ABC):
             raise ValueError(f"severity must be one of {', '.join(NOTICE_SEVERITIES)}.")
         if reopen is not None and (type(reopen) is not int or reopen < 1):
             raise ValueError("reopen must name an occurrence: a whole number of at least 1.")
+        if type(reopen_if_changed) is not bool:
+            raise TypeError("reopen_if_changed must be a bool.")
         if text_audience is not None and (
             type(text_audience) is not str
             or len(text_audience.encode("utf-8")) > NOTICE_RECORD_MAX_BYTES
@@ -725,7 +748,11 @@ class NoticeStore(ABC):
                 if same and state in ("answered", "expired"):
                     return None
                 if same and state != "acknowledged":
-                    return updated_occurrence(current, now)
+                    if reopen_if_changed and current.status == "acknowledged":
+                        if _same_stored_text(current, text):
+                            return None
+                    else:
+                        return updated_occurrence(current, now)
             fresh = Notice(
                 key=key,
                 occurrence=first if current is None else current.occurrence + 1,

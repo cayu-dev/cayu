@@ -42,6 +42,7 @@ import json
 import logging
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
@@ -88,6 +89,17 @@ from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_curs
 from cayu.notices import NoticeConflict, NoticeSeverity, NoticeStore
 
 _LOG = logging.getLogger(__name__)
+#: The active pass's notice writer while its producers scan (so a check producer can redact
+#: and record through the same writer the pass uses, such as ``CayuApp``).
+_PASS_WRITER: ContextVar[NoticeWriter | None] = ContextVar(
+    "cayu_knowledge_flag_maintenance_writer", default=None
+)
+
+
+def _current_flag_maintenance_writer() -> NoticeWriter | None:
+    return _PASS_WRITER.get()
+
+
 #: Most entries one pass reads to settle flags its scan didn't cover; the rest wait for the
 #: next pass (``KnowledgeFlagMaintenanceResult.settling_truncated``).
 MAX_KNOWLEDGE_FLAG_SETTLE_READS = 500
@@ -319,20 +331,24 @@ class KnowledgeFlagMaintenance:
             await store_flags.listed(statuses=("open", "acknowledged")) if self._producers else []
         )
         incomplete: list[str] = []
-        for producer in self._producers:
-            with recheck_charge_scope(rechecks):
-                scan = await producer.scan()
-            covered[producer.id] = scan.covered
-            for finding in scan.findings:
-                if finding.reason not in producer.reasons:
-                    raise ValueError(
-                        f"Producer {producer.id!r} found reason {finding.reason!r} it doesn't own."
-                    )
-                found.append((producer, finding))
-            if scan.complete:
-                complete.append(producer)
-            else:
-                incomplete.append(producer.id)
+        writer_token = _PASS_WRITER.set(self._writer)
+        try:
+            for producer in self._producers:
+                with recheck_charge_scope(rechecks):
+                    scan = await producer.scan()
+                covered[producer.id] = scan.covered
+                for finding in scan.findings:
+                    if finding.reason not in producer.reasons:
+                        raise ValueError(
+                            f"Producer {producer.id!r} found reason {finding.reason!r} it doesn't own."
+                        )
+                    found.append((producer, finding))
+                if scan.complete:
+                    complete.append(producer)
+                else:
+                    incomplete.append(producer.id)
+        finally:
+            _PASS_WRITER.reset(writer_token)
 
         # Rejected because the entry moved on to another revision, which is for good.
         replaced: set[tuple[KnowledgeRevisionRef, str]] = set()
@@ -360,6 +376,7 @@ class KnowledgeFlagMaintenance:
                         f.title,
                         text=f.flag_text,
                         severity=f.severity,
+                        reopen_if_changed=f.evidence is not None,
                         audience=f.audience,
                     )
                 )

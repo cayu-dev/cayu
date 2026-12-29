@@ -703,8 +703,14 @@ async def test_when_a_revision_is_confirmed_on_a_schedule(stores, case: str) -> 
     entry = _entry("returns", "4411")
     await knowledge.create_entry(entry, access_scope=SCOPE)
     if case == "acknowledged":
+        from tests.core.test_knowledge_checks import _EVIDENCE
+
         flag = await raise_knowledge_flag(
-            notices, KnowledgeRevisionRef(entry_id="returns", revision=1), "e_bad", "Earlier"
+            notices,
+            KnowledgeRevisionRef(entry_id="returns", revision=1),
+            "e_bad",
+            "Earlier",
+            text=f"Contradicted by {_EVIDENCE.source}: {_EVIDENCE.summary}",
         )
         await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="p")
     calls, seen = {"W": 0, "E": 0}, []
@@ -1176,3 +1182,305 @@ async def test_max_entries_may_be_left_out_or_none() -> None:
     catalog = Catalog({"products/4411", "products/5000"})
     result = await _pass(knowledge, notices, catalog.checks(), max_entries=None).run()
     assert catalog.calls == 2 and result.incomplete == ()
+
+
+async def test_scheduled_pass_reopens_changed_evidence_and_leaves_plain_producers_alone(
+    stores,
+) -> None:
+    from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.knowledge.corrections import find_knowledge_correction
+    from cayu.knowledge.flag_maintenance import (
+        KnowledgeFlagFinding,
+        KnowledgeFlagProducer,
+        KnowledgeFlagScan,
+    )
+
+    knowledge, notices = stores
+    await knowledge.create_entry(_entry("returns", "4411"), access_scope=SCOPE)
+    ref = KnowledgeRevisionRef(entry_id="returns", revision=1)
+    source = {"version": "2.5.0", "reason": "version_changed"}
+
+    async def check(_subject):
+        return KnowledgeCheckVerdict.wrong(
+            source["reason"],
+            KnowledgeContradictionEvidence(
+                source="VERSION", summary=f"It says {source['version']}."
+            ),
+            title="Version changed",
+            correction=KnowledgeCorrection(text=f"The current version is {source['version']}."),
+        )
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="version",
+                reasons=frozenset({"version_changed", "file_removed"}),
+                run=check,
+            )
+        ]
+    )
+    plain_text = {"value": "First note"}
+
+    async def plain_scan() -> KnowledgeFlagScan:
+        return KnowledgeFlagScan(
+            findings=(
+                KnowledgeFlagFinding(
+                    ref=ref,
+                    reason="plain_note",
+                    title="Plain producer finding",
+                    text=plain_text["value"],
+                ),
+            ),
+            covered=frozenset({"returns"}),
+        )
+
+    maintenance = KnowledgeFlagMaintenance(
+        knowledge,
+        notices,
+        namespace=NAMESPACE,
+        access_scope=SCOPE,
+        producers=[
+            knowledge_check_producer(
+                checks, knowledge, notices, namespace=NAMESPACE, access_scope=SCOPE
+            ),
+            KnowledgeFlagProducer(
+                id="plain-producer",
+                version="1",
+                reasons=frozenset({"plain_note"}),
+                scan=plain_scan,
+            ),
+        ],
+    )
+
+    await maintenance.run()
+    by_reason = {flag.reason: flag for flag in await list_knowledge_flags(notices)}
+    assert set(by_reason) == {"version_changed", "plain_note"}
+
+    acked_check = await notices.acknowledge_notice(
+        by_reason["version_changed"].notice.key,
+        by_reason["version_changed"].notice.occurrence,
+        by="reviewer",
+    )
+    await notices.acknowledge_notice(
+        by_reason["plain_note"].notice.key,
+        by_reason["plain_note"].notice.occurrence,
+        by="reviewer",
+    )
+
+    # Same evidence on the check stays quiet and allows confirmation; plain producer without
+    # evidence stays acknowledged even when its text changes.
+    plain_text["value"] = "Updated note"
+    await maintenance.run()
+    assert await list_knowledge_flags(notices) == []
+    assert await notices.get_notice(acked_check.key) == acked_check
+    plain_after = await notices.get_notice(by_reason["plain_note"].notice.key)
+    assert plain_after is not None and plain_after.status == "acknowledged"
+    assert plain_after.occurrence == 1 and plain_after.text == "Updated note"
+    assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is not None
+
+    # Different evidence under the same reason reopens occurrence 2 and proposes its correction,
+    # while occurrence 1 keeps its original text.
+    source["version"] = "3.0.0"
+    await maintenance.run()
+    [reopened] = await list_knowledge_flags(notices)
+    assert (reopened.reason, reopened.status, reopened.notice.occurrence) == (
+        "version_changed",
+        "open",
+        2,
+    )
+    assert reopened.text == "Contradicted by VERSION: It says 3.0.0."
+    earlier = await notices.get_notice_occurrence(acked_check.key, 1)
+    assert earlier is not None
+    assert (earlier.status, earlier.text) == (
+        "acknowledged",
+        "Contradicted by VERSION: It says 2.5.0.",
+    )
+    entry = await knowledge.get_entry("returns", access_scope=SCOPE)
+    assert entry is not None
+    _, proposal = await find_knowledge_correction(
+        lambda entry_id: knowledge.get_entry(entry_id, access_scope=SCOPE),
+        entry,
+        "version_changed",
+    )
+    assert proposal is not None and proposal.text == "The current version is 3.0.0."
+
+    # Another reason owned by the same check opens an open flag.
+    await notices.acknowledge_notice(reopened.notice.key, reopened.notice.occurrence, by="reviewer")
+    source["reason"] = "file_removed"
+    source["version"] = "4.0.0"
+    await maintenance.run()
+    [other] = await list_knowledge_flags(notices)
+    assert (other.reason, other.status, other.text) == (
+        "file_removed",
+        "open",
+        "Contradicted by VERSION: It says 4.0.0.",
+    )
+
+
+async def test_scheduled_pass_redacts_before_comparing_and_recording_with_app_writer() -> None:
+    from cayu import CayuApp
+    from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.vaults.redaction import SecretRedactor
+
+    secret = "fake-test-secret-" + "0" * 30
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry("returns", "4411"), access_scope=SCOPE)
+    app = CayuApp(
+        enable_logging=False,
+        notice_store=notices,
+        secret_redactor=SecretRedactor(secret),
+    )
+    try:
+        version = {"v": "2.5.0"}
+
+        async def check(_subject):
+            return KnowledgeCheckVerdict.wrong(
+                "version_changed",
+                KnowledgeContradictionEvidence(
+                    source="VERSION", summary=f"It says {version['v']} with {secret}."
+                ),
+                title="Version changed",
+                correction=KnowledgeCorrection(text=f"Version is {version['v']}."),
+            )
+
+        checks_propose = KnowledgeChecks(
+            [KnowledgeCheck(id="version", reasons=frozenset({"version_changed"}), run=check)]
+        )
+        maintenance_propose = KnowledgeFlagMaintenance(
+            knowledge,
+            notices,
+            writer=app,
+            namespace=NAMESPACE,
+            access_scope=SCOPE,
+            producers=[
+                knowledge_check_producer(
+                    checks_propose, knowledge, notices, namespace=NAMESPACE, access_scope=SCOPE
+                )
+            ],
+        )
+
+        await maintenance_propose.run()
+        [flag] = await list_knowledge_flags(notices)
+        assert flag.text is not None and secret not in flag.text
+        acked = await notices.acknowledge_notice(
+            flag.notice.key, flag.notice.occurrence, by="reviewer"
+        )
+
+        # Same finding containing the secret matches the redacted stored text: stays quiet,
+        # emits keeps=True (nothing raised), and confirms the revision.
+        same_result = await maintenance_propose.run()
+        assert same_result.raised == ()
+        assert await list_knowledge_flags(notices) == []
+        assert await notices.get_notice(acked.key) == acked
+        assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is not None
+
+        # On scheduled auto-correction (wrong="correct", no prior proposal) with new evidence
+        # containing the secret, _record writes occurrence 2 through writer=app so the secret
+        # is redacted before storage and comparison, then applies revision 2.
+        await knowledge.create_entry(_entry("warranty", "5000"), access_scope=SCOPE)
+        warranty_ref = KnowledgeRevisionRef(entry_id="warranty", revision=1)
+        warranty_flag = await raise_knowledge_flag(
+            app,
+            warranty_ref,
+            "warranty_changed",
+            "Warranty changed",
+            text=f"Contradicted by VERSION: It says 2.5.0 with {secret}.",
+            store_id=await knowledge.read_store_identity(),
+            reader=notices,
+        )
+        assert warranty_flag.text is not None and secret not in warranty_flag.text
+        await notices.acknowledge_notice(
+            warranty_flag.notice.key, warranty_flag.notice.occurrence, by="reviewer"
+        )
+
+        async def warranty_check(subject):
+            if subject.entry.id != "warranty":
+                return KnowledgeCheckVerdict.still_correct()
+            return KnowledgeCheckVerdict.wrong(
+                "warranty_changed",
+                KnowledgeContradictionEvidence(
+                    source="VERSION", summary=f"It says 3.0.0 with {secret}."
+                ),
+                title="Warranty changed",
+                correction=KnowledgeCorrection(text="Version is 3.0.0."),
+            )
+
+        checks_correct = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="warranty",
+                    reasons=frozenset({"warranty_changed"}),
+                    run=warranty_check,
+                )
+            ],
+            wrong="correct",
+        )
+        maintenance_correct = KnowledgeFlagMaintenance(
+            knowledge,
+            notices,
+            writer=app,
+            namespace=NAMESPACE,
+            access_scope=SCOPE,
+            producers=[
+                knowledge_check_producer(
+                    checks_correct, knowledge, notices, namespace=NAMESPACE, access_scope=SCOPE
+                )
+            ],
+        )
+        await maintenance_correct.run()
+        recorded = await notices.get_notice(warranty_flag.notice.key)
+        assert recorded is not None and recorded.occurrence == 2
+        assert recorded.text is not None and secret not in recorded.text
+        assert "3.0.0" in recorded.text
+        updated_entry = await knowledge.get_entry("warranty", access_scope=SCOPE)
+        assert updated_entry is not None and updated_entry.revision == 2
+    finally:
+        await app.aclose()
+
+
+async def test_scheduled_pass_still_accepted_does_not_overwrite_concurrent_reopen() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry("returns", "4411"), access_scope=SCOPE)
+    ref = KnowledgeRevisionRef(entry_id="returns", revision=1)
+    first_flag = await raise_knowledge_flag(
+        notices,
+        ref,
+        "version_changed",
+        "Version changed",
+        text="Contradicted by VERSION: It says 2.5.0.",
+        store_id=await knowledge.read_store_identity(),
+    )
+    await notices.acknowledge_notice(
+        first_flag.notice.key, first_flag.notice.occurrence, by="reviewer"
+    )
+
+    async def stale_check(_subject):
+        # Simulate a concurrent at-use or on-change check reopening occurrence 2 with new text
+        # while this scheduled pass is still running against stale source data.
+        await raise_knowledge_flag(
+            notices,
+            ref,
+            "version_changed",
+            "Version changed",
+            text="Contradicted by VERSION: It says 3.0.0.",
+            reopen_if_changed=True,
+            store_id=await knowledge.read_store_identity(),
+        )
+        return KnowledgeCheckVerdict.wrong(
+            "version_changed",
+            KnowledgeContradictionEvidence(source="VERSION", summary="It says 2.5.0."),
+            title="Version changed",
+        )
+
+    checks = KnowledgeChecks(
+        [KnowledgeCheck(id="version", reasons=frozenset({"version_changed"}), run=stale_check)]
+    )
+    result = await _pass(knowledge, notices, checks).run()
+    assert result.raised == ()
+    assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is None
+    [current] = await list_knowledge_flags(notices)
+    assert (current.notice.occurrence, current.status, current.text) == (
+        2,
+        "open",
+        "Contradicted by VERSION: It says 3.0.0.",
+    )

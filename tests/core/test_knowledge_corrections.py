@@ -307,7 +307,13 @@ def test_a_persons_still_correct_stands_against_a_correction() -> None:
     async def run():
         store = await _store()
         notices = InMemoryNoticeStore()
-        flag = await raise_knowledge_flag(notices, NOTE, REASON, "Renamed")
+        flag = await raise_knowledge_flag(
+            notices,
+            NOTE,
+            REASON,
+            "Renamed",
+            text=f"Contradicted by {_EVIDENCE.source}: {_EVIDENCE.summary}",
+        )
         await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="person")
         check = Renamed()
         checks = KnowledgeChecks([check.check()])

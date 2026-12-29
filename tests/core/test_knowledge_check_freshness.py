@@ -666,7 +666,13 @@ async def test_a_plain_check_that_shows_nothing_about_the_items_spares_no_rechec
     else:
         source = Source()
         source.verdict = KnowledgeCheckVerdict.wrong("digest_gone", _EVIDENCE)
-        flag = await raise_knowledge_flag(notices, NOTE, "digest_gone", "Earlier")
+        flag = await raise_knowledge_flag(
+            notices,
+            NOTE,
+            "digest_gone",
+            "Earlier",
+            text=f"Contradicted by {_EVIDENCE.source}: {_EVIDENCE.summary}",
+        )
         await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="person")
     checks = KnowledgeChecks([source.check(), recheck.check()], clock=clock)
     await _pass(knowledge, notices, checks).run()
@@ -1475,7 +1481,14 @@ async def test_an_acknowledged_windowed_check_leaves_the_others_window_renewed(
     knowledge, notices = stores
     await _seed(knowledge)
     clock, plain, first, second, recheck = Clock(), Source(), Source(None), Source(None), Recheck()
-    flag = await raise_knowledge_flag(notices, NOTE, "w1_gone", "Earlier")
+    first.verdict = KnowledgeCheckVerdict.wrong("w1_gone", _EVIDENCE)
+    flag = await raise_knowledge_flag(
+        notices,
+        NOTE,
+        "w1_gone",
+        "Earlier",
+        text=f"Contradicted by {_EVIDENCE.source}: {_EVIDENCE.summary}",
+    )
     await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="person")
     hour = timedelta(hours=1)
     checks = KnowledgeChecks(
@@ -1505,15 +1518,15 @@ async def test_an_acknowledged_windowed_check_leaves_the_others_window_renewed(
     use = Uses(knowledge, notices, checks)
     await use("s1")
     clock.now += timedelta(hours=2)
-    before = (second.calls, writes)
+    before = (first.calls, second.calls, writes)
     for index in range(5):
         await use(f"n{index}")
         clock.now += timedelta(minutes=2)
-    # The window was renewed once, by the check that ran; the acknowledged one is a
-    # person's "still correct" and never holds the window open.
-    assert second.calls - before[0] == 1
-    assert writes - before[1] == 1
-    assert first.calls == 0
+    # Both windowed checks ran once after the window expired (first repeated its
+    # acknowledged finding and renewed alongside second) and neither holds the window open.
+    assert first.calls - before[0] == 1
+    assert second.calls - before[1] == 1
+    assert writes - before[2] == 1
 
 
 async def test_more_renewals_than_the_cap_keep_the_newest_instead_of_refusing() -> None:

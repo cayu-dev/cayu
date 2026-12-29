@@ -46,6 +46,7 @@ from cayu.knowledge.checks import (
     KnowledgeChecks,
     KnowledgeCheckSubject,
     KnowledgeCheckVerdict,
+    _accepted_flag,
     _checks_confirmer,
     _confirm,
     _disagree,
@@ -55,19 +56,22 @@ from cayu.knowledge.checks import (
     _seconds,
     _settle_corrections,
     _validity,
+    _verify_accepted_flag,
     scoped_knowledge_reader,
 )
-from cayu.knowledge.flags import NoticeWriter, raise_knowledge_flag
+from cayu.knowledge.flags import KnowledgeFlag, NoticeWriter, StoreFlags, raise_knowledge_flag
 from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     KnowledgeBasisItem,
     KnowledgeEntry,
+    KnowledgeRevisionRef,
     KnowledgeStatus,
 )
 from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 from cayu.knowledge.usage import knowledge_reader_store_id
+from cayu.notices import NoticeStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -306,6 +310,30 @@ class _ChangeRun:
             )
             return "cannot_tell"
 
+    def _notice_store(self) -> NoticeStore | None:
+        readable = (
+            self.notices
+            if isinstance(self.notices, NoticeStore)
+            else getattr(self.notices, "notice_store", None)
+        )
+        return readable if isinstance(readable, NoticeStore) else None
+
+    async def _acknowledged_flags(
+        self, ref: KnowledgeRevisionRef, store_id: str | None
+    ) -> dict[str, KnowledgeFlag]:
+        """Pre-run acknowledged flags on ``ref`` when ``self.notices`` exposes a readable store."""
+
+        readable = self._notice_store()
+        if readable is None:
+            return {}
+        try:
+            found = await StoreFlags(readable, store_id).current([ref], statuses=("acknowledged",))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return {}
+        return {flag.reason: flag for flag in found.get(ref, ())}
+
     async def _recheck(self, listed: KnowledgeEntry, ends: float) -> _Outcome:
         # Read again: the page may be older than this entry's turn.
         entry = await self._current(listed)
@@ -327,6 +355,8 @@ class _ChangeRun:
         applicable, failed = _partition(self.checks, subject)
         if not applicable:
             return "cannot_tell" if failed else "skipped"
+        store_id = await knowledge_reader_store_id(self.reader, strict=True)
+        pre_flags = await self._acknowledged_flags(subject.ref, store_id)
         # Every applicable check, whatever its freshness or flags: the source changed.
         verdicts = await _run_checks(
             self.checks, applicable, subject, reader=self.reader, wait_until=ends, turns=self.turns
@@ -348,6 +378,16 @@ class _ChangeRun:
                 settled = False
             elif verdict.outcome == "wrong":
                 finding = _finding(check, subject.ref, verdict)
+                accepted = _accepted_flag(pre_flags, finding, self.notices)
+                if accepted is not None:
+                    # Repeats the acknowledged finding read before this check started:
+                    # verify it still stands instead of confirming or overwriting a reopen.
+                    status, _ = await _verify_accepted_flag(accepted, self._notice_store())
+                    if status == "reopened":
+                        flagged = True
+                    elif status != "still_accepted":
+                        settled = False
+                    continue
                 # The writer may be the application, which reads through its notice store.
                 flag = await raise_knowledge_flag(
                     self.notices,
@@ -356,10 +396,11 @@ class _ChangeRun:
                     finding.title,
                     text=finding.flag_text,
                     severity=finding.severity,
+                    reopen_if_changed=True,
                     audience=finding.audience,
-                    store_id=await knowledge_reader_store_id(self.reader, strict=True),
+                    store_id=store_id,
                 )
-                # A person's "still correct" on this reason counts as the check saying so.
+                # A person's "still correct" on this finding counts as the check saying so.
                 if flag.status != "acknowledged":
                     flagged = True
                     wrong.append((check, verdict))

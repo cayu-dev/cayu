@@ -352,3 +352,169 @@ async def test_only_a_receiver_that_takes_details_is_sent_them() -> None:
         assert "Ready" not in json.dumps(posted)
     finally:
         await app.aclose()
+
+
+async def test_reopen_if_changed_keeps_same_text_and_reopens_different_text(open_store) -> None:
+    store = open_store()
+    key = f"finding-{uuid4().hex}"
+    raised = await store.raise_notice(
+        key, "Version changed", text="Contradicted by VERSION: It says 2.5.0."
+    )
+    acknowledged = await store.acknowledge_notice(
+        key, raised.occurrence, by="operator-a", reason="still holds"
+    )
+
+    # Raising with the same text leaves title, text, severity, times and acknowledgement intact.
+    same = await store.raise_notice(
+        key,
+        "Different title",
+        text="Contradicted by VERSION: It says 2.5.0.",
+        severity="error",
+        reopen_if_changed=True,
+    )
+    assert same == acknowledged
+    assert await store.list_earlier_notices(key, limit=10) == []
+
+    # Raising with different text opens the next occurrence and preserves the acknowledged one.
+    reopened = await store.raise_notice(
+        key,
+        "Version changed",
+        text="Contradicted by VERSION: It says 3.0.0.",
+        reopen_if_changed=True,
+    )
+    assert (reopened.occurrence, reopened.status, reopened.acknowledged_by) == (2, "open", None)
+    assert reopened.text == "Contradicted by VERSION: It says 3.0.0."
+    earlier = await store.get_notice_occurrence(key, 1)
+    assert earlier is not None
+    assert (earlier.occurrence, earlier.status, earlier.text) == (
+        1,
+        "acknowledged",
+        "Contradicted by VERSION: It says 2.5.0.",
+    )
+    assert (earlier.acknowledged_by, earlier.acknowledged_reason) == ("operator-a", "still holds")
+    assert earlier.replaced_at == reopened.raised_at
+
+    # On an open occurrence, reopen_if_changed updates it in place.
+    updated = await store.raise_notice(
+        key,
+        "Version changed",
+        text="Contradicted by VERSION: It says 3.1.0.",
+        reopen_if_changed=True,
+    )
+    assert (updated.occurrence, updated.status, updated.text) == (
+        2,
+        "open",
+        "Contradicted by VERSION: It says 3.1.0.",
+    )
+
+    with pytest.raises(TypeError, match="reopen_if_changed"):
+        await store.raise_notice(key, "Title", reopen_if_changed=1)  # type: ignore[arg-type]
+
+
+async def test_reopen_if_changed_concurrent_raises_open_one_occurrence(open_store) -> None:
+    key = f"finding-{uuid4().hex}"
+    store = open_store()
+    await store.raise_notice(key, "Version changed", text="It says 2.5.0.")
+    await store.acknowledge_notice(key, 1, by="operator-a")
+
+    stores = [open_store() for _ in range(4)]
+    raised = await asyncio.gather(
+        *(
+            s.raise_notice(key, "Version changed", text="It says 3.0.0.", reopen_if_changed=True)
+            for s in stores
+        )
+    )
+    assert {notice.occurrence for notice in raised} == {2}
+    assert {notice.status for notice in raised} == {"open"}
+    assert {notice.text for notice in raised} == {"It says 3.0.0."}
+    earlier = await store.get_notice_occurrence(key, 1)
+    assert earlier is not None
+    assert (earlier.status, earlier.text) == ("acknowledged", "It says 2.5.0.")
+
+
+async def test_reopen_if_changed_compares_after_redaction_and_cutting() -> None:
+    from cayu.vaults.redaction import SecretRedactor
+
+    secret = "fake-test-secret-" + "0" * 30
+    notices = InMemoryNoticeStore()
+    app = CayuApp(
+        enable_logging=False,
+        notice_store=notices,
+        secret_redactor=SecretRedactor(secret),
+    )
+    try:
+        first = await app.raise_notice(
+            "secret-finding", "Changed", text=f"Source has {secret}", reopen_if_changed=True
+        )
+        assert first.text is not None and secret not in first.text
+        acked = await app.acknowledge_notice(first.key, first.occurrence, by="operator-a")
+
+        # Same text containing the secret redacts identically and does not reopen.
+        same = await app.raise_notice(
+            "secret-finding",
+            "Retitled",
+            text=f"Source has {secret}",
+            severity="error",
+            reopen_if_changed=True,
+        )
+        assert same == acked
+
+        # Different text containing the secret reopens cleanly without leaking the secret.
+        reopened = await app.raise_notice(
+            "secret-finding",
+            "Changed",
+            text=f"Source now says 3.0 with {secret}",
+            reopen_if_changed=True,
+        )
+        assert (reopened.occurrence, reopened.status) == (2, "open")
+        assert reopened.text is not None and secret not in reopened.text
+        earlier = await notices.get_notice_occurrence("secret-finding", 1)
+        assert earlier is not None and earlier.text == acked.text
+
+        # A cut text re-raised verbatim does not spuriously reopen after acknowledgement.
+        huge = "Evidence line\n" * (NOTICE_RECORD_MAX_BYTES // 14 + 20)
+        long_first = await app.raise_notice("long-finding", "Long", text=huge)
+        long_acked = await app.acknowledge_notice(
+            long_first.key, long_first.occurrence, by="operator-a", reason="checked"
+        )
+        assert (
+            await app.raise_notice("long-finding", "Long", text=huge, reopen_if_changed=True)
+            == long_acked
+        )
+        different_huge = "Different line\n" * (NOTICE_RECORD_MAX_BYTES // 15 + 20)
+        long_reopened = await app.raise_notice(
+            "long-finding", "Long", text=different_huge, reopen_if_changed=True
+        )
+        assert (long_reopened.occurrence, long_reopened.status) == (2, "open")
+    finally:
+        await app.aclose()
+
+
+async def test_noop_reopen_if_changed_does_not_wake_handoff() -> None:
+    wakes = 0
+
+    class CountingHandoff(HumanAttentionHandoff):
+        def notices_changed(self) -> None:
+            nonlocal wakes
+            wakes += 1
+            super().notices_changed()
+
+    handoff = CountingHandoff(_receiver([], [], {"notices": True}))
+    app = CayuApp(
+        enable_logging=False,
+        notice_store=InMemoryNoticeStore(),
+        human_attention_handoff=handoff,
+    )
+    try:
+        raised = await app.raise_notice("k", "T", text="v1", reopen_if_changed=True)
+        assert wakes == 1
+        await app.acknowledge_notice(raised.key, raised.occurrence, by="operator-a")
+        assert wakes == 2
+        # Same text over acknowledged occurrence is a no-op and does not wake the handoff.
+        same = await app.raise_notice("k", "T", text="v1", reopen_if_changed=True)
+        assert same.status == "acknowledged" and wakes == 2
+        # Different text opens occurrence 2 and wakes the handoff.
+        reopened = await app.raise_notice("k", "T", text="v2", reopen_if_changed=True)
+        assert (reopened.occurrence, reopened.status) == (2, "open") and wakes == 3
+    finally:
+        await app.aclose()

@@ -634,6 +634,9 @@ sources. It is given one revision (`subject.entry`) and what it rests on as last
 - `KnowledgeCheckVerdict.still_correct()`: the entry holds; Cayu records a confirmation.
 - `KnowledgeCheckVerdict.wrong(reason, evidence, title=...)`: it no longer holds; Cayu
   raises a flag on that revision for `reason`, a code the check owns.
+  Write `evidence` to name what was found, not when: after a person acknowledges a flag,
+  returning different evidence text opens a new occurrence, so a timestamp or run id in the
+  evidence would reopen the flag on every run.
 - `KnowledgeCheckVerdict.cannot_tell()`: the source couldn't be read just now.
 
 When the check knows the fix, `wrong(..., correction=KnowledgeCorrection(text=...))` carries

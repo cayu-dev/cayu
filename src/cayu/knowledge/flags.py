@@ -129,6 +129,7 @@ class NoticeWriter(Protocol):
         text: str | None = None,
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
+        reopen_if_changed: bool = False,
         text_audience: str | None = None,
     ) -> Notice: ...
 
@@ -237,6 +238,7 @@ async def raise_knowledge_flag(
     text: str | None = None,
     severity: NoticeSeverity = "warning",
     reopen: int | None = None,
+    reopen_if_changed: bool = False,
     audience: str | None = None,
     store_id: str | None = None,
     reader: NoticeStore | None = None,
@@ -249,7 +251,9 @@ async def raise_knowledge_flag(
     acknowledged, keeps its key: it is updated, and a person's answer on it stands.
 
     ``reopen`` names an acknowledged occurrence to ask about again: while the flag is
-    still that occurrence, it opens as a new one (``NoticeStore.raise_notice``).
+    still that occurrence, it opens as a new one (``NoticeStore.raise_notice``). With
+    ``reopen_if_changed=True``, raising over an acknowledged occurrence keeps it unchanged
+    when the text as stored matches, and opens the next occurrence when it differs.
     ``audience`` (:func:`knowledge_evidence_audience`) says who the text may be shown to;
     it is written with the text every time, so raising again replaces both. ``reader``
     is the notice store to look in, when ``notices`` only writes (an application's writer
@@ -263,17 +267,19 @@ async def raise_knowledge_flag(
     ):
         store_id = None
         key = knowledge_flag_key(ref, reason)
-    if audience is None:
-        notice = await notices.raise_notice(key, title, text=text, severity=severity, reopen=reopen)
-    else:
-        notice = await notices.raise_notice(
-            key,
-            title,
-            text=text,
-            severity=severity,
-            reopen=reopen,
-            text_audience=audience,
-        )
+    more: dict[str, Any] = {}
+    if reopen_if_changed is not False:
+        more["reopen_if_changed"] = reopen_if_changed
+    if audience is not None:
+        more["text_audience"] = audience
+    notice = await notices.raise_notice(
+        key,
+        title,
+        text=text,
+        severity=severity,
+        reopen=reopen,
+        **more,
+    )
     return KnowledgeFlag(ref=ref, reason=reason, notice=notice, store_id=store_id)
 
 
@@ -656,6 +662,7 @@ class StoreFlags:
         text: str | None = None,
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
+        reopen_if_changed: bool = False,
         audience: str | None = None,
     ) -> KnowledgeFlag:
         return await raise_knowledge_flag(
@@ -666,6 +673,7 @@ class StoreFlags:
             text=text,
             severity=severity,
             reopen=reopen,
+            reopen_if_changed=reopen_if_changed,
             audience=audience,
             store_id=self.store_id,
             reader=self.notices,

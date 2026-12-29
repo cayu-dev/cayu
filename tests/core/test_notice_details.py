@@ -304,9 +304,11 @@ async def test_an_overriding_store_is_called_as_before_without_details() -> None
     app = CayuApp(enable_logging=False, notice_store=Older())
     try:
         assert (await app.raise_notice("k", "T")).title == "T"
-        # One that can't take a role says so; the role is never dropped.
+        # One that can't take a role or reopen_if_changed says so; neither is dropped.
         with pytest.raises(TypeError, match="role"):
             await app.raise_notice("k", "T", role="analyst")
+        with pytest.raises(TypeError, match="reopen_if_changed"):
+            await app.raise_notice("k", "T", reopen_if_changed=True)
     finally:
         await app.aclose()
 

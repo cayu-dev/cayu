@@ -88,8 +88,9 @@ kind (``basis_kinds``) any check that ran just saw change runs in the same recor
 nothing new wakes. One with no ``basis_kinds`` keeps its pure time window. A stored
 fingerprint moves only once every check watching it judged the change, and a change one
 of them hasn't judged is always visible (the entry isn't shown as checked) and always due
-(that check runs on the next use, whatever its window or floor). A check with an open or acknowledged flag of its own on the
-revision isn't rerun at use. A revision is confirmed only when every applicable check ran
+(that check runs on the next use, whatever its window or floor). A check with an open flag of its own on the
+revision isn't rerun at use; one whose flags on the revision are all acknowledged runs by
+its ordinary freshness from its latest acknowledgement time. A revision is confirmed only when every applicable check ran
 then and found it still correct, or stands.
 
 At use the model waits for the verdicts by default. With ``while_rechecking="proceed"`` it
@@ -174,6 +175,7 @@ from cayu.knowledge.flag_maintenance import (
     KnowledgeFlagScan,
     _active_entries,
     _active_entries_query,
+    _current_flag_maintenance_writer,
 )
 from cayu.knowledge.flags import (
     KnowledgeFlag,
@@ -208,7 +210,7 @@ from cayu.knowledge.scopes import (
 )
 from cayu.knowledge.search import encode_knowledge_list_cursor
 from cayu.knowledge.usage import knowledge_reader_store_id
-from cayu.notices import Notice, NoticeStore, bound_text_audience
+from cayu.notices import Notice, NoticeStore, _same_stored_text, bound_text_audience
 
 if TYPE_CHECKING:
     from cayu.knowledge._change_evidence import ChangeEvidence
@@ -3049,7 +3051,9 @@ async def _record_use(
             current_knowledge_validity(entry, shadow.confirmation, shadow.renewed),
             at,
             any(
-                check.id in agents and verdict.outcome == "still_correct" for check, verdict in ran
+                check.id in agents
+                and (verdict.outcome == "still_correct" or check.id in acknowledged)
+                for check, verdict in ran
             ),
         )
 
@@ -3115,7 +3119,7 @@ async def _record_judgements(
     stored = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
     renewing: list[KnowledgeCheck] = []
     for (check, verdict), judged in zip(ran, verdicts, strict=True):
-        if verdict.outcome != "still_correct":
+        if verdict.outcome != "still_correct" and check.id not in acknowledged:
             continue
         if checks._fresh_for(check) != UNTIL_CHANGED:
             kept = {(refresh.kind, refresh.reference) for refresh in judged.refreshed}
@@ -3260,6 +3264,7 @@ async def _raise(
                 finding.title,
                 text=finding.flag_text,
                 severity=finding.severity,
+                reopen_if_changed=True,
                 audience=finding.audience,
                 store_id=store_id,
                 reader=binding.notices,
@@ -3435,8 +3440,71 @@ async def _correction_route(
     return "propose", None
 
 
+def _redacted_for_writer(writer: object, text: str | None) -> str | None:
+    """Apply ``writer.redact_json`` to ``text`` when ``writer`` provides it (``CayuApp``)."""
+
+    if type(text) is not str:
+        return text
+    redact = getattr(writer, "redact_json", None)
+    if not callable(redact):
+        return text
+    redacted = redact(text)
+    return redacted if type(redacted) is str else text
+
+
+def _accepted_flag(
+    flagged: Mapping[str, KnowledgeFlag],
+    finding: KnowledgeFlagFinding,
+    writer: object,
+) -> KnowledgeFlag | None:
+    """The pre-run acknowledged flag ``finding`` repeats, or ``None``."""
+
+    accepted = flagged.get(finding.reason)
+    if accepted is None or accepted.status != "acknowledged":
+        return None
+    stored_text = _redacted_for_writer(writer, finding.flag_text)
+    if not _same_stored_text(accepted.notice, stored_text):
+        return None
+    return accepted
+
+
+async def _verify_accepted_flag(
+    accepted: KnowledgeFlag,
+    reader_store: NoticeStore | None,
+) -> tuple[Literal["still_accepted", "reopened", "superseded", "unknown"], KnowledgeFlag | None]:
+    """Verify ``accepted`` still stands in ``reader_store`` before counting a stale repeat
+    of it as a pass."""
+
+    if reader_store is None:
+        return "unknown", None
+    try:
+        live = await reader_store.get_notice(accepted.notice.key)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return "unknown", None
+    if live is None:
+        return "superseded", None
+    if (
+        live.status == "acknowledged"
+        and live.occurrence == accepted.notice.occurrence
+        and live.text == accepted.notice.text
+    ):
+        return "still_accepted", accepted
+    live_flag = KnowledgeFlag(
+        ref=accepted.ref, reason=accepted.reason, notice=live, store_id=accepted.store_id
+    )
+    if live.status == "open":
+        return "reopened", live_flag
+    return "superseded", live_flag
+
+
 async def _record(
-    notices: NoticeStore, finding: KnowledgeFlagFinding, store_id: str | None
+    notices: NoticeWriter,
+    finding: KnowledgeFlagFinding,
+    store_id: str | None,
+    *,
+    reader: NoticeStore | None = None,
 ) -> None:
     """Raise ``finding``'s flag; one that can't be raised is logged, and nothing more."""
 
@@ -3448,8 +3516,10 @@ async def _record(
             finding.title,
             text=finding.flag_text,
             severity=finding.severity,
+            reopen_if_changed=True,
             audience=finding.audience,
             store_id=store_id,
+            reader=reader,
         )
     except asyncio.CancelledError:
         raise
@@ -3713,15 +3783,17 @@ async def _check_one_at_use(
     # Under a member binding every decision below reads its shadow of the record; what
     # is written to the store is still decided on ``validity`` (_record_use).
     here = _here(_reader_identity(knowledge))
-    view = checks._shadowed(here, ref, validity, now)
+    shadow_view = checks._shadowed(here, ref, validity, now)
     windowed = checks._windowed(applicable)
     window = checks._window([*applicable, *failed])
-    # Fresh while every check with a window was renewed within the shortest window.
     flagged = {flag.reason: flag for flag in (existing or {}).get(ref, ())}
+    # A check whose flags on the revision are all acknowledged counts its latest
+    # acknowledgement time as when it last found the revision correct.
+    view = _with_acknowledged_renewals(shadow_view, applicable, flagged)
     # Fresh while every check with a window was renewed within the shortest window. One
-    # with a flag of its own isn't rerun for it (a person's "still correct", or an open
-    # flag already shown), so it never renews and never holds the window open.
-    renewing = [check for check in windowed if not _own_flags(check, flagged)]
+    # with an open flag of its own isn't rerun for it, so it never renews and never holds
+    # the window open.
+    renewing = [check for check in windowed if not _has_open_flag(check, flagged)]
     fresh = (
         not failed
         and bool(renewing)
@@ -3807,19 +3879,14 @@ async def _check_one_at_use(
         return default or (check in windowed and checks._within(kept.at, window, now))
 
     def own_flag(check: KnowledgeCheck) -> bool:
-        """Whether a flag of ``check``'s own is on the revision. An open flag is shown by
-        the flag lookup; an acknowledged one is a person's "still correct" for that
-        reason, which counts like the check saying so. Either way the check isn't rerun."""
+        """Whether an open flag of ``check``'s own is on the revision. An open flag is
+        already shown by the flag lookup, so the check isn't rerun; one whose flags on the
+        revision are all acknowledged runs by its ordinary freshness instead."""
 
-        own = _own_flags(check, flagged)
-        if not own:
+        if not _has_open_flag(check, flagged):
             return False
-        if any(flag.status == "open" for flag in own):
-            blockers.add(check.id)
-            own_open.add(check.id)
-        else:
-            judged_ids.add(check.id)
-            acked_ids.add(check.id)
+        blockers.add(check.id)
+        own_open.add(check.id)
         return True
 
     def remembered(check: KnowledgeCheck, basis: _BasisSeen | None = None) -> bool:
@@ -3827,8 +3894,8 @@ async def _check_one_at_use(
 
         found = checks._remembered(session_id, check, ref, window, now, basis, reader=knowledge)
         if found is not None and found.flag is not None and existing is not None:
-            # This session found it wrong, and the flag it raised has since been resolved:
-            # whoever resolved it found the cause gone, so check again.
+            # This session found it wrong, and the flag it raised has since been
+            # acknowledged or resolved: don't treat the old open flag as standing.
             found = None
         if found is None:
             return False
@@ -3843,10 +3910,10 @@ async def _check_one_at_use(
 
     def flag_held(check: KnowledgeCheck) -> bool:
         """The one gate before any run list (first, spared and so woken, owed, the
-        recheck group): whether a flag of ``check``'s own keeps it from running now. An
-        open one in the notice store, or with none a wrong verdict kept within its spare
-        (:func:`keep_shown`), is shown and blocks a confirmation; an acknowledged one is a
-        person's "still correct". Called once per check, before any freshness shortcut."""
+        recheck group): whether an open flag of ``check``'s own keeps it from running now.
+        An open one in the notice store, or with none a wrong verdict kept within its spare
+        (:func:`keep_shown`), is shown and blocks a confirmation. Called once per check,
+        before any freshness shortcut."""
 
         return keep_shown(check) or own_flag(check)
 
@@ -3884,24 +3951,54 @@ async def _check_one_at_use(
                 # due again) returned a verdict: that is what the use shows now.
                 shown.remove(kept.flag)
             if verdict.outcome == "wrong":
-                news = True
-                wrong_by.add(check.id)
-                flag = await _raise(
-                    binding, _finding(check, ref, verdict), now, knowledge, store=knowledge
-                )
-                checks._remember(
-                    session_id, check, ref, _Remembered(now, flag, basis), reader=knowledge
-                )
-                if binding.notices is None:
-                    # No notice store keeps the flag for other sessions: the registry
-                    # keeps it, as for a check left running, so every later use shows it.
-                    checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
-                blockers.add(check.id)
+                finding = _finding(check, ref, verdict)
+                writer = binding.writer if binding.writer is not None else binding.notices
+                accepted = _accepted_flag(flagged, finding, writer)
+                if accepted is not None:
+                    # Repeats the acknowledged finding read before this check started:
+                    # verify it still stands instead of raising over a concurrent reopen.
+                    status, live_flag = await _verify_accepted_flag(accepted, binding.notices)
+                    if status == "still_accepted":
+                        judged_ids.add(check.id)
+                        acked_ids.add(check.id)
+                        checks._remember(
+                            session_id, check, ref, _Remembered(now, basis=basis), reader=knowledge
+                        )
+                    elif status == "reopened" and live_flag is not None:
+                        news = True
+                        wrong_by.add(check.id)
+                        blockers.add(check.id)
+                        facts.saw(live_flag)
+                        shown.append(live_flag)
+                    else:
+                        unsure = True
+                    continue
+                flag = await _raise(binding, finding, now, knowledge, store=knowledge)
                 facts.saw(flag)
-                if flag.status == "open":
+                if flag.status == "acknowledged":
+                    # The same finding a person already accepted stays quiet and counts as
+                    # the check saying "still correct".
+                    judged_ids.add(check.id)
+                    acked_ids.add(check.id)
+                    checks._remember(
+                        session_id, check, ref, _Remembered(now, basis=basis), reader=knowledge
+                    )
+                    if binding.notices is None:
+                        checks._keep_wrong(_run_key(check, ref, knowledge), None)
+                        blockers.discard(check.id)
+                        wrong_by.discard(check.id)
+                else:
+                    news = True
+                    wrong_by.add(check.id)
+                    checks._remember(
+                        session_id, check, ref, _Remembered(now, flag, basis), reader=knowledge
+                    )
+                    if binding.notices is None:
+                        # No notice store keeps the flag for other sessions: the registry
+                        # keeps it, as for a check left running, so every later use shows it.
+                        checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
+                    blockers.add(check.id)
                     shown.append(flag)
-                    # A person's "still correct" on this reason (an acknowledged flag)
-                    # stands: nothing is proposed against it.
                     wrong.append((check, verdict))
             elif verdict.outcome == "still_correct":
                 judged_ids.add(check.id)
@@ -4061,7 +4158,8 @@ async def _check_one_at_use(
             judged_ids=frozenset(judged_ids),
             acknowledged=frozenset(acked_ids),
             flagged=frozenset(showing),
-            view=view,
+            known_flags=dict(flagged),
+            view=shadow_view,
         )
         if started:
             facts.rechecking.add(ref)
@@ -4072,7 +4170,7 @@ async def _check_one_at_use(
             knowledge,
             entry,
             validity,
-            view,
+            shadow_view,
             ran,
             now,
             applicable=applicable,
@@ -4097,6 +4195,7 @@ def _recheck_in_background(
     judged_ids: frozenset[str] = frozenset(),
     acknowledged: frozenset[str] = frozenset(),
     flagged: frozenset[str] = frozenset(),
+    known_flags: Mapping[str, KnowledgeFlag] | None = None,
     view: KnowledgeValidity | None = None,
 ) -> bool:
     """Leave ``proceeding`` running on ``subject`` after the use; whether every one of
@@ -4159,6 +4258,7 @@ def _recheck_in_background(
             judged_ids=judged_ids,
             acknowledged=acknowledged,
             flagged=flagged,
+            known_flags=known_flags,
             view=view,
         )
     )
@@ -4206,6 +4306,7 @@ async def _record_recheck(
     judged_ids: frozenset[str] = frozenset(),
     acknowledged: frozenset[str] = frozenset(),
     flagged: frozenset[str] = frozenset(),
+    known_flags: Mapping[str, KnowledgeFlag] | None = None,
     view: KnowledgeValidity | None = None,
 ) -> None:
     """Wait for the checks a use left running and record their verdicts as a waited use
@@ -4246,24 +4347,46 @@ async def _record_recheck(
                 checks._keep_wrong(_run_key(check, ref, knowledge), None)
             return
         background = [(run.check, verdict) for run, verdict in zip(started, verdicts, strict=True)]
-        # Whether every check left running found it still correct.
+        # Whether every check left running found it still correct (or repeated an
+        # already-acknowledged finding).
         clean = True
         wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
+        bg_acked: set[str] = set()
         for check, verdict in background:
             # A recheck's verdict is tied to the fingerprints its use saw, as when waited.
             seen = basis if checks._fresh_for(check) == UNTIL_CHANGED else None
             if verdict.outcome == "wrong":
-                flag = await _raise(binding, _finding(check, ref, verdict), now, store=knowledge)
-                checks._remember(
-                    session_id, check, ref, _Remembered(now, flag, seen), reader=knowledge
-                )
-                if binding.notices is None:
-                    # No later use could read the flag back: nothing kept it.
-                    checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
-                clean = False
-                if flag.status == "open":
-                    # A person's "still correct" on this reason (an acknowledged flag)
-                    # stands: nothing is proposed against it.
+                finding = _finding(check, ref, verdict)
+                writer = binding.writer if binding.writer is not None else binding.notices
+                accepted = _accepted_flag(known_flags or {}, finding, writer)
+                if accepted is not None:
+                    # Repeats the acknowledged finding read before this check started:
+                    # verify it still stands instead of raising over a concurrent reopen.
+                    status, _ = await _verify_accepted_flag(accepted, binding.notices)
+                    if status == "still_accepted":
+                        bg_acked.add(check.id)
+                        checks._remember(
+                            session_id, check, ref, _Remembered(now, basis=seen), reader=knowledge
+                        )
+                        checks._keep_wrong(_run_key(check, ref, knowledge), None)
+                    else:
+                        clean = False
+                    continue
+                flag = await _raise(binding, finding, now, store=knowledge)
+                if flag.status == "acknowledged":
+                    bg_acked.add(check.id)
+                    checks._remember(
+                        session_id, check, ref, _Remembered(now, basis=seen), reader=knowledge
+                    )
+                    checks._keep_wrong(_run_key(check, ref, knowledge), None)
+                else:
+                    checks._remember(
+                        session_id, check, ref, _Remembered(now, flag, seen), reader=knowledge
+                    )
+                    if binding.notices is None:
+                        # No later use could read the flag back: nothing kept it.
+                        checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
+                    clean = False
                     wrong.append((check, verdict))
             elif verdict.outcome == "still_correct":
                 checks._remember(
@@ -4282,16 +4405,19 @@ async def _record_recheck(
             # it replaced. Nothing waits on this run, so it settles them to the end.
             await _settle_corrections(checks, knowledge, subject.entry, wrong, now)
         every = [*ran, *background]
-        judged = judged_ids | {
-            check.id for check, verdict in background if verdict.outcome == "still_correct"
-        }
+        all_acked = acknowledged | bg_acked
+        judged = (
+            judged_ids
+            | bg_acked
+            | {check.id for check, verdict in background if verdict.outcome == "still_correct"}
+        )
         # A change found here that a spared check watches makes that check due on the
         # next use, which runs it (_owe_watchers); the use that left this running already
         # showed the revision as being rechecked.
         _owe_watchers(checks, knowledge, view, every, applicable, judged, flagged)
         # The use's flags in force, but for the kept verdicts of checks this run found
         # the revision still correct with (a check that stood never supersedes one).
-        superseded = {
+        superseded = bg_acked | {
             check.id for check, verdict in background if verdict.outcome == "still_correct"
         }
         if clean and record and blocked_by <= superseded and not _disagree(every, ref):
@@ -4316,7 +4442,7 @@ async def _record_recheck(
                 now,
                 applicable=applicable,
                 judged=judged,
-                acknowledged=acknowledged,
+                acknowledged=all_acked,
             )
     except asyncio.CancelledError:
         raise
@@ -4482,6 +4608,7 @@ def knowledge_check_producer(
     labels: dict[str, str] | None = None,
     max_entries: int | None = None,
     pass_deadline_seconds: float = DEFAULT_KNOWLEDGE_CHECK_PASS_DEADLINE_SECONDS,
+    writer: NoticeWriter | None = None,
     id: str = "cayu.knowledge-checks",
     version: str = "1",
 ) -> KnowledgeFlagProducer:
@@ -4544,6 +4671,7 @@ def knowledge_check_producer(
     async def scan_every() -> KnowledgeFlagScan:
         nonlocal resume
         now = checks.now()
+        pass_writer = writer if writer is not None else _current_flag_maintenance_writer()
         loop = asyncio.get_running_loop()
         ends = loop.time() + pass_deadline
         limit = asyncio.Semaphore(checks._scheduled_slots.limit)
@@ -4579,6 +4707,7 @@ def knowledge_check_producer(
                         ends,
                         turns,
                         notices=notices,
+                        writer=pass_writer,
                         refused=refused,
                     )
                 )
@@ -4669,6 +4798,7 @@ def knowledge_check_producer(
         if max_entries is None:
             return await scan_every()
         now = checks.now()
+        pass_writer = writer if writer is not None else _current_flag_maintenance_writer()
         loop = asyncio.get_running_loop()
         ends = loop.time() + pass_deadline
         # Exempt entries are passed over as they are listed, so they never take the place
@@ -4705,6 +4835,7 @@ def knowledge_check_producer(
                     ends,
                     turns,
                     notices=notices,
+                    writer=pass_writer,
                 )
 
         found = await asyncio.gather(*(one(entry) for entry in entries))
@@ -4753,6 +4884,44 @@ def _own_flags(check: KnowledgeCheck, flagged: Mapping[str, KnowledgeFlag]) -> l
     return [flagged[reason] for reason in sorted(check.reasons) if reason in flagged]
 
 
+def _has_open_flag(check: KnowledgeCheck, flagged: Mapping[str, KnowledgeFlag]) -> bool:
+    return any(flag.status == "open" for flag in _own_flags(check, flagged))
+
+
+def _acknowledged_at(
+    check: KnowledgeCheck, flagged: Mapping[str, KnowledgeFlag]
+) -> datetime | None:
+    """Latest acknowledgement time when every flag of ``check``'s own on the revision is
+    acknowledged; ``None`` when it has none or any is open."""
+
+    own = _own_flags(check, flagged)
+    if not own or any(flag.status == "open" for flag in own):
+        return None
+    times = [flag.notice.acknowledged_at for flag in own if flag.notice.acknowledged_at is not None]
+    return max(times) if times else None
+
+
+def _with_acknowledged_renewals(
+    validity: KnowledgeValidity,
+    applicable: Iterable[KnowledgeCheck],
+    flagged: Mapping[str, KnowledgeFlag],
+) -> KnowledgeValidity:
+    """``validity`` with each check whose flags on the revision are all acknowledged
+    renewed at its latest acknowledgement time, so its ordinary freshness decides at use."""
+
+    updates: dict[str, datetime] = {}
+    for check in applicable:
+        ack_at = _acknowledged_at(check, flagged)
+        if ack_at is None:
+            continue
+        existing = validity.renewed.get(check.id)
+        if existing is None or ack_at > existing:
+            updates[check.id] = ack_at
+    if not updates:
+        return validity
+    return validity.model_copy(update={"renewed": {**validity.renewed, **updates}})
+
+
 async def _scan_entry(
     checks: KnowledgeChecks,
     entry: KnowledgeEntry,
@@ -4763,6 +4932,7 @@ async def _scan_entry(
     turns: asyncio.Semaphore | None = None,
     *,
     notices: NoticeStore | None = None,
+    writer: NoticeWriter | None = None,
     refused: list[str] | None = None,
 ) -> list[KnowledgeFlagFinding]:
     """The findings for one current revision, by the same decision as at use, except that a
@@ -4808,9 +4978,11 @@ async def _scan_entry(
     ran: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
     wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
     wrong_findings: list[KnowledgeFlagFinding] = []
-    # Wrong on a reason a person didn't say is still correct, or couldn't tell.
+    # Checks that found the same finding a person already said is still correct.
+    acknowledged: set[str] = set()
+    # Wrong on a finding a person didn't say is still correct, or couldn't tell.
     unsettled = False
-    # Ran and couldn't tell, or wrong on a reason with no flag yet: something new about
+    # Ran and couldn't tell, or wrong on a new or changed finding: something new about
     # the source. A check that never ran (no slot, out of time) says nothing.
     news = bool(failed)
 
@@ -4833,17 +5005,34 @@ async def _scan_entry(
             turns=turns,
             refused=refused,
         )
+        effective_writer = writer if writer is not None else notices
         for check, verdict in zip(to_run, verdicts, strict=True):
             ran.append((check, verdict))
             if verdict.outcome == "wrong":
-                findings.append(_finding(check, ref, verdict))
-                accepted = flagged.get(verdict.reason or "")
-                news = news or accepted is None
-                # A person's "still correct" on this reason counts as the check saying so.
-                if accepted is None or accepted.status != "acknowledged":
+                finding = _finding(check, ref, verdict)
+                accepted = _accepted_flag(flagged, finding, effective_writer)
+                if accepted is not None:
+                    status, live_flag = await _verify_accepted_flag(accepted, notices)
+                    if status == "still_accepted":
+                        findings.extend(_kept([accepted]))
+                        acknowledged.add(check.id)
+                    elif status == "reopened" and live_flag is not None:
+                        findings.extend(_kept([live_flag]))
+                        news = True
+                        unsettled = True
+                    else:
+                        if status == "unknown" or (
+                            live_flag is not None and live_flag.status == "acknowledged"
+                        ):
+                            findings.extend(_kept([live_flag or accepted]))
+                        unsettled = True
+                else:
+                    existing_flag = flagged.get(finding.reason)
+                    findings.append(finding)
+                    news = news or existing_flag is None or existing_flag.status == "acknowledged"
                     unsettled = True
                     wrong.append((check, verdict))
-                    wrong_findings.append(findings[-1])
+                    wrong_findings.append(finding)
             elif verdict.outcome == "cannot_tell":
                 findings.extend(_kept(_own_flags(check, flagged)))
                 unsettled = True
@@ -4927,14 +5116,7 @@ async def _scan_entry(
         await _wake_watchers(checks, spared, validity, ran, run)
     if not ran:
         return findings
-    # A check found wrong again on a reason a person said is still correct.
-    acknowledged = {
-        check.id
-        for check, verdict in ran
-        if verdict.outcome == "wrong"
-        and getattr(flagged.get(verdict.reason or ""), "status", None) == "acknowledged"
-    }
-    # A person's "still correct" judges the revision as the check saying so would.
+    # A person's "still correct" on the same finding judges the revision as the check saying so would.
     judged_ids |= acknowledged
     judged_ids.update(check.id for check, verdict in ran if verdict.outcome == "still_correct")
     open_own = {
@@ -4967,7 +5149,12 @@ async def _scan_entry(
             assert notices is not None
             store_id = await knowledge_reader_store_id(reader, strict=True)
             for finding in wrong_findings:
-                await _record(notices, finding, store_id)
+                await _record(
+                    writer if writer is not None else notices,
+                    finding,
+                    store_id,
+                    reader=notices,
+                )
 
         await _settle_corrections(
             checks, reader, entry, wrong, now, flag=None if notices is None else record_all
