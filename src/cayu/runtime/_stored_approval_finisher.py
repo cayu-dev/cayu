@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from cayu.approvals.tools import ToolApprovalFinishRefused
+from cayu.environments._workspace_claiming import WorkspaceInUse
 from cayu.runtime._session_drives import drive_session
 from cayu.runtime._stored_approval import LeftToOthers
 from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
@@ -113,6 +114,11 @@ class StoredApprovalFinisher:
             # Once: a person has to settle it, and then the next pass finishes the decision.
             self._owed.add(owed)
             logger.warning("Left the stored decision of session %s: %s", session_id, refused)
+            return
+        except WorkspaceInUse as refused:
+            # The other session may let go of it at any time. Each pass asks once.
+            self._tried.discard((session_id, decided.run_epoch, decided.approval_id))
+            logger.info("Left the stored decision of session %s for now: %s", session_id, refused)
             return
         except SessionStatusConflict:
             return  # Another process was first, or a person ended the session.

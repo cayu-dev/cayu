@@ -54,6 +54,7 @@ from cayu.context.structured_output import (
     require_secret_free_structured_output_spec,
 )
 from cayu.context.thinking import ThinkingConfig
+from cayu.environments._workspace_claiming import WorkspaceInUse
 from cayu.events import Event, EventType
 from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
@@ -1927,7 +1928,7 @@ class TaskStoreDispatcher(Dispatcher):
                 )
             except TaskClaimLost:
                 return await self._reclaimed_dispatch_handle(task, envelope)
-            except (SessionRunFenced, SessionStatusConflict) as exc:
+            except (SessionRunFenced, SessionStatusConflict, WorkspaceInUse) as exc:
                 # The exception alone is not proof that this invocation never
                 # entered. Authenticate the exact queued operation before
                 # acknowledging its execution and relinquishing the claim.
@@ -1941,8 +1942,11 @@ class TaskStoreDispatcher(Dispatcher):
                     recovery = _StalledSessionRecovery()
                     # A closed session never frees up.
                     rejection = failure if isinstance(failure, SessionClosedConflict) else None
-                    # The turn has just tried to save the files itself, and could not.
-                    if rejection is None and not isinstance(failure, SessionOwesFiles):
+                    # The turn has just tried to save the files itself, and could not. And
+                    # recovering this session doesn't free what another one has.
+                    if rejection is None and not isinstance(
+                        failure, (SessionOwesFiles, WorkspaceInUse)
+                    ):
                         recovery = await self._recover_stalled_session(durable_runtime, request)
                         rejection = recovery.permanent_rejection
                     if rejection is not None:
@@ -1954,12 +1958,17 @@ class TaskStoreDispatcher(Dispatcher):
                             error=rejection,
                             envelope=envelope,
                         )
-                    read = (
-                        held.read_owing
-                        if isinstance(failure, SessionOwesFiles)
-                        else held.read_refusing
-                    )
-                    session = await read(durable_runtime, request.session_id)
+                    if isinstance(failure, WorkspaceInUse):
+                        session = await held.read_waiting_for_workspace(
+                            durable_runtime, request.session_id, failure.holder_session_id
+                        )
+                    else:
+                        read = (
+                            held.read_owing
+                            if isinstance(failure, SessionOwesFiles)
+                            else held.read_refusing
+                        )
+                        session = await read(durable_runtime, request.session_id)
                     released = await self._release_drained_dispatch_claim(
                         task=task,
                         worker_id=worker_id,

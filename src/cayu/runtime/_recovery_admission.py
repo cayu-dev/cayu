@@ -412,6 +412,9 @@ class RecoveryAdmission:
     ) -> tuple[Session, Event | None]:
         """Claim a paused session without leaving cancellation outcome-uncertain.
 
+        With ``before_mutation``, ``WorkspaceInUse`` says before anything is stored that
+        another session has the workspace, which each such claim goes on to reconnect.
+
         With ``profile_adoption``, ``execution_profile_snapshot`` is the adopted
         target and the checkpoint still holds the adoption's source profile; the
         claim admits the continued interaction under the target instead of
@@ -464,6 +467,9 @@ class RecoveryAdmission:
             if preflight_events[0].event.interaction_id is None:
                 raise RuntimeError("Interaction lifecycle event has no interaction identity.")
             await before_mutation()
+            await self._environment_lifecycle.workspace_claims.require_free(
+                loaded_session, registered_environment
+            )
         if loaded_session.status in expected_statuses:
             (
                 loaded_session,

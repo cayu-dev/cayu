@@ -4015,6 +4015,11 @@ class SessionEngine(BeforeStopPolicies):
                 "Session status transition not allowed: "
                 f"{loaded_session.status} -> {SessionStatus.RUNNING}"
             )
+        # After a stored decision is repeated, which needs no workspace, and before anything
+        # of the new turn is stored.
+        await self._environment_lifecycle.workspace_claims.require_free(
+            loaded_session, registered_environment
+        )
         previous_tool_exposure_profile_id = await self._latest_tool_exposure_profile_id(
             loaded_session.id
         )

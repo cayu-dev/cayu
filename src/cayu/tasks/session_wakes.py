@@ -366,7 +366,7 @@ async def _deliver(
         if asleep:
             # Before anything of the wake is stored: if the files that the last turn left
             # can't be saved, the session still sleeps, and a later delivery finds it so.
-            await app._session_recovery.save_owed_files(session)
+            await app._session_recovery.save_owed_files(session, goes_on=True)
             current = await app.session_store.load(session_id)
             if current is None or current.run_epoch != session.run_epoch:
                 # Saving them took the session, or another delivery did meanwhile, and it may

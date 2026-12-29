@@ -1331,11 +1331,25 @@ it. A folder inside a claimed one is claimed as well. A bind that meets another
 session's claim raises `WorkspaceInUse` (from `cayu.environments`, a
 `ValueError`) before it changes any file, and that session's run fails.
 
+What was already open doesn't get that far. Before a turn goes on from an ended
+one, Cayu asks whether another session has the workspace. If so, the same
+`WorkspaceInUse` is raised, the session doesn't change, and a pending approval,
+question or wake stays open: send the same call again later. A queued dispatch
+returns to its queue, and a due wake gets its next attempt. A stored decision or
+a subagent's result waits for the server's next pass. The run still fails for a
+new session, for a workspace that is first known when the turn binds it (one that
+a factory makes), and for one that a shared sandbox has.
+
 The claim ends when the copy-back is finished or its files are given up. It never
 expires. If the worker that held it is lost:
 
 - `app.recover_incomplete_session(...)` saves what can be saved and ends the
   claim. It stays as long as files are still owed.
+  `cayu serve` and `cayu worker` look for lost sessions on a schedule. An
+  application that runs neither has to call this, or
+  `app.reconcile_orphaned_sessions(...)`, itself.
+- A session whose worker ran on another host may have files that no other host can
+  reach. Its claim then stays until you give them up, as below.
 - `app.discard_session_sandbox(...)` gives those files up and ends the claim.
 - Deleting the session ends it too.
 - A sandbox that a workflow run shares isn't recovered by itself while the run can

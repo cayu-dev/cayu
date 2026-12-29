@@ -3602,6 +3602,12 @@ class RecoveryCoordinator:
             raise SessionRunFenced(
                 "The previous invocation still owns terminal hooks or trailing cleanup."
             )
+        if not loaded_session.execution_deadline.expired:
+            # After a stored lookup is repeated, and before anything is stored. No turn
+            # follows once the deadline has passed.
+            await self._environment_lifecycle.workspace_claims.require_free(
+                loaded_session, registered_environment
+            )
         if (
             loaded_session.status in _RECOVERY_RESUMABLE_SESSION_STATUSES
             and not pending_operator_interruption

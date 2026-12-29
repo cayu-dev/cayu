@@ -1136,6 +1136,11 @@ class SessionStore(ABC):
     #: Whether the store keeps which session has a workspace, for every process that uses it.
     supports_workspace_claims = False
 
+    async def _workspace_claims_at(self, claim: WorkspaceClaim) -> tuple[WorkspaceClaim, ...]:
+        """The stored claims, whoever's, on a place of ``claim``. Changes nothing."""
+
+        raise NotImplementedError("This SessionStore keeps no workspace claims.")
+
     async def _take_workspace_claim(
         self, claim: WorkspaceClaim, *, passing_on: Iterable[WorkspaceClaim] = ()
     ) -> tuple[WorkspaceClaim, ...]:

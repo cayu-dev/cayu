@@ -38,7 +38,6 @@ from cayu.sessions.queries import SessionQuery
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction, IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.storage.sqlite import SQLiteSessionStore
-from cayu.tasks import DispatchRequest, DispatchStatus, InMemoryTaskStore, TaskStoreDispatcher
 from cayu.workflows import StepError, WorkflowBase, WorkflowSpec, step
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace
 
@@ -475,41 +474,6 @@ async def _run_without_release(worker):
         await worker.run()
     assert await _status(worker) is SessionStatus.COMPLETED
     assert await worker.store._load_workspace_claims(worker.session_id)
-
-
-def test_a_dispatcher_does_not_recover_the_session_that_is_refused(place, monkeypatch):
-    tasks = InMemoryTaskStore()
-    monkeypatch.setattr(Worker, "tasks", tasks)
-    recovered = []
-
-    async def scenario():
-        worker = place.worker()
-        dispatcher = TaskStoreDispatcher(tasks)
-        recover = dispatcher._recover_stalled_session
-
-        async def noted(*args, **kwargs):
-            recovered.append(args)
-            return await recover(*args, **kwargs)
-
-        monkeypatch.setattr(dispatcher, "_recover_stalled_session", noted)
-        await worker.run()
-        async with place.other("model") as other:
-            await dispatcher.submit(
-                worker.app,
-                DispatchRequest(
-                    session_id=worker.session_id, messages=[Message.text("user", "go on")]
-                ),
-            )
-            handle = await dispatcher.process_next(worker.app, worker_id="queue")
-            assert handle.status is DispatchStatus.FAILED
-            assert await _status(worker) is SessionStatus.FAILED
-            assert recovered == []
-            # It isn't put back into the queue either.
-            assert await dispatcher.process_next(worker.app, worker_id="queue") is None
-            assert await _status(worker, other.session_id) is SessionStatus.RUNNING
-        await worker.close()
-
-    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -1197,6 +1161,79 @@ def test_a_kept_sandbox_that_a_resume_replaces_lets_go_of_its_source(
         orphans = (await shared._records(app, "old")).get("orphans", {})
         assert bool(orphans) is not reachable
         await two.world.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_kept_sandbox_survives_a_source_that_is_busy_in_this_process(tmp_path, monkeypatch):
+    two = _TwoSources(tmp_path, monkeypatch, _SuspendingFactory)
+
+    async def scenario():
+        app = two.app(*two.plan)
+        with pytest.raises(shared._Crash):
+            await two.run(app, "old", "sandbox", solves=False)
+        context = _TwoSandboxes(app, ()).context("old")
+        await context.start()
+        await context.release_environments(outcome="interrupted")
+        (kept,) = (await shared._records(app, "old"))["records"].values()
+        claims = await two.claims(app)
+
+        # The application binds the folder by itself, so no store knows of it.
+        source = LocalWorkspace(two.sources["sandbox"])
+        (tmp_path / "other").mkdir()
+        other = SyncBinding(target_workspace=LocalWorkspace(tmp_path / "other"))
+        busy = await other.bind(source, None, session_id="other")
+        with pytest.raises(StepError, match="already bound by an active session"):
+            await two.run(two.app(*two.solve), "old", "sandbox")
+        found = await shared._records(app, "old")
+        (still,) = found["records"].values()
+        assert still["allocation_session_id"] == kept["allocation_session_id"]
+        assert still["kept_for_resume"] and not found.get("orphans")
+        assert await two.claims(app) == claims
+
+        other.abandon(busy)
+        # Only the kept sandbox still has what the first step wrote.
+        (two.sources["sandbox"] / "plan.md").unlink(missing_ok=True)
+        done = await two.run(two.app(*two.solve), "old", "sandbox")
+        assert done[-1].type is EventType.WORKFLOW_COMPLETED
+        assert "plan.md" in two.files("sandbox")
+        assert not (await shared._records(app, "old")).get("orphans")
+        await two.world.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("role", ["source", "target"])
+def test_a_recovery_says_which_workspace_is_busy(tmp_path, role):
+    async def scenario():
+        for name in ("source", "target", "elsewhere"):
+            (tmp_path / name).mkdir()
+        source, target, elsewhere = (
+            LocalWorkspace(tmp_path / name) for name in ("source", "target", "elsewhere")
+        )
+        lost = SyncBinding(target_workspace=target)
+        bound = await lost.bind(source, None, session_id="lost")
+        state = lost._completion_finalization_recovery_state(bound)
+        assert lost.abandon(bound)
+        pair = (source, elsewhere) if role == "source" else (elsewhere, target)
+        other = SyncBinding(target_workspace=pair[1])
+        busy = await other.bind(pair[0], None, session_id="other")
+
+        async def recover():
+            return await SyncBinding(target_workspace=target)._recover_completion_finalization(
+                source,
+                None,
+                session_id="lost",
+                agent_name=None,
+                environment_name=None,
+                recovery_state=state,
+            )
+
+        with pytest.raises(WorkspaceInUse) as refused:
+            await recover()
+        assert refused.value.role == role
+        other.abandon(busy)
+        assert (await recover()).workspace is target
 
     asyncio.run(scenario())
 

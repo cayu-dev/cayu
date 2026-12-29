@@ -599,10 +599,7 @@ def _recover_sync_resources(
         for role, workspace, resource_key in resources:
             owner = _SYNC_RESOURCE_OWNERS.get(resource_key)
             if owner is not None and owner != generation:
-                raise ValueError(
-                    f"SyncBinding {role} workspace {workspace.id!r} is already bound "
-                    "by a different active session."
-                )
+                raise WorkspaceInUse(role, workspace.id)
         for _, _, resource_key in resources:
             _SYNC_RESOURCE_OWNERS[resource_key] = generation
 

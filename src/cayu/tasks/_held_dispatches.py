@@ -11,6 +11,8 @@ Its session is busy  The session's status or run epoch changes, or its run may b
 Its session owes     The files are saved or given up, or the time has passed after which this
 files                dispatcher recovers a silent session. That tries to save them again.
                      Where that time is zero, it waits like "anything else".
+Another session has  That session has no workspace any more, or the time has passed after
+its workspace        which this dispatcher recovers a silent session, as for files.
 Only another worker  The session's status or run epoch changes, or it is deleted, or this
 can start it         application registers something or gets other settings.
 Its session's alias  The key of that public alias is accepted. A store's keys are set when it
@@ -68,6 +70,8 @@ class RefusingSession:
     busy_until: datetime | None
     # Whether files of its last turn have to be saved first. ``busy_until`` is the next try.
     owes_files: bool = False
+    # The other session that has its workspace. ``busy_until`` is the next try then too.
+    workspace_holder: str | None = None
 
     def moved(self, session: Session) -> bool:
         # Releasing an ended run's hooks and cleanup raises the epoch too.
@@ -327,6 +331,16 @@ class HeldDispatches:
             session.id, session.status, session.run_epoch, until, owes_files=True
         )
 
+    async def read_waiting_for_workspace(
+        self, runtime: object, session_id: str, holder: str | None
+    ) -> RefusingSession | None:
+        """The session that refused a dispatch because ``holder`` has its workspace."""
+
+        waiting = None if holder is None else await self.read_owing(runtime, session_id)
+        if waiting is None:
+            return None
+        return replace(waiting, owes_files=False, workspace_holder=holder)
+
     async def look_again(self, runtime: object, tasks: TaskStore) -> None:
         """Read the sessions that are waited for, and stop passing over what may start.
 
@@ -407,6 +421,12 @@ class HeldDispatches:
         if session is None:
             return None
         now = app._clock()
+        if busy.workspace_holder is not None:
+            assert busy.busy_until is not None
+            if now >= busy.busy_until or busy.moved(session):
+                return None
+            store = app._runtime_session_store
+            return busy if await store._load_workspace_claims(busy.workspace_holder) else None
         if busy.owes_files:
             assert busy.busy_until is not None
             if now >= busy.busy_until:

@@ -38,8 +38,9 @@ from cayu.environments._workspace_claiming import (
     WorkspaceInUse,
     workspace_claimer,
 )
-from cayu.environments.bindings import sync_generation_is_held
+from cayu.environments.bindings import SyncBinding, sync_generation_is_held
 from cayu.events import EventType
+from cayu.runtime._fork_workspaces import isolated_lineage
 from cayu.runtime._shared_allocation_records import (
     SharedAllocationRecords,
     SharedAllocationSnapshot,
@@ -201,34 +202,61 @@ class _Claimer:
         )
         known = [(role, workspace, place) for role, workspace, place in places if place.at]
         if known:
-            claim = WorkspaceClaim(
-                claim_id=generation,
-                taking=self._taking,
-                session_id=self.session.id,
-                session_instance_id=self.session.instance_id,
-                run_epoch=self.session.run_epoch,
-                bind_id=self.bind_id,
-                allocation_session_id=self.allocation_session_id,
-                allocation_recorded=self.allocation_recorded,
-                environment_name=self.environment_name,
-                process=current_process_identity(),
-                places=tuple(
-                    (cast('Literal["source", "target"]', role), digest)
-                    for role, _workspace, place in known
-                    for digest in sorted(place.at)
-                ),
-                inside=tuple(
-                    (cast('Literal["source", "target"]', role), digest)
-                    for role, _workspace, place in known
-                    for digest in sorted(place.inside)
-                ),
-                overwrites_source=overwrites_source and not self.deliberate,
-            )
+            claim = self._claim_of(generation, known, overwrites_source=overwrites_source)
             # A bind asks again once its target is made, which may have named the folder anew.
             if claim != self._taken:
                 await self.claims._take(claim, known)
                 self._taken = claim
         return reason
+
+    def _claim_of(
+        self,
+        generation: str,
+        known: Sequence[tuple[str, Workspace, Place]],
+        *,
+        overwrites_source: bool = False,
+    ) -> WorkspaceClaim:
+        return WorkspaceClaim(
+            claim_id=generation,
+            taking=self._taking,
+            session_id=self.session.id,
+            session_instance_id=self.session.instance_id,
+            run_epoch=self.session.run_epoch,
+            bind_id=self.bind_id,
+            allocation_session_id=self.allocation_session_id,
+            allocation_recorded=self.allocation_recorded,
+            environment_name=self.environment_name,
+            process=current_process_identity(),
+            places=tuple(
+                (cast('Literal["source", "target"]', role), digest)
+                for role, _workspace, place in known
+                for digest in sorted(place.at)
+            ),
+            inside=tuple(
+                (cast('Literal["source", "target"]', role), digest)
+                for role, _workspace, place in known
+                for digest in sorted(place.inside)
+            ),
+            overwrites_source=overwrites_source and not self.deliberate,
+        )
+
+
+def _workspaces_of_the_next_bind(
+    registered_environment: RegisteredEnvironment,
+) -> tuple[tuple[str, Workspace], ...]:
+    """The workspaces that its next bind is sure to claim, as far as they are known before it."""
+
+    factory = registered_environment.factory
+    if factory is not None:
+        # A deferred one binds only when a tool needs it, which may never happen.
+        source = None if factory.deferred_materialization else factory.source_workspace
+        return () if source is None else (("source", source),)
+    environment = registered_environment.environment
+    if not isinstance(environment.binding, SyncBinding) or environment.workspace is None:
+        return ()
+    target = environment.binding.target_workspace
+    source = ("source", environment.workspace)
+    return (source,) if target is None else (source, ("target", target))
 
 
 def allocation_is_over(
@@ -279,6 +307,44 @@ class WorkspaceClaims:
         self._store = store
         # What this application took, by session and claim, until its release is stored.
         self._taken: dict[str, dict[str, WorkspaceClaim]] = {}
+
+    async def require_free(
+        self, session: Session, registered_environment: RegisteredEnvironment | None
+    ) -> None:
+        """Raise ``WorkspaceInUse`` if the next turn of ``session`` would be refused its bind.
+
+        Asked before the turn begins, so that a pending approval, question or wake stays open.
+        It takes nothing: a session that comes first after this is met by the bind itself. A
+        workspace that is only known at the bind is met there too.
+        """
+
+        if (
+            registered_environment is None
+            or not self._store.supports_workspace_claims
+            or (
+                (lineage := isolated_lineage(session)) is not None
+                # It works in a branch of its own there, and only there.
+                and lineage[2] == registered_environment.spec.name
+            )
+        ):
+            return
+        known = [
+            (role, workspace, place)
+            for role, workspace in _workspaces_of_the_next_bind(registered_environment)
+            if (place := await asyncio.to_thread(workspace_place, workspace)).at
+        ]
+        if not known:
+            return
+        wanted = _Claimer(self, session, registered_environment.spec.name)._claim_of("", known)
+        for holder in await self._store._workspace_claims_at(wanted):
+            if (
+                holder.session_id == session.id
+                # The session may be one of those that share it.
+                or holder.allocation_session_id is not None
+                or await self._is_over(holder)
+            ):
+                continue
+            raise self._in_use(wanted, holder, known)
 
     async def during(
         self,
@@ -364,6 +430,14 @@ class WorkspaceClaims:
             self._forget(claim.session_id, {claim.claim_id})
         if claim.would_overwrite(holder):
             raise WorkspaceChangedSinceLoss(claim.session_id)
+        raise self._in_use(claim, holder, known)
+
+    def _in_use(
+        self,
+        claim: WorkspaceClaim,
+        holder: WorkspaceClaim,
+        known: Sequence[tuple[str, Workspace, Place]],
+    ) -> WorkspaceInUse:
         at, inside = set(holder.at), set(holder.around)
         role, workspace_id = next(
             (role, workspace.id)
@@ -378,7 +452,7 @@ class WorkspaceClaims:
             holder.session_id,
         )
         hint = _HINT if holder.allocation_session_id is None else _SHARED_HINT
-        raise WorkspaceInUse(role, workspace_id, holder.session_id, hint=hint)
+        return WorkspaceInUse(role, workspace_id, holder.session_id, hint=hint)
 
     async def _take_or_find_holder(self, claim: WorkspaceClaim) -> WorkspaceClaim | None:
         lost: list[WorkspaceClaim] = []

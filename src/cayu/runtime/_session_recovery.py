@@ -181,6 +181,9 @@ class SessionRecovery:
         environment_lifecycle: EnvironmentLifecycle,
         foreground_gate_policy_owner: ForegroundGatePolicyOwner,
         get_registered_agent: Callable[[str], runtime_records.RegisteredAgentState],
+        resolve_registered_environment: Callable[
+            [str | None], runtime_records.RegisteredEnvironment | None
+        ],
         recovery_cleanup_supervisor: RecoveryCleanupSupervisor,
         require_participant_execution: Callable[
             [Session, CollaborationAccessContext | None], Awaitable[None]
@@ -201,6 +204,7 @@ class SessionRecovery:
         self._environment_lifecycle = environment_lifecycle
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
         self._get_registered_agent = get_registered_agent
+        self._resolve_registered_environment = resolve_registered_environment
         self._recovery_cleanup_supervisor = recovery_cleanup_supervisor
         self._require_participant_execution = require_participant_execution
         self._secret_redactor = secret_redactor
@@ -543,6 +547,7 @@ class SessionRecovery:
         participant_context: CollaborationAccessContext | None = None,
         replays_tool_calls: bool = False,
         retain_recovery_run_epoch: Callable[[int], None] | None = None,
+        goes_on: bool = False,
     ) -> tuple[Event, ...]:
         from cayu.runtime._abandoned_session_recovery import recover_abandoned_execution
 
@@ -550,6 +555,7 @@ class SessionRecovery:
             session,
             participant_context=participant_context,
             retain_recovery_run_epoch=retain_recovery_run_epoch,
+            goes_on=goes_on,
         )
         if saved or session.status in OWED_OUTCOME_STATUSES:
             return saved
@@ -586,8 +592,15 @@ class SessionRecovery:
         *,
         participant_context: CollaborationAccessContext | None = None,
         retain_recovery_run_epoch: Callable[[int], None] | None = None,
+        goes_on: bool = False,
     ) -> tuple[Event, ...]:
-        """Copy back what the ended turn of ``session`` left behind, before it goes on."""
+        """Copy back what the ended turn of ``session`` left behind, before it goes on.
+
+        ``WorkspaceInUse`` says that another session has the workspace of the next turn, if
+        ``goes_on``. A caller that may only settle something or repeat what is stored doesn't
+        set it. It asks later: an approval and an answer when they take the session, a resume
+        and a recovered call once nothing stored answers them.
+        """
 
         await self._require_participant_execution(session, participant_context)
         with self._session_control.saving_files(session.id) as saving:
@@ -601,6 +614,8 @@ class SessionRecovery:
                     settle_kept_here=lambda: settle_kept_here(self._environment_lifecycle, session),
                     retain_recovery_run_epoch=retain_recovery_run_epoch,
                 )
+                if goes_on:
+                    await self._require_free_workspace(session)
             except asyncio.CancelledError:
                 # Its caller may have cancelled it as well, and that goes first.
                 if not saving.stopped or saving.task.uncancel():
@@ -618,6 +633,16 @@ class SessionRecovery:
             "The session was stopped while the files of its last turn were saved, so the new "
             "turn did not begin."
         )
+
+    async def _require_free_workspace(self, session: Session) -> None:
+        # Of a running session, whoever has the run answers first.
+        if session.status not in OWED_OUTCOME_STATUSES:
+            return
+        try:
+            environment = self._resolve_registered_environment(session.environment_name)
+        except KeyError:
+            return  # Not registered here, so the turn itself says what is missing.
+        await self._environment_lifecycle.workspace_claims.require_free(session, environment)
 
     async def _settle_abandoned_model_dispatch(
         self,
@@ -1428,6 +1453,7 @@ class SessionRecovery:
         parent = await self.session_store.load(wait.parent_effect.session_id)
         if parent is None:
             raise SessionRunFenced("Foreground continuation parent disappeared.")
+        await self._require_free_workspace(parent)
         if await self._recovery_coordinator.resume_foreground_gate(
             parent, terminal, before_mutation=before_mutation
         ):

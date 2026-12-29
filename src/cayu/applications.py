@@ -2146,6 +2146,7 @@ class CayuApp(
             background_interruption_coordinator=self._background_interruption_coordinator,
             environment_lifecycle=self._environment_lifecycle,
             foreground_gate_policy_owner=self._foreground_gate_policy_owner,
+            resolve_registered_environment=self._get_registered_environment_for_session,
             get_registered_agent=self._get_registered_agent,
             recovery_cleanup_supervisor=self._recovery_cleanup_supervisor,
             require_participant_execution=self._require_participant_execution,
@@ -9275,7 +9276,9 @@ class CayuApp(
                 if task_id is None
                 else recovery.save_owed_files
             )
-            for event in await recover(session, participant_context=context):
+            for event in await recover(
+                session, participant_context=context, goes_on=not allow_terminal_failure_replay
+            ):
                 yield await self._project_emitted_event_for_public_api(event)
         session_id = request.session_id
         task_worker_id = request.task_worker_id

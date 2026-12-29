@@ -38,6 +38,20 @@ CREATE TABLE IF NOT EXISTS cayu_workspace_claim_places (
 POSTGRES_WORKSPACE_CLAIMS_DDL = _TABLES
 SQLITE_WORKSPACE_CLAIMS_DDL = ";\n".join(_TABLES) + ";\n"
 
+_SQLITE_OVERLAPPING = (
+    "SELECT DISTINCT c.claim_json FROM json_each(?) AS ours "
+    "JOIN cayu_workspace_claim_places p "
+    "ON p.place = json_extract(ours.value, '$[0]') "
+    "AND p.inside + json_extract(ours.value, '$[2]') < 2 "
+    "JOIN cayu_workspace_claims c ON c.claim_id = p.claim_id"
+)
+_POSTGRES_OVERLAPPING = (
+    "SELECT DISTINCT c.claim_json FROM unnest(%s::text[], %s::int[]) "
+    "AS ours(place, inside) JOIN cayu_workspace_claim_places p "
+    "ON p.place = ours.place AND p.inside + ours.inside < 2 "
+    "JOIN cayu_workspace_claims c ON c.claim_id = p.claim_id"
+)
+
 # ``session_owes_files``, for the write that releases a claim.
 _SQLITE_OWES_FILES = (
     "EXISTS (SELECT 1 FROM cayu_checkpoints c JOIN cayu_sessions s ON s.id = c.session_id "
@@ -104,6 +118,10 @@ class MemoryWorkspaceClaimsMixin:
     _workspace_claims: dict[str, WorkspaceClaim]
     supports_workspace_claims = True
 
+    async def _workspace_claims_at(self, claim: WorkspaceClaim) -> tuple[WorkspaceClaim, ...]:
+        async with self._lock:
+            return tuple(c for c in self._workspace_claims.values() if claim.overlaps(c))
+
     async def _take_workspace_claim(
         self, claim: WorkspaceClaim, *, passing_on: Iterable[WorkspaceClaim] = ()
     ) -> tuple[WorkspaceClaim, ...]:
@@ -154,6 +172,14 @@ class SQLiteWorkspaceClaimsMixin:
     _run_write: Any
     supports_workspace_claims = True
 
+    async def _workspace_claims_at(self, claim: WorkspaceClaim) -> tuple[WorkspaceClaim, ...]:
+        rows = await self._run_read(
+            lambda connection: connection.execute(
+                _SQLITE_OVERLAPPING, (json.dumps(_places(claim)),)
+            ).fetchall()
+        )
+        return tuple(WorkspaceClaim.model_validate_json(row[0]) for row in rows)
+
     async def _take_workspace_claim(
         self, claim: WorkspaceClaim, *, passing_on: Iterable[WorkspaceClaim] = ()
     ) -> tuple[WorkspaceClaim, ...]:
@@ -170,11 +196,7 @@ class SQLiteWorkspaceClaimsMixin:
                 ):
                     raise KeyError(f"Session not found: {claim.session_id}")
                 found = connection.execute(
-                    "SELECT DISTINCT c.claim_json FROM json_each(?) AS ours "
-                    "JOIN cayu_workspace_claim_places p "
-                    "ON p.place = json_extract(ours.value, '$[0]') "
-                    "AND p.inside + json_extract(ours.value, '$[2]') < 2 "
-                    "JOIN cayu_workspace_claims c ON c.claim_id = p.claim_id",
+                    _SQLITE_OVERLAPPING,
                     (json.dumps(places),),
                 ).fetchall()
                 own = connection.execute(
@@ -247,6 +269,16 @@ class PostgresWorkspaceClaimsMixin:
     _connection: Any
     supports_workspace_claims = True
 
+    async def _workspace_claims_at(self, claim: WorkspaceClaim) -> tuple[WorkspaceClaim, ...]:
+        places = _places(claim)
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                _POSTGRES_OVERLAPPING,
+                ([place for place, _, _ in places], [inside for _, _, inside in places]),
+            )
+            return tuple(WorkspaceClaim.model_validate_json(row[0]) for row in await cur.fetchall())
+
     async def _take_workspace_claim(
         self, claim: WorkspaceClaim, *, passing_on: Iterable[WorkspaceClaim] = ()
     ) -> tuple[WorkspaceClaim, ...]:
@@ -263,10 +295,7 @@ class PostgresWorkspaceClaimsMixin:
                 "SELECT pg_advisory_xact_lock(hashtextextended('cayu-workspace-claims', 0))"
             )
             await cur.execute(
-                "SELECT DISTINCT c.claim_json FROM unnest(%s::text[], %s::int[]) "
-                "AS ours(place, inside) JOIN cayu_workspace_claim_places p "
-                "ON p.place = ours.place AND p.inside + ours.inside < 2 "
-                "JOIN cayu_workspace_claims c ON c.claim_id = p.claim_id",
+                _POSTGRES_OVERLAPPING,
                 ([place for place, _, _ in places], [inside for _, _, inside in places]),
             )
             found = await cur.fetchall()

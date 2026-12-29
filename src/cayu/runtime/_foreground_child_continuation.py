@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from cayu._validation import canonical_durable_json_bytes
 from cayu.approvals.user_input import user_input_lifecycle_authority_from_checkpoint
 from cayu.approvals.wakes import pending_session_wake_from_checkpoint
+from cayu.environments._workspace_claiming import WorkspaceInUse
 from cayu.events import Event, EventType
 from cayu.runtime._child_session_identity import ChildSessionKind, generate_child_session_id
 from cayu.runtime._foreground_child_wait import owned_delegated_wait
@@ -417,8 +418,9 @@ async def continue_foreground_parent(
             settle=settle,
             task_store=app.task_store,
         )
-    except (SessionRunEnding, SessionOwesFiles, _PredecessorNotReleased):
+    except (SessionRunEnding, SessionOwesFiles, WorkspaceInUse, _PredecessorNotReleased):
         # The parent's last run hasn't let go of it, for example because another process
         # still copies its workspace back, or its files couldn't be copied back. The event
-        # stays owed, as while that run is active here.
+        # stays owed, as while that run is active here. The same goes for a parent whose
+        # workspace another session has.
         return False
