@@ -34,7 +34,7 @@ from cayu.budgets.request_charges import (
     pending_request_charge,
     request_charge_from_payload,
 )
-from cayu.budgets.usage import normalize_usage_metrics, usage_metrics_payload
+from cayu.budgets.usage import usage_metrics_payload
 from cayu.deadlines import ExecutionDeadline, execution_deadline_scope, expired_execution_deadline
 from cayu.events import (
     Event,
@@ -76,7 +76,7 @@ from cayu.runtime._auxiliary_invocation import (
     AuxiliaryInferenceScope,
     AuxiliaryInvocationPolicy,
 )
-from cayu.runtime._auxiliary_response import AuxiliaryResponseCollector
+from cayu.runtime._auxiliary_response import AuxiliaryResponseCollector, terminal_usage
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._execution_profile_admission import resolve_provider_adapter_component
 from cayu.runtime._invocation_lifecycle import InvocationContext
@@ -846,6 +846,7 @@ class AuxiliaryInferenceOwner:
             collector = AuxiliaryResponseCollector(max_bytes=limits.max_response_bytes)
             terminal_seen = False
             terminal_completed = False
+            answered_by = binding.model
             metrics = None
             charge = None
             usage_status = "missing"
@@ -960,7 +961,6 @@ class AuxiliaryInferenceOwner:
                             ):
                                 terminal_seen = True
                                 payload = event.payload if type(event.payload) is dict else {}
-                                raw_usage = payload.get("usage")
                                 charge = request_charge_from_payload(
                                     payload
                                 ) or pending_request_charge(payload)
@@ -980,18 +980,12 @@ class AuxiliaryInferenceOwner:
                                             "requested.",
                                             exc.error_code,
                                         )
-                                metrics = normalize_usage_metrics(
+                                answered_by, metrics, usage_status = terminal_usage(
+                                    payload,
                                     provider_name=provider.billing_provider_name
                                     or binding.provider_name,
-                                    model=binding.model,
                                     requested_model=binding.model,
-                                    raw_usage=raw_usage,
                                     usage_dialect=invocation.registered_provider.usage_dialect,
-                                )
-                                usage_status = (
-                                    "observed"
-                                    if metrics is not None
-                                    else ("missing" if raw_usage is None else "malformed")
                                 )
                             if (
                                 type(event) is ModelStreamEvent
@@ -1120,7 +1114,7 @@ class AuxiliaryInferenceOwner:
                         )
                     },
                     "provider": provider.billing_provider_name or binding.provider_name,
-                    "model": binding.model,
+                    "model": answered_by,
                     "auxiliary_outcome": outcome,
                     "attempt": stage.dispatch_ordinal + 1,
                     "usage_status": usage_status,

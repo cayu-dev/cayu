@@ -1890,6 +1890,13 @@ bounds, not proof from an exact tokenizer; observed usage is never clipped to
 make an overrun disappear. Applicable hard cost budgets need a reservable
 envelope. Missing usage and unpriced cost remain explicit, not zero evidence.
 
+As for a model step, the model that the answer names is the one that is paid, for
+example when the requested model is a routing alias. The settled event and its
+`usage_metrics` carry it as `model`, with the requested one as `requested_model`.
+When a limit has no price for it, the limit counts all that the call held and stops
+the run after the tool, unless it allows unpriced usage. A limit that settles at the
+provider's reported charge needs no price.
+
 Auxiliary attempts add usage/cost without appending their messages to the main
 conversation, creating a context anchor, or adding an ordinary agent step.
 The example reports three provider calls, two ordinary model steps, and thirteen

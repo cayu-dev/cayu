@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from cayu._validation import canonical_bounded_durable_json_bytes
+from typing import Any, Literal
+
+from cayu._validation import canonical_bounded_durable_json_bytes, require_durable_clean_nonblank
+from cayu.budgets.billing import BillingIdentity
+from cayu.budgets.usage import UsageMetrics, normalize_usage_metrics
 from cayu.providers.base import (
     ModelCompletion,
     ModelFinishReason,
@@ -11,6 +15,42 @@ from cayu.providers.base import (
     copy_model_stream_event,
 )
 from cayu.providers.response import ModelResponse
+
+
+def terminal_usage(
+    payload: Any,
+    *,
+    provider_name: str,
+    requested_model: str,
+    usage_dialect: str | None,
+    billing_identity: BillingIdentity | None = None,
+) -> tuple[str, UsageMetrics | None, Literal["observed", "missing", "malformed"]]:
+    """The model that answered, what it used, and whether that could be read.
+
+    As for a model step, the model that the answer names is the one that is paid: a routing
+    alias can be answered by another. An answer that names none counts for the requested one.
+    When it names one that no record can hold, nobody can price it, so its usage isn't known.
+    """
+
+    fields: dict[str, Any] = payload if type(payload) is dict else {}
+    raw_usage = fields.get("usage")
+    unread: Literal["missing", "malformed"] = "missing" if raw_usage is None else "malformed"
+    model = fields.get("model")
+    if type(model) is not str or not model.strip():
+        model = requested_model
+    try:
+        model = require_durable_clean_nonblank(model, "model")
+    except ValueError:
+        return requested_model, None, unread
+    metrics = normalize_usage_metrics(
+        provider_name=provider_name,
+        model=model,
+        requested_model=requested_model,
+        raw_usage=raw_usage,
+        usage_dialect=usage_dialect,
+        billing_identity=billing_identity,
+    )
+    return model, metrics, unread if metrics is None else "observed"
 
 
 class AuxiliaryResponseCollector:

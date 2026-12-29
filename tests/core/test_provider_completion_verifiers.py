@@ -959,6 +959,44 @@ def test_usage_summary_prices_verifier_attempts_separately() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("model", "cost"), [("dearer", "30"), ("without a price", None)])
+def test_usage_summary_prices_the_model_that_answered(model: str, cost: str | None) -> None:
+    async def scenario() -> None:
+        store = InMemoryTaskStore()
+        contract = _contract("answered")
+        proposal_id = await _proposal(store, contract, "answered")
+        usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
+        answer = [
+            ModelStreamEvent.text_delta(_answer()),
+            ModelStreamEvent.completed({"usage": usage, "model": model}),
+        ]
+        target = _target(max_input_tokens=2_000_000, max_output_tokens=2_000_000)
+        app = _app(store, CountingProvider(answer), Judge(target))
+        await app.verify_completion_proposal(_execution(proposal_id))
+        [dispatch] = await app.list_completion_verifier_dispatches(proposal_id)
+        assert dispatch.settlement is not None and dispatch.settlement.usage is not None
+        assert dispatch.settlement.usage.model == model
+        assert dispatch.settlement.usage.requested_model == dispatch.request.model
+        prices = (("judge-model", 1), ("dearer", 15))
+        pricing = PriceBook(
+            prices=tuple(
+                ModelPrice.fixed(
+                    provider_name="scripted",
+                    model=name,
+                    match="exact",
+                    input_per_million=price,
+                    output_per_million=price,
+                )
+                for name, price in prices
+            )
+        )
+        summary = summarize_completion_verifier_dispatches([dispatch], pricing=pricing)
+        assert summary.unpriced_attempts == (1 if cost is None else 0)
+        assert summary.cost == (None if cost is None else Decimal(cost))
+
+    asyncio.run(scenario())
+
+
 def test_text_parts_are_preserved_when_contract_is_appended() -> None:
     async def scenario() -> None:
         store = InMemoryTaskStore()

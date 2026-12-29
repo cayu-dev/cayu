@@ -21,7 +21,7 @@ from hashlib import sha256
 from cayu._task_wait import await_shielded_task_outcome
 from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.budgets.billing import BillingIdentity
-from cayu.budgets.usage import UsageMetrics, normalize_usage_metrics
+from cayu.budgets.usage import UsageMetrics
 from cayu.deadlines import ExecutionDeadline, execution_deadline_scope, expired_execution_deadline
 from cayu.providers import ModelProviderError, ModelRequest, ModelStreamEvent, ModelStreamEventType
 from cayu.providers._credential_boundary import (
@@ -32,7 +32,7 @@ from cayu.providers._retry_codes import policy_retryable_error_code
 from cayu.providers.base import ModelStreamDeadlineError, _copy_auxiliary_request
 from cayu.providers.deadlines import ProviderStreamDeadlineAdmission
 from cayu.providers.response import ModelResponse
-from cayu.runtime._auxiliary_response import AuxiliaryResponseCollector
+from cayu.runtime._auxiliary_response import AuxiliaryResponseCollector, terminal_usage
 from cayu.runtime._model_errors import (
     model_provider_error_from_payload,
     resolve_request_billing_identity,
@@ -493,24 +493,17 @@ class ProviderCompletionVerifierRuntime:
                             and not terminal_seen
                         ):
                             terminal_seen = True
-                            raw_usage = (
-                                event.payload.get("usage") if type(event.payload) is dict else None
-                            )
-                            metrics = normalize_usage_metrics(
+                            _, metrics, observed = terminal_usage(
+                                event.payload,
                                 provider_name=pricing_provider_name,
-                                model=target.model,
                                 requested_model=target.model,
-                                raw_usage=raw_usage,
                                 usage_dialect=registered.usage_dialect,
                                 billing_identity=billing_identity,
                             )
-                            usage_status = (
-                                CompletionVerifierUsageStatus.OBSERVED
-                                if metrics is not None
-                                else CompletionVerifierUsageStatus.MISSING
-                                if raw_usage is None
-                                else CompletionVerifierUsageStatus.MALFORMED
-                            )
+                            if metrics is not None and metrics.model is not None:
+                                # The provider's own text, kept with the attempt.
+                                metrics.model = redactor.redact_text(metrics.model)
+                            usage_status = CompletionVerifierUsageStatus(observed)
                         if (
                             type(event) is ModelStreamEvent
                             and event.type is ModelStreamEventType.ERROR
