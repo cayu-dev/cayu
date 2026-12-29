@@ -12287,6 +12287,11 @@ repair prompt, and a `strategy`. `max_retries` defaults to `2`, meaning the
 initial model attempt may be followed by two repair attempts. The default
 strategy is `tool`, which is the provider-neutral portable path.
 
+Output validation never retrieves another schema document. Only local
+fragments are accepted for `$ref` and `$dynamicRef`. Inline external definitions
+at their use sites before constructing the spec. An unresolved reference
+stops validation without spending a model turn on repair.
+
 When `strategy="tool"` is present, Cayu adds a runtime-owned
 `__cayu_submit_structured_output` tool to provider requests and injects
 provider-facing system guidance. The tool takes a single `output` argument. Cayu

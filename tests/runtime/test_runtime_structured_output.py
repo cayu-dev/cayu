@@ -674,6 +674,34 @@ def test_cayu_app_validates_native_structured_output_final_text():
     )
 
 
+def test_native_output_does_not_retry_an_unresolvable_schema():
+    store = InMemorySessionStore()
+    provider = NativeStructuredOutputFakeProvider(
+        [[ModelStreamEvent.text_delta("{}"), ModelStreamEvent.completed({"finish_reason": "stop"})]]
+    )
+    app = CayuApp(session_store=store)
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="assistant", model="fake-model"))
+    events = asyncio.run(
+        collect_events(
+            app,
+            RunRequest(
+                agent_name="assistant",
+                session_id="unresolved-schema",
+                messages=[Message.text("user", "answer with structured output")],
+                structured_output=StructuredOutputSpec(
+                    json_schema={"$ref": "#/$defs/missing"}, strategy="native"
+                ),
+            ),
+        )
+    )
+    assert len(provider.requests) == 1
+    assert EventType.STRUCTURED_OUTPUT_FAILED in [event.type for event in events]
+    assert EventType.STRUCTURED_OUTPUT_RETRY not in [event.type for event in events]
+    assert events[-1].type == EventType.SESSION_FAILED
+    assert len(asyncio.run(store.load_transcript("unresolved-schema"))) == 2
+
+
 def test_cayu_app_retries_invalid_native_structured_output_final_text():
     store = InMemorySessionStore()
     provider = NativeStructuredOutputFakeProvider(

@@ -8910,6 +8910,8 @@ class SessionEngine(BeforeStopPolicies):
                                     "its structured output",
                                 )
                             )
+                        if not validation.repairable:
+                            raise StructuredOutputCheckError(validation.errors[0].message)
                         if structured_output_retries >= structured_output.max_retries:
                             raise RuntimeError(
                                 "Structured output validation failed after "

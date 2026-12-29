@@ -18,6 +18,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
 from cayu._validation import (
     DurableValueError,
@@ -252,6 +255,14 @@ def _check_json_schema(schema: dict[str, Any]) -> None:
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         raise ValueError(f"Invalid structured output JSON Schema: {exc.message}") from exc
+    pending: list[Any] = [schema]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            for key in ("$ref", "$dynamicRef"):
+                if key in item and not item[key].startswith("#"):
+                    raise ValueError("Structured output schemas must use local references only.")
+            pending.extend(DRAFT202012.subresources_of(item))
     with _CHECKED_SCHEMAS_LOCK:
         _CHECKED_SCHEMAS[digest] = None
         while len(_CHECKED_SCHEMAS) > _CHECKED_SCHEMAS_LIMIT:
@@ -606,11 +617,26 @@ def validate_structured_output_value(
     if type(spec) is not StructuredOutputSpec:
         raise TypeError("Structured output spec must be a StructuredOutputSpec instance.")
     copied_output = copy_durable_json_value(output, "output")
-    validator = Draft202012Validator(spec.json_schema)
-    errors = sorted(
-        validator.iter_errors(copied_output),
-        key=lambda error: (list(error.path), list(error.schema_path), error.message),
-    )
+    # A local pointer can reach a schema under an extension keyword that the
+    # meta-schema does not inspect. Keep resolution offline at use time too.
+    validator = Draft202012Validator(spec.json_schema, registry=Registry())
+    try:
+        errors = sorted(
+            validator.iter_errors(copied_output),
+            key=lambda error: (list(error.path), list(error.schema_path), error.message),
+        )
+    except Unresolvable:
+        return StructuredOutputValidation(
+            valid=False,
+            repairable=False,
+            errors=[
+                StructuredOutputError(
+                    path="$",
+                    message="The structured output schema has an unresolved reference.",
+                    schema_path="$",
+                )
+            ],
+        )
     if not errors:
         return StructuredOutputValidation(valid=True, output=copied_output)
 
