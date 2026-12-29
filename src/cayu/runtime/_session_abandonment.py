@@ -814,6 +814,15 @@ class _NamedRefusal(SessionStatusConflict):
     """A refusal that already names the session below that it is about."""
 
 
+def _has_unreleased_invocation(session: Session, checkpoint: dict[str, Any] | None) -> bool:
+    """Whether the session still holds an invocation profile not yet released."""
+
+    profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    return profile is not None and not active_invocation_execution_profile_is_released(
+        profile, session_id=session.id, run_epoch=session.run_epoch
+    )
+
+
 def _close_record(checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
     """The abandonment record of a session ``close`` ended, if it has one."""
 
@@ -1087,27 +1096,12 @@ class SessionAbandonment:
         # A second, ordinary pass publishes the terminal evidence and finalizes
         # the environment binding of the now-failed session. Admission refuses
         # an abandoned session, so nothing can have continued it in between.
-        current = await self._session_store.load(session_id)
-        record = abandoned_session_from_checkpoint(
-            await self._session_store.load_checkpoint(session_id)
+        return await self._finish(
+            session,
+            reason=request.reason,
+            metadata=request.metadata,
+            passes=passes,
         )
-        if (
-            current is None
-            or current.instance_id != session.instance_id
-            or current.status is not SessionStatus.FAILED
-            or record is None
-        ):
-            raise SessionStatusConflict("Abandoned session changed before its cleanup.")
-        await self._incomplete_recovery.settle_closed_subagent_calls(
-            current, record, superseded=self.superseded
-        )
-        await self._finish_retired_observations(session_id, passes)
-        passes.append(
-            await self._session_recovery.recover_incomplete_session(
-                request.model_copy(update={"inactive_for_seconds": 0})
-            )
-        )
-        return _merged_recovery_results(passes)
 
     def _environment_registered(self, environment_name: str) -> bool:
         """Whether ``environment_name`` is registered in this application."""
@@ -2231,6 +2225,7 @@ class SessionAbandonment:
         self,
         session: Session,
         *,
+        reason: str = SESSION_CLOSED_REASON,
         metadata: dict[str, Any],
         passes: list[IncompleteSessionRecoveryResult],
     ) -> IncompleteSessionRecoveryResult:
@@ -2242,7 +2237,9 @@ class SessionAbandonment:
         """
 
         try:
-            return await self._finish_owned(session, metadata=metadata, passes=passes)
+            return await self._finish_owned(
+                session, reason=reason, metadata=metadata, passes=passes
+            )
         except SessionRunFenced:
             logger.info("Failed session %s not finished: another owner", session.id)
             passes.append(
@@ -2258,6 +2255,7 @@ class SessionAbandonment:
         self,
         session: Session,
         *,
+        reason: str = SESSION_CLOSED_REASON,
         metadata: dict[str, Any],
         passes: list[IncompleteSessionRecoveryResult],
     ) -> IncompleteSessionRecoveryResult:
@@ -2290,7 +2288,7 @@ class SessionAbandonment:
                     IncompleteSessionRecoveryRequest(
                         session_id=session.id,
                         inactive_for_seconds=0,
-                        reason=SESSION_CLOSED_REASON,
+                        reason=reason,
                         metadata=metadata,
                     )
                 )
@@ -2903,6 +2901,43 @@ class SessionAbandonment:
             pending.add(session.environment_name)
         return pending
 
+    async def _has_unreleased_invocation(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> bool:
+        """Whether the session still holds an invocation profile not yet released.
+
+        Re-reads the session when ``session``'s snapshot looks unreleased so a stale
+        listing entry (such as a child just finished by its parent's close on the same
+        sweep page) is not compared against a newer checkpoint's released profile.
+        """
+
+        if not _has_unreleased_invocation(session, checkpoint):
+            return False
+        current = await self._session_store.load(session.id)
+        if (
+            current is None
+            or current.instance_id != session.instance_id
+            or current.status is not SessionStatus.FAILED
+        ):
+            return False
+        if current.run_epoch == session.run_epoch:
+            return True
+        latest_checkpoint = await self._session_store.load_checkpoint(session.id)
+        return _has_unreleased_invocation(current, latest_checkpoint)
+
+    async def _has_open_interaction(self, session_id: str) -> bool:
+        """Whether the latest interaction lifecycle event is still non-terminal."""
+
+        [latest] = await self._session_store.query_events(
+            EventQuery(
+                session_id=session_id,
+                event_types=INTERACTION_LIFECYCLE_EVENT_TYPES,
+                order_by=EventOrder.SEQUENCE_DESC,
+                limit=1,
+            )
+        ) or [None]
+        return latest is not None and latest.event.type not in INTERACTION_TERMINAL_EVENT_TYPES
+
     async def _unfinished_abandonment(self, session: Session) -> dict[str, Any] | None:
         """The abandonment record of a failed session still missing its evidence, if any."""
 
@@ -2933,15 +2968,9 @@ class SessionAbandonment:
                     return record
             elif failure.event.payload.get("error_type") != "SessionAbandoned":
                 return record
-        [latest] = await self._session_store.query_events(
-            EventQuery(
-                session_id=session.id,
-                event_types=INTERACTION_LIFECYCLE_EVENT_TYPES,
-                order_by=EventOrder.SEQUENCE_DESC,
-                limit=1,
-            )
-        ) or [None]
-        if latest is not None and latest.event.type not in INTERACTION_TERMINAL_EVENT_TYPES:
+        if await self._has_unreleased_invocation(session, checkpoint):
+            return record
+        if await self._has_open_interaction(session.id):
             return record
         return None
 
@@ -3347,6 +3376,10 @@ class SessionAbandonment:
                     is not None
                 ):
                     return True
+            if await self._has_unreleased_invocation(session, checkpoint):
+                return True
+            if await self._has_open_interaction(session.id):
+                return True
             if abandoned_after_failure(record):
                 # Its terminal evidence is the failure it had before it was abandoned.
                 return False
