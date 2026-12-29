@@ -113,6 +113,8 @@ class RetentionProtection(StrEnum):
     #: The session's checkpoint carries a pending approval, user input or
     #: delegated action, or its pending-action metadata is not yet backfilled.
     PENDING_ACTION = "pending_action"
+    #: Deletion would discard an accepted session message awaiting delivery.
+    QUEUED_MESSAGE = "queued_message"
     #: A collaboration participant bound to the session has an open request,
     #: clarification question, or unsettled clarification delivery or service.
     PENDING_CLARIFICATION = "pending_clarification"

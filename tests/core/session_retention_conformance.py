@@ -27,6 +27,12 @@ from cayu.sessions._model_stage import MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
 from cayu.sessions._operation_records import SessionOperationPublication
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.execution import _ExecutionOwner
+from cayu.sessions.messaging import (
+    EnqueueSessionMessageRequest,
+    SessionMessageActionRequest,
+    SessionMessageDeliveryMode,
+    SessionMessageQuery,
+)
 from cayu.sessions.records import MAX_SESSION_ID_BYTES, SessionIdentity, SessionStatus
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.storage.retention import (
@@ -63,6 +69,7 @@ class RetentionHarness:
     execute: Callable[..., Awaitable[None]] | None = None
     query: Callable[..., Awaitable[list[tuple[Any, ...]]]] | None = None
     snapshot_tables: Callable[[], Awaitable[None]] | None = None
+    reopen: Callable[[], Awaitable[Any]] | None = None
     postgres: bool = False
 
     def now(self) -> datetime:
@@ -372,16 +379,87 @@ async def assert_execution_lease_protects(harness: RetentionHarness) -> None:
     assert item_ids(report) == ["leased"]
 
 
-async def assert_pending_action_protects(harness: RetentionHarness) -> None:
-    await create_retention_session(harness, "awaiting")
+async def assert_queued_message_protects(harness: RetentionHarness) -> None:
+    await create_retention_session(harness, "idle")
     await harness.age()
-    state = "state" if harness.postgres else "state_json"
-    await harness.sql(
-        f"INSERT INTO cayu_checkpoints (session_id, {state}, updated_at, pending_action_flags) "
-        "VALUES (?, '{}', ?, 1) ON CONFLICT(session_id) DO UPDATE SET pending_action_flags = 1",
-        ("awaiting", T0.isoformat()),
+    request = EnqueueSessionMessageRequest(
+        session_id="idle",
+        content="Please follow up",
+        idempotency_key="follow-up",
+        delivery_mode=SessionMessageDeliveryMode.NEXT_TURN,
+        admit_idle=True,
     )
-    await assert_protected(harness, "awaiting", RetentionProtection.PENDING_ACTION)
+    store = harness.store
+    accepted = []
+
+    async def enqueue_after_plan(event: RetentionProgress) -> None:
+        if event.phase is RetentionPhase.PLANNED:
+            assert event.planned_items == 1
+            accepted.append(await store.enqueue_session_message(request))
+            await deliver_side_effects(store)
+
+    applied = await store.apply_retention_policy(
+        policy(mode=RetentionMode.DELETE, dry_run=False), progress=enqueue_after_plan
+    )
+    assert protections(applied) == {"idle": {RetentionProtection.QUEUED_MESSAGE}}
+    await assert_protected(harness, "idle", RetentionProtection.QUEUED_MESSAGE)
+
+    compacted = await store.apply_retention_policy(policy(dry_run=False))
+    assert item_ids(compacted) == ["idle"]
+    assert compacted.items[0].counts["delta_events_removed"] == 3
+    assert harness.reopen is not None
+    store = await harness.reopen()
+    replay = await store.enqueue_session_message(request)
+    assert replay.replayed
+    assert replay.event == accepted[0].event
+    assert replay.message == accepted[0].message
+
+    page = await store.inspect_session_messages(SessionMessageQuery(session_id="idle"))
+    [record] = page.records
+    await store.apply_session_message_action(
+        SessionMessageActionRequest(
+            session_id="idle",
+            session_instance_id=page.session_instance_id,
+            queue_id=record.queue_id,
+            expected_revision=record.revision,
+            idempotency_key="withdraw-follow-up",
+            action="withdraw",
+        )
+    )
+    await deliver_side_effects(store)
+    await harness.age()
+    deleted = await store.apply_retention_policy(policy(mode=RetentionMode.DELETE, dry_run=False))
+    assert item_ids(deleted) == ["idle"]
+    assert await store.load("idle") is None
+
+
+async def assert_pending_action_protects(harness: RetentionHarness) -> None:
+    from tests.core.pending_action_conformance import (
+        _approval_checkpoint,
+        _input_checkpoint,
+        _round_checkpoint,
+    )
+
+    checkpoints = {
+        "approval": _approval_checkpoint("approve", "call", "charge"),
+        "question": _input_checkpoint("input", "ask", "Continue?"),
+        "round": _round_checkpoint("round", "call"),
+    }
+    for session_id, checkpoint in checkpoints.items():
+        await create_retention_session(harness, session_id)
+        if "pending_user_input" in checkpoint:
+            session = await harness.store.load(session_id)
+            checkpoint["pending_user_input"].update(
+                session_id=session_id,
+                session_instance_id=session.instance_id,
+                source_interaction_id="interaction",
+                source_run_epoch=session.run_epoch,
+                execution_profile_fingerprint="e" * 64,
+            )
+        await harness.store.checkpoint(session_id, checkpoint)
+    await harness.age()
+    for session_id in checkpoints:
+        await assert_protected(harness, session_id, RetentionProtection.PENDING_ACTION)
 
 
 async def assert_pending_clarification_protects(harness: RetentionHarness) -> None:
@@ -602,6 +680,29 @@ async def assert_undelivered_events_protect(harness: RetentionHarness) -> None:
     await deliver_side_effects(harness.store)
     report = await harness.store.apply_retention_policy(policy(mode=RetentionMode.DELETE))
     assert item_ids(report) == ["undelivered"]
+
+
+async def assert_incomplete_side_effect_protects(harness: RetentionHarness) -> None:
+    store = harness.store
+    await create_retention_session(harness, "leased", deliver=False)
+    await harness.age()
+    claim = await store.claim_persisted_event_side_effect()
+    assert claim is not None
+    # Settle every other event so only the claimed delivery protects this session.
+    await deliver_side_effects(store)
+    await assert_protected(harness, "leased", RetentionProtection.EVENT_DELIVERY_BACKLOG)
+    failed = await store.mark_persisted_event_side_effect_failed(
+        claim, error="retry", max_attempts=2, retry_delay_seconds=0
+    )
+    assert failed.status == "failed"
+    await assert_protected(harness, "leased", RetentionProtection.EVENT_DELIVERY_BACKLOG)
+    retry = await store.claim_persisted_event_side_effect()
+    assert retry is not None
+    dead = await store.mark_persisted_event_side_effect_failed(
+        retry, error="permanent", max_attempts=2, retry_delay_seconds=0
+    )
+    assert dead.status == "dead_lettered"
+    await assert_protected(harness, "leased", RetentionProtection.EVENT_DELIVERY_BACKLOG)
 
 
 async def assert_session_export_protects_compaction(harness: RetentionHarness) -> None:
@@ -1044,6 +1145,7 @@ SCENARIOS: tuple[Callable[[RetentionHarness], Awaitable[None]], ...] = (
     assert_live_task_protects,
     assert_execution_lease_protects,
     assert_pending_action_protects,
+    assert_queued_message_protects,
     assert_pending_clarification_protects,
     assert_lineage_is_pruned_whole,
     assert_budget_takes_children_first,
@@ -1056,6 +1158,7 @@ SCENARIOS: tuple[Callable[[RetentionHarness], Awaitable[None]], ...] = (
     assert_knowledge_evidence_protects,
     assert_product_operation_protects,
     assert_undelivered_events_protect,
+    assert_incomplete_side_effect_protects,
     assert_session_export_protects_compaction,
     assert_closure_in_progress_protects,
     assert_store_erasure_guard_protects,

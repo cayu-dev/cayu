@@ -1165,6 +1165,12 @@ async def _session_protections(
         (session_id,),
     ):
         reasons.add(RetentionProtection.PENDING_ACTION)
+    if mode is RetentionMode.DELETE and await sql.exists(
+        "SELECT 1 FROM cayu_session_message_queue "
+        "WHERE session_id = ? AND status = 'queued' LIMIT 1",
+        (session_id,),
+    ):
+        reasons.add(RetentionProtection.QUEUED_MESSAGE)
     if await _has_pending_clarification(sql, session_id):
         reasons.add(RetentionProtection.PENDING_CLARIFICATION)
     if await sql.exists(

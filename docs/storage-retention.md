@@ -175,6 +175,7 @@ The session store keeps a session, and reports why, when any of these hold:
 | --- | --- |
 | `live_task` | A task that is not completed, failed, cancelled or dependency-skipped names the session. |
 | `execution_lease` | An unreleased, unexpired execution lease is held on the session's current run. |
+| `queued_message` | Deletion would discard a message waiting for delivery. Compaction keeps the queue intact. |
 | `pending_action` | The checkpoint has a pending approval, user input or delegated action, or its pending-action metadata has not been backfilled. |
 | `pending_clarification` | A collaboration participant bound to the session has an open request or clarification question, or an unsettled clarification delivery or service. |
 | `checkpoint_dependency` | Another session holds an active context-view selection on this session's transcript and checkpoint. |

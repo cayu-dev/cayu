@@ -52,6 +52,10 @@ def _sqlite_scenario(sqlite_resources, scenario) -> None:
             store = resources.own(SQLiteSessionStore(path, ownership_clock=clock))
             tasks = resources.own(SQLiteTaskStore(path))
 
+            async def reopen():
+                await store.close()
+                return resources.own(SQLiteSessionStore(path, ownership_clock=clock))
+
             async def execute(sql, parameters=(), *, foreign_keys=True):
                 with contextlib.closing(sqlite3.connect(path, timeout=5)) as connection:
                     connection.execute(f"PRAGMA foreign_keys = {'ON' if foreign_keys else 'OFF'}")
@@ -73,6 +77,7 @@ def _sqlite_scenario(sqlite_resources, scenario) -> None:
                     execute=execute,
                     query=query,
                     snapshot_tables=snapshot_tables,
+                    reopen=reopen,
                 )
             )
 
@@ -126,6 +131,12 @@ def _postgres_scenario(dsn: str, scenario) -> None:
         store = PostgresSessionStore(dsn, min_size=1, max_size=4)
         tasks = PostgresTaskStore(dsn, min_size=1, max_size=2)
 
+        async def reopen():
+            nonlocal store
+            await store.close()
+            store = PostgresSessionStore(dsn, min_size=1, max_size=4)
+            return store
+
         async def execute(statement, parameters=(), *, foreign_keys=True):
             async with await psycopg.AsyncConnection.connect(dsn) as connection:
                 if not foreign_keys:
@@ -151,6 +162,7 @@ def _postgres_scenario(dsn: str, scenario) -> None:
                     query=query,
                     postgres=True,
                     snapshot_tables=snapshot_tables,
+                    reopen=reopen,
                 )
             )
         finally:
