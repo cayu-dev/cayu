@@ -17,13 +17,11 @@ from cayu.execution_profiles import (
 from cayu.messages import StructuredOutputPart, ToolCallPart, ToolResultPart
 from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_from_session_metadata,
-    model_failover_progress_for_session,
 )
 from cayu.sessions._model_completion_publication import (
     ModelStepPublicationCheckpoint,
     model_step_publication_from_checkpoint,
 )
-from cayu.sessions._model_failover import MODEL_FAILOVER_CHECKPOINT_KEY
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
 from cayu.sessions.context_views import CONTEXT_VIEW_MAX_MESSAGES, ParticipantSessionBinding
 from cayu.sessions.records import Session, TranscriptRecord
@@ -142,21 +140,6 @@ def closed_round_publication_id(
     return f"{kind}:{identity}"
 
 
-def _projection_cursor(session: Session, checkpoint: dict[str, Any] | None) -> int:
-    """The cursor of the current session, not of the one that completed the turn:
-    a later model switch also moves the positions in the checkpoint."""
-    from cayu.runtime._transcript_view import effective_projection_cursor
-
-    progress = None
-    if MODEL_FAILOVER_CHECKPOINT_KEY in (checkpoint or {}):
-        progress = model_failover_progress_for_session(
-            session=session,
-            execution_profile=execution_profile_from_session_metadata(session.metadata),
-            checkpoint=checkpoint,
-        )
-    return effective_projection_cursor(session, progress)
-
-
 def capture_source(
     session: Session,
     binding: ParticipantSessionBinding,
@@ -225,6 +208,7 @@ def capture_source(
     fingerprint = completion.payload.get("execution_profile_fingerprint")
     if type(fingerprint) is not str or not fingerprint:
         raise ValueError("The completed turn has no execution-profile evidence.")
+    from cayu.runtime._transcript_view import checkpoint_projection_cursor
     from cayu.sessions._invocation_lifecycle import (
         _invocation_lifecycle_receipt_ledger_from_checkpoint,
     )
@@ -260,5 +244,5 @@ def capture_source(
         transcript_end_cursor=end,
         history=tuple(record.model_copy(deep=True) for record in retained),
         checkpoint=deepcopy(checkpoint) if history else None,
-        projection_cursor=_projection_cursor(session, checkpoint) if history else 0,
+        projection_cursor=checkpoint_projection_cursor(session, checkpoint) if history else 0,
     )

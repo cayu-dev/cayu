@@ -154,6 +154,7 @@ from cayu.runtime._task_execution_admission import verifier_aware_task_execution
 from cayu.runtime._task_store_operation_boundary import (
     raise_task_store_operation_failure,
 )
+from cayu.runtime._transcript_view import checkpoint_projection_cursor
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
     ExecutionProfileMismatchError,
@@ -164,7 +165,6 @@ from cayu.runtime.loop_policies import (
 from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_from_session_metadata,
 )
-from cayu.sessions._execution_profile_rules import session_model_projection_cursor
 from cayu.sessions._invocation_scope import (
     attribute_event_to_current_interaction,
     attribute_events_to_current_interaction,
@@ -1217,7 +1217,9 @@ class SessionCompaction:
                     "Session compaction source transcript cursor is stale: expected "
                     f"{request.expected_transcript_cursor}, current {source_transcript_cursor}."
                 )
-            projection_cursor = session_model_projection_cursor(loaded_session)
+            projection_cursor = checkpoint_projection_cursor(
+                loaded_session, checkpoint_before_claim
+            )
             if projection_cursor:
                 transcript = list(
                     _transcript._project_model_target_snapshot(

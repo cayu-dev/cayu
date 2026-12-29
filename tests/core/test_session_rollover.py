@@ -7,6 +7,7 @@ import hashlib
 
 import pytest
 from tests.core.test_adaptive_compaction import CATALOG, _request, words
+from tests.core.test_tool_approval_profile_adoption import _AdoptExplicitRequests, _intent
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
 from cayu.context import (
@@ -25,13 +26,15 @@ from cayu.context.thinking import ThinkingConfig
 from cayu.evals import ScriptedModelProvider
 from cayu.messages import MessageRole, PeerContentPart, TextPart
 from cayu.observability.events import InMemoryEventSink
-from cayu.providers.base import ModelStreamEvent
+from cayu.providers.base import ModelProviderError, ModelStreamEvent
 from cayu.providers.request_controls import ModelRequestControls
+from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.sessions import ModelFailoverPolicy, ModelTarget
 from cayu.sessions.event_queries import EventQuery
-from cayu.sessions.forks import ForkRequestConflict
+from cayu.sessions.forks import ForkExecutionProfileSelection, ForkRequestConflict
 from cayu.sessions.records import SessionStatus
-from cayu.sessions.requests import CompactSessionRequest, ResumeRequest
+from cayu.sessions.requests import CompactSessionRequest, ForkSessionRequest, ResumeRequest
 from cayu.sessions.rollover import SuccessorContextTooLarge
 
 
@@ -194,6 +197,123 @@ def test_rollover_starts_a_linked_successor_from_the_summary() -> None:
         ]
         assert "summary of: check monday" in _text(sent[1])
         assert _text(sent[2]) == "thursday"
+
+    asyncio.run(scenario())
+
+
+def test_rollover_after_failover_adoption_carries_only_the_unsummarized_tail() -> None:
+    async def scenario() -> None:
+        def primary_response(request):
+            if len(primary.requests) == 1:
+                raise ModelProviderError(
+                    "busy", provider="primary", status_code=503, retryable=True
+                )
+            return _answer("Done")
+
+        def route(name):
+            return ModelFailoverPolicy(fallbacks=(ModelTarget(provider_name=name, model="large"),))
+
+        primary = ScriptedModelProvider(name="primary", response_factory=primary_response)
+        opaque_answers = [
+            [
+                ModelStreamEvent.completed(
+                    {"provider_state": [{"provider": "backup", "state": {"id": key}}]}
+                )
+            ]
+            for key in ("r1", "r2")
+        ]
+        async with CayuApp(
+            enable_logging=False, execution_profile_policy=_AdoptExplicitRequests()
+        ) as app:
+            app.register_provider(primary, default=True)
+            app.register_provider(ScriptedModelProvider(opaque_answers, name="backup"))
+            app.register_provider(ScriptedModelProvider([], name="alternate"))
+            app.register_agent(
+                AgentSpec(name="agent", model="small"),
+                context_policy=CheckpointCompactionContextPolicy(
+                    compact_after_messages=1, max_user_turns=1
+                ),
+            )
+            retry = RetryPolicy(max_attempts=1)
+            initial = RunRequest(
+                agent_name="agent",
+                session_id="shipment",
+                messages=[Message.text("user", "Begin")],
+                retry_policy=retry,
+                failover=route("backup"),
+            )
+            assert (await _drain(app.run(initial)))[-1].type is EventType.SESSION_COMPLETED
+            constraint = "The shipment must go to Milan"
+            second = ResumeRequest(
+                session_id="shipment",
+                messages=[Message.text("user", constraint)],
+                retry_policy=retry,
+            )
+            third = ResumeRequest(
+                session_id="shipment",
+                messages=[Message.text("user", "Where?")],
+                retry_policy=retry,
+                failover=route("alternate"),
+                profile_adoption=_intent("replace-backup"),
+            )
+            for request in (second, third):
+                assert (await _drain(app.resume(request)))[-1].type is EventType.SESSION_COMPLETED
+
+            rollover = await app.roll_over_session("shipment", successor_session_id="next")
+            seed = (await app.session_store.load_checkpoint("next"))["context_compaction"][
+                "summary"
+            ]
+            assert seed.count(constraint) == 1
+            assert seed.endswith("user: Where?\nassistant: Done")
+            assert rollover.summarized_through == rollover.carried_message_count == 2
+            successor = await app.session_store.load("next")
+            assert successor.metadata["cayu:session_rollover"]["source_transcript_cursor"] == 6
+
+    asyncio.run(scenario())
+
+
+def test_rollover_of_a_model_changing_fork_keeps_the_unsummarized_user_message() -> None:
+    async def scenario() -> None:
+        opaque = ModelStreamEvent.completed(
+            {"provider_state": [{"provider": "fake", "state": {"id": "r1"}}]}
+        )
+        async with CayuApp(
+            enable_logging=False, execution_profile_policy=_AdoptExplicitRequests()
+        ) as app:
+            app.register_provider(
+                ScriptedModelProvider([[opaque], _answer("Done")], name="fake"), default=True
+            )
+            app.register_agent(
+                AgentSpec(name="agent", model="small"),
+                context_policy=CheckpointCompactionContextPolicy(
+                    compact_after_messages=1, max_user_turns=1
+                ),
+            )
+            initial = RunRequest(
+                agent_name="agent", session_id="parent", messages=[Message.text("user", "Begin")]
+            )
+            assert (await _drain(app.run(initial)))[-1].type is EventType.SESSION_COMPLETED
+            constraint = "The shipment must go to Milan"
+            second = ResumeRequest(session_id="parent", messages=[Message.text("user", constraint)])
+            assert (await _drain(app.resume(second)))[-1].type is EventType.SESSION_COMPLETED
+            fork = ForkSessionRequest(
+                source_session_id="parent",
+                session_id="child",
+                model="large",
+                execution_profile_selection=ForkExecutionProfileSelection.CURRENT_CHILD,
+                profile_adoption=_intent("change-model"),
+            )
+            await _drain(app.fork_session(fork))
+
+            rollover = await app.roll_over_session("child", successor_session_id="next")
+            parent = (await app.session_store.load_checkpoint("parent"))["context_compaction"]
+            child = (await app.session_store.load_checkpoint("child"))["context_compaction"]
+            seed = (await app.session_store.load_checkpoint("next"))["context_compaction"]
+            assert constraint not in parent["summary"]
+            assert seed["summary"].count(constraint) == 1
+            assert parent["compacted_transcript_cursor"] == 2
+            assert child["compacted_transcript_cursor"] == rollover.summarized_through == 1
+            assert rollover.carried_message_count == 2
 
     asyncio.run(scenario())
 

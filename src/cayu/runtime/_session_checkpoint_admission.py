@@ -18,6 +18,11 @@ from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
 )
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
+from cayu.runtime._transcript_view import (
+    DurableTranscript,
+    effective_projection_cursor,
+    model_transcript_view,
+)
 from cayu.runtime.provider_operations import (
     pending_provider_operation_disposition_from_checkpoint,
 )
@@ -35,6 +40,7 @@ from cayu.sessions._execution_profile_checkpoint import (
 )
 from cayu.sessions._foreground_child_checkpoint import foreground_child_state_from_checkpoint
 from cayu.sessions._invocation_lifecycle import invocation_lifecycle_receipt_history_present
+from cayu.sessions._model_failover_rules import model_failover_admission_route
 from cayu.sessions._terminal_evidence import _session_run_operation_from_checkpoint
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import (
@@ -55,6 +61,11 @@ if TYPE_CHECKING:
     from cayu.runtime._runtime_records import RegisteredAgentState
     from cayu.runtime._session_engine import SessionEngine
     from cayu.runtime._session_run.resume_preparation import _ResumePreparation
+    from cayu.sessions._model_failover import (
+        ModelFailoverPlan,
+        ModelFailoverProgress,
+        ModelFailoverSelection,
+    )
     from cayu.sessions.store import SessionStore
 
 
@@ -73,6 +84,21 @@ _RESUMABLE_SESSION_STATUSES = {
     SessionStatus.FAILED,
     SessionStatus.INTERRUPTED,
 }
+
+
+async def _failover_admission_position_map(
+    store: SessionStore,
+    session: Session,
+    previous: ModelFailoverProgress | ModelFailoverSelection | None,
+    plan: ModelFailoverPlan,
+) -> dict[int, int] | None:
+    """Replacing a chain can move a selected fallback back to the unchanged primary."""
+    _, target_changed = model_failover_admission_route(previous, plan)
+    if not target_changed:
+        return None
+    transcript = DurableTranscript.from_snapshot(await store.load_transcript_snapshot(session.id))
+    current = model_transcript_view(transcript, effective_projection_cursor(session, previous))
+    return current.position_map_to(model_transcript_view(transcript, transcript.cursor))
 
 
 def _require_released_predecessor(session: Session, checkpoint: dict[str, Any] | None) -> None:

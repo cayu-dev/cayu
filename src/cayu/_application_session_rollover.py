@@ -30,6 +30,11 @@ from cayu.runtime._rollover_source import (
 from cayu.runtime._session_fork import generated_fork_session_id
 from cayu.runtime._session_request_boundary import prepare_fork_session_request_with_identity
 from cayu.runtime._task_execution_admission import require_unretired_task_session_identity
+from cayu.runtime._transcript_view import (
+    DurableTranscript,
+    checkpoint_projection_cursor,
+    model_transcript_view,
+)
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions._abandonment_checkpoint import (
     ABANDONED_SESSION_CHECKPOINT_KEY,
@@ -77,6 +82,7 @@ class _Plan:
 
     source: Session
     transcript: TranscriptSnapshot
+    kept_messages: tuple[Message, ...]
     context: SuccessorContextSeed
     request: ForkSessionRequest
     successor_id: str
@@ -376,7 +382,11 @@ class SessionRolloverEntrances:
         await self._session_fork.preflight_source(source_id)
         await self._session_fork.preflight_fork_source_checkpoint_state(source, checkpoint)
         transcript = await self.session_store.load_transcript_snapshot(source_id)
-        messages = [record.message for record in transcript.records]
+        # The summary ends at a model position; the fork still fences the durable cursor.
+        view = model_transcript_view(
+            DurableTranscript.from_snapshot(transcript),
+            checkpoint_projection_cursor(source, checkpoint),
+        )
         own_unknown = tuple(unknown_calls_of(source_id, checkpoint))
         below_refusal, unknown_below = await read_below(self, source)
         refusal = await source_refusal(self, source, checkpoint) or below_refusal
@@ -384,7 +394,7 @@ class SessionRolloverEntrances:
         try:
             context = successor_context_seed(
                 self._get_registered_agent(source.agent_name).context_policy,
-                messages,
+                view.messages,
                 checkpoint,
                 application_seed=seed,
                 unknown_calls=unknown_calls,
@@ -457,6 +467,7 @@ class SessionRolloverEntrances:
         return _Plan(
             source=source,
             transcript=transcript,
+            kept_messages=view.messages[: context.transcript_cursor],
             context=context,
             request=request.model_copy(update={"source_session_id": public_source_id}),
             successor_id=successor_id,
@@ -469,7 +480,6 @@ class SessionRolloverEntrances:
         """Check a planned successor's first request; this may ask the provider to count."""
 
         source, seed = planned.source, planned.context
-        messages = [record.message for record in planned.transcript.records]
         registered_agent = self._get_registered_agent(source.agent_name)
         try:
             provider = self._get_registered_provider(source.provider_name).provider
@@ -504,7 +514,7 @@ class SessionRolloverEntrances:
                 request_options=request_options,
                 agent=agent,
                 session=source,
-                messages=messages[: seed.transcript_cursor],
+                messages=list(planned.kept_messages),
                 step=1,
                 count_input_tokens=count_input_tokens,
             ),

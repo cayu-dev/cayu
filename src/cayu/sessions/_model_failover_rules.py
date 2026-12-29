@@ -31,6 +31,7 @@ from cayu.sessions._model_completion_publication import (
 )
 from cayu.sessions._model_failover import (
     MODEL_FAILOVER_CHECKPOINT_KEY,
+    ModelFailoverPlan,
     ModelFailoverProgress,
     ModelFailoverSelection,
     copy_model_failover_state,
@@ -296,6 +297,20 @@ def _model_failover_admission_storage_keys(
     )
 
 
+def model_failover_admission_route(
+    previous: ModelFailoverProgress | ModelFailoverSelection | None,
+    plan: ModelFailoverPlan,
+) -> tuple[int, bool]:
+    """Return the admitted candidate index and whether the selected target changes."""
+
+    if previous is None:
+        return 0, False
+    old_targets = tuple((item.provider_name, item.model) for item in previous.plan.candidates)
+    new_targets = tuple((item.provider_name, item.model) for item in plan.candidates)
+    index = previous.candidate_index if old_targets == new_targets else 0
+    return index, old_targets[previous.candidate_index] != new_targets[index]
+
+
 def _model_failover_checkpoint_after_profile_admission(
     *,
     source_session: Session,
@@ -380,15 +395,9 @@ def _model_failover_checkpoint_after_profile_admission(
     if binding is None:
         updated.pop(MODEL_FAILOVER_CHECKPOINT_KEY, None)
         return updated
-    same_targets = previous is not None and tuple(
-        (item.provider_name, item.model) for item in previous.plan.candidates
-    ) == tuple((item.provider_name, item.model) for item in binding.plan.candidates)
-    index = previous.candidate_index if same_targets and previous is not None else 0
+    index, target_changed = model_failover_admission_route(previous, binding.plan)
     projection_cursor = 0 if previous is None else previous.projection_cursor
-    if previous is not None and (
-        previous.plan.candidates[previous.candidate_index].provider_name,
-        previous.plan.candidates[previous.candidate_index].model,
-    ) != (binding.plan.candidates[index].provider_name, binding.plan.candidates[index].model):
+    if target_changed:
         projection_cursor = transcript_cursor
     selection = ModelFailoverSelection(
         session_id=admitted_session.id,

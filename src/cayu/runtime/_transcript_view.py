@@ -19,8 +19,16 @@ from cayu._validation import copy_durable_record
 from cayu.context.base import _COMPACTION_CHECKPOINT_KEY, _COMPACTION_SUMMARY_START_KEY
 from cayu.messages import Message, detach_message
 from cayu.runtime import _model_target as model_target
+from cayu.sessions._execution_profile_checkpoint import (
+    execution_profile_from_session_metadata,
+    model_failover_progress_for_session,
+)
 from cayu.sessions._execution_profile_rules import session_model_projection_cursor
-from cayu.sessions._model_failover import ModelFailoverProgress, ModelFailoverSelection
+from cayu.sessions._model_failover import (
+    MODEL_FAILOVER_CHECKPOINT_KEY,
+    ModelFailoverProgress,
+    ModelFailoverSelection,
+)
 from cayu.sessions.checkpoints import (
     AUTOMATIC_RECALL_CHECKPOINT_KEY,
     AUTOMATIC_RECALL_HISTORY_CHECKPOINT_KEY,
@@ -168,6 +176,21 @@ def effective_projection_cursor(
     if model_failover is not None:
         cursor = max(cursor, model_failover.projection_cursor)
     return DurableIndex(cursor)
+
+
+def checkpoint_projection_cursor(
+    session: Session, checkpoint: dict[str, Any] | None
+) -> DurableIndex:
+    """Use the current session's projection: later switches move checkpoint positions too."""
+
+    progress = None
+    if MODEL_FAILOVER_CHECKPOINT_KEY in (checkpoint or {}):
+        progress = model_failover_progress_for_session(
+            session=session,
+            execution_profile=execution_profile_from_session_metadata(session.metadata),
+            checkpoint=checkpoint,
+        )
+    return effective_projection_cursor(session, progress)
 
 
 def model_transcript_view(

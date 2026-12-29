@@ -4885,7 +4885,7 @@ class SessionEngine(BeforeStopPolicies):
         source_transcript_cursor: int | None = None
         provider_state_parts_dropped = 0
         thinking_parts_dropped = 0
-        recall_anchor_index_map: dict[int, int] = {}
+        position_map: dict[int, int] | None = None
         if target_changed:
             if requested_target is None:
                 raise AssertionError("Changed model target lost its requested identity.")
@@ -4901,7 +4901,7 @@ class SessionEngine(BeforeStopPolicies):
                 portable_projection = model_transcript_view(source_durable, source_durable.cursor)
                 # Checkpoints address the previous model-facing history, which
                 # may already be shorter than the durable source after a switch.
-                recall_anchor_index_map = model_transcript_view(
+                position_map = model_transcript_view(
                     source_durable, loaded_projection_cursor
                 ).position_map_to(portable_projection)
                 provider_state_parts_dropped = portable_projection.provider_state_parts_dropped
@@ -4964,6 +4964,10 @@ class SessionEngine(BeforeStopPolicies):
                 ) from exc
             finally:
                 portable_projection = source_durable = None
+        elif model_failover is not None:
+            position_map = await _session_checkpoint_admission._failover_admission_position_map(
+                self.session_store, loaded_session, expected_failover_progress, model_failover.plan
+            )
         if continuing_recovery_boundary:
             interaction_id = await self._session_finalization.activate_latest_open_interaction(
                 loaded_session.id
@@ -5171,10 +5175,10 @@ class SessionEngine(BeforeStopPolicies):
                     execution_snapshot_registry(checkpoint), registered_environment
                 )
             claimed_checkpoint = claim_resumable_checkpoint(loaded_session, checkpoint)
-            if target_changed:
-                # Publish new model positions atomically with the target change.
+            if position_map is not None:
+                # Publish new model positions atomically with the projection change.
                 claimed_checkpoint = remap_model_positions_in_checkpoint(
-                    claimed_checkpoint, position_map=recall_anchor_index_map
+                    claimed_checkpoint, position_map=position_map
                 )
             if request.messages and not continuing_recovery_boundary:
                 claimed_checkpoint = await self._tool_round_executor.invocation.held_calls.tell(

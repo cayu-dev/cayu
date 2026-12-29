@@ -139,6 +139,12 @@ from cayu.runtime._task_execution_admission import (
     session_identity_retired,
 )
 from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
+from cayu.runtime._transcript_view import (
+    DurableTranscript,
+    effective_projection_cursor,
+    model_transcript_view,
+    remap_model_positions_in_checkpoint,
+)
 from cayu.runtime.build_provenance import current_runtime_build_provenance
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
@@ -164,10 +170,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_session_metadata,
     model_failover_progress_for_session,
 )
-from cayu.sessions._execution_profile_rules import (
-    _session_metadata_with_model_projection,
-    session_model_projection_cursor,
-)
+from cayu.sessions._execution_profile_rules import _session_metadata_with_model_projection
 from cayu.sessions._fork_evidence import GRANT_RESET_EVENT_SUFFIX, fork_evidence_event_ids
 from cayu.sessions._fork_simulation import (
     FORK_SIMULATED_TOOLS_METADATA_KEY,
@@ -2117,15 +2120,14 @@ class SessionFork:
         ):
             raise NotImplementedError("Store does not attest atomic model failover forks.")
 
-        source_projection_cursor = session_model_projection_cursor(source_session)
-        if source_model_selection is not None:
-            source_projection_cursor = max(
-                source_projection_cursor, source_model_selection.projection_cursor
-            )
+        source_projection_cursor = effective_projection_cursor(
+            source_session, source_model_selection
+        )
         model_changed = model != source_session.model
         provider_changed = registered_provider.name != source_session.provider_name
         target_changed = model_changed or provider_changed
         expected_fork_transcript: tuple[Message, ...] | None = None
+        fork_position_map: dict[int, int] | None = None
         fork_projection_cursor = 0
         selected_source_cursor = 0
         source_snapshot_cursor = 0
@@ -2197,9 +2199,19 @@ class SessionFork:
                 portable_messages: list[Message] = []
                 try:
                     if target_changed:
-                        portable_projection = model_target.project_portable_transcript(
-                            list(expected_fork_transcript)
-                        )
+                        if request.copy_checkpoint:
+                            # A checkpoint copy requires the whole, unmodified transcript.
+                            # The parent may already omit rows after an earlier switch.
+                            durable = DurableTranscript.from_snapshot(source_snapshot)
+                            portable_projection = model_transcript_view(durable, durable.cursor)
+                            fork_position_map = model_transcript_view(
+                                durable, source_projection_cursor
+                            ).position_map_to(portable_projection)
+                            del durable
+                        else:
+                            portable_projection = model_target.project_portable_transcript(
+                                list(expected_fork_transcript)
+                            )
                         portable_messages = [
                             detach_message(message) for message in portable_projection.messages
                         ]
@@ -2343,6 +2355,10 @@ class SessionFork:
                 # definition of inheritable checkpoint state. Source-owned run,
                 # publication, receipt, and recall records remain with the parent.
                 strip_source_owned_fork_checkpoint_state(fork_checkpoint)
+                if fork_position_map is not None:
+                    fork_checkpoint = remap_model_positions_in_checkpoint(
+                        fork_checkpoint, position_map=fork_position_map
+                    )
             if not session_request_boundary.fork_checkpoint_is_secret_free(
                 fork_checkpoint,
                 redactor=self._secret_redactor,
