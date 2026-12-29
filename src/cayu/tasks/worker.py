@@ -2641,6 +2641,26 @@ async def _renew_task_claim_before_dispatch(
     if (
         not retry_deadline_elapsed
         and not cancellation_requested
+        and renewed.retry_series is not None
+        and renewed.retry_series.elapsed_deadline is not None
+    ):
+        # The final renewal proves ownership, but the series uses a separate
+        # store clock. Either renewal or event inspection may have outlasted it.
+        renewed, retry_deadline_elapsed = await task_store.inspect_task_retry_dispatch(
+            renewed.id,
+            worker_id,
+            claim_generation=task.claim_generation,
+        )
+        cancellation_requested = _task_retry_cancellation_requested(
+            renewed
+        ) or _task_cancellation_requested(renewed)
+        if monotonic() >= claim_deadline_monotonic:
+            raise TaskClaimLost(
+                "Final retry-deadline inspection consumed the renewed lease before dispatch."
+            )
+    if (
+        not retry_deadline_elapsed
+        and not cancellation_requested
         and renewed.interrupted_handoff_id is None
     ):
         if renewed.lease_expires_at is None:  # pragma: no cover - heartbeat contract

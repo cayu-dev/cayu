@@ -4308,6 +4308,30 @@ class InMemoryTaskStore(TaskStore):
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
     ) -> bool:
+        _, elapsed = await self._retry_deadline_snapshot(
+            task_id, worker_id, lease_expires_at=lease_expires_at, claim_generation=claim_generation
+        )
+        return elapsed
+
+    async def inspect_task_retry_dispatch(
+        self,
+        task_id: str,
+        worker_id: str,
+        *,
+        claim_generation: int,
+    ) -> tuple[Task, bool]:
+        return await self._retry_deadline_snapshot(
+            task_id, worker_id, claim_generation=claim_generation
+        )
+
+    async def _retry_deadline_snapshot(
+        self,
+        task_id: str,
+        worker_id: str,
+        *,
+        lease_expires_at: datetime | None = None,
+        claim_generation: int | None = None,
+    ) -> tuple[Task, bool]:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
         expected_lease = (
@@ -4325,7 +4349,9 @@ class InMemoryTaskStore(TaskStore):
                 claim_generation=claim_generation,
                 now=self._ownership_clock(),
             )
-            return _claimed_task_retry_attempt_elapsed(task, series_now=self._clock())
+            return task.model_copy(deep=True), _claimed_task_retry_attempt_elapsed(
+                task, series_now=self._clock()
+            )
 
     async def load_task_retry_settlement(
         self,

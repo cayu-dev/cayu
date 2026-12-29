@@ -125,6 +125,7 @@ from cayu.tasks.queries import (
 )
 from cayu.tasks.records import (
     Task,
+    TaskClaimLost,
     TaskSessionClosureClaim,
     TaskStatus,
 )
@@ -1734,6 +1735,31 @@ class TaskStore(ABC):
         """Return store-authoritative elapsed evidence without releasing ownership."""
 
         raise NotImplementedError("This TaskStore does not support task retry deadlines.")
+
+    async def inspect_task_retry_dispatch(
+        self,
+        task_id: str,
+        worker_id: str,
+        *,
+        claim_generation: int,
+    ) -> tuple[Task, bool]:
+        """Return the current claim and whether the retry deadline elapsed.
+
+        Native stores inspect both under one lock. Stores that implement only the
+        deadline read must also refresh cancellation before execution entry.
+        """
+        elapsed = await self.task_retry_deadline_elapsed(
+            task_id, worker_id, claim_generation=claim_generation
+        )
+        task = await self.load_task(task_id)
+        if (
+            task is None
+            or task.worker_id != worker_id
+            or task.claim_generation != claim_generation
+            or task.lease_expires_at is None
+        ):
+            raise TaskClaimLost("The retry attempt lost its claim during dispatch inspection.")
+        return task, elapsed
 
     @abstractmethod
     async def cancel_task(
