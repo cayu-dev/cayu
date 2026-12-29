@@ -1221,7 +1221,9 @@ def test_http_sse_peer_eof_does_not_dispatch_unfinished_event(line_ending: bytes
     assert session_id is None
 
 
-def test_http_later_discovery_page_timeout_preserves_exact_settlement() -> None:
+def test_http_later_discovery_page_timeout_preserves_exact_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cursor = "private-pagination-cursor-canary"
     blocked = _BlockingCleanupFailsStream(RuntimeError(f"pagination cleanup exposed {cursor}"))
     calls = 0
@@ -1252,13 +1254,20 @@ def test_http_later_discovery_page_timeout_preserves_exact_settlement() -> None:
         )
 
     async def run() -> tuple[BaseException, BaseException]:
-        session = _session(
-            handler,
-            limits=_limits(idle_timeout_s=0.02, total_call_timeout_s=0.2),
-        )
+        # Only the second page falls silent, and the total limit covers both pages.
+        limits = _limits(idle_timeout_s=60, total_call_timeout_s=120)
+        skip = _loop_clock(monkeypatch)
+
+        async def fall_silent_on_the_second_page() -> None:
+            await blocked.started.wait()
+            skip(limits.idle_timeout_s)
+
+        silent = asyncio.create_task(fall_silent_on_the_second_page())
+        session = _session(handler, limits=limits)
         try:
             with pytest.raises(McpIdleTimeoutError) as exc_info:
                 await session.list_tools()
+            await silent
             settlement = _http_settlement_task(exc_info.value)
             assert settlement is not None
             with pytest.raises(McpProtocolError) as settlement_exc:
@@ -2739,7 +2748,9 @@ def test_http_initialize_response_close_deadline_settles_before_delete() -> None
     assert error.__cause__ is None
 
 
-def test_http_nested_initialize_delete_settlement_reports_client_close_failure_once() -> None:
+def test_http_nested_initialize_delete_settlement_reports_client_close_failure_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     body = json.dumps(
         {
             "jsonrpc": "1.0",
@@ -2762,24 +2773,28 @@ def test_http_nested_initialize_delete_settlement_reports_client_close_failure_o
     )
 
     async def run() -> tuple[BaseException, BaseException]:
+        # The cleanup DELETE gets the same total limit, so it has to be a long one.
+        limits = _limits(idle_timeout_s=120, total_call_timeout_s=60)
+        expire_call_deadline = _call_deadline_clock(monkeypatch, limits)
+
+        async def expire_while_the_response_closes() -> None:
+            await initialize_stream.close_started.wait()
+            expire_call_deadline()
+
+        expiring = asyncio.create_task(expire_while_the_response_closes())
         with pytest.raises(McpCallDeadlineExceededError) as exc_info:
-            await HttpMcpClient(
-                transport=transport,
-                transport_limits=_limits(
-                    idle_timeout_s=0.5,
-                    total_call_timeout_s=0.02,
-                ),
-            ).connect(
+            await HttpMcpClient(transport=transport, transport_limits=limits).connect(
                 McpServerSpec(
                     name="nested-delete-initialize",
                     url="https://mcp.example/rpc",
                 )
             )
+        await expiring
         settlement = _http_settlement_task(exc_info.value)
         assert settlement is not None
         assert transport.events == ["initialize"]
         initialize_stream.release_close.set()
-        await asyncio.wait_for(delete_stream.close_started.wait(), timeout=0.1)
+        await asyncio.wait_for(delete_stream.close_started.wait(), timeout=10)
         assert transport.events == ["initialize", "delete"]
         delete_stream.release_close.set()
         settlement_outcome = (await asyncio.gather(settlement, return_exceptions=True))[0]
@@ -2981,6 +2996,21 @@ def test_http_total_deadline_remains_authoritative_during_response_processing(
     assert client_closed is True
 
 
+def _loop_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Return a call that moves the running loop's clock on by some seconds."""
+
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    skipped_s = 0.0
+
+    def skip(seconds: float) -> None:
+        nonlocal skipped_s
+        skipped_s += seconds
+
+    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_s)
+    return skip
+
+
 def _call_deadline_clock(
     monkeypatch: pytest.MonkeyPatch, limits: McpTransportLimits
 ) -> Callable[[], None]:
@@ -2991,16 +3021,8 @@ def _call_deadline_clock(
     one, so that the jump expires the total deadline and not an idle timer.
     """
 
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    skipped_s = 0.0
-
-    def expire() -> None:
-        nonlocal skipped_s
-        skipped_s += limits.total_call_timeout_s
-
-    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_s)
-    return expire
+    skip = _loop_clock(monkeypatch)
+    return lambda: skip(limits.total_call_timeout_s)
 
 
 def test_http_processing_deadline_terminates_established_server_session(
