@@ -268,7 +268,7 @@ class ToolManifest(_ManifestModel):
     # Exact trusted-context scopes; None means this policy has no maintained scope declaration.
     policy_environment_names: tuple[str, ...] | None = None
     # Static configured decision, not a claim that every argument violates a rule.
-    parameter_policy_decision: Literal["deny", "require_approval"] | None = None
+    parameter_policy_decision: Literal["deny", "require_approval", "hold"] | None = None
     approval_validity_rules: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     command_policy: str | None = None
     named_checks: tuple[NamedCheckManifest, ...] = ()
@@ -316,6 +316,9 @@ class ToolManifest(_ManifestModel):
     # In-process fact for checks, like the ones above: why the runtime asks in the
     # conversation about calls of this tool that its policy holds.
     _never_held_because: str | None = PrivateAttr(default=None)
+    # The tools whose runs the policy holds when a call of this tool plans them, where only
+    # they bring the hold.
+    _held_planned_runs: tuple[str, ...] = PrivateAttr(default=())
 
     @field_validator("adapter_identity", mode="before")
     @classmethod
@@ -794,6 +797,7 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
             tool._taint_protected_labels,
             tool._approval_floored,
             tool._never_held_because,
+            tool._held_planned_runs,
         )
         for agent in agents
         for tool in agent.tools
@@ -813,7 +817,8 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
                 tool._taint_protected_labels,
                 tool._approval_floored,
                 tool._never_held_because,
-            ) = person_facts.get((agent.name, tool.name), ((), None, False, None))
+                tool._held_planned_runs,
+            ) = person_facts.get((agent.name, tool.name), ((), None, False, None, ()))
     from cayu.runtime._execution_profile_admission import undeclared_execution_identity_components
     from cayu.runtime._execution_profile_continuation import _runtime_version
 
@@ -981,6 +986,7 @@ def _describe_agent(
                 project_root=project_root,
                 knowledge_store_unavailable=knowledge_store_unavailable,
                 proposal_only=tool_name in registration.proposal_tool_names,
+                held_planned_runs=_held_planned_runs(registration, tool),
                 exposure_policy_names_it=tool_name in exposed_proposal_tools,
             )
             for tool_name, tool in sorted(registration.tools.items())
@@ -1028,6 +1034,7 @@ def _describe_tool(
     project_root: Path | None,
     knowledge_store_unavailable: bool = False,
     proposal_only: bool = False,
+    held_planned_runs: tuple[str, ...] = (),
     exposure_policy_names_it: bool = False,
 ) -> ToolManifest:
     execution_contract = ToolExecutionContract.model_validate(tool.execution_contract)
@@ -1066,10 +1073,14 @@ def _describe_tool(
     manifest._proposal_only_exposed = exposure_policy_names_it
     # Every call that isn't denied waits for a person, whatever the decisive policy allows.
     manifest._approval_floored = _approval_always_waits(tool_policy, tool_name)
-    if _policy_may_hold(decisive, tool_name) and not proposal_only:
+    holds = _policy_may_hold(decisive, tool_name)
+    # A call that is always denied never plans, and one that always asks waits without the hold.
+    runs = () if holds or coverage in ("denied", "approval_required") else held_planned_runs
+    if (holds or runs) and not proposal_only:
         from cayu.runtime._held_tool_calls import why_never_held
 
         manifest._never_held_because = why_never_held(tool)
+        manifest._held_planned_runs = runs
     if taint_policy is not None:
         manifest._taint_source_labels = tuple(
             sorted(
@@ -1391,7 +1402,7 @@ def _optional_type_name(value: object | None) -> str | None:
 
 def _parameter_policy_decision(
     policy: ToolPolicy, tool_name: str, *, _seen: frozenset[int] = frozenset()
-) -> Literal["deny", "require_approval"] | None:
+) -> Literal["deny", "require_approval", "hold"] | None:
     from cayu.tools.structured_commands import StructuredCommandToolPolicy
 
     if type(policy) is ToolPolicyRouter:
@@ -1421,6 +1432,8 @@ def _parameter_policy_decision(
             return "deny"
         if policy.decision == ToolPolicyDecision.REQUIRE_APPROVAL:
             return "require_approval"
+        if policy.decision == ToolPolicyDecision.HOLD:
+            return "hold"
     return None
 
 
@@ -1643,6 +1656,24 @@ def _approval_always_waits(policy: ToolPolicy | None, tool_name: str) -> bool:
         else:
             return False
     return False
+
+
+def _held_planned_runs(
+    registration: runtime_records.RegisteredAgentState, tool: runtime_records.RegisteredTool
+) -> tuple[str, ...]:
+    """The tools whose runs the policy may hold when a call of ``tool`` plans them."""
+
+    from cayu.runtime._tool_invocation.planned_runs import plans_runs
+
+    if not plans_runs(tool):
+        return ()
+    return tuple(
+        inner.name
+        for inner in tool.runs_tools
+        # A plan that names a proposal-only tool is refused.
+        if inner.name not in registration.proposal_tool_names
+        and _policy_may_hold(_decisive_policy(registration.tool_policy, inner.name)[0], inner.name)
+    )
 
 
 def _policy_may_hold(decisive: ToolPolicy, tool_name: str) -> bool:

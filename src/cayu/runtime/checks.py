@@ -495,6 +495,12 @@ def check_manifest(
                     )
                 )
             if tool._never_held_because is not None:
+                planned = ", ".join(f"'{name}'" for name in tool._held_planned_runs)
+                held = (
+                    f"runs of {planned} that '{tool.name}' plans"
+                    if planned
+                    else f"calls of '{tool.name}'"
+                )
                 diagnostics.append(
                     ProjectDiagnostic(
                         code="TOOL_HOLD_ASKS_IN_CONVERSATION",
@@ -502,7 +508,7 @@ def check_manifest(
                         subject=f"tool:{agent.name}/{tool.name}",
                         path=f"agents.{agent.name}.tools.{tool.name}.policy_coverage",
                         message=(
-                            f"The tool policy holds calls of '{tool.name}', but this tool can't "
+                            f"The tool policy holds {held}, but this tool can't "
                             f"be held: {tool._never_held_because}. Its calls ask for an approval "
                             "in the conversation, which waits until a person decides."
                         ),

@@ -63,6 +63,35 @@ test("buildBlocks groups tool calls and thinking between messages into one work 
   assert.equal(work.tools[1].error, true)
 })
 
+test("a call that nobody carried out is no failure, whatever its result says", () => {
+  const use = (part) => {
+    const call = { ...correlation, tool_call_id: "a", tool_name: "send" }
+    const [work] = buildBlocks([
+      msg(0, "assistant", [{ type: "tool_call", ...call, arguments: {} }]),
+      msg(1, "tool", [{ type: "tool_result", ...call, content: "Text.", is_error: true, ...part }]),
+    ])
+    const { error, outcome, heldIn } = work.tools[0]
+    return { error, outcome, heldIn }
+  }
+  const none = { outcome: undefined, heldIn: undefined }
+  assert.deepEqual(use({ outcome: "held", held_session_id: "waits" }), {
+    error: false,
+    outcome: "held",
+    heldIn: "waits",
+  })
+  // A session id that isn't public can't be opened.
+  assert.deepEqual(use({ outcome: "held", held_session_id: "[REDACTED_SECRET]" }), {
+    error: false,
+    outcome: "held",
+    heldIn: undefined,
+  })
+  assert.deepEqual(use({ outcome: "denied" }), { ...none, error: false, outcome: "denied" })
+  assert.deepEqual(use({ outcome: "not_run" }), { ...none, error: false, outcome: "not_run" })
+  // It ran and returned an error; what the tool wrote into its result proves nothing.
+  assert.deepEqual(use({ structured: { decision: "deny" } }), { ...none, error: true })
+  assert.deepEqual(use({ outcome: "unheard_of" }), { ...none, error: true })
+})
+
 test("provider state does not split tool work or change native part positions", () => {
   const state = { type: "provider_state", provider: "openai" }
   const messages = [

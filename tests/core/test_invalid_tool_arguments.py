@@ -17,11 +17,13 @@ from cayu.tools import (
     DenyPatternRule,
     EveryCallRule,
     ParameterConstrainedToolPolicy,
+    PlannedToolRun,
     RequiredAllowlistRule,
     RequiredFieldRule,
     SettingToolPolicy,
     TaintAwareToolPolicy,
     ToolPolicyDecision,
+    ToolPolicyRouter,
     UserInputTool,
 )
 from cayu.tools.gateway import tool_argument_validation_error, tool_input_schema_supported
@@ -224,6 +226,60 @@ def test_checker_names_a_tool_whose_calls_the_policy_cannot_hold(hold, taint):
         # An invalid call is denied under either decision.
         assert "RequiredFieldRule(to)" in found["TOOL_APPROVAL_VALIDITY_RULE"]
     assert "TOOL_HOLD_ASKS_IN_CONVERSATION" not in findings(_ChangesAnywhere())
+
+
+class _Plans(_Changes):
+    spec = _Changes.spec.model_copy(update={"name": "change_all"})
+
+    def __init__(self, anywhere: bool) -> None:
+        inner = _Changes()
+        inner.runs_in_place = True
+        self.runs_tools = (inner,)
+        self.runs_in_any_session = anywhere
+
+    async def planned_runs(self, args):
+        return [PlannedToolRun("change", {}, "home")]
+
+
+class _RunsUnplanned(_Plans):
+    planned_runs = Tool.planned_runs
+
+
+@pytest.mark.parametrize(
+    ("tool", "outer", "named"),
+    (
+        (_Plans(False), None, True),
+        (_Plans(True), None, False),
+        # The run is refused, not asked about.
+        (_RunsUnplanned(False), None, False),
+        # It never plans, or it waits for a person whatever it plans.
+        (_Plans(False), ToolPolicyDecision.DENY, False),
+        (_Plans(False), ToolPolicyDecision.REQUIRE_APPROVAL, False),
+    ),
+    ids=("asks", "held", "unplanned", "denied", "asks_anyway"),
+)
+def test_checker_names_a_tool_whose_planned_run_the_policy_holds(tool, outer, named):
+    def rules(name: str, decision: ToolPolicyDecision) -> ParameterConstrainedToolPolicy:
+        return ParameterConstrainedToolPolicy({name: [EveryCallRule()]}, decision=decision)
+
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="assistant", model="fake-model"),
+        tools=[tool],
+        tool_policy=ToolPolicyRouter(
+            {
+                "change": rules("change", ToolPolicyDecision.HOLD),
+                **({} if outer is None else {"change_all": rules("change_all", outer)}),
+            },
+            default=AllowAllToolPolicy(),
+        ),
+    )
+    found = {d.code: d.message for d in check_manifest(app.describe()).diagnostics}
+    assert ("TOOL_HOLD_ASKS_IN_CONVERSATION" in found) is named
+    if named:
+        message = found["TOOL_HOLD_ASKS_IN_CONVERSATION"]
+        assert "holds runs of 'change' that 'change_all' plans" in message
+        assert "runs_in_any_session" in message
 
 
 def test_checker_names_a_tool_that_a_setting_would_hold():

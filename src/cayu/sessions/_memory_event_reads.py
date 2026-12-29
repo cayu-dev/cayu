@@ -176,16 +176,34 @@ async def load_tool_round_lifecycle_events_for_round(
         if session_id not in state.sessions:
             raise KeyError(f"Session not found: {session_id}")
         history = state.pending_action_event_history.get(session_id, {})
-        records = [
-            record
-            for tool_call_id in copied_ids
-            for record in history.get(pending_action_lookup_key(tool_call_id), ())
-            if record.event.type in tool_publication_rules._TOOL_ROUND_LIFECYCLE_EVENT_TYPES
-            and tool_publication_rules._tool_round_event_matches_scope_or_is_ambiguous(
-                record.event,
-                tool_round_identity,
+
+        def in_round(record: EventRecord) -> bool:
+            return (
+                record.event.type in tool_publication_rules._TOOL_ROUND_LIFECYCLE_EVENT_TYPES
+                and tool_publication_rules._tool_round_event_matches_scope_or_is_ambiguous(
+                    record.event,
+                    tool_round_identity,
+                )
             )
-        ]
+
+        indexed = {
+            tool_call_id: [
+                record
+                for record in history.get(pending_action_lookup_key(tool_call_id), ())
+                if in_round(record)
+            ]
+            for tool_call_id in copied_ids
+        }
+        records = [record for found in indexed.values() for record in found]
+        # The history covers the work of a session that is still going on. An ended round is
+        # read from the session's own events, as a store with an index of them all finds it.
+        missing = {tool_call_id for tool_call_id, found in indexed.items() if not found}
+        if missing:
+            records += [
+                record
+                for record in state.session_event_records.get(session_id, ())
+                if record.event.payload.get("tool_call_id") in missing and in_round(record)
+            ]
         records.sort(key=lambda record: record.sequence)
         if len(records) > publication_contracts._tool_round_lifecycle_event_limit(copied_ids):
             raise ValueError("Tool-round lifecycle evidence exceeds the publication limit.")

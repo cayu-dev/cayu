@@ -55,6 +55,9 @@ export function shouldFollowRowClick(click: {
 /** Where a part a transcript page cut short sits, to load it whole. */
 export type PartCut = { messageIndex: number; partIndex: number; fullBytes: number }
 
+const CALL_OUTCOMES = ["held", "denied", "not_run"] as const
+export type CallOutcome = (typeof CALL_OUTCOMES)[number]
+
 export type ToolUse = {
   key: string
   messageIndex: number
@@ -65,7 +68,12 @@ export type ToolUse = {
   argumentsUnavailable: boolean
   result: string | null
   structured: unknown
+  /** The call ran, or was started, and failed. A call nobody carried out isn't one. */
   error: boolean
+  /** Why a call wasn't carried out, as the server read it from the call's events. */
+  outcome?: CallOutcome
+  /** The session a held call waits in for a person's decision. */
+  heldIn?: string
   running: boolean
   /** Set when the page cut the result short. */
   resultCut?: PartCut
@@ -207,6 +215,8 @@ export function buildBlocks(
         const id = str(p.tool_call_id)
         const r = matched.get(p)
         const where = r && locations.get(r)
+        const outcome = CALL_OUTCOMES.find((known) => known === r?.outcome)
+        const heldIn = outcome === "held" ? str(r?.held_session_id) : ""
         const resultCut = r && where ? partCut(r, where.messageIndex, where.partIndex) : undefined
         ensureWork(pkey).tools.push({
           key: pkey,
@@ -218,8 +228,10 @@ export function buildBlocks(
           argumentsUnavailable: p.arguments_state === "unavailable",
           result: r ? resultText(r) : null,
           structured: r?.structured ?? null,
-          error: r?.is_error === true,
+          error: r?.is_error === true && !outcome,
           running: !r,
+          ...(outcome && { outcome }),
+          ...(heldIn && !redacted(heldIn) && { heldIn }),
           ...(resultCut && { resultCut }),
         })
       } else if (p.type !== "structured_output" && p.type !== "text" && p.type !== "thinking") {

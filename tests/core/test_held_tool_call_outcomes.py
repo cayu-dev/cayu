@@ -63,7 +63,7 @@ class Mail(SendMail):
 
     async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
         await super().run(ctx, args)
-        return ToolResult(content="Read by nobody else: code 1234.", is_error=self.failing)
+        return ToolResult(content="Read by nobody else.", is_error=self.failing)
 
 
 class HoldForAMinute(PerTool):
@@ -138,7 +138,7 @@ def test_the_next_turn_says_once_how_a_held_call_ended(became, how) -> None:
         assert note.startswith(NOTE) and asked == "And now?"
         assert "- send_mail: " in note and how in note and name in note
         # What the tool returned isn't in it, nor anywhere the model reads.
-        assert "1234" not in str(provider.requests[-1].messages)
+        assert "Read by nobody else" not in str(provider.requests[-1].messages)
         assert provider.requests[-1].messages[-1] == noted(note, "And now?")
         assert await untold(app) == {}
 

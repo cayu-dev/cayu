@@ -50714,7 +50714,8 @@
             {
               "enum": [
                 "deny",
-                "require_approval"
+                "require_approval",
+                "hold"
               ],
               "type": "string"
             },

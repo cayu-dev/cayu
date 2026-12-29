@@ -57,7 +57,7 @@ class _SchemaTool(Tool):
         return ToolResult(content="ok")
 
 
-@pytest.mark.parametrize("decision", (ToolPolicyDecision.DENY, ToolPolicyDecision.REQUIRE_APPROVAL))
+@pytest.mark.parametrize("decision", [d for d in ToolPolicyDecision if d != "allow"])
 @pytest.mark.parametrize("custom", (False, True))
 def test_manifest_parameter_policy_decision_is_concrete_static_evidence(decision, custom):
     class CustomPolicy(ParameterConstrainedToolPolicy):
@@ -82,7 +82,7 @@ def test_manifest_parameter_policy_decision_is_concrete_static_evidence(decision
 
 @pytest.mark.parametrize("required", (False, True))
 @pytest.mark.parametrize("catch_all", (False, True))
-@pytest.mark.parametrize("decision", (ToolPolicyDecision.DENY, ToolPolicyDecision.REQUIRE_APPROVAL))
+@pytest.mark.parametrize("decision", [d for d in ToolPolicyDecision if d != "allow"])
 def test_manifest_catch_all_coverage_requires_actual_pattern_and_required_argument(
     required, catch_all, decision
 ):

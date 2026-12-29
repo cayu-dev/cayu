@@ -612,6 +612,8 @@ and the conversation waits. If a call means the same in another session, set
 `runs_in_any_session = True` on the tool class; `cayu guide outside-text` says what
 that promises. A tool that uses its conversation's workspace, runner or session can't
 promise it, so leave that one as it is.
+A tool that plans runs (`planned_runs`) is named too when the policy holds one of
+those runs, since the run is held with the call.
 `cayu inspect --tool-routes` shows at which gates each tool's calls are held.
 
 ## tool-input-schema-unconstrained

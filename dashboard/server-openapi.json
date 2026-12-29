@@ -55167,7 +55167,8 @@
               {
                 "enum": [
                   "deny",
-                  "require_approval"
+                  "require_approval",
+                  "hold"
                 ],
                 "type": "string"
               },
@@ -72353,6 +72354,7 @@
     },
     "/api/sessions/{session_id}/transcript": {
       "get": {
+        "description": "Return one page of a session's transcript. A tool result of a call that wasn't carried out has `is_error` and an `outcome`: `held` (a person decides it beside the conversation, in the session `held_session_id`), `denied` (by a policy or a person) or `not_run` (nobody answered its approval in time, its arguments were invalid, or a limit, a loop policy, a hook or the tool's exposure ended it). Any other error has none: the call failed, or whether it ran isn't known.",
         "operationId": "get_session_transcript_api_sessions__session_id__transcript_get",
         "parameters": [
           {

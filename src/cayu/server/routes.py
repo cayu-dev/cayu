@@ -276,6 +276,8 @@ from cayu.server._task_series_routes import register_task_series_routes
 from cayu.server._task_waits import with_waits_for
 from cayu.server._transcript_parts import (
     MIN_PART_BYTES,
+    TRANSCRIPT_DESCRIPTION,
+    add_outcomes,
     register_transcript_message,
     truncate_message_parts,
 )
@@ -8942,6 +8944,7 @@ def create_router(
         store=session_store,
         resolve_session=_resolve_public_session_id,
         serialize_message=partial(_serialize_transcript_message, cayu_app),
+        app=cayu_app,
     )
     register_session_events(
         router,
@@ -9103,6 +9106,7 @@ def create_router(
         "/sessions/{session_id}/transcript",
         response_model=SessionTranscriptResponse,
         dependencies=protected,
+        description=TRANSCRIPT_DESCRIPTION,
     )
     async def get_session_transcript(
         session_id: NonBlankString,
@@ -9159,6 +9163,7 @@ def create_router(
             )
             for record in transcript_page.records
         ]
+        await add_outcomes(session_store, session_id, transcript_page, messages, cayu_app)
         if max_part_bytes is not None:
             messages = [truncate_message_parts(item, max_part_bytes) for item in messages]
         return {

@@ -7,6 +7,7 @@ import type { SessionRow } from "../../app/queries"
 import { useApi } from "../../app/services"
 import {
   type Block,
+  type CallOutcome,
   type PartCut,
   resultText,
   stepLabel,
@@ -42,6 +43,13 @@ const PENDING: Record<Pending, { row: string; tone: string; block: (tool: string
     tone: "text-muted-foreground",
     block: (t) => `Stopped while running ${t}`,
   },
+}
+
+const OUTCOMES: Record<CallOutcome, string> = {
+  // Whether it still waits isn't known here: its own session says so.
+  held: "held for approval",
+  denied: "denied",
+  not_run: "not run",
 }
 
 /** The session whose transcript the conversation shows, to load parts a page cut short. */
@@ -147,6 +155,11 @@ function ToolRow({
             failed
           </span>
         )}
+        {tool.outcome && (
+          <span className="shrink-0 rounded bg-muted px-1 text-xs text-muted-foreground">
+            {OUTCOMES[tool.outcome]}
+          </span>
+        )}
         <ChevronRight
           className={cn(
             "size-3.5 shrink-0 opacity-0 group-hover:opacity-100",
@@ -165,6 +178,14 @@ function ToolRow({
             >
               View in trace
             </button>
+          )}
+          {tool.heldIn && (
+            <NavLink
+              {...sessionRoute(tool.heldIn)}
+              className="block text-xs text-muted-foreground hover:text-foreground hover:underline"
+            >
+              Open the held call
+            </NavLink>
           )}
           {tool.argumentsUnavailable ? (
             <p className="text-xs text-muted-foreground">

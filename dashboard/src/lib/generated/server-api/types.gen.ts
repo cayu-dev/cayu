@@ -28173,7 +28173,7 @@ export type ToolManifest = {
     /**
      * Parameter Policy Decision
      */
-    parameter_policy_decision?: 'deny' | 'require_approval' | null;
+    parameter_policy_decision?: 'deny' | 'require_approval' | 'hold' | null;
     /**
      * Policy Coverage
      */
