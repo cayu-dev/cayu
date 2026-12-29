@@ -109,7 +109,7 @@ from cayu.runtime._model_completion_contracts import (
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery, _FutureModelStage
 from cayu.runtime._outcome_decision_settlement import completed_outcome
 from cayu.runtime._owed_copy_back import settled_stop_followed_closed_turn
-from cayu.runtime._peer_content_qualification import require_portable_peer_content
+from cayu.runtime._peer_content_qualification import append_task_qualified_peer_content
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._policy_wire import decode as decode_policy_evidence
 from cayu.runtime._queued_dispatch_fit import only_cayu_changed
@@ -2883,37 +2883,14 @@ class SessionEngine(BeforeStopPolicies):
         Appending historical peer data never starts a model or tool. The
         store's target incarnation/cursor CAS remains the final mutation gate.
         """
-        if type(request) is not PeerContentAppendRequest:
-            raise TypeError("Peer append requires a PeerContentAppendRequest.")
-        if request.append_key.creation_target is None:
-            assert request.append_key.target_session_id is not None
-            await require_ordinary_session_execution(
-                request.append_key.target_session_id,
-                admit_session=False,
-                task_store=self.task_store,
-                redactor=self._secret_redactor,
-            )
-
-        def qualify_target(target: Session) -> None:
-            # Invoked against the exact transaction-owned target, including a
-            # creation which won the race after the facade's initial read.
-            profile = execution_profile_from_session_metadata(target.metadata)
-            targets = [(target.provider_name, target.model)]
-            if profile is not None and profile.model_failover is not None:
-                targets = [
-                    (candidate.provider_name, candidate.model)
-                    for candidate in profile.model_failover.plan.candidates
-                ]
-            for provider_name, model in targets:
-                provider = self._get_registered_provider(provider_name).provider
-                require_portable_peer_content(provider, model, request, text=text)
-
-        return await self.session_store.append_peer_content(
+        return await append_task_qualified_peer_content(
             request,
-            qualify_target=qualify_target,
+            session_store=self.session_store,
+            task_store=self.task_store,
+            redactor=self._secret_redactor,
+            resolve_provider=lambda name: self._get_registered_provider(name).provider,
             pending_transcript_cursor=pending_transcript_cursor,
-            # A store written before this argument existed never sees it.
-            **({} if text is None else {"text": text}),
+            text=text,
         )
 
     async def _deliver_queued_session_messages(
