@@ -8,6 +8,7 @@ import base64
 import json
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from typing import Any
 
 import httpx
 import pytest
@@ -146,6 +147,89 @@ def test_local_connections_send_straight_to_the_slots_host() -> None:
     with pytest.raises(ConnectionCallError) as caught:
         asyncio.run(local.request("warehouse", "GET", "/"))
     assert caught.value.code == "connection_unbound"
+
+
+def test_an_integer_in_a_query_is_sent_as_its_decimal_text() -> None:
+    to_broker: list[httpx.Request] = []
+    to_host: list[httpx.Request] = []
+
+    def broker(request: httpx.Request) -> httpx.Response:
+        to_broker.append(request)
+        return httpx.Response(200, json={"status": 200, "headers": [], "body": ""})
+
+    def host(request: httpx.Request) -> httpx.Response:
+        to_host.append(request)
+        return httpx.Response(200)
+
+    query = {"per_page": 5, "ids": [7, "8"], "page": -1, "state": "open"}
+    cloud = CloudConnectionBroker(
+        url=BROKER, token="cayu_conn_x", transport=httpx.MockTransport(broker)
+    )
+    local = LocalConnections(
+        {"crm": LocalSlot("https://api.acme.test")}, transport=httpx.MockTransport(host)
+    )
+    asyncio.run(cloud.request("crm", "GET", "/v1/records", query=query))
+    asyncio.run(local.request("crm", "GET", "/v1/records", query=query))
+
+    assert json.loads(to_broker[0].content)["query"] == {
+        "per_page": "5",
+        "ids": ["7", "8"],
+        "page": "-1",
+        "state": "open",
+    }
+    assert to_host[0].url.params.multi_items() == [
+        ("per_page", "5"),
+        ("ids", "7"),
+        ("ids", "8"),
+        ("page", "-1"),
+        ("state", "open"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        (
+            {"draft": True},
+            "query['draft'] must be a string, an integer or a list of them, not bool",
+        ),
+        (
+            {"per_page": 5.0},
+            "query['per_page'] must be a string, an integer or a list of them, not float",
+        ),
+        (
+            {"cursor": b"abc"},
+            "query['cursor'] must be a string, an integer or a list of them, not bytes",
+        ),
+        ({"ids": {7}}, "query['ids'] must be a string, an integer or a list of them, not set"),
+        (
+            {"since": None},
+            "query['since'] must be a string, an integer or a list of them, not NoneType",
+        ),
+        ({"ids": [7, False]}, "query['ids'][1] must be a string or an integer, not bool"),
+        ({"ids": ["a", 1.5]}, "query['ids'][1] must be a string or an integer, not float"),
+    ],
+)
+def test_a_query_value_of_another_type_is_refused_naming_its_key_before_anything_is_sent(
+    query: Any, message: str
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def anywhere(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    cloud = CloudConnectionBroker(
+        url=BROKER, token="cayu_conn_x", transport=httpx.MockTransport(anywhere)
+    )
+    local = LocalConnections(
+        {"crm": LocalSlot("https://api.acme.test")}, transport=httpx.MockTransport(anywhere)
+    )
+    for client in (cloud, local):
+        with pytest.raises(TypeError) as caught:
+            asyncio.run(client.request("crm", "GET", "/v1/records", query=query))
+        assert str(caught.value) == f"{message}."
+    assert sent == []
 
 
 @pytest.mark.parametrize(

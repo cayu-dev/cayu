@@ -161,6 +161,34 @@ def test_call_refuses_what_isnt_a_method_call_before_sending(
     assert fake.requests == []
 
 
+def test_the_fake_reads_a_list_of_one_query_value_as_that_value_and_refuses_repeats() -> None:
+    fake = FakeSlack()
+    channel = _general(fake)
+    for text in ("first", "second"):
+        fake.add_message(channel, text)
+
+    def history(limit: Any) -> int:
+        answer = run(
+            fake.request(
+                fake.slot,
+                "GET",
+                "/api/conversations.history",
+                query={"channel": [channel], "limit": limit},
+            )
+        )
+        return len(json.loads(answer.body)["messages"])
+
+    assert (history(1), history([1]), history([])) == (1, 1, 2)
+    assert [call.query for call in fake.requests] == [
+        {"channel": channel, "limit": "1"},
+        {"channel": channel, "limit": "1"},
+        {"channel": channel},
+    ]
+    with pytest.raises(NotImplementedError, match="one value a name"):
+        history([1, 2])
+    assert fake.unanswered == [fake.requests[-1]]
+
+
 def test_call_reads_with_a_query_and_writes_with_a_json_body() -> None:
     fake = FakeSlack()
     channel = _general(fake)

@@ -30,7 +30,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from cayu.connections import ConnectionCallError, ConnectionResponse, Query
-from cayu.connections.client import checked_headers
+from cayu.connections.client import checked_headers, query_text
 from cayu.connectors.slack.client import SlackClient
 from cayu.connectors.slack.toolkit import DEFAULT_SLOT, MAX_MESSAGE_CHARACTERS
 
@@ -307,12 +307,17 @@ class FakeSlack:
                 f"The slot {slot} isn't configured.", code="connection_unbound"
             )
         sent = checked_headers(path, headers, body)
-        given = dict(query or {})
-        text = {name: value for name, value in given.items() if isinstance(value, str)}
-        call = Call(method.upper(), path, text, sent, body)
+        given = query_text(query)
+        # A list of one value is that value, and an empty one isn't sent, as on the wire.
+        one = {
+            name: value if isinstance(value, str) else value[0]
+            for name, value in given.items()
+            if isinstance(value, str) or len(value) == 1
+        }
+        call = Call(method.upper(), path, one, sent, body)
         self.requests.append(call)
-        if len(text) != len(given):
-            raise self.unanswerable(call, "FakeSlack answers a query of one text value a name.")
+        if any(isinstance(value, list) and len(value) > 1 for value in given.values()):
+            raise self.unanswerable(call, "FakeSlack answers a query of one value a name.")
         for fault in self._faults:
             if fnmatch.fnmatchcase(call.api_method, fault.method):
                 fault.times -= 1

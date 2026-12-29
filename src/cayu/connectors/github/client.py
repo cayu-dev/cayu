@@ -9,7 +9,7 @@ import re
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, TypeVar
@@ -28,7 +28,7 @@ from cayu.connections import (
     Query,
     retry_after_seconds,
 )
-from cayu.connections.client import kept_open
+from cayu.connections.client import kept_open, query_text
 from cayu.connectors.github._errors import (
     GitHubAppNotInstalled,
     GitHubConnectionRefused,
@@ -359,6 +359,7 @@ class GitHubClient:
 
         method = method.upper()
         path = _encoded(path)
+        query = query_text(query)
         repository = _repository_in(path)
         if method not in _READS:
             self._check_write(method, path, repository)
@@ -520,7 +521,10 @@ class GitHubClient:
     ) -> AsyncGenerator[tuple[_Items, bool], None]:
         """Each page's items, and whether a next page follows."""
 
-        sent: Query = {"per_page": str(DEFAULT_PAGE_SIZE), **(query or {})}
+        sent: Mapping[str, str | Sequence[str]] = {
+            "per_page": str(DEFAULT_PAGE_SIZE),
+            **query_text(query),
+        }
         read = {_query_key(sent)}
         encoded = _encoded(path)
         while True:
@@ -540,7 +544,7 @@ class GitHubClient:
                 )
             read.add(key)
 
-    def _next_query(self, link: str, path: str) -> Query:
+    def _next_query(self, link: str, path: str) -> Mapping[str, Sequence[str]]:
         """A next-page link's query, once the link is to the same listing on the slot's API.
 
         GitHub names a repository's listing by the repository's id in its links
@@ -963,7 +967,7 @@ def _next_link(header: str | None) -> str | None:
     return None
 
 
-def _query_key(query: Query) -> frozenset[tuple[str, tuple[str, ...]]]:
+def _query_key(query: Mapping[str, str | Sequence[str]]) -> frozenset[tuple[str, tuple[str, ...]]]:
     return frozenset(
         (name, (value,) if isinstance(value, str) else tuple(value))
         for name, value in query.items()

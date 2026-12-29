@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -486,6 +487,23 @@ def test_a_chosen_refusal_does_nothing_and_unknown_calls_are_refused() -> None:
     with pytest.raises(ConnectionCallError) as caught:
         _run(fake.request("email", "GET", "/v1/messages", query={"folder": "x"}))
     assert (caught.value.code, caught.value.detail) == ("mail_invalid", {"field": "folder"})
+
+
+def test_the_fake_reads_a_list_of_one_query_value_as_that_value_and_refuses_repeats() -> None:
+    fake = FakeEmail(senders=["ana@example.com"])
+    for text in ("first", "second"):
+        _run(fake.receive("ana@example.com", text))
+
+    def waiting(limit: Any) -> int:
+        answer = _run(fake.request("email", "GET", "/v1/waiting", query={"limit": limit}))
+        return len(json.loads(answer.body)["items"])
+
+    assert (waiting(1), waiting([1]), waiting(["1"]), waiting([])) == (1, 1, 1, 2)
+    assert [call.query for call in fake.requests] == [{"limit": "1"}] * 3 + [{}]
+    with pytest.raises(ConnectionCallError) as caught:
+        waiting([1, 2])
+    assert (caught.value.code, caught.value.detail) == ("mail_invalid", {"field": "limit"})
+    assert fake.requests[-1].query == {}
 
 
 def test_without_a_client_off_cloud_the_client_says_what_to_give(

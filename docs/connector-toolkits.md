@@ -192,6 +192,12 @@ read_tools = slack.tools(local)
 For Slack, `slack.connections_from_environment()` does the same from `SLACK_BOT_TOKEN`
 ([Slack from code](#slack-from-code)).
 
+A call's `query` (`cayu.connections.Query`) maps each name to text, an integer, sent as its
+decimal text (`{"per_page": 5}` sends `per_page=5`), or a list of them, sent in order. Any
+other value raises `TypeError` naming its key before anything is sent, a bool included, as
+APIs spell one differently (`true`, `1`): give the text the API reads. Every connection
+client, and the connectors' fakes, read a query this way.
+
 ## Tools
 
 | Tool | Does | Effect | Needs approval |
@@ -461,9 +467,9 @@ assert not fake.unanswered
   `is_archived` and `is_member`, `limit` at a time with `cursor`, and leaves archived ones out
   with `exclude_archived`.
 - **Nothing guessed.** Any other method, an argument of these the fake doesn't know (such as
-  `reply_broadcast`), a query value that isn't text or a reply to a message it doesn't have
-  raises `NotImplementedError` and is kept in `unanswered`: assert it is empty, as an
-  application may catch the error.
+  `reply_broadcast`), a query name given more than one value or a reply to a message it
+  doesn't have raises `NotImplementedError` and is kept in `unanswered`: assert it is empty,
+  as an application may catch the error.
 - **Failures.** `fail(method, error=, status=, headers=, times=)` answers the next matching
   calls (`method` is a glob, such as `chat.*`) with `ok: false` and `error`;
   `fail("chat.postMessage", error="ratelimited", status=429, headers={"retry-after": "30"})`
@@ -1300,9 +1306,15 @@ assert not fake.unanswered
   `answer(variables, repository)`, the whole answer with its `data` and `errors`. The fake
   answers `read_pull`'s `PullRequestCompare` query itself, counted as the REST compare,
   resolving a branch but not a pull request's `refs/pull/N/head`, as GitHub's
-  GraphQL doesn't; `read_pull` reads the rest from the fake's routes, and `list_pulls` reads its
-  `PullRequestFacts` query's answer. It also answers the mutation with which
-  [pull-request delivery](github-delivery.md) marks a draft ready.
+  GraphQL doesn't; `read_pull` reads the rest from the fake's routes. It answers `list_pulls`'
+  `PullRequestFacts` query (so the `github_list_pulls` tool too) from the same pull requests:
+  their state, labels, reviews, mergeability (each read counts down
+  `mergeable_unknown_reads`, and `list_pulls`' `Mergeable` re-read is answered too) and the
+  head's check runs, workflow runs and statuses, most recently updated first, paged by
+  `page_size`. An answer registered with `on_graphql` for any of these operations replaces the
+  fake's own. It also answers the mutation with which
+  [pull-request delivery](github-delivery.md) marks a draft ready. A named operation it has no
+  answer for raises `NotImplementedError` naming it.
 
 ## GitHub tools
 

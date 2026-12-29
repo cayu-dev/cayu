@@ -313,6 +313,36 @@ def test_list_pulls_asks_for_no_more_than_its_limit_after_halving_a_page() -> No
     assert len(answer["pulls"]) == 5 and answer["complete"] is False
 
 
+def test_list_pulls_answers_from_the_fakes_own_pulls() -> None:
+    fake = _fake()
+    pull = fake.add_pull(REPO, 7, title="Fix the cache", labels=["ready"])
+    fake.add_check_run(REPO, pull.head_sha, "test", conclusion="failure")
+    fake.add_check_run(REPO, pull.head_sha, "review", app_slug=REVIEWER)
+    fake.add_review(REPO, 7, "ana", state="APPROVED")
+    fake.add_pull(REPO, 8, state="closed")
+    tool = _tools(fake, reviewer_app=REVIEWER)["github_list_pulls"]
+
+    answer = _answer(_run(tool, repository=REPO))
+    every = _answer(_run(tool, repository=REPO, state="all"))
+
+    assert answer["complete"] is True
+    [listed] = answer["pulls"]
+    assert {key: listed[key] for key in ("number", "title", "labels", "head_sha")} == {
+        "number": 7,
+        "title": "Fix the cache",
+        "labels": ["ready"],
+        "head_sha": pull.head_sha,
+    }
+    assert (listed["mergeable"], listed["checks"], listed["failed_checks"]) == (
+        True,
+        "failed",
+        ["test"],
+    )
+    assert listed["reviews"] == [{"author": "ana", "state": "APPROVED"}]
+    assert sorted(each["number"] for each in every["pulls"]) == [7, 8]
+    assert not fake.unanswered
+
+
 def test_read_issue_answers_its_body_and_newest_comments() -> None:
     fake = _fake()
     fake.add_issue(REPO, 3, title="Cache misses", body="b" * 9_000, labels=["bug"], author="ana")

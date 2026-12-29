@@ -57,7 +57,12 @@ ASKER_REFUSALS = frozenset(
 #: A slot name: 1-63 lowercase letters, digits or interior hyphens.
 _SLOT = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-Query = Mapping[str, str | Sequence[str]]
+#: A request's query: each name's value, or its values, sent in order. An integer is sent as
+#: its decimal text (``{"per_page": 5}``). A bool is refused, as APIs spell one differently
+#: (``true``, ``1``): give the text the API reads.
+Query = Mapping[str, str | int | Sequence[str | int]]
+#: What ``query_text`` takes, in its refusals.
+_QUERY_VALUE = "a string, an integer or a list of them"
 
 
 @dataclass(frozen=True)
@@ -300,10 +305,7 @@ class CloudConnectionBroker:
             json={
                 "method": method.upper(),
                 "path": path,
-                "query": {
-                    name: value if isinstance(value, str) else list(value)
-                    for name, value in (query or {}).items()
-                },
+                "query": query_text(query),
                 "headers": checked_headers(path, headers, body),
                 "body": base64.b64encode(body).decode(),
             },
@@ -419,18 +421,13 @@ class LocalConnections:
             raise ConnectionCallError(
                 f"The path leaves the slot {slot}'s host.", code="path_invalid"
             )
-        params = [
-            (name, each)
-            for name, value in (query or {}).items()
-            for each in ([value] if isinstance(value, str) else value)
-        ]
         try:
             async with (
                 httpx.AsyncClient(transport=self._transport, timeout=self._timeout) as client,
                 client.stream(
                     method.upper(),
                     url,
-                    params=params,
+                    params=query_text(query),
                     headers=sent,
                     content=body,
                     follow_redirects=False,
@@ -481,6 +478,34 @@ def retry_after_seconds(value: str | None) -> float | None:
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
     return min(max(0.0, (when - datetime.now(UTC)).total_seconds()), MAX_RETRY_AFTER_SECONDS)
+
+
+def query_text(query: Query | None) -> dict[str, str | list[str]]:
+    """``query`` as the text it is sent as, before anything leaves the process: each integer as
+    its decimal text, each sequence as a list. A connection client of the connectors' own, such
+    as a test's fake, reads a query the same way. Any other value, a bool or bytes included,
+    raises ``TypeError`` naming its key."""
+
+    sent: dict[str, str | list[str]] = {}
+    for name, value in (query or {}).items():
+        if isinstance(value, str | int) and not isinstance(value, bool):
+            sent[name] = _query_item(value, f"query[{name!r}]", _QUERY_VALUE)
+        elif isinstance(value, Sequence) and not isinstance(value, bytes | bytearray | memoryview):
+            sent[name] = [
+                _query_item(each, f"query[{name!r}][{index}]", "a string or an integer")
+                for index, each in enumerate(value)
+            ]
+        else:
+            raise TypeError(f"query[{name!r}] must be {_QUERY_VALUE}, not {type(value).__name__}.")
+    return sent
+
+
+def _query_item(value: object, where: str, expected: str) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(int(value))
+    raise TypeError(f"{where} must be {expected}, not {type(value).__name__}.")
 
 
 def checked_headers(path: str, headers: Mapping[str, str] | None, body: bytes) -> dict[str, str]:

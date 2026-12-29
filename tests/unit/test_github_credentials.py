@@ -213,6 +213,24 @@ def test_the_app_refuses_calls_with_no_repository_or_another_one() -> None:
     assert _get(app, "Acme/Widgets") == {"token": "ghs_1"}
 
 
+def test_the_app_refuses_a_query_value_of_another_type_before_minting_a_token() -> None:
+    fake = FakeGitHub()
+    app = _app(fake)
+
+    with pytest.raises(TypeError, match=r"query\['per_page'\] must be a string, an integer"):
+        asyncio.run(
+            app.request(
+                "github",
+                "GET",
+                f"/repos/{REPO}/pulls",
+                query={"per_page": 5.0},
+                headers={"x-cayu-github-repository": REPO},
+            )
+        )
+
+    assert fake.minted == 0
+
+
 def test_the_cache_keeps_a_bounded_number_of_repositories(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -16,8 +16,10 @@ sub-issues and parent, comments, an issue's labels and the repository's, release
 collaborator permissions). Any other route, query filter or body field raises
 ``NotImplementedError`` rather than being guessed or ignored, and is kept in ``unanswered``, which
 a test asserts is empty in case the application caught the error; ``route()`` adds a route. It
-has no GraphQL engine: it answers ``read_pull``'s ``PullRequestCompare`` query from the pulls, and
-``on_graphql(name, answer)`` answers any other named operation, as the test writes it. Refusal texts and orders that GitHub's documentation doesn't give were checked
+has no GraphQL engine: it answers ``read_pull``'s ``PullRequestCompare`` query and ``list_pulls``'
+``PullRequestFacts`` query (and its re-read of mergeability) from the pulls, and
+``on_graphql(name, answer)`` answers any other named operation, as the test writes it, or
+replaces the fake's own answer. Refusal texts and orders that GitHub's documentation doesn't give were checked
 against GitHub itself, and say so where they are made.
 
 It also answers, from the same data, ``read_review_threads``' query (``add_review_thread``) and
@@ -48,7 +50,7 @@ from urllib.parse import unquote, urlencode
 import httpx
 
 from cayu.connections import ConnectionCallError, ConnectionResponse, Query
-from cayu.connections.client import checked_headers
+from cayu.connections.client import checked_headers, query_text
 from cayu.connectors.github._graphql import is_mutation
 from cayu.connectors.github.checkouts import ARCHIVE_HOST
 from cayu.connectors.github.client import (
@@ -90,6 +92,14 @@ _COMPARE_OPERATION = "PullRequestCompare"
 _THREADS_OPERATION = "PullRequestReviewThreads"
 _REQUIRED_OPERATION = "PullRequestRequiredChecks"
 _READY_OPERATION = "MarkPullRequestReadyForReview"
+_PULLS_OPERATION = "PullRequestFacts"
+_MERGEABLE_OPERATION = "Mergeable"
+#: ``list_pulls``' re-read of mergeability: each ``alias: pullRequest(number: N)`` field.
+_PULL_FIELD = re.compile(r"(\w+)\s*:\s*pullRequest\(\s*number:\s*(\d+)\s*\)")
+#: How many of a pull's latest reviews a ``PullRequestFacts`` query asks for.
+_LAST_REVIEWS = re.compile(r"\breviews\(\s*last:\s*(\d+)")
+#: GraphQL's ``mergeable`` for REST's.
+_GRAPHQL_MERGEABLE = {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}
 #: The GraphQL fields ``forbid_graphql`` refuses, and GitHub's words for it.
 _FORBIDDABLE = frozenset({"reviewThreads", "isRequired"})
 _FORBIDDEN = "Resource not accessible by integration"
@@ -338,6 +348,9 @@ class PullRequest(Issue):
     #: of it refused until the branch is updated.
     requires_up_to_date: bool = False
     committed_at: datetime = field(default_factory=lambda: datetime.now(UTC) - timedelta(hours=1))
+    #: Whether every route reads the pull as merged, ``merged_at`` saying when (else its last
+    #: update). ``FakeGitHub.add_pull`` sets it for a ``merged_at`` given, and closes a merged
+    #: pull; a test changing the pull later sets ``merged`` and ``state`` itself.
     merged: bool = False
     merged_by: str | None = None
     merged_at: datetime | None = field(default=None, kw_only=True)
@@ -635,6 +648,9 @@ class FakeGitHub:
             or self._branch_tip(pull.head_repository or repository, pull.head_ref)
             or _made_up_pull_head(found, pull.number)
         )
+        pull.merged = pull.merged or pull.merged_at is not None
+        if pull.merged:
+            pull.state = "closed"
         return pull
 
     def _branch_tip(self, repository: str, name: str) -> str | None:
@@ -985,7 +1001,7 @@ class FakeGitHub:
         ``answer(variables, repository)``: the whole answer, ``{"data": ..., "errors": ...}``.
         The operation is the document's first definition, so a document that starts with a
         ``fragment`` isn't answered. An answer given here takes the place of the fake's own
-        ``PullRequestCompare`` answer."""
+        answer to that operation (``PullRequestCompare``, ``PullRequestFacts``, ...)."""
 
         self._graphql[operation] = answer
 
@@ -1038,7 +1054,8 @@ class FakeGitHub:
         sent = checked_headers(path, headers, body)
         flat = {
             name: value if isinstance(value, str) else value[-1]
-            for name, value in (query or {}).items()
+            for name, value in query_text(query).items()
+            if not isinstance(value, list) or value
         }
         call = Call(method.upper(), path, flat, sent, body)
         self.requests.append(call)
@@ -1144,6 +1161,10 @@ class FakeGitHub:
         answer = self._graphql.get(operation or "")
         if answer is None and operation == _COMPARE_OPERATION:
             return reply(200, self._compare_refs(document, call.repository or ""))
+        if answer is None and operation == _PULLS_OPERATION:
+            return reply(200, self._pull_facts(document, call.repository or ""))
+        if answer is None and operation == _MERGEABLE_OPERATION:
+            return reply(200, self._mergeability(document, call.repository or ""))
         if answer is None and operation == _READY_OPERATION:
             variables = document.get("variables") or {}
             return reply(200, self._mark_ready(call.repository or "", variables))
@@ -1151,11 +1172,17 @@ class FakeGitHub:
             variables = document.get("variables") or {}
             read = self._threads if operation == _THREADS_OPERATION else self._required
             return reply(200, read(call.repository or "", variables))
-        if answer is None:
+        if answer is None and operation is None:
             raise self.unanswerable(
                 call,
                 "FakeGitHub has no answer for this GraphQL operation; name it "
                 "(query Name(...)) and register one with on_graphql().",
+            )
+        if answer is None:
+            raise self.unanswerable(
+                call,
+                f"FakeGitHub has no answer for the GraphQL operation {operation}; register one "
+                f"with on_graphql({operation!r}, ...).",
             )
         return reply(200, dict(answer(document.get("variables") or {}, call.repository or "")))
 
@@ -1186,6 +1213,70 @@ class FakeGitHub:
                 answered["compare"] = _ref_compare(found, base, str(variables.get(head[1], "")))
             data[alias or "ref"] = answered
         return {"data": {"repository": data}}
+
+    def _pull_facts(self, document: Mapping[str, Any], name: str) -> dict[str, Any]:
+        """``list_pulls``' ``PullRequestFacts`` query, answered from the pulls: those in
+        ``$states`` (null: all), most recently updated first, a page of ``$first`` from
+        ``$cursor``, each with the facts ``read_pull`` reads from the routes (its head's checks
+        only when the query asks for its ``statusCheckRollup``). Each counts as a read of its
+        mergeability (``PullRequest.mergeable_unknown_reads``)."""
+
+        variables = document.get("variables") or {}
+        repository = self.repositories.get(name.lower())
+        if repository is None:
+            return _no_repository(name)
+        text = _COMMENT.sub(" ", str(document.get("query", "")))
+        states = variables.get("states")
+        pulls = sorted(
+            (pull for pull in repository.pulls if states is None or _pull_state(pull) in states),
+            key=lambda pull: (_second(pull.updated_at or pull.created_at), pull.number),
+            reverse=True,
+        )
+        page = self._connection(variables, pulls)
+        last = _LAST_REVIEWS.search(text)
+        page["nodes"] = [
+            _pull_node(
+                repository,
+                pull,
+                checks="statusCheckRollup" in text,
+                reviews=int(last[1]) if last else None,
+            )
+            for pull in page["nodes"]
+        ]
+        listing = {
+            "isPrivate": repository.private or repository.internal,
+            "defaultBranchRef": {"name": repository.default_branch},
+            "pullRequests": page,
+        }
+        return {"data": {"repository": listing}}
+
+    def _mergeability(self, document: Mapping[str, Any], name: str) -> dict[str, Any]:
+        """``list_pulls``' re-read of the mergeability it found unknown: each
+        ``alias: pullRequest(number: N)`` field answered with that pull's head and
+        mergeability, a read of it like any other; a number of no pull is ``NOT_FOUND``."""
+
+        repository = self.repositories.get(name.lower())
+        if repository is None:
+            return _no_repository(name)
+        data: dict[str, Any] = {}
+        errors = []
+        for alias, number in _PULL_FIELD.findall(str(document.get("query", ""))):
+            pull = repository.issues.get(int(number))
+            if not isinstance(pull, PullRequest):
+                missing = f"Could not resolve to a PullRequest with the number of {number}."
+                errors.append(
+                    {"type": "NOT_FOUND", "path": ["repository", alias], "message": missing}
+                )
+                data[alias] = None
+                continue
+            mergeable, state = _read_mergeability(repository, pull)
+            data[alias] = {
+                "headRefOid": _head(repository, pull),
+                "mergeable": _GRAPHQL_MERGEABLE[mergeable],
+                "mergeStateStatus": state.upper(),
+            }
+        answer: dict[str, Any] = {"data": {"repository": data}}
+        return {**answer, "errors": errors} if errors else answer
 
     def _mark_ready(self, name: str, variables: Mapping[str, Any]) -> dict[str, Any]:
         """Pull-request delivery's mutation: the pull of that ``node_id`` is a draft no more."""
@@ -1317,11 +1408,7 @@ def _thread_node(url: str, thread: ReviewThread) -> dict[str, Any]:
             "createdAt": _iso(comment.created_at),
             "updatedAt": _iso(comment.updated_at),
             "url": f"{url}#discussion_r{comment.id}",
-            # GraphQL names an App's bot without its [bot].
-            "author": {
-                "__typename": _user(comment.author)["type"],
-                "login": comment.author.removesuffix("[bot]"),
-            },
+            "author": _actor(comment.author),
             "commit": {"oid": comment.commit_id},
         }
         for comment in thread.comments
@@ -1335,6 +1422,151 @@ def _thread_node(url: str, thread: ReviewThread) -> dict[str, Any]:
         "originalLine": thread.original_line,
         "root": {"nodes": comments[:1]},
         "comments": {"totalCount": len(comments), "nodes": comments[-MAX_PER_PAGE:]},
+    }
+
+
+def _actor(login: str) -> dict[str, Any]:
+    """A user or an App's bot as GraphQL answers it: it names the bot without its ``[bot]``."""
+
+    return {"__typename": _user(login)["type"], "login": login.removesuffix("[bot]")}
+
+
+def _pull_state(pull: PullRequest) -> str:
+    """A pull's state in GraphQL's words: ``OPEN``, ``CLOSED`` or ``MERGED``."""
+
+    return "MERGED" if pull.merged else pull.state.upper()
+
+
+def _merged_at(pull: PullRequest) -> str | None:
+    """When a merged pull was merged, as every route reads it: ``merged`` says whether it was,
+    and ``merged_at`` when, else its last update."""
+
+    if not pull.merged:
+        return None
+    return _iso(pull.merged_at or pull.updated_at or pull.created_at)
+
+
+def _pull_node(
+    repository: Repository, pull: PullRequest, *, checks: bool, reviews: int | None
+) -> dict[str, Any]:
+    """A pull as a ``PullRequestFacts`` query reads it: its latest ``reviews`` submitted
+    (None: all), and its head's checks when ``checks``."""
+
+    head = _head(repository, pull)
+    mergeable, state = _read_mergeability(repository, pull)
+    url = _html(repository, "pull", pull.number)
+    submitted = [review for review in pull.reviews if review.state != "PENDING"]
+    shown = submitted if reviews is None else submitted[max(len(submitted) - reviews, 0) :]
+    committed = repository.commits.get(head) or _placeholder(repository, head)
+    commit: dict[str, Any] = {"oid": head, "committedDate": _iso(committed.committed_at)}
+    if checks:
+        commit["statusCheckRollup"] = _rollup(repository, head)
+    requested = [{"requestedReviewer": _actor(login)} for login in pull.requested_reviewers]
+    requested += [
+        {"requestedReviewer": {"__typename": "Team", "slug": team}} for team in pull.requested_teams
+    ]
+    return {
+        "authorAssociation": pull.author_association,
+        "number": pull.number,
+        "title": pull.title,
+        "url": url,
+        "state": _pull_state(pull),
+        "isDraft": pull.draft,
+        "createdAt": _iso(pull.created_at),
+        "updatedAt": _iso(pull.updated_at or pull.created_at),
+        "mergedAt": _merged_at(pull),
+        "mergeable": _GRAPHQL_MERGEABLE[mergeable],
+        "mergeStateStatus": state.upper(),
+        "baseRefName": pull.base,
+        "headRefName": pull.head_ref,
+        "headRefOid": head,
+        "headRepository": None
+        if pull.head_repository_deleted
+        else {"nameWithOwner": pull.head_repository or repository.full_name},
+        "author": _actor(pull.author),
+        "mergedBy": _actor(pull.merged_by) if pull.merged_by else None,
+        "labels": {
+            "nodes": [{"name": _label_body(repository, name)["name"]} for name in pull.labels]
+        },
+        "assignees": {"nodes": [_actor(login) for login in pull.assignees]},
+        "reviewRequests": {"nodes": requested},
+        "reviews": {
+            "pageInfo": {"hasPreviousPage": len(shown) < len(submitted)},
+            "nodes": [
+                {
+                    "databaseId": review.id,
+                    "state": review.state,
+                    "submittedAt": _iso(review.submitted_at),
+                    "url": f"{url}#pullrequestreview-{review.id}",
+                    "author": _actor(review.author),
+                    "commit": {"oid": review.commit_id} if review.commit_id else None,
+                }
+                for review in shown
+            ],
+        },
+        "commits": {"nodes": [{"commit": commit}]},
+    }
+
+
+def _rollup(repository: Repository, sha: str) -> dict[str, Any] | None:
+    """A commit's checks as GraphQL's ``statusCheckRollup`` answers them, the first 100: its
+    latest check runs, each with the workflow run of its check suite, and each status
+    context's latest status. A commit with none has no rollup."""
+
+    suites = {run.check_suite_id: run for run in repository.workflow_runs if run.check_suite_id}
+    contexts = [
+        _check_context(repository, check, suites.get(check.check_suite_id))
+        for check in repository.check_runs
+        if check.head_sha == sha and not check.superseded
+    ]
+    latest: dict[str, CommitStatus] = {}
+    for status in sorted(repository.statuses, key=lambda status: (status.created_at, status.id)):
+        if status.sha == sha:
+            latest[status.context] = status
+    contexts += [
+        {
+            "__typename": "StatusContext",
+            "context": status.context,
+            "state": status.state.upper(),
+            "targetUrl": status.target_url,
+            "createdAt": _iso(status.created_at),
+        }
+        for status in latest.values()
+    ]
+    if not contexts:
+        return None
+    page = {"hasNextPage": len(contexts) > MAX_PER_PAGE}
+    return {
+        "contexts": {
+            "totalCount": len(contexts),
+            "pageInfo": page,
+            "nodes": contexts[:MAX_PER_PAGE],
+        }
+    }
+
+
+def _check_context(
+    repository: Repository, check: CheckRun, run: WorkflowRun | None
+) -> dict[str, Any]:
+    workflow_run = None
+    if run is not None:
+        workflow_run = {
+            "databaseId": run.id,
+            "url": _run_body(repository, run)["html_url"],
+            "event": run.event,
+            "workflow": None if run.workflow_id is None else {"databaseId": run.workflow_id},
+        }
+    return {
+        "__typename": "CheckRun",
+        "databaseId": check.id,
+        "name": check.name,
+        "status": check.status.upper(),
+        "conclusion": check.conclusion.upper() if check.conclusion else None,
+        "title": check.output_title,
+        "detailsUrl": check.details_url,
+        "startedAt": _iso(check.started_at) if check.started_at else None,
+        "completedAt": _iso(check.completed_at) if check.completed_at else None,
+        "checkSuite": {"app": {"slug": check.app_slug}, "workflowRun": workflow_run},
     }
 
 
@@ -1487,26 +1719,35 @@ def _pull_body(repository: Repository, pull: PullRequest, *, full: bool) -> dict
             "repo": _repository_body(repository),
         },
         head={"ref": pull.head_ref, "sha": _head(repository, pull), "repo": head_repository},
-        merged_at=_iso(pull.merged_at) if pull.merged_at else None,
+        merged_at=_merged_at(pull),
         merge_commit_sha=pull.merge_commit_sha,
         requested_reviewers=[_user(login) for login in pull.requested_reviewers],
         requested_teams=[{"slug": team} for team in pull.requested_teams],
     )
     if full:
-        # GitHub reads a closed pull's mergeability as null, and a new head's as null until it
-        # has computed it.
-        unknown = pull.state != "open" or pull.mergeable_unknown_reads > 0
-        pull.mergeable_unknown_reads = max(0, pull.mergeable_unknown_reads - 1)
-        behind = _pull_counts(repository, pull)[0] > 0 and pull.requires_up_to_date
-        state = "dirty" if not pull.mergeable else "behind" if behind else "clean"
+        mergeable, state = _read_mergeability(repository, pull)
         body.update(
             comments=len(pull.comments),
             merged=pull.merged,
             merged_by=_user(pull.merged_by) if pull.merged_by else None,
-            mergeable=None if unknown else pull.mergeable,
-            mergeable_state="unknown" if unknown else "draft" if pull.draft else state,
+            mergeable=mergeable,
+            mergeable_state=state,
         )
     return body
+
+
+def _read_mergeability(repository: Repository, pull: PullRequest) -> tuple[bool | None, str]:
+    """A read of a pull's ``mergeable`` and merge state, through REST or GraphQL. GitHub reads
+    a closed pull's mergeability as null, and a new head's as null until it has computed it:
+    each read counts down ``mergeable_unknown_reads``."""
+
+    unknown = pull.state != "open" or pull.mergeable_unknown_reads > 0
+    pull.mergeable_unknown_reads = max(0, pull.mergeable_unknown_reads - 1)
+    if unknown:
+        return None, "unknown"
+    behind = _pull_counts(repository, pull)[0] > 0 and pull.requires_up_to_date
+    state = "dirty" if not pull.mergeable else "behind" if behind else "clean"
+    return pull.mergeable, "draft" if pull.draft else state
 
 
 def _comment_body(repository: Repository, number: int, comment: Comment) -> dict[str, Any]:

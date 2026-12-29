@@ -27,6 +27,7 @@ from cayu.connections import (
     LocalSlot,
     Query,
 )
+from cayu.connections.client import query_text
 from cayu.connectors.github._api import GitHubApiConnections
 from cayu.connectors.github._errors import GitHubAppNotInstalled, error_text, github_words
 from cayu.connectors.github.client import (
@@ -311,6 +312,7 @@ class GitHubAppConnections:
                 code="path_not_allowed",
             )
         repository = self._repository(named, path)
+        query = query_text(query)
         token = await self._call_token(repository, permissions)
         response = await self._send(method, path, query, sent, body, token)
         if response.status == 401:

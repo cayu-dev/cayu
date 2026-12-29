@@ -28,7 +28,7 @@ from urllib.parse import unquote
 
 from cayu._clock import utc_clock
 from cayu.connections import MAX_BODY_BYTES, ConnectionCallError, ConnectionResponse, Query
-from cayu.connections.client import checked_headers
+from cayu.connections.client import checked_headers, query_text
 from cayu.connections.slots import event_matches
 from cayu.connectors.email.client import DEFAULT_SLOT, EmailAttachment, EmailClient
 
@@ -432,9 +432,19 @@ class FakeEmail:
         if slot != self.slot:
             raise _refusal(404, "connection_unbound", f"No Release declares the slot {slot}.")
         checked_headers(path, headers, body)
-        given = {name: value for name, value in (query or {}).items() if isinstance(value, str)}
-        call = Call(method.upper(), path, given, body)
+        given = query_text(query)
+        # A list of one value is that value, and an empty one isn't sent, as on the wire.
+        one = {
+            name: value if isinstance(value, str) else value[0]
+            for name, value in given.items()
+            if isinstance(value, str) or len(value) == 1
+        }
+        call = Call(method.upper(), path, one, body)
         self.requests.append(call)
+        # The service refuses a name given more than once.
+        for name, value in given.items():
+            if isinstance(value, list) and len(value) > 1:
+                raise _invalid(name, "is given once")
         for fault in self._faults:
             if fnmatch.fnmatchcase(call.method, fault.method) and fnmatch.fnmatchcase(
                 path, fault.path

@@ -58,6 +58,50 @@ def test_a_listing_is_paged_with_githubs_links_and_read_whole() -> None:
     assert all(call.query["state"] == "open" for call in fake.requests)
 
 
+def test_a_query_takes_integers_as_their_decimal_text() -> None:
+    fake = _fake(page_size=2)
+    for number in range(1, 6):
+        fake.add_pull(REPO, number)
+    gh = fake.client()
+
+    first = run(gh.get(f"/repos/{REPO}/pulls", query={"per_page": 5}))
+    second = run(gh.get(f"/repos/{REPO}/pulls", query={"per_page": [1, 2], "page": 2}))
+    page = run(gh.list(f"/repos/{REPO}/pulls", query={"per_page": 1}, max_pages=2))
+
+    assert [pull["number"] for pull in first] == [5, 4]
+    assert [pull["number"] for pull in second] == [3, 2]
+    assert [pull["number"] for pull in page.items] == [5, 4]
+    assert [call.query.get("per_page") for call in fake.requests] == ["5", "2", "1", "1"]
+    assert not fake.unanswered
+
+
+@pytest.mark.parametrize(
+    ("query", "refused"),
+    [
+        (
+            {"per_page": 5.0},
+            "query['per_page'] must be a string, an integer or a list of them, not float",
+        ),
+        (
+            {"draft": True},
+            "query['draft'] must be a string, an integer or a list of them, not bool",
+        ),
+        ({"labels": ["bug", 3.5]}, "query['labels'][1] must be a string or an integer, not float"),
+    ],
+)
+def test_a_query_value_of_another_type_is_refused_naming_its_key_unsent(
+    query: Any, refused: str
+) -> None:
+    fake = _fake()
+    gh = fake.client()
+
+    for read in (gh.get, gh.list):
+        with pytest.raises(TypeError) as caught:
+            run(read(f"/repos/{REPO}/pulls", query=query))
+        assert str(caught.value) == f"{refused}."
+    assert fake.requests == []
+
+
 def test_a_capped_listing_says_it_stopped_early() -> None:
     fake = _fake(page_size=2)
     for number in range(1, 6):
@@ -892,6 +936,249 @@ def test_the_pull_request_listing_reads_its_answer_from_on_graphql() -> None:
         (7, "acme-agent[bot]", ("ready",))
     ]
     assert not fake.unanswered
+
+
+def _listed_and_read(facts: github_pulls.PullRequestFacts) -> tuple[Any, ...]:
+    """What ``list_pulls`` and ``read_pull`` both read of a pull request."""
+
+    return (
+        facts.number,
+        facts.title,
+        facts.author,
+        facts.state,
+        facts.draft,
+        facts.labels,
+        facts.base,
+        facts.head_ref,
+        facts.head_sha,
+        facts.head_committed_at,
+        facts.mergeable,
+        facts.mergeable_state,
+        facts.assignees,
+        facts.requested_reviewers,
+        facts.requested_teams,
+        facts.head_repository,
+        facts.default_branch,
+        facts.private,
+        facts.author_association,
+        facts.checks.state,
+        facts.checks.complete,
+        [(c.name, c.status, c.conclusion, c.app, c.id) for c in facts.checks.ci],
+        [(c.name, c.conclusion) for c in facts.checks.reviewer],
+        [(r.id, r.author, r.state, r.commit_id, r.submitted_at) for r in facts.reviews],
+        [(run.id, run.workflow_id, run.event) for run in _runs(facts)],
+    )
+
+
+def _runs(facts: github_pulls.PullRequestFacts) -> list[github_pulls.CheckWorkflowRun]:
+    return [c.workflow_run for c in facts.checks.ci if c.workflow_run is not None]
+
+
+def test_the_pull_request_listing_is_answered_from_the_pulls_as_read_pull_reads_them() -> None:
+    fake = _fake()
+    fixed = fake.add_pull(
+        REPO,
+        7,
+        title="Fix the cache",
+        author="acme-agent[bot]",
+        labels=["ready"],
+        assignees=["ana"],
+        requested_reviewers=["ben"],
+        requested_teams=["core"],
+        author_association="MEMBER",
+    )
+    run_ = fake.add_workflow_run(REPO, fixed.head_sha, workflow_id=11)
+    fake.add_check_run(REPO, fixed.head_sha, "test", run=run_, conclusion="failure")
+    fake.add_check_run(
+        REPO, fixed.head_sha, "lint", run=run_, status="in_progress", conclusion=None
+    )
+    fake.add_check_run(REPO, fixed.head_sha, "review", app_slug="acme-reviewer")
+    fake.add_status(REPO, fixed.head_sha, "deploy", state="pending")
+    fake.add_status(REPO, fixed.head_sha, "deploy", state="success")
+    fake.add_review(REPO, 7, "cara", state="CHANGES_REQUESTED")
+    fake.add_review(REPO, 7, "cara", state="APPROVED")
+    fake.add_review(REPO, 7, "dan", state="PENDING")
+    fake.add_pull(REPO, 8, draft=True, head_repository="fork/widgets", mergeable=False)
+    fake.add_pull(REPO, 9, state="closed")
+    gh = fake.client(read_only=True)
+
+    listed = run(github_pulls.list_pulls(gh, REPO, reviewer_app="acme-reviewer"))
+    read = {
+        number: run(github_pulls.read_pull(gh, REPO, number, reviewer_app="acme-reviewer"))
+        for number in (7, 8)
+    }
+
+    assert listed.complete
+    assert [pull.number for pull in listed.pulls] == [8, 7]
+    for pull in listed.pulls:
+        assert _listed_and_read(pull) == _listed_and_read(read[pull.number])
+    facts = listed.pulls[1]
+    assert facts.checks.state is github_pulls.CheckState.FAILED
+    assert facts.checks.failed_names == ("test",)
+    assert [(r.author, r.state) for r in facts.latest_reviews] == [("cara", "APPROVED")]
+    assert (facts.author, facts.labels, facts.requested_teams) == (
+        "acme-agent[bot]",
+        ("ready",),
+        ("core",),
+    )
+    assert (listed.pulls[0].mergeable, listed.pulls[0].mergeable_state) == (False, "draft")
+    assert listed.pulls[0].head_repository == "fork/widgets"
+    assert not fake.unanswered
+
+
+def test_the_pull_request_listing_pages_filters_by_state_and_orders_by_update() -> None:
+    fake = _fake(page_size=2)
+    start = datetime(2026, 11, 1, tzinfo=UTC)
+    for number in range(1, 6):
+        fake.add_pull(REPO, number, updated_at=start + timedelta(days=(number * 3) % 5))
+    fake.add_pull(REPO, 6, state="closed")
+    merged = fake.add_pull(REPO, 7, state="closed")
+    merged.merged = True
+    gh = fake.client()
+
+    listed = run(github_pulls.list_pulls(gh, REPO, checks=False))
+    capped = run(github_pulls.list_pulls(gh, REPO, max_pages=1, page_size=2))
+    every = run(github_pulls.list_pulls(gh, REPO, states=None))
+    closed = run(github_pulls.list_pulls(gh, REPO, states=[github_pulls.PullState.CLOSED]))
+    done = run(github_pulls.list_pulls(gh, REPO, states=[github_pulls.PullState.MERGED]))
+
+    assert [pull.number for pull in listed.pulls] == [3, 1, 4, 2, 5]
+    assert listed.complete
+    assert all(not pull.checks.complete for pull in listed.pulls)
+    queries = [call for call in fake.requests if call.path == "/graphql"]
+    assert [json.loads(call.body)["variables"]["cursor"] for call in queries[:3]] == [
+        None,
+        "2",
+        "4",
+    ]
+    assert ([pull.number for pull in capped.pulls], capped.complete) == ([3, 1], False)
+    assert sorted(pull.number for pull in every.pulls) == [1, 2, 3, 4, 5, 6, 7]
+    assert [pull.number for pull in closed.pulls] == [6]
+    assert [(pull.number, pull.state) for pull in done.pulls] == [
+        (7, github_pulls.PullState.MERGED)
+    ]
+    assert not fake.unanswered
+
+
+def test_a_pull_reads_as_merged_alike_however_the_test_seeded_it() -> None:
+    fake = _fake()
+    when = datetime(2026, 11, 1, tzinfo=UTC)
+    seeded = [
+        fake.add_pull(REPO, 1, merged_at=when),
+        fake.add_pull(REPO, 2, merged=True, updated_at=when),
+    ]
+    set_later = fake.add_pull(REPO, 3, state="closed", updated_at=when)
+    set_later.merged = True
+    fake.add_pull(REPO, 4, state="closed")
+    gh = fake.client()
+
+    listed = run(github_pulls.list_pulls(gh, REPO, states=None, checks=False))
+    read = {
+        pull.number: run(github_pulls.read_pull(gh, REPO, pull.number)) for pull in listed.pulls
+    }
+
+    merged = github_pulls.PullState.MERGED
+    states = {pull.number: (pull.state, read[pull.number].state) for pull in listed.pulls}
+    assert states == {
+        1: (merged, merged),
+        2: (merged, merged),
+        3: (merged, merged),
+        4: (github_pulls.PullState.CLOSED, github_pulls.PullState.CLOSED),
+    }
+    assert {pull.number: pull.merged_at for pull in listed.pulls} == {
+        number: facts.merged_at for number, facts in read.items()
+    }
+    assert {facts.merged_at for number, facts in read.items() if number != 4} == {when}
+    assert [(pull.state, pull.merged) for pull in seeded] == [("closed", True)] * 2
+    assert run(gh.list(f"/repos/{REPO}/pulls")).items == ()
+    assert not fake.unanswered
+
+
+def test_the_pull_request_listing_reads_unknown_mergeability_again(
+    monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(github_pulls, "_sleep", record)
+    fake = _fake()
+    fake.add_pull(REPO, 7, mergeable_unknown_reads=1)
+    fake.add_pull(REPO, 8, mergeable_unknown_reads=2)
+
+    listed = run(github_pulls.list_pulls(fake.client(), REPO, mergeable_wait_seconds=1))
+
+    by_number = {pull.number: pull for pull in listed.pulls}
+    assert (by_number[7].mergeable, by_number[7].mergeable_state) == (True, "clean")
+    assert (by_number[8].mergeable, by_number[8].mergeable_state) == (None, "unknown")
+    operations = [
+        json.loads(call.body)["query"].split("(")[0].split()[-1]
+        for call in fake.requests
+        if call.path == "/graphql"
+    ]
+    assert operations == ["PullRequestFacts", "Mergeable"]
+    assert waits == [1]
+    assert not fake.unanswered
+
+
+def test_the_pull_request_listing_reads_the_latest_reviews_and_first_checks_asked_for() -> None:
+    fake = _fake()
+    pull = fake.add_pull(REPO, 7)
+    for index in range(42):
+        fake.add_review(REPO, 7, f"user{index}", state="APPROVED")
+    for index in range(101):
+        fake.add_check_run(REPO, pull.head_sha, f"check{index}")
+
+    [facts] = run(github_pulls.list_pulls(fake.client(), REPO)).pulls
+
+    assert [review.author for review in facts.reviews] == [f"user{i}" for i in range(2, 42)]
+    assert len(facts.checks.ci) == 100 and not facts.checks.complete
+    assert {gap.fact for gap in facts.gaps} == {"reviews", "checks"}
+    assert facts.checks.state is github_pulls.CheckState.UNKNOWN
+
+
+def test_the_mergeable_reread_says_a_number_of_no_pull_is_not_found() -> None:
+    fake = _fake()
+    fake.add_pull(REPO, 7)
+    query = (
+        "query Mergeable($owner: String!, $name: String!) { repository(owner: $owner, "
+        "name: $name) { p7: pullRequest(number: 7) { headRefOid mergeable mergeStateStatus } "
+        "p9: pullRequest(number: 9) { headRefOid mergeable mergeStateStatus } } }"
+    )
+
+    answer = run(
+        fake.client().graphql(
+            query, {"owner": "acme", "name": "widgets"}, repository=REPO, accept=lambda e: True
+        )
+    )
+
+    assert answer.data["repository"]["p7"]["mergeable"] == "MERGEABLE"
+    assert answer.data["repository"]["p9"] is None
+    assert [(error.type, error.path) for error in answer.accepted] == [
+        ("NOT_FOUND", ("repository", "p9"))
+    ]
+
+
+def test_an_empty_query_filter_is_still_refused() -> None:
+    fake = _fake()
+
+    with pytest.raises(NotImplementedError, match="by bogus"):
+        run(fake.client().get(f"/repos/{REPO}/pulls", query={"bogus": ""}))
+    assert run(fake.client().get(f"/repos/{REPO}/pulls", query={"state": []})) == []
+
+
+def test_a_named_graphql_operation_without_an_answer_is_named_in_the_error() -> None:
+    fake = _fake()
+
+    with pytest.raises(NotImplementedError) as caught:
+        run(fake.client().graphql("query Viewer { viewer { login } }", repository=REPO))
+    with pytest.raises(NotImplementedError, match=r"name it \(query Name"):
+        run(fake.client().graphql("{ viewer { login } }", repository=REPO))
+
+    assert str(caught.value) == (
+        "FakeGitHub has no answer for the GraphQL operation Viewer; register one with "
+        "on_graphql('Viewer', ...)."
+    )
+    assert len(fake.unanswered) == 2
 
 
 # A repository's own data: commits, branches, tags, files, check runs it is sent.
