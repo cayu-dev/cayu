@@ -85,6 +85,7 @@ from cayu.sessions.requests import (
 )
 from cayu.storage import migrations as schema_migrations
 from cayu.storage.sqlite import SQLiteTaskStore
+from cayu.tasks import run_task_worker_until_idle
 from cayu.tasks.contracts import (
     WORK_COMPLETION_APPLICATION_MAX_BYTES,
     WORK_COMPLETION_APPLICATION_MAX_ITEMS,
@@ -7909,7 +7910,8 @@ def test_runtime_admission_and_worker_parking_store_failures_are_detached(
             )
         )
         with pytest.raises(ConnectionError) as exc:
-            await run_task_worker(
+            # Until-idle surfaces a lost connection. A continuous worker retries.
+            await run_task_worker_until_idle(
                 app,
                 task_store,
                 lambda _app, _task, _worker_id: asyncio.sleep(0),

@@ -22,6 +22,7 @@ from cayu.tasks import (
     TaskScheduleWakeup,
     TaskStatus,
     complete_managed_task,
+    fail_managed_task,
     run_task_worker,
     run_task_worker_until_idle,
 )
@@ -596,12 +597,16 @@ def test_stop_during_a_store_outage_returns_promptly(concurrency, caplog):
     asyncio.run(scenario())
 
 
-def test_a_session_store_that_never_answers_still_stops_the_worker():
+@pytest.mark.parametrize("answered", [False, True])
+def test_recovery_requires_an_independent_session_store_answer(answered):
     """A healthy task store's answer says nothing about the session store."""
 
     async def scenario():
         class UnreachableSessionStore(InMemorySessionStore):
             async def load(self, session_id):
+                self.calls = getattr(self, "calls", 0) + 1
+                if answered and self.calls != 2:
+                    return None
                 raise TimeoutError("session store unreachable")
 
         class ExpiredHandoffStore(_outage_store(InMemoryTaskStore)):
@@ -641,6 +646,12 @@ def test_a_session_store_that_never_answers_still_stops_the_worker():
             attached = await InMemoryTaskStore.claim_task(store, "lost-worker")
             assert attached is not None
             store.expired_handoff = attached.model_copy(update={"session_id": "lost-session"})
+            if answered:
+                await _until(lambda: getattr(app.session_store, "calls", 0) >= 3 or worker.done())
+                if worker.done():
+                    await worker
+                assert not worker.done()
+                return
             with pytest.raises(TimeoutError, match="session store unreachable"):
                 await asyncio.wait_for(worker, 10)
         finally:
@@ -709,13 +720,18 @@ def test_a_loss_on_one_slot_while_another_runs_a_handler_is_waited_out(caplog):
     asyncio.run(scenario())
 
 
-def test_a_claim_loss_after_an_empty_continuation_scan_is_waited_out(caplog):
+@pytest.mark.parametrize("method", ["claim_task", "claim_interrupted_task_continuation"])
+def test_a_claim_loss_after_an_empty_continuation_scan_is_waited_out(caplog, method):
     """A scan that could run a handler, but found nothing, leaves the claim path covered."""
 
     async def scenario():
         class ContinuingStore(_outage_store(InMemoryTaskStore)):
             verified_work_mutations_are_cancellation_quiescent = True
             supports_interrupted_task_handoffs = True
+
+            async def claim_interrupted_task_continuation(self, *args, **kwargs):
+                self._fail("claim_interrupted_task_continuation")
+                return await super().claim_interrupted_task_continuation(*args, **kwargs)
 
         store = ContinuingStore()
         app = CayuApp(task_store=store, enable_logging=False)
@@ -743,8 +759,8 @@ def test_a_claim_loss_after_an_empty_continuation_scan_is_waited_out(caplog):
         )
         try:
             await _until(lambda: store.claims_answered >= 1)
-            store.failures["claim_task"] = [ConnectionError("store lost") for _ in range(3)]
-            await _until(lambda: not store.failures["claim_task"])
+            store.failures[method] = [_LOSSES["postgres-shutdown"]() for _ in range(3)]
+            await _until(lambda: not store.failures[method])
             assert not worker.done()
             task = await store.create_task(TaskCreate(type="job"))
             await _until(lambda: handled == [task.id])
@@ -845,3 +861,119 @@ def test_a_claim_whose_acknowledgement_was_lost_runs_once_after_its_lease():
 )
 def test_a_postgres_server_shutting_down_reads_as_a_lost_connection(error, ambiguous):
     assert _task_terminalization_error_is_acknowledgement_ambiguous(error) is ambiguous
+
+
+@pytest.mark.parametrize("failure", ["heartbeat", "park", "verified", "complete", "fail", "before"])
+def test_worker_continues_after_store_loss_during_claimed_work(failure, monkeypatch, caplog):
+    from tests.core.test_task_worker_verified_contracts import _app, _contract, _StaticHandler
+
+    async def scenario():
+        app, store, _ = await _app()
+        contract = _contract()
+        await store.publish_work_contract(contract)
+        if failure == "verified":
+            app.register_verified_task_handler("other-contract", _StaticHandler())
+        stop = asyncio.Event()
+        called = []
+        method = {
+            "heartbeat": "heartbeat",
+            "complete": "complete_task",
+            "before": "complete_task",
+            "fail": "fail_task",
+            "park": "hold_claimed_work_contract_task",
+            "verified": "list_unsettled_work_attempt_admissions",
+        }[failure]
+        real = getattr(store, method)
+        lost = asyncio.Event()
+        ready = asyncio.Event()
+        claim = store.claim_task
+
+        async def claim_once(self, *args, **kwargs):
+            result = await claim(*args, **kwargs)
+            ready.set()
+            return result
+
+        async def fault(self, *args, **kwargs):
+            if ready.is_set() and not lost.is_set():
+                lost.set()
+                if failure in ("park", "complete", "fail"):
+                    await real(*args, **kwargs)
+                raise _sqlite_io_error()
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(type(store), "claim_task", claim_once)
+        monkeypatch.setattr(type(store), method, fault)
+
+        reads = []
+        if failure == "before":
+            load = store.load_task
+
+            async def unavailable(task_id):
+                if lost.is_set() and task_id == "first" and len(reads) < 3:
+                    reads.append(task_id)
+                    raise ConnectionError("readback unavailable")
+                return await load(task_id)
+
+            monkeypatch.setattr(store, "load_task", unavailable)
+
+        async def handler(app, task, worker_id):
+            called.append(task.id)
+            if failure == "fail" and task.id == "first":
+                await fail_managed_task(store, task, worker_id, {"code": "rejected"})
+            else:
+                result = await complete_managed_task(store, task, worker_id, {"ok": True})
+                assert result.result == {"ok": True}
+
+        worker = asyncio.create_task(
+            run_task_worker(
+                app,
+                store,
+                handler,
+                worker_id="worker",
+                stop=stop,
+                poll_interval_s=0.02,
+                lease_seconds=2,
+                reclaim_every_s=0.05,
+            )
+        )
+        try:
+            await _until(lambda: ready.is_set() or worker.done())
+            if worker.done():
+                await worker
+            if failure != "verified":
+                await store.create_task(
+                    TaskCreate(
+                        task_id="first",
+                        type="job",
+                        work_contract=contract.reference() if failure == "park" else None,
+                    )
+                )
+            await _until(lambda: lost.is_set() or worker.done())
+            if worker.done():
+                await worker
+            await store.create_task(TaskCreate(task_id="second", type="job"))
+            await _until(
+                lambda: (
+                    worker.done()
+                    or ("second" in called and (failure != "heartbeat" or "first" in called))
+                )
+            )
+            stop.set()
+            await asyncio.wait_for(worker, 10)
+            assert called.count("second") == 1
+            if failure != "verified":
+                first = await store.load_task("first")
+                assert first.status == {
+                    "park": TaskStatus.NEEDS_ATTENTION,
+                    "fail": TaskStatus.FAILED,
+                }.get(failure, TaskStatus.COMPLETED)
+                assert called.count("first") == int(failure != "park")
+            if failure == "before":
+                assert len(reads) == 3
+            assert _store_lines(caplog, _AWAY) == int(failure in ("park", "heartbeat", "verified"))
+        finally:
+            stop.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            await app.aclose()
+
+    asyncio.run(scenario())

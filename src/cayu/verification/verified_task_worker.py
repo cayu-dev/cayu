@@ -46,6 +46,8 @@ from cayu.runtime.work_attempt_lifecycle import (
 )
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import RunRequest
+from cayu.tasks._terminalization import _keep_store_loss_recognizable
+from cayu.tasks._worker_store_calls import mark_store_failure
 from cayu.tasks.admission import (
     WORK_ATTEMPT_ADMISSION_LEASE_MAX_SECONDS,
     WorkAttemptAdmission,
@@ -391,7 +393,7 @@ class VerifiedTaskWorker:
         mutation: str | None = None,
     ) -> _T:
         outcome = await capture_task_store_operation(
-            lambda factory=factory: self._boxed(factory),
+            lambda factory=factory: _keep_store_loss_recognizable(lambda: self._boxed(factory)),
             operation_name=name,
             redactor=self.app._secret_redactor,
             mutation_store=self.store if mutation is not None else None,
@@ -399,7 +401,7 @@ class VerifiedTaskWorker:
         )
         del factory
         if outcome.failure is not None:
-            raise_task_store_operation_failure(outcome.failure)
+            raise_task_store_operation_failure(mark_store_failure(self.store, outcome.failure))
         if outcome.result is None:
             raise RuntimeError("Verified worker operation returned no result.")
         return outcome.result[0]
