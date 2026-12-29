@@ -532,6 +532,13 @@ class _OrphanedModelCall:
         return record
 
 
+@dataclass
+class _ProviderDispositionAdmission:
+    """The resolution this recovery actually claimed, if any."""
+
+    pending: ProviderOperationPendingDisposition | None = None
+
+
 @dataclass(frozen=True)
 class _OrphanedDisposition:
     """A provider-operation disposition a lost run accepted and didn't finish."""
@@ -1064,7 +1071,9 @@ class IncompleteSessionRecovery:
                 or profile.fingerprint != admitted.source_execution_profile_fingerprint
             ):
                 raise ValueError("Governed recovery session authority changed before admission.")
+        disposition = _ProviderDispositionAdmission()
         recovered = await self.recover_incomplete_session_scoped(
+            disposition_admission=disposition,
             execution_to_wait=execution_to_wait,
             abandon_unknown_tool_effects=abandon_unknown_tool_effects,
             open_below=open_below,
@@ -1084,6 +1093,7 @@ class IncompleteSessionRecovery:
         )
         return await self._finish_provider_operation_disposition_after_recovery(
             recovered,
+            admission=disposition,
             before_mutation=before_mutation,
             invocation_context=retained_invocation_context,
         )
@@ -1109,9 +1119,14 @@ class IncompleteSessionRecovery:
         self,
         recovered: IncompleteSessionRecoveryResult,
         *,
+        admission: _ProviderDispositionAdmission,
         before_mutation: RecoveryMutationHook | None = None,
         invocation_context: InvocationContext | None = None,
     ) -> IncompleteSessionRecoveryResult:
+        # SKIPPED_ACTIVE can mean either a refused claim or a claimed
+        # interruption ready to continue. Only the latter may dispatch.
+        if admission.pending is None:
+            return recovered
         if IncompleteSessionRecoveryAction.PENDING_ALLOCATION_CLEANUP in recovered.actions:
             return recovered
         pending_resolution = await load_pending_provider_operation_disposition(
@@ -1121,6 +1136,8 @@ class IncompleteSessionRecovery:
         if pending_resolution is None:
             return recovered
         pending, result = pending_resolution
+        if pending != admission.pending:
+            return recovered
         (
             task_id,
             requires_typed_continuation,
@@ -1711,8 +1728,10 @@ class IncompleteSessionRecovery:
             if before_recovery is not None:
                 await before_recovery(session.id)
             try:
+                disposition = _ProviderDispositionAdmission()
                 with recovering_now(session.id, request.inactive_for_seconds):
                     result = await self.recover_incomplete_session_scoped(
+                        disposition_admission=disposition,
                         session=session,
                         inactive_for_seconds=request.inactive_for_seconds,
                         reason=request.reason,
@@ -1728,6 +1747,7 @@ class IncompleteSessionRecovery:
                     )
                 result = await self._finish_provider_operation_disposition_after_recovery(
                     result,
+                    admission=disposition,
                     before_mutation=(
                         None if before_mutation is None else lambda: before_mutation(session.id)
                     ),
@@ -1792,6 +1812,7 @@ class IncompleteSessionRecovery:
         provider_disposition_task_worker_id: str | None = None,
         provider_disposition_task_handoff_id: str | None = None,
         provider_disposition_after_admission: RecoveryMutationHook | None = None,
+        disposition_admission: _ProviderDispositionAdmission | None = None,
         participant_context: CollaborationAccessContext | None = None,
         interrupt_for_manual_tool_recovery: bool = False,
         preserve_interaction_id: str | None = None,
@@ -1894,6 +1915,7 @@ class IncompleteSessionRecovery:
                 provider_disposition_task_worker_id=provider_disposition_task_worker_id,
                 provider_disposition_task_handoff_id=provider_disposition_task_handoff_id,
                 provider_disposition_after_admission=provider_disposition_after_admission,
+                disposition_admission=disposition_admission,
                 participant_context=participant_context,
                 interrupt_for_manual_tool_recovery=interrupt_for_manual_tool_recovery,
                 on_unvalidated_recorded_stop=on_unvalidated_recorded_stop,
@@ -2157,6 +2179,7 @@ class IncompleteSessionRecovery:
         provider_disposition_task_worker_id: str | None = None,
         provider_disposition_task_handoff_id: str | None = None,
         provider_disposition_after_admission: RecoveryMutationHook | None = None,
+        disposition_admission: _ProviderDispositionAdmission | None = None,
         participant_context: CollaborationAccessContext | None = None,
         interrupt_for_manual_tool_recovery: bool = False,
         preserve_interaction_id: str | None = None,
@@ -3436,6 +3459,12 @@ class IncompleteSessionRecovery:
                     request_loop_policies=(
                         () if execution_to_wait is None else execution_to_wait.request_loop_policies
                     ),
+                )
+            if disposition_admission is not None:
+                disposition_admission.pending = (
+                    None
+                    if pending_provider_disposition is None
+                    else pending_provider_disposition[0]
                 )
             if provider_disposition_after_admission is not None:
                 await provider_disposition_after_admission()
