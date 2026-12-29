@@ -150,7 +150,7 @@ from cayu.tasks._execution_settlement import (
 )
 from cayu.tasks._group_maintenance import TaskGroupMaintenance
 from cayu.tasks._own_tasks import is_own_task, note_running_worker, probe_as_worker, run_own_task
-from cayu.tasks._process_stop import process_stop_event, process_stopping
+from cayu.tasks._process_stop import HandlerCut, process_stop_event, process_stopping
 from cayu.tasks._schedule_wakeup import next_schedule_wake_at, observe_schedule_wakeup
 from cayu.tasks._task_run_settlement import (
     _DRAINED_RELEASE_ATTEMPTS,
@@ -2875,8 +2875,9 @@ async def _await_task_handler(
             owner_cancellation=owner_cancellation,
         )
 
-    with bind_task_lease_authority(lease_authority):
-        handler_task = asyncio.ensure_future(owned_handler())
+    cut = HandlerCut(task.id)
+    with bind_task_lease_authority(lease_authority), cut.bind():
+        cut.handler = handler_task = asyncio.create_task(owned_handler())
     if time_limit is not None:
         # A task cancelled before its coroutine starts never enters the finally block.
         handler_task.add_done_callback(
@@ -2909,6 +2910,7 @@ async def _await_task_handler(
                 settlement=settlement,
                 dispose_delay_or_timeout=dispose_delay_or_timeout,
                 stopping=stopping,
+                cut=cut,
             )
             # A cancelled store response belongs to handback, never to a new
             # handler failure. Keep earlier cleanup evidence even if readback exits.
@@ -3414,6 +3416,7 @@ async def _hand_back_at_process_stop(
     settlement: TaskExecutionSettlement,
     dispose_delay_or_timeout: _DisposeDelayOrTimeout,
     stopping: asyncio.CancelledError,
+    cut: HandlerCut,
 ) -> None:
     """Join process handback, retaining cleanup evidence on the process stop.
 
@@ -3444,6 +3447,7 @@ async def _hand_back_at_process_stop(
             cancellation=cancellation,
             settlement=settlement,
             dispose_delay_or_timeout=dispose_delay_or_timeout,
+            cut=cut,
         )
     finally:
         await recorded
@@ -3562,6 +3566,7 @@ async def _restart_task_handler_after_shutdown(
     cancellation: _TaskCancellationDelivery,
     settlement: TaskExecutionSettlement,
     dispose_delay_or_timeout: _DisposeDelayOrTimeout,
+    cut: HandlerCut | None = None,
 ) -> None:
     """Join a restartable root on shutdown, then settle its timeout, delay or restart.
 
@@ -3575,7 +3580,8 @@ async def _restart_task_handler_after_shutdown(
     ``restart_task``. That last write is not covered by renewal: if storage is
     slow enough for the lease to lapse, reclaim or owner-loss settlement can
     turn the intended restart into a cancellation, so ``restartable=True`` does
-    not guarantee a requeue after every shutdown.
+    not guarantee a requeue after every shutdown. A run that the handler left to the next
+    process (``cut``) keeps the task: it is parked on that run instead.
     """
     heartbeat_task = _heartbeat_during_quiescence(
         task_store,
@@ -3604,7 +3610,8 @@ async def _restart_task_handler_after_shutdown(
         if stopped and ordinary_exit and not timed_out and limit is not None and limit.expired:
             refusal, _, _, timeout = _classify_handler_exit(cancellation.app, limit, result, error)
             timed_out = timeout and not refusal
-        if delay is not None or timed_out:
+        left = None if cut is None else cut.left
+        if left is None and (delay is not None or timed_out):
             try:
                 await dispose_delay_or_timeout(delay, error)
             finally:
@@ -3627,11 +3634,16 @@ async def _restart_task_handler_after_shutdown(
                 return
             if not _task_cancellation_requested(current):
                 try:
-                    await task_store.restart_task(
-                        task.id, worker_id, claim_generation=lease_authority.claim_generation
-                    )
+                    if left is None:
+                        await task_store.restart_task(
+                            task.id, worker_id, claim_generation=lease_authority.claim_generation
+                        )
+                    else:
+                        await _park_left_run(
+                            cancellation.app, task_store, current, lease_authority, left
+                        )
                     return
-                except TaskTerminalizationConflict:
+                except (TaskTerminalizationConflict, TaskInterruptedHandoffConflict):
                     current = await task_store.load_task(task.id)
                     if (
                         current is None
@@ -3675,7 +3687,7 @@ async def _restart_task_handler_after_shutdown(
         # still needs its deadline, and a finished callback may be acknowledging.
         stopped = _deferrable_root(task) and cancellation.stopped_before_interrupt()
         if not claim_ended and not handler_task.done() and cancellation.may_interrupt():
-            interrupted = cancel_owned_task(handler_task)
+            interrupted = cancel_owned_task(handler_task) if cut is None else cut.cancel()
             if interrupted and cancellation.time_limit is not None:
                 cancellation.time_limit._disarm_cancellation()
         handler_failure: BaseException | None = None
@@ -3705,6 +3717,35 @@ async def _restart_task_handler_after_shutdown(
         )
     restore_task_cancellation_requests(
         outcome.cancellation_requests_consumed, cancellation=owner_cancellation
+    )
+
+
+async def _park_left_run(
+    app: CayuApp,
+    task_store: TaskStore,
+    task: Task,
+    lease_authority: _TaskLeaseAuthority,
+    left: tuple[TaskParkedWait, int],
+) -> None:
+    """Hand the task off to the run that a stopping worker's handler left behind."""
+
+    assert lease_authority.worker_id is not None and lease_authority.claim_generation is not None
+    assert task.session_id is not None and task.session_instance_id is not None
+    wait, session_run_epoch = left
+    await _settle_interrupted_task_handoff_with_retry(
+        app,
+        task_store,
+        claim_interrupted_task_handoff_request(
+            task_id=task.id,
+            worker_id=lease_authority.worker_id,
+            claim_generation=lease_authority.claim_generation,
+            prior_handoff_id=lease_authority.handoff_id,
+            session_id=task.session_id,
+            session_instance_id=task.session_instance_id,
+            session_run_epoch=session_run_epoch,
+            parked=wait,
+        ),
+        recover_expired=False,
     )
 
 

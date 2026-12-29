@@ -6,6 +6,7 @@ import asyncio
 import os
 import signal
 import sys
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -23,6 +24,8 @@ from cayu.external_agents import (
 )
 from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
 from cayu.tasks import Task, TaskCreate, TaskSchedulePolicy, run_task_worker
+from cayu.tasks import worker as task_worker
+from cayu.tasks._process_stop import process_stop
 
 SCHEMA = {"type": "string"}
 
@@ -71,6 +74,8 @@ with open("started", "a") as file:
     file.write(f"{os.getpid()}\\n")
 for line in sys.stdin:
     message = json.loads(line)
+    if os.path.exists("never-ready"):
+        continue
     if message["type"] == "control_request":
         send({"type": "control_response", "response": {
             "subtype": "success", "request_id": message["request_id"], "response": {}}})
@@ -109,7 +114,9 @@ def open_app(root: Path) -> CayuApp:
     )
 
 
-def adapter(root: Path, launcher: str = "local", **options: Any) -> ClaudeAgentAdapter:
+def adapter(
+    root: Path, launcher: str = "local", *, on_stop: bool = False, **options: Any
+) -> ClaudeAgentAdapter:
     def launch(_context: object) -> Any:
         if launcher == "linux":
             return linux_agent_launch(
@@ -118,12 +125,14 @@ def adapter(root: Path, launcher: str = "local", **options: Any) -> ClaudeAgentA
                 read_only_paths=[root / "cli", *_interpreter()],
                 writable_paths=[root / "work"],
                 keep_in=root / "keep",
+                keep_on_stop=on_stop,
             )
         token = root / "token"
         return local_agent_launch(
             cli=str(root / "cli"),
             cwd=root / "work",
             keep_in=root / "keep",
+            keep_on_stop=on_stop,
             environment={"API_TOKEN": token.read_text()} if token.exists() else None,
         )
 
@@ -174,10 +183,15 @@ async def run(
     cap: str,
     lease: int = 0,
     scheduled: bool = False,
+    stops: str = "",
 ) -> None:
     """Run the CLI, and kill this process right after the write (or in the call) named.
 
     With ``lease`` the run belongs to a task worker with a lease of that many seconds.
+    With ``stops`` this process is asked to stop there instead of killed, and its launcher has
+    ``keep_on_stop`` unless that is "ended". With "killed before parking" or "killed after
+    parking" it is killed around the write that gives the task up, and with "cancelled before parking" the
+    task is cancelled there.
     """
 
     app = open_app(root)
@@ -187,7 +201,7 @@ async def run(
         nonlocal seen
         seen += at == dies_at
         if at == dies_at and seen == count:
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(os.getpid(), signal.SIGTERM if stops else signal.SIGKILL)
 
     def dying(owner: Any, name: str) -> None:
         method = getattr(owner, name)
@@ -218,7 +232,7 @@ async def run(
         await run_external_agent(
             app,
             request(seconds, budget_limits=dollar_steps(cap), **owned),
-            adapter(root, launcher),
+            adapter(root, launcher, on_stop=stops not in {"", "ended"}),
             prompt="go",
             output_schema=SCHEMA,
             authorize=authorize,
@@ -241,11 +255,41 @@ async def run(
         "schedule_policy": TaskSchedulePolicy(),
     }
     await app.create_task(
-        TaskCreate(type="review", concurrency_key="checkout", **(schedule if scheduled else {}))
+        TaskCreate(
+            type="review",
+            concurrency_key="checkout",
+            restartable=bool(stops),
+            **(schedule if scheduled else {}),
+        )
     )
-    await run_task_worker(
-        app, app.task_store, handler, worker_id="first", lease_seconds=lease, max_tasks=1
-    )
+    if stops.endswith("parking"):
+        park = task_worker._settle_interrupted_task_handoff_once
+
+        async def parks(*arguments: Any, **options: Any) -> Any:
+            if stops == "cancelled before parking":
+                [task] = await app.task_store.list_tasks()
+                await app.task_store.request_claimed_task_cancellation(
+                    task.id, "first", claim_generation=task.claim_generation
+                )
+                return await park(*arguments, **options)
+            if stops == "killed after parking":
+                await park(*arguments, **options)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        setattr(task_worker, "_settle_interrupted_task_handoff_once", parks)  # noqa: B010
+    stop = asyncio.Event()
+    if stops:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    with process_stop(stop) if stops else nullcontext():
+        await run_task_worker(
+            app,
+            app.task_store,
+            handler,
+            worker_id="first",
+            lease_seconds=lease,
+            max_tasks=1,
+            stop=stop,
+        )
 
 
 async def serve(root: Path) -> None:
@@ -273,5 +317,6 @@ elif __name__ == "__main__":
             cap=sys.argv[6],
             lease=int(sys.argv[7]),
             scheduled=sys.argv[8] == "True",
+            stops=sys.argv[9],
         )
     )

@@ -75,6 +75,8 @@ class ExternalAgentContext:
     _inside_task_handler: Callable[[], AbstractContextManager[None]] = field(
         default_factory=_captured_task_cancellation, init=False, repr=False
     )
+    # Whether what ``check_budget`` raised ends the run by itself.
+    ends_run: Callable[[Exception], bool] | None = field(default=None, repr=False)
     # For a launcher with ``keep_in``; None when the run can't be kept.
     kept: KeptRun | None = field(default=None, repr=False)
 

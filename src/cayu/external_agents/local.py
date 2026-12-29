@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from cayu.external_agents._cleanup import close_external_guest
-from cayu.external_agents._kept import Keep
+from cayu.external_agents._kept import Keep, keep_for
 from cayu.external_agents.base import ExternalAgentLaunch
 from cayu.external_agents.environment import _guest_secret_values, _validated_environment
 from cayu.runners._process_groups import _group_alive
@@ -110,6 +110,7 @@ async def local_agent_launch(
     environment: Mapping[str, str] | None = None,
     close_timeout_s: float = 10.0,
     keep_in: str | os.PathLike[str] | None = None,
+    keep_on_stop: bool = False,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Run the vendor CLI on this host, as the current user. This is not a sandbox.
 
@@ -133,13 +134,18 @@ async def local_agent_launch(
     directory where a small keeper process holds the CLI and a log of the run, so
     ``rejoin_external_agent_run`` can go on with it. Claude Code only.
 
+    A task worker that is asked to stop still ends its run and the CLI. With ``keep_on_stop``
+    it leaves them to the next worker's ``continue_kept_runs``. The CLI must then survive the
+    stop of the service: systemd's default ``KillMode`` ends it, and so does the end of a
+    container.
+
     See ``cayu guide external-agents``.
     """
     if os.name != "posix" or not hasattr(os, "fork"):
         raise RuntimeError("local_agent_launch needs a POSIX host.")
     if not close_timeout_s > 0:
         raise ValueError("close_timeout_s must be positive.")
-    keep = None if keep_in is None else Keep(keep_in, close_timeout_s)
+    keep = keep_for(keep_in, close_timeout_s, keep_on_stop)
     async with _launch(cli, cwd, environment, close_timeout_s, keep) as launch:
         yield launch
 

@@ -13,6 +13,13 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from cayu._owner_cancellation import cancel_owned_task
+
+if TYPE_CHECKING:
+    from cayu.tasks.handoff import TaskParkedWait
 
 _PROCESS_STOP: ContextVar[asyncio.Event | None] = ContextVar("cayu_process_stop", default=None)
 
@@ -35,3 +42,54 @@ def process_stop_event() -> asyncio.Event | None:
 def process_stopping() -> bool:
     event = _PROCESS_STOP.get()
     return event is not None and event.is_set()
+
+
+@dataclass
+class HandlerCut:
+    """One handler call, and whether it is cancelled only because its worker's process ends.
+
+    Whoever calls the handler cancels it through this, so work that can outlive the process
+    needn't guess who stopped it. A cancellation from anywhere else, earlier or later, is a stop
+    like any other.
+    """
+
+    task_id: str
+    handler: asyncio.Task[Any] | None = None
+    # Set while a run in the handler can be left to the next process.
+    can_leave: asyncio.Event = field(default_factory=asyncio.Event)
+    # What such a run left the task to wait for, and the run epoch of its session.
+    left: tuple[TaskParkedWait, int] | None = None
+    _requests: int | None = None
+
+    @contextmanager
+    def bind(self) -> Iterator[None]:
+        """Tasks created inside see this as their handler's."""
+
+        token = _HANDLER_CUT.set(self)
+        try:
+            yield
+        finally:
+            _HANDLER_CUT.reset(token)
+
+    def cancel(self) -> bool:
+        """Cancel the handler as its owner, because the process ends."""
+
+        handler = self.handler
+        assert handler is not None
+        alone = handler.cancelling() == 0
+        cancelled = cancel_owned_task(handler)
+        if cancelled and alone:
+            self._requests = handler.cancelling()
+        return cancelled
+
+    @property
+    def only_the_process_ends(self) -> bool:
+        handler, requests = self.handler, self._requests
+        return handler is not None and requests is not None and handler.cancelling() == requests
+
+
+_HANDLER_CUT: ContextVar[HandlerCut | None] = ContextVar("cayu_handler_cut", default=None)
+
+
+def handler_cut() -> HandlerCut | None:
+    return _HANDLER_CUT.get()

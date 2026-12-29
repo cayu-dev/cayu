@@ -17,6 +17,8 @@ from cayu.external_agents._kept import RunClaim
 # Launcher options that a rejoin doesn't compare. The CLI runs already and is never started
 # again, so they change nothing. What `environment` protects is compared as `secrets`.
 _ONLY_FOR_THE_START = {"cli", "cwd", "environment", "close_timeout_s"}
+# What the process that has the run does when it is asked to stop. The next one has its own.
+_ONLY_FOR_THIS_PROCESS = {"keep_on_stop"}
 _ONLY_FOR_THE_SANDBOX = {"read_only_paths", "writable_paths", "allowed_tcp_ports"}
 
 
@@ -33,10 +35,12 @@ def test_every_option_is_compared_by_a_rejoin_or_known_not_to_matter() -> None:
     assert set(inspect.signature(local_agent_launch).parameters) == {
         "keep_in",
         *_ONLY_FOR_THE_START,
+        *_ONLY_FOR_THIS_PROCESS,
     }
     assert set(inspect.signature(linux_agent_launch).parameters) == {
         "keep_in",
         *_ONLY_FOR_THE_START,
+        *_ONLY_FOR_THIS_PROCESS,
         *_ONLY_FOR_THE_SANDBOX,
     }
 

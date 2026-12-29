@@ -17,10 +17,12 @@ from cayu.external_agents._kept import (
     discard_kept_run,
     ended,
     in_hand,
+    kept_run_wait,
     read_run,
 )
+from cayu.external_agents.base import ExternalAgentError
 from cayu.external_agents.environment import join_cleanup
-from cayu.external_agents.recovery import kept_run_wait, lease_left, recover_external_agent_run
+from cayu.external_agents.recovery import lease_left, recover_external_agent_run
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions._process_liveness import current_process_identity
 from cayu.sessions.records import Session, SessionStatus
@@ -31,7 +33,7 @@ from cayu.tasks import (
     TaskQuery,
 )
 from cayu.tasks._cancellation import _task_cancellation_requested
-from cayu.tasks._process_stop import process_stop_event
+from cayu.tasks._process_stop import HandlerCut, process_stop_event, process_stopping
 from cayu.tasks.handoff import interrupted_task_handoff_request
 from cayu.tasks.parked_continuation import (
     TERMINAL_TASK_STATUSES,
@@ -224,6 +226,8 @@ class _KeptWork:
             await self._take_from_its_worker(session, task)
             return True
         if self.tried:
+            if process_stopping():
+                raise _Stopping  # It was left to the next process.
             raise _Left("it wasn't rejoined")
         await self._rejoin(session, task)
         return True
@@ -296,6 +300,36 @@ class _KeptWork:
                 raise _Left("the task store says that its worker's lease hasn't expired") from None
             # Its worker, or a person, came first.
 
+    async def _handle(self, app: CayuApp, owned: Task, worker_id: str) -> TaskHandlerOutcome | None:
+        """Call the handler. If its process is asked to stop, it can leave the run once more."""
+
+        stop = process_stop_event()
+        if stop is None or not owned.restartable:
+            return await self.handler(app, owned, worker_id)
+        me = asyncio.current_task()
+        assert me is not None
+        cut = HandlerCut(owned.id, me)
+
+        async def watch() -> None:
+            # In either order: the stop can come while the run is still being taken over.
+            await stop.wait()
+            await cut.can_leave.wait()
+            cut.cancel()
+
+        watching = asyncio.create_task(watch())
+        try:
+            with cut.bind():
+                return await self.handler(app, owned, worker_id)
+        except asyncio.CancelledError:
+            if not cut.only_the_process_ends:
+                raise
+            me.uncancel()
+            if cut.left is None:
+                raise ExternalAgentError("The run ended as its worker's process stopped.") from None
+            return TaskHandlerOutcome.SESSION_INTERRUPTED
+        finally:
+            watching.cancel()
+
     async def _rejoin(self, session: Session, task: Task) -> None:
         from cayu.tasks.worker import _worker_should_stop
 
@@ -321,7 +355,7 @@ class _KeptWork:
         async def step(app: CayuApp, owned: Task, worker_id: str) -> TaskHandlerOutcome | None:
             try:
                 with in_hand(claim):
-                    outcome = await self.handler(app, owned, worker_id)
+                    outcome = await self._handle(app, owned, worker_id)
             except Exception as error:
                 if not await rejoins():
                     raise

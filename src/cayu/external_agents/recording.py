@@ -57,7 +57,15 @@ from cayu.external_agents._authority import (
     release_run,
 )
 from cayu.external_agents._cleanup import ExternalCleanupIncomplete, settle_external_cleanup
-from cayu.external_agents._kept import CliEnd, KeptRun, RunLog, RunRecord, stop_kept_run
+from cayu.external_agents._kept import (
+    CliEnd,
+    KeptRun,
+    RunLog,
+    RunRecord,
+    kept_run_wait,
+    read_run,
+    stop_kept_run,
+)
 from cayu.external_agents.base import (
     ExternalAgentAdapter,
     ExternalAgentBudgetExceeded,
@@ -84,6 +92,7 @@ from cayu.sessions.records import (
     SessionStatusConflict,
 )
 from cayu.sessions.requests import RunRequest, copy_run_request, run_request_with_task_invocation
+from cayu.tasks._cancellation import _task_cancellation_requested
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.handler_cancellation import (
     _enclosing_handler_cancelled_with_signal,
@@ -102,6 +111,11 @@ CLI_DEFAULT_MODEL = "cli-default"
 _TASK_STOPPED = "External session ended because its task was asked to stop."
 _ACCESS_REVOKED = "External session access was revoked."
 _AUTHORITY_ENDED = "External session execution authority ended."
+_CLI_LOST = (
+    "The CLI is gone, and nothing says how it ended. keep_in and keep_on_stop need a CLI that "
+    "survives its service: systemd's default KillMode ends it with the service, and so does the "
+    "end of a container."
+)
 
 
 class _Refused(Exception):
@@ -149,6 +163,10 @@ class ExternalAgentRecorder:
         # was spent is unknown, and ``check_budget`` admits no more work.
         self.refused: ExternalAgentError | None = None
         self.usage_refused = False
+        # While the run's own loop stores usage and checks the budget with it: an error of that
+        # ends the run. And the error a tool request met meanwhile, which ends it as well.
+        self._usage_decides = False
+        self._withheld: ExternalAgentError | None = None
         self._receipts: set[str] = set()  # What the gateway reported, not the SDK.
         self.pending_usage: dict[str, Event] = {}
         self.usage_lock = asyncio.Lock()
@@ -200,6 +218,17 @@ class ExternalAgentRecorder:
         """
 
         return self._usage_checked < self._usage_count
+
+    def ends_run(self, error: Exception) -> bool:
+        """Whether the run ends with what ``check_budget`` raised for a tool request.
+
+        The request must get no answer then: an error is one too, and the CLI goes on with it.
+        """
+
+        if not self._usage_decides or not isinstance(error, ExternalAgentError):
+            return False
+        self._withheld = self._withheld or error
+        return True
 
     def rejoin(self, kept: KeptRun) -> None:
         self.kept = kept
@@ -445,6 +474,8 @@ class ExternalAgentRecorder:
         """
 
         counted = self._usage_count
+        if check_after and observation.kind == "usage":
+            self._usage_decides = True
         try:
             await self._record(observation)
         except Exception as exc:
@@ -455,8 +486,12 @@ class ExternalAgentRecorder:
             with suppress(ValueError):
                 await self.miss(observation, reason)
             raise refused from None
-        if check_after and self._usage_count > counted:
-            await self.check_budget()
+        if check_after:
+            if self._usage_count > counted:
+                await self.check_budget()
+            if self._withheld is not None:
+                raise self._withheld
+            self._usage_decides = False
 
     def _refuse(self, kind: str, observation_id: str, reason: str) -> ExternalAgentError:
         refused = ExternalAgentError(
@@ -638,6 +673,9 @@ class RejoinedRun:
     record: RunRecord
     kept: KeptRun
     task: Task
+    # Whether its keeper was gone by then and hadn't written how the CLI ended. The log holds
+    # what the CLI said before that, which may be its whole answer.
+    lost: bool = False
     # What the log held when this process first looked, before it did anything to the CLI.
     found: RunLog | None = None
     # Whether the CLI's part was over by then, or its time was up: there is only a log to read.
@@ -649,7 +687,7 @@ class RejoinedRun:
         if self.found is None:
             late = self.record.deadline.expired
             found = self.record.log()
-            self.over, self.found = late or found.ended is not None, found
+            self.over, self.found = late or self.lost or found.ended is not None, found
 
     def look_again(self) -> None:
         if self.found is not None:
@@ -666,11 +704,18 @@ class RejoinedRun:
         return self.ended_before or (self.last is not None and self.last.ended is CliEnd.ITSELF)
 
     @property
+    def unexplained(self) -> bool:
+        """Whether a CLI that is stopped by now left neither an answer nor a word of its end."""
+
+        last = self.last or self.found
+        return last is not None and last.ended is None and not last.answered
+
+    @property
     def overran(self) -> bool:
         """Whether a CLI whose part was over had been stopped at the deadline, unanswered."""
 
         last = self.last or self.found
-        if not self.over or last is None or last.answered:
+        if self.lost or not self.over or last is None or last.answered:
             return False
         if self.ended_before:
             return last.ended is CliEnd.DEADLINE
@@ -927,13 +972,52 @@ async def _run_external_agent(
             and current.status is SessionStatus.RUNNING
         )
 
-    async def stop_rejoined(run: RejoinedRun) -> bool:
+    def process_ends() -> bool:
+        """Whether this run is one of a task worker, and only its process's end stops it."""
+
+        return (
+            run.process_ends
+            and run.handler is not None
+            and request.task_worker_id is not None
+            and run.handler.task_id == task_id
+            and not _enclosing_task_cancellation_requested()
+            and not request.execution_deadline.expired
+            and not (recorder is not None and (recorder.budget_exhausted or recorder.refused))
+        )
+
+    async def left_to_the_next_process() -> bool:
+        """Leave the run and its CLI as a crash would, if still nothing else stops them."""
+
+        if kept is None or not kept.leave():
+            return False
+        with suppress(Exception):
+            await release()
+        current, task = kept.session, None
+        # While the store can't be read, no other end could be stored either.
+        with suppress(Exception):
+            current = await app.session_store.load(session_id)
+        with suppress(Exception):
+            assert app.task_store is not None
+            task = await app.task_store.load_task(task_id)
+        if (
+            current is None
+            or current.instance_id != kept.session.instance_id
+            or current.run_epoch != kept.session.run_epoch
+            or current.status is not SessionStatus.RUNNING
+            # Asked for since the worker last looked.
+            or (task is not None and _task_cancellation_requested(task))
+            or not process_ends()
+        ):
+            return False
+        assert run.handler is not None
+        run.handler.left = kept_run_wait(current), current.run_epoch
+        return True
+
+    async def stop_left_or_rejoined(record: RunRecord, epoch: int) -> bool:
         """Stop the CLI, which runs whether the adapter came to own it or not."""
 
         try:
-            await despite_a_closing_loop(
-                lambda: stop_kept_run(run.record, run.kept.session.run_epoch)
-            )
+            await despite_a_closing_loop(lambda: stop_kept_run(record, epoch))
         except Exception:
             return False
         return True
@@ -953,6 +1037,7 @@ async def _run_external_agent(
             lambda value: recorded.redactor.redact_json(value) != value,
             recorded.record_model_usage,
             recorded.claim_model_usage,
+            ends_run=recorded.ends_run,
             kept=kept,
         )
 
@@ -1095,8 +1180,12 @@ async def _run_external_agent(
                     worker_id=request.task_worker_id,
                     lease_expires_at=request.task_lease_expires_at,
                 )
+            kept.process_ends = process_ends
             assert attached is not None
             await app._session_control.execution_presence.ensure(session, task_id=attached.id)
+            # Not before this process is known as the session's owner, or that is only half done.
+            if run.handler is not None and rejoined is not None and kept.keeps_on_stop:
+                run.handler.can_leave.set()
             if rejoined is None:
                 await recorder.emit(EventType.SESSION_STARTED, {"external_agent": adapter.name})
                 await recorder.emit(EventType.TASK_STARTED, {"task_id": attached.id})
@@ -1197,12 +1286,24 @@ async def _run_external_agent(
                 f"The run couldn't be rejoined ({type(failure).__name__}). Its CLI and log were "
                 "left alone: try again, or settle it with recover_external_agent_run."
             ) from None
+        if await left_to_the_next_process():
+            _LOGGER.info(
+                "A kept run is left to the next worker, as this one's process ends: session_id=%s",
+                session_id,
+            )
+            raise asyncio.CancelledError from None
         cli_stopped = True
+        if rejoined is None and kept is not None and kept.left:
+            # The adapter left the CLI alone, and something else ends the run after all.
+            record = read_run(kept.directories[0].parent, kept.session)
+            cli_stopped = await stop_left_or_rejoined(record, kept.session.run_epoch)
         if rejoined is not None:
             with suppress(Exception):
                 rejoined.look()
             if not isinstance(failure, ExternalCleanupIncomplete):
-                cli_stopped = await stop_rejoined(rejoined)
+                cli_stopped = await stop_left_or_rejoined(
+                    rejoined.record, rejoined.kept.session.run_epoch
+                )
             with suppress(Exception):
                 rejoined.look_again()
         if isinstance(failure, ExternalCleanupIncomplete) and authority is not None:
@@ -1230,6 +1331,15 @@ async def _run_external_agent(
         )
         if recorder is not None and recorder.budget_exhausted and not stopped:
             failure = ExternalAgentBudgetExceeded("External agent budget cannot admit more work.")
+        cli_lost = (
+            rejoined is not None
+            and rejoined.unexplained
+            and cli_stopped
+            and not (stopped or task_stopped or expired())
+            and not (recorder is not None and (recorder.budget_exhausted or recorder.refused))
+        )
+        if cli_lost:
+            failure = ExternalAgentError(_CLI_LOST)
 
         async def settle(exc: BaseException = failure) -> None:
             nonlocal operator_interrupted
@@ -1247,6 +1357,8 @@ async def _run_external_agent(
             codes = exc.codes if isinstance(exc, ExternalAgentError) and not overran else {}
             if codes:
                 error["codes"] = codes
+            if cli_lost:
+                error["message"] = _CLI_LOST
             if task_stopped and _enclosing_task_cancelled():
                 error["reason"] = INTERRUPTION_REASON_TASK_CANCELLED
             current = await app.session_store.load(session_id)
@@ -1404,6 +1516,8 @@ async def _run_external_agent(
             raise failure from None
         raise ExternalAgentError(f"External harness failed ({type(failure).__name__}).") from None
     finally:
+        if run.handler is not None:
+            run.handler.can_leave.clear()
         try:
             await join_cleanup(release())
         finally:
@@ -1423,4 +1537,7 @@ async def _run_external_agent(
                         type(exc).__name__,
                     )
                 finally:
-                    kept.release()
+                    # The claim of a run that is left ends with this process: only then may
+                    # the next one have the run.
+                    if run.handler is None or run.handler.left is None:
+                        kept.release()

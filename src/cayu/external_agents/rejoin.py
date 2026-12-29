@@ -59,9 +59,10 @@ async def rejoin_external_agent_run(
     passes the worker ID and lease it was given, as for ``run_external_agent``.
 
     Raises ``ValueError``, leaving the CLI and its log alone, while another process has the
-    run, when it was started with other settings or secrets, when its keeper is gone, and when
-    this process couldn't connect to the CLI. ``recover_external_agent_run`` is the way out for
-    a run that can't be rejoined.
+    run, when it was started with other settings or secrets, and when this process couldn't
+    connect to the CLI. ``recover_external_agent_run`` is the way out for a run that can't be
+    rejoined. When the CLI and its keeper are gone, what the log holds is recorded: a run that
+    had its answer completes, and any other fails.
     See ``cayu guide external-agents``.
     """
     if not isinstance(adapter, ClaudeAgentAdapter):
@@ -120,9 +121,7 @@ async def _take_over(
     if prompt is None:
         raise ValueError("The CLI was never given its prompt.")
     found = await ask_keeper(record.directory, "find", session.run_epoch)
-    if found == _keeper.LOST:
-        raise ValueError("The run's keeper is gone and didn't record how the CLI ended.")
-    if found != 0:
+    if found not in {0, _keeper.LOST}:
         raise ValueError(
             "The run's directory can't be used: it must belong to this user, allow nobody "
             "else in, and be written by this version of Cayu."
@@ -159,6 +158,7 @@ async def _take_over(
             directories=list(record.directories),
         ),
         task,
+        lost=found == _keeper.LOST,
     )
     request = RunRequest(
         agent_name=taken.agent_name,

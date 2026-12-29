@@ -18,6 +18,7 @@ from cayu.external_agents._kept import (
     RunRecord,
     claimed,
     discard_kept_run,
+    kept_run_wait,
     read_run,
     stop_kept_run,
 )
@@ -27,7 +28,7 @@ from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.invocation import session_invocation_from_task
 from cayu.sessions.records import Session, SessionStatus
-from cayu.tasks import Task, TaskInterruptedHandoffConflict, TaskParkedWait, TaskQuery, TaskStatus
+from cayu.tasks import Task, TaskInterruptedHandoffConflict, TaskQuery, TaskStatus
 from cayu.tasks._cancellation import _task_cancellation_requested
 from cayu.tasks.abandoned import _declaring_worker_actor
 from cayu.tasks.handoff import interrupted_task_handoff_request
@@ -35,12 +36,6 @@ from cayu.tasks.scheduling import TaskScheduleCancelRequest
 from cayu.tasks.store import TaskStore
 
 _SETTLED_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
-
-
-def kept_run_wait(session: Session) -> TaskParkedWait:
-    """What the task of a kept run waits on while no worker has it."""
-
-    return TaskParkedWait(kind="kept_run", wait_id=session.instance_id)
 
 
 async def lease_left(task_store: TaskStore, task: Task) -> float:

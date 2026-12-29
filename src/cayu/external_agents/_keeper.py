@@ -490,7 +490,7 @@ class _StandIn:
             with self.known:
                 self.known.wait_for(lambda: len(self.prompts) <= self.unreplayed)
 
-    def speak(self):
+    def speak(self, *, reads=False):
         output = sys.stdout.buffer
         connection = self.connection
         partial = b""
@@ -512,6 +512,10 @@ class _StandIn:
                         output.write(partial)
                         output.flush()
                         return KILLED if body == DEADLINE else int(body)
+                if reads:
+                    # All there is. The CLI goes on, so this is no failure to tell the SDK of.
+                    self.await_prompts()
+                    return 0
                 if connection is None:
                     return LOST
                 try:
@@ -554,10 +558,10 @@ def stand_in(run, epoch):
     return _speak(connection, epoch)
 
 
-def _speak(connection, epoch):
+def _speak(connection, epoch, *, reads=False):
     client = _StandIn(connection, epoch)
     threading.Thread(target=client.listen, daemon=True).start()
-    return client.speak()
+    return client.speak(reads=reads)
 
 
 def stop(run, epoch):
@@ -622,12 +626,15 @@ def main():
         return stop(run, int(epoch))
     if command == "find":
         with open("log", "rb") as log:
-            return 0 if ending(log) or connect(run["nonce"].encode()) else LOST
+            if ending(log) or connect(run["nonce"].encode()):
+                return 0
+            # It may have ended in between: a keeper writes how before it is gone.
+            return 0 if ending(log) else LOST
     if run["protocol"] != PROTOCOL:
         raise UnreadableRun("Only a run of Claude Code can be kept.")
     if command == "read":
         # Only what the log holds now. The keeper and the CLI don't hear of it.
-        code = _speak(None, int(epoch))
+        code = _speak(None, int(epoch), reads=True)
         os.close(os.open(was_read(epoch), os.O_WRONLY | os.O_CREAT, 0o600))
         return code
     if command == "start":

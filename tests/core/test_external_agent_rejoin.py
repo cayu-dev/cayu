@@ -70,10 +70,11 @@ class _Kept:
         cap: str = "",
         lease: int = 0,
         scheduled: bool = False,
+        stops: str = "",
     ) -> subprocess.Popen[bytes]:
         module = "tests.core.external_agent_rejoin_support"
         arguments = [str(self.root), launcher, dies_at, str(count), str(seconds), cap, str(lease)]
-        arguments.append(str(scheduled))
+        arguments += [str(scheduled), stops]
         return subprocess.Popen(
             [sys.executable, "-m", module, *arguments], cwd=_REPOSITORY, stdin=subprocess.DEVNULL
         )
@@ -101,7 +102,8 @@ class _Kept:
         return file.read_text().split() if file.exists() else []
 
     def steps_in_log(self, session_id: str) -> int:
-        log = (self.root / "keep" / session_id / "log").read_bytes()
+        file = self.root / "keep" / session_id / "log"
+        log = file.read_bytes() if file.exists() else b""
         return sum(b'"uuid": "e%dmessage_delta"' % step in log for step in range(1, 9))
 
     def cli_runs(self) -> bool:
@@ -566,6 +568,78 @@ def test_a_waiting_request_is_not_answered_once_paid_usage_was_refused(
     asyncio.run(scenario())
 
 
+async def _paid_steps(app: Any, session_id: str) -> int:
+    events = await app.session_store.load_events(session_id)
+    return sum(bool(event.payload.get("usage", {}).get("output_tokens")) for event in events)
+
+
+@pytest.mark.parametrize("why", ["the store is away", "the budget is used up"])
+def test_a_request_that_waited_for_the_check_that_ends_the_run_gets_no_answer(
+    kept: _Kept, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """An error is an answer too: the CLI goes on with it, and pays for its next step."""
+
+    (kept.root / "work" / "asks-often").touch()
+    away = why == "the store is away"
+    cap = "" if away else "2.5"
+    session_id = kept.crash("waiting", 1, cap=cap)
+
+    async def scenario() -> None:
+        app = support.open_app(kept.root)
+        emit, asked = app.emit_event, []
+        check, writes, waits = ExternalAgentRecorder.check_budget, asyncio.Event(), asyncio.Event()
+        run: list[Any] = []  # The run checks by itself before it lets anything ask.
+        requests, steps = 0, await _paid_steps(app, session_id)
+
+        async def authorize(_name: str, arguments: dict[str, Any], _call: str) -> bool:
+            asked.append(arguments["n"])
+            return True
+
+        async def checks(recorder: ExternalAgentRecorder) -> None:
+            nonlocal requests
+            run.append(asyncio.current_task())
+            requests += run[-1] is not run[0]
+            if run[-1] is not run[0] and requests == 3:
+                await writes.wait()
+                assert recorder.usage_lock.locked()
+                waits.set()
+            await check(recorder)
+
+        async def last_step(event: Any) -> Any:
+            nonlocal steps
+            paid = event.type == EventType.MODEL_COMPLETED and "usage_outcome" not in event.payload
+            steps += paid
+            if not paid or steps < 3:
+                return await emit(event)
+            writes.set()
+            # The CLI's next request is there, and waits for this write.
+            await waits.wait()
+            if away:
+                raise OSError("The store is away.")
+            return await emit(event)
+
+        monkeypatch.setattr(ExternalAgentRecorder, "check_budget", checks)
+        monkeypatch.setattr(app, "emit_event", last_step)
+        # Well before the run's own deadline: nothing waits for the answer.
+        ends_as = "cleanup failed" if away else "budget cannot admit"
+        with pytest.raises(ExternalAgentError, match=ends_as):
+            await asyncio.wait_for(kept.rejoin(session_id, app=app, authorize=authorize), 120)
+        assert waits.is_set()
+        assert asked == [1, 2]
+        assert kept.lines("answers") == ["ask1", "ask2"]
+        assert not kept.cli_runs() and kept.steps_in_log(session_id) == (3 if away else 0)
+        monkeypatch.undo()
+        if away:
+            with pytest.raises(ExternalAgentError):
+                await kept.rejoin(session_id, app=app)
+        assert await _paid_steps(app, session_id) == 3
+        assert (await kept.record(session_id))[0].status is SessionStatus.FAILED
+        assert kept.directories() == []
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("comes_back", ["the next process", "the same process"])
 def test_usage_that_could_not_be_stored_is_counted_by_whoever_comes_back(
     kept: _Kept,
@@ -576,10 +650,6 @@ def test_usage_that_could_not_be_stored_is_counted_by_whoever_comes_back(
     (kept.root / "work" / "asks-often").touch()
     session_id = kept.crash("model.completed", 1)
     failures: list[str] = []
-
-    async def steps(app: Any) -> int:
-        events = await app.session_store.load_events(session_id)
-        return sum(bool(event.payload.get("usage", {}).get("output_tokens")) for event in events)
 
     async def outage() -> tuple[int, int]:
         app = support.open_app(kept.root)
@@ -611,7 +681,7 @@ def test_usage_that_could_not_be_stored_is_counted_by_whoever_comes_back(
         assert kept.session_id() == session_id
         # The CLI asks beside its output, so more than one request can have been answered before
         # the write failed. Each buys one step, and nothing does after that.
-        counted, taken = await steps(app), kept.steps_in_log(session_id)
+        counted, taken = await _paid_steps(app, session_id), kept.steps_in_log(session_id)
         assert failures and counted < taken <= max(asked) + 1
         away = False
         if comes_back == "the same process":
@@ -626,7 +696,7 @@ def test_usage_that_could_not_be_stored_is_counted_by_whoever_comes_back(
             (SessionStatus.FAILED, TaskStatus.FAILED),
             (SessionStatus.COMPLETED, TaskStatus.COMPLETED),
         )
-        assert await steps(support.open_app(kept.root)) == taken
+        assert await _paid_steps(support.open_app(kept.root), session_id) == taken
         assert kept.directories() == []
 
     _, taken = asyncio.run(outage())
@@ -764,16 +834,22 @@ def test_nothing_the_run_started_holds_its_claim(kept: _Kept) -> None:
         controller.wait()
 
 
-def test_a_run_without_its_keeper_is_refused_and_can_be_recovered(kept: _Kept) -> None:
+@pytest.mark.parametrize("by", ["a rejoin", "a recovery"])
+def test_a_run_without_its_keeper_is_ended(kept: _Kept, by: str) -> None:
     session_id = kept.crash("waiting", 1)
     guard = _parent(int(kept.lines("started")[0]))
     os.kill(_parent(guard), signal.SIGKILL)
     _eventually(lambda: not kept.cli_runs())
 
     async def scenario() -> None:
-        with pytest.raises(ValueError, match="keeper is gone"):
-            await kept.rejoin(session_id)
-        assert (await kept.recover(session_id)).status is SessionStatus.INTERRUPTED
+        if by == "a recovery":
+            assert (await kept.recover(session_id)).status is SessionStatus.INTERRUPTED
+        else:
+            with pytest.raises(ExternalAgentError, match="The CLI is gone"):
+                await kept.rejoin(session_id)
+            session, task, _ = await kept.record(session_id)
+            assert (session.status, task.status) == (SessionStatus.FAILED, TaskStatus.FAILED)
+            assert await _paid_steps(support.open_app(kept.root), session_id) == 1
         assert kept.directories() == []
 
     asyncio.run(scenario())

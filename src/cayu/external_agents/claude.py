@@ -210,6 +210,17 @@ class ClaudeAgentAdapter:
                 if previous[:2] != (name, arguments):
                     return False
                 return previous[2]
+            try:
+                allowed = await decide(name, arguments, call_id)
+            except Exception as error:
+                if context.ends_run is not None and context.ends_run(error):
+                    # The SDK would send the error as the answer, and the CLI goes on with one.
+                    raise asyncio.CancelledError from None
+                raise
+            decisions[call_id] = name, dict(arguments), allowed
+            return allowed
+
+        async def decide(name: str, arguments: dict[str, Any], call_id: str) -> bool:
             if name == "StructuredOutput" and context.output_schema is not None:
                 # The SDK injects this result carrier independently of the
                 # caller's executable tool allowlist. Its payload still crosses
@@ -227,8 +238,13 @@ class ClaudeAgentAdapter:
                     arguments
                 )
             else:
-                allowed = await context.allow_tool(name, arguments, call_id)
-            decisions[call_id] = name, dict(arguments), allowed
+                try:
+                    allowed = await context.allow_tool(name, arguments, call_id)
+                finally:
+                    if kept is not None and kept.keeps_on_stop and kept.process_ends():
+                        # The next process asks again. What the callback made of the
+                        # cancellation isn't an answer.
+                        raise asyncio.CancelledError
             return allowed
 
         async def pre_tool(data, tool_use_id, hook_context):

@@ -30,6 +30,7 @@ from cayu.sessions._process_liveness import (
 )
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
+from cayu.tasks.handoff import TaskParkedWait
 from cayu.vaults.redaction import SecretRedactor
 
 _KEEPER = Path(__file__).with_name("_keeper.py")
@@ -223,6 +224,31 @@ class KeptRun:
     reading: bool = False
     # What to delete once the run is settled. Empty for a run that isn't kept.
     directories: list[Path] = field(default_factory=list)
+    # The launch this run was started with here, if it was.
+    started_by: Keep | None = None
+    # Whether nothing ends the run here but the end of its worker's process.
+    process_ends: Callable[[], bool] = lambda: False
+    # Whether the CLI is left to the next process. Decided once, before anything stops it.
+    left: bool | None = None
+
+    @property
+    def keeps_on_stop(self) -> bool:
+        keep = self.joins or self.started_by
+        return keep is not None and keep.on_stop
+
+    def leave(self) -> bool:
+        """Whether the CLI goes on without this process. The first call decides it."""
+
+        if self.left is None:
+            keep = self.joins or self.started_by
+            self.left = (
+                keep is not None
+                and keep.on_stop
+                and self.process_ends()
+                # Nobody can go on with a CLI that doesn't have its prompt yet.
+                and _was_prompted(keep.root / self.session.id)
+            )
+        return self.left
 
     @asynccontextmanager
     async def rejoin(self) -> AsyncIterator[ExternalAgentLaunch]:
@@ -396,6 +422,12 @@ async def ask_keeper(
         raise
 
 
+def kept_run_wait(session: Session) -> TaskParkedWait:
+    """What the task of a kept run waits on while no worker has it."""
+
+    return TaskParkedWait(kind="kept_run", wait_id=session.instance_id)
+
+
 _ENDED = frozenset({SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.INTERRUPTED})
 # What a launcher waits by default for its CLI to end, for a caller that has no launcher.
 STOP_TIMEOUT_S = 10.0
@@ -411,6 +443,19 @@ async def stop_kept_run(
 async def discard_kept_run(store: SessionStore, session: Session, record: RunRecord) -> None:
     await stop_kept_run(record, session.run_epoch)
     await _delete_after_the_end(store, session, record.directories)
+
+
+def _was_prompted(directory: Path) -> bool:
+    from cayu.external_agents import _keeper
+
+    try:
+        with (directory / "log").open("rb") as log:
+            return any(
+                kind == _keeper.SAID and json.loads(body).get("type") == "user"
+                for kind, body in _keeper.frames(log)
+            )
+    except FileNotFoundError:
+        return False
 
 
 async def _delete_after_the_end(
@@ -441,7 +486,10 @@ async def _delete(directories: Sequence[Path]) -> None:
 class Keep:
     """One launch with ``keep_in``."""
 
-    def __init__(self, keep_in: str | os.PathLike[str], close_timeout_s: float) -> None:
+    def __init__(
+        self, keep_in: str | os.PathLike[str], close_timeout_s: float, on_stop: bool = False
+    ) -> None:
+        self.on_stop = on_stop
         keep_in = Path(keep_in)
         keep_in.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root = keep_in.resolve(strict=True)
@@ -485,6 +533,7 @@ class Keep:
         directory = self.root / session.id
         directory.mkdir(mode=0o700)
         kept.directories = [directory, *([] if self.state is None else [self.state])]
+        kept.started_by = self
         kept.claim = RunClaim(directory)
         kept.claim.require_exclusive()
         nonce = token_hex(32)
@@ -532,6 +581,8 @@ class Keep:
     async def close(self) -> None:
         if self.started is None or not self.started.exists():
             return
+        if self.kept is not None and self.kept.leave():
+            return  # The program that spoke for the CLI has ended, and the keeper has the CLI.
         from cayu.external_agents import _keeper
 
         ended = await ask_keeper(self.started, "stop", self.epoch, self.close_timeout_s)
@@ -541,3 +592,13 @@ class Keep:
             self.kept.directories.clear()
         elif ended != 0:
             raise RuntimeError("The kept CLI was not confirmed stopped.")
+
+
+def keep_for(
+    keep_in: str | os.PathLike[str] | None, close_timeout_s: float, on_stop: bool
+) -> Keep | None:
+    if keep_in is None:
+        if on_stop:
+            raise ValueError("keep_on_stop needs keep_in.")
+        return None
+    return Keep(keep_in, close_timeout_s, on_stop)

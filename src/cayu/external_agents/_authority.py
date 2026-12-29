@@ -12,6 +12,7 @@ from cayu._task_wait import await_shielded_task_outcome
 from cayu.budgets.base import BudgetLimit
 from cayu.deadlines import deadline_owned_through
 from cayu.external_agents.base import ExternalAgentContext, ExternalAgentError
+from cayu.tasks._process_stop import HandlerCut, handler_cut
 
 _T = TypeVar("_T")
 
@@ -36,8 +37,21 @@ class RunTask:
     #: The first stop that the run sent itself or its operator sent, by its message.
     own_stop: str | None = None
     caller_cancelled: bool = False
+    #: The task worker's handler this run was called in directly, if it was.
+    handler: HandlerCut | None = None
     #: The run writes down how it ended. A stop is noted, and no longer interrupts it.
     ending: bool = False
+
+    @property
+    def process_ends(self) -> bool:
+        """Whether nothing stopped the run but the end of its worker's process, by its word."""
+
+        return (
+            self.caller_cancelled
+            and self.own_stop is None
+            and self.handler is not None
+            and self.handler.only_the_process_ends
+        )
 
     async def whole(self, work: Awaitable[_T]) -> _T:
         """Do all of ``work``. A stop that comes meanwhile waits for ``heed``."""
@@ -89,6 +103,9 @@ async def in_a_task_of_its_own(operation: Callable[[RunTask], Coroutine[Any, Any
 
     run = RunTask()
     caller = asyncio.current_task()
+    cut = handler_cut()
+    if cut is not None and cut.handler is caller:
+        run.handler = cut
     task = asyncio.create_task(owned(run))
     _own_tasks[task] = run
     cancellation: asyncio.CancelledError | None = None

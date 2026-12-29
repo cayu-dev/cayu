@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from cayu.external_agents._kept import Keep
+from cayu.external_agents._kept import keep_for
 from cayu.external_agents.base import ExternalAgentError, ExternalAgentLaunch
 from cayu.external_agents.environment import _guest_secret_values, _validated_environment
 from cayu.external_agents.local import _launch
@@ -42,6 +42,7 @@ async def linux_agent_launch(
     environment: Mapping[str, str] | None = None,
     close_timeout_s: float = 10.0,
     keep_in: str | os.PathLike[str] | None = None,
+    keep_on_stop: bool = False,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Confine a CLI without Docker, root privileges or user namespaces.
 
@@ -65,8 +66,8 @@ async def linux_agent_launch(
     deadline is imposed by the launcher; the run owns those policies. Missing
     confinement support fails before yielding a launcher, with no local fallback.
 
-    ``keep_in`` works as in ``local_agent_launch``. The CLI's HOME is there too, and no
-    grant may include that directory.
+    ``keep_in`` and ``keep_on_stop`` work as in ``local_agent_launch``. The CLI's HOME is in
+    ``keep_in`` too, and no grant may include that directory.
     """
     if sys.platform != "linux":
         raise RuntimeError("linux_agent_launch requires Linux with Landlock ABI 6.")
@@ -89,7 +90,7 @@ async def linux_agent_launch(
     )
     if not close_timeout_s > 0:
         raise ValueError("close_timeout_s must be positive.")
-    keep = None if keep_in is None else Keep(keep_in, close_timeout_s)
+    keep = keep_for(keep_in, close_timeout_s, keep_on_stop)
     if keep is not None and any(
         keep.root.is_relative_to(grant) for grant in [*writable, *_paths(read_only_paths)]
     ):

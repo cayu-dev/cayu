@@ -640,8 +640,9 @@ What time away means:
   the run ends, and a run that ended for another reason keeps that reason.
 
 `rejoin_external_agent_run` also raises `ValueError` and changes nothing when the store still
-shows the old owner alive, which can take a moment after it died, when the CLI never got its
-prompt, or when the keeper is gone. When the
+shows the old owner alive, which can take a moment after it died, or when the CLI never got its
+prompt. If the keeper was killed with the CLI, for example by a service manager, the rejoin still
+records what the log holds: a run that had its answer completes, and any other fails. When the
 run can't go on, or is over and its files are still there, settle it with
 `recover_external_agent_run(app, session_id, keep_in=KEEP_IN, evidence_id=...)`. It stops the
 CLI, records the interruption with unknown usage, and deletes the run's files. If the process
@@ -733,8 +734,33 @@ asks for a tool. No other worker gets the task meanwhile, also none without thes
   This also settles a task whose cancellation was still pending, once its worker's lease expired.
 - **A worker that is asked to stop** still ends its run and its CLI, as without `keep_in`, or
   finishes them first. Only a worker that is killed or crashes leaves its CLI running.
+  [`keep_on_stop`](#leave-the-cli-running-when-the-worker-stops) changes that.
 - **Without Linux** a process can't be waited for. A run that is still held at the start is left,
   and named in the log.
+
+##### Leave the CLI running when the worker stops
+
+A deploy or a restart asks the worker to stop, which ends a kept run like any other. To have the
+next worker go on with it, start the CLI with
+`local_agent_launch(..., keep_in=KEEP_IN, keep_on_stop=True)`, or `linux_agent_launch` with the
+same two options, and create the task with `TaskCreate(restartable=True)`. The worker then leaves
+the CLI alone, gives the task up at once, and the next worker's `continue_kept_runs` goes on with
+the run without waiting for a lease.
+
+- **The CLI must survive the stop of the service.** If the service manager ends it too, the next
+  worker records what the CLI did until then. Unless it had finished its answer, the task fails
+  with an error that says so and names this option. It isn't run again by itself, because the
+  CLI may already have changed something. Read the paragraph on service managers below before you
+  turn the option on.
+- **Only the end of the process leaves a run.** A run that is cancelled, that passes its deadline or
+  its budget, or whose session is interrupted ends with its CLI, also while the worker stops.
+- **A run whose CLI has no prompt yet** ends, and its task goes back to the queue.
+- **Without `restartable=True`** the worker goes on with the run until its grace time is over. A
+  process that is killed then leaves the CLI as a crash does.
+- **Call `run_external_agent` in the handler itself**, not in a task that the handler creates. From
+  such a task the run ends as without the option.
+- The option works for workers that `cayu worker` runs. A process of your own that only sets
+  `stop` ends its runs as before.
 
 Before you go back to a version of Cayu without `continue_kept_runs`, finish, recover or cancel
 the kept runs of your workers: an older version can't read their tasks' handoffs.
@@ -745,7 +771,7 @@ the same to every process but the main one. Only `KillMode=process` leaves the k
 systemd advises against that setting, since it applies to everything else the service started. A
 container that is stopped ends the keeper as well. And a shutdown that cancels the run still
 stops the CLI, as without `keep_in`: only a process that ends without cancelling leaves it
-running.
+running, or a worker's stop with `keep_on_stop`.
 
 **The log holds the prompt, the tool output and anything secret in them**, unredacted, in a
 directory only your user can read. The files are deleted when the run is settled: by
