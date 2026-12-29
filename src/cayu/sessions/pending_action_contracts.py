@@ -286,6 +286,15 @@ class PendingActionDecision(BaseModel):
     decided_by: str | None = None
     decided_at: datetime | None = None
 
+    @field_validator("decided_at")
+    @classmethod
+    def validate_decided_at(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("decided_at must be timezone-aware.")
+        return value.astimezone(UTC)
+
 
 class PendingApprovalCall(BaseModel):
     """One of the calls a decision on an approval or a question settles, as people see it."""

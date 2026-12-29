@@ -35,38 +35,143 @@ POSTGRES_DECIDED_APPROVALS_SQL = f"""
     JOIN cayu_sessions ON cayu_sessions.id = cayu_checkpoints.session_id
     WHERE pending_action_flags <> 0 AND (pending_action_flags & {DECIDED_APPROVAL_FLAG}) <> 0
 """
+_IDENTITY_FIELDS = (
+    "approval_id",
+    "tool_call_id",
+    "tool_round_id",
+    "model_step_id",
+    "model_attempt_id",
+)
 _ACTOR = f"{pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY}.request.resolved_by"
 _ACTOR_PATH = f"{_ACTOR}.subject".replace(".", ",")
 #: The key under which a pending-action read finds what ``stored_decision`` returns.
 STORED_DECISION_KEY = "stored_decision"
+_SQLITE_IDENTITY_MATCH_SQL = " AND ".join(
+    f"json_type(cayu_checkpoints.state_json, '$.{_INTENT}.{field}') = 'text'"
+    f" AND json_type(cayu_checkpoints.state_json, '$.{_APPROVAL}.{field}') = 'text'"
+    f" AND json_extract(cayu_checkpoints.state_json, '$.{_INTENT}.{field}')"
+    f" = json_extract(cayu_checkpoints.state_json, '$.{_APPROVAL}.{field}')"
+    for field in _IDENTITY_FIELDS
+)
+_SQLITE_OPTIONAL_TEXT_SQL = (
+    "(json_type(cayu_checkpoints.state_json, '{path}') IS NULL"
+    " OR json_type(cayu_checkpoints.state_json, '{path}') IN ('null', 'text'))"
+)
 SQLITE_STORED_DECISION_SQL = f"""json(
-    CASE WHEN json_type(cayu_checkpoints.state_json, '$.{_INTENT}') = 'object' THEN json_object(
-        'decision', json_extract(cayu_checkpoints.state_json, '$.{_INTENT}.decision'),
-        'decided_at', json_extract(cayu_checkpoints.state_json, '$.{_INTENT}.pause_resolved_at'),
-        'decided_by', json_extract(cayu_checkpoints.state_json, '$.{_ACTOR}.subject')
-    ) END
+    CASE
+        WHEN json_type(cayu_checkpoints.state_json, '$.{_INTENT}') IS NULL
+          OR json_type(cayu_checkpoints.state_json, '$.{_INTENT}') = 'null'
+        THEN NULL
+        WHEN json_type(cayu_checkpoints.state_json, '$.{_INTENT}') = 'object'
+          AND json_type(cayu_checkpoints.state_json, '$.{_APPROVAL}') = 'object'
+          AND {_SQLITE_IDENTITY_MATCH_SQL}
+          AND json_type(cayu_checkpoints.state_json, '$.{_INTENT}.decision') = 'text'
+          AND {_SQLITE_OPTIONAL_TEXT_SQL.format(path=f"$.{_INTENT}.pause_resolved_at")}
+          AND {_SQLITE_OPTIONAL_TEXT_SQL.format(path=f"$.{_ACTOR}.subject")}
+        THEN json_object(
+            'decision', json_extract(cayu_checkpoints.state_json, '$.{_INTENT}.decision'),
+            'decided_at', json_extract(cayu_checkpoints.state_json, '$.{_INTENT}.pause_resolved_at'),
+            'decided_by', json_extract(cayu_checkpoints.state_json, '$.{_ACTOR}.subject')
+        )
+        ELSE json_object('decision', NULL)
+    END
 )"""
+_POSTGRES_IDENTITY_MATCH_SQL = " AND ".join(
+    f"jsonb_typeof(cayu_checkpoints.state #> '{{{_INTENT},{field}}}') = 'string'"
+    f" AND jsonb_typeof(cayu_checkpoints.state #> '{{{_APPROVAL},{field}}}') = 'string'"
+    f" AND (cayu_checkpoints.state #>> '{{{_INTENT},{field}}}')"
+    f" = (cayu_checkpoints.state #>> '{{{_APPROVAL},{field}}}')"
+    for field in _IDENTITY_FIELDS
+)
+_POSTGRES_OPTIONAL_STRING_SQL = (
+    "(jsonb_typeof(cayu_checkpoints.state #> '{{{path}}}') IS NULL"
+    " OR jsonb_typeof(cayu_checkpoints.state #> '{{{path}}}') IN ('null', 'string'))"
+)
 POSTGRES_STORED_DECISION_SQL = f"""
-    CASE WHEN cayu_checkpoints.state ? '{_INTENT}' THEN jsonb_build_object(
-        'decision', cayu_checkpoints.state #> '{{{_INTENT},decision}}',
-        'decided_at', cayu_checkpoints.state #> '{{{_INTENT},pause_resolved_at}}',
-        'decided_by', cayu_checkpoints.state #> '{{{_ACTOR_PATH}}}'
-    ) END
+    CASE
+        WHEN jsonb_typeof(cayu_checkpoints.state -> '{_INTENT}') IS NULL
+          OR jsonb_typeof(cayu_checkpoints.state -> '{_INTENT}') = 'null'
+        THEN NULL
+        WHEN jsonb_typeof(cayu_checkpoints.state -> '{_INTENT}') = 'object'
+          AND jsonb_typeof(cayu_checkpoints.state -> '{_APPROVAL}') = 'object'
+          AND {_POSTGRES_IDENTITY_MATCH_SQL}
+          AND jsonb_typeof(cayu_checkpoints.state #> '{{{_INTENT},decision}}') = 'string'
+          AND {_POSTGRES_OPTIONAL_STRING_SQL.format(path=f"{_INTENT},pause_resolved_at")}
+          AND {_POSTGRES_OPTIONAL_STRING_SQL.format(path=_ACTOR_PATH)}
+        THEN jsonb_build_object(
+            'decision', cayu_checkpoints.state #> '{{{_INTENT},decision}}',
+            'decided_at', cayu_checkpoints.state #> '{{{_INTENT},pause_resolved_at}}',
+            'decided_by', cayu_checkpoints.state #> '{{{_ACTOR_PATH}}}'
+        )
+        ELSE jsonb_build_object('decision', NULL)
+    END
 """
 
 
-def stored_decision(checkpoint: dict[str, Any]) -> dict[str, Any] | None:
-    """What a decided approval shows of its decision: which, when and by whom."""
+def _invalid_stored_decision() -> dict[str, Any]:
+    return {"decision": None}
 
-    intent = checkpoint.get(_INTENT)
-    if not isinstance(intent, dict):
-        return checkpoint.get(STORED_DECISION_KEY)  # A database projected it already.
+
+def _intent_matches_approval(intent: dict[str, Any], approval: Any) -> bool:
+    if not isinstance(approval, dict):
+        return False
+    return all(
+        type(intent.get(field)) is str
+        and type(approval.get(field)) is str
+        and intent.get(field) == approval.get(field)
+        for field in _IDENTITY_FIELDS
+    )
+
+
+def _stored_decided_by(checkpoint: dict[str, Any]) -> tuple[str | None, bool]:
     record = checkpoint.get(pending_approval_reader.APPROVAL_RESOLUTION_REQUEST_CHECKPOINT_KEY)
-    actor = ((record or {}).get("request") or {}).get("resolved_by")
+    if not isinstance(record, dict):
+        return None, True
+    request = record.get("request")
+    if not isinstance(request, dict):
+        return None, True
+    actor = request.get("resolved_by")
+    if not isinstance(actor, dict):
+        return None, True
+    subject = actor.get("subject")
+    if subject is None or type(subject) is str:
+        return subject, True
+    return None, False
+
+
+def stored_decision(
+    checkpoint: dict[str, Any], *, projected: bool = False
+) -> dict[str, Any] | None:
+    """What a decided approval shows of its decision: which, when and by whom.
+
+    Raw checkpoints (``projected=False``) are read strictly from
+    ``approval_resolution_intent``, matching the SQL projections and ignoring any
+    unreserved ``stored_decision`` key. Set ``projected=True`` only for a
+    checkpoint already projected by a store or ``project_pending_action_checkpoint``.
+    """
+
+    if _INTENT not in checkpoint:
+        return checkpoint.get(STORED_DECISION_KEY) if projected else None
+    intent = checkpoint[_INTENT]
+    if intent is None:
+        return None
+    if not isinstance(intent, dict) or not _intent_matches_approval(
+        intent, checkpoint.get(_APPROVAL)
+    ):
+        return _invalid_stored_decision()
+    decision = intent.get("decision")
+    decided_at = intent.get("pause_resolved_at")
+    decided_by, decided_by_valid = _stored_decided_by(checkpoint)
+    if (
+        type(decision) is not str
+        or (decided_at is not None and type(decided_at) is not str)
+        or not decided_by_valid
+    ):
+        return _invalid_stored_decision()
     return {
-        "decision": intent.get("decision"),
-        "decided_at": intent.get("pause_resolved_at"),
-        "decided_by": (actor or {}).get("subject"),
+        "decision": decision,
+        "decided_at": decided_at,
+        "decided_by": decided_by,
     }
 
 
