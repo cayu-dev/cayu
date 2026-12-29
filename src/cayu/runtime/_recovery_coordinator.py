@@ -5066,6 +5066,9 @@ class RecoveryCoordinator:
             model_step_id=pending_approval.model_step_id,
             model_attempt_id=pending_approval.model_attempt_id,
         )
+        continuation_started = time.monotonic()
+        usage = self._run_limit_controller.usage_tracker(session.id)
+        usage_started = False
         pending_approval_cleared = False
         clear_event: Event | None = None
         close_intent: dict[str, Any] | None = None
@@ -5111,6 +5114,9 @@ class RecoveryCoordinator:
             invocation_context=invocation_context,
         )
         try:
+            # A failed close can still owe a turn for tools already dispatched.
+            await usage.mark_current_position()
+            usage_started = True
             transcript_snapshot = await self._session_store.load_transcript_snapshot(session.id)
             try:
                 transcript = [
@@ -6077,24 +6083,6 @@ class RecoveryCoordinator:
                     )
 
             if manual_recovery is not None or not pending_approval_cleared:
-                # A requested interruption commits ``interrupting`` with its
-                # request and cascade markers, so that status is not replaced.
-                # Every other status is, as the continuation's own stops may
-                # have moved it before they failed.
-                paused, stop_events = await self._session_finalization.transition_unless_stopped(
-                    session,
-                    to_status=SessionStatus.INTERRUPTED,
-                    from_statuses=set(SessionStatus) - {SessionStatus.INTERRUPTING},
-                    registered_agent=registered_agent,
-                    registered_environment=environment.registered_environment,
-                    execution_profile=execution_profile_snapshot.profile,
-                    invocation_context=environment.invocation_context,
-                )
-                if paused is None:
-                    for event in stop_events:
-                        yield event
-                    return
-                session = paused
                 payload = {
                     **_continuation_failure_payload(
                         exc,
@@ -6117,24 +6105,70 @@ class RecoveryCoordinator:
                     payload["manual_recovery_required"] = True
                 elif isinstance(exc, resume_ledger.ToolCallEvidenceConflict):
                     payload[tool_call_evidence.TOOL_EVIDENCE_CONFLICT_PAYLOAD_KEY] = True
-                async for event in self._terminal_event_publication.publish_recovered(
-                    RecoveryTerminalEventRequest(
-                        event=Event(
-                            type=EventType.SESSION_INTERRUPTED,
-                            session_id=session.id,
-                            agent_name=registered_agent.spec.name,
-                            environment_name=environment.name,
-                            payload=payload,
-                        ),
-                        phase=RuntimeHookPhase.AFTER_SESSION_INTERRUPTED,
-                        session=session,
+                from cayu.runtime._session_outcome_publication import (
+                    SessionOutcomeContext,
+                    SessionOutcomeState,
+                )
+
+                invocation = environment.invocation_context
+                assert invocation is not None
+                paused_event = Event(
+                    type=EventType.SESSION_INTERRUPTED,
+                    session_id=session.id,
+                    agent_name=registered_agent.spec.name,
+                    environment_name=environment.name,
+                    payload=payload,
+                )
+                if not usage_started:
+                    # The first read failed before dispatch. Anchor the empty
+                    # turn now instead of counting the entire session history.
+                    await usage.mark_current_position()
+                # The same transition as a live pause settles the resumed
+                # interaction and records the exact session event still owed.
+                outcome = SessionOutcomeContext(
+                    state=SessionOutcomeState(session=session),
+                    registered_agent=registered_agent,
+                    registered_environment=environment.registered_environment,
+                    execution_profile=execution_profile_snapshot.profile,
+                    invocation_context=invocation,
+                    environment_name=environment.name,
+                    run_started_at=continuation_started,
+                    turn_usage_tracker=usage,
+                    active_run=None,
+                    task_id=None,
+                    task_worker_id=None,
+                    task_lease_expires_at=None,
+                    task_handoff_id=None,
+                    request_loop_policies=invocation.request_loop_policies,
+                )
+                try:
+                    async with contextlib.aclosing(
+                        self._engine._session_outcomes.publish_interrupted_outcome(
+                            outcome, paused_event, run_publishes_stop=True
+                        )
+                    ) as publication:
+                        # Preserve the approval retry stream: its failure is
+                        # reported by the session event. Persist the interaction
+                        # and turn evidence before yielding that event.
+                        async for event in publication:
+                            if event.type not in {
+                                EventType.INTERACTION_PAUSED,
+                                EventType.TURN_COMPLETED,
+                            }:
+                                yield event
+                except SessionStatusConflict as conflict:
+                    # Deliver an operator stop as one unit only after its
+                    # interruption owner has run hooks and released the fence.
+                    stop = self._session_finalization.finalize_interruption_on_conflict(
+                        conflict,
+                        session_id=session.id,
                         registered_agent=registered_agent,
                         registered_environment=environment.registered_environment,
                         execution_profile=execution_profile_snapshot.profile,
-                        invocation_context=environment.invocation_context,
+                        invocation_context=invocation,
                     )
-                ):
-                    yield event
+                    for event in [item async for item in stop]:
+                        yield event
                 return
 
             if clear_event is None or close_intent is None:

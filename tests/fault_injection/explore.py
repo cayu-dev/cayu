@@ -59,6 +59,12 @@ from cayu.tasks import (
     TaskGroupPolicy,
     TaskGroupQuiescencePolicy,
 )
+from cayu.tasks.cloud_worker_exits import (
+    WorkerExit,
+    WorkerExitRecord,
+    reconcile_task_group_of_exited_workers,
+    worker_id_for_run,
+)
 from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task
 from cayu.tasks.worker import DurableWorkerMetrics, run_task_worker
@@ -71,7 +77,8 @@ GROUP_ID = "fault-injection-group"
 FINALIZER_TASK_ID = "fault-injection-finalizer"
 TASK_TYPE = "respond"
 AGENT_NAME = "fault-injection-agent"
-WORKER_ID = "fault-injection-worker-a"
+WORKER_RUN = "fixture-process"
+WORKER_ID = worker_id_for_run("fault-injection-worker-a", WORKER_RUN)
 RECOVERY_WORKER_ID = "fault-injection-worker-b"
 CONTINUE_PROMPT = "fault-injection: continue"
 # Bound a hang without slowing healthy cases, which settle in milliseconds.
@@ -704,6 +711,19 @@ async def run_case(scenario: Scenario, fault: FaultKind | None, point: str | Non
                     Stage.RECOVERY, [(Invariant.SHUTDOWN_HANG, "abandoned-session recovery hangs")]
                 )
         if world.tasks is not None:
+            if (
+                scenario.name == "task-group"
+                and fault is FaultKind.CRASH
+                and injector.fired is not None
+                and not refusing
+            ):
+                # Only the simulated process death (all its tasks stopped) is
+                # proof of exit. Advancing the recovery clock is insufficient.
+                await reconcile_task_group_of_exited_workers(
+                    world.tasks,
+                    GROUP_ID,
+                    WorkerExitRecord(exits=(WorkerExit(instance=WORKER_RUN, state="stopped"),)),
+                )
             reason = await bounded(
                 Stage.TASK_RECOVERY,
                 _settle_task_with_another_worker(recovery, world),

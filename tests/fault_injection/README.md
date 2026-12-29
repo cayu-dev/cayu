@@ -160,12 +160,10 @@ Each entry also has a strict `xfail` test that injects at its first point, so it
 reports XPASS when a fix lands; then delete the entry. Points are cancellation
 points unless the fault says otherwise.
 
-| Finding | Faults, scenarios | Points | Invariant broken | Where |
-|---|---|---|---|---|
-| `group-crash-conflict` | crash: task-group | 50 | task running forever: the next worker's continuation raises `TaskGroupConflict: Prior group execution is still unsettled` | a crash anywhere in the member's run |
-| `group-crash-after-complete` | crash: task-group | 11 | group execution obligation never settled; recovery completes the member but nothing proves its callback returned | a crash after the member's live terminalization, before `_settle_task_group_execution` |
-| `continuation-pause-interaction-open` | none: approval continuation whose close fails (`test_continuation_failure_crash.py`) | - | interaction started never settled | the continuation restores the pause with `update_status` and no interaction transition |
-| `continuation-pause-event-lost` | crash: the same continuation | 1 | no SESSION_INTERRUPTED after the resume, after recovery | a crash between that `update_status` and the SESSION_INTERRUPTED write |
+The task-group crash scenario supplies a worker exit record only once all
+tasks of the simulated process have stopped. The replacement calls
+`reconcile_task_group_of_exited_workers` before attempting another claim.
+A later generation alone cannot tell whether the previous callback returned.
 
 ## What the scenarios do not reach
 

@@ -291,6 +291,48 @@ def worker_run_stopped(
     return digest in _exit_evidence(record, accept_gone=accept_gone)
 
 
+async def reconcile_task_group_of_exited_workers(
+    task_store: TaskStore, group_id: str, record: WorkerExitRecord
+) -> tuple[str, ...]:
+    """Acknowledge group callbacks whose specific worker run is known to have ended.
+
+    Pass a trusted exit record for the workers that run this group. Call after
+    recovering interrupted sessions and before continuing a member. A task may
+    already be terminal or have lost its worker, so match the retained execution,
+    never the current lease. An expired lease, a newer claim, and an unconfirmed
+    disappearance do not prove the callback stopped. This does not settle a
+    result resolver, release an invocation, or authorize retrying an effect.
+    """
+    exited = _exit_evidence(record, accept_gone=False)
+    if not exited:
+        return ()
+    group = await task_store.load_task_group(group_id)
+    if group is None:
+        return ()
+    acknowledged = []
+    for execution in group.quiescence.executions:
+        if execution.settled_at is not None or _worker_digest(execution.worker_id) not in exited:
+            continue
+        if execution.invocation is not None and execution.invocation.release_record_sha256 is None:
+            continue
+        if (
+            execution.result_resolution is not None
+            and execution.result_resolution.settled_at is None
+        ):
+            continue
+        task = await task_store.load_task(execution.task_id)
+        if task is None:
+            continue
+        # The store compares this exact identity under the group write lock.
+        # A different execution racing this acknowledgement fails closed.
+        from cayu.tasks._group_quiescence import exited_worker_claim
+
+        claim = exited_worker_claim(task, execution)
+        await task_store._settle_task_group_execution(claim)
+        acknowledged.append(task.id)
+    return tuple(acknowledged)
+
+
 async def reconcile_tasks_of_exited_workers(
     task_store: TaskStore,
     record: WorkerExitRecord,
@@ -849,6 +891,7 @@ __all__ = [
     "exited_run_references",
     "fenced_tasks_report",
     "read_cloud_worker_exits",
+    "reconcile_task_group_of_exited_workers",
     "reconcile_tasks_of_exited_workers",
     "settle_fenced_tasks_report",
     "worker_id_for_run",

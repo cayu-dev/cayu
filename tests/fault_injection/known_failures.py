@@ -16,35 +16,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from tests.fault_injection.harness import FaultKind
-from tests.fault_injection.invariants import Invariant, Stage
-
 if TYPE_CHECKING:
     from tests.fault_injection.explore import Violation
+    from tests.fault_injection.harness import FaultKind
 
 
 # Each finding's summary of the defect it reproduces.
-FINDINGS: dict[str, str] = {
-    "group-crash-conflict": (
-        "After a worker dies mid-run its unsettled group execution makes the "
-        "continuation fail with TaskGroupConflict, so the task stays RUNNING"
-    ),
-    "group-crash-after-complete": (
-        "A crash after the member's live terminalization, before its worker acknowledges "
-        "the execution, leaves the group obligation unsettled: nothing durable proves the "
-        "callback returned"
-    ),
-    # Found by test_continuation_failure_crash.py, whose scenario fails the
-    # approval close on purpose, so it has no point list of its own here.
-    "continuation-pause-interaction-open": (
-        "An approval continuation that fails before its close restores the pause with a "
-        "raw status write, so the resumed interaction is never settled"
-    ),
-    "continuation-pause-event-lost": (
-        "A crash between that raw status write and SESSION_INTERRUPTED loses the event: "
-        "its ID is random and nothing owes it"
-    ),
-}
+FINDINGS: dict[str, str] = {}
 
 
 @dataclass(frozen=True)
@@ -73,99 +51,7 @@ class KnownFailure:
         )
 
 
-def _known(
-    finding: str,
-    scenario: str,
-    fault: FaultKind,
-    violations: tuple[tuple[str, str], ...],
-    points: tuple[str, ...],
-) -> KnownFailure:
-    assert finding in FINDINGS, finding
-    return KnownFailure(finding, scenario, fault, frozenset(violations), points)
-
-
-KNOWN_FAILURES: tuple[KnownFailure, ...] = (
-    _known(
-        "group-crash-conflict",
-        "task-group",
-        FaultKind.CRASH,
-        (
-            (Invariant.TASK_UNSETTLED, Stage.TASK_RECOVERY),
-            (Invariant.TASK_UNSETTLED, Stage.RECOVERED),
-        ),
-        (
-            "store._task_group_retains_execution:enter#1",
-            "store._observe_task_group_invocation:enter#0",
-            "store.append_event_and_claim_side_effect:enter#1",
-            "store.mark_persisted_event_side_effect_delivered:enter#2",
-            "store.append_transcript_messages:enter#0",
-            "store.deliver_queued_session_messages:enter#0",
-            "store.append_events:enter#0",
-            "store.append_event_and_claim_side_effect:enter#2",
-            "store.mark_persisted_event_side_effect_delivered:enter#3",
-            "store.transform_checkpoint:enter#1",
-            "store.append_event_and_claim_side_effect:enter#3",
-            "store.mark_persisted_event_side_effect_delivered:enter#4",
-            "store.append_event_and_claim_side_effect:enter#4",
-            "store.mark_persisted_event_side_effect_delivered:enter#5",
-            "store.prepare_model_completion_stage:enter#0",
-            "store.mark_model_completion_stage_dispatched:enter#0",
-            "store.complete_model_completion_stage:enter#0",
-            "store.promote_model_completion_stage:enter#0",
-            "store.claim_persisted_event_side_effect:enter#1",
-            "store.mark_persisted_event_side_effect_delivered:enter#6",
-            "store.transform_checkpoint:enter#2",
-            "store.append_event_and_claim_side_effect:enter#5",
-            "store.mark_persisted_event_side_effect_delivered:enter#7",
-            "store.append_event_and_claim_side_effect:enter#6",
-            "store.mark_persisted_event_side_effect_delivered:enter#8",
-            "store.transform_checkpoint:enter#3",
-            "store.transform_checkpoint:enter#4",
-            "store.append_event_and_claim_side_effect:enter#7",
-            "store.mark_persisted_event_side_effect_delivered:enter#9",
-            "store.append_event_and_claim_side_effect:enter#8",
-            "store.mark_persisted_event_side_effect_delivered:enter#10",
-            "store.publish_runtime_publication:enter#0",
-            "store.append_events:enter#1",
-            "store.append_event_and_claim_side_effect:enter#9",
-            "store.mark_persisted_event_side_effect_delivered:enter#11",
-            "store.transform_checkpoint:enter#5",
-            "store.append_event_and_claim_side_effect:enter#10",
-            "store.mark_persisted_event_side_effect_delivered:enter#12",
-            "store.append_event_and_claim_side_effect:enter#11",
-            "store.mark_persisted_event_side_effect_delivered:enter#13",
-            "store.prepare_model_completion_stage:enter#1",
-            "store.mark_model_completion_stage_dispatched:enter#1",
-            "store.append_event_and_claim_side_effect:enter#12",
-            "store.mark_persisted_event_side_effect_delivered:enter#14",
-            "store.complete_model_completion_stage:enter#1",
-            "store.promote_model_completion_stage:enter#1",
-            "store.claim_persisted_event_side_effect:enter#2",
-            "store.mark_persisted_event_side_effect_delivered:enter#15",
-            "store._retain_native_producer_output:enter#0",
-            "store.settle_session_invocation:enter#0",
-        ),
-    ),
-    _known(
-        "group-crash-after-complete",
-        "task-group",
-        FaultKind.CRASH,
-        ((Invariant.TASK_GROUP_OBLIGATION, Stage.RECOVERED),),
-        (
-            "store.append_event_and_claim_side_effect:enter#13",
-            "store.mark_persisted_event_side_effect_delivered:enter#17",
-            "store.append_event_and_claim_side_effect:enter#14",
-            "store.mark_persisted_event_side_effect_delivered:enter#18",
-            "store.append_event_and_claim_side_effect:enter#15",
-            "store.mark_persisted_event_side_effect_delivered:enter#19",
-            "store.release_session_invocation:enter#0",
-            "store._release_session_execution:enter#0",
-            "store._observe_task_group_invocation:enter#1",
-            "store._observe_task_group_invocation:enter#2",
-            "store._settle_task_group_execution:enter#0",
-        ),
-    ),
-)
+KNOWN_FAILURES: tuple[KnownFailure, ...] = ()
 
 
 def is_known(violation: Violation) -> bool:

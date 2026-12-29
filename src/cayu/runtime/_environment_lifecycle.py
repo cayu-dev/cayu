@@ -7687,6 +7687,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         *,
         session_id: str,
         original_error: BaseException | None,
+        only_if_finalized: bool = False,
         allow_deferred_settlement: bool = False,
         execution_profile: ExecutionProfileIdentity | None = None,
         invocation_context: InvocationContext | None = None,
@@ -7694,6 +7695,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         """Release a live setup when no terminal event can own its cleanup."""
 
         setup_owner = own_setup(self._active_environment_setups, session_id, invocation_context)
+        if only_if_finalized and (setup_owner is None or not setup_owner.cleanup_finished):
+            return
         if invocation_context is None and setup_owner is not None:
             invocation_context = setup_owner.invocation_context
         if invocation_context is not None:

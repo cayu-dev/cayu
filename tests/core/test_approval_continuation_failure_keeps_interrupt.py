@@ -111,3 +111,34 @@ def test_failed_approved_round_without_an_interruption_pauses_for_approval(backe
             await api.aclose()
 
     asyncio.run(scenario())
+
+
+def test_unreadable_usage_baseline_never_charges_prior_turns_to_the_retry(monkeypatch):
+    from cayu.runtime._run_limits import SessionUsageTracker
+
+    async def scenario():
+        store = _MemoryStore()
+        worker, api, resolution = await session_paused_for_approval(store, session_id=_SESSION_ID)
+        original = SessionUsageTracker.mark_current_position
+
+        async def fail_once(tracker):
+            monkeypatch.setattr(SessionUsageTracker, "mark_current_position", original)
+            raise TimeoutError("cannot read the initial usage")
+
+        try:
+            monkeypatch.setattr(SessionUsageTracker, "mark_current_position", fail_once)
+            events = await collect_tool_approval_events(worker, resolution)
+            assert events[-1].type is EventType.SESSION_INTERRUPTED
+            turns = [
+                event.payload
+                for event in await store.load_events(_SESSION_ID)
+                if event.type is EventType.TURN_COMPLETED
+            ]
+            assert [turn["step_count"] for turn in turns] == [1, 0]
+            assert turns[-1]["tool_call_count"] == 0
+            assert not turns[-1]["models"]
+        finally:
+            await worker.aclose()
+            await api.aclose()
+
+    asyncio.run(scenario())

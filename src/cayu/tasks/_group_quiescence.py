@@ -99,6 +99,27 @@ def reconciliation_is_complete(snapshot: TaskGroupSnapshot) -> bool:
     )
 
 
+def exited_worker_claim(task: Task, execution: TaskGroupExecutionObligation) -> Task:
+    """Restore the settlement identity retained when a task lost its worker.
+
+    Only use after proving the run named by the execution has exited. A
+    terminal task no longer names the worker. All three identity fields
+    must come from the same retained execution, even for a reclaimed task.
+    """
+    if execution.task_id != task.id or execution.worker_id is None:
+        raise TaskGroupConflict("Missing worker execution for this task.")
+    claim = task.model_copy(
+        update={
+            "claim_generation": execution.claim_generation,
+            "worker_id": execution.worker_id,
+            "started_at": execution.started_at,
+        }
+    )
+    if not claim_holds_execution(execution, claim):
+        raise TaskGroupConflict("The exited worker did not own this execution.")
+    return claim
+
+
 def claim_holds_execution(execution: TaskGroupExecutionObligation, claim: Task) -> bool:
     """Whether ``claim`` is the task claim that started ``execution``.
 

@@ -34,7 +34,9 @@ from cayu.tasks.records import Task, TaskClaimLost, TaskStatus
 pytestmark = pytest.mark.anyio
 
 
-async def _started_member(store, *, lease_seconds: int = 60) -> tuple[CayuApp, Task]:
+async def _started_member(
+    store, *, lease_seconds: int = 60, worker: str = "owner"
+) -> tuple[CayuApp, Task]:
     app = CayuApp(task_store=store, enable_logging=False)
     await app.create_task_group(
         TaskGroupCreate(
@@ -52,10 +54,10 @@ async def _started_member(store, *, lease_seconds: int = 60) -> tuple[CayuApp, T
             finalizer_task_id="finalize",
         )
     )
-    claimed = await store.claim_task("owner", TaskQuery(type="member"), lease_seconds=lease_seconds)
+    claimed = await store.claim_task(worker, TaskQuery(type="member"), lease_seconds=lease_seconds)
     assert claimed is not None
     started = await store.mark_claimed_task_execution_started(
-        claimed.id, "owner", claim_generation=claimed.claim_generation
+        claimed.id, worker, claim_generation=claimed.claim_generation
     )
     assert started.started_at is not None
     return app, started
@@ -167,3 +169,27 @@ async def test_recovering_a_dead_owners_failed_member_leaves_its_execution_owed(
     # A recovered failure is no proof that the owner's callback stopped.
     assert recovered.status is TaskStatus.FAILED
     assert (await _execution(app)).settled_at is None
+
+
+async def test_only_the_retained_workers_exit_acknowledges_a_terminal_member(store):
+    from cayu.tasks.cloud_worker_exits import (
+        WorkerExit,
+        WorkerExitRecord,
+        reconcile_task_group_of_exited_workers,
+        worker_id_for_run,
+    )
+
+    app, started = await _started_member(store, worker=worker_id_for_run("worker", "original"))
+    await store.terminalize_task(_terminalization(started, TaskTerminalKind.COMPLETED, "live"))
+
+    async def reconcile(instance, state):
+        record = WorkerExitRecord(exits=(WorkerExit(instance=instance, state=state),))
+        return await reconcile_task_group_of_exited_workers(store, "members", record)
+
+    assert await reconcile("replacement", "stopped") == ()
+    assert await reconcile("original", "gone") == ()
+    assert await reconcile("original", "stopping") == ()
+    assert (await _execution(app)).settled_at is None
+    assert await reconcile("original", "stopped") == ("member",)
+    assert (await _execution(app)).settled_at is not None
+    assert await reconcile("original", "stopped") == ()

@@ -597,7 +597,9 @@ async def test_conflicting_retries_preserve_the_time_left_at_the_last_approval_p
             return await super().create(request)
 
     store = _store(backend, tmp_path, request)
-    async with sqlite_resources as resources, _app(store) as app:
+    # The session pause now takes its timestamp from the same decision as
+    # the interaction. Advance that clock alongside the event clock.
+    async with sqlite_resources as resources, _app(store, clock=skip_ahead.now) as app:
         if backend == "sqlite":
             resources.own(store)
         app.register_environment_factory(

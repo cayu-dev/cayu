@@ -38,7 +38,12 @@ _EVIDENCE_FIELDS = frozenset({"worker_id", "started_at"})
 _AUTHORITY = "cayu/tasks/_group_quiescence.py::claim_holds_execution"
 # Helpers that return the claim (a task row) whose execution a settlement names.
 _CLAIM_HELPERS = frozenset(
-    {"claimed_execution", "recovered_completion_execution", "work_attempt_claim_execution"}
+    {
+        "claimed_execution",
+        "exited_worker_claim",
+        "recovered_completion_execution",
+        "work_attempt_claim_execution",
+    }
 )
 _CLAIM_COPY = "copy_task"
 _SETTLEMENT_METHOD = "_settle_task_group_execution"

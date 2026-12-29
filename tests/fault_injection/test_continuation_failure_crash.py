@@ -1,13 +1,4 @@
-"""A failed approval continuation must restore its pause with settled, durable evidence.
-
-When an approval continuation fails before its close commits, the coordinator
-restores the resumable INTERRUPTED pause with a raw status write and then
-publishes SESSION_INTERRUPTED as a second write. The resumed interaction gets
-no terminal transition, and a crash between the two writes loses the session
-event for good: its ID is random and nothing owes it. Both cases are strict
-expected failures until those continuations publish their interaction
-transition with what it owes (the terminal-decision ratchet lists the sites).
-"""
+"""A failed approval continuation restores the interaction and owes its session event."""
 
 from __future__ import annotations
 
@@ -15,7 +6,6 @@ import pytest
 from tests.fault_injection import explore
 from tests.fault_injection.harness import FaultKind
 from tests.fault_injection.invariants import Invariant, Stage
-from tests.fault_injection.known_failures import FINDINGS
 
 from cayu.events import EventType
 from cayu.runtime import _approval_publication
@@ -28,8 +18,8 @@ _SCENARIO = explore.Scenario(
     explore._streamed(lambda app, setup: explore.approve(app, explore.pending_approval(setup))),
     setup=explore._turn(explore.APPROVAL_PROMPT),
 )
-# The SESSION_INTERRUPTED write right after the raw INTERRUPTED status write.
-_SESSION_EVENT_WRITE = "store.append_event_and_claim_side_effect:enter#4"
+# Crash after the durable interaction pause, before the session event is written.
+_SESSION_EVENT_WRITE = "store.append_event_and_claim_side_effect:enter#5"
 _SESSION_EVENT_MISSING = "terminal-session-event-missing"
 
 
@@ -75,31 +65,58 @@ def _recovered(result: explore.CaseResult, invariant: str) -> list[str]:
     ]
 
 
-def test_the_crash_point_follows_the_raw_status_write() -> None:
+def test_the_crash_point_follows_the_interaction_decision() -> None:
     baseline = explore._run_isolated(_SCENARIO, None, None)
     points = explore.injection_points(baseline, FaultKind.CRASH)
-    assert points[points.index(_SESSION_EVENT_WRITE) - 1] == "store.transition_status:enter#0"
+    assert points.index("store.settle_session_invocation:enter#0") < points.index(
+        _SESSION_EVENT_WRITE
+    )
+    assert baseline.events[-1] == "session.interrupted"
     assert not _recovered(baseline, _SESSION_EVENT_MISSING)
     assert explore.run_point(_SCENARIO, FaultKind.CRASH, _SESSION_EVENT_WRITE).reached
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=FINDINGS["continuation-pause-interaction-open"],
-)
 def test_a_failed_continuation_settles_its_resumed_interaction() -> None:
     result = explore._run_isolated(_SCENARIO, None, None)
 
     assert not _recovered(result, Invariant.INTERACTION_UNSETTLED)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=FINDINGS["continuation-pause-event-lost"],
-)
 def test_a_crash_after_the_restored_pause_keeps_its_session_event() -> None:
     result = explore.run_point(_SCENARIO, FaultKind.CRASH, _SESSION_EVENT_WRITE)
 
+    assert result.reached
     assert not _recovered(result, _SESSION_EVENT_MISSING)
+    assert not _recovered(result, Invariant.INTERACTION_UNSETTLED)
+
+
+def test_the_paused_turn_counts_the_dispatched_tool(monkeypatch):
+    check = explore.store_violations
+    counts = []
+
+    async def count_tools(store):
+        events = await store.load_events(explore.SESSION_ID)
+        if (
+            events
+            and events[-1].type is EventType.SESSION_INTERRUPTED
+            and any(e.type is EventType.SESSION_RESUMED for e in events)
+        ):
+            assert [e.type for e in events[-3:]] == [
+                EventType.INTERACTION_PAUSED,
+                EventType.TURN_COMPLETED,
+                EventType.SESSION_INTERRUPTED,
+            ]
+        resumed = max(
+            (i for i, e in enumerate(events) if e.type is EventType.SESSION_RESUMED), default=-1
+        )
+        if resumed >= 0:
+            counts.extend(
+                e.payload["tool_call_count"]
+                for e in events[resumed + 1 :]
+                if e.type is EventType.TURN_COMPLETED
+            )
+        return await check(store)
+
+    monkeypatch.setattr(explore, "store_violations", count_tools)
+    explore._run_isolated(_SCENARIO, None, None)
+    assert counts and set(counts) == {1}

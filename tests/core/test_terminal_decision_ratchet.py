@@ -137,7 +137,7 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
     # Open: recovery continuations restore a pause, or fail it, with a raw status
     # write and publish SESSION_INTERRUPTED or SESSION_FAILED afterwards. The
     # resumed interaction stays open, and a crash between the two writes loses
-    # the event (tests/fault_injection/test_continuation_failure_crash.py).
+    # the event.
     # Restoring a status read before the failure (``loaded_session.status``) is
     # counted with them.
     "runtime/_recovery_coordinator.py": {
@@ -145,7 +145,6 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
         "RecoveryCoordinator._interrupt_for_resumable_manual_recovery": 1,
         "RecoveryCoordinator._pause_gate_on_child": 1,
         "RecoveryCoordinator._recover_tool_round_claimed": 1,
-        "RecoveryCoordinator.continue_tool_approval_resolution": 1,
         "RecoveryCoordinator.continue_user_input_resolution": 1,
         "RecoveryCoordinator.recover_tool_approval": 1,
         "RecoveryCoordinator.recover_user_input": 1,
