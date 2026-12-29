@@ -16553,9 +16553,14 @@ export type KnowledgeChangeRequest = {
 /**
  * KnowledgeReviewDecisionRequest
  *
- * An optional body for `approve` and `reject`: why the reviewer decided so.
+ * An optional body for `approve` and `reject`: why the reviewer decided so, and
+ * optionally which revision they read.
  */
 export type KnowledgeReviewDecisionRequest = {
+    /**
+     * Expected Revision
+     */
+    expected_revision?: number | null;
     /**
      * Reason
      */

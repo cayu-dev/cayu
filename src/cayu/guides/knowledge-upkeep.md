@@ -639,8 +639,16 @@ sources. It is given one revision (`subject.entry`) and what it rests on as last
 When the check knows the fix, `wrong(..., correction=KnowledgeCorrection(text=...))` carries
 it. By default it waits for review as a proposal (`cayu knowledge list --status pending`),
 the model reads it in place of the wrong text, marked unreviewed, and `cayu knowledge keep
-PROPOSAL_ID` publishes it as the entry's next revision. `cayu knowledge flags show ENTRY_ID`
+PROPOSAL_ID --revision N` publishes it as the entry's next revision (`--revision` fences
+`keep` and `drop` to the revision you read). `cayu knowledge flags show ENTRY_ID`
 names the proposal.
+Pass `KnowledgeChecks(show_proposed=False)` to keep writing proposals for review while
+hiding both the wrong text and the unreviewed correction from the model until the flag is
+settled (refused with `wrong="withhold"`, which writes no correction).
+When the same check later finds the same revision wrong for the same reason with another
+text, title or basis, it writes the newer wording as the next pending revision of that
+same proposal entry; after a person drops one wording, that wording stays dropped while a
+different wording from the same check is proposed as the next revision.
 With `KnowledgeChecks(wrong="correct")`, or where the application's rule for new knowledge
 keeps it without review (`KnowledgeChecks(governance=..., activation_policy=...)`, the
 rule its knowledge tools are given), the correction is published at once as the entry's
@@ -1300,7 +1308,7 @@ it when an approved call runs.
 | Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |
 | Agent rechecks at use | Off: not checked, nothing spent | `agent_knowledge_check(at_use="budget" or "session", at_use_wait_seconds=...)` |
 | Entries with no basis | Used normally | `KnowledgeBasisRequirement` on the store; `mark_unrecheckable=True` on a tool or recall marks them "Not recheckable" |
-| A wrong verdict that knows the fix | Proposed under the application's rule for new knowledge, given as `KnowledgeChecks(governance=..., activation_policy=...)`; with none given, for a person to keep or drop. Shown to the model in place of the wrong text | `KnowledgeChecks(wrong="correct")` publishes it as the next revision at once; `wrong="withhold"` writes no correction and hides the text until the flag is settled |
+| A wrong verdict that knows the fix | Proposed under the application's rule for new knowledge, given as `KnowledgeChecks(governance=..., activation_policy=...)`; with none given, for a person to keep or drop. Shown to the model in place of the wrong text | `KnowledgeChecks(show_proposed=False)` queues the correction for review while withholding both the wrong text and the unreviewed correction from the model; `KnowledgeChecks(wrong="correct")` publishes it as the next revision at once; `wrong="withhold"` writes no correction and hides the text until the flag is settled |
 | A correction an agent recheck gives | Proposed for review | `agent_knowledge_check(correct_directly=True)` lets the registry's setting apply |
 | Flags shown to the model | On when the app has a notice store | `CayuApp(show_knowledge_flags=False)`; a tool's `flags=False` |
 | Rejected work | Nothing counted | The application reports outcomes and sets `RejectedWorkFlags(outcomes=...)` |

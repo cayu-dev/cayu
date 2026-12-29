@@ -8,11 +8,17 @@ labels, that waits for review where the application's other proposals do (the in
 ``cayu knowledge list --status pending``, ``cayu knowledge keep|drop``).
 
 A proposal is one entry per flagged revision and reason: its id comes from the entry,
-the revision and the reason (:func:`knowledge_correction_id`), so the same finding again,
-at use, on the next pass or in another session, finds it there and writes nothing. That
-holds whatever became of it: a dropped proposal is archived under the same id, so the
-same correction is never proposed again for that revision and reason. An entry created
-again under the ID of one that was deleted for good is asked about on its own
+the revision and the reason (:func:`knowledge_correction_id`). When the same check finds
+the same revision wrong for the same reason again with the same text, title and basis,
+nothing more is written. When its correction has another text, title or basis while its
+proposal still waits, the newer wording is written as the next ``pending`` revision of that
+same entry, so the reviewer reads the current wording and keeping an older revision is
+refused. After a person drops a wording, that wording stays dropped (its digest is kept in
+:data:`KNOWLEDGE_CORRECTION_METADATA_KEY`), while a different wording from the same check
+is proposed as the next ``pending`` revision of the same entry. A proposal written by a
+person, a model (including an agent recheck) or application code is never replaced by a
+check. An entry created again
+under the ID of one that was deleted for good is asked about on its own
 (:func:`find_knowledge_correction`). Its metadata
 (:data:`KNOWLEDGE_CORRECTION_METADATA_KEY`) says which revision it corrects, for which
 reason, which check proposed it and the check's evidence.
@@ -51,7 +57,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -84,6 +90,8 @@ if TYPE_CHECKING:
 KNOWLEDGE_CORRECTION_METADATA_KEY = "cayu:correction"
 #: Where that record keeps the digest of the revision it was made for.
 _REVISION_SHA256 = "revision_sha256"
+#: Where that record keeps the content digests of wordings a person dropped before.
+_DROPPED_CONTENT_SHA256S = "dropped_content_sha256s"
 #: The annotation on the archive of a kept correction naming the entry it was applied to.
 KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION = "applied_to"
 #: What a model's proposal asks for when it came with no flag, in its record's ``change``:
@@ -401,6 +409,105 @@ def build_knowledge_correction(
     )
 
 
+def _correction_content_sha256(proposal: KnowledgeEntry) -> str:
+    """Digest of what ``proposal`` would publish: its text, title and basis sources with
+    their fingerprints (ignoring when each source was observed)."""
+
+    from cayu._validation import canonical_durable_json_bytes
+
+    basis = sorted(
+        {(item.kind, item.reference, item.fingerprint) for item in proposal.basis},
+        key=lambda item: (item[0], item[1], item[2] is not None, item[2] or ""),
+    )
+    return hashlib.sha256(
+        canonical_durable_json_bytes(
+            {
+                "text": proposal.text,
+                "title": proposal.title,
+                "basis": [list(item) for item in basis],
+            },
+            "knowledge_correction_content",
+        )
+    ).hexdigest()
+
+
+def _recorded_dropped_digests(proposal: KnowledgeEntry) -> frozenset[str]:
+    """Content digests of wordings a person dropped earlier for this proposal."""
+
+    recorded = proposal.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY)
+    if not isinstance(recorded, dict):
+        return frozenset()
+    values = recorded.get(_DROPPED_CONTENT_SHA256S)
+    if not isinstance(values, list):
+        return frozenset()
+    return frozenset(item for item in values if type(item) is str and item)
+
+
+def _check_correction_owner(proposal: KnowledgeEntry) -> str | None:
+    """The check id that wrote ``proposal`` when a check wrote it; ``None`` for a proposal
+    from a person, a model or application code."""
+
+    if proposal.created_by_type is not KnowledgeActorType.APP:
+        return None
+    recorded = proposal.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY)
+    if not isinstance(recorded, dict):
+        return None
+    if "proposed_by" in recorded or "change" in recorded:
+        return None
+    check_id = recorded.get("check_id")
+    if type(check_id) is not str or not check_id:
+        return None
+    if proposal.created_by != f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}":
+        return None
+    return check_id
+
+
+def _is_model_written_correction(proposal: KnowledgeEntry) -> bool:
+    """Whether ``proposal`` was written by a model in a recheck session (``session_id``)."""
+
+    recorded = proposal.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY)
+    return isinstance(recorded, dict) and bool(recorded.get("session_id"))
+
+
+def _is_dropped_proposal(proposal: KnowledgeEntry) -> bool:
+    """Whether ``proposal`` was archived by a reviewer's drop (never by keeping/applying)."""
+
+    from cayu.knowledge._revision_rules import ARCHIVE_METADATA_KEY, REJECTION_METADATA_KEY
+
+    return (
+        proposal.status is KnowledgeStatus.ARCHIVED
+        and REJECTION_METADATA_KEY in proposal.metadata
+        and ARCHIVE_METADATA_KEY not in proposal.metadata
+    )
+
+
+def _is_reproposing_dropped_check_correction(
+    current: KnowledgeEntry, successor: KnowledgeEntry
+) -> bool:
+    """Whether ``successor`` is a pending check correction replacing its own dropped
+    revision ``current`` with a wording that wasn't dropped before."""
+
+    if not _is_dropped_proposal(current) or successor.status is not KnowledgeStatus.PENDING:
+        return False
+    if _is_model_written_correction(current) or _is_model_written_correction(successor):
+        return False
+    target = knowledge_correction_target(current)
+    if target is None or knowledge_correction_target(successor) != target:
+        return False
+    check_id = _check_correction_owner(current)
+    if check_id is None or _check_correction_owner(successor) != check_id:
+        return False
+    current_sha = proposed_revision_sha256(current)
+    if current_sha is not None and proposed_revision_sha256(successor) != current_sha:
+        return False
+    required_dropped = _recorded_dropped_digests(current) | {_correction_content_sha256(current)}
+    recorded = _recorded_dropped_digests(successor)
+    return (
+        required_dropped.issubset(recorded)
+        and _correction_content_sha256(successor) not in recorded
+    )
+
+
 def _build(
     entry: KnowledgeEntry,
     correction: KnowledgeCorrection,
@@ -414,8 +521,11 @@ def _build(
     change: str | None = None,
     support: ChangeEvidence | None = None,
     proposal_id: str | None = None,
+    dropped: Collection[str] = (),
+    previous: KnowledgeEntry | None = None,
 ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
     from cayu.knowledge._change_evidence import with_rating
+    from cayu.knowledge._revision_rules import _copy_chunks_for_revision
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     proposal, chunks = build_revision_proposal(
@@ -432,12 +542,24 @@ def _build(
             **({} if author.applied_by == "check" else {"proposed_by": author.applied_by}),
             **({} if change is None else {"change": change}),
             **({} if support is None else support.record()),
+            **({} if not dropped else {_DROPPED_CONTENT_SHA256S: sorted(set(dropped))}),
         },
         at=at,
     )
     if support is not None:
         proposal = with_rating(proposal, support.rated)
-    return (proposal if audience is None else _with_audience(proposal, audience)), chunks
+    if audience is not None:
+        proposal = _with_audience(proposal, audience)
+    if previous is not None:
+        proposal = proposal.model_copy(
+            update={
+                "revision": previous.revision + 1,
+                "created_at": previous.created_at,
+                "updated_at": max(proposal.updated_at, previous.updated_at),
+            }
+        )
+        chunks = _copy_chunks_for_revision(chunks, proposal)
+    return proposal, chunks
 
 
 def build_revision_proposal(
@@ -564,10 +686,15 @@ async def write_revision_proposal(
     proposal: KnowledgeEntry,
     chunks: list[KnowledgeChunk],
     evidence: Sequence[KnowledgeEvidence] = (),
+    *,
+    expected_revision: int | None = None,
+    expected_sha256: str | None = None,
 ) -> bool:
     """Write ``proposal`` of ``entry``'s revision through ``knowledge`` (a store bound to the
-    proposer's scope): ``False`` when one with its id was written before. Raises
-    ``ValueError`` for one nobody could keep or drop, and what the store refuses."""
+    proposer's scope): ``False`` when another write raced ahead of it (or, for a new
+    proposal, one with its id was written before). With ``expected_revision``, appends
+    ``proposal`` as the next revision via ``append_entry_revision``. Raises ``ValueError``
+    for one nobody could keep or drop, and what the store refuses."""
 
     from cayu.knowledge._change_evidence import evidence_for
     from cayu.knowledge._proposal_review import LONGEST_REVIEW_OPERATION_ID, require_reviewable
@@ -596,11 +723,21 @@ async def write_revision_proposal(
             by=proposal.created_by,
         )
     try:
-        await (
-            knowledge.create_entry(proposal, chunks, evidence=written)
-            if written
-            else knowledge.create_entry(proposal, chunks)
-        )
+        if expected_revision is None:
+            await (
+                knowledge.create_entry(proposal, chunks, evidence=written)
+                if written
+                else knowledge.create_entry(proposal, chunks)
+            )
+        else:
+            extra: dict[str, Any] = {}
+            if written:
+                extra["evidence"] = written
+            if expected_sha256 is not None:
+                extra["expected_sha256"] = expected_sha256
+            await knowledge.append_entry_revision(
+                proposal, chunks, expected_revision=expected_revision, **extra
+            )
     except (KnowledgeRevisionConflict, KnowledgePublicationConflict):
         return False
     return True
@@ -746,8 +883,16 @@ async def _propose(
     change: str | None = None,
     support: ChangeEvidence | None = None,
 ) -> bool:
-    async def write(proposal_id: str) -> bool:
-        proposal, chunks = _build(
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    rows = () if support is None else support.rows
+
+    def build(
+        proposal_id: str,
+        *,
+        dropped: Collection[str] = (),
+        previous: KnowledgeEntry | None = None,
+    ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
+        return _build(
             entry,
             correction,
             reason=reason,
@@ -759,13 +904,28 @@ async def _propose(
             change=change,
             support=support,
             proposal_id=proposal_id,
+            dropped=dropped,
+            previous=previous,
         )
+
+    async def write(
+        proposal_id: str,
+        *,
+        dropped: Collection[str] = (),
+        previous: KnowledgeEntry | None = None,
+    ) -> bool:
+        proposal, chunks = build(proposal_id, dropped=dropped, previous=previous)
         return await write_revision_proposal(
-            knowledge, entry, proposal, chunks, () if support is None else support.rows
+            knowledge,
+            entry,
+            proposal,
+            chunks,
+            rows,
+            expected_revision=None if previous is None else previous.revision,
+            expected_sha256=None if previous is None else knowledge_revision_sha256(previous),
         )
 
     async def look() -> tuple[str, KnowledgeEntry | None]:
-        ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
         if (read := _reviewer_read(knowledge)) is not None:
             try:
                 return await find_knowledge_correction(read, entry, reason)
@@ -774,15 +934,53 @@ async def _propose(
         return knowledge_correction_id(ref, reason), None
 
     try:
-        # Looked up first: an archived proposal is out of the finder's own scope, which
-        # refuses a write over it without saying whose it is.
-        proposal_id, found = await look()
-        if found is None and not await write(proposal_id):
-            # Another finder wrote there meanwhile: this very correction, or an earlier
-            # entry's, and then this one goes elsewhere.
-            other_id, found = await look()
-            if found is None and other_id != proposal_id:
-                await write(other_id)
+        new_digest: str | None = None
+        seen: set[tuple[str, int | None, str | None]] = set()
+        while True:
+            # Looked up first: an archived proposal is out of the finder's own scope, which
+            # refuses a write over it without saying whose it is.
+            proposal_id, found = await look()
+            state = (
+                proposal_id,
+                None if found is None else found.revision,
+                None if found is None else knowledge_revision_sha256(found),
+            )
+            if state in seen:
+                break
+            seen.add(state)
+            if found is None:
+                if await write(proposal_id):
+                    break
+                continue
+            # Only a deterministic check may replace or re-propose its own correction: never
+            # one from a person, a model (including an agent recheck, which carries a
+            # ``session_id``), application code or another check.
+            if (
+                author.applied_by != "check"
+                or correction.session_id is not None
+                or _is_model_written_correction(found)
+                or _check_correction_owner(found) != check_id
+                or knowledge_correction_target(found) != (ref, reason)
+                or _made_for(found, entry) is False
+            ):
+                break
+            if new_digest is None:
+                new_digest = _correction_content_sha256(build(proposal_id)[0])
+            if found.status is KnowledgeStatus.PENDING:
+                dropped = _recorded_dropped_digests(found)
+                if new_digest in dropped or new_digest == _correction_content_sha256(found):
+                    break
+                if await write(proposal_id, dropped=dropped, previous=found):
+                    break
+                continue
+            if _is_dropped_proposal(found):
+                dropped = _recorded_dropped_digests(found) | {_correction_content_sha256(found)}
+                if new_digest in dropped:
+                    break
+                if await write(proposal_id, dropped=dropped, previous=found):
+                    break
+                continue
+            break
     except Exception as error:
         # Out of the finder's scope (one that admits no pending entries), a store that
         # requires a basis the correction and the revision lack, a text too long for an
@@ -1278,16 +1476,29 @@ def _reviewer_read(knowledge: Any) -> Callable[[str], Awaitable[Any]] | None:
     """How a reviewer of ``knowledge``'s scope reads an entry, archived ones too; ``None``
     when it has no such read or the scope admits no pending entries."""
 
+    from cayu.knowledge.base import KnowledgeStore
     from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_review_scope
 
     bound = getattr(knowledge, "bound_access_scope", None)
     scope = bound() if callable(bound) else None
+    if not isinstance(scope, KnowledgeAccessScope):
+        return None
+    review_scope = knowledge_review_scope(scope)
+    if KnowledgeStatus.PENDING not in review_scope.allowed_statuses:
+        return None
+    can_read = getattr(knowledge, "_can_review_read", None)
+    if callable(can_read) and not can_read():
+        return None
     read = getattr(knowledge, "get_review_entry", None)
-    if not isinstance(scope, KnowledgeAccessScope) or not callable(read):
-        return None
-    if KnowledgeStatus.PENDING not in knowledge_review_scope(scope).allowed_statuses:
-        return None
-    return read
+    if callable(read):
+        return read
+    if isinstance(knowledge, KnowledgeStore):
+
+        async def read_entry(entry_id: str) -> Any:
+            return await knowledge.get_entry(entry_id, access_scope=review_scope)
+
+        return read_entry
+    return None
 
 
 def _unknown_proposal(ref: KnowledgeRevisionRef, error: Exception) -> None:

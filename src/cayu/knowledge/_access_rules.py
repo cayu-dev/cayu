@@ -20,6 +20,7 @@ from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
     _knowledge_access_snapshot,
     _KnowledgeAccessSnapshot,
+    knowledge_review_scope,
 )
 
 _KNOWLEDGE_RETIREMENT_STATUSES = frozenset({KnowledgeStatus.ARCHIVED, KnowledgeStatus.DELETED})
@@ -414,6 +415,39 @@ def _require_knowledge_entry_access(
 ) -> None:
     if not _knowledge_scope_allows_entry(scope, entry):
         raise KnowledgeAccessDenied(operation)
+
+
+def _require_knowledge_append_current_access(
+    scope: KnowledgeAccessScope,
+    current: KnowledgeEntry,
+    successor: KnowledgeEntry,
+    *,
+    operation: str,
+) -> None:
+    """Authorize mutating ``current`` into ``successor``.
+
+    Normally ``scope`` must admit ``current`` as it is. The one narrower case is a
+    knowledge check proposing another wording over its own dropped (archived) proposal: a
+    finder whose scope admits pending proposals, not archived entries, may still append
+    that pending revision when every other scope dimension matches ``current``
+    (``knowledge_review_scope``).
+    """
+
+    if _knowledge_scope_allows_entry(scope, current):
+        return
+    if (
+        operation == "append_entry_revision"
+        and current.status is KnowledgeStatus.ARCHIVED
+        and successor.status is KnowledgeStatus.PENDING
+        and KnowledgeStatus.PENDING in scope.allowed_statuses
+    ):
+        from cayu.knowledge.corrections import _is_reproposing_dropped_check_correction
+
+        if _is_reproposing_dropped_check_correction(
+            current, successor
+        ) and _knowledge_scope_allows_entry(knowledge_review_scope(scope), current):
+            return
+    raise KnowledgeAccessDenied(operation)
 
 
 def _require_session_label_keys(

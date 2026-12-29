@@ -858,7 +858,10 @@ class KnowledgeChecks:
     (``cayu.knowledge.corrections``) and, while it waits, shows the model the proposed
     text in place of the revision's, marked as unreviewed; a verdict without a correction
     only raises its flag. ``"withhold"`` writes no correction and lists the revision
-    without its text until its flag is settled.
+    without its text until its flag is settled. ``show_proposed=False`` keeps writing the
+    correction for review while showing every revision with an open flag a registered check
+    raised as ``wrong="withhold"`` shows it, until the flag is settled; it is refused with
+    ``wrong="withhold"``.
 
     ``"correct"`` publishes a verdict's correction at once as the entry's next revision,
     in the check's name (``cayu.knowledge.corrections.apply_knowledge_correction``), and
@@ -897,6 +900,7 @@ class KnowledgeChecks:
         at_use: bool = True,
         unchecked: KnowledgeUncheckedDisplay = "mark",
         wrong: KnowledgeWrongHandling = "propose",
+        show_proposed: bool = True,
         while_rechecking: KnowledgeWhileRechecking = "wait",
         fresh_for: KnowledgeCheckFreshness | None = None,
         plain_floor: timedelta = DEFAULT_PLAIN_FLOOR,
@@ -936,6 +940,13 @@ class KnowledgeChecks:
             raise ValueError("unchecked must be 'mark', 'silent' or 'withhold'.")
         if wrong not in ("propose", "correct", "withhold"):
             raise ValueError("wrong must be 'propose', 'correct' or 'withhold'.")
+        if type(show_proposed) is not bool:
+            raise TypeError("show_proposed must be a bool.")
+        if not show_proposed and wrong == "withhold":
+            raise ValueError(
+                "show_proposed=False cannot be combined with wrong='withhold', which writes no "
+                "correction."
+            )
         self.governance, self.activation_policy = _new_knowledge_rule(governance, activation_policy)
         if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
             raise ValueError("max_concurrency must be an int between 1 and 64.")
@@ -950,6 +961,7 @@ class KnowledgeChecks:
         self.at_use = at_use
         self.unchecked: KnowledgeUncheckedDisplay = unchecked
         self.wrong: KnowledgeWrongHandling = wrong
+        self.show_proposed: bool = show_proposed
         self.while_rechecking = _while_rechecking(while_rechecking)
         _refuse_proceeding_withheld(unchecked, self.while_rechecking, ask_wait)
         self.fresh_for: KnowledgeCheckFreshness | None = (
@@ -1970,16 +1982,18 @@ class _ScopedReader:
         chunks: Any = None,
         *,
         expected_revision: int,
+        expected_sha256: str | None = None,
         evidence: Any = None,
         **_: Any,
     ) -> Any:
-        # Only a correction a knowledge check publishes is written this way, in this scope.
+        # Only a check's correction (published or proposed) is written this way, in this scope.
         return await self._store.append_entry_revision(
             entry,
             chunks,
             expected_revision=expected_revision,
             evidence=evidence,
             access_scope=self._scope,
+            **({} if expected_sha256 is None else {"expected_sha256": expected_sha256}),
         )
 
     def bound_access_scope(self) -> KnowledgeAccessScope | None:
@@ -2082,12 +2096,17 @@ class _LimitedReader:
         chunks: Any = None,
         *,
         expected_revision: int,
+        expected_sha256: str | None = None,
         evidence: Any = None,
         **_: Any,
     ) -> Any:
         async with self._limit:
             saved = await self._knowledge.append_entry_revision(
-                entry, chunks, expected_revision=expected_revision, evidence=evidence
+                entry,
+                chunks,
+                expected_revision=expected_revision,
+                evidence=evidence,
+                **({} if expected_sha256 is None else {"expected_sha256": expected_sha256}),
             )
         if isinstance(saved, KnowledgeEntry):
             self._facts.entries[saved.id] = saved
@@ -2097,9 +2116,25 @@ class _LimitedReader:
         bound = getattr(self._knowledge, "bound_access_scope", None)
         return bound() if callable(bound) else None
 
-    async def get_review_entry(self, entry_id: str) -> Any:
+    def _review_reader(self) -> Callable[[str], Awaitable[Any]] | None:
         read = getattr(self._knowledge, "get_review_entry", None)
-        if not callable(read):
+        if callable(read):
+            return read
+        from cayu.knowledge.base import KnowledgeStore
+
+        if isinstance(self._knowledge, KnowledgeStore):
+            scope = self._knowledge.bound_access_scope()
+            if isinstance(scope, KnowledgeAccessScope):
+                review_scope = knowledge_review_scope(scope)
+                return functools.partial(self._knowledge.get_entry, access_scope=review_scope)
+        return None
+
+    def _can_review_read(self) -> bool:
+        return self._review_reader() is not None
+
+    async def get_review_entry(self, entry_id: str) -> Any:
+        read = self._review_reader()
+        if read is None:
             return None
         async with self._limit:
             return await read(entry_id)

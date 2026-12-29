@@ -33,7 +33,8 @@ A revision a registered check found wrong (an open flag of a reason a check owns
 withheld when the application asks for it: with ``KnowledgeChecks(wrong="propose")``, the
 default, while a correction the check proposed waits for review the model reads the
 proposed text in its place, marked as unreviewed (:data:`KNOWLEDGE_WRONG_PREFIX`); with
-``wrong="withhold"`` the revision is listed without its text until the flag is settled.
+``wrong="withhold"`` or ``show_proposed=False`` the revision is listed without its text
+until the flag is settled.
 A revision a check's correction replaced without review (``wrong="correct"``, or the
 application's rule) is withheld the same way, with the entry's corrected text in its place
 (:data:`KNOWLEDGE_CORRECTED_INFIX`), while that correction is the current revision.
@@ -74,14 +75,17 @@ from cayu.knowledge.checks import (
     DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
     KnowledgeAtUseVerdicts,
     KnowledgeCheckBinding,
+    KnowledgeChecks,
     check_knowledge_at_use,
     current_knowledge_checks,
 )
 from cayu.knowledge.corrections import (
+    _check_correction_owner,
     correction_among,
     knowledge_correction_applied,
     knowledge_correction_audience,
     knowledge_correction_id,
+    knowledge_correction_target,
     pending_knowledge_correction,
     recreated_correction_id,
 )
@@ -729,7 +733,9 @@ async def _last_look(
         async with _on_its_own("flags", until):
             await facts.read_flags(binding.notices, knowledge, wanted)
     wrong = (
-        {} if binding.checks.wrong == "withhold" else {r: _wrong(binding, facts, r) for r in wanted}
+        {}
+        if binding.checks.wrong == "withhold" or not binding.checks.show_proposed
+        else {r: _wrong(binding, facts, r) for r in wanted}
     )
     ids = [
         ref.entry_id
@@ -811,7 +817,18 @@ def _decide(
     stand_ins, unchecked = {}, set()
     for ref in wanted:
         wrong = _wrong(binding, facts, ref)
-        stand_in = _stand_in(ref, wrong, facts.entries, withhold=checks.wrong == "withhold")
+        stand_in = _stand_in(
+            ref,
+            wrong,
+            facts.entries,
+            withhold=checks.wrong == "withhold" or not checks.show_proposed,
+        )
+        if (
+            stand_in is None
+            and (hidden := _hidden_check_proposal(facts.entries.get(ref.entry_id), checks))
+            is not None
+        ):
+            stand_in = (hidden, None)
         if stand_in is not None:
             stand_ins[ref] = stand_in
         elif (
@@ -839,6 +856,76 @@ def _decide(
     )
 
 
+def _hidden_check_proposal(
+    entry: KnowledgeEntry | None, checks: KnowledgeChecks
+) -> KnowledgeWrongNote | None:
+    """With ``show_proposed=False``, a pending correction a registered check proposed is
+    withheld even when read directly under its own entry id."""
+
+    if checks.show_proposed or entry is None or entry.status is not KnowledgeStatus.PENDING:
+        return None
+    target = knowledge_correction_target(entry)
+    if target is None or target[1] not in checks.reasons:
+        return None
+    owner = _check_correction_owner(entry)
+    if owner is None:
+        return None
+    reason = target[1]
+    title = next(
+        (check.title for check in checks.checks if check.id == owner and check.title),
+        None,
+    ) or next(
+        (check.title for check in checks.checks if reason in check.reasons and check.title),
+        None,
+    )
+    return KnowledgeWrongNote(title=title or DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE)
+
+
+def _withholding_hidden_check_proposals(
+    notes: KnowledgeUseNotes,
+    entries: Iterable[KnowledgeEntry],
+    checks: KnowledgeChecks | None = None,
+) -> KnowledgeUseNotes:
+    """Withhold any pending check proposal already present in ``entries`` when
+    ``show_proposed=False``, without relying on a follow-up entry read."""
+
+    if checks is None:
+        binding = current_knowledge_checks()
+        checks = None if binding is None else binding.checks
+    if checks is None or checks.show_proposed:
+        return notes
+    added: dict[KnowledgeRevisionRef, KnowledgeWrongNote] = {}
+    for entry in entries:
+        if (note := _hidden_check_proposal(entry, checks)) is not None:
+            ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+            if ref not in notes.wrong:
+                added[ref] = note
+    if not added:
+        return notes
+    refs = frozenset(added)
+    return replace(
+        notes,
+        unchecked=notes.unchecked - refs,
+        rechecking=notes.rechecking - refs,
+        withheld=notes.withheld | refs,
+        wrong=MappingProxyType({**notes.wrong, **added}),
+    )
+
+
+def _withholding_unverified_read(
+    notes: KnowledgeUseNotes, ref: KnowledgeRevisionRef
+) -> KnowledgeUseNotes:
+    """Fail closed on a direct read when ``show_proposed=False`` and the entry metadata
+    could not be loaded to verify it is not a hidden pending check proposal."""
+
+    return replace(
+        notes,
+        unchecked=notes.unchecked - {ref},
+        rechecking=notes.rechecking - {ref},
+        withheld=notes.withheld | {ref},
+    )
+
+
 def _stand_in(
     ref: KnowledgeRevisionRef,
     flags: Mapping[str, KnowledgeFlag],
@@ -856,10 +943,10 @@ def _stand_in(
     or a recall frozen before the correction.
 
     Otherwise the flags decide, whether or not they are shown: with ``withhold``
-    (``wrong="withhold"``) every such revision is withheld; otherwise only one with a
-    correction waiting for review, the correction shown in its place. A correction of an
-    entry that was deleted for good and created again under its ID says nothing of the new
-    one, which has its own correction or shows its text.
+    (``wrong="withhold"`` or ``show_proposed=False``) every such revision is withheld;
+    otherwise only one with a correction waiting for review, the correction shown in its
+    place. A correction of an entry that was deleted for good and created again under its ID
+    says nothing of the new one, which has its own correction or shows its text.
     """
 
     current = entries.get(ref.entry_id)

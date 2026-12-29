@@ -2506,18 +2506,40 @@ def inbox_operations(
         )
         return settled, proposal
 
+    def redact_hidden_settlement(
+        state: InboxItemState, auth_context: AuthContext | None
+    ) -> InboxItemState:
+        """Keep who decided a hidden archived revision and why only for that reviewer or
+        a full-access caller."""
+
+        settled = state.settlement
+        if settled is None:
+            return state
+        identity, annotations = _knowledge_reviewer_attribution(auth_context)
+        mine = settled.decided_by == knowledge_decider(annotations, identity)
+        if mine or has_full_access(auth_context, control_plane_roles):
+            return state
+        return state.model_copy(
+            update={"settlement": settled.model_copy(update={"decided_by": None, "reason": None})}
+        )
+
     async def readback(
         workflow: KnowledgeReviewWorkflow,
         locator: _KnowledgeLocator,
         auth_context: AuthContext | None,
     ) -> tuple[InboxItemState, KnowledgeEntry] | None:
         """The proposal's state after a decision. Read in the access scope first, then as a
-        reviewer: a kept correction is archived as applied, which a scope without archived
-        entries (an agent's recall scope) can't read back."""
+        reviewer: a kept correction is archived as applied, and a dropped revision whose
+        entry later gained a new pending revision has an archived successor, both of which a
+        scope without archived entries (an agent's recall scope) can't read back."""
 
         current = await knowledge_item_state(workflow, locator, auth_context)
-        if current is None and workflow.review_access_scope != workflow.access_scope:
-            current = await knowledge_item_state(workflow, locator, auth_context, review=True)
+        if (
+            current is None or current[0].status == "unavailable"
+        ) and workflow.review_access_scope != workflow.access_scope:
+            reviewed = await knowledge_item_state(workflow, locator, auth_context, review=True)
+            if reviewed is not None:
+                return redact_hidden_settlement(reviewed[0], auth_context), reviewed[1]
         return current
 
     async def settle_knowledge_item(
@@ -3041,12 +3063,27 @@ def inbox_operations(
         elif isinstance(locator, _KnowledgeLocator) and knowledge_review_workflow is not None:
             workflow = knowledge_review_workflow()
             known = await knowledge_item_state(workflow, locator, auth_context)
+            hidden_settled = False
+            if (
+                known is not None
+                and known[0].status == "unavailable"
+                and workflow.review_access_scope != workflow.access_scope
+            ):
+                # Revision `locator.revision + 1` is archived (dropped), while a newer
+                # pending revision lets `locator.revision` stay readable in the access scope.
+                reviewed = await knowledge_item_state(workflow, locator, auth_context, review=True)
+                if reviewed is not None and reviewed[0].status == "settled":
+                    known = reviewed
+                    hidden_settled = True
             # A pending item was checked with the notes it shows, and isn't read again.
             if known is not None and (
                 known[0].item is not None
                 or await inbox_gate.permits_proposal(auth_context, workflow, known[1])
             ):
-                return known[0], (workflow, locator)
+                state = (
+                    redact_hidden_settlement(known[0], auth_context) if hidden_settled else known[0]
+                )
+                return state, (workflow, locator)
         elif isinstance(locator, _NoticeLocator) and notice_store is not None:
             checked = await checked_notice(locator, auth_context)
             if checked is not None:
@@ -3290,6 +3327,13 @@ def inbox_operations(
             answer = await settle_notice_item(source.locator, state, body, auth_context)
         else:
             workflow, locator = source
+            if (
+                state.status in {"settled", "unavailable"}
+                and workflow.review_access_scope != workflow.access_scope
+            ):
+                repeated = await repeated_hidden_drop(item_id, body, auth_context)
+                if repeated is not None:
+                    return repeated
             answer = await settle_knowledge_item(workflow, locator, state, body, auth_context)
             cayu_app._knowledge_decided()
         if answer.item.status != "settled" or answer.item.settlement is None:
@@ -3341,15 +3385,7 @@ def inbox_operations(
             )
         identity, annotations = _knowledge_reviewer_attribution(auth_context)
         mine = settled.decided_by == knowledge_decider(annotations, identity)
-        shown = (
-            state
-            if mine or has_full_access(auth_context, control_plane_roles)
-            else state.model_copy(
-                update={
-                    "settlement": settled.model_copy(update={"decided_by": None, "reason": None})
-                }
-            )
-        )
+        shown = redact_hidden_settlement(state, auth_context)
         if applied:
             if body.decision != "keep" or not mine:
                 raise _state_conflict(shown)

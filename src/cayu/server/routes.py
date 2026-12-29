@@ -9887,6 +9887,7 @@ def create_router(
                 reviewer_identity=reviewer_identity,
                 reviewer_version=KNOWLEDGE_REVIEWER_VERSION,
                 annotations=reviewer_annotations,
+                expected_revision=None if body is None else body.expected_revision,
             ),
             entry_id,
             auth_context,
@@ -9922,6 +9923,7 @@ def create_router(
                 reviewer_identity=reviewer_identity,
                 reason=cayu_app.redact_json(reason),
                 annotations=reviewer_annotations,
+                expected_revision=None if body is None else body.expected_revision,
             )
 
         return await _apply_knowledge_review_action(drop, entry_id, auth_context)

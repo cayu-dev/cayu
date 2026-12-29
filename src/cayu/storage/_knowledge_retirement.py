@@ -28,6 +28,7 @@ from cayu.knowledge._change_evidence import (
     named_sources,
 )
 from cayu.knowledge._revision_rules import ARCHIVE_METADATA_KEY
+from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
     knowledge_correction_target,
@@ -155,6 +156,14 @@ async def keep_retirement(
 
     kept = await _kept_before(workflow, proposal)
     replayed = kept is not None
+    if kept is not None and expected_revision is not None:
+        kept_rev = (
+            proposal.revision
+            if proposal.status is KnowledgeStatus.PENDING
+            else proposal.revision - 1
+        )
+        if kept_rev != expected_revision:
+            raise KnowledgeActivationConflict("operation_mismatch")
     if kept is None:
         pending = await workflow._require_pending_entry(
             proposal.id, expected_revision=expected_revision

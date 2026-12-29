@@ -63,6 +63,9 @@ from cayu.knowledge._access_rules import (
     _require_knowledge_activation_retirement_access as _require_knowledge_activation_retirement_access,
 )
 from cayu.knowledge._access_rules import (
+    _require_knowledge_append_current_access as _require_knowledge_append_current_access,
+)
+from cayu.knowledge._access_rules import (
     _require_knowledge_entry_access as _require_knowledge_entry_access,
 )
 from cayu.knowledge._access_rules import (

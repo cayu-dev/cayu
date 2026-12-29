@@ -596,3 +596,162 @@ def test_a_repeated_drop_asks_the_rule_about_the_revision_it_answers_with(agent_
         rule.kind = kind
         hidden = agent.reject(agent.first, "drop-1")
         assert hidden.status_code == 404, hidden.text
+
+
+def test_approve_and_reject_enforce_optional_expected_revision(agent_for) -> None:
+    agent = agent_for("active+pending")
+    with agent:
+        # Advance the waiting proposal to revision 2.
+        async def replace_wording(store, scope):
+            write_scope = agent.scope if agent.backend == "memory" else scope
+            reader = scoped_knowledge_reader(store, write_scope)
+            entry = await reader.get_entry(agent.entry_id)
+            assert await propose_knowledge_correction(
+                reader,
+                entry,
+                KnowledgeCorrection(text="Refunds use compute_new_refund."),
+                reason=REASON,
+                check_id="function-names",
+                evidence=KnowledgeContradictionEvidence(
+                    source="code-index", summary="compute_refund is now compute_new_refund."
+                ),
+                at=datetime.now(UTC),
+            )
+
+        asyncio.run(agent._privileged(replace_wording))
+        assert agent.read(agent.proposal).revision == 2
+
+        # Keeping or dropping with stale revision 1 is refused (409).
+        stale_keep = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/approve",
+            headers={**agent.first, "Idempotency-Key": f"{agent.entry_id}-stale-keep"},
+            json={"expected_revision": 1},
+        )
+        assert stale_keep.status_code == 409, stale_keep.text
+        stale_drop = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/reject",
+            headers={**agent.first, "Idempotency-Key": f"{agent.entry_id}-stale-drop"},
+            json={"expected_revision": 1, "reason": "Stale."},
+        )
+        assert stale_drop.status_code == 409, stale_drop.text
+
+        # Keeping with current revision 2 succeeds, and replaying with revision 1 is refused.
+        keep_headers = {**agent.first, "Idempotency-Key": f"{agent.entry_id}-keep-rev2"}
+        kept = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/approve",
+            headers=keep_headers,
+            json={"expected_revision": 2, "reason": "Reviewed rev 2."},
+        )
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["revision"] == 2
+        assert agent.read(agent.entry_id).text == "Refunds use compute_new_refund."
+        replayed_same = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/approve",
+            headers=keep_headers,
+            json={"expected_revision": 2, "reason": "Reviewed rev 2."},
+        )
+        assert replayed_same.status_code == 200, replayed_same.text
+        replayed_wrong_rev = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/approve",
+            headers=keep_headers,
+            json={"expected_revision": 1, "reason": "Reviewed rev 2."},
+        )
+        assert replayed_wrong_rev.status_code == 409, replayed_wrong_rev.text
+
+
+def test_reject_accepts_matching_expected_revision_and_refuses_mismatch_on_replay(
+    agent_for,
+) -> None:
+    agent = agent_for("active+pending")
+    with agent:
+        headers = {**agent.first, "Idempotency-Key": f"{agent.entry_id}-drop-rev1"}
+        dropped = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/reject",
+            headers=headers,
+            json={"expected_revision": 1, "reason": "Not right."},
+        )
+        assert dropped.status_code == 200, dropped.text
+        assert dropped.json()["status"] == "archived"
+        replayed = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/reject",
+            headers=headers,
+            json={"expected_revision": 1, "reason": "Not right."},
+        )
+        assert replayed.status_code == 200, replayed.text
+        mismatched = agent.client.post(
+            f"/api/knowledge/{agent.proposal}/reject",
+            headers=headers,
+            json={"expected_revision": 2, "reason": "Not right."},
+        )
+        assert mismatched.status_code == 409, mismatched.text
+
+
+def test_inbox_replay_and_read_of_dropped_revision_after_check_reproposes(agent_for) -> None:
+    agent = agent_for("active+pending")
+    with agent:
+        item_1 = agent.item(agent.first)
+        assert item_1 is not None
+
+        first_drop = agent.settle(agent.first, item_1, "drop", reason="Not right.")
+        assert first_drop.status_code == 200, first_drop.text
+        assert first_drop.json()["replayed"] is False
+        assert agent.read(agent.proposal).revision == 2
+
+        # Check re-proposes a different wording as revision 3 (pending).
+        async def repropose(store, scope):
+            write_scope = agent.scope if agent.backend == "memory" else scope
+            reader = scoped_knowledge_reader(store, write_scope)
+            entry = await reader.get_entry(agent.entry_id)
+            assert await propose_knowledge_correction(
+                reader,
+                entry,
+                KnowledgeCorrection(text="Refunds use compute_reproposed_refund."),
+                reason=REASON,
+                check_id="function-names",
+                evidence=KnowledgeContradictionEvidence(
+                    source="code-index", summary="compute_refund is now compute_reproposed_refund."
+                ),
+                at=datetime.now(UTC),
+            )
+
+        asyncio.run(agent._privileged(repropose))
+        rev3 = agent.read(agent.proposal)
+        assert (rev3.revision, rev3.status) == (3, _PENDING)
+
+        # GET /api/inbox/{item_1}: first reviewer sees their settled drop; another non-full-access
+        # reviewer sees settled drop with decided_by and reason redacted.
+        first_get = agent.client.get(f"/api/inbox/{item_1}", headers=agent.first)
+        assert first_get.status_code == 200, first_get.text
+        assert first_get.json()["status"] == "settled"
+        assert first_get.json()["settlement"]["decision"] == "drop"
+        assert first_get.json()["settlement"]["reason"] == "Not right."
+        assert first_get.json()["settlement"]["decided_by"] is not None
+
+        second_get = agent.client.get(f"/api/inbox/{item_1}", headers=agent.second)
+        assert second_get.status_code == 200, second_get.text
+        assert second_get.json()["status"] == "settled"
+        assert second_get.json()["settlement"]["decision"] == "drop"
+        assert second_get.json()["settlement"]["decided_by"] is None
+        assert second_get.json()["settlement"]["reason"] is None
+
+        # Retrying the drop replays 200 (not 409 unavailable).
+        retry_drop = agent.settle(agent.first, item_1, "drop", reason="Not right.")
+        assert retry_drop.status_code == 200, retry_drop.text
+        assert retry_drop.json()["replayed"] is True
+        assert retry_drop.json()["item"]["status"] == "settled"
+        assert retry_drop.json()["item"]["settlement"]["reason"] == "Not right."
+
+        # Another reason or conflicting keep on item_1 gets 409.
+        assert agent.settle(agent.first, item_1, "drop", reason="Other.").status_code == 409
+        assert agent.settle(agent.first, item_1, "keep").status_code == 409
+
+        # Second reviewer retrying drop gets 200 replayed with redacted attribution.
+        second_retry = agent.settle(agent.second, item_1, "drop")
+        assert second_retry.status_code == 200, second_retry.text
+        assert second_retry.json()["replayed"] is True
+        assert second_retry.json()["item"]["settlement"]["decided_by"] is None
+        assert second_retry.json()["item"]["settlement"]["reason"] is None
+
+        # The new revision 3 is listed in the inbox with dropped_before populated.
+        item_3 = agent.item(agent.first)
+        assert item_3 is not None and item_3 != item_1

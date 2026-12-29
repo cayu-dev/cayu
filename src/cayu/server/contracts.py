@@ -4134,7 +4134,10 @@ class _KnowledgeReviewReason(ApiBaseModel):
 
 
 class KnowledgeReviewDecisionRequest(_KnowledgeReviewReason):
-    """An optional body for `approve` and `reject`: why the reviewer decided so."""
+    """An optional body for `approve` and `reject`: why the reviewer decided so, and
+    optionally which revision they read."""
+
+    expected_revision: StrictInt | None = Field(default=None, ge=1, le=MAX_KNOWLEDGE_REVISION)
 
 
 class RetireKnowledgeResponse(ApiBaseModel):

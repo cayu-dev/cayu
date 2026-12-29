@@ -2080,6 +2080,13 @@ the flag every wrong verdict raises:
   "Correcting directly" below), and the model is shown the corrected text in place of
   the old revision's.
 
+`KnowledgeChecks(show_proposed=False)` keeps writing corrections as proposals for review,
+while showing every revision with an open flag a registered check raised — and any pending
+correction a registered check proposed, even when read directly under its own entry id — as
+`wrong="withhold"` shows it, on every path and until the flag is settled: the model sees
+neither the wrong text nor the unreviewed correction. It is refused together with
+`wrong="withhold"`, which writes no correction. The default is `show_proposed=True`.
+
 The default follows the application's rule for new knowledge. Cayu has no
 application-wide place for that rule: an application gives it to each knowledge tool
 (`RememberKnowledgePolicy(governance=...)` and the tool's `activation_policy`). So the
@@ -2174,7 +2181,8 @@ Use this correction instead; a check proposed it and nobody has reviewed it yet:
 So the session that met the wrong revision carries on with the corrected fact for the
 task in hand. The proposed text is shown within the bound of a flag's text
 (`MAX_SHOWN_CORRECTION_TEXT_BYTES`), with secrets redacted as the flag's are. In withhold
-mode the line ends "Its text is not shown until the flag is settled." This holds with
+mode, or with `show_proposed=False`, the line ends "Its text is not shown until the flag is
+settled." This holds with
 flags hidden too: it is about the text, not the flag. It also holds with
 `KnowledgeChecks(at_use=False)`: no check runs at use then, but what the checks recorded
 (an open flag a check raised, on the schedule or after a change) still withholds the
@@ -2209,8 +2217,13 @@ proposer; a check's correction is logged, and its flag stands alone. A keep that
 published with the reviewer's notes is refused before the decision is recorded.
 
 One proposal per revision and reason: its id comes from the entry, the revision and the
-flag's reason (`knowledge_correction_id`), so finding the same thing again, at use, on the
-next pass, in another session or in two at once, writes nothing more. An entry created again
+flag's reason (`knowledge_correction_id`). Finding the same text, title and basis again,
+at use, on the next pass, in another session or in two at once, writes nothing more. When
+the same check finds the same revision wrong for the same reason with another text, title
+or basis while its proposal still waits, the newer wording is written as the next pending
+revision of that same proposal entry, so the reviewer reads the latest wording and the
+model (with `show_proposed=True`) sees it too. A proposal written by a person, a model
+(including an agent recheck) or application code is never replaced by a check. An entry created again
 under the ID of one that was deleted for good has the same revision numbers. When that id
 already holds a proposal for the earlier entry, the new one's proposal gets an id of its own,
 and the earlier one can only be dropped. `find_knowledge_correction` looks at both ids and
@@ -2234,9 +2247,16 @@ entries can read that, while the applied proposal is archived. Repeating the kee
 same operation id answers the same; a keep of a correction someone else kept is refused
 (409), naming the revision it became. The inbox answers a kept correction as settled
 ("keep"), on the first call and on a repeat by whoever kept it, also for a scope without
-archived entries; anyone else gets its settled state as a conflict, as for any keep. Dropping it archives the
-proposal and leaves the revision flagged; the dropped proposal keeps its id, so the same
-correction is never proposed again for that revision and reason. While it waits, a
+archived entries; anyone else gets its settled state as a conflict, as for any keep.
+Pass `--revision N` to `cayu knowledge keep` or `cayu knowledge drop` (or
+`expected_revision` to the routes behind them) to decide only on the revision you read; the
+inbox passes it automatically, so a keep or drop on a wording that a check has since
+replaced is refused. Dropping it archives the
+proposal and leaves the revision flagged; the dropped proposal keeps its id, so that
+dropped wording is never proposed again for that revision and reason. When the same check
+later proposes a different wording for that revision and reason, it is written as the next
+pending revision of the same entry, carrying the digests of the dropped wordings in
+`cayu:correction` so none of them comes back. While it waits, a
 proposal has the audience and retention of the revision it corrects (its namespace,
 labels, visibility, source fields and `expires_at`).
 

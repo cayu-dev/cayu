@@ -1086,6 +1086,7 @@ async def drop_proposal(
     reviewer_identity: str,
     reason: str | None,
     annotations: dict[str, object],
+    expected_revision: int | None = None,
 ) -> KnowledgeReviewRejection:
     """Drop a pending proposal and record who did, or replay that drop.
 
@@ -1104,12 +1105,14 @@ async def drop_proposal(
     try:
         if merges:
             revision = entry.revision - (0 if entry.status is KnowledgeStatus.PENDING else 1)
+            if expected_revision is not None and expected_revision != revision:
+                raise KnowledgePublicationConflict("revision_mismatch")
         else:
             revision = await reviewed_decision_revision(
                 owner,
                 entry,
                 operation_id,
-                expected_revision=None,
+                expected_revision=expected_revision,
                 from_status=KnowledgeStatus.PENDING,
             )
         return await owner.reject(
@@ -1123,6 +1126,10 @@ async def drop_proposal(
             annotations={**annotations, DROP_OPERATION_ANNOTATION: operation_id},
         )
     except KnowledgePublicationConflict as exc:
+        if exc.reason == "revision_mismatch":
+            raise ValueError(
+                f"Knowledge entry {entry_id!r} is no longer at revision {expected_revision}."
+            ) from exc
         raise ValueError(
             f"Knowledge entry {entry_id!r} can't be dropped under this operation ID: "
             "it isn't pending, or the operation recorded a different decision."

@@ -34874,8 +34874,21 @@
     },
     "KnowledgeReviewDecisionRequest": {
       "additionalProperties": false,
-      "description": "An optional body for `approve` and `reject`: why the reviewer decided so.",
+      "description": "An optional body for `approve` and `reject`: why the reviewer decided so, and\noptionally which revision they read.",
       "properties": {
+        "expected_revision": {
+          "anyOf": [
+            {
+              "maximum": 2147483647.0,
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Revision"
+        },
         "reason": {
           "anyOf": [
             {

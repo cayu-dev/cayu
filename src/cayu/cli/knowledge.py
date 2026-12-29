@@ -98,15 +98,14 @@ def add_knowledge_parser(subparsers: Any) -> None:
                 else f"Why you {name} it, recorded with the decision."
             ),
         )
-        if name == "archive":
-            action.add_argument(
-                "--revision",
-                type=_revision,
-                help=(
-                    "Archive only if the entry is still at this revision (from "
-                    "`cayu knowledge show`)."
-                ),
-            )
+        action.add_argument(
+            "--revision",
+            type=_revision,
+            help=(
+                f"{name.capitalize()} only if the entry is still at this revision (from "
+                "`cayu knowledge show`)."
+            ),
+        )
         add_action_target_options(action)
 
     prune = commands.add_parser(

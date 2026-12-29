@@ -16,7 +16,11 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from cayu.knowledge._sources import knowledge_source_count
-from cayu.knowledge.at_use import KnowledgeUseNotes, knowledge_use_notes
+from cayu.knowledge.at_use import (
+    KnowledgeUseNotes,
+    _withholding_hidden_check_proposals,
+    knowledge_use_notes,
+)
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 from cayu.knowledge.similarity import (
@@ -278,6 +282,8 @@ class FindKnowledgeTool(Tool):
             for entry, match in zip(matched, matches, strict=True)
         ]
         # Flags are about kept revisions; an unreviewed proposal is never shown as one.
+        # With show_proposed=False, pending check corrections already in ``matched`` are
+        # withheld directly from this snapshot so a follow-up read timeout can't leak them.
         kept = {
             entry.id: KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
             for entry in matched
@@ -288,6 +294,15 @@ class FindKnowledgeTool(Tool):
             flags=_flag_store(self._flags),
             **_check_arguments(self._run_checks, self._flags, store, ctx),
         )
+        if self._run_checks:
+            notes = _withholding_hidden_check_proposals(notes, matched)
+        hidden_proposals = {
+            entry.id: ref
+            for entry in matched
+            if entry.status is KnowledgeStatus.PENDING
+            and (ref := KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision))
+            in notes.withheld
+        }
         # Like flags, the mark is about kept revisions only.
         kept_rows = [
             (entry, row) for entry, row in zip(matched, rows, strict=True) if entry.id in kept
@@ -298,10 +313,12 @@ class FindKnowledgeTool(Tool):
             [row for _, row in kept_rows],
             enabled=self._mark_unrecheckable,
         )
+        checked = {**kept, **hidden_proposals}
         for row in rows:
-            ref = kept.get(row["entry_id"])
-            if ref is not None:
+            if (ref := kept.get(row["entry_id"])) is not None:
                 _attach_flag_payloads(row, notes, ref, self._flags, redactor)
+                _attach_check_payload(row, notes, ref)
+            elif (ref := hidden_proposals.get(row["entry_id"])) is not None:
                 _attach_check_payload(row, notes, ref)
         # Kept entries only, as with flags: a proposal isn't kept knowledge. A comparison
         # returns no search result, so it adds to no lookup count.
@@ -310,7 +327,7 @@ class FindKnowledgeTool(Tool):
         )
         return ToolResult(
             content=_format_matches(
-                rows, kept, compared=len(entries), more=more, notes=notes, redactor=redactor
+                rows, checked, compared=len(entries), more=more, notes=notes, redactor=redactor
             ),
             structured={
                 "matches": rows,

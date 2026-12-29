@@ -62,6 +62,8 @@ from cayu.knowledge.at_use import (
 )
 from cayu.knowledge.at_use import (
     KnowledgeUseNotes,
+    _withholding_hidden_check_proposals,
+    _withholding_unverified_read,
     current_knowledge_flag_store,
     knowledge_flag_lines,
     knowledge_use_notes,
@@ -882,6 +884,8 @@ class SearchKnowledgeTool(Tool):
             flags=_flag_store(self._flags),
             **_check_arguments(self._run_checks, self._flags, store, ctx),
         )
+        if self._run_checks:
+            notes = _withholding_hidden_check_proposals(notes, [hit.entry for hit in filtered_hits])
         hits = [
             _knowledge_hit_payload(
                 hit,
@@ -3897,6 +3901,10 @@ class ListKnowledgeTool(Tool):
             flags=_flag_store(self._flags),
             **_check_arguments(self._run_checks, self._flags, store, ctx),
         )
+        if self._run_checks:
+            notes = _withholding_hidden_check_proposals(
+                notes, [item.entry for item in exposed_entries]
+            )
         entries = [
             _knowledge_list_item_payload(
                 item,
@@ -4125,6 +4133,18 @@ class ReadKnowledgeTool(Tool):
             if read_ref is None or check == "withheld"
             else await _read_validity(store, read_ref)
         )
+        if self._run_checks and read_ref is not None and check != "withheld":
+            if read is not None:
+                notes = _withholding_hidden_check_proposals(notes, [read[0]])
+            elif (
+                (binding := current_knowledge_checks()) is not None
+                and binding.checks.checks
+                and not binding.checks.show_proposed
+            ):
+                notes = _withholding_unverified_read(notes, read_ref)
+            check = notes.check_state(read_ref)
+            if check == "withheld":
+                read = None
         validity = None if read is None else read[1]
         evidence = (
             None
@@ -4342,11 +4362,20 @@ class _ScopedKnowledgeStoreHandle:
         return await self._store.create_entry(entry, chunks, **extra)
 
     async def append_entry_revision(
-        self, entry, chunks=None, *, expected_revision, evidence=None, access_scope=None
+        self,
+        entry,
+        chunks=None,
+        *,
+        expected_revision,
+        expected_sha256=None,
+        evidence=None,
+        access_scope=None,
     ):
-        # Only a correction or change published without review is written this way, and
-        # always in the tool's own scope, whatever ``access_scope`` says.
+        # Only a correction or change is written this way, and always in the tool's own
+        # scope, whatever ``access_scope`` says.
         extra = {} if evidence is None else {"evidence": evidence}
+        if expected_sha256 is not None:
+            extra["expected_sha256"] = expected_sha256
         if not self._scope_is_store_bound:
             extra["access_scope"] = self._access_scope
         return await self._store.append_entry_revision(

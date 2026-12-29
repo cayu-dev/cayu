@@ -42,8 +42,10 @@ def test_graph_http_admits_once_and_rejects_changed_content():
         ["task", "resume", "one"],
         ["task", "cancel", "one", "--reason", "No longer needed"],
         ["knowledge", "keep", "one", "--operation-id", "review"],
+        ["knowledge", "keep", "one", "--operation-id", "review", "--revision", "2"],
         ["knowledge", "drop", "one"],
         ["knowledge", "drop", "one", "--operation-id", "drop-one", "--reason", "Duplicate"],
+        ["knowledge", "drop", "one", "--revision", "3"],
         ["knowledge", "archive", "one", "--reason", "Stale"],
     ],
 )
@@ -72,6 +74,8 @@ def test_actions_use_server_api(command, monkeypatch, capsys):
     )
     assert main([*command, "--server-url", "http://127.0.0.1:8123", "--json"]) == 0
     assert len(calls) == 1
+    if "--revision" in command:
+        assert calls[0][1]["expected_revision"] == int(command[command.index("--revision") + 1])
     assert json.loads(capsys.readouterr().out)["result"] == receipt
 
 

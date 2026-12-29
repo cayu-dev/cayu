@@ -38,6 +38,7 @@ from cayu.knowledge._access_rules import (
     _KnowledgeMaintenanceAccessSnapshot,
     _KnowledgeRelationAccessSnapshot,
     _require_knowledge_activation_retirement_access,
+    _require_knowledge_append_current_access,
     _require_knowledge_entry_access,
     _require_knowledge_successor_access,
     _require_session_label_keys,
@@ -1580,7 +1581,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 actual_revision=None,
             )
-        _require_knowledge_entry_access(access_scope, current, operation=operation)
+        _require_knowledge_append_current_access(access_scope, current, entry, operation=operation)
         if current.revision != expected_revision:
             raise KnowledgeRevisionConflict(
                 entry.id,

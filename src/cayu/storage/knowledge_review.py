@@ -573,6 +573,24 @@ class KnowledgeReviewWorkflow:
             self._require_entry_in_scope(entry)
         return entry, scope
 
+    async def load_review_activation(self, operation_id: str) -> KnowledgeActivationReceipt | None:
+        """The activation receipt ``operation_id`` recorded, as a reviewer reads it: through
+        the access scope, then, when that finds none, through the review scope."""
+
+        clean_operation_id = require_clean_nonblank(operation_id, "operation_id")
+        raw = await self.store.load_activation_receipt(
+            clean_operation_id, access_scope=self.access_scope
+        )
+        if raw is None and self.review_access_scope != self.access_scope:
+            try:
+                raw = await self.store.load_activation_receipt(
+                    clean_operation_id, access_scope=self.review_access_scope
+                )
+            except KnowledgeAccessDenied as exc:
+                if exc.operation != "access_scope_override":
+                    raise
+        return raw
+
     async def load_review_publication(
         self, operation_id: str
     ) -> KnowledgePublicationReceipt | None:
@@ -977,6 +995,20 @@ class KnowledgeReviewWorkflow:
                 raise ValueError(
                     f"Knowledge entry {kept.proposal_id!r} was already kept: {became}."
                 )
+            if expected_revision is not None:
+                raw_prior = await self.load_review_activation(operation_id)
+                if raw_prior is not None:
+                    kept_rev = raw_prior.authority.request.candidate_entry.revision
+                else:
+                    archived = await self.get_review_entry(entry_id)
+                    if archived is None:
+                        kept_rev = None
+                    elif proposes_retirement(archived):
+                        kept_rev = archived.revision - 1
+                    else:
+                        kept_rev = archived.revision - 2 if archived.revision >= 3 else None
+                if kept_rev is not None and kept_rev != expected_revision:
+                    raise KnowledgeActivationConflict("operation_mismatch")
             return replace(kept, replayed=True)
         proposal = await self.get_review_entry(entry_id)
         if proposal is not None and merges_entries(proposal):
