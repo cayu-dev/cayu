@@ -976,6 +976,14 @@ def inbox_operations(
     ) -> InboxItem:
         assert action.attention_id is not None
         projected = _serialize_pending_action(cayu_app, action)
+        stored = projected.get("decision") if kind == "approval" else None
+        title = projected["title"]
+        if stored:
+            actor = f" by {stored['decided_by']}" if stored.get("decided_by") else ""
+            when = f" at {stored['decided_at']}" if stored.get("decided_at") else ""
+            title = (
+                f"Decision recorded ({stored['decision']}){actor}{when}. Waiting to finish. {title}"
+            )
         locator = _SessionLocator(
             kind, projected["session"]["id"], action.event.sequence, action.attention_id
         )
@@ -987,7 +995,7 @@ def inbox_operations(
             session_title=(titles or {}).get(action.session.id),
             agent_name=projected["session"]["agent_name"],
             created_at=action.event.event.timestamp,
-            title=projected["title"],
+            title=title,
             detail=projected["detail"],
             tool_name=projected["tool_name"],
             arguments_unavailable_reason=(
@@ -1004,7 +1012,9 @@ def inbox_operations(
             options=projected["options"],
             question_calls=_inbox_calls(action.question_calls, cayu_app),
             decisions=(
-                ["dismiss"]
+                []
+                if stored
+                else ["dismiss"]
                 if kind == "recovery" and recovery is None
                 else inbox_decisions(kind, action.session.execution_deadline)
             ),
@@ -1731,6 +1741,19 @@ def inbox_operations(
             raise HTTPException(
                 status_code=403, detail="Human-review decision is not authorized."
             ) from None
+        if (
+            item.kind == "approval"
+            and body.review_reference is None
+            and item.pending is not None
+            and item.pending.decision is not None
+            and body.decision != item.pending.decision.decision.value
+        ):
+            raise _conflict(
+                "conflict",
+                f"This approval already has a stored decision ({item.pending.decision.decision.value}). "
+                "Finish the stored decision or use close_session to end the session.",
+                await session_item_state(item),
+            )
         request = settlement_request(
             item, body, auth_context, await continuation_loop_policies(item.session.id)
         )

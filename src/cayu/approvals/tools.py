@@ -83,6 +83,17 @@ class ToolApprovalDecision(StrEnum):
     DENY = "deny"
 
 
+class ToolApprovalDecisionConflict(ValueError):
+    """A different decision was stored before the first tool could start."""
+
+    def __init__(self, decision: ToolApprovalDecision) -> None:
+        self.stored_decision = decision
+        super().__init__(
+            f"This approval already has a stored decision ({decision.value}). "
+            "Retry the original request or finish the stored approval."
+        )
+
+
 class ToolApprovalRecoveryOutcome(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"

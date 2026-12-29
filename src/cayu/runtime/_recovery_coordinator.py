@@ -57,6 +57,7 @@ from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
     ToolApprovalDecision,
+    ToolApprovalDecisionConflict,
     ToolApprovalProfileAdoptionRefused,
     ToolApprovalRecoveryOutcome,
     ToolApprovalRecoveryRequest,
@@ -2378,6 +2379,25 @@ class RecoveryCoordinator:
             # become durable authority before that happens.
             can_create_resolution_intent = False
             candidate_error = exc
+        # A decision waiting to start is already final. A contrary answer must
+        # not claim a run merely to tell the caller that it was rejected.
+        if (
+            candidate_intent is not None
+            and candidate_intent.resolution_request_digest is not None
+            and candidate_intent.decision is not request.decision
+            and candidate_history is not None
+            and not candidate_history.has_executed_or_recovered_result
+            and not candidate_history.has_nonexecuting_approval_resolution
+            and candidate_events is not None
+            and not any(
+                event.type is EventType.TOOL_CALL_STARTED
+                and event.payload.get("tool_round_id") == candidate_approval.tool_round_id
+                for event in candidate_events
+            )
+        ):
+            if self._human_review_policy is not None:
+                raise HumanReviewConflict()
+            raise ToolApprovalDecisionConflict(candidate_intent.decision)
         effective_structured_output = _effective_approval_structured_output(
             structured_output=request.structured_output,
             pending_approval=candidate_approval,
@@ -2477,6 +2497,16 @@ class RecoveryCoordinator:
                 admission=self._tool_invocation.admission,
                 redactor=self._secret_redactor,
             )
+        if (
+            profile_adoption is not None
+            and candidate_intent is None
+            and not can_create_resolution_intent
+        ):
+            if candidate_events is None and candidate_error is not None:
+                raise candidate_error
+            raise ToolApprovalProfileAdoptionRefused(
+                "A previous resolution has no exact request identity for adoption."
+            )
         covered = await approval_knowledge_coverage_for(
             self,
             request,
@@ -2520,12 +2550,15 @@ class RecoveryCoordinator:
                     or current_intent.reviewed_approval_digest is not None
                 )
             )
-            if (
-                current_intent is not None
-                and not accepted_request
-                and self._human_review_policy is not None
-            ):
-                raise HumanReviewConflict()
+            if current_intent is not None and not accepted_request:
+                if self._human_review_policy is not None:
+                    raise HumanReviewConflict()
+                if profile_adoption is not None:
+                    # Resuming to report the conflict would also commit the retry's profile.
+                    raise ToolApprovalProfileAdoptionRefused(
+                        "Only an exact retry of the stored decision can adopt a new "
+                        "execution profile."
+                    )
             if stored is not None:
                 checkpoint = stored.claim(loaded_session, checkpoint, self)
             elif foreground_gate is None or not accepted_request:

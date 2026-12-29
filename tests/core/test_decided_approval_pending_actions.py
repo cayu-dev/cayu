@@ -192,6 +192,16 @@ def test_decided_approval_remains_pending_across_stop_points(
                 base_url="http://test",
             ) as client:
                 response = await client.get("/api/pending-actions")
+                inbox = await client.get("/api/inbox")
+                assert inbox.status_code == 200, inbox.text
+                [item] = inbox.json()["items"]
+                assert item["decisions"] == []
+                assert decision in item["title"] and ACTOR.subject in item["title"]
+                opposite = "approve" if decision == "deny" else "deny"
+                refused = await client.post(
+                    f"/api/inbox/{item['id']}/settle", json={"decision": opposite}
+                )
+                assert refused.status_code == 409, refused.text
             assert response.status_code == 200, response.text
             payload = response.json()
             assert payload["issues"] == []

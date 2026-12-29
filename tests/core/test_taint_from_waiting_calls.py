@@ -24,6 +24,7 @@ from cayu import (
 from cayu.approvals import (
     ToolApprovalArgumentsRefused,
     ToolApprovalDecision,
+    ToolApprovalDecisionConflict,
     ToolApprovalProfileAdoptionRefused,
     ToolApprovalRequest,
 )
@@ -499,7 +500,14 @@ def test_an_approved_round_never_adopts_through_a_denial(
             paused, monkeypatch, then=lambda asked: decided(paused, asked, APPROVE, ends_at=ends_at)
         )
         for decision in decisions:
-            # A person reads this, also when the first call has already run.
+            if decision is DENY and not ran:
+                with pytest.raises(ToolApprovalDecisionConflict) as conflict:
+                    await decided(
+                        paused, asked, decision, clock=two_hours_later if expired else None
+                    )
+                assert conflict.value.stored_decision is APPROVE
+                continue
+            # After dispatch a denial must still explain the earlier effects.
             says = (
                 "This denial ran nothing; calls of the round that finished before it stay done, "
                 "and the session records them. End the session with close_session."
@@ -551,9 +559,11 @@ def test_a_round_adopted_by_its_denial_runs_nothing_later(tmp_path, monkeypatch,
         assert last.type is EventType.SESSION_INTERRUPTED
         assert (paused.ran, await adoptions(paused)) == ([], 1)
         # The other decision is refused. Then the first one again, with the clock set back.
-        for decision in (DENY if expired else APPROVE, settles):
-            last = await decided(paused, asked, decision)
-            assert paused.ran == []
+        with pytest.raises(ToolApprovalDecisionConflict) as conflict:
+            await decided(paused, asked, DENY if expired else APPROVE)
+        assert conflict.value.stored_decision is settles
+        last = await decided(paused, asked, settles)
+        assert paused.ran == []
         assert last.type is EventType.SESSION_COMPLETED
 
     asyncio.run(main())
