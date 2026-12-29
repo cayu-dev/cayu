@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 from collections.abc import Mapping, Sequence
@@ -8,8 +9,10 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
+from cayu._exception_state import exception_state
+from cayu._task_wait import CapturedAwaitableOutcome, capture_owned_task_outcome
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
@@ -26,6 +29,7 @@ from cayu.runners._secrets import (
 )
 from cayu.runners._subprocess import (
     SubprocessCommand,
+    _local_cleanup_artifact,
     copy_runner_env,
     merge_runner_env_overrides,
     remove_runner_env,
@@ -44,8 +48,11 @@ from cayu.runners.base import (
     ExecResult,
     Runner,
     RunnerBinaryStreamCapability,
+    RunnerClosedError,
     _clean_runner_preflight,
     _clear_preflight_traceback_frames,
+    _contains_runner_fatal_signal,
+    attach_cancellation_artifacts,
     copy_exec_command,
     runner_workspace_mutation_settlement,
 )
@@ -303,6 +310,48 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
             allow_raw_secret_env=allow_raw_secret_env,
             case_sensitive_env_names=case_sensitive_env,
         )
+        self._active_execs: set[asyncio.Task[CapturedAwaitableOutcome[ExecResult]]] = set()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        active = getattr(self, "_active_execs", None)
+        if not active and self._terminal_lifecycle_task is None:
+            self._close_exec("runner finalization has started")
+            self._closed = True
+            return
+        await self._settle_terminal_lifecycle(
+            self._stop_active_execs,
+            action="close",
+            timeout_s=None,
+        )
+
+    async def _stop_active_execs(self) -> None:
+        active = getattr(self, "_active_execs", None)
+        if not active:
+            return
+        while snapshot := tuple(active):
+            for task in snapshot:
+                task.cancel()
+            await asyncio.gather(*snapshot, return_exceptions=True)
+            for task in snapshot:
+                active.discard(task)
+                if task.cancelled():
+                    continue
+                if task.exception() is not None:
+                    self._poison_exec("local command cleanup could not be confirmed")
+                    continue
+                outcome = task.result()
+                if (
+                    outcome.error is not None
+                    and runner_workspace_mutation_settlement(result=None, error=outcome.error)
+                    == "uncertain"
+                ) or (
+                    outcome.result is not None
+                    and runner_workspace_mutation_settlement(result=outcome.result, error=None)
+                    == "uncertain"
+                ):
+                    self._poison_exec("local command cleanup could not be confirmed")
 
     async def exec(
         self,
@@ -532,6 +581,8 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
             )
         except BaseException as error:
             _clear_preflight_traceback_frames(error)
+            if isinstance(error, RunnerClosedError):
+                attach_cancellation_artifacts(error, [_local_cleanup_artifact(True)])
             subprocess_command = None
             working_dir = ""
             environment = {}
@@ -554,6 +605,13 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
             if declared_secret_env and secret_resolver is not None
             else {}
         )
+        try:
+            self._ensure_exec_open()
+        except RunnerClosedError as closed_error:
+            environment = {}
+            resolved_secrets = {}
+            attach_cancellation_artifacts(closed_error, [_local_cleanup_artifact(True)])
+            raise
         environment = merge_secret_env_values(environment, resolved_secrets)
         environment = remove_runner_env(
             environment,
@@ -590,13 +648,123 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
         # Transfer the raw environment into the subprocess coroutine before
         # crossing an await; this frame must not retain it on cancellation.
         environment = {}
-        try:
+
+        async def _run_tracked() -> ExecResult:
             with nullcontext() if supervised is None else supervised:
-                result = await subprocess_run
-        except BaseException as error:
-            if runner_workspace_mutation_settlement(result=None, error=error) == "uncertain":
-                self._close_exec("local command cleanup could not be confirmed")
+                try:
+                    self._ensure_exec_open()
+                except RunnerClosedError as error:
+                    subprocess_run.close()
+                    attach_cancellation_artifacts(error, [_local_cleanup_artifact(True)])
+                    raise
+                return await subprocess_run
+
+        def _finish_exec_task(
+            task: asyncio.Task[CapturedAwaitableOutcome[ExecResult]],
+        ) -> None:
+            self._active_execs.discard(task)
+            if task.cancelled():
+                subprocess_run.close()
+                if supervised is not None:
+                    supervised.__exit__(None, None, None)
+
+        try:
+            exec_task = asyncio.create_task(capture_owned_task_outcome(_run_tracked))
+        except BaseException:
+            subprocess_run.close()
+            if supervised is not None:
+                supervised.__exit__(None, None, None)
             raise
+        self._active_execs.add(exec_task)
+        exec_task.add_done_callback(_finish_exec_task)
+        caller_cancellation: asyncio.CancelledError | None = None
+        try:
+            while not exec_task.done():
+                try:
+                    await asyncio.wait((exec_task,))
+                except asyncio.CancelledError as exc:
+                    if caller_cancellation is None:
+                        caller_cancellation = exc
+                    exec_task.cancel()
+        finally:
+            if not exec_task.done():
+                exec_task.cancel()
+            else:
+                _finish_exec_task(exec_task)
+
+        outcome: CapturedAwaitableOutcome[ExecResult] | None = (
+            None if exec_task.cancelled() else exec_task.result()
+        )
+        if caller_cancellation is not None:
+            resolved_secrets = {}
+            child_error = None if outcome is None else outcome.error
+            if child_error is not None and _contains_runner_fatal_signal(child_error):
+                raise child_error
+            if outcome is None:
+                artifacts: object = [_local_cleanup_artifact(True)]
+            elif child_error is not None:
+                artifacts = exception_state(child_error, "artifacts")
+            else:
+                assert outcome.result is not None
+                completed_settlement = runner_workspace_mutation_settlement(
+                    result=outcome.result, error=None
+                )
+                if completed_settlement == "uncertain":
+                    self._close_exec("local command cleanup could not be confirmed")
+                artifacts = outcome.result.artifacts or (
+                    [_local_cleanup_artifact(True)] if completed_settlement == "complete" else None
+                )
+            if isinstance(artifacts, list):
+                attach_cancellation_artifacts(
+                    caller_cancellation, cast("list[dict[str, Any]]", artifacts)
+                )
+            if (
+                runner_workspace_mutation_settlement(result=None, error=caller_cancellation)
+                == "uncertain"
+            ):
+                if self._closing or self._closed:
+                    self._poison_exec("local command cleanup could not be confirmed")
+                else:
+                    self._close_exec("local command cleanup could not be confirmed")
+            if child_error is not None:
+                if not isinstance(child_error, asyncio.CancelledError):
+                    raise caller_cancellation from child_error
+                if child_error.__cause__ is not None and caller_cancellation.__cause__ is None:
+                    raise caller_cancellation from child_error.__cause__
+            raise caller_cancellation
+
+        if outcome is None:
+            resolved_secrets = {}
+            if self._closing or self._closed:
+                closed_error = RunnerClosedError("LocalRunner is closed.")
+                attach_cancellation_artifacts(closed_error, [_local_cleanup_artifact(True)])
+                raise closed_error
+            cancelled_error = asyncio.CancelledError()
+            attach_cancellation_artifacts(cancelled_error, [_local_cleanup_artifact(True)])
+            raise cancelled_error
+
+        if outcome.error is not None:
+            resolved_secrets = {}
+            child_error = outcome.error
+            if isinstance(child_error, asyncio.CancelledError) and (self._closing or self._closed):
+                artifacts = exception_state(child_error, "artifacts")
+                if (
+                    runner_workspace_mutation_settlement(result=None, error=child_error)
+                    == "uncertain"
+                ):
+                    self._poison_exec("local command cleanup could not be confirmed")
+                closed_error = RunnerClosedError("LocalRunner is closed.")
+                if isinstance(artifacts, list):
+                    attach_cancellation_artifacts(
+                        closed_error, cast("list[dict[str, Any]]", artifacts)
+                    )
+                raise closed_error
+            if runner_workspace_mutation_settlement(result=None, error=child_error) == "uncertain":
+                self._close_exec("local command cleanup could not be confirmed")
+            raise child_error
+
+        assert outcome.result is not None
+        result = outcome.result
         if runner_workspace_mutation_settlement(result=result, error=None) == "uncertain":
             self._close_exec("local command cleanup could not be confirmed")
         return redact_exec_result(result, resolved_secrets)
