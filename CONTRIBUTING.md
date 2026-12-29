@@ -395,7 +395,7 @@ contracts can change. Pushes to `main`, release tags, and manual CI dispatch run
 gate. Each main run covers changes from any earlier run it cancels.
 The Python test jobs live in `.github/workflows/python-tests.yml`, which `ci.yml` and
 `nightly.yml` call with a store mode. Pull requests run SQLite store variants across 43
-general shards, six Postgres shards, two host-journey shards and the browser-docker lane.
+general shards, six Postgres shards, the host-journey lane and the browser-docker lane.
 Release tags, manual runs and the nightly run every store across 32 general and twelve
 Postgres shards. General and Postgres shards use four pytest workers with work stealing, so
 idle workers take tests from a large file. The shards test on PostgreSQL 16. One more job,

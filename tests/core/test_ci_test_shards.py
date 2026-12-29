@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -281,6 +282,44 @@ def test_work_stealing_shard_records_controller_durations(shard_project, tmp_pat
     measured = json.loads(durations.read_text())
     assert "tests/test_beta.py::test_general[0]" in measured
     assert not any("test_backend" in node and "memory" in node for node in measured)
+
+
+def test_workers_take_their_lane_from_the_controller(shard_project, tmp_path):
+    root = tmp_path / "project"
+    shutil.copytree(shard_project, root, ignore=shutil.ignore_patterns("__pycache__"))
+    # Long enough to split, so the piece assignment has to reach the workers too.
+    (root / "tests/test_split.py").write_text(
+        "import pytest\n@pytest.mark.parametrize('case', range(40))\ndef test_long(case): pass\n"
+    )
+    durations = json.loads((root / ".test_durations").read_text())
+    durations.update({f"tests/test_split.py::test_long[{case}]": 30.0 for case in range(40)})
+    (root / ".test_durations").write_text(json.dumps(durations))
+    lane = next(
+        lane
+        for lane in build_plan(root, "sqlite").lanes.values()
+        if any(unit.path == "tests/test_split.py" and unit.pieces > 1 for unit in lane.units)
+    )
+    (root / "refuse_replanning.py").write_text(
+        "import pytest\nfrom scripts import ci_test_shards\n"
+        "def _refuse(*args, **kwargs):\n"
+        "    raise RuntimeError('a worker planned the suite again')\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_configure(config):\n"
+        "    if hasattr(config, 'workerinput'):\n"
+        "        ci_test_shards.build_plan = _refuse\n"
+    )
+    env = {"CAYU_TEST_STORES": "sqlite"}
+    expected = _nodes(_pytest(root, "--collect-only", "-q", "--ci-shard", lane.name, env=env))
+    assert 0 < sum("test_split.py" in node for node in expected) < 40
+    durations_output = tmp_path / "durations.json"
+    result = _pytest(
+        root,
+        *("-p", "refuse_replanning", "-q", "-n", "2", "--ci-shard", lane.name),
+        *("--ci-durations", str(durations_output)),
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert set(json.loads(durations_output.read_text())) == set(expected)
 
 
 def _alpha_lane(root: Path) -> str:

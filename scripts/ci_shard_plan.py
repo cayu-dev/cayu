@@ -23,13 +23,14 @@ it under the runner's system interpreter.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
 import os
 import re
 import sys
-from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,6 +64,9 @@ class Family:
     shards: Mapping[str, int]
     workers: int | None = None
     pattern: str | None = None
+    # Text every match of `pattern` contains. Finding it first avoids running a
+    # pattern with no literal start over the whole test tree in every lane.
+    literal: str = ""
     qualification_paths: bool = False
     # Work stealing spreads a large file across workers. "loadfile" keeps each
     # file on one worker, for module fixtures that must not run twice at once.
@@ -88,13 +92,15 @@ FAMILIES = (
         POSTGRES_MARKER,
         {"sqlite": 6, "all": 12},
         pattern=r"[Pp]ostgres",
+        literal="ostgres",
     ),
     Family(
         "host-journey",
         "host_journey and not (stress or qualification)",
-        {"sqlite": 2, "all": 2},
+        {"sqlite": 1, "all": 1},
         1,
         r"\bhost_journey\b",
+        "host_journey",
     ),
     # Its module fixture builds one Docker image tag; concurrent builds collide.
     Family(
@@ -103,6 +109,7 @@ FAMILIES = (
         {"sqlite": 1, "all": 1},
         None,
         r"\bbrowser_docker\b",
+        "browser_docker",
         distribution="loadfile",
     ),
     # One worker per lane keeps internally concurrent capacity scenarios
@@ -113,6 +120,7 @@ FAMILIES = (
         {"sqlite": 12, "all": 12},
         1,
         r"mark\.(?:stress|qualification)\b",
+        "mark.",
         qualification_paths=True,
         split_seconds=4 * 60,
         target_minutes=6.0,
@@ -235,14 +243,18 @@ _EVERY_STORE_TESTS = re.compile(
 )
 
 
+@functools.cache
+def _name_keeps_every_store(file: str, test: str) -> bool:
+    return bool(_EVERY_STORE_FILES.search(file) or _EVERY_STORE_TESTS.search(test))
+
+
 def keeps_every_store(nodeid: str) -> bool:
     """Whether a test's store variants all run under every store mode."""
 
     path, _, rest = nodeid.partition("::")
     name = rest.split("[", 1)[0].rsplit("::", 1)[-1]
-    return bool(
-        _EVERY_STORE_FILES.search(path.rsplit("/", 1)[-1]) or _EVERY_STORE_TESTS.search(name)
-    )
+    # Parametrized variants of one test share the answer.
+    return _name_keeps_every_store(path.rsplit("/", 1)[-1], name)
 
 
 def nodeid_variant(nodeid: str, *, protected: bool = False) -> StoreVariant:
@@ -255,8 +267,17 @@ def nodeid_variant(nodeid: str, *, protected: bool = False) -> StoreVariant:
     return StoreVariant(nodeid, (function, masked), store, protected)
 
 
-_IMPORT_FROM = re.compile(r"^\s*from\s+(tests(?:\.\w+)*)\s+import\s+(\([^)]*\)|[^\n]+)", re.M)
-_IMPORT = re.compile(r"^\s*import\s+(tests(?:\.\w+)+)", re.M)
+_IMPORT_FROM = re.compile(r"from\s+(tests(?:\.\w+)*)\s+import\s+(\([^)]*\)|[^\n]+)")
+_IMPORT = re.compile(r"import\s+(tests(?:\.\w+)+)")
+
+
+def _statements(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """Yield the matches that start a line, as ``^\\s*`` would, without its full scan."""
+
+    for match in pattern.finditer(text):
+        start = match.start()
+        if not text[text.rfind("\n", 0, start) + 1 : start].strip():
+            yield match
 
 
 def is_test_file(path: str) -> bool:
@@ -304,7 +325,7 @@ class _Sources:
             return self._imports[relative]
         found: list[str] = []
         text = self.text(relative)
-        for module, names in _IMPORT_FROM.findall(text):
+        for module, names in (match.groups() for match in _statements(_IMPORT_FROM, text)):
             path = self._module_path(module)
             if path:
                 found.append(path)
@@ -312,7 +333,7 @@ class _Sources:
                 path = self._module_path(f"{module}.{name}")
                 if path:
                     found.append(path)
-        for module in _IMPORT.findall(text):
+        for module in (match.group(1) for match in _statements(_IMPORT, text)):
             path = self._module_path(module)
             if path:
                 found.append(path)
@@ -339,14 +360,15 @@ class _Sources:
         self._closures[relative] = tuple(seen)
         return self._closures[relative]
 
-    def _matches(self, relative: str, pattern: re.Pattern[str]) -> bool:
+    def _matches(self, relative: str, pattern: re.Pattern[str], literal: str) -> bool:
         key = (relative, pattern.pattern)
         if key not in self._matched:
-            self._matched[key] = pattern.search(self.text(relative)) is not None
+            text = self.text(relative)
+            self._matched[key] = literal in text and pattern.search(text) is not None
         return self._matched[key]
 
-    def mentions(self, relative: str, pattern: re.Pattern[str]) -> bool:
-        return any(self._matches(path, pattern) for path in self.closure(relative))
+    def mentions(self, relative: str, pattern: re.Pattern[str], literal: str) -> bool:
+        return any(self._matches(path, pattern, literal) for path in self.closure(relative))
 
 
 def _is_qualification_path(path: str) -> bool:
@@ -378,7 +400,7 @@ def family_members(root: Path, files: Sequence[str] | None = None) -> dict[str, 
                 # The root conftest marks this whole tree as qualification.
                 if candidate.qualification_paths:
                     selected.add(path)
-            elif sources.mentions(path, pattern):
+            elif sources.mentions(path, pattern, candidate.literal):
                 selected.add(path)
         members[candidate.name] = frozenset(selected)
     return members

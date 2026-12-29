@@ -112,7 +112,7 @@ jobs:
       fail-fast: false
       matrix:
         # Lanes must match scripts/ci_shard_plan.py FAMILIES.
-        lane: ${{ fromJSON(inputs.stores == 'sqlite' && '["browser-docker", "postgres-conformance-1", "postgres-conformance-2", "postgres-conformance-3", "postgres-conformance-4", "postgres-conformance-5", "postgres-conformance-6", "host-journey-1", "host-journey-2"]' || '["browser-docker", "postgres-conformance-1", "postgres-conformance-2", "postgres-conformance-3", "postgres-conformance-4", "postgres-conformance-5", "postgres-conformance-6", "postgres-conformance-7", "postgres-conformance-8", "postgres-conformance-9", "postgres-conformance-10", "postgres-conformance-11", "postgres-conformance-12", "host-journey-1", "host-journey-2"]') }}
+        lane: ${{ fromJSON(inputs.stores == 'sqlite' && '["browser-docker", "postgres-conformance-1", "postgres-conformance-2", "postgres-conformance-3", "postgres-conformance-4", "postgres-conformance-5", "postgres-conformance-6", "host-journey"]' || '["browser-docker", "postgres-conformance-1", "postgres-conformance-2", "postgres-conformance-3", "postgres-conformance-4", "postgres-conformance-5", "postgres-conformance-6", "postgres-conformance-7", "postgres-conformance-8", "postgres-conformance-9", "postgres-conformance-10", "postgres-conformance-11", "postgres-conformance-12", "host-journey"]') }}
     env:
       CAYU_TEST_STORES: ${{ inputs.stores }}
       CAYU_REQUIRE_POSTGRES_TESTS: "1"

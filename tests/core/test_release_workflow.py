@@ -180,8 +180,7 @@ def test_core_ci_uses_balanced_required_shards_without_coverage() -> None:
     assert '"postgres-conformance-13"' not in specialists
     assert "scripts/run_ci.py --lane specialist" in specialists
     assert '--specialist-lane "${{ matrix.lane }}"' in specialists
-    assert '"host-journey-2"' in specialists
-    assert '"host-journey-3"' not in specialists
+    assert '"host-journey"' in specialists
     assert "--cov" not in specialists
     assert "COVERAGE_FILE" not in specialists
 

@@ -163,6 +163,39 @@ def test_family_members_follow_markers_imports_and_nested_conftests(tmp_path):
     assert members["host-journey"] == {"tests/core/test_journey.py"}
 
 
+def test_a_family_literal_is_part_of_every_pattern_match():
+    samples = {
+        "postgres-conformance": ("Postgres", "postgres_dsn"),
+        "host-journey": ("mark.host_journey",),
+        "browser-docker": ("mark.browser_docker",),
+        "qualification": ("mark.stress", "mark.qualification"),
+    }
+    patterned = [candidate for candidate in FAMILIES if candidate.pattern is not None]
+    assert {candidate.name for candidate in patterned} == set(samples)
+    for candidate in patterned:
+        assert candidate.literal
+        for text in samples[candidate.name]:
+            found = re.search(candidate.pattern, text)
+            assert found is not None and candidate.literal in found.group()
+
+
+def test_tests_imports_are_found_only_at_the_start_of_a_line(tmp_path):
+    (tmp_path / "tests/core").mkdir(parents=True)
+    for name in ("one", "two", "three", "four", "five"):
+        (tmp_path / f"tests/core/{name}.py").write_text("")
+    (tmp_path / "tests/core/test_a.py").write_text(
+        "\n\n  from tests.core import (\n    one,\n    two as other,\n)\n"
+        "\timport tests.core.three\n"
+        "x = 1  # from tests.core import four\n"
+        "y = 'import tests.core.five'\n"
+    )
+    assert plan_module._Sources(tmp_path).imports("tests/core/test_a.py") == (
+        "tests/core/one.py",
+        "tests/core/two.py",
+        "tests/core/three.py",
+    )
+
+
 @pytest.mark.parametrize("mode", STORE_MODES)
 def test_plan_puts_every_file_in_exactly_one_shard_per_family(tmp_path, mode):
     durations = _durations()
@@ -247,7 +280,7 @@ def test_lane_names_match_run_ci_and_workflow_matrices():
     nightly = (_ROOT / ".github/workflows/nightly.yml").read_text()
     sqlite_general_count = family("general").shards["sqlite"]
     assert f"shard: {list(range(1, sqlite_general_count + 1))}" in nightly
-    assert lane_family("host-journey-2") == (family("host-journey"), 2)
+    assert lane_family("host-journey") == (family("host-journey"), 1)
     assert family("host-journey").marker == "host_journey and not (stress or qualification)"
 
 

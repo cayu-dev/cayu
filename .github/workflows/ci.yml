@@ -46,6 +46,9 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
+          # The comparison reads commits and trees, never old file contents, and
+          # every test job waits for it.
+          filter: blob:none
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Select retained high-value verification
         id: scope

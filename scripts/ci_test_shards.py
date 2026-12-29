@@ -20,11 +20,12 @@ from pathlib import Path
 
 import pytest
 from _pytest.mark.expression import Expression
-from scripts.ci_shard_plan import FAMILIES, Plan, build_plan, store_mode
+from scripts.ci_shard_plan import FAMILIES, Lane, Plan, Unit, build_plan, store_mode
 
 _PLAN = pytest.StashKey[Plan]()
 _LANE = pytest.StashKey[str]()
 _STARTED = pytest.StashKey[float]()
+_LANE_INPUT = "ci_shard_lane"
 _COLLECTION_PATHS = pytest.StashKey[set[Path]]()
 # Matches pytest-split: longer setup or teardown is a stale clock, not a cost.
 _MAX_PHASE_SECONDS = 600
@@ -53,6 +54,31 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--ci-lanes", type=Path, help="with --ci-check-plan: write each test's lane family here"
     )
+
+
+def _handed_lane(plan: Plan, name: str) -> dict:
+    """One lane of a plan as the plain values xdist can send to a worker."""
+
+    lane = plan.lane(name)
+    units = [
+        (unit.path, unit.piece, unit.pieces, unit.seconds, unit.longest) for unit in lane.units
+    ]
+    split = {
+        unit.path: plan.pieces[(lane.family, unit.path)] for unit in lane.units if unit.pieces > 1
+    }
+    return {
+        "mode": plan.mode,
+        "lane": (lane.name, lane.family, lane.marker, lane.workers),
+        "units": units,
+        "split": split,
+    }
+
+
+def _received_lane(handed: dict) -> Plan:
+    name, family, marker, workers = handed["lane"]
+    lane = Lane(name, family, marker, workers, [Unit(*unit) for unit in handed["units"]])
+    pieces = {(family, path): tuple(split) for path, split in handed["split"].items()}
+    return Plan(handed["mode"], {name: lane}, {}, pieces)
 
 
 def _matches(expression: Expression, names: set[str]) -> bool:
@@ -84,7 +110,10 @@ def pytest_configure(config: pytest.Config) -> None:
     if check and (not config.option.collectonly or config.getoption("numprocesses", 0)):
         raise pytest.UsageError("--ci-check-plan requires serial --collect-only")
     try:
-        plan = build_plan(config.rootpath, store_mode())
+        # Planning reads every test module and timing. The controller does it once and
+        # hands its workers their lane, instead of each of them repeating it.
+        handed = getattr(config, "workerinput", {}).get(_LANE_INPUT)
+        plan = _received_lane(handed) if handed else build_plan(config.rootpath, store_mode())
         if lane:
             selected = plan.lane(lane)
             paths: set[Path] = set()
@@ -97,6 +126,14 @@ def pytest_configure(config: pytest.Config) -> None:
     except (OSError, ValueError) as exc:
         raise pytest.UsageError(f"invalid CI shard plan: {exc}") from exc
     config.stash[_PLAN] = plan
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node) -> None:
+    config = node.config
+    lane = config.stash.get(_LANE, None)
+    if lane is not None:
+        node.workerinput[_LANE_INPUT] = _handed_lane(config.stash[_PLAN], lane)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:

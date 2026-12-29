@@ -140,12 +140,11 @@ def test_general_and_specialist_lane_plans_own_the_pytest_topology() -> None:
     _run_specialist_lane(every, "postgres-conformance-12")
     assert "--ci-shard postgres-conformance-12" in every.evidence[-1].command
 
-    for group in range(1, 3):
-        journey = _dry_runner()
-        _run_specialist_lane(journey, f"host-journey-{group}")
-        command = journey.evidence[0].command
-        assert f"--ci-shard host-journey-{group}" in command
-        assert "-n 1" in command
+    journey = _dry_runner()
+    _run_specialist_lane(journey, "host-journey")
+    command = journey.evidence[0].command
+    assert "--ci-shard host-journey " in command
+    assert "-n 1" in command
 
     with pytest.raises(ValueError, match="between 1 and 43"):
         _run_general_shard(_dry_runner(), 44)
@@ -210,7 +209,7 @@ def test_shards_select_their_own_files_with_required_environment(tmp_path):
         ("general-4", 4, "worksteal"),
         ("postgres-conformance-2", 4, "worksteal"),
         ("qualification-1", 1, "worksteal"),
-        ("host-journey-1", 1, "worksteal"),
+        ("host-journey", 1, "worksteal"),
         # One module fixture builds the browser image tag; keep its file together.
         ("browser-docker", 4, "loadfile"),
     ):
@@ -240,7 +239,7 @@ def test_worker_override_and_optional_profile_preserve_capacity_lane_limits(tmp_
         ("postgres-conformance-1", workers),
         ("browser-docker", workers),
         ("qualification-1", 1),
-        ("host-journey-1", 1),
+        ("host-journey", 1),
     ):
         runner = LocalCiRunner(
             root=_ROOT,
