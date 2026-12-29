@@ -59,7 +59,7 @@ from cayu.runtime._application_run_defaults import (
     with_run_ceiling,
 )
 from cayu.runtime._execution_profile_admission import model_finalization_material
-from cayu.runtime.application_lifecycle import _admitted_entrance
+from cayu.runtime.application_lifecycle import _settlement_entrance
 from cayu.sessions.requests import RunRequest
 
 logger = logging.getLogger("cayu.managed_settings")
@@ -958,7 +958,7 @@ class ManagedSettingsEntrances:
             values[key] = value
         return {"revision": snapshot.revision, "values": values}
 
-    @_admitted_entrance
+    @_settlement_entrance
     async def start_managed_settings(
         self: CayuApp, *, role: Literal["web", "worker"] = "web"
     ) -> None:

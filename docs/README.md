@@ -150,3 +150,4 @@ authoritative only where a maintained guide points to the implementation or the
 - [Recover S3 artifact publication](s3-artifact-recovery.md)
 - [Project layout](project-layout.md)
 - [Runtime contracts](runtime-contracts.md)
+- [Drain a release across processes](release-admission.md)

@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from inspect import Parameter, signature
 from math import isfinite
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from cayu._validation import require_clean_nonblank, thaw_json_value
 from cayu.applications import CayuApp
@@ -47,6 +47,7 @@ from cayu.project_control_plane import (
     resolve_project_control_plane_context,
 )
 from cayu.runtime._session_drives import cut_off_drives
+from cayu.runtime.application_lifecycle import ReleaseDraining
 from cayu.runtime.loop_policies import LoopPolicy
 from cayu.runtime.orphaned_sessions import run_orphaned_session_reconciliation
 from cayu.server._event_side_effect_health import EventSideEffectRecoveryLoop
@@ -55,8 +56,10 @@ from cayu.sessions.event_delivery import safe_error
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.recovery import (
     RecoveryBlockerCode,
+    RecoveryDecision,
     RecoveryExecutionRequest,
     RecoveryPlan,
+    RecoveryPlanAction,
     RecoveryPlanBounds,
     RecoveryPlanRequest,
     RecoveryPlanSelection,
@@ -316,23 +319,31 @@ def create_server(
                     inactive_for_seconds=lifecycle.recovery_inactive_after_seconds,
                 )
             )
-            plan = await _execute_incomplete_session_startup_recovery_page(app, request)
-            continuation_request: RecoveryPlanRequest | None = None
-            if plan.next_cursor is not None:
-                continuation_request = request.model_copy(
-                    update={
-                        "selection": request.selection.model_copy(
-                            update={"cursor": plan.next_cursor}
-                        )
-                    }
+            try:
+                plan = await _execute_incomplete_session_startup_recovery_page(
+                    app, request, wait=False
                 )
-            deferred_session_ids = _execution_owner_deferred_session_ids(plan)
-            if continuation_request is not None or deferred_session_ids:
-                follow_up = _StartupRecoveryFollowUp(
-                    request=request,
-                    continuation=continuation_request,
-                    deferred_session_ids=tuple(deferred_session_ids),
-                )
+            except ReleaseDraining:
+                # A replacement can start before selection. Leave session
+                # execution to its background pass once selected.
+                follow_up = _StartupRecoveryFollowUp(request, request, ())
+            else:
+                continuation_request: RecoveryPlanRequest | None = None
+                if plan.next_cursor is not None:
+                    continuation_request = request.model_copy(
+                        update={
+                            "selection": request.selection.model_copy(
+                                update={"cursor": plan.next_cursor}
+                            )
+                        }
+                    )
+                deferred_session_ids = _execution_owner_deferred_session_ids(plan)
+                if continuation_request is not None or deferred_session_ids:
+                    follow_up = _StartupRecoveryFollowUp(
+                        request=request,
+                        continuation=continuation_request,
+                        deferred_session_ids=tuple(deferred_session_ids),
+                    )
         await app.resume_pending_interruption_cascades(
             interrupting_inactive_for_seconds=(lifecycle.recovery_inactive_after_seconds)
         )
@@ -1292,6 +1303,24 @@ def _execution_owner_deferred_session_ids(plan: RecoveryPlan) -> list[str]:
     ]
 
 
+_StartupResult = TypeVar("_StartupResult")
+
+
+async def _selected_startup_step(
+    app: CayuApp, step: Callable[[], Awaitable[_StartupResult]], *, wait: bool = True
+) -> _StartupResult:
+    """Keep a background page in place while its release is temporarily paused."""
+    if app._admission.release_admission is None:
+        return await step()
+    while True:
+        try:
+            return await app._run_worker_step(step)
+        except ReleaseDraining:
+            if not wait:
+                raise
+            await asyncio.sleep(1)
+
+
 async def _continue_incomplete_session_startup_recovery(
     app: CayuApp,
     request: RecoveryPlanRequest,
@@ -1317,18 +1346,43 @@ async def _continue_incomplete_session_startup_recovery(
 async def _execute_incomplete_session_startup_recovery_page(
     app: CayuApp,
     request: RecoveryPlanRequest,
+    *,
+    wait: bool = True,
 ) -> RecoveryPlan:
     """Inspect and execute one exact, bounded registered-app startup page."""
 
+    return await _selected_startup_step(
+        app, lambda: _run_startup_page(app, request, request.selection.statuses), wait=wait
+    )
+
+
+async def _run_startup_page(
+    app: CayuApp, request: RecoveryPlanRequest, statuses: frozenset[SessionStatus]
+) -> RecoveryPlan:
     plan = await app.plan_recovery(request)
+    # A status can change even between selection and planning. Keep the
+    # exact plan intact and refuse mutation for an out-of-scope snapshot.
     await app.execute_recovery(
         RecoveryExecutionRequest(
             plan=plan,
             execution_id=f"server-startup:{plan.plan_id}",
             max_concurrency=_STARTUP_RECOVERY_MAX_CONCURRENCY,
+            decisions=tuple(
+                RecoveryDecision(item_id=item.item_id, action=RecoveryPlanAction.LEAVE_INTACT)
+                for item in plan.items
+                if item.status not in statuses
+            ),
         )
     )
     return plan
+
+
+async def _startup_selected_session_id(
+    app: CayuApp, session_id: str, statuses: frozenset[SessionStatus]
+) -> str | None:
+    private_session_id = await app._resolve_public_session_id(session_id)
+    session = await app.session_store.load(private_session_id)
+    return private_session_id if session is not None and session.status in statuses else None
 
 
 async def _startup_execution_owner_retry_delay(
@@ -1341,9 +1395,8 @@ async def _startup_execution_owner_retry_delay(
     retained: list[str] = []
     latest_expiry: datetime | None = None
     for session_id in session_ids:
-        private_session_id = await app._resolve_public_session_id(session_id)
-        session = await app.session_store.load(private_session_id)
-        if session is None or session.status not in statuses:
+        private_session_id = await _startup_selected_session_id(app, session_id, statuses)
+        if private_session_id is None:
             continue
         retained.append(session_id)
         execution = await app.inspect_session_execution(private_session_id)
@@ -1372,6 +1425,26 @@ async def _retry_execution_owner_deferred_startup_recovery(
     """
 
     statuses = request.selection.statuses
+
+    async def retry_page(batch: list[str]) -> list[str]:
+        # Explicit IDs bypass the planner's status filter. Another release
+        # may have changed these sessions during the lease or selection wait.
+        selected = [
+            session_id
+            for session_id in batch
+            if await _startup_selected_session_id(app, session_id, statuses) is not None
+        ]
+        if not selected:
+            return []
+        retry = RecoveryPlanRequest(
+            selection=RecoveryPlanSelection(
+                session_ids=tuple(selected),
+                inactive_for_seconds=request.selection.inactive_for_seconds,
+            )
+        )
+        plan = await _run_startup_page(app, retry, statuses)
+        return _execution_owner_deferred_session_ids(plan)
+
     item_limit = RecoveryPlanBounds().item_limit
     for _ in range(_STARTUP_EXECUTION_OWNER_RETRY_PASSES):
         deferred_session_ids, delay = await _startup_execution_owner_retry_delay(
@@ -1382,16 +1455,10 @@ async def _retry_execution_owner_deferred_startup_recovery(
         await asyncio.sleep(delay)
         still_deferred: list[str] = []
         for start in range(0, len(deferred_session_ids), item_limit):
-            plan = await _execute_incomplete_session_startup_recovery_page(
-                app,
-                RecoveryPlanRequest(
-                    selection=RecoveryPlanSelection(
-                        session_ids=tuple(deferred_session_ids[start : start + item_limit]),
-                        inactive_for_seconds=request.selection.inactive_for_seconds,
-                    )
-                ),
+            batch = deferred_session_ids[start : start + item_limit]
+            still_deferred.extend(
+                await _selected_startup_step(app, lambda batch=batch: retry_page(batch))
             )
-            still_deferred.extend(_execution_owner_deferred_session_ids(plan))
         deferred_session_ids = still_deferred
     if deferred_session_ids:
         logger.warning(
@@ -1484,7 +1551,7 @@ def _start_storage_growth_report(app: CayuApp) -> asyncio.Task[None] | None:
 
 async def _finish_stored_approvals(app: CayuApp) -> None:
     try:
-        await app.finish_stored_approvals()
+        await _selected_startup_step(app, app.finish_stored_approvals)
     except Exception:
         logger.exception("Finishing the stored decisions failed; the next start tries again.")
 

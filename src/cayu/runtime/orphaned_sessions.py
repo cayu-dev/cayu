@@ -14,7 +14,7 @@ import logging
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed, ReleaseDraining
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction
 
 if TYPE_CHECKING:
@@ -85,6 +85,12 @@ async def _reconcile_until(
             results = await app.reconcile_orphaned_sessions(
                 inactive_for_seconds=inactive_for_seconds
             )
+        except ReleaseDraining:
+            # A replacement can start before selection. Do not consume the
+            # first scan of stored decisions while this release is paused.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
+            continue
         except ApplicationAdmissionsSealed:
             return
         except Exception:

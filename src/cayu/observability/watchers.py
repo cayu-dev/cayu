@@ -1351,7 +1351,7 @@ async def serve_event_watchers(
     two-line ``async def run(app, stop)`` wrapper. Servers built with
     ``create_server`` or ``mount_control_plane`` already run registered watchers.
     """
-    from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+    from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed, ReleaseDraining
 
     if not isinstance(stop, asyncio.Event):
         raise TypeError("stop must be an asyncio.Event.")
@@ -1374,6 +1374,10 @@ async def serve_event_watchers(
                 continue
             try:
                 result = await _run_watcher_pass(app, watcher, limit=limit)
+            except ReleaseDraining:
+                # Server lifetimes can start before selection and survive a
+                # cancelled drain. Retry on the ordinary idle cadence.
+                break
             except ApplicationAdmissionsSealed:
                 return
             failed = result.error is not None or result.blocked_by_active_lease

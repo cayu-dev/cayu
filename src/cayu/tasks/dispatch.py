@@ -92,6 +92,8 @@ from cayu.runtime._task_store_operation_boundary import (
 from cayu.runtime.application_lifecycle import (
     ApplicationAdmissionsSealed,
     ApplicationLifecycleState,
+    ReleaseDraining,
+    _retain_release_for_cleanup,
 )
 from cayu.runtime.execution_profiles import (
     ExecutionProfileMismatchError,
@@ -1360,6 +1362,19 @@ class TaskStoreDispatcher(Dispatcher):
         duplicate entrance in its task-local context because its independently elected
         periodic role owns that cadence.
         """
+        if (
+            _RUN_WORKER_RECONCILIATION_DISPATCHER.get() is not self
+            and getattr(getattr(runtime, "_admission", None), "release_admission", None) is not None
+        ):
+            owner = _require_profiled_dispatch_runtime(runtime)
+            return await owner._run_worker_step(
+                lambda: self._process_admitted(runtime, worker_id=worker_id)
+            )
+        return await self._process_admitted(runtime, worker_id=worker_id)
+
+    async def _process_admitted(
+        self, runtime: DispatchRuntime, *, worker_id: str
+    ) -> DispatchHandle | None:
         execution_settlement = TaskExecutionSettlement(self._tasks)
         primary: BaseException | None = None
         try:
@@ -1671,15 +1686,18 @@ class TaskStoreDispatcher(Dispatcher):
                 and not kept_claims.stop.is_set()
             ):
                 kept_claims.keep(
-                    self._wait_with_kept_claim(
+                    _retain_release_for_cleanup(
                         durable_runtime,
-                        task,
-                        worker_id,
-                        envelope=envelope,
-                        lease_authority=lease_authority,
-                        settlement=settlement,
-                        kept_claims=kept_claims,
-                        claim_deadline_monotonic=claim_deadline_monotonic,
+                        self._wait_with_kept_claim(
+                            durable_runtime,
+                            task,
+                            worker_id,
+                            envelope=envelope,
+                            lease_authority=lease_authority,
+                            settlement=settlement,
+                            kept_claims=kept_claims,
+                            claim_deadline_monotonic=claim_deadline_monotonic,
+                        ),
                     )
                 )
                 return self._handle(
@@ -2277,7 +2295,7 @@ class TaskStoreDispatcher(Dispatcher):
                 await self._stop_heartbeat(heartbeat_stop, heartbeat)
 
         try:
-            await runtime._run_worker_step(wait)
+            await getattr(runtime, "_run_worker_cleanup", runtime._run_worker_step)(wait)
         except ApplicationAdmissionsSealed:
             return
         except Exception as exc:
@@ -3821,7 +3839,10 @@ class TaskStoreDispatcher(Dispatcher):
                 # already running is waited for by the runtime's shutdown.
                 if durable_runtime.lifecycle_state != "open":
                     return DurableWorkerStep(stop=True)
-                return await durable_runtime._run_worker_step(lambda: run_step(now, handled))
+                try:
+                    return await durable_runtime._run_worker_step(lambda: run_step(now, handled))
+                except ReleaseDraining:
+                    return DurableWorkerStep(stop=True)
 
             await run_durable_worker_loop(
                 counted_step,
@@ -3962,7 +3983,7 @@ class TaskStoreDispatcher(Dispatcher):
         # A worker step of its own: the sweep can outlive a cancelled caller,
         # and the runtime's shutdown must still wait for its store writes.
         reconciliation = asyncio.create_task(
-            runtime._run_worker_step(
+            getattr(runtime, "_run_worker_cleanup", runtime._run_worker_step)(
                 lambda: self._reconcile_terminal_acknowledgements_owned(runtime)
             )
         )

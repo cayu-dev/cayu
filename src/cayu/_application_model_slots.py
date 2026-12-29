@@ -19,7 +19,7 @@ from cayu.connections.models import (
     ModelSlots,
     resolve_model_slot,
 )
-from cayu.runtime.application_lifecycle import _admitted_entrance
+from cayu.runtime.application_lifecycle import _settlement_entrance
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -202,7 +202,7 @@ class ModelSlotEntrances:
             reader = ModelSlots.from_environment(release_id=None if release is None else release.id)
         self._model_slots_reader = reader
 
-    @_admitted_entrance
+    @_settlement_entrance
     async def start_model_slots(self: CayuApp) -> None:
         """Read this Agent's model slots from Cayu Cloud, then keep reading them in the
         background; a no-op outside Cloud or without declared slots.

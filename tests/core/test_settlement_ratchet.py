@@ -129,12 +129,12 @@ _ALLOWED_HANDLERS: dict[str, dict[tuple[str, str], int]] = {
             "BaseException",
         ): 2,
         ("TaskStoreDispatcher._heartbeat.heartbeat", "CancelledError"): 1,
+        ("TaskStoreDispatcher._process_admitted", "BaseException"): 1,
         # Records a cancellation or process-control exit ending the claim for the
         # heartbeat stop; re-raises.
         ("TaskStoreDispatcher._process_next_owned", "BaseException"): 2,
         ("TaskStoreDispatcher._request_dispatch_cancellation_fence", "BaseException"): 2,
         ("TaskStoreDispatcher._request_dispatch_cancellation_fence", "GeneratorExit"): 2,
-        ("TaskStoreDispatcher.process_next", "BaseException"): 1,
     },
     "tasks/worker.py": {
         ("_await_task_handler", "BaseExceptionGroup"): 1,

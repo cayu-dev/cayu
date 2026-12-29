@@ -34,7 +34,7 @@ from cayu.runtime._task_store_operation_boundary import (
     raise_task_store_operation_failure,
     task_store_verified_task_worker_capability_is_complete,
 )
-from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed, ReleaseDraining
 from cayu.runtime.work_attempt_lifecycle import (
     WorkAttemptLifecycleSettlement,
     WorkAttemptPreEntrySettlementEvidence,
@@ -787,7 +787,11 @@ class VerifiedTaskWorker:
     async def _run_claimed(self, task: Task) -> int:
         """Run one task this worker's id has claimed until it settles; 1 once handled."""
 
-        step = await self._run_owned(lambda: self._step_with(lambda: self._run_claimed_task(task)))
+        # The generic worker holds admission through this claim. A second
+        # selection check could strand a task it has already taken.
+        step = await self._run_owned(
+            lambda: self.app._run_worker_cleanup(lambda: self._run_claimed_task(task))
+        )
         return 0 if step is None else step.handled
 
     async def _recover_one(self) -> int:
@@ -1049,6 +1053,8 @@ class VerifiedTaskWorker:
             return DurableWorkerStep(stop=True)
         try:
             return await self.app._run_worker_step(action)
+        except ReleaseDraining:
+            return DurableWorkerStep(stop=True)
         except ApplicationAdmissionsSealed:
             # Only this worker's own closing app is shutdown; nothing terminal
             # was recorded, and the claim expires and is reclaimed as after a

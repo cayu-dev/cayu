@@ -681,6 +681,8 @@ one content-free line for logs and terminals.
 app cannot be entered as a context manager again or start another Cayu server
 lifespan, so build a new app instead.
 
+For a deployment with multiple processes, see [Drain a release across processes](release-admission.md).
+
 **Admission.** `aclose()` first seals admissions, which `seal_admissions()` also
 does on its own. Entrances that start or continue model or tool execution,
 verifiers, or workers then raise `ApplicationAdmissionsSealed`: `run`, `resume`,

@@ -536,7 +536,10 @@ from cayu.runtime.application_lifecycle import (
     SupportsAsyncAclose,
     SupportsAsyncClose,
     _admitted_entrance,
+    _settlement_entrance,
     _tracked_entrance,
+    _worker_cleanup_entrance,
+    _worker_entrance,
 )
 from cayu.runtime.build_provenance import current_runtime_build_provenance
 from cayu.runtime.config_inspection import CandidateExecutionProfile, EffectiveRunConfiguration
@@ -576,6 +579,7 @@ from cayu.runtime.public_authority import (
     parse_public_authority_alias,
     public_authority_alias_is_reserved,
 )
+from cayu.runtime.release_admission import ReleaseAdmission
 from cayu.runtime.session_closure import (
     BudgetSessionClosureStore,
     SessionClosureChildPolicy,
@@ -1010,6 +1014,7 @@ class CayuApp(
         self,
         *,
         config: CayuConfig | None = None,
+        release_admission: ReleaseAdmission | None = None,
         session_store: SessionStore | None = None,
         resource_access_policy: ResourceAccessPolicy | None = None,
         task_store: TaskStore | None = None,
@@ -1067,7 +1072,7 @@ class CayuApp(
         managed_settings: ManagedSettings | None = None,
         model_slots: ModelSlots | None = None,
     ) -> None:
-        self._admission = ApplicationAdmission()
+        self._admission = ApplicationAdmission(release_admission)
         owned_resources = tuple(owned_resources)
         # Caller-supplied stores and providers are never closed by the app. A
         # caller may hand ownership over explicitly; those are closed, in reverse
@@ -1418,7 +1423,7 @@ class CayuApp(
         #: Whether EXTERNAL tools run under common-root binding, although what they spend
         #: downstream is not counted against the root budget.
         self.allow_unaccounted_external_tools = allow_unaccounted_external_tools
-        self._event_watcher_supervisor = EventWatcherSupervisor()
+        self._event_watcher_supervisor = EventWatcherSupervisor(self._admission)
         self.event_watcher_store = resolve_event_watcher_store(
             event_watcher_store, self.session_store
         )
@@ -5567,7 +5572,14 @@ class CayuApp(
         if not outcome.settled:
             logger.warning("CayuApp %s; see app.shutdown_outcome.", outcome.summary())
 
-    @_tracked_entrance
+    @_worker_cleanup_entrance
+    async def _run_worker_cleanup(
+        self, step: Callable[[], Awaitable[_WorkerStepResult]]
+    ) -> _WorkerStepResult:
+        """Allow terminal receipt and lease cleanup even after a release drain."""
+        return await step()
+
+    @_worker_entrance
     async def _run_worker_step(
         self, step: Callable[[], Awaitable[_WorkerStepResult]]
     ) -> _WorkerStepResult:
@@ -6034,7 +6046,7 @@ class CayuApp(
 
         return await discard_session_parked_egress(self, session_id, timeout_s=timeout_s)
 
-    @_admitted_entrance
+    @_settlement_entrance
     async def resume_pending_interruption_cascades(
         self,
         *,
@@ -7823,7 +7835,7 @@ class CayuApp(
         """Inspect bounded, sanitized delivery records without acquiring ownership."""
         return await self._runtime_session_store.query_persisted_event_side_effect_deliveries(query)
 
-    @_admitted_entrance
+    @_settlement_entrance
     async def recover_persisted_event_side_effects(self, *, limit: int = 1000) -> list[Event]:
         """Retry committed event fan-out that was not acknowledged before a crash.
 

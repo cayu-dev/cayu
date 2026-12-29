@@ -33,6 +33,7 @@ from cayu.observability.watchers import (
 from cayu.resource_access import current_data_bounds
 from cayu.runtime._durable_worker_loop import run_durable_lease_heartbeat
 from cayu.runtime._event_projection import public_event_id
+from cayu.runtime.application_lifecycle import ApplicationAdmission, _retain_release_for_cleanup
 from cayu.sessions._access_rules import _query_bounds
 from cayu.sessions.event_queries import EventOrder, EventQuery, copy_event_query
 from cayu.sessions.records import EventRecord
@@ -50,7 +51,8 @@ _UNSETTLED_DELIVERY = frozenset(
 class EventWatcherSupervisor:
     """Retain handler ownership even when the caller stops waiting for cleanup."""
 
-    def __init__(self) -> None:
+    def __init__(self, admission: ApplicationAdmission | None = None) -> None:
+        self._admission = admission
         self._active: dict[str, asyncio.Task[None]] = {}
         self._store_tasks: set[asyncio.Future[Any]] = set()
         self._late_failures = LateFailures("An event watcher delivery")
@@ -133,7 +135,21 @@ class EventWatcherSupervisor:
         except BaseException:
             if not task.done():
                 task.cancel()
+                self._retain_until_settled(task)
             raise
+
+    def _retain_until_settled(self, task: asyncio.Future[Any]) -> None:
+        # Timing out ends the caller's wait. A store may still commit
+        # after cancellation, so keep its ticket through actual completion.
+        if self._admission is None or self._admission.release_admission is None:
+            return
+
+        async def settle() -> None:
+            await asyncio.wait({task})
+
+        retained = asyncio.create_task(_retain_release_for_cleanup(self, settle()))
+        self._store_tasks.add(retained)
+        retained.add_done_callback(self._consume_retained)
 
     async def run(
         self,
@@ -149,16 +165,21 @@ class EventWatcherSupervisor:
             raise EventWatcherLeaseLost("A previous watcher handler has not finished cleanup.")
         result: asyncio.Future[EventWatcherDelivery] = asyncio.get_running_loop().create_future()
         cancel = asyncio.Event()
+        # The caller may leave before a synchronous watcher settles. Keep
+        # its release ticket through the last heartbeat and publication.
         worker = asyncio.create_task(
-            self._drive(
-                watcher=watcher,
-                store=store,
-                claim=claim,
-                context=context,
-                cursor_sequence=cursor_sequence,
-                redactor=redactor,
-                result=result,
-                cancel=cancel,
+            _retain_release_for_cleanup(
+                self,
+                self._drive(
+                    watcher=watcher,
+                    store=store,
+                    claim=claim,
+                    context=context,
+                    cursor_sequence=cursor_sequence,
+                    redactor=redactor,
+                    result=result,
+                    cancel=cancel,
+                ),
             )
         )
         self._active[watcher.name] = worker
@@ -346,6 +367,7 @@ class EventWatcherSupervisor:
                 heartbeat.cancel()
                 self._store_tasks.add(heartbeat)
                 heartbeat.add_done_callback(self._consume_retained)
+                self._retain_until_settled(heartbeat)
             if handler is not None and not handler.done():
                 handler.cancel()
                 # This worker stays registered while cancellation-opaque app code

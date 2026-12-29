@@ -117,6 +117,7 @@ from cayu.runtime._task_store_operation_boundary import (
 from cayu.runtime.application_lifecycle import (
     ApplicationAdmission,
     ApplicationAdmissionsSealed,
+    ReleaseDraining,
     _current_operation_admission,
 )
 from cayu.sessions._execution_profile_checkpoint import (
@@ -1043,8 +1044,20 @@ async def run_task_worker(
             "The generic task worker requires complete idempotent ordinary-task "
             "cancellation reconciliation before it can claim work."
         )
-    handler = await _with_session_wakes(app, task_store, handler)
-    await probe_as_worker(app, task_store, query)
+
+    async def prepare_handler() -> TaskHandler:
+        prepared = await _with_session_wakes(app, task_store, handler)
+        await probe_as_worker(app, task_store, query)
+        return prepared
+
+    try:
+        handler = (
+            await app._run_worker_step(prepare_handler)
+            if app._admission.release_admission is not None
+            else await prepare_handler()
+        )
+    except ReleaseDraining:
+        return 0
     materialized_work_contract_queue_supported = (
         task_store.supports_verified_work_contracts
         or type(task_store).hold_claimed_work_contract_task
@@ -1365,7 +1378,13 @@ async def run_task_worker(
                 if await wait_or_stop(due_in, idle) or slot_should_stop():
                     return
                 try:
-                    await maintain_expired_claims()
+                    if app._admission.release_admission is not None:
+                        await app._run_worker_step(maintain_expired_claims)
+                    else:
+                        await maintain_expired_claims()
+                except ReleaseDraining:
+                    infrastructure_stop.set()
+                    return
                 except Exception:
                     if until_idle is not None and reclaim:
                         reclaim_backlog = True
@@ -1524,8 +1543,12 @@ async def run_task_worker(
                     should_stop = (
                         max_tasks is not None and handled + handled_this_step >= max_tasks
                     ) or slot_should_stop()
-                    if should_stop or budget is not None:
-                        # A shared reservation authorizes only one handled task.
+                    if (
+                        should_stop
+                        or budget is not None
+                        or app._admission.release_admission is not None
+                    ):
+                        # Each reservation and each release ticket authorizes one task.
                         return DurableWorkerStep(
                             handled=handled_this_step,
                             stop=should_stop,
@@ -1851,14 +1874,22 @@ async def run_task_worker(
                         # Another slot's handler still runs on the last reservation.
                         # This slot owns the pool's maintenance, so it keeps
                         # reclaiming and settling lost work until the pool drains.
-                        await app._run_worker_step(maintain_expired_claims)
+                        try:
+                            await app._run_worker_step(maintain_expired_claims)
+                        except ReleaseDraining:
+                            infrastructure_stop.set()
+                            return DurableWorkerStep(stop=True)
                         return DurableWorkerStep(idle=True, next_wake_at=maintenance_wake_at())
                     return DurableWorkerStep(stop=budget.exhausted, idle=not budget.exhausted)
                 completed = 0
                 if until_idle is not None:
                     until_idle.steps_running += 1
                 try:
-                    result = await app._run_worker_step(lambda: run_step(now, handled))
+                    try:
+                        result = await app._run_worker_step(lambda: run_step(now, handled))
+                    except ReleaseDraining:
+                        infrastructure_stop.set()
+                        return DurableWorkerStep(stop=True)
                     completed = result.handled
                     return result
                 finally:

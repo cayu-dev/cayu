@@ -13,7 +13,7 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_v
 from cayu._operation_context import current_operation_owner, operation_stack
 from cayu._owner_cancellation import OwnerCancellation
 from cayu._task_wait import capture_awaitable_outcome
+from cayu.runtime.release_admission import ReleaseAdmission, _Ticket
 
 DEFAULT_APPLICATION_SHUTDOWN_TIMEOUT_SECONDS = 30.0
 
@@ -59,6 +60,10 @@ _ENTRANCE_KIND = "__cayu_entrance_kind__"
 
 class ApplicationAdmissionsSealed(RuntimeError):
     """A new local operation cannot start after the application began shutting down."""
+
+
+class ReleaseDraining(ApplicationAdmissionsSealed):
+    """This process's release may finish admitted work but cannot start more."""
 
 
 class SupportsAsyncClose(Protocol):
@@ -238,13 +243,41 @@ class ApplicationShutdownOutcome(BaseModel):
 
 
 class _AdmissionLease:
-    __slots__ = ("active", "admission", "counted", "task")
+    __slots__ = ("active", "admission", "counted", "task", "ticket")
 
     def __init__(self, admission: ApplicationAdmission, *, counted: bool) -> None:
         self.admission = admission
         self.counted = counted
         self.task = asyncio.current_task()
         self.active = True
+        self.ticket: _Ticket | None = None
+
+    def inherit_release(self) -> None:
+        for parent in reversed(_operation.get()):
+            if parent.admission is self.admission and parent.active and parent.ticket is not None:
+                self.ticket = parent.ticket
+                self.ticket.users += 1
+                return
+
+    async def enter_release(self, operation: str, *, independent: bool) -> None:
+        gate = self.admission.release_admission
+        if gate is None:
+            return
+        if not independent:
+            self.inherit_release()
+            if self.ticket is not None:
+                return
+        self.ticket = await gate._enter(operation)
+
+    async def finish(self, failure: BaseException | None = None) -> None:
+        try:
+            # A spawned task may enter while the last database write is
+            # pending. It must no longer be able to inherit this ticket.
+            ticket, self.ticket = self.ticket, None
+            if ticket is not None:
+                await ticket.leave(failure)
+        finally:
+            self.admission.release(self)
 
 
 # Operations running in this context, admitted or tracked, innermost last.
@@ -265,7 +298,8 @@ class ApplicationAdmission:
     leftover tasks are refused like any other new work.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, release_admission: ReleaseAdmission | None = None) -> None:
+        self.release_admission = release_admission
         self._sealed = False
         self._closed = False
         self._in_flight = 0
@@ -405,14 +439,62 @@ def _tracked_entrance(operation: Callable[..., Any]) -> Callable[..., Any]:
     return _counted_entrance(operation, kind="tracked")
 
 
+def _settlement_entrance(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """Observe local sealing while allowing process startup and committed cleanup."""
+    return _counted_entrance(operation, kind="admitted", settlement=True)
+
+
+def _retain_release_for_cleanup(
+    owner: object, work: Coroutine[Any, Any, None]
+) -> Coroutine[Any, Any, None]:
+    """Reserve before scheduling cleanup, while the parent is still active."""
+    admission = getattr(owner, "_admission", None)
+    if not isinstance(admission, ApplicationAdmission) or admission.release_admission is None:
+        return work
+    lease = _AdmissionLease(admission, counted=False)
+    lease.inherit_release()
+    if lease.ticket is None:
+        return work
+
+    async def retained() -> None:
+        # A supervisor can start more cleanup after the original caller
+        # leaves. Make that cleanup a child of the retained ticket.
+        token = _operation.set((*_operation.get(), lease))
+        try:
+            await work
+        finally:
+            _operation.reset(token)
+            await lease.finish()
+
+    return retained()
+
+
+def _worker_cleanup_entrance(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """Count a child of admitted work without polling the release selector again."""
+    return _counted_entrance(operation, kind="tracked", inherit=True)
+
+
+def _worker_entrance(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """Track local shutdown as before, but obtain fresh release authority per poll."""
+    return _counted_entrance(operation, kind="tracked", worker=True)
+
+
 def _counted_entrance(
-    operation: Callable[..., Any], *, kind: Literal["admitted", "tracked"]
+    operation: Callable[..., Any],
+    *,
+    kind: Literal["admitted", "tracked"],
+    worker: bool = False,
+    inherit: bool = False,
+    settlement: bool = False,
 ) -> Callable[..., Any]:
     admits = kind == "admitted"
 
     def acquire(owner: object) -> _AdmissionLease:
         admission = _admission_of(owner)
-        return admission.acquire() if admits else admission.track()
+        lease = admission.acquire() if admits else admission.track()
+        if inherit:
+            lease.inherit_release()
+        return lease
 
     def mark(lease: _AdmissionLease) -> tuple[Token[tuple[_AdmissionLease, ...]], ...]:
         operation = _operation.set((*_operation.get(), lease))
@@ -431,9 +513,13 @@ def _counted_entrance(
         async def stream(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             lease = acquire(self)
             try:
+                if admits and not settlement:
+                    await lease.enter_release(
+                        getattr(operation, "__name__", "operation"), independent=False
+                    )
                 iterator = aiter(operation(self, *args, **kwargs))
-            except BaseException:
-                lease.admission.release(lease)
+            except BaseException as error:
+                await lease.finish(error)
                 raise
             finally:
                 # The owning entrance sanitizes rejected inputs. Do not retain a
@@ -474,7 +560,7 @@ def _counted_entrance(
                     failure = error
                     raise
                 finally:
-                    lease.admission.release(lease)
+                    await lease.finish(failure)
                     try:
                         await cancellation.settle(failure, closed_at_yield=closed_at_yield)
                     finally:
@@ -490,22 +576,30 @@ def _counted_entrance(
     async def call(self, *args, **kwargs):  # type: ignore[no-untyped-def]
         lease = acquire(self)
         try:
+            if (admits and not settlement) or worker:
+                await lease.enter_release(
+                    getattr(operation, "__name__", "operation"), independent=worker
+                )
             coroutine = operation(self, *args, **kwargs)
-        except BaseException:
-            lease.admission.release(lease)
+        except BaseException as error:
+            await lease.finish(error)
             raise
         finally:
             del args, kwargs
         tokens = mark(lease)
+        failure = None
         try:
             return await coroutine
+        except BaseException as error:
+            failure = error
+            raise
         finally:
             try:
                 unmark(tokens)
             finally:
                 # Resetting fails when the coroutine is closed from another
                 # context; the count must still be released.
-                lease.admission.release(lease)
+                await lease.finish(failure)
 
     setattr(call, _ENTRANCE_KIND, kind)
     return call

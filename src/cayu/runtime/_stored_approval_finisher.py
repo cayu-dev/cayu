@@ -16,7 +16,7 @@ from cayu.approvals.tools import ToolApprovalFinishRefused
 from cayu.environments._workspace_claiming import WorkspaceInUse
 from cayu.runtime._session_drives import drive_session
 from cayu.runtime._stored_approval import LeftToOthers
-from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed, ReleaseDraining
 from cayu.sessions._completion_finalization import owed_marker
 from cayu.sessions._decided_approvals import DecidedApproval
 from cayu.sessions.records import SessionStatusConflict
@@ -103,6 +103,10 @@ class StoredApprovalFinisher:
             async with contextlib.aclosing(stream) as events:
                 async for _ in events:
                     began = True
+        except ReleaseDraining:
+            # Selection changed between discovery and starting the run.
+            self._tried.discard((session_id, decided.run_epoch, decided.approval_id))
+            return
         except ApplicationAdmissionsSealed:
             return
         except SessionExecutionInProgress as refused:
