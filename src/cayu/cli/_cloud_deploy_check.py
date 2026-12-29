@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from cayu._operator_credentials import ENVIRONMENT_OPERATOR_AUTH_TARGET
 from cayu.cli._cloud_project import deploy_upload_includes
+from cayu.cli._project_imports import installed_project_mismatch, target_origin_mismatch
 from cayu.cli._serve_readiness import (
     GENERATED_AUTH_MODULE,
     environment_auth_unavailable_reason,
@@ -301,6 +302,9 @@ def _web_check(
 
 
 def _run_public_service_check(root: Path) -> CloudDeployCheck:
+    mismatch = installed_project_mismatch(root)
+    if mismatch is not None:
+        return CloudDeployCheck(status="unavailable", reason=mismatch)
     try:
         project = resolve_project(command="cayu cloud deploy", start=root)
         # Project code may print; keep the CLI's JSON result alone on stdout.
@@ -576,10 +580,16 @@ def _resolve_auth_target(
     root: Path, target: str, *, path: str
 ) -> tuple[ProjectDiagnostic | None, str | None]:
     where = "--auth in the [web] command" if path == _WEB_COMMAND_PATH else "[tool.cayu.serve].auth"
+    mismatch = installed_project_mismatch(root)
+    if mismatch is not None:
+        return None, mismatch
     module_name = target.partition(":")[0]
     local = module_name.partition(".")[0] in _project_import_roots(root)
     try:
         with project_context(root), contextlib.redirect_stdout(sys.stderr):
+            origin_mismatch = target_origin_mismatch(root, target)
+            if origin_mismatch is not None:
+                return None, origin_mismatch
             auth = load_target(target, label="Serve authentication target", normalize_errors=True)
     except TargetResolutionError as exc:
         if "module was not found" in str(exc) and not local:

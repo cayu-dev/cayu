@@ -230,6 +230,7 @@ def serve_inbox_access_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
     """Check `[tool.cayu.serve] inbox_access`: a `module:function` target that loads and
     is callable."""
 
+    from cayu.cli._project_imports import target_origin_mismatch
     from cayu.cli._targets import TargetResolutionError, load_target
     from cayu.cli.project import discover_cayu_project_configuration, project_context
     from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
@@ -247,11 +248,17 @@ def serve_inbox_access_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
     if not isinstance(target, str) or not target.strip():
         unresolvable = "it must be a MODULE:FUNCTION string"
     else:
+        stripped_target = target.strip()
         try:
             with project_context(root):
+                mismatch = target_origin_mismatch(root, stripped_target)
+                if mismatch is not None:
+                    raise ProjectError(mismatch)
                 built = load_target(
-                    target.strip(), label="Serve inbox access target", normalize_errors=True
+                    stripped_target, label="Serve inbox access target", normalize_errors=True
                 )
+        except ProjectError:
+            raise
         except TargetResolutionError as exc:
             unresolvable = str(exc)
         except (Exception, SystemExit) as exc:
@@ -392,6 +399,7 @@ def check_project(
     from cayu.cli._knowledge_check_triggers import knowledge_check_trigger_findings
     from cayu.cli._local_alias_keys import keyring_required_diagnostic
     from cayu.cli._mandatory_control_check import mandatory_control_findings
+    from cayu.cli._project_imports import installed_project_mismatch, target_origin_mismatch
     from cayu.cli.project_control_plane import (
         build_project_control_plane_context,
         close_project_control_plane_context,
@@ -442,6 +450,10 @@ def check_project(
         source_errors = any(
             item.severity is DiagnosticSeverity.ERROR for item in source_diagnostics
         )
+        if deploy_only:
+            mismatch = installed_project_mismatch(project.root)
+            if mismatch is not None:
+                raise ProjectError(mismatch)
         control_plane_context = build_project_control_plane_context(
             project.root,
             mode="production",
@@ -451,6 +463,10 @@ def check_project(
                 project_context(project.root),
                 lent_memory_evidence_key(project.root) as lent_memory_key,
             ):
+                for factory_target in project.factory_targets:
+                    origin_mismatch = target_origin_mismatch(project.root, factory_target)
+                    if origin_mismatch is not None:
+                        raise ProjectError(origin_mismatch)
                 service = (
                     None
                     if project.service_target is None

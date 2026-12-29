@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import builtins
 import tomllib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
@@ -150,20 +152,25 @@ def check_declared_scaffold_source(
     ``[tool.cayu]`` factory targets are always scanned; these are scanned too.
     """
 
-    diagnostics, _ = _source_diagnostics(root, entry_targets)
-    too_deep = set(_too_deep_paths(diagnostics))
-    all_modules = _application_module_paths(root, entry_targets)
-    retry_findings = task_retry_policy_diagnostics(
-        root,
-        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
-    )
-    too_deep.update(_too_deep_paths(retry_findings))
-    durable_findings = durable_authoring_diagnostics(
-        root,
-        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
-    )
-    diagnostics = (*diagnostics, *retry_findings, *durable_findings)
-    return _filter(diagnostics, tags=tags, deploy_only=deploy_only)
+    with _source_roots_scan_scope():
+        diagnostics, _ = _source_diagnostics(root, entry_targets)
+        too_deep = set(_too_deep_paths(diagnostics))
+        all_modules = _application_module_paths(root, entry_targets)
+        retry_findings = task_retry_policy_diagnostics(
+            root,
+            tuple(
+                path for path in all_modules if path.relative_to(root).as_posix() not in too_deep
+            ),
+        )
+        too_deep.update(_too_deep_paths(retry_findings))
+        durable_findings = durable_authoring_diagnostics(
+            root,
+            tuple(
+                path for path in all_modules if path.relative_to(root).as_posix() not in too_deep
+            ),
+        )
+        diagnostics = (*diagnostics, *retry_findings, *durable_findings)
+        return _filter(diagnostics, tags=tags, deploy_only=deploy_only)
 
 
 def filter_findings(
@@ -287,30 +294,35 @@ def check_declared_scaffold(
     *entry_targets* has the same meaning as in ``check_declared_scaffold_source``.
     """
 
-    source_diagnostics, declared = _source_diagnostics(root, entry_targets)
-    diagnostics = list(source_diagnostics)
-    too_deep = set(_too_deep_paths(source_diagnostics))
-    all_modules = _application_module_paths(root, entry_targets)
-    retry_findings = task_retry_policy_diagnostics(
-        root,
-        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
-    )
-    too_deep.update(_too_deep_paths(retry_findings))
-    durable_findings = durable_authoring_diagnostics(
-        root,
-        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
-    )
-    diagnostics.extend(retry_findings)
-    diagnostics.extend(durable_findings)
-    if declared:
-        diagnostics.extend(_check_registration_provenance(manifest))
-        diagnostics.extend(
-            item
-            for item in check_scaffold_capabilities(root, manifest)
-            # The source findings already hold it.
-            if item.code != UNKNOWN_PRESET_CODE
+    with _source_roots_scan_scope():
+        source_diagnostics, declared = _source_diagnostics(root, entry_targets)
+        diagnostics = list(source_diagnostics)
+        too_deep = set(_too_deep_paths(source_diagnostics))
+        all_modules = _application_module_paths(root, entry_targets)
+        retry_findings = task_retry_policy_diagnostics(
+            root,
+            tuple(
+                path for path in all_modules if path.relative_to(root).as_posix() not in too_deep
+            ),
         )
-    return _filter(tuple(diagnostics), tags=tags, deploy_only=deploy_only)
+        too_deep.update(_too_deep_paths(retry_findings))
+        durable_findings = durable_authoring_diagnostics(
+            root,
+            tuple(
+                path for path in all_modules if path.relative_to(root).as_posix() not in too_deep
+            ),
+        )
+        diagnostics.extend(retry_findings)
+        diagnostics.extend(durable_findings)
+        if declared:
+            diagnostics.extend(_check_registration_provenance(manifest))
+            diagnostics.extend(
+                item
+                for item in check_scaffold_capabilities(root, manifest)
+                # The source findings already hold it.
+                if item.code != UNKNOWN_PRESET_CODE
+            )
+        return _filter(tuple(diagnostics), tags=tags, deploy_only=deploy_only)
 
 
 def check_scaffold_capabilities(
@@ -1258,20 +1270,21 @@ def _check_import_inertness(
         for path in sorted(declaration_proofs.migrations)
         for finding in declaration_proofs.migrations[path]
     )
-    for relative in _APPLICATION_SOURCE_DIRECTORIES:
-        package = root / relative
-        if package.is_symlink():
-            diagnostics.append(
-                _diagnostic(
-                    code="SCAFFOLD_MODULE_SOURCE_INVALID",
-                    path=relative,
-                    message="A declared application package is a symbolic link.",
-                    hint="Replace the link with reviewed ordinary Python source in the project.",
-                    parameters={"reason": "symbolic_link"},
-                    severity=DiagnosticSeverity.ERROR,
-                    tags=_IMPORT_SAFETY_TAGS,
+    for source_root in _scaffold_source_roots(root):
+        for relative in _APPLICATION_SOURCE_DIRECTORIES:
+            package = source_root / relative
+            if package.is_symlink():
+                diagnostics.append(
+                    _diagnostic(
+                        code="SCAFFOLD_MODULE_SOURCE_INVALID",
+                        path=package.relative_to(root).as_posix(),
+                        message="A declared application package is a symbolic link.",
+                        hint="Replace the link with reviewed ordinary Python source in the project.",
+                        parameters={"reason": "symbolic_link"},
+                        severity=DiagnosticSeverity.ERROR,
+                        tags=_IMPORT_SAFETY_TAGS,
+                    )
                 )
-            )
     reported: set[Path] = set(declaration_proofs.migrations)
     for path in _application_module_paths(root, entry_targets):
         # Repair invalid imports before attempting to prove their declarations.
@@ -2091,13 +2104,92 @@ def _unproven_base_diagnostic(
     )
 
 
+_SCAN_SOURCE_ROOTS: ContextVar[dict[Path, tuple[Path, ...]] | None] = ContextVar(
+    "_SCAN_SOURCE_ROOTS", default=None
+)
+_RUNNING_CAYU_PACKAGE_DIR: Path | None = None
+
+
+@contextmanager
+def _source_roots_scan_scope() -> Iterator[None]:
+    """Share discovered source roots within one scan without caching across scans."""
+
+    if _SCAN_SOURCE_ROOTS.get() is not None:
+        yield
+        return
+    token = _SCAN_SOURCE_ROOTS.set({})
+    try:
+        yield
+    finally:
+        _SCAN_SOURCE_ROOTS.reset(token)
+
+
+def _compute_scaffold_source_roots(root: Path) -> tuple[Path, ...]:
+    from cayu.cli.project import _project_source_roots
+
+    resolved_root = root.resolve()
+    roots: list[Path] = []
+    for source_root in _project_source_roots(root):
+        try:
+            relative = source_root.relative_to(resolved_root)
+        except ValueError:
+            continue
+        roots.append(root / relative if relative != Path(".") else root)
+    return tuple(roots) or (root,)
+
+
+def _scaffold_source_roots(root: Path) -> tuple[Path, ...]:
+    """Return ``root`` and configured/``src/`` source roots, preserving ``root``'s prefix."""
+
+    cache = _SCAN_SOURCE_ROOTS.get()
+    if cache is not None and root in cache:
+        return cache[root]
+    result = _compute_scaffold_source_roots(root)
+    if cache is not None:
+        cache[root] = result
+    return result
+
+
+def _source_root_for_path(root: Path, path: Path) -> Path:
+    """Return the most specific source root in ``root`` that contains ``path``."""
+
+    best = root
+    best_depth = len(root.parts)
+    for source_root in _scaffold_source_roots(root):
+        if path.is_relative_to(source_root) and len(source_root.parts) >= best_depth:
+            best = source_root
+            best_depth = len(source_root.parts)
+    return best
+
+
+def _is_running_cayu_package(candidate: Path) -> bool:
+    global _RUNNING_CAYU_PACKAGE_DIR
+    if _RUNNING_CAYU_PACKAGE_DIR is None:
+        import cayu
+
+        cayu_file = getattr(cayu, "__file__", None)
+        if not isinstance(cayu_file, str):
+            return False
+        try:
+            _RUNNING_CAYU_PACKAGE_DIR = Path(cayu_file).resolve().parent
+        except OSError:
+            return False
+    try:
+        return candidate.resolve() == _RUNNING_CAYU_PACKAGE_DIR
+    except OSError:
+        return False
+
+
 def _application_module_paths(root: Path, entry_targets: tuple[str, ...] = ()) -> tuple[Path, ...]:
     paths = {path for path in root.glob("*.py") if path.is_file() or path.is_symlink()}
-    for relative in _APPLICATION_SOURCE_DIRECTORIES:
-        package = root / relative
-        if not package.is_dir() or package.is_symlink():
-            continue
-        paths.update(path for path in package.rglob("*.py") if path.is_file() or path.is_symlink())
+    for source_root in _scaffold_source_roots(root):
+        for relative in _APPLICATION_SOURCE_DIRECTORIES:
+            package = source_root / relative
+            if not package.is_dir() or package.is_symlink():
+                continue
+            paths.update(
+                path for path in package.rglob("*.py") if path.is_file() or path.is_symlink()
+            )
     # The modules Cayu loads are always scanned, whatever their names.
     entries = _entry_module_paths(root, (*_configured_entry_targets(root), *entry_targets))
     # pytest imports the root conftest.py and the application normally never
@@ -2377,7 +2469,8 @@ def _project_local_import_module_path(
 ) -> tuple[bool, Path | None]:
     """Resolve local source or a namespace directory without importing it."""
     if level:
-        relative = importing_path.relative_to(root)
+        base = _source_root_for_path(root, importing_path)
+        relative = importing_path.relative_to(base)
         package_parts = relative.parent.parts
         parents = level - 1
         if parents > len(package_parts):
@@ -2386,31 +2479,45 @@ def _project_local_import_module_path(
         module_parts = () if module is None else tuple(module.split("."))
         parts = (*prefix, *module_parts)
         is_project_local = True
+        search_roots: tuple[Path, ...] = (base,)
     else:
         if module is None:
             return False, None
         parts = tuple(module.split("."))
         is_project_local = _import_binding_is_project_local(root, (module, None))
+        search_roots = _scaffold_source_roots(root)
 
-    # A same-named module shadows a namespace directory and cannot contain
-    # imported children. Do not prove paths that Python cannot traverse.
-    for length in range(1, len(parts)):
-        parent = root.joinpath(*parts[:length])
-        initializer = parent / "__init__.py"
-        if not (initializer.is_file() or initializer.is_symlink()) and (
-            parent.with_suffix(".py").is_file() or parent.with_suffix(".py").is_symlink()
+    namespace_candidate: Path | None = None
+    for source_root in search_roots:
+        if (
+            not level
+            and parts
+            and parts[0] == "cayu"
+            and (source_root / "cayu").is_dir()
+            and _is_running_cayu_package(source_root / "cayu")
         ):
-            return True, None
-    candidate = root.joinpath(*parts)
-    # Python prefers a regular package over a same-named module file.
-    package_init = candidate / "__init__.py"
-    if package_init.is_file() or package_init.is_symlink():
-        return True, package_init
-    module_file = candidate.with_suffix(".py")
-    if module_file.is_file() or module_file.is_symlink():
-        return True, module_file
-    if candidate.is_dir() or candidate.is_symlink():
-        return True, candidate
+            continue
+        # A same-named module shadows a namespace directory and cannot contain
+        # imported children. Do not prove paths that Python cannot traverse.
+        for length in range(1, len(parts)):
+            parent = source_root.joinpath(*parts[:length])
+            initializer = parent / "__init__.py"
+            if not (initializer.is_file() or initializer.is_symlink()) and (
+                parent.with_suffix(".py").is_file() or parent.with_suffix(".py").is_symlink()
+            ):
+                return True, None
+        candidate = source_root.joinpath(*parts)
+        # Python prefers a regular package over a same-named module file.
+        package_init = candidate / "__init__.py"
+        if package_init.is_file() or package_init.is_symlink():
+            return True, package_init
+        module_file = candidate.with_suffix(".py")
+        if module_file.is_file() or module_file.is_symlink():
+            return True, module_file
+        if (candidate.is_dir() or candidate.is_symlink()) and namespace_candidate is None:
+            namespace_candidate = candidate
+    if namespace_candidate is not None:
+        return True, namespace_candidate
     return is_project_local, None
 
 
@@ -6326,14 +6433,24 @@ def _import_binding_is_project_local(
     if module.startswith("."):
         return True
     parts = module.split(".")
-    return any(
-        candidate.is_dir()
-        or candidate.is_symlink()
-        or candidate.with_suffix(".py").is_file()
-        or candidate.with_suffix(".py").is_symlink()
-        for length in range(1, len(parts) + 1)
-        for candidate in (root.joinpath(*parts[:length]),)
-    )
+    for source_root in _scaffold_source_roots(root):
+        for length in range(1, len(parts) + 1):
+            candidate = source_root.joinpath(*parts[:length])
+            if (
+                length == 1
+                and parts[0] == "cayu"
+                and candidate.is_dir()
+                and _is_running_cayu_package(candidate)
+            ):
+                continue
+            if (
+                candidate.is_dir()
+                or candidate.is_symlink()
+                or candidate.with_suffix(".py").is_file()
+                or candidate.with_suffix(".py").is_symlink()
+            ):
+                return True
+    return False
 
 
 def _imported_subscription_is_declarative(

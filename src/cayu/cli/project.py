@@ -61,12 +61,201 @@ class ProjectError(Exception):
     """An actionable project discovery or configured-target contract error."""
 
 
-def _project_import_roots(root: Path) -> set[str]:
+_INSTALLED_DIR_NAMES = frozenset({"site-packages", "dist-packages"})
+_IGNORED_SOURCE_DIRS = frozenset(
+    {
+        "__pycache__",
+        "node_modules",
+        ".git",
+        ".venv",
+        "venv",
+        "site-packages",
+        "dist-packages",
+        "build",
+        "dist",
+    }
+)
+
+
+def _norm_real(path: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _is_within_norm(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
+    real_path = _norm_real(path)
+    real_root = _norm_real(root)
+    try:
+        return os.path.commonpath((real_path, real_root)) == real_root
+    except ValueError:
+        return False
+
+
+def _is_within_project_source(path: str | os.PathLike[str], root: Path) -> bool:
+    real_path = Path(os.path.realpath(path))
+    real_root = Path(os.path.realpath(root))
+    if not _is_within_norm(real_path, real_root):
+        return False
+    try:
+        relative = real_path.relative_to(real_root)
+    except ValueError:
+        relative = Path(os.path.relpath(_norm_real(real_path), _norm_real(real_root)))
+    if any(part.lower() in _INSTALLED_DIR_NAMES for part in relative.parts):
+        return False
+    current = real_path if real_path.is_dir() else real_path.parent
+    real_root_norm = _norm_real(real_root)
+    while _is_within_norm(current, real_root) and _norm_real(current) != real_root_norm:
+        if (current / "pyvenv.cfg").is_file():
+            return False
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return True
+
+
+def _read_toml_document(path: Path) -> dict[str, Any]:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _subdir_has_python_file(directory: Path) -> bool:
+    for _current, dirnames, filenames in os.walk(directory, followlinks=False):
+        if any(name.endswith(".py") for name in filenames):
+            return True
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not name.startswith(".") and name not in _IGNORED_SOURCE_DIRS
+        ]
+    return False
+
+
+def _directory_has_python_code(directory: Path) -> bool:
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        if child.is_file() and child.suffix == ".py" and child.stem.isidentifier():
+            return True
+    for child in children:
+        if (
+            child.is_dir()
+            and not child.name.startswith(".")
+            and child.name not in _IGNORED_SOURCE_DIRS
+            and child.name.isidentifier()
+            and _subdir_has_python_file(child)
+        ):
+            return True
+    return False
+
+
+def _project_source_roots(root: Path) -> tuple[Path, ...]:
+    """Return ``root`` followed by any configured or ``src/`` Python source roots inside it."""
+
+    root = root.resolve()
+    roots: list[Path] = [root]
+    seen: set[str] = {_norm_real(root)}
+
+    def add(candidate: Path) -> None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if not resolved.is_dir() or not _is_within_project_source(resolved, root):
+            return
+        key = _norm_real(resolved)
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+
+    document = _read_toml_document(root / "pyproject.toml")
+    tool = document.get("tool")
+    if isinstance(tool, Mapping):
+        uv = tool.get("uv")
+        build_backend = uv.get("build-backend") if isinstance(uv, Mapping) else None
+        module_root = (
+            build_backend.get("module-root") if isinstance(build_backend, Mapping) else None
+        )
+        if isinstance(module_root, str) and module_root.strip():
+            add(root / module_root.strip())
+
+        setuptools = tool.get("setuptools")
+        if isinstance(setuptools, Mapping):
+            package_dir = setuptools.get("package-dir")
+            if isinstance(package_dir, Mapping):
+                for pkg_name, raw_dir in package_dir.items():
+                    if not isinstance(pkg_name, str) or not isinstance(raw_dir, str):
+                        continue
+                    stripped = raw_dir.strip()
+                    if not stripped:
+                        continue
+                    if pkg_name == "":
+                        add(root / stripped)
+                    elif "." not in pkg_name:
+                        pkg_path = root / stripped
+                        if pkg_path.name == pkg_name:
+                            add(pkg_path.parent)
+            packages = setuptools.get("packages")
+            find = packages.get("find") if isinstance(packages, Mapping) else None
+            where = find.get("where") if isinstance(find, Mapping) else None
+            if isinstance(where, str) and where.strip():
+                add(root / where.strip())
+            elif isinstance(where, list):
+                for entry in where:
+                    if isinstance(entry, str) and entry.strip():
+                        add(root / entry.strip())
+
+        hatch = tool.get("hatch")
+        hatch_build = hatch.get("build") if isinstance(hatch, Mapping) else None
+        hatch_targets = hatch_build.get("targets") if isinstance(hatch_build, Mapping) else None
+        hatch_wheel = hatch_targets.get("wheel") if isinstance(hatch_targets, Mapping) else None
+        wheel_packages = hatch_wheel.get("packages") if isinstance(hatch_wheel, Mapping) else None
+        if isinstance(wheel_packages, list):
+            for entry in wheel_packages:
+                if isinstance(entry, str) and entry.strip():
+                    add((root / entry.strip()).parent)
+
+        pdm = tool.get("pdm")
+        pdm_build = pdm.get("build") if isinstance(pdm, Mapping) else None
+        pdm_dir = pdm_build.get("package-dir") if isinstance(pdm_build, Mapping) else None
+        if isinstance(pdm_dir, str) and pdm_dir.strip():
+            add(root / pdm_dir.strip())
+
+        poetry = tool.get("poetry")
+        poetry_packages = poetry.get("packages") if isinstance(poetry, Mapping) else None
+        if isinstance(poetry_packages, list):
+            for item in poetry_packages:
+                if isinstance(item, Mapping):
+                    raw_from = item.get("from")
+                    if isinstance(raw_from, str) and raw_from.strip():
+                        add(root / raw_from.strip())
+
+    src = root / "src"
+    if src.is_dir() and not (src / "__init__.py").is_file() and _directory_has_python_code(src):
+        add(src)
+
+    return tuple(roots)
+
+
+def _project_import_roots(root: Path, *, source_roots: tuple[Path, ...] | None = None) -> set[str]:
     roots: set[str] = set()
-    for child in root.iterdir():
-        name = child.stem if child.is_file() and child.suffix == ".py" else child.name
-        if name.isidentifier() and (child.is_dir() or child.suffix == ".py"):
-            roots.add(name)
+    for source_root in _project_source_roots(root) if source_roots is None else source_roots:
+        try:
+            children = list(source_root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            name = child.stem if child.is_file() and child.suffix == ".py" else child.name
+            if (
+                name != "__pycache__"
+                and name.isidentifier()
+                and (child.is_dir() or child.suffix == ".py")
+            ):
+                roots.add(name)
     return roots
 
 
@@ -360,11 +549,13 @@ def project_context(root: Path) -> Iterator[None]:
 
     original_cwd = Path.cwd()
     root = root.resolve()
-    root_text = os.fspath(root)
+    source_roots = _project_source_roots(root)
+    source_root_texts = [os.fspath(path) for path in source_roots]
+    source_root_set = set(source_root_texts)
     original_path = list(sys.path)
-    project_roots = _project_import_roots(root)
+    project_roots = _project_import_roots(root, source_roots=source_roots)
     stdlib_roots = project_roots.intersection(sys.stdlib_module_names)
-    import_roots = project_roots.difference(stdlib_roots)
+    import_roots = project_roots.difference(stdlib_roots, {"cayu"})
     original_modules = _remove_modules(import_roots)
     original_stdlib_modules = {
         name: module
@@ -385,7 +576,10 @@ def project_context(root: Path) -> Iterator[None]:
     )
     _install_before_path_finder(stdlib_guard)
     try:
-        sys.path[:] = [root_text, *(entry for entry in original_path if entry != root_text)]
+        sys.path[:] = [
+            *source_root_texts,
+            *(entry for entry in original_path if entry not in source_root_set),
+        ]
         os.chdir(root)
         importlib.invalidate_caches()
         yield
