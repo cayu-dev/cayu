@@ -5,7 +5,7 @@ import importlib
 import json
 import mimetypes
 import re
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -357,13 +357,25 @@ class S3ArtifactStore(ArtifactStore):
             )
         )
 
-    async def _require_closure_owner(self, client, artifact_id, session_id):
+    def _session_owner(self, client: Any, artifact_id: str) -> str | None:
+        """Only the immutable admission record can exclude a different session."""
         key = (
             (self.prefix + "/" if self.prefix else "")
             + "_closure/artifact-owners/"
             + artifact_id
             + ".json"
         )
+        try:
+            _, value = _get_object_content(client, 1024 * 1024, Bucket=self.bucket, Key=key)
+        except Exception as exc:
+            if _aws_error_code(exc) in _NOT_FOUND_CODES:
+                return None
+            raise
+        data = json.loads(value)
+        session_id = data.get("session_id")
+        if data.get("scope") != "session":
+            return None
+        session_id = require_clean_nonblank(session_id, "session_id")
         expected = canonical_durable_json_bytes(
             {
                 "artifact_id": artifact_id,
@@ -373,11 +385,77 @@ class S3ArtifactStore(ArtifactStore):
             },
             "S3 artifact owner",
         )
-        _, value = await _run_s3_sync_call(
-            None, _get_object_content, client, len(expected) + 1, Bucket=self.bucket, Key=key
-        )
         if value != expected:
             raise ValueError("S3 artifact closure ownership conflicts.")
+        return session_id
+
+    async def _require_closure_owner(self, client, artifact_id, session_id):
+        if await _run_s3_sync_call(None, self._session_owner, client, artifact_id) != session_id:
+            raise ValueError("S3 artifact closure ownership conflicts.")
+
+    def _reservations(self, client, session_id, artifact_id):
+        gate = self._closure_gate(client, session_id)
+        state, _ = gate.read()
+        return {
+            token: intent["request_sha256"]
+            for token, intent in state["active"].items()
+            if intent["artifact_id"] == artifact_id
+        }
+
+    async def reconcile_write(
+        self, artifact_id: str, *, writers_stopped: bool = False, session_id: str | None = None
+    ) -> Literal["committed", "interrupted", "absent"]:
+        """Inspect a session publication or retire its exact reservations after shutdown.
+
+        Only an operator who has stopped all writers for this id and waited for
+        outstanding requests to settle may pass writers_stopped=True. No timeout
+        or object listing proves that a disconnected writer has stopped.
+        """
+        from cayu.artifacts.access import _active
+
+        if _active.get() is not None:
+            raise ValueError("Write recovery requires direct administrative store access.")
+        artifact_id = _validate_artifact_id(artifact_id)
+        client = await self._get_client()
+
+        def reconcile() -> Literal["committed", "interrupted", "absent"]:
+            owner = self._session_owner(client, artifact_id)
+            if session_id is not None:
+                if owner is not None and session_id != owner:
+                    raise ValueError("Artifact belongs to another session.")
+                owner = require_clean_nonblank(session_id, "session_id")
+            reservations = self._reservations(client, owner, artifact_id) if owner else {}
+            publication = self._publication(client, artifact_id)
+            if publication is not None:
+                status: Literal["committed", "interrupted", "absent"] = "committed"
+            elif reservations or self._content_generations(client, artifact_id):
+                status = "interrupted"
+            elif owner is None:
+                raise ValueError("No owner record. Supply the session id to check its gate.")
+            else:
+                return "absent"
+            if writers_stopped is not True:
+                return status
+            if not owner or not reservations:
+                if status == "interrupted":
+                    raise ValueError(
+                        "No session write reservation proves ownership of this content."
+                    )
+                return status
+            if status == "interrupted":
+                self._delete_fenced(client, artifact_id, uncommitted_only=True)
+                if self._publication(client, artifact_id) is not None:
+                    status = "committed"
+                elif self._content_generations(client, artifact_id):
+                    raise ArtifactStoreUnavailableError(
+                        "More interrupted content remains. Retry reconciliation."
+                    )
+            gate = self._closure_gate(client, owner)
+            for token, digest in reservations.items():
+                gate.release(token, artifact_id, digest)
+            return status
+
+        return await run_thread_to_completion(reconcile)
 
     async def claim_session_closure(
         self, session_id: str, plan_id: str, *, max_records: int, max_bytes: int
@@ -851,13 +929,16 @@ class S3ArtifactStore(ArtifactStore):
             max_records=max_records,
         )
         client = await self._get_client()
-        records = self._iter_metadata_ids(client)
+        sessions = None if session_id is None else (session_id,)
+        records = self._iter_metadata_ids(client, sessions=sessions)
         try:
             while True:
                 try:
                     artifact_id = await anext(records)
                 except StopAsyncIteration:
                     break
+                except ArtifactStoreUnavailableError:
+                    raise
                 except Exception as exc:
                     raise ArtifactStoreUnavailableError(
                         "S3 artifact inventory is unavailable."
@@ -866,8 +947,12 @@ class S3ArtifactStore(ArtifactStore):
                     try:
                         artifact = await self._read_metadata(client, artifact_id)
                     except FileNotFoundError:
-                        await self._require_no_surviving_content(client, artifact_id)
+                        await self._require_no_surviving_content(
+                            client, artifact_id, sessions=sessions
+                        )
                         continue
+                except ArtifactStoreUnavailableError:
+                    raise
                 except Exception as exc:
                     raise ArtifactStoreUnavailableError(
                         "S3 artifact inventory is unavailable."
@@ -1015,7 +1100,9 @@ class S3ArtifactStore(ArtifactStore):
                 )
             continuation = continuation_value
 
-    def _delete_fenced(self, client: Any, artifact_id: str) -> None:
+    def _delete_fenced(
+        self, client: Any, artifact_id: str, *, uncommitted_only: bool = False
+    ) -> None:
         """Delete exact publication generations under a committed pin-state fence.
 
         The current metadata is removed only on its ETag, and content objects
@@ -1030,6 +1117,8 @@ class S3ArtifactStore(ArtifactStore):
         if state["owners"]:
             raise ValueError(PINNED_MESSAGE)
         publication = self._publication(client, artifact_id)
+        if uncommitted_only and publication is not None:
+            return
         content = self._content_generations(client, artifact_id)
         if publication is not None:
             content[publication.generation] = self._content_key(artifact_id, publication.generation)
@@ -1054,6 +1143,10 @@ class S3ArtifactStore(ArtifactStore):
         objects: list[dict[str, str]] = [{"Key": content[generation]} for generation in targets]
         if publication is not None:
             objects.append({"Key": metadata_key, "ETag": publication.etag})
+        # Never include metadata in an interrupted-write cleanup. If a
+        # publication won while we listed generations, preserve all of it.
+        if uncommitted_only and self._publication(client, artifact_id) is not None:
+            return
         token = uuid4().hex
         pins.begin_deletion(artifact_id, token, targets)
         submission = _DeletionSubmission()
@@ -1191,7 +1284,9 @@ class S3ArtifactStore(ArtifactStore):
             truncated=False,
         )
 
-    async def _require_no_surviving_content(self, client: Any, artifact_id: str) -> None:
+    async def _require_no_surviving_content(
+        self, client: Any, artifact_id: str, *, sessions: Collection[str] | None = None
+    ) -> None:
         """Fail when content of any generation survives without committed metadata."""
 
         content = await _run_s3_sync_call(None, self._content_generations, client, artifact_id)
@@ -1202,11 +1297,32 @@ class S3ArtifactStore(ArtifactStore):
                 if _aws_error_code(error) in _NOT_FOUND_CODES:
                     continue
                 raise
+            owner = await _run_s3_sync_call(None, self._session_owner, client, artifact_id)
+            if owner is not None:
+                if sessions is not None and owner not in sessions:
+                    return
+                if sessions is None and await _run_s3_sync_call(
+                    None, self._reservations, client, owner, artifact_id
+                ):
+                    # Only metadata commits a write. An active reservation
+                    # still blocks closure even when no artifact is visible.
+                    return
+                if await _run_s3_sync_call(
+                    None,
+                    self._object_exists,
+                    client,
+                    self._artifact_key(artifact_id, "metadata.json"),
+                ):
+                    return
+            if not await _run_s3_sync_call(None, self._object_exists, client, key):
+                continue
             raise ArtifactStoreUnavailableError(
-                "S3 artifact inventory contains content without ownership metadata."
+                f"S3 artifact {artifact_id} contains content without ownership metadata."
             )
 
-    async def _iter_metadata_ids(self, client: Any) -> AsyncGenerator[str, None]:
+    async def _iter_metadata_ids(
+        self, client: Any, *, sessions: Collection[str] | None = None
+    ) -> AsyncGenerator[str, None]:
         async with aclosing(self._list_artifact_pages(client)) as pages:
             async for page in pages:
                 for artifact_id, filename, _ in page:
@@ -1216,7 +1332,9 @@ class S3ArtifactStore(ArtifactStore):
                         # Inspect content keys too, without collecting an unbounded
                         # set of IDs or counting the two objects twice. A partial
                         # DeleteObjects failure can leave content without metadata.
-                        await self._check_content_without_metadata(client, artifact_id)
+                        await self._check_content_without_metadata(
+                            client, artifact_id, sessions=sessions
+                        )
 
     async def _list_artifact_pages(
         self, client: Any
@@ -1273,7 +1391,9 @@ class S3ArtifactStore(ArtifactStore):
                 )
             continuation = continuation_value
 
-    async def _check_content_without_metadata(self, client: Any, artifact_id: str) -> None:
+    async def _check_content_without_metadata(
+        self, client: Any, artifact_id: str, *, sessions: Collection[str] | None = None
+    ) -> None:
         """Fail when listed content has no committed metadata and survives."""
 
         try:
@@ -1286,7 +1406,7 @@ class S3ArtifactStore(ArtifactStore):
         except Exception as error:
             if _aws_error_code(error) not in _NOT_FOUND_CODES:
                 raise
-            await self._require_no_surviving_content(client, artifact_id)
+            await self._require_no_surviving_content(client, artifact_id, sessions=sessions)
 
     def _artifact_key(self, artifact_id: str, filename: str) -> str:
         suffix = f"{artifact_id}/{filename}"

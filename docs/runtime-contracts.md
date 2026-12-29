@@ -20354,6 +20354,7 @@ reads for `max_bytes`, and maps missing objects separately from unavailable S3
 backends. Ambiguous final-key failures are retained for exact retry and reported
 as reconciliation-required; the store does not infer absence or blindly delete
 keys after acknowledgement loss.
+See [S3 setup and interrupted upload recovery](s3-artifact-recovery.md).
 
 `S3ArtifactStore` supports durable pins (`supports_pins` is true) without a lock
 service. Each artifact that has been pinned or deleted has one state object,

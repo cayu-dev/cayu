@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import sys
 from typing import Any
 
 from cayu.cli._output import add_output_options, print_table, terminal_safe
@@ -47,6 +49,28 @@ def add_artifact_parser(subparsers: Any) -> None:
     )
     add_read_target_options(listing, allow_store=False)
     add_output_options(listing, formats=("json", "table"), default="table")
+    reconcile = commands.add_parser(
+        "reconcile-s3",
+        help="Inspect or settle one interrupted S3 session upload using direct bucket access.",
+        description="Inspect an interrupted S3 upload. Confirm all writers stopped before using --writers-stopped to settle it.",
+    )
+    reconcile.set_defaults(_output_kind="text")
+    reconcile.add_argument("artifact_id")
+    reconcile.add_argument("--bucket", required=True)
+    reconcile.add_argument("--prefix", default="cayu/artifacts")
+    reconcile.add_argument("--artifact-store-id")
+    reconcile.add_argument(
+        "--session-id", help="Check the gate if upload stopped before recording its owner."
+    )
+    reconcile.add_argument("--region")
+    reconcile.add_argument("--profile")
+    reconcile.add_argument("--kms-key-id")
+    reconcile.add_argument(
+        "--writers-stopped",
+        action="store_true",
+        help="Confirm all writers for this id have stopped and requests have settled. Remove uncommitted content and release their reservations.",
+    )
+
     reindex = commands.add_parser(
         "reindex",
         help="Check or repair the artifact index against the artifact stores.",
@@ -65,6 +89,33 @@ def add_artifact_parser(subparsers: Any) -> None:
 
 
 def run_artifact(args: argparse.Namespace) -> int:
+    if args.artifact_command == "reconcile-s3":
+        from cayu.artifacts import S3ArtifactStore
+
+        try:
+            store = S3ArtifactStore(
+                args.bucket,
+                prefix=args.prefix,
+                store_id=args.artifact_store_id,
+                region_name=args.region,
+                profile_name=args.profile,
+                kms_key_id=args.kms_key_id,
+            )
+            result = asyncio.run(
+                store.reconcile_write(
+                    args.artifact_id,
+                    writers_stopped=args.writers_stopped,
+                    session_id=args.session_id,
+                )
+            )
+        except Exception as exc:
+            print(
+                f"Could not reconcile S3 artifact ({type(exc).__name__}). Check the store settings and inspect again before retrying.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{args.artifact_id} {result}")
+        return 0
     return run_read_command(
         args, _run_artifact, error_code="ARTIFACT_INSPECTION_FAILED", schema_version="1"
     )

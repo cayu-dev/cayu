@@ -147,5 +147,6 @@ authoritative only where a maintained guide points to the implementation or the
 - [AWS MicroVM checkpoint syscall support request](evidence/aws-lambda-microvm-kcmp-support-request.md) (repository only; not shipped in the package)
 - [AWS credentials](aws-credentials.md)
 - [Glossary](glossary.md)
+- [Recover S3 artifact publication](s3-artifact-recovery.md)
 - [Project layout](project-layout.md)
 - [Runtime contracts](runtime-contracts.md)

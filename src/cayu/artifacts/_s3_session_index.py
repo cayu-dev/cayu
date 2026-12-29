@@ -77,8 +77,8 @@ async def iter_session_artifacts(
 
     Artifacts an entry proves to belong to another owner are skipped without
     fetching them; every other committed artifact is fetched and yielded for
-    the caller's filters, and content without metadata fails the listing as it
-    does in a scan of the whole store.
+    the caller's filters. Check uncommitted content against its session owner
+    and reservation before reporting a broken publication.
     """
 
     from cayu.artifacts.access import visible
@@ -97,14 +97,18 @@ async def iter_session_artifacts(
             removals.extend(key for key, _, digest in group.entries if digest != current)
         if not group.has_metadata:
             if group.has_content:
-                await store._check_content_without_metadata(client, group.artifact_id)
+                await store._check_content_without_metadata(
+                    client, group.artifact_id, sessions=session_ids
+                )
             continue
         if len(proven) == 1 and not proven <= wanted:
             continue
         try:
             artifact, _, etag = await store._read_publication_with_etag(client, group.artifact_id)
         except FileNotFoundError:
-            await store._require_no_surviving_content(client, group.artifact_id)
+            await store._require_no_surviving_content(
+                client, group.artifact_id, sessions=session_ids
+            )
             continue
         if indexable and len(proven) != 1 and etag is not None:
             writes.append(

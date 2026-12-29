@@ -263,7 +263,7 @@ def test_listing_by_session_without_scope_includes_environment_artifacts_of_the_
     asyncio.run(run())
 
 
-def test_content_without_metadata_still_fails_a_session_listing() -> None:
+def test_content_without_metadata_only_fails_its_owners_listing() -> None:
     async def run():
         client = _ListingS3Client()
         store = _store(client)
@@ -272,8 +272,11 @@ def test_content_without_metadata_still_fails_a_session_listing() -> None:
         # A partial deletion of another session's artifact left its content behind.
         del client.objects[("bucket", f"artifacts/{other[0].id}/metadata.json")]
 
-        with pytest.raises(ArtifactStoreUnavailableError):
-            await store.list(scope=ArtifactScope.SESSION, session_id=SESSION)
+        assert (await store.list(session_id=SESSION)).artifacts
+        with pytest.raises(ArtifactStoreUnavailableError, match=other[0].id):
+            await store.list(session_id=other[0].session_id)
+        with pytest.raises(ArtifactStoreUnavailableError, match=other[0].id):
+            await store.list()
 
     asyncio.run(run())
 
@@ -405,3 +408,102 @@ def test_a_client_without_single_object_writes_lists_without_indexing() -> None:
         assert await reader.count_session_artifacts([SESSION]) == {SESSION: 3}
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_operator_reconciles_only_the_stopped_session_upload(committed, monkeypatch, capsys):
+    import argparse
+
+    from cayu.cli.artifact import add_artifact_parser, run_artifact
+
+    client = _ListingS3Client()
+    store = _store(client)
+
+    async def lost_writer():
+        own, others = await _fill(store, others=1)
+        item = others[0]
+        gate = store._closure_gate(client, item.session_id)
+        gate.reserve("a" * 32, item.id, "b" * 64)
+        if not committed:
+            del client.objects[("bucket", f"artifacts/{item.id}/metadata.json")]
+        assert len((await store.list(session_id=SESSION)).artifacts) == len(own)
+        assert (await store.count_session_artifacts([SESSION]))[SESSION] == len(own)
+        assert len((await store.list()).artifacts) == len(own) + 1 + int(committed)
+        await store.claim_session_closure(SESSION, "c" * 64, max_records=10, max_bytes=1000000)
+        with pytest.raises(ValueError, match="quiesced"):
+            await store.claim_session_closure(
+                item.session_id, "d" * 64, max_records=10, max_bytes=1000000
+            )
+        return item
+
+    item = asyncio.run(lost_writer())
+    parser = argparse.ArgumentParser()
+    add_artifact_parser(parser.add_subparsers())
+    monkeypatch.setattr("cayu.artifacts.S3ArtifactStore", lambda *a, **k: _store(client))
+    args = ["artifact", "reconcile-s3", item.id, "--bucket", "bucket", "--prefix", "artifacts"]
+    for flags in ([], ["--writers-stopped"]):
+        assert run_artifact(parser.parse_args(args + flags)) == 0
+        assert capsys.readouterr().out.strip() == item.id + (
+            " committed" if committed else " interrupted"
+        )
+        state, _ = store._closure_gate(client, item.session_id).read()
+        assert bool(state["active"]) == (not flags)
+
+    async def check():
+        reopened = _store(client)
+        claim = await reopened.claim_session_closure(
+            item.session_id, "d" * 64, max_records=10, max_bytes=1000000
+        )
+        assert len(claim.artifacts) == int(committed)
+        assert await reopened.reconcile_write(item.id, writers_stopped=True) == (
+            "committed" if committed else "absent"
+        )
+        if committed:
+            assert (await reopened.read_bytes(item.id)).content == b"other"
+        else:
+            assert not reopened._content_generations(client, item.id)
+
+    asyncio.run(check())
+
+
+def test_an_upload_waiting_to_commit_does_not_affect_another_session():
+    from tests.artifacts.test_aws_s3 import _BlockingMetadataCommitS3Client
+
+    async def scenario():
+        client = _BlockingMetadataCommitS3Client()
+        store = _store(client)
+        writing = asyncio.create_task(
+            store.put_bytes(b"partial", filename="work.txt", session_id="writer")
+        )
+        try:
+            assert await asyncio.to_thread(client.metadata_commit_started.wait, 1)
+            assert not (await store.list(session_id=SESSION)).artifacts
+            assert await store.count_session_artifacts([SESSION]) == {SESSION: 0}
+
+            async def consume(batch):
+                raise AssertionError("No committed artifact")
+
+            assert await store.scan_metadata(consume, session_id=SESSION) == 0
+            assert await store.scan_metadata(consume) == 0
+        finally:
+            client.release_metadata_commit.set()
+            await writing
+        assert len((await store.list()).artifacts) == 1
+
+    asyncio.run(scenario())
+
+
+def test_lost_admission_without_owner_needs_the_session_id():
+    client = _ListingS3Client()
+    store = _store(client)
+    gate = store._closure_gate(client, SESSION)
+    artifact_id = "art_" + "a" * 32
+    gate.reserve("b" * 32, artifact_id, "d" * 64)
+    with pytest.raises(ValueError, match="No owner"):
+        asyncio.run(store.reconcile_write(artifact_id, writers_stopped=True))
+    assert gate.read()[0]["active"]
+    assert (
+        asyncio.run(store.reconcile_write(artifact_id, session_id=SESSION, writers_stopped=True))
+        == "interrupted"
+    )
+    assert not gate.read()[0]["active"]
